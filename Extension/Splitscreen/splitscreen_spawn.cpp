@@ -1,0 +1,697 @@
+#include "splitscreen_internal.h"
+#include "splitscreen_service.h"
+#include "splitscreen_model.h"
+#include "Engine/Core/Hooks/hooks.h"
+#include "Engine/Core/Log/logging.h"
+#include "Engine/Core/Platform/launcher_support.h"
+#include "Engine/Core/Platform/memory.h"
+#include "Engine/Core/Platform/path_text.h"
+#include "Engine/Game/Multiplayer/session_tools.h"
+#include "Extension/Progression/local_challenge_runtime.h"
+#include "Extension/UI/Overlay/overlay.h"
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <format>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+#include <Windows.h>
+#include <Psapi.h>
+#include <winternl.h>
+
+namespace dingosdk::splitscreen {
+using namespace detail;
+
+namespace detail {
+
+// Creates the Win32 Job Object configured with KILL_ON_JOB_CLOSE (Decision 39)
+HANDLE create_child_job_object() noexcept {
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (!job) {
+        logging::write(logging::Level::error, logging::Channel::runtime,
+            "[Splitscreen] Failed to create Win32 Job Object");
+        return nullptr;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+        logging::write(logging::Level::error, logging::Channel::runtime,
+            "[Splitscreen] Failed to set Job Object extended limits");
+        CloseHandle(job);
+        return nullptr;
+    }
+    return job;
+}
+
+// Read PEB ImageBaseAddress from remote 64-bit process
+std::uintptr_t get_remote_image_base(HANDLE process) noexcept {
+    using PFN_NtQueryInformationProcess = NTSTATUS(NTAPI*)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
+    const auto ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return 0;
+    const auto query = reinterpret_cast<PFN_NtQueryInformationProcess>(
+        GetProcAddress(ntdll, "NtQueryInformationProcess"));
+    if (!query) return 0;
+
+    PROCESS_BASIC_INFORMATION info{};
+    ULONG len = 0;
+    if (query(process, ProcessBasicInformation, &info, sizeof(info), &len) != 0 || !info.PebBaseAddress) {
+        return 0;
+    }
+
+    std::uintptr_t base = 0;
+    SIZE_T bytes_read = 0;
+    if (!ReadProcessMemory(process, reinterpret_cast<const char*>(info.PebBaseAddress) + 0x10, &base, sizeof(base), &bytes_read) ||
+        bytes_read != sizeof(base)) {
+        return 0;
+    }
+    return base;
+}
+
+bool is_singleplayer_freeskate() noexcept {
+    if (multiplayer_session_active()) {
+        return false;
+    }
+    const auto& challenges = profile_runtime::challenge_runtime();
+    if (!challenges.selected.empty()) {
+        return false;
+    }
+    return true;
+}
+
+void parse_command_line(ServiceContext& c) noexcept {
+    wchar_t guest_env[16]{};
+    if (GetEnvironmentVariableW(L"RESKATE_SPLITSCREEN_GUEST", guest_env, 16) > 0 && guest_env[0] == L'1') {
+        c.is_guest = true;
+        c.enabled = true;
+    }
+    const wchar_t* cmd = GetCommandLineW();
+    if (cmd && wcsstr(cmd, L"-splitscreen-guest") != nullptr) {
+        c.is_guest = true;
+        c.enabled = true;
+    }
+
+    wchar_t env_preset[64]{};
+    if (GetEnvironmentVariableW(L"RESKATE_SPLITSCREEN_PRESET", env_preset, 64) > 0) {
+        c.graphics_preset = path_utf8(env_preset);
+        c.optimize_graphics = true;
+    }
+    const wchar_t* preset_arg = cmd ? wcsstr(cmd, L"-splitscreen-preset ") : nullptr;
+    if (preset_arg) {
+        wchar_t preset_buf[64]{};
+        int i = 0;
+        const wchar_t* p = preset_arg + 20;
+        while (*p && *p != L' ' && i < 63) {
+            preset_buf[i++] = *p++;
+        }
+        c.graphics_preset = path_utf8(preset_buf);
+        c.optimize_graphics = true;
+    }
+
+    wchar_t env_verb[8]{};
+    if (GetEnvironmentVariableW(L"RESKATE_SPLITSCREEN_VERBOSE", env_verb, 8) > 0) {
+        c.verbose_logging = (env_verb[0] == L'1');
+    }
+    if (wcsstr(cmd, L"-splitscreen-verbose") != nullptr) {
+        c.verbose_logging = true;
+    }
+
+    const wchar_t* slot_arg = wcsstr(cmd, L"-slot ");
+    if (slot_arg) {
+        c.guest_slot = static_cast<std::uint32_t>(_wtoi(slot_arg + 6));
+    }
+
+    const wchar_t* pad_arg = wcsstr(cmd, L"-pad-slot ");
+    if (pad_arg) {
+        c.guest_pad_slot = static_cast<std::uint32_t>(_wtoi(pad_arg + 10));
+    }
+
+    if (wcsstr(cmd, L"-loopback") != nullptr) {
+        c.loopback_mode = true;
+    }
+
+    const wchar_t* layout_arg = wcsstr(cmd, L"-layout ");
+    if (layout_arg) {
+        wchar_t layout_buf[32]{};
+        int i = 0;
+        const wchar_t* p = layout_arg + 8;
+        while (*p && *p != L' ' && i < 31) {
+            layout_buf[i++] = *p++;
+        }
+        std::string narrow_layout;
+        for (const wchar_t ch : layout_buf) {
+            if (!ch) break;
+            narrow_layout.push_back(static_cast<char>(ch & 0x7f));
+        }
+        c.layout = parse_layout(narrow_layout);
+    }
+
+    wchar_t env_aspect[8]{};
+    if (GetEnvironmentVariableW(L"RESKATE_SPLITSCREEN_ASPECT", env_aspect, 8) > 0) {
+        c.preserve_aspect_ratio = (env_aspect[0] == L'1');
+    }
+    const wchar_t* aspect_arg = wcsstr(cmd, L"-preserve-aspect ");
+    if (aspect_arg) {
+        c.preserve_aspect_ratio = (_wtoi(aspect_arg + 17) != 0);
+    }
+
+    wchar_t env_audio[32]{};
+    if (GetEnvironmentVariableW(L"RESKATE_SPLITSCREEN_AUDIO", env_audio, 32) > 0) {
+        std::string narrow_audio;
+        for (const wchar_t ch : env_audio) {
+            if (!ch) break;
+            narrow_audio.push_back(static_cast<char>(ch & 0x7f));
+        }
+        c.audio_mode = parse_audio_mode(narrow_audio);
+    }
+    const wchar_t* audio_arg = wcsstr(cmd, L"-audio-mode ");
+    if (audio_arg) {
+        wchar_t audio_buf[32]{};
+        int i = 0;
+        const wchar_t* p = audio_arg + 12;
+        while (*p && *p != L' ' && i < 31) {
+            audio_buf[i++] = *p++;
+        }
+        std::string narrow_audio;
+        for (const wchar_t ch : audio_buf) {
+            if (!ch) break;
+            narrow_audio.push_back(static_cast<char>(ch & 0x7f));
+        }
+        c.audio_mode = parse_audio_mode(narrow_audio);
+    }
+
+    wchar_t env_fps[8]{};
+    if (GetEnvironmentVariableW(L"RESKATE_SPLITSCREEN_FPS", env_fps, 8) > 0) {
+        c.show_fps = (env_fps[0] == L'1');
+        g_show_fps.store(c.show_fps, std::memory_order_relaxed);
+    }
+    const wchar_t* fps_arg = cmd ? wcsstr(cmd, L"-splitscreen-fps ") : nullptr;
+    if (fps_arg) {
+        c.show_fps = (fps_arg[17] == L'1');
+        g_show_fps.store(c.show_fps, std::memory_order_relaxed);
+    }
+
+    wchar_t env_hdr[8]{};
+    if (GetEnvironmentVariableW(L"RESKATE_HDR", env_hdr, 8) > 0) {
+        c.hdr_enabled = (env_hdr[0] == L'1');
+    }
+    if (GetEnvironmentVariableW(L"RESKATE_SPLITSCREEN_HDR", env_hdr, 8) > 0) {
+        c.hdr_enabled = (env_hdr[0] == L'1');
+    }
+    const wchar_t* hdr_arg = cmd ? wcsstr(cmd, L"-splitscreen-hdr ") : nullptr;
+    if (hdr_arg) {
+        c.hdr_enabled = (hdr_arg[17] == L'1');
+    }
+}
+
+// Builds an environment block for the guest process inheriting the parent environment
+// but overriding splitscreen-specific settings (resolution, forced windowed, offline steam)
+static std::vector<wchar_t> create_guest_environment_block(std::uint32_t width, std::uint32_t height, std::uint32_t p2_pad, const std::wstring& wide_layout, bool verbose, bool preserve_aspect, const std::wstring& wide_audio, bool mute_guest, const std::wstring& wide_preset, bool show_fps, bool hdr_enabled) {
+    LPWCH env_strings = GetEnvironmentStringsW();
+    if (!env_strings) return {};
+
+    std::map<std::wstring, std::wstring> env_map;
+    const wchar_t* cur = env_strings;
+    while (*cur) {
+        std::wstring entry(cur);
+        cur += entry.size() + 1;
+        const auto eq = entry.find(L'=');
+        if (eq != std::wstring::npos && eq > 0) {
+            env_map[entry.substr(0, eq)] = entry.substr(eq + 1);
+        }
+    }
+    FreeEnvironmentStringsW(env_strings);
+
+    env_map[L"RESKATE_SPLITSCREEN_GUEST"] = L"1";
+    env_map[L"RESKATE_SPLITSCREEN_SLOT"] = L"1";
+    env_map[L"RESKATE_SPLITSCREEN_PAD"] = std::to_wstring(p2_pad);
+    env_map[L"RESKATE_SPLITSCREEN_LAYOUT"] = wide_layout;
+    env_map[L"RESKATE_SPLITSCREEN_AUDIO"] = wide_audio;
+    if (mute_guest) {
+        env_map[L"RESKATE_MUTE"] = L"1";
+    }
+    if (!wide_preset.empty()) {
+        env_map[L"RESKATE_SPLITSCREEN_PRESET"] = wide_preset;
+    }
+    env_map[L"RESKATE_SPLITSCREEN_FPS"] = show_fps ? L"1" : L"0";
+    env_map[L"RESKATE_SPLITSCREEN_HDR"] = hdr_enabled ? L"1" : L"0";
+    env_map[L"RESKATE_HDR"] = hdr_enabled ? L"1" : L"0";
+    env_map[L"RESKATE_OFFLINE"] = L"1";
+    env_map[L"RESKATE_OFFLINE_STEAM_ID"] = L"76561197960265730";
+    env_map[L"RESKATE_FORCE_WINDOWED"] = L"1";
+    env_map[L"RESKATE_WINDOW_WIDTH"] = std::to_wstring(width);
+    env_map[L"RESKATE_WINDOW_HEIGHT"] = std::to_wstring(height);
+    env_map[L"RESKATE_SPLITSCREEN_VERBOSE"] = verbose ? L"1" : L"0";
+    env_map[L"RESKATE_SPLITSCREEN_ASPECT"] = preserve_aspect ? L"1" : L"0";
+
+    std::vector<wchar_t> buffer;
+    for (const auto& [k, v] : env_map) {
+        const std::wstring line = k + L"=" + v;
+        buffer.insert(buffer.end(), line.begin(), line.end());
+        buffer.push_back(L'\0');
+    }
+    buffer.push_back(L'\0');
+    return buffer;
+}
+
+} // namespace detail
+
+void dropout() noexcept {
+    if (g_is_guest.load(std::memory_order_relaxed)) {
+        logging::log(logging::Level::info, logging::Channel::runtime,
+            "[Splitscreen] Guest requested dropout. Exiting secondary instance.");
+        ExitProcess(0);
+    } else {
+        despawn_p2();
+    }
+}
+
+void spawn_p2() noexcept {
+    auto& c = ctx();
+    std::wstring exe_path_str;
+    std::wstring wide_layout;
+    std::wstring wide_audio;
+    std::wstring wide_preset;
+    bool opt_graphics = false;
+    bool mute_guest = false;
+    std::uint32_t p2_pad = 1;
+    HANDLE job = nullptr;
+    std::uint32_t p2_w = 960;
+    std::uint32_t p2_h = 1080;
+    bool verbose = false;
+    bool preserve = true;
+    bool show_fps = false;
+    bool hdr_enabled = false;
+    {
+        std::lock_guard lock(c.mutex);
+        if (c.is_guest || c.child_process || c.is_spawning.load()) return;
+
+        if (!is_singleplayer_freeskate()) {
+            overlay::notify(overlay::NoticeLevel::warning, "Splitscreen",
+                "Splitscreen can only be initiated in singleplayer freeskate.");
+            return;
+        }
+
+        c.is_spawning.store(true);
+        sync_atomics(c);
+
+        // Resolve current executable path (Skate.exe)
+        std::array<wchar_t, MAX_PATH> exe_path{};
+        if (GetModuleFileNameW(nullptr, exe_path.data(), static_cast<DWORD>(exe_path.size())) == 0) {
+            logging::write(logging::Level::error, logging::Channel::runtime,
+                "[Splitscreen] spawn_p2: Failed to determine executable path");
+            c.is_spawning.store(false);
+            c.pending_restore_host.store(true);
+            sync_atomics(c);
+            return;
+        }
+        exe_path_str = exe_path.data();
+
+        const auto lay_str = layout_name(c.layout);
+        wide_layout = std::wstring(lay_str.begin(), lay_str.end());
+        const auto audio_str = audio_mode_name(c.audio_mode);
+        wide_audio = std::wstring(audio_str.begin(), audio_str.end());
+        mute_guest = (c.audio_mode == AudioMode::mute_guest);
+        p2_pad = c.p2_pad;
+        job = c.job_object;
+
+        opt_graphics = c.optimize_graphics;
+        const auto preset_str = c.graphics_preset;
+        wide_preset = std::wstring(preset_str.begin(), preset_str.end());
+        show_fps = c.show_fps;
+        hdr_enabled = is_hdr_enabled();
+        c.hdr_enabled = hdr_enabled;
+
+        if (c.ipc_state) {
+            strncpy_s(c.ipc_state->graphics_preset, c.graphics_preset.c_str(), sizeof(c.ipc_state->graphics_preset) - 1);
+            c.ipc_state->optimize_graphics = opt_graphics;
+            c.ipc_state->hdr_enabled = hdr_enabled;
+            c.ipc_state->show_fps = show_fps;
+            ++c.ipc_state->sequence;
+        }
+
+        const HMONITOR monitor = MonitorFromWindow(c.host_window ? c.host_window : get_effective_game_window(), MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{sizeof(MONITORINFO)};
+        if (!GetMonitorInfoW(monitor, &mi)) {
+            mi.rcMonitor.left = 0; mi.rcMonitor.top = 0; mi.rcMonitor.right = 1920; mi.rcMonitor.bottom = 1080;
+        }
+        const std::uint32_t screen_w = static_cast<std::uint32_t>(mi.rcMonitor.right - mi.rcMonitor.left);
+        const std::uint32_t screen_h = static_cast<std::uint32_t>(mi.rcMonitor.bottom - mi.rcMonitor.top);
+        const auto viewports = compute_viewports_2p(screen_w, screen_h, c.layout, c.preserve_aspect_ratio);
+        p2_w = viewports[1].width;
+        p2_h = viewports[1].height;
+
+        verbose = c.verbose_logging;
+        preserve = c.preserve_aspect_ratio;
+    }
+
+    // Queue graphics runtime override and FPS counter updates on the game update thread
+    c.pending_preset_update.store(true, std::memory_order_relaxed);
+    c.pending_fps_update.store(true, std::memory_order_relaxed);
+
+    // Immediately tile Host Window 1 and display loading banner on Viewport 2 OUTSIDE c.mutex!
+    partition_cpu(false);
+    tile_windows_edge_to_edge(c);
+
+    logging::log(logging::Level::info, logging::Channel::runtime,
+        "[Splitscreen] spawn_p2: Initiating Player 2 launch. Layout={}, P2 dimensions={}x{}, P2 physical pad={}, OptGraphics={}, HDR={}",
+        path_utf8(wide_layout), p2_w, p2_h, p2_pad, opt_graphics ? path_utf8(wide_preset) : "Disabled", hdr_enabled ? "Enabled" : "Disabled");
+
+    // Launch secondary instance and remote injection asynchronously to prevent freezing host frame loop
+    std::thread([exe_path_str, wide_layout, wide_audio, wide_preset, opt_graphics, mute_guest, p2_pad, p2_w, p2_h, job, verbose, preserve, show_fps, hdr_enabled]() {
+        std::wstring cmd_args = std::format(
+            L"\"{}\" -splitscreen-guest -slot 1 -pad-slot {} -layout {} -preserve-aspect {} -audio-mode {}"
+            L" -Window.Width {} -Window.Height {} -Window.AutoSize 0 -Window.FullscreenAutoSize 0"
+            L" -RenderDevice.FullscreenModeEnable 0 -RenderDevice.WindowedBorderless 0",
+            exe_path_str, p2_pad, wide_layout, preserve ? 1 : 0, wide_audio, p2_w, p2_h);
+        if (mute_guest) {
+            cmd_args += L" -Audio.Mute 1 -AudioDevice.AudioVolume 0";
+        }
+        if (opt_graphics && !wide_preset.empty()) {
+            cmd_args += std::format(L" -splitscreen-preset {}", wide_preset);
+        }
+        if (show_fps) {
+            cmd_args += L" -splitscreen-fps 1";
+        }
+        if (hdr_enabled) {
+            cmd_args += L" -splitscreen-hdr 1 -RenderDevice.HdrEnable 1 -Render.HdrEnable 1";
+        } else {
+            cmd_args += L" -splitscreen-hdr 0 -RenderDevice.HdrEnable 0 -Render.HdrEnable 0";
+        }
+        if (verbose) {
+            cmd_args += L" -splitscreen-verbose";
+        }
+
+        std::vector<wchar_t> cmd_buffer(cmd_args.begin(), cmd_args.end());
+        cmd_buffer.push_back(L'\0');
+
+        auto env_block = create_guest_environment_block(p2_w, p2_h, p2_pad, wide_layout, verbose, preserve, wide_audio, mute_guest, opt_graphics ? wide_preset : L"", show_fps, hdr_enabled);
+        logging::log(logging::Level::info, logging::Channel::runtime,
+            "[Splitscreen] spawn_p2: Creating secondary process: {}", path_utf8(cmd_args));
+        const auto working_dir = std::filesystem::path(exe_path_str).parent_path().wstring();
+
+        STARTUPINFOW si{sizeof(STARTUPINFOW)};
+        PROCESS_INFORMATION pi{};
+
+        const BOOL created = CreateProcessW(
+            nullptr,
+            cmd_buffer.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            env_block.empty() ? nullptr : env_block.data(),
+            working_dir.c_str(),
+            &si,
+            &pi);
+
+        if (!created) {
+            logging::log(logging::Level::error, logging::Channel::runtime,
+                "[Splitscreen] spawn_p2: CreateProcessW failed (error {:#x})", GetLastError());
+            auto& ctx_ref = ctx();
+            std::lock_guard ctx_lock(ctx_ref.mutex);
+            ctx_ref.is_spawning.store(false);
+            ctx_ref.join_prompt.reset();
+            ctx_ref.pending_restore_host.store(true);
+            sync_atomics(ctx_ref);
+            return;
+        }
+
+        if (job) {
+            if (!AssignProcessToJobObject(job, pi.hProcess)) {
+                logging::log(logging::Level::warning, logging::Channel::runtime,
+                    "[Splitscreen] spawn_p2: AssignProcessToJobObject failed (error {:#x})", GetLastError());
+            }
+        }
+
+        const auto image_base = get_remote_image_base(pi.hProcess);
+        if (!image_base) {
+            logging::write(logging::Level::error, logging::Channel::runtime,
+                "[Splitscreen] spawn_p2: Failed to determine child process image base");
+            TerminateProcess(pi.hProcess, 0);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            auto& ctx_ref = ctx();
+            std::lock_guard ctx_lock(ctx_ref.mutex);
+            ctx_ref.is_spawning.store(false);
+            ctx_ref.join_prompt.reset();
+            ctx_ref.pending_restore_host.store(true);
+            sync_atomics(ctx_ref);
+            return;
+        }
+
+        launcher::LoaderGate loader_gate;
+        try {
+            loader_gate = launcher::prepare_loader_for_injection(
+                pi.hProcess, pi.hThread, pi.dwProcessId, image_base);
+        } catch (const std::exception& e) {
+            logging::log(logging::Level::error, logging::Channel::runtime,
+                "[Splitscreen] spawn_p2: prepare_loader_for_injection failed: {}", e.what());
+            TerminateProcess(pi.hProcess, 0);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            auto& ctx_ref = ctx();
+            std::lock_guard ctx_lock(ctx_ref.mutex);
+            ctx_ref.is_spawning.store(false);
+            ctx_ref.join_prompt.reset();
+            ctx_ref.pending_restore_host.store(true);
+            sync_atomics(ctx_ref);
+            return;
+        }
+
+        HMODULE h_self = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&init), &h_self)) {
+            logging::write(logging::Level::error, logging::Channel::runtime,
+                "[Splitscreen] spawn_p2: Failed to get current module handle");
+            loader_gate.resume();
+            TerminateProcess(pi.hProcess, 0);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            auto& ctx_ref = ctx();
+            std::lock_guard ctx_lock(ctx_ref.mutex);
+            ctx_ref.is_spawning.store(false);
+            ctx_ref.join_prompt.reset();
+            ctx_ref.pending_restore_host.store(true);
+            sync_atomics(ctx_ref);
+            return;
+        }
+
+        wchar_t dll_path[MAX_PATH]{};
+        if (GetModuleFileNameW(h_self, dll_path, MAX_PATH) == 0) {
+            logging::write(logging::Level::error, logging::Channel::runtime,
+                "[Splitscreen] spawn_p2: Failed to get ReSkate.dll path");
+            loader_gate.resume();
+            TerminateProcess(pi.hProcess, 0);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            auto& ctx_ref = ctx();
+            std::lock_guard ctx_lock(ctx_ref.mutex);
+            ctx_ref.is_spawning.store(false);
+            ctx_ref.join_prompt.reset();
+            ctx_ref.pending_restore_host.store(true);
+            sync_atomics(ctx_ref);
+            return;
+        }
+
+        const auto byte_count = (wcslen(dll_path) + 1) * sizeof(wchar_t);
+        void* remote_path = VirtualAllocEx(pi.hProcess, nullptr, byte_count, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!remote_path || !WriteProcessMemory(pi.hProcess, remote_path, dll_path, byte_count, nullptr)) {
+            logging::write(logging::Level::error, logging::Channel::runtime,
+                "[Splitscreen] spawn_p2: Failed to allocate/write DLL path in remote process");
+            if (remote_path) VirtualFreeEx(pi.hProcess, remote_path, 0, MEM_RELEASE);
+            loader_gate.resume();
+            TerminateProcess(pi.hProcess, 0);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            auto& ctx_ref = ctx();
+            std::lock_guard ctx_lock(ctx_ref.mutex);
+            ctx_ref.is_spawning.store(false);
+            ctx_ref.join_prompt.reset();
+            ctx_ref.pending_restore_host.store(true);
+            sync_atomics(ctx_ref);
+            return;
+        }
+
+        std::string hook_note;
+        const auto loader = launcher::validated_remote_load_library(pi.hProcess, &hook_note);
+        if (!hook_note.empty()) {
+            logging::log(logging::Level::warning, logging::Channel::runtime,
+                "[Splitscreen] spawn_p2: {}", hook_note);
+        }
+
+        HANDLE h_loader_thread = CreateRemoteThread(pi.hProcess, nullptr, 0,
+            reinterpret_cast<LPTHREAD_START_ROUTINE>(loader), remote_path, 0, nullptr);
+        if (!h_loader_thread) {
+            logging::write(logging::Level::error, logging::Channel::runtime,
+                "[Splitscreen] spawn_p2: CreateRemoteThread for LoadLibraryW failed");
+            VirtualFreeEx(pi.hProcess, remote_path, 0, MEM_RELEASE);
+            loader_gate.resume();
+            TerminateProcess(pi.hProcess, 0);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            auto& ctx_ref = ctx();
+            std::lock_guard ctx_lock(ctx_ref.mutex);
+            ctx_ref.is_spawning.store(false);
+            ctx_ref.join_prompt.reset();
+            ctx_ref.pending_restore_host.store(true);
+            sync_atomics(ctx_ref);
+            return;
+        }
+
+        WaitForSingleObject(h_loader_thread, 15000);
+        CloseHandle(h_loader_thread);
+        VirtualFreeEx(pi.hProcess, remote_path, 0, MEM_RELEASE);
+
+        // Locate remote ReSkate.dll base
+        std::uintptr_t remote_dll_base = 0;
+        std::vector<HMODULE> modules(512);
+        DWORD needed = 0;
+        for (int attempt = 0; attempt < 8 && !remote_dll_base; ++attempt) {
+            if (EnumProcessModulesEx(pi.hProcess, modules.data(), static_cast<DWORD>(modules.size() * sizeof(HMODULE)), &needed, LIST_MODULES_DEFAULT)) {
+                modules.resize(needed / sizeof(HMODULE));
+                wchar_t mod_name[MAX_PATH]{};
+                for (auto mod : modules) {
+                    if (GetModuleFileNameExW(pi.hProcess, mod, mod_name, MAX_PATH)) {
+                        if (_wcsicmp(mod_name, dll_path) == 0) {
+                            remote_dll_base = reinterpret_cast<std::uintptr_t>(mod);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!remote_dll_base) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+
+        // Call DingoSDKDebugInitialize in child process
+        if (remote_dll_base) {
+            auto local_init_proc = reinterpret_cast<std::uintptr_t>(GetProcAddress(h_self, "DingoSDKDebugInitialize"));
+            if (local_init_proc) {
+                auto init_rva = local_init_proc - reinterpret_cast<std::uintptr_t>(h_self);
+                auto remote_init_addr = remote_dll_base + init_rva;
+                HANDLE h_init_thread = CreateRemoteThread(pi.hProcess, nullptr, 0,
+                    reinterpret_cast<LPTHREAD_START_ROUTINE>(remote_init_addr), nullptr, 0, nullptr);
+                if (h_init_thread) {
+                    WaitForSingleObject(h_init_thread, 15000);
+                    CloseHandle(h_init_thread);
+                    logging::write(logging::Level::info, logging::Channel::runtime,
+                        "[Splitscreen] spawn_p2: Successfully initialized ReSkate.dll in secondary instance");
+                }
+            }
+        }
+
+        loader_gate.resume();
+
+        {
+            auto& ctx_ref = ctx();
+            std::lock_guard ctx_lock(ctx_ref.mutex);
+            ctx_ref.child_process = pi.hProcess;
+            ctx_ref.child_thread = pi.hThread;
+            ctx_ref.child_pid = pi.dwProcessId;
+            sync_atomics(ctx_ref);
+        }
+
+        logging::log(logging::Level::info, logging::Channel::runtime,
+            "[Splitscreen] spawn_p2: Secondary instance running (PID {}). Waiting for window...", pi.dwProcessId);
+
+        // Wait up to 30 seconds for secondary instance window to appear and tile it
+        HWND child_wnd = nullptr;
+        for (int i = 0; i < 300 && !child_wnd; ++i) {
+            DWORD exit_code = 0;
+            if (GetExitCodeProcess(pi.hProcess, &exit_code) && exit_code != STILL_ACTIVE) {
+                logging::log(logging::Level::error, logging::Channel::runtime,
+                    "[Splitscreen] spawn_p2: Secondary instance terminated prematurely with code {:#x} after {} ms",
+                    exit_code, (i + 1) * 100);
+                break;
+            }
+            if (verbose && (i % 20 == 0)) {
+                logging::log(logging::Level::info, logging::Channel::runtime,
+                    "[Splitscreen] [Verbose] spawn_p2: Polling for window (attempt {}/300, PID {} still running)...",
+                    i + 1, pi.dwProcessId);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            child_wnd = find_child_process_window(pi.dwProcessId);
+        }
+
+        {
+            auto& ctx_ref = ctx();
+            std::lock_guard ctx_lock(ctx_ref.mutex);
+            ctx_ref.is_spawning.store(false);
+            if (child_wnd) {
+                ctx_ref.pending_tile_windows.store(true);
+                logging::write(logging::Level::info, logging::Channel::runtime,
+                    "[Splitscreen] spawn_p2: Secondary instance window tiled successfully");
+            } else {
+                logging::write(logging::Level::warning, logging::Channel::runtime,
+                    "[Splitscreen] spawn_p2: Failed to acquire secondary window or child exited; restoring host window");
+                ctx_ref.join_prompt.reset();
+                ctx_ref.pending_restore_host.store(true);
+                if (pi.hProcess) CloseHandle(pi.hProcess);
+                if (pi.hThread) CloseHandle(pi.hThread);
+                ctx_ref.child_process = nullptr;
+                ctx_ref.child_thread = nullptr;
+                ctx_ref.child_pid = 0;
+            }
+            sync_atomics(ctx_ref);
+        }
+    }).detach();
+}
+
+void despawn_p2() noexcept {
+    auto& c = ctx();
+    HANDLE proc_to_close = nullptr;
+    HANDLE thread_to_close = nullptr;
+    DWORD pid_to_close = 0;
+    {
+        std::lock_guard lock(c.mutex);
+        c.is_spawning.store(false);
+        c.join_prompt.reset();
+        c.windows_tiled = false;
+        restore_graphics_overrides(c);
+        if (c.child_process) {
+            proc_to_close = c.child_process;
+            thread_to_close = c.child_thread;
+            pid_to_close = c.child_pid;
+            c.child_process = nullptr;
+            c.child_thread = nullptr;
+            c.child_pid = 0;
+            c.child_window = nullptr;
+        }
+        sync_atomics(c);
+    }
+
+    destroy_backdrop_window(c);
+    destroy_loading_banner(c);
+    restore_host_window(c);
+    restore_cpu();
+
+    if (proc_to_close) {
+        logging::log(logging::Level::info, logging::Channel::runtime,
+            "[Splitscreen] despawn_p2: Terminating child process (PID {})", pid_to_close);
+
+        const HWND guest_hwnd = find_child_process_window(pid_to_close);
+        if (guest_hwnd) {
+            PostMessageW(guest_hwnd, WM_CLOSE, 0, 0);
+        }
+
+        if (WaitForSingleObject(proc_to_close, 2000) != WAIT_OBJECT_0) {
+            TerminateProcess(proc_to_close, 0);
+        }
+
+        CloseHandle(proc_to_close);
+        if (thread_to_close) CloseHandle(thread_to_close);
+    }
+}
+
+void teleport_p2_to_p1() noexcept {
+    auto& c = ctx();
+    std::lock_guard lock(c.mutex);
+    logging::write(logging::Level::info, logging::Channel::runtime,
+        "[Splitscreen] teleport_p2_to_p1 requested");
+}
+
+} // namespace dingosdk::splitscreen
