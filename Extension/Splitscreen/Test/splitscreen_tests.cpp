@@ -289,6 +289,31 @@ static void test_splitscreen_ipc_state() {
     CHECK(ipc.hdr_enabled == true);
 }
 
+static void test_is_expected_game_executable() {
+    CHECK(is_expected_game_executable(L"Skate.exe"));
+    CHECK(is_expected_game_executable(L"skate.exe"));
+    CHECK(is_expected_game_executable(L"SKATE.EXE"));
+    CHECK(is_expected_game_executable(L"C:\\Games\\Skate\\Skate.exe"));
+    CHECK(is_expected_game_executable(L"D:/Games/SteamLibrary/steamapps/common/Skate/skate.exe"));
+
+    // Long path (> 260 chars) ending with Skate.exe
+    std::wstring long_path = L"C:\\";
+    for (int i = 0; i < 30; ++i) {
+        long_path += L"VeryLongDirectoryName\\";
+    }
+    long_path += L"Skate.exe";
+    CHECK(long_path.size() > 300);
+    CHECK(is_expected_game_executable(long_path));
+
+    // Non-game executables (launchers, wrappers, debuggers)
+    CHECK(!is_expected_game_executable(L""));
+    CHECK(!is_expected_game_executable(L"ReSkateLauncher.exe"));
+    CHECK(!is_expected_game_executable(L"C:\\Games\\Skate\\ReSkateLauncher.exe"));
+    CHECK(!is_expected_game_executable(L"C:\\Games\\Skate\\wrapper.exe"));
+    CHECK(!is_expected_game_executable(L"C:\\Games\\Skate\\Skate.dll"));
+    CHECK(!is_expected_game_executable(L"NotSkate.exe"));
+}
+
 int main() {
     test_horizontal_split();
     test_horizontal_split_preserve_16_9();
@@ -303,6 +328,7 @@ int main() {
     test_two_step_join_prompt();
     test_graphics_presets();
     test_splitscreen_ipc_state();
+    test_is_expected_game_executable();
     std::cout << "All splitscreen unit tests passed!\n";
     return 0;
 }

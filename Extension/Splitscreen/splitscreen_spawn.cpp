@@ -48,6 +48,23 @@ HANDLE create_child_job_object() noexcept {
     return job;
 }
 
+// Dynamically sized module path resolver to safely handle long paths (> MAX_PATH)
+static std::wstring get_module_path(HMODULE module) {
+    DWORD size = 1024;
+    std::wstring path;
+    for (;;) {
+        path.resize(size);
+        const DWORD len = GetModuleFileNameW(module, path.data(), size);
+        if (len == 0) return {};
+        if (len < size) {
+            path.resize(len);
+            return path;
+        }
+        if (size >= 65536) return {};
+        size *= 2;
+    }
+}
+
 // Read PEB ImageBaseAddress from remote 64-bit process
 std::uintptr_t get_remote_image_base(HANDLE process) noexcept {
     using PFN_NtQueryInformationProcess = NTSTATUS(NTAPI*)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
@@ -299,9 +316,9 @@ void spawn_p2() noexcept {
         c.is_spawning.store(true);
         sync_atomics(c);
 
-        // Resolve current executable path (Skate.exe)
-        std::array<wchar_t, MAX_PATH> exe_path{};
-        if (GetModuleFileNameW(nullptr, exe_path.data(), static_cast<DWORD>(exe_path.size())) == 0) {
+        // Resolve current executable path (Skate.exe) with dynamic buffer
+        exe_path_str = get_module_path(nullptr);
+        if (exe_path_str.empty()) {
             logging::write(logging::Level::error, logging::Channel::runtime,
                 "[Splitscreen] spawn_p2: Failed to determine executable path");
             c.is_spawning.store(false);
@@ -309,7 +326,16 @@ void spawn_p2() noexcept {
             sync_atomics(c);
             return;
         }
-        exe_path_str = exe_path.data();
+
+        // Verify resolved executable is Skate.exe to prevent spawning wrappers or launchers
+        if (!is_expected_game_executable(exe_path_str)) {
+            logging::log(logging::Level::error, logging::Channel::runtime,
+                "[Splitscreen] spawn_p2: Executable '{}' is not Skate.exe, aborting spawn", path_utf8(exe_path_str));
+            c.is_spawning.store(false);
+            c.pending_restore_host.store(true);
+            sync_atomics(c);
+            return;
+        }
 
         const auto lay_str = layout_name(c.layout);
         wide_layout = std::wstring(lay_str.begin(), lay_str.end());
@@ -378,9 +404,9 @@ void spawn_p2() noexcept {
             cmd_args += L" -splitscreen-fps 1";
         }
         if (hdr_enabled) {
-            cmd_args += L" -splitscreen-hdr 1 -RenderDevice.HdrEnable 1 -Render.HdrEnable 1";
+            cmd_args += L" -splitscreen-hdr 1";
         } else {
-            cmd_args += L" -splitscreen-hdr 0 -RenderDevice.HdrEnable 0 -Render.HdrEnable 0";
+            cmd_args += L" -splitscreen-hdr 0";
         }
         if (verbose) {
             cmd_args += L" -splitscreen-verbose";
@@ -398,7 +424,7 @@ void spawn_p2() noexcept {
         PROCESS_INFORMATION pi{};
 
         const BOOL created = CreateProcessW(
-            nullptr,
+            exe_path_str.c_str(),
             cmd_buffer.data(),
             nullptr,
             nullptr,
@@ -481,8 +507,8 @@ void spawn_p2() noexcept {
             return;
         }
 
-        wchar_t dll_path[MAX_PATH]{};
-        if (GetModuleFileNameW(h_self, dll_path, MAX_PATH) == 0) {
+        const auto dll_path_str = get_module_path(h_self);
+        if (dll_path_str.empty()) {
             logging::write(logging::Level::error, logging::Channel::runtime,
                 "[Splitscreen] spawn_p2: Failed to get ReSkate.dll path");
             loader_gate.resume();
@@ -498,9 +524,9 @@ void spawn_p2() noexcept {
             return;
         }
 
-        const auto byte_count = (wcslen(dll_path) + 1) * sizeof(wchar_t);
+        const auto byte_count = (dll_path_str.size() + 1) * sizeof(wchar_t);
         void* remote_path = VirtualAllocEx(pi.hProcess, nullptr, byte_count, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (!remote_path || !WriteProcessMemory(pi.hProcess, remote_path, dll_path, byte_count, nullptr)) {
+        if (!remote_path || !WriteProcessMemory(pi.hProcess, remote_path, dll_path_str.c_str(), byte_count, nullptr)) {
             logging::write(logging::Level::error, logging::Channel::runtime,
                 "[Splitscreen] spawn_p2: Failed to allocate/write DLL path in remote process");
             if (remote_path) VirtualFreeEx(pi.hProcess, remote_path, 0, MEM_RELEASE);
@@ -554,10 +580,11 @@ void spawn_p2() noexcept {
         for (int attempt = 0; attempt < 8 && !remote_dll_base; ++attempt) {
             if (EnumProcessModulesEx(pi.hProcess, modules.data(), static_cast<DWORD>(modules.size() * sizeof(HMODULE)), &needed, LIST_MODULES_DEFAULT)) {
                 modules.resize(needed / sizeof(HMODULE));
-                wchar_t mod_name[MAX_PATH]{};
+                std::vector<wchar_t> mod_name(32768);
                 for (auto mod : modules) {
-                    if (GetModuleFileNameExW(pi.hProcess, mod, mod_name, MAX_PATH)) {
-                        if (_wcsicmp(mod_name, dll_path) == 0) {
+                    const auto mod_len = GetModuleFileNameExW(pi.hProcess, mod, mod_name.data(), static_cast<DWORD>(mod_name.size()));
+                    if (mod_len > 0 && mod_len < mod_name.size()) {
+                        if (_wcsicmp(mod_name.data(), dll_path_str.c_str()) == 0) {
                             remote_dll_base = reinterpret_cast<std::uintptr_t>(mod);
                             break;
                         }

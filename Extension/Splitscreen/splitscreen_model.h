@@ -2,6 +2,9 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cwchar>
+#include <cwctype>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -357,5 +360,22 @@ private:
     std::uint64_t arm_time_ms_{0};
     std::array<bool, 4> slot_start_down_{false, false, false, false};
 };
+
+// Verifies that the resolved executable filename matches Skate.exe
+inline bool is_expected_game_executable(std::wstring_view exe_path) noexcept {
+    if (exe_path.empty()) return false;
+    const auto last_slash = exe_path.find_last_of(L"\\/");
+    const auto filename = (last_slash == std::wstring_view::npos) ? exe_path : exe_path.substr(last_slash + 1);
+#ifdef _WIN32
+    return _wcsicmp(std::wstring(filename).c_str(), L"Skate.exe") == 0;
+#else
+    if (filename.size() != 9) return false;
+    constexpr wchar_t expected[] = L"skate.exe";
+    for (std::size_t i = 0; i < 9; ++i) {
+        if (std::towlower(filename[i]) != expected[i]) return false;
+    }
+    return true;
+#endif
+}
 
 } // namespace dingosdk::splitscreen
