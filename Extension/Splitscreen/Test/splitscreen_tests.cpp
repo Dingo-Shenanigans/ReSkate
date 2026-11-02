@@ -1,4 +1,6 @@
 #include "Extension/Splitscreen/splitscreen_model.h"
+#include "Engine/Core/Log/types.h"
+#include "Launcher/game_settings.h"
 #include <cstdlib>
 #include <iostream>
 
@@ -265,6 +267,25 @@ static void test_graphics_presets() {
     CHECK(next_graphics_preset("Performance", custom) == "Quality");
     CHECK(next_graphics_preset("Quality", custom) == "Ultra Quality");
     CHECK(next_graphics_preset("Ultra Quality", custom) == "Performance");
+
+    // Level conversion & tier options application
+    CHECK(preset_to_level("Low") == 0);
+    CHECK(preset_to_level("low") == 0);
+    CHECK(preset_to_level("Minimum") == 0);
+    CHECK(preset_to_level("Medium") == 1);
+    CHECK(preset_to_level("High") == 2);
+    CHECK(preset_to_level("Ultra") == 3);
+
+    const std::string sample = "Post Process;post_process_ultra|Ambient Occlusion;ambient_occlusion_gtao_full|Texture Quality;texture_quality_ultra|Global Graphics Quality;Custom";
+    const std::string low_applied = dingosdk::launcher_game_settings::preset_options(sample, 0);
+    CHECK(low_applied.find("Global Graphics Quality;global_graphics_quality_low") != std::string::npos);
+    CHECK(low_applied.find("Texture Quality;texture_quality_low") != std::string::npos);
+    CHECK(low_applied.find("Post Process;post_process_low") != std::string::npos);
+    CHECK(low_applied.find("Ambient Occlusion;ambient_occlusion_off") != std::string::npos);
+
+    const std::string ultra_applied = dingosdk::launcher_game_settings::preset_options(low_applied, 3);
+    CHECK(ultra_applied.find("Global Graphics Quality;global_graphics_quality_ultra") != std::string::npos);
+    CHECK(ultra_applied.find("Texture Quality;texture_quality_ultra") != std::string::npos);
 }
 
 static void test_splitscreen_ipc_state() {
@@ -398,6 +419,32 @@ static void test_parse_environment_block() {
     CHECK(it->first == L"PATH");
 }
 
+static void test_splitscreen_profile_container() {
+    SplitscreenIPCState ipc{};
+    CHECK(!ipc.splitscreen_profile_active);
+    ipc.splitscreen_profile_active = true;
+    CHECK(ipc.splitscreen_profile_active);
+
+    // Verify launcher_game_settings::load on a standalone container path
+    std::filesystem::path temp_dir = std::filesystem::temp_directory_path() / "reskate_test_container";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+
+    // Empty container
+    auto loaded_empty = dingosdk::launcher_game_settings::load(temp_dir);
+    CHECK(loaded_empty.folders.empty());
+
+    std::filesystem::remove_all(temp_dir, ec);
+}
+
+static void test_engine_logging_channel() {
+    using namespace dingosdk::logging;
+    CHECK(name(Channel::engine) == "Engine");
+    CHECK(default_context(Channel::engine) == Context::engine);
+    CHECK(name(Context::engine) == "Native(E)");
+}
+
 int main() {
     test_horizontal_split();
     test_horizontal_split_preserve_16_9();
@@ -414,6 +461,8 @@ int main() {
     test_splitscreen_ipc_state();
     test_is_expected_game_executable();
     test_parse_environment_block();
+    test_splitscreen_profile_container();
+    test_engine_logging_channel();
     std::cout << "All splitscreen unit tests passed!\n";
     return 0;
 }

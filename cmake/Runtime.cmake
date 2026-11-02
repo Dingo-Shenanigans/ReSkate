@@ -216,6 +216,7 @@ add_library(dingosdk_runtime SHARED
     Extension/Splitscreen/splitscreen_input.cpp
     Extension/Splitscreen/splitscreen_spawn.cpp
     Extension/Splitscreen/splitscreen_service.cpp
+    Launcher/game_settings.cpp
     Extension/Skater/physics_tuning.cpp
     Extension/Multiplayer/Remote/remote_collision.cpp
     Extension/Skater/physics_tuning_model.cpp
@@ -301,7 +302,8 @@ add_library(dingosdk_runtime SHARED
     Extension/Boot/eadp_errors_arena.cpp
     Extension/Boot/descriptor_heap_size.cpp
     Extension/Rendering/frame_generation_retain.cpp
-    Extension/Boot/game_fatal_dump.cpp)
+    Extension/Boot/game_fatal_dump.cpp
+    Extension/Boot/native_debug_output.cpp)
 
 # The research tools that are whole files (cmake/ProjectOptions.cmake, DINGOSDK_DEV_TOOLS): `ui dump`
 # and `capture depth`. The rest are guarded where they are.

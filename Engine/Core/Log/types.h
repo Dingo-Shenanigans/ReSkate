@@ -19,13 +19,13 @@ inline constexpr std::string_view name(Context context) noexcept {
 enum class Channel {
     runtime, level, player, skater, flow, command, launcher, hooks, graphics, input,
     ui, profile, progression, customization, world, objects, settings, music, news,
-    assets, network, diagnostics, park, subworld, plugins, count
+    assets, network, diagnostics, park, subworld, plugins, engine, count
 };
 inline constexpr std::size_t channel_count = static_cast<std::size_t>(Channel::count);
 inline constexpr std::array<std::string_view, channel_count> channel_names{
     "Runtime", "Level", "Player", "Skater", "Flow", "Console", "Launcher", "Hooks",
     "Graphics", "Input", "UI", "Profile", "Progression", "Customization", "World",
-    "Objects", "Settings", "Music", "News", "Assets", "Network", "Diagnostics", "Park", "Subworld", "Plugins"};
+    "Objects", "Settings", "Music", "News", "Assets", "Network", "Diagnostics", "Park", "Subworld", "Plugins", "Engine"};
 // Defaults for existing subsystem callsites; hooks with a different native owner
 // must pass their context explicitly instead of deriving it from message text.
 inline constexpr Context default_context(Channel channel) noexcept {
@@ -36,7 +36,7 @@ inline constexpr Context default_context(Channel channel) noexcept {
     case Channel::ui: case Channel::flow: case Channel::news: return Context::ui;
     case Channel::graphics: return Context::material;
     case Channel::world: case Channel::objects: case Channel::network:
-    case Channel::park: case Channel::subworld: return Context::engine;
+    case Channel::park: case Channel::subworld: case Channel::engine: return Context::engine;
     case Channel::assets: return Context::filesystem;
     case Channel::music: return Context::audio;
     default: return Context::sdk;
