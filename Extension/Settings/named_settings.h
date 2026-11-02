@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#include <utility>
+#include <vector>
 namespace dingosdk {
 // Initialize before installing the client update hook. All other functions
 // are owned by that verified game thread; Present receives copied models.
@@ -24,4 +26,6 @@ std::string restore_named_settings();
 // Every engine setting name known so far: listed from the engine's settings
 // registry this session or remembered from earlier ones. Any thread.
 std::vector<std::string> named_setting_names();
+// Settings whose names contain "log", "trace", "debug", or "print", and their values if available.
+std::vector<std::pair<std::string, std::string>> logging_named_settings();
 } // namespace dingosdk

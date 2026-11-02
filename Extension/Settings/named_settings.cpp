@@ -601,6 +601,39 @@ std::vector<std::string> named_setting_names() {
     std::lock_guard lock(n.mutex);
     return n.list;
 }
+std::vector<std::pair<std::string, std::string>> logging_named_settings() {
+    std::vector<std::pair<std::string, std::string>> result;
+    const auto &models = named_settings_model();
+    if (!models.empty()) {
+        for (const auto &m : models) {
+            std::string lower = m.name;
+            std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            if (lower.find("log") != std::string::npos ||
+                lower.find("trace") != std::string::npos ||
+                lower.find("debug") != std::string::npos ||
+                lower.find("print") != std::string::npos) {
+                result.emplace_back(m.name, m.value);
+            }
+        }
+    } else {
+        const auto names = named_setting_names();
+        for (const auto &name : names) {
+            std::string lower = name;
+            std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            if (lower.find("log") != std::string::npos ||
+                lower.find("trace") != std::string::npos ||
+                lower.find("debug") != std::string::npos ||
+                lower.find("print") != std::string::npos) {
+                result.emplace_back(name, std::string{});
+            }
+        }
+    }
+    return result;
+}
 bool initialize_named_settings(std::uintptr_t base) {
     auto &r = runtime();
     r = {};

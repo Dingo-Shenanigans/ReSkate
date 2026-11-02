@@ -4,6 +4,7 @@
 #include "Extension/Profile/local_profile_runtime.h"
 #include "Extension/Rendering/replay_export.h"
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <format>
 namespace dingosdk::console {
@@ -159,6 +160,7 @@ void register_settings_commands(Commands &registry) {
         profile_runtime::set_local_park_editor_layout(rail ? park_editor_layout_rail : park_editor_layout_hotbar);
         out(rail ? "The park editor has a rail of tools down the left." : "The park editor has a hotbar along the bottom.");
     };
+
     editor_layout.reset = [](const Model &, const Output &out) {
         profile_runtime::set_local_park_editor_layout(park_editor_layout_hotbar);
         out("The park editor has a hotbar along the bottom.");
@@ -249,5 +251,56 @@ void register_settings_commands(Commands &registry) {
         out("Replay exports keep the game's own bitrate.");
     };
     registry.add(std::move(quality));
+
+
+    auto enginelog = action("enginelog", "Inspect or toggle internal Frostbite engine logging settings (usage: enginelog [dump|1|0])",
+                            Group::engine, {argument("action", Type::text, true)});
+    enginelog.run = [](const Model &, const Values &args, const Output &out) {
+        std::string mode = "dump";
+        if (!args.empty() && std::holds_alternative<std::string>(args[0])) {
+            mode = std::get<std::string>(args[0]);
+        }
+        if (mode == "dump" || mode == "list") {
+            const auto settings = logging_named_settings();
+            out(std::format("Found {} Frostbite logging/trace setting(s):", settings.size()));
+            for (const auto &[k, v] : settings) {
+                out(std::format("  {} = {}", k, v.empty() ? "<unset>" : v));
+            }
+        } else if (mode == "1" || mode == "on" || mode == "enable") {
+            const auto settings = logging_named_settings();
+            int count = 0;
+            for (const auto &[k, _] : settings) {
+                std::string lower = k;
+                std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+                if (lower.ends_with(".enable") || lower.ends_with(".enabled") || lower.ends_with(".trace") ||
+                    lower.ends_with(".debug") || lower.ends_with(".log") || lower.ends_with(".active")) {
+                    request_named_setting(k, "1", false);
+                    ++count;
+                }
+            }
+            out(std::format("Unmuted {} Frostbite logging setting(s).", count));
+        } else if (mode == "0" || mode == "off" || mode == "reset") {
+            const auto settings = logging_named_settings();
+            int count = 0;
+            for (const auto &[k, _] : settings) {
+                std::string lower = k;
+                std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+                if (lower.ends_with(".enable") || lower.ends_with(".enabled") || lower.ends_with(".trace") ||
+                    lower.ends_with(".debug") || lower.ends_with(".log") || lower.ends_with(".active")) {
+                    request_named_setting(k, {}, true);
+                    ++count;
+                }
+            }
+            out(std::format("Restored {} Frostbite logging setting(s).", count));
+        } else {
+            out("Usage: enginelog [dump|1|0]");
+        }
+    };
+    registry.add(std::move(enginelog));
+
 }
 } // namespace dingosdk::console
