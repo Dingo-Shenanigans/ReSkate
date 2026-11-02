@@ -1,11 +1,14 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <cwchar>
 #include <cwctype>
+#include <map>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace dingosdk::splitscreen {
@@ -376,6 +379,70 @@ inline bool is_expected_game_executable(std::wstring_view exe_path) noexcept {
     }
     return true;
 #endif
+}
+
+// Case-insensitive comparator for environment variable keys
+struct CaseInsensitiveWStringCompare {
+    bool operator()(const std::wstring& a, const std::wstring& b) const noexcept {
+#ifdef _WIN32
+        return _wcsicmp(a.c_str(), b.c_str()) < 0;
+#else
+        return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(),
+            [](wchar_t c1, wchar_t c2) {
+                return std::towlower(c1) < std::towlower(c2);
+            });
+#endif
+    }
+};
+
+// Parses a single environment variable string entry (e.g. "FOO=BAR" or "=C:=C:\dir").
+// Preserves hidden per-drive directory variables (=C:) but rejects per-process exit codes (=ExitCode).
+inline bool parse_environment_entry(
+    std::wstring_view entry,
+    std::wstring& key,
+    std::wstring& value) noexcept
+{
+    if (entry.empty()) return false;
+    if (entry[0] == L'=') {
+        const auto eq = entry.find(L'=', 1);
+        if (eq == std::wstring_view::npos) return false;
+        auto k = std::wstring(entry.substr(0, eq));
+#ifdef _WIN32
+        if (_wcsicmp(k.c_str(), L"=ExitCode") == 0 || _wcsicmp(k.c_str(), L"=ExitCodeAscii") == 0) {
+            return false;
+        }
+#else
+        std::wstring lower_k = k;
+        for (auto& ch : lower_k) ch = static_cast<wchar_t>(std::towlower(ch));
+        if (lower_k == L"=exitcode" || lower_k == L"=exitcodeascii") {
+            return false;
+        }
+#endif
+        key = std::move(k);
+        value = std::wstring(entry.substr(eq + 1));
+        return true;
+    }
+    const auto eq = entry.find(L'=');
+    if (eq == std::wstring_view::npos || eq == 0) return false;
+    key = std::wstring(entry.substr(0, eq));
+    value = std::wstring(entry.substr(eq + 1));
+    return true;
+}
+
+// Parses a double-NUL-terminated environment block into a case-insensitively sorted map
+inline std::map<std::wstring, std::wstring, CaseInsensitiveWStringCompare> parse_environment_block(const wchar_t* env_strings) {
+    std::map<std::wstring, std::wstring, CaseInsensitiveWStringCompare> env_map;
+    if (!env_strings) return env_map;
+    const wchar_t* cur = env_strings;
+    while (*cur) {
+        std::wstring_view entry(cur);
+        cur += entry.size() + 1;
+        std::wstring k, v;
+        if (parse_environment_entry(entry, k, v)) {
+            env_map[std::move(k)] = std::move(v);
+        }
+    }
+    return env_map;
 }
 
 } // namespace dingosdk::splitscreen

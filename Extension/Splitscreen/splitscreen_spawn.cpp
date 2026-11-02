@@ -231,16 +231,7 @@ static std::vector<wchar_t> create_guest_environment_block(std::uint32_t width, 
     LPWCH env_strings = GetEnvironmentStringsW();
     if (!env_strings) return {};
 
-    std::map<std::wstring, std::wstring> env_map;
-    const wchar_t* cur = env_strings;
-    while (*cur) {
-        std::wstring entry(cur);
-        cur += entry.size() + 1;
-        const auto eq = entry.find(L'=');
-        if (eq != std::wstring::npos && eq > 0) {
-            env_map[entry.substr(0, eq)] = entry.substr(eq + 1);
-        }
-    }
+    auto env_map = parse_environment_block(env_strings);
     FreeEnvironmentStringsW(env_strings);
 
     env_map[L"RESKATE_SPLITSCREEN_GUEST"] = L"1";

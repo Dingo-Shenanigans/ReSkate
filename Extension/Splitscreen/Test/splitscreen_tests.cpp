@@ -314,6 +314,90 @@ static void test_is_expected_game_executable() {
     CHECK(!is_expected_game_executable(L"NotSkate.exe"));
 }
 
+static void test_parse_environment_block() {
+    std::wstring key, val;
+
+    // Normal entry
+    CHECK(parse_environment_entry(L"NORMAL_VAR=hello_world", key, val));
+    CHECK(key == L"NORMAL_VAR");
+    CHECK(val == L"hello_world");
+
+    // Per-drive working directory entry (=C:=C:\Games\Skate)
+    CHECK(parse_environment_entry(L"=C:=C:\\Games\\Skate", key, val));
+    CHECK(key == L"=C:");
+    CHECK(val == L"C:\\Games\\Skate");
+
+    // Hidden drive root (=::=::\)
+    CHECK(parse_environment_entry(L"=::=::\\", key, val));
+    CHECK(key == L"=::");
+    CHECK(val == L"::\\");
+
+    // Empty value
+    CHECK(parse_environment_entry(L"EMPTY_VAL=", key, val));
+    CHECK(key == L"EMPTY_VAL");
+    CHECK(val == L"");
+
+    // Empty value on drive variable (=D:=)
+    CHECK(parse_environment_entry(L"=D:=", key, val));
+    CHECK(key == L"=D:");
+    CHECK(val == L"");
+
+    // No equals at all (malformed entry)
+    CHECK(!parse_environment_entry(L"NOEQUALS", key, val));
+
+    // Starts with = but no second = (malformed drive entry)
+    CHECK(!parse_environment_entry(L"=MALFORMED", key, val));
+
+    // Completely empty entry
+    CHECK(!parse_environment_entry(L"", key, val));
+
+    // Per-process exit code entries (must be skipped)
+    CHECK(!parse_environment_entry(L"=ExitCode=00000000", key, val));
+    CHECK(!parse_environment_entry(L"=exitcode=0", key, val));
+    CHECK(!parse_environment_entry(L"=ExitCodeAscii=0", key, val));
+    CHECK(!parse_environment_entry(L"=EXITCODEASCII=00", key, val));
+
+    // Double-NUL terminated sample block
+    // Entries: PATH=C:\bin, =C:=C:\dir, EMPTY=, NOEQUALS, =ExitCode=0
+    std::vector<wchar_t> block;
+    auto append_entry = [&](const std::wstring& s) {
+        block.insert(block.end(), s.begin(), s.end());
+        block.push_back(L'\0');
+    };
+    append_entry(L"PATH=C:\\bin");
+    append_entry(L"=C:=C:\\dir");
+    append_entry(L"EMPTY=");
+    append_entry(L"NOEQUALS");
+    append_entry(L"=ExitCode=0");
+    block.push_back(L'\0'); // Double-NUL terminator
+
+    auto env_map = parse_environment_block(block.data());
+    CHECK(env_map.size() == 3);
+    CHECK(env_map.contains(L"=C:"));
+    CHECK(env_map.at(L"=C:") == L"C:\\dir");
+    CHECK(env_map.contains(L"PATH"));
+    CHECK(env_map.at(L"PATH") == L"C:\\bin");
+    CHECK(env_map.contains(L"EMPTY"));
+    CHECK(env_map.at(L"EMPTY") == L"");
+    CHECK(!env_map.contains(L"NOEQUALS"));
+    CHECK(!env_map.contains(L"=ExitCode"));
+
+    // Case-insensitive lookup and override
+    CHECK(env_map.contains(L"path"));
+    CHECK(env_map.at(L"path") == L"C:\\bin");
+    env_map[L"path"] = L"C:\\new_bin";
+    CHECK(env_map.size() == 3);
+    CHECK(env_map.at(L"PATH") == L"C:\\new_bin");
+
+    // Map iteration order must place '=' keys before letters ('=' < 'A')
+    auto it = env_map.begin();
+    CHECK(it->first == L"=C:");
+    ++it;
+    CHECK(it->first == L"EMPTY");
+    ++it;
+    CHECK(it->first == L"PATH");
+}
+
 int main() {
     test_horizontal_split();
     test_horizontal_split_preserve_16_9();
@@ -329,6 +413,7 @@ int main() {
     test_graphics_presets();
     test_splitscreen_ipc_state();
     test_is_expected_game_executable();
+    test_parse_environment_block();
     std::cout << "All splitscreen unit tests passed!\n";
     return 0;
 }
