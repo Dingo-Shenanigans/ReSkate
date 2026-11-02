@@ -9,12 +9,15 @@
 #include "Engine/Game/Multiplayer/session_tools.h"
 #include "Extension/Progression/local_challenge_runtime.h"
 #include "Extension/UI/Overlay/overlay.h"
+#include "Launcher/game_settings.h"
+#include "Extension/Boot/user_data_redirect.h"
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <string>
@@ -268,6 +271,50 @@ static std::vector<wchar_t> create_guest_environment_block(std::uint32_t width, 
 
 } // namespace detail
 
+void prepare_guest_data_container(std::uint32_t slot, bool want_hdr, [[maybe_unused]] std::string_view preset) noexcept {
+    try {
+        std::wstring local_app(32768, L'\0');
+        const auto len = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app.data(), 32768);
+        if (len == 0) return;
+        local_app.resize(len);
+
+        const auto local_dir = std::filesystem::path(local_app);
+        const auto root = local_dir / L"ReSkate" / L"Splitscreen" / (L"GuestProfile_" + std::to_wstring(slot)) / L"Game";
+        std::error_code ec;
+        std::filesystem::create_directories(root / L"Skate" / L"cache", ec);
+        std::filesystem::create_directories(root / L"Skate" / L"CrashDumps", ec);
+        std::filesystem::create_directories(root / L"Skate" / L"data", ec);
+
+        const auto host_data = local_dir / L"ReSkate" / L"Game" / L"Skate" / L"data";
+        const auto guest_data = root / L"Skate" / L"data";
+        for (const auto& fname : {L"savedcpu.score", L"device_signature.txt", L"tier-manager-cache.json"}) {
+            const auto src = host_data / fname;
+            const auto dst = guest_data / fname;
+            if (std::filesystem::exists(src, ec) && !std::filesystem::exists(dst, ec)) {
+                std::filesystem::copy_file(src, dst, std::filesystem::copy_options::skip_existing, ec);
+            }
+        }
+
+        const auto guest_account_dir = guest_data / L"2" / L"skate.T";
+        ensure_splitscreen_profile_container();
+        auto ss_path = splitscreen_profile_container_path();
+        if (ss_path.empty()) {
+            ss_path = singleplayer_profile_container_path();
+        }
+        if (!ss_path.empty() && std::filesystem::exists(ss_path, ec)) {
+            std::filesystem::create_directories(guest_account_dir.parent_path(), ec);
+            std::filesystem::copy(ss_path, guest_account_dir, std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing, ec);
+        }
+
+        auto saved = launcher_game_settings::load(guest_data);
+        if (!saved.folders.empty()) {
+            launcher_game_settings::Values changes;
+            changes["HDR"] = want_hdr;
+            launcher_game_settings::save(saved, changes, "");
+        }
+    } catch (...) {}
+}
+
 void dropout() noexcept {
     if (g_is_guest.load(std::memory_order_relaxed)) {
         logging::log(logging::Level::info, logging::Channel::runtime,
@@ -371,6 +418,7 @@ void spawn_p2() noexcept {
     c.pending_fps_update.store(true, std::memory_order_relaxed);
 
     // Immediately tile Host Window 1 and display loading banner on Viewport 2 OUTSIDE c.mutex!
+    set_splitscreen_profile_active(true);
     partition_cpu(false);
     tile_windows_edge_to_edge(c);
 
@@ -400,7 +448,7 @@ void spawn_p2() noexcept {
             cmd_args += L" -splitscreen-hdr 0";
         }
         if (verbose) {
-            cmd_args += L" -splitscreen-verbose";
+            cmd_args += L" -splitscreen-verbose -log -verbose -debug -stdout";
         }
 
         std::vector<wchar_t> cmd_buffer(cmd_args.begin(), cmd_args.end());
@@ -413,6 +461,8 @@ void spawn_p2() noexcept {
 
         STARTUPINFOW si{sizeof(STARTUPINFOW)};
         PROCESS_INFORMATION pi{};
+
+        prepare_guest_data_container(1, hdr_enabled, path_utf8(wide_preset));
 
         const BOOL created = CreateProcessW(
             exe_path_str.c_str(),

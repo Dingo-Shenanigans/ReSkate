@@ -5,6 +5,7 @@
 #include "Engine/Core/Platform/memory.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/game_fatal_dump.h"
+#include "Engine/Core/Log/logging.h"
 #include "Extension/UI/Overlay/gpu_diagnostics.h"
 
 #include <Windows.h>
@@ -30,7 +31,12 @@ BOOL WINAPI write_dump(HANDLE process, DWORD process_id, HANDLE file, MINIDUMP_T
     if (exception && exception->ExceptionPointers && process_id == GetCurrentProcessId()) {
         // (A GPU that stopped: the next launches record what it was doing.)
         if (const auto* record = exception->ExceptionPointers->ExceptionRecord)
-            overlay::note_gpu_stopped(record->ExceptionCode);
+            {
+                overlay::note_gpu_stopped(record->ExceptionCode);
+                logging::log(logging::Level::critical, logging::Channel::engine,
+                    "Frostbite native fatal exception 0x{:08X} at 0x{:X}",
+                    record->ExceptionCode, reinterpret_cast<std::uintptr_t>(record->ExceptionAddress));
+            }
         crash_report::capture_game_fatal(exception->ThreadId, exception->ExceptionPointers);
     }
     return original_write.load(std::memory_order_acquire)(process, process_id, file, type, exception, streams, callback);

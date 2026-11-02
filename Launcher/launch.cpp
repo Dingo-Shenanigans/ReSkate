@@ -937,6 +937,7 @@ DWORD start_game(const Session& session, const launcher::LaunchOptions& options,
     const auto mod_arguments = launcher::mod_data_arguments(paths.directory, options.game_arguments);
     command += mod_arguments;
     if (!mod_arguments.empty()) logging::write(logging::Level::info, logging::Channel::launcher, L"ModData folder detected; loading ModData/Default");
+    if (options.log_level == "trace" || options.log_level == "debug") command += L" -log -verbose -debug -stdout";
     logging::write(logging::Level::info, logging::Channel::launcher, L"Child command: " + command);
     if (GetEnvironmentVariableW(L"RESKATE_MANGOHUD_HELD", nullptr, 0)) {
         // Held off for the launcher's own window only (relaunch_without_mangohud).
