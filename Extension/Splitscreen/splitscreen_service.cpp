@@ -37,12 +37,26 @@ using namespace detail;
 
 namespace detail {
 
-void apply_guest_strings(std::uintptr_t base) noexcept {
+void apply_guest_strings(std::uintptr_t base, bool ready) noexcept {
     namespace loc = game::build::v20260929::localization;
-    if (!base) return;
+    if (!base || !ready) return;
 
     static bool s_strings_applied = false;
-    if (s_strings_applied) return;
+    static bool s_gave_up = false;
+    static unsigned s_attempts = 0;
+
+    if (s_strings_applied || s_gave_up) return;
+
+    // Retry with backoff every 30 ticks to avoid thrashing game memory during startup
+    auto& c = ctx();
+    if (c.tick_count % 30 != 0) return;
+
+    constexpr unsigned kMaxAttempts = 30;
+    if (++s_attempts > kMaxAttempts) {
+        s_gave_up = true;
+        log_verbose("[Splitscreen] [Verbose] Guest string localization override timed out after {} attempts", kMaxAttempts);
+        return;
+    }
 
     const auto matches = [&](std::uintptr_t rva, const auto& prefix) {
         std::array<unsigned char, 19> code{};
@@ -51,6 +65,8 @@ void apply_guest_strings(std::uintptr_t base) noexcept {
     };
     if (!matches(loc::override_store, loc::override_store_prefix) ||
         !matches(loc::override_set, loc::override_set_prefix)) {
+        s_gave_up = true;
+        log_verbose("[Splitscreen] [Verbose] Localization prefix check failed, skipping guest string overrides");
         return;
     }
 
@@ -59,7 +75,7 @@ void apply_guest_strings(std::uintptr_t base) noexcept {
     std::uintptr_t table = 0;
     if (!memory::peek(base + loc::databases, table) || !table) return;
     std::int32_t last = 0;
-    if (!memory::peek(base + loc::database_last, last)) return;
+    if (!memory::peek(base + loc::database_last, last) || last < 0 || last > 1024) return;
 
     std::uintptr_t database = 0;
     for (std::int32_t i = 0; table && i <= last && i < 64; ++i) {
@@ -110,9 +126,11 @@ void apply_guest_strings(std::uintptr_t base) noexcept {
             ++count;
         }
     }
-    s_strings_applied = true;
-    logging::log(logging::Level::info, logging::Channel::runtime,
-        "[Splitscreen] Applied guest localization: 'Quit Game' -> 'Dropout' ({} string IDs overridden)", count);
+    if (count > 0) {
+        s_strings_applied = true;
+        logging::log(logging::Level::info, logging::Channel::runtime,
+            "[Splitscreen] Applied guest localization: 'Quit Game' -> 'Dropout' ({} string IDs overridden)", count);
+    }
 }
 
 } // namespace detail
@@ -167,6 +185,16 @@ bool init(std::uintptr_t base) noexcept {
         }
         if (c.ipc_file) {
             c.ipc_state = reinterpret_cast<SplitscreenIPCState*>(MapViewOfFile(c.ipc_file, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SplitscreenIPCState)));
+            if (c.ipc_state && c.ipc_state->magic == 0x53504C54) {
+                c.last_ipc_sequence = c.ipc_state->sequence;
+                c.graphics_preset = c.ipc_state->graphics_preset;
+                c.optimize_graphics = c.ipc_state->optimize_graphics;
+                c.hdr_enabled = c.ipc_state->hdr_enabled;
+                c.show_fps = c.ipc_state->show_fps;
+                g_show_fps.store(c.show_fps, std::memory_order_relaxed);
+                c.pending_preset_update.store(true, std::memory_order_relaxed);
+                c.pending_fps_update.store(true, std::memory_order_relaxed);
+            }
         }
     }
 
@@ -214,7 +242,7 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
 
         // Guest process operation
         if (c.is_guest) {
-            apply_guest_strings(base);
+            apply_guest_strings(base, ready);
             const HWND my_wnd = find_current_process_window();
             if (my_wnd) {
                 RECT target_r{};
@@ -275,21 +303,19 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
                 }
             }
             if (c.pending_fps_update.exchange(false)) {
-                (void)change_named_setting("Render.DrawFrameRate", c.show_fps ? "1" : "0", false);
-                (void)change_named_setting("Render.DrawFps", c.show_fps ? "1" : "0", false);
+                (void)change_named_setting("PerfOverlay.DrawFps", c.show_fps ? "1" : "0", false);
             }
         } else {
             // Host process operation:
             if (c.pending_preset_update.exchange(false) || c.preset_apply_pending) {
-                if ((c.child_pid != 0 || c.child_process) && c.optimize_graphics) {
+                if ((c.is_spawning.load() || c.child_pid != 0 || c.child_process) && c.optimize_graphics) {
                     apply_graphics_overrides(c);
                 } else if (c.graphics_overridden) {
                     restore_graphics_overrides(c);
                 }
             }
             if (c.pending_fps_update.exchange(false)) {
-                (void)change_named_setting("Render.DrawFrameRate", c.show_fps ? "1" : "0", false);
-                (void)change_named_setting("Render.DrawFps", c.show_fps ? "1" : "0", false);
+                (void)change_named_setting("PerfOverlay.DrawFps", c.show_fps ? "1" : "0", false);
             }
             if (c.pending_restore_host.exchange(false)) {
                 do_restore_host = true;
@@ -489,6 +515,9 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
 
     if (do_restore_host) {
         auto& c = ctx();
+        c.show_fps = false;
+        g_show_fps.store(false, std::memory_order_relaxed);
+        (void)change_named_setting("PerfOverlay.DrawFps", "0", false);
         restore_cpu();
         destroy_backdrop_window(c);
         destroy_loading_banner(c);
