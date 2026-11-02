@@ -1,31 +1,16 @@
 #include "splitscreen_service.h"
 #include "splitscreen_model.h"
 #include "splitscreen_internal.h"
-#include "Engine/Core/Hooks/hooks.h"
 #include "Engine/Core/Log/logging.h"
-#include "Engine/Core/Platform/launcher_support.h"
 #include "Engine/Core/Platform/memory.h"
 #include "Engine/Core/Platform/path_text.h"
-#include "Engine/Game/Multiplayer/session_tools.h"
-#include "Extension/Progression/local_challenge_runtime.h"
-#include "Extension/UI/Overlay/overlay.h"
-#include "Extension/UI/Overlay/overlay_internal.h"
-#include "Extension/UI/Overlay/input_capture.h"
-#include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/localization.h"
-#include "Engine/Game/Build/20260929/local_native_settings.h"
-#include "Extension/Settings/local_native_settings.h"
 #include "Extension/Settings/named_settings.h"
-#include <fstream>
-#include <map>
-#include <intrin.h>
-
-#pragma intrinsic(_ReturnAddress)
+#include "Extension/UI/Overlay/overlay.h"
+#include "Extension/UI/Overlay/input_capture.h"
 
 #include <Windows.h>
 #include <XInput.h>
-#include <Psapi.h>
-#include <winternl.h>
 
 #ifndef PROCESS_POWER_THROTTLING_CURRENT_VERSION
 typedef struct _PROCESS_POWER_THROTTLING_STATE {
@@ -40,14 +25,11 @@ typedef struct _PROCESS_POWER_THROTTLING_STATE {
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <chrono>
+#include <cmath>
 #include <cstdint>
-#include <filesystem>
-#include <format>
+#include <cstring>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace dingosdk::splitscreen {
