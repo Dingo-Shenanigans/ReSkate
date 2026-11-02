@@ -42,6 +42,8 @@
 #include "Extension/Assets/map_download.h"
 #include "Extension/Boot/offline_boot.h"
 #include "Extension/Boot/offline_local_settings.h"
+#include "Extension/Boot/exit_watch.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 #include "Extension/Skater/skater_physics.h"
 #include "Extension/Skater/xray.h"
 #include "Extension/UI/hud_corner.h"
@@ -124,19 +126,27 @@ extern "C" __declspec(dllexport) BOOL WINAPI DingoSDKDebugInitialize() {
         const auto logging_options = dingosdk::logging::options_from_environment();
         const bool files_ready = dingosdk::logging::initialize(logging_options);
         dingosdk::logging::startup_banner();
+        dingosdk::exit_watch::install_exit_diagnostics();
         if (!files_ready) dingosdk::logging::write(dingosdk::logging::Level::warning,
             dingosdk::logging::Channel::runtime, "File logging is unavailable; console and debugger output remain active.");
         if (!validate_image(r.base))
             return stop_startup(dingosdk::logging::Level::critical, dingosdk::logging::Channel::runtime, "Game image validation failed.");
         // Before anything is merged or opened in the folder: one game in it at a time
+        wchar_t guest_val[16]{};
+        const bool is_splitscreen_guest = (GetEnvironmentVariableW(L"RESKATE_SPLITSCREEN_GUEST", guest_val, 16) > 0 && guest_val[0] == L'1') ||
+                                          (wcsstr(GetCommandLineW(), L"-splitscreen-guest") != nullptr);
+        dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
+            "[Splitscreen] Instance startup role: {}, PID: {}",
+            is_splitscreen_guest ? "Guest" : "Host", GetCurrentProcessId());
         // (game_instance.h). The launcher checks first; this is two started at the same moment.
         {
             std::wstring game(32768, L'\0');
             game.resize(GetModuleFileNameW(nullptr, game.data(), static_cast<DWORD>(game.size())));
-            if (!game.empty() && !dingosdk::game_instance::claim(std::filesystem::path(game).parent_path()))
+            if (!is_splitscreen_guest && !game.empty() && !dingosdk::game_instance::claim(std::filesystem::path(game).parent_path()))
                 return stop_startup(dingosdk::logging::Level::critical, dingosdk::logging::Channel::runtime,
                     "Another Skate is already running from this folder; this one does not start.");
         }
+        dingosdk::splitscreen::init(r.base);
         if (const auto& content = dingosdk::content_cache::catalogs(); content.available) {
             dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::assets,
                 "Game content cache: {} items, {} challenges, {} entitlements.",
@@ -165,18 +175,25 @@ extern "C" __declspec(dllexport) BOOL WINAPI DingoSDKDebugInitialize() {
         // The game shows nothing for several seconds yet; the startup window
         // covers that, and goes by itself once the game's window appears. A
         // startup that fails takes it down on the way out.
-        dingosdk::startup::open();
+        if (!is_splitscreen_guest) {
+            dingosdk::startup::open();
+        }
         struct StartupWindow {
             bool handed_over{};
-            ~StartupWindow() { if (!handed_over) dingosdk::startup::close(); }
+            bool active{false};
+            StartupWindow(bool is_active) : active(is_active) {}
+            ~StartupWindow() { if (active && !handed_over) dingosdk::startup::close(); }
             void hand_over() {
-                handed_over = true;
-                dingosdk::startup::status("Starting Skate\xE2\x80\xA6");
+                if (active) {
+                    handed_over = true;
+                    dingosdk::startup::status("Starting Skate\xE2\x80\xA6");
+                }
             }
-        } startup_window;
+        } startup_window(!is_splitscreen_guest);
         dingosdk::initialize_client_source_spawn(r.base);
         std::string bootstrap_failure;
         if (!dingosdk::runtime::initialize_bootstrap(r.base, bootstrap_failure)) return startup_failed(bootstrap_failure);
+        dingosdk::splitscreen::install_focus_hooks();
 
         // Skate imports its graphics factory from the sibling Streamline
         // interposer. Load that ordinary dependency while the game is still

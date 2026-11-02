@@ -51,6 +51,7 @@
 #include "Engine/Vfs/mod_list.h"
 #include "Engine/Vfs/mod_merge.h"
 #include "Extension/Skater/ai_skaters.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 #include "Extension/World/world_entities.h"
 #include "Extension/World/owned_bodies.h"
 #include "Extension/Skater/client_source_spawn.h"
@@ -1860,6 +1861,10 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
         {
             DINGO_PROFILE_ZONE("tick/AI skaters");
             dingosdk::ai_skaters::tick(r.base,client,multiplayer_ready);
+        }
+        {
+            DINGO_PROFILE_ZONE("tick/splitscreen");
+            dingosdk::splitscreen::tick(r.base, client, multiplayer_ready);
         }
         {
             DINGO_PROFILE_ZONE("tick/world objects");

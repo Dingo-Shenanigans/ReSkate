@@ -113,8 +113,7 @@ The game's native ABI and plain data models, no hooks:
 |---|---|
 | `Abi/` | native strings, data layouts, transforms, callback queue |
 | `Build/` | `supported_build.h` (hashes, Steam depot/manifest pins), `fingerprint.h`, `image_identity`, `addresses.h` |
-| `Build/20260929/` | one header per area with every address, fingerprint and patch for this `Skate.exe` build, as `addr::<area>::<name>` |
-| `Input/` | controller bindings, PlayStation reports, voice input, a plugin's replacement pad output (`pad_output.h`), held gameplay options |
+| `Build/20260929/` | one header per area with every address, fingerprint and patch for this `Skate.exe` build, as `addr::<area>::<name>` |`r`n| `Input/` | controller bindings, PlayStation reports, voice input, a plugin's replacement pad output (`pad_output.h`), held gameplay options |
 | `Multiplayer/` | session model and limits, tick/voice/distance settings, role commands, chat rate |
 | `Profile/` | progression, player card, object persistence models |
 | `Rendering/` | draw packets, graphics controls |
@@ -147,7 +146,7 @@ commands and a `Test/` folder.
 | `ReplayKeyframes/` | replay keyframe curves and settings |
 | `Scripting/` | Lua startup, native blocking |
 | `Settings/` | gameplay/native/user settings, input bindings, engine tweaks, replay drafts |
-| `Skater/` | first person, noclip, free flight, physics tuning, no-bail, AI skaters, x-ray, breakable deck, launches and pad hiding for plugins, trick watch, pose offsets on the drawn pose, rail target choice and movement reads for plugins |
+| `Skater/` | first person, noclip, free flight, physics tuning, no-bail, AI skaters, x-ray, breakable deck, launches and pad hiding for plugins, trick watch, pose offsets on the drawn pose, rail target choice and movement reads for plugins |`r`n| `Splitscreen/` | multi-instance local splitscreen service: child process spawner, Win32 Job Object lifecycle, `SetWindowPos` borderless tiling, ProtoInput-style fake focus (focus API hooks, focus message loop), per-instance XInput virtualization, audio pan matrix, local loopback IPC. See "Splitscreen architecture" below |
 | `Throwdowns/` | native throwdowns, custom (plugin) modes, relay and wire format |
 | `Trainer/` | trick trainer: waypoints, jumps, landings, presets |
 | `Travel/` | location travel |
@@ -182,8 +181,8 @@ SDK's own, display only and never counted.
 The Luau plugin host. A plugin is a folder in `Mods/` with a `reskate-plugin.json`.
 - `plugin_discovery`, `plugin_manifest` — find and read plugins.
 - `plugin_vm`, `plugin_runtime`, `plugin_host` — the sandboxed Luau VM and plugin lifecycle.
-- `plugin_api*.cpp` — the `reskate.*` API (game, world, physics, UI, more); `plugin_game*`, `plugin_camera`, `plugin_joystick`.
-- `Test/` — the host tests, and in `Test/fixtures/` the plugins they load.
+- `plugin_api*.cpp` â€” the `reskate.*` API (game, world, physics, UI, splitscreen, more); `plugin_game*`, `plugin_camera`, `plugin_joystick`.
+- `Test/` â€” the host tests, and in `Test/fixtures/` the plugins they load.
 - `plugin_ui`, `plugin_sound`, `plugin_wave`, `plugin_http`, `plugin_session_feed`, `plugin_wire` — pages, audio, HTTP, multiplayer messages.
 - `plugin_picture`, `plugin_api_picture` — [`reskate.picture`](https://docs.reskate.dev/plugins/api/picture): a picture composed
   from drawing steps and written as a PNG, drawn off the client thread (WIC for pictures, DirectWrite for fonts; Windows only).
@@ -280,6 +279,24 @@ A plugin mod's folder looks like:
 ├── plugin/main.lua       entry point (+ other modules, tests.lua)
 └── images/, sounds/, data/   optional assets
 ```
+
+Built-in plugin mods like Splitscreen live in `Mods/splitscreen/` with their own `reskate-plugin.json`, `manifest.json`, and `plugin/main.lua` for direct packaging and distribution on Thunderstore.
+
+### Splitscreen architecture
+Splitscreen runs two independent `Skate.exe` instances (host and guest), each in its own borderless top-level window. It does not use a wrapper window. Each instance fakes OS focus for itself, the way ProtoInput does, so both keep rendering, playing audio and reading their own gamepad. This is native C++, not the ProtoInput DLL.
+
+| Piece | File | Role |
+|---|---|---|
+| Service, spawner, tiling, focus hooks | `Extension/Splitscreen/splitscreen_service.cpp` | `GetForegroundWindow`, `GetActiveWindow`, `GetFocus` and `IsIconic` hooks, the focus message loop, `remap_pad_slot`, `XInputSetState` virtualization, `spawn_p2`, Job Object, window tiling |
+| Pure logic | `Extension/Splitscreen/splitscreen_model.h` | layout math, `remap_pad_slot_logic` (unit tested without the game) |
+| Public interface | `Extension/Splitscreen/splitscreen_service.h` | `is_unfocused_render_enabled`, `remap_pad_slot`, `is_pad_active`, `is_verbose_logging` |
+| Window message filter | `Extension/UI/Overlay/overlay_input.cpp` (`window_proc`) | rewrites or swallows deactivation messages before the game sees them |
+| XInput slot virtualization | `Extension/UI/Overlay/input_capture.cpp` | remaps virtual pad 0 to the instance's physical pad; the overlay gate does not blank the pad for the unfocused instance |
+| Present override | `Extension/UI/Overlay/overlay.cpp` | forces `SyncInterval = 0` while unfocused rendering is on |
+| Plugin API | `Extension/Plugins/plugin_api_splitscreen.cpp` | `reskate.splitscreen.*`, behind the splitscreen permission in `plugin_manifest.cpp` |
+| Tests | `Extension/Splitscreen/Test/splitscreen_tests.cpp` | slot mapping and layout; focus, audio and FPS behaviour are checked in game only |
+
+The reasoning and the full technique table are in Decision 61 of [SPLITSCREEN_PLAN.md](SPLITSCREEN_PLAN.md).
 
 ## Tests
 

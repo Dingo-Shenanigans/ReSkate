@@ -39,8 +39,19 @@ bool from_game(const void* return_address) noexcept {
 
 // How logs name the redirect target: without the Windows user name (logs travel with crash
 // reports), and without path::string(), which throws on characters outside the ANSI code page.
-const char* shown_target() noexcept {
-    return user_data::development_requested() ? R"(%RESKATE_DATA_ROOT%\Game)" : R"(%LOCALAPPDATA%\ReSkate\Game)";
+std::string shown_target() {
+    const std::string base = user_data::development_requested() ? R"(%RESKATE_DATA_ROOT%)" : R"(%LOCALAPPDATA%\ReSkate)";
+    const auto* cmd = GetCommandLineW();
+    if (cmd && wcsstr(cmd, L"-splitscreen-guest") != nullptr) {
+        int slot = 1;
+        const auto* slot_arg = wcsstr(cmd, L"-slot ");
+        if (slot_arg) {
+            slot = _wtoi(slot_arg + 6);
+            if (slot <= 0) slot = 1;
+        }
+        return base + "\\Splitscreen\\GuestProfile_" + std::to_string(slot) + "\\Game";
+    }
+    return base + R"(\Game)";
 }
 
 // Logs each distinct folder the game asks for once, so any other live-game
@@ -118,8 +129,45 @@ void hook(HMODULE module, const char* name, void* replacement, std::atomic<Fn>& 
 
 fs::path redirected_local_app_data() {
     static const auto path = [] {
+        const auto* cmd = GetCommandLineW();
+        if (cmd && wcsstr(cmd, L"-splitscreen-guest") != nullptr) {
+            int slot = 1;
+            const auto* slot_arg = wcsstr(cmd, L"-slot ");
+            if (slot_arg) {
+                slot = _wtoi(slot_arg + 6);
+                if (slot <= 0) slot = 1;
+            }
+            auto root = user_data::root() / L"Splitscreen" / (L"GuestProfile_" + std::to_wstring(slot)) / L"Game";
+            std::error_code ec;
+            fs::create_directories(root / L"Skate" / L"cache", ec);
+            fs::create_directories(root / L"Skate" / L"CrashDumps", ec);
+            fs::create_directories(root / L"Skate" / L"data", ec);
+
+            const auto host_data = user_data::root() / L"Game" / L"Skate" / L"data";
+            const auto guest_data = root / L"Skate" / L"data";
+            for (const auto& fname : {L"savedcpu.score", L"device_signature.txt", L"tier-manager-cache.json"}) {
+                const auto src = host_data / fname;
+                const auto dst = guest_data / fname;
+                if (fs::exists(src, ec) && !fs::exists(dst, ec)) {
+                    fs::copy_file(src, dst, fs::copy_options::skip_existing, ec);
+                }
+            }
+            // Copy host settings containers so guest inherits host's authored profile (HDR, display, etc.)
+            for (const auto& entry : fs::directory_iterator(host_data, ec)) {
+                if (entry.is_directory(ec)) {
+                    const auto dirname = entry.path().filename();
+                    if (dirname != L"cache" && dirname != L"catalog") {
+                        fs::copy(entry.path(), guest_data / dirname, fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
+                    }
+                }
+            }
+            return root;
+        }
         auto root = user_data::root() / L"Game";
-        fs::create_directories(root);
+        std::error_code ec;
+        fs::create_directories(root / L"Skate" / L"cache", ec);
+        fs::create_directories(root / L"Skate" / L"CrashDumps", ec);
+        fs::create_directories(root / L"Skate" / L"data", ec);
         return root;
     }();
     return path;

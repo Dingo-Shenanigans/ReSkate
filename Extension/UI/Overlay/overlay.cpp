@@ -4,6 +4,7 @@
 #include "cursor.h"
 #include "park_previews.h"
 #include "chat_emotes.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 
 using namespace dingosdk::overlay::detail;
 namespace dingosdk::overlay::detail {
@@ -86,6 +87,9 @@ void request_stop() {
 }
 
 HRESULT STDMETHODCALLTYPE present(IDXGISwapChain* chain, UINT interval, UINT flags) {
+    if (dingosdk::splitscreen::is_unfocused_render_enabled()) {
+        interval = 0;
+    }
     PresentGuard guard;
     if (guard.outermost) guarded_render(chain, flags);
     const HRESULT result = original<PresentFn>(state().present)(chain, interval, flags);
@@ -99,6 +103,9 @@ HRESULT STDMETHODCALLTYPE present(IDXGISwapChain* chain, UINT interval, UINT fla
 }
 HRESULT STDMETHODCALLTYPE present1(IDXGISwapChain1* chain, UINT interval, UINT flags,
     const DXGI_PRESENT_PARAMETERS* parameters) {
+    if (dingosdk::splitscreen::is_unfocused_render_enabled()) {
+        interval = 0;
+    }
     PresentGuard guard;
     if (guard.outermost) guarded_render(chain, flags);
     const HRESULT result = original<Present1Fn>(state().present1)(chain, interval, flags, parameters);
@@ -113,6 +120,9 @@ HRESULT STDMETHODCALLTYPE present1(IDXGISwapChain1* chain, UINT interval, UINT f
 
 template<std::size_t I>
 HRESULT STDMETHODCALLTYPE present_more(IDXGISwapChain* chain, UINT interval, UINT flags) {
+    if (dingosdk::splitscreen::is_unfocused_render_enabled()) {
+        interval = 0;
+    }
     PresentGuard guard;
     if (guard.outermost) guarded_render(chain, flags);
     return original<PresentFn>(state().present_more[I])(chain, interval, flags);
@@ -120,6 +130,9 @@ HRESULT STDMETHODCALLTYPE present_more(IDXGISwapChain* chain, UINT interval, UIN
 template<std::size_t I>
 HRESULT STDMETHODCALLTYPE present1_more(IDXGISwapChain1* chain, UINT interval, UINT flags,
     const DXGI_PRESENT_PARAMETERS* parameters) {
+    if (dingosdk::splitscreen::is_unfocused_render_enabled()) {
+        interval = 0;
+    }
     PresentGuard guard;
     if (guard.outermost) guarded_render(chain, flags);
     return original<Present1Fn>(state().present1_more[I])(chain, interval, flags, parameters);

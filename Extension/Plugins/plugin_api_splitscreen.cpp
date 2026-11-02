@@ -1,0 +1,276 @@
+#include "plugin_api.h"
+#include "plugin_game.h"
+#include "lua.h"
+#include "lualib.h"
+
+namespace dingosdk::plugins {
+
+struct SplitscreenApi {
+    static Game& game(Plugin& plugin) { return plugin.services_.game(); }
+};
+
+namespace {
+
+Game& game(Plugin& plugin) { return SplitscreenApi::game(plugin); }
+
+static int ss_enable(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.enable");
+    const bool on = lua_toboolean(L, 1) != 0;
+    game(plugin).splitscreen_enable(on);
+    return 0;
+}
+
+static int ss_is_enabled(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.is_enabled");
+    lua_pushboolean(L, game(plugin).splitscreen_is_enabled());
+    return 1;
+}
+
+static int ss_set_layout(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.set_layout");
+    const std::string text = checked_text(L, 1, 32, "the layout name");
+    game(plugin).splitscreen_set_layout(text);
+    return 0;
+}
+
+static int ss_get_layout(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.get_layout");
+    const auto name = game(plugin).splitscreen_get_layout();
+    lua_pushlstring(L, name.data(), name.size());
+    return 1;
+}
+
+static int ss_set_preserve_aspect(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.set_preserve_aspect");
+    const bool on = lua_toboolean(L, 1) != 0;
+    game(plugin).splitscreen_set_preserve_aspect(on);
+    return 0;
+}
+
+static int ss_is_preserve_aspect(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.is_preserve_aspect");
+    lua_pushboolean(L, game(plugin).splitscreen_is_preserve_aspect());
+    return 1;
+}
+
+static int ss_set_audio_mode(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.set_audio_mode");
+    const std::string text = checked_text(L, 1, 32, "the audio mode name");
+    game(plugin).splitscreen_set_audio_mode(text);
+    return 0;
+}
+
+static int ss_get_audio_mode(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.get_audio_mode");
+    const auto name = game(plugin).splitscreen_get_audio_mode();
+    lua_pushlstring(L, name.data(), name.size());
+    return 1;
+}
+
+static int ss_spawn_p2(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.spawn_p2");
+    game(plugin).splitscreen_spawn_p2();
+    return 0;
+}
+
+static int ss_despawn_p2(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.despawn_p2");
+    game(plugin).splitscreen_despawn_p2();
+    return 0;
+}
+
+static int ss_dropout(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.dropout");
+    game(plugin).splitscreen_dropout();
+    return 0;
+}
+
+static int ss_is_p2_spawned(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.is_p2_spawned");
+    lua_pushboolean(L, game(plugin).splitscreen_is_p2_spawned());
+    return 1;
+}
+
+static int ss_teleport_p2(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.teleport_p2_to_p1");
+    game(plugin).splitscreen_teleport_p2_to_p1();
+    return 0;
+}
+
+static int ss_set_pad(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.set_pad");
+    const auto player = static_cast<std::uint32_t>(luaL_checkinteger(L, 1));
+    const auto pad = static_cast<std::uint32_t>(luaL_checkinteger(L, 2));
+    game(plugin).splitscreen_set_pad(player, pad);
+    return 0;
+}
+
+static int ss_get_pad(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.get_pad");
+    const auto player = static_cast<std::uint32_t>(luaL_checkinteger(L, 1));
+    lua_pushinteger(L, game(plugin).splitscreen_get_pad(player));
+    return 1;
+}
+
+static int ss_is_pad_connected(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.is_pad_connected");
+    const auto pad = static_cast<std::uint32_t>(luaL_checkinteger(L, 1));
+    lua_pushboolean(L, game(plugin).splitscreen_is_pad_connected(pad));
+    return 1;
+}
+
+static int ss_set_verbose_logging(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.set_verbose_logging");
+    const bool on = lua_toboolean(L, 1) != 0;
+    game(plugin).splitscreen_set_verbose_logging(on);
+    return 0;
+}
+
+static int ss_is_verbose_logging(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.is_verbose_logging");
+    lua_pushboolean(L, game(plugin).splitscreen_is_verbose_logging());
+    return 1;
+}
+
+static int ss_monitor_count(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.monitor_count");
+    lua_pushinteger(L, static_cast<lua_Integer>(game(plugin).splitscreen_monitor_count()));
+    return 1;
+}
+
+static int ss_is_guest(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.is_guest");
+    lua_pushboolean(L, game(plugin).splitscreen_is_guest());
+    return 1;
+}
+
+static int ss_status(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.status");
+    const auto str = game(plugin).splitscreen_status();
+    lua_pushlstring(L, str.data(), str.size());
+    return 1;
+}
+
+static int ss_is_optimize_graphics(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.is_optimize_graphics");
+    lua_pushboolean(L, game(plugin).splitscreen_is_optimize_graphics());
+    return 1;
+}
+
+static int ss_set_optimize_graphics(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.set_optimize_graphics");
+    const bool on = lua_toboolean(L, 1) != 0;
+    game(plugin).splitscreen_set_optimize_graphics(on);
+    return 0;
+}
+
+static int ss_get_graphics_preset(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.get_graphics_preset");
+    const auto name = game(plugin).splitscreen_get_graphics_preset();
+    lua_pushlstring(L, name.data(), name.size());
+    return 1;
+}
+
+static int ss_set_graphics_preset(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.set_graphics_preset");
+    const std::string text = checked_text(L, 1, 32, "the graphics preset");
+    game(plugin).splitscreen_set_graphics_preset(text);
+    return 0;
+}
+
+static int ss_get_graphics_presets(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.get_graphics_presets");
+    const auto presets = game(plugin).splitscreen_get_graphics_presets();
+    lua_createtable(L, static_cast<int>(presets.size()), 0);
+    for (int i = 0; i < static_cast<int>(presets.size()); ++i) {
+        lua_pushlstring(L, presets[static_cast<std::size_t>(i)].data(), presets[static_cast<std::size_t>(i)].size());
+        lua_rawseti(L, -2, i + 1);
+    }
+    return 1;
+}
+
+static int ss_is_show_fps(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.is_show_fps");
+    lua_pushboolean(L, game(plugin).splitscreen_is_show_fps());
+    return 1;
+}
+
+static int ss_set_show_fps(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.set_show_fps");
+    const bool on = lua_toboolean(L, 1) != 0;
+    game(plugin).splitscreen_set_show_fps(on);
+    return 0;
+}
+
+static int ss_is_hdr_enabled(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.is_hdr_enabled");
+    lua_pushboolean(L, game(plugin).splitscreen_is_hdr_enabled());
+    return 1;
+}
+
+} // namespace
+
+void install_splitscreen_api([[maybe_unused]] Plugin& plugin, lua_State* L) {
+    add_functions(L, "splitscreen", {
+        {"enable", ss_enable},
+        {"is_enabled", ss_is_enabled},
+        {"set_layout", ss_set_layout},
+        {"get_layout", ss_get_layout},
+        {"set_preserve_aspect", ss_set_preserve_aspect},
+        {"is_preserve_aspect", ss_is_preserve_aspect},
+        {"set_audio_mode", ss_set_audio_mode},
+        {"get_audio_mode", ss_get_audio_mode},
+        {"spawn_p2", ss_spawn_p2},
+        {"despawn_p2", ss_despawn_p2},
+        {"dropout", ss_dropout},
+        {"is_p2_spawned", ss_is_p2_spawned},
+        {"teleport_p2_to_p1", ss_teleport_p2},
+        {"set_pad", ss_set_pad},
+        {"get_pad", ss_get_pad},
+        {"is_pad_connected", ss_is_pad_connected},
+        {"set_verbose_logging", ss_set_verbose_logging},
+        {"is_verbose_logging", ss_is_verbose_logging},
+        {"monitor_count", ss_monitor_count},
+        {"is_guest", ss_is_guest},
+        {"status", ss_status},
+        {"is_optimize_graphics", ss_is_optimize_graphics},
+        {"set_optimize_graphics", ss_set_optimize_graphics},
+        {"get_graphics_preset", ss_get_graphics_preset},
+        {"set_graphics_preset", ss_set_graphics_preset},
+        {"get_graphics_presets", ss_get_graphics_presets},
+        {"is_show_fps", ss_is_show_fps},
+        {"set_show_fps", ss_set_show_fps},
+        {"is_hdr_enabled", ss_is_hdr_enabled}
+    });
+}
+
+} // namespace dingosdk::plugins

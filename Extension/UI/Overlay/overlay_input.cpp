@@ -5,6 +5,7 @@
 #include "input_capture.h"
 #include "playstation_input.h"
 #include "cursor.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 #include "Extension/Throwdowns/throwdown_kit.h"
 #include "Engine/Game/Input/owned_menu_input.h"
 #include "Extension/Input/native_menu_observation.h"
@@ -113,6 +114,43 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             if (message == WM_NCDESTROY) found->second.installed = false;
         }
     }
+
+    if (dingosdk::splitscreen::is_unfocused_render_enabled()) {
+        if (message == WM_ACTIVATE) {
+            if (LOWORD(wp) == WA_INACTIVE) {
+                if (dingosdk::splitscreen::is_verbose_logging()) {
+                    dingosdk::logging::printf(dingosdk::logging::Level::info, dingosdk::logging::Channel::input,
+                        "[Splitscreen] WndProc: Swallowed WM_ACTIVATE (WA_INACTIVE) on HWND %p", window);
+                }
+                return 0;
+            }
+        } else if (message == WM_ACTIVATEAPP) {
+            if (wp == FALSE) {
+                if (dingosdk::splitscreen::is_verbose_logging()) {
+                    dingosdk::logging::printf(dingosdk::logging::Level::info, dingosdk::logging::Channel::input,
+                        "[Splitscreen] WndProc: Swallowed WM_ACTIVATEAPP (FALSE) on HWND %p", window);
+                }
+                return 0;
+            }
+        } else if (message == WM_NCACTIVATE) {
+            if (wp == FALSE) {
+                if (dingosdk::splitscreen::is_verbose_logging()) {
+                    dingosdk::logging::printf(dingosdk::logging::Level::info, dingosdk::logging::Channel::input,
+                        "[Splitscreen] WndProc: Intercepted WM_NCACTIVATE (FALSE) -> returning TRUE on HWND %p", window);
+                }
+                return TRUE;
+            }
+        } else if (message == WM_KILLFOCUS) {
+            s.raw_mouse_buttons.store(0);
+            if (dingosdk::splitscreen::is_verbose_logging()) {
+                dingosdk::logging::printf(dingosdk::logging::Level::info, dingosdk::logging::Channel::input,
+                    "[Splitscreen] WndProc: Swallowed WM_KILLFOCUS on HWND %p", window);
+            }
+            return 0;
+        } else if (message == WM_MOUSEACTIVATE) {
+            return MA_ACTIVATE;
+        }
+    }
     // Mouse movement and raw input arrive up to thousands of times a second, and
     // whether the overlay owns the pointer costs window-manager calls (the
     // foreground check). Nothing this procedure does with those messages changes
@@ -146,8 +184,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         HRAWINPUT saved{noted_raw_input};
         ~NotedRawInput() { noted_raw_input = saved; }
     } noted_raw_input_scope;
-    if (message == WM_ACTIVATEAPP || message == WM_ACTIVATE || message == WM_KILLFOCUS || message == WM_SETFOCUS)
-        log_focus_change(window, message, wp, lp);
+    if (message == WM_ACTIVATEAPP || message == WM_ACTIVATE || message == WM_KILLFOCUS || message == WM_SETFOCUS) {
+        if (!dingosdk::splitscreen::is_unfocused_render_enabled())
+            log_focus_change(window, message, wp, lp);
+    }
     if ((message >= WM_KEYFIRST && message <= WM_KEYLAST && message != WM_CHAR) ||
         (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST))
         note_input_message(message, wp);

@@ -60,6 +60,8 @@ void deliver_pictures(Plugin& plugin);
 // The zips unpacked since the last tick (reskate.files.unzip), each one's function called with how it
 // went. Plugin::tick.
 void deliver_unzips(Plugin& plugin);
+// Native splitscreen multiplayer service (plugin_api_splitscreen.cpp).
+void install_splitscreen_api(Plugin& plugin, lua_State* L);
 
 // ---- adding to the reskate table ---------------------------------------------------------------
 // A new part of the API is a file of `static int name(lua_State*)` functions and an install_*_api

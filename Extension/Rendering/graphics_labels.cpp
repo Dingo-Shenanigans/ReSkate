@@ -6,6 +6,7 @@
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/engine.h"
 #include "Engine/Game/Build/20260929/graphics_labels.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 
 #include <Windows.h>
 #include <array>
@@ -196,10 +197,23 @@ bool plan_labels(std::uintptr_t manager, std::vector<Patch>& patches) {
                 !add_choice(patches, slot + offsetof(Setting, default_value), setting.default_value, *def)) return false;
             std::uint32_t choices{};
             if (!count_array(setting.choices, choices)) return false;
+            std::vector<std::string> discovered;
             for (std::uint32_t j = 0; j < choices; ++j) {
                 const auto choice_slot = setting.choices + j * sizeof(Choice);
                 Choice choice{};
                 if (!read(choice_slot, choice) || !add_choice(patches, choice_slot, choice, *def)) return false;
+                if (key == "Global Graphics Quality") {
+                    std::string ckey;
+                    if (read_string(choice.key, ckey)) {
+                        auto lbl = choice_label(*def, ckey);
+                        if (!lbl.empty() && lbl != "Custom") {
+                            discovered.push_back(std::move(lbl));
+                        }
+                    }
+                }
+            }
+            if (!discovered.empty()) {
+                splitscreen::set_discovered_presets(discovered);
             }
         }
     }

@@ -1,0 +1,14 @@
+{
+  "api": 1,
+  "entry": "plugin/main.lua",
+  "side": "client",
+  "permissions": [
+    "splitscreen",
+    "input",
+    "menu",
+    "storage",
+    "hud",
+    "console",
+    "overlay"
+  ]
+}

@@ -12,6 +12,7 @@
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/launcher_support.h"
 #include "Extension/Profile/local_profile_runtime.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/engine.h"
 #include "Engine/Game/Build/20260929/native_menu.h"
@@ -171,7 +172,18 @@ unsigned social_index(const Context& context, Value menu) {
     const auto list = context.path(menu, {content, items});
     unsigned count{}, stride{};
     context.array(list, 16, count, stride);
-    return find_tab(context, list, count, social_tab_label).value_or(social_tab_index);
+    const auto found = find_tab(context, list, count, social_tab_label);
+    if (found) return *found;
+    // When Social is absent (offline mode / guest), fall back to any valid resident page
+    const auto page_type = context.type(page);
+    for (unsigned i = 0; i < count; ++i) {
+        try {
+            const auto item = context.element(list, i);
+            const auto widget = read<Widget>(context.address(context.field(item, content)));
+            if (widget.data.handle && context.type_of(widget.data.handle) == page_type) return i;
+        } catch (...) {}
+    }
+    return count > 1 ? 1 : 0;
 }
 // Each time the pause menu opens the game rebuilds its native tabs (new keys,
 // the Store back in place) without ours and selects its default slot. Remember
@@ -312,7 +324,7 @@ void insert(const Context& context) {
     }
     bool has_tools{};
     { std::lock_guard callbacks_lock(callbacks_mutex); has_tools = tools_callbacks.read_model != nullptr; }
-    const bool offline = launcher::offline_mode();
+    const bool offline = launcher::offline_mode() && !splitscreen::is_guest();
     const auto missing = menu_view::missing_tabs(keys, our_key, has_tools, !offline);
     // Offline, the Multiplayer tab whose key ends the scan above never exists.
     if (offline && missing.empty()) return;
@@ -375,6 +387,23 @@ void insert(const Context& context) {
         store_last_since = GetTickCount64();
     }
     context.array(list, values, count);
+    if (splitscreen::is_guest()) {
+        for (unsigned i = 0; i < count; ++i) {
+            try {
+                const auto item = context.element(list, i);
+                const auto tab = context.field(item, tab_data);
+                const auto lbl = context.path(tab, {label, text_field});
+                const auto current_label = context.text(lbl, 64);
+                if (current_label == "Quit Game" || current_label == "Quit" ||
+                    current_label == "ID_MENU_QUIT" || current_label == "ID_MENU_QUITGAME" ||
+                    current_label == "Exit Game" || current_label == "Leave Game" ||
+                    current_label == "QUIT GAME" || current_label == "QUIT")
+                {
+                    context.text(lbl, "Dropout");
+                }
+            } catch (...) {}
+        }
+    }
     // The menu was reopened (our tabs had gone): refresh every page's Back.
     for (unsigned slot = 0; slot < page_count; ++slot) {
         auto& page_owner = page_state(slot);
@@ -506,12 +535,19 @@ void initialize(const Context& context, Root root, const MultiplayerModel& model
     context.set(context.field(backdrop_stack, 0x3b14d43c), false);
     context.set(context.field(backdrop_stack, 0x2a98baa3), false);
     build_back_action(context, s);
+<<<<<<< HEAD
     static constexpr std::array<const char*, page_count> tab_names{"Multiplayer", "Mod Options", "Mod Manager"};
     // No big brushed title on ReSkate's pages: the icon bar above already names the page, and the
     // overlay (hub_page.cpp) starts its own tabs and body where the title was. The page model is
     // ReSkate's own, so the game's pages keep theirs. A single space, as the body's section label
     // has always been, rather than an empty string the game has never been given there.
     context.text(context.path(s.page, {0x3781b603, text_field}), " ");
+=======
+    static constexpr std::array<const char*, page_count> titles{"MULTIPLAYER", "MOD OPTIONS", "MOD MANAGER"},
+        tab_names{"Multiplayer", "Mod Options", "Mod Manager"};
+    const char* title_text = (s.slot == 0 && splitscreen::is_guest()) ? "SPLITSCREEN" : titles[s.slot];
+    context.text(context.path(s.page, {0x3781b603, text_field}), title_text);
+>>>>>>> 9cb8c12 (Splitscreen: initial multi-instance implementation baseline)
     context.set(context.field(s.page, 0xe1d821a3), true);
     context.set(context.field(s.page, 0x616cb924), false);
     // One body for either page: the overlay draws the page and its tabs.
@@ -556,7 +592,8 @@ void initialize(const Context& context, Root root, const MultiplayerModel& model
     context.set(context.field(s.menu_item, key_field), menu_key());
     context.copy(context.field(s.menu_item, 0xd78d240b),
                  context.address(context.path(s.core, {content, 0x54c9abee})));
-    tab_label(context, s.menu_item, tab_names[s.slot], menu_key());
+    const std::string tab_name_to_use = (s.slot == 0 && splitscreen::is_guest()) ? "Splitscreen" : tab_names[s.slot];
+    tab_label(context, s.menu_item, tab_name_to_use, menu_key());
     // Seed every state with an already-live native fallback: Social for
     // Multiplayer, Hub for ReSkate, and the Store's own art for the Mod Manager
     // (the Store tab ReSkate takes out; Hub's when it is gone already). Optional

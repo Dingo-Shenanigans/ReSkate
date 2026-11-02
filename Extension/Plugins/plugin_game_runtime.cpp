@@ -8,6 +8,7 @@
 #include "Extension/Rendering/plugin_effects.h"
 #include "Extension/Objects/placement_physics.h"
 #include "Extension/Skater/skater_movement.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 #include "plugin_session_feed.h"
 #include "plugin_content.h"
 #include "plugin_font.h"
@@ -2949,6 +2950,37 @@ private:
         if (slot) saved = saved && set_local_world_layer(world_layers()[layers[slot - 1]].key, "on");
         return saved ? std::string{} : local_profile_world_layers().feedback;
     }
+
+    // ---- splitscreen -------------------------------------------------------------------------------
+    void splitscreen_enable(bool enabled) override { splitscreen::set_enabled(enabled); }
+    bool splitscreen_is_enabled() override { return splitscreen::is_enabled(); }
+    void splitscreen_set_layout(std::string_view layout) override { splitscreen::set_layout(splitscreen::parse_layout(layout)); }
+    std::string splitscreen_get_layout() override { return std::string(splitscreen::layout_name(splitscreen::get_layout())); }
+    void splitscreen_set_preserve_aspect(bool preserve) override { splitscreen::set_preserve_aspect_ratio(preserve); }
+    bool splitscreen_is_preserve_aspect() override { return splitscreen::is_preserve_aspect_ratio(); }
+    void splitscreen_set_audio_mode(std::string_view mode) override { splitscreen::set_audio_mode(splitscreen::parse_audio_mode(mode)); }
+    std::string splitscreen_get_audio_mode() override { return std::string(splitscreen::audio_mode_name(splitscreen::get_audio_mode())); }
+    void splitscreen_spawn_p2() override { splitscreen::spawn_p2(); }
+    void splitscreen_despawn_p2() override { splitscreen::despawn_p2(); }
+    void splitscreen_dropout() override { splitscreen::dropout(); }
+    bool splitscreen_is_p2_spawned() override { return splitscreen::is_p2_spawned(); }
+    void splitscreen_teleport_p2_to_p1() override { splitscreen::teleport_p2_to_p1(); }
+    void splitscreen_set_pad(std::uint32_t player, std::uint32_t pad) override { splitscreen::set_player_pad(player, pad); }
+    std::uint32_t splitscreen_get_pad(std::uint32_t player) override { return splitscreen::get_player_pad(player); }
+    void splitscreen_set_verbose_logging(bool enabled) override { splitscreen::set_verbose_logging(enabled); }
+    bool splitscreen_is_pad_connected(std::uint32_t pad) override { return splitscreen::is_pad_connected(pad); }
+    bool splitscreen_is_verbose_logging() override { return splitscreen::is_verbose_logging(); }
+    std::size_t splitscreen_monitor_count() override { return splitscreen::monitor_count(); }
+    bool splitscreen_is_guest() override { return splitscreen::is_guest(); }
+    std::string splitscreen_status() override { return splitscreen::status_string(); }
+    bool splitscreen_is_optimize_graphics() override { return splitscreen::is_optimize_graphics(); }
+    void splitscreen_set_optimize_graphics(bool optimize) override { splitscreen::set_optimize_graphics(optimize); }
+    std::string splitscreen_get_graphics_preset() override { return splitscreen::get_graphics_preset(); }
+    void splitscreen_set_graphics_preset(std::string_view preset) override { splitscreen::set_graphics_preset(preset); }
+    std::vector<std::string> splitscreen_get_graphics_presets() override { return splitscreen::get_graphics_presets(); }
+    bool splitscreen_is_show_fps() override { return splitscreen::is_show_fps(); }
+    void splitscreen_set_show_fps(bool show) override { splitscreen::set_show_fps(show); }
+    bool splitscreen_is_hdr_enabled() override { return splitscreen::is_hdr_enabled(); }
 
     std::uintptr_t base_;
     std::string capture_owner_, capture_file_; // the plugin whose capture it is, and where it saved to

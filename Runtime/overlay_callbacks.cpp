@@ -3,6 +3,7 @@
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/launcher_support.h"
 #include "Extension/Profile/local_profile_runtime.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 #include <cstdio>
 #include <memory>
 #include <tuple>
@@ -64,7 +65,7 @@ void read_model(void*, dingosdk::overlay::Model& output) {
     output.menu_sheet_width = dingosdk::profile_runtime::local_menu_sheet_width();
     std::tie(output.menu_hub_width, output.menu_hub_height) = dingosdk::profile_runtime::local_menu_hub_size();
     output.replay_export_quality = dingosdk::profile_runtime::local_replay_export_quality();
-    output.steam_offline = dingosdk::launcher::offline_mode();
+    output.steam_offline = dingosdk::launcher::offline_mode() && !dingosdk::splitscreen::is_guest();
     output.multiplayer=dingosdk::multiplayer::model();
     if (dingosdk::multiplayer_controls_level(output.multiplayer)) {
         output.can_queue_load = false;

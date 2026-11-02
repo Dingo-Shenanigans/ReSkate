@@ -21,13 +21,29 @@ bool apply_display(const lua_startup::Context& context) {
 unsigned dimension(const wchar_t* name, unsigned minimum) {
     wchar_t value[16]{};
     const auto count = GetEnvironmentVariableW(name, value, 16);
-    if (!count || count >= 16) return 0;
-    unsigned result = 0;
-    for (DWORD index = 0; index < count; ++index) {
-        if (value[index] < L'0' || value[index] > L'9' || result > 16384) return 0;
-        result = result * 10 + static_cast<unsigned>(value[index] - L'0');
+    if (count > 0 && count < 16) {
+        unsigned result = 0;
+        for (DWORD index = 0; index < count; ++index) {
+            if (value[index] < L'0' || value[index] > L'9' || result > 16384) return 0;
+            result = result * 10 + static_cast<unsigned>(value[index] - L'0');
+        }
+        if (result >= minimum && result <= 16384) return result;
     }
-    return result >= minimum && result <= 16384 ? result : 0;
+
+    // Fall back to command line if env var is absent (e.g. child splitscreen process)
+    const wchar_t* cmd = GetCommandLineW();
+    if (cmd) {
+        const bool is_width = (wcscmp(name, L"RESKATE_WINDOW_WIDTH") == 0);
+        const wchar_t* key = is_width ? L"-Window.Width " : L"-Window.Height ";
+        const wchar_t* match = wcsstr(cmd, key);
+        if (match) {
+            const int parsed = _wtoi(match + wcslen(key));
+            if (parsed >= static_cast<int>(minimum) && parsed <= 16384) {
+                return static_cast<unsigned>(parsed);
+            }
+        }
+    }
+    return 0;
 }
 }
 

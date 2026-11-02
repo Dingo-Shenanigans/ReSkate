@@ -17,6 +17,16 @@ the launcher, the runtime that loads into the game, and the dedicated server.
   - Parties in lobbies and on dedicated servers: invite, join, leave, promote.
   - Throwdowns with other players (Jam, Spot Battle and S.K.A.T.E.), and co-op challenges. Plugins add
     throwdown modes of their own to the Throwdowns page ([Throwdowns](https://docs.reskate.dev/plugins/api/throwdowns) in the docs).
+- **Local Splitscreen Multiplayer (Built-in Multi-Instance).**
+  - Couch co-op for 2 players (with 3-4 player scalability) in open-world San Vansterdam.
+  - Seamless borderless tiling: Horizontal (top/bottom), Vertical (left/right), or Dual-Monitor Fullscreen spanning.
+  - Zero physics momentum coupling, independent cameras, isolated bail resets, and dedicated session markers per player.
+  - Flawless XInput controller virtualization (-pad-slot 0 & -pad-slot 1) eliminating input bleed and rumble interference.
+  - Shared cosmetics: Guest players inherit and mirror Player 1's unlocked apparel, boards, and gear.
+  - Audio routing: Combined stereo mix or Separated binaural L/R earbud split with center-mixed soundtrack music.
+  - In-game Session Highs leaderboard card tracking Best Single Trick, Highest Combo Line, and Total Points, with manual reset for spot competitions.
+  - Collaborative open-world prop placement with automatic prop retention on guest drop-out.
+  - Packaged as a Thunderstore-ready plugin mod (Mods/splitscreen/).
 - **In-game menu and console.**
   - Map and fast travel.
   - World: time of day, population, district levels, rotating parks.
@@ -356,14 +366,14 @@ The source tree loosely follows Frostbite's own layout.
 
 ### The supported game build
 
-ReSkate supports one `Skate.exe`, build 20260929, and stays on it: it does not follow newer Steam
-builds. The launcher downloads that build, pinned in
+ReSkate currently supports `Skate.exe` build 20260929 (Steam build `25414733`), and is
+architected to support future versions of ReSkate and future builds of `Skate.exe`. The launcher downloads that build, pinned in
 [supported_build.h](Engine/Game/Build/supported_build.h) by file hashes, the Steam depot and manifest, and
 the content cache.
 
 Feature code never contains addresses. Everything tied to the game's code lives in
-`Engine/Game/Build/20260929/`. Most hooks and patches check the bytes they expect before touching them,
-so a different `Skate.exe` is refused rather than patched.
+`Engine/Game/Build/<build>/` (e.g. `Engine/Game/Build/20260929/`). Most hooks and patches check the bytes they expect before touching them,
+so incompatible builds are refused rather than patched, keeping future build support clean and modular.
 
 ## Crash reports and privacy
 

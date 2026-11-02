@@ -11,4 +11,9 @@ void note_window_message(HWND window, UINT message, WPARAM wp) noexcept;
 // close is watched: for what has to be sent before the process goes. It may take a few seconds.
 using CloseNotice = void (*)() noexcept;
 void when_closing(CloseNotice notice) noexcept;
+
+// Early process-wide exit interception (ExitProcess, TerminateProcess, RtlExitUserProcess,
+// NtTerminateProcess, RaiseFailFastException) and Vectored Exception Handler to record full call stack
+// diagnostics into ReSkate.log / ReSkate_Guest.log before the process exits.
+void install_exit_diagnostics() noexcept;
 }

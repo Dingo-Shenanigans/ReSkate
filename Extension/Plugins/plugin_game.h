@@ -1522,6 +1522,36 @@ public:
     virtual std::optional<ViewmodelBone> viewmodel_bone(std::string_view /*plugin*/, std::string_view /*bone*/) { return std::nullopt; }
     // Everything a plugin holds of the game (its HUD hide, nametags, binds), when it stops.
     virtual void release(std::string_view /*plugin*/) {}
+    // ---- splitscreen -------------------------------------------------------------------------------
+    virtual void splitscreen_enable(bool /*enabled*/) {}
+    virtual bool splitscreen_is_enabled() { return false; }
+    virtual void splitscreen_set_layout(std::string_view /*layout*/) {}
+    virtual std::string splitscreen_get_layout() { return "horizontal"; }
+    virtual void splitscreen_set_preserve_aspect(bool /*preserve*/) {}
+    virtual bool splitscreen_is_preserve_aspect() { return false; }
+    virtual void splitscreen_set_audio_mode(std::string_view /*mode*/) {}
+    virtual std::string splitscreen_get_audio_mode() { return "full_both"; }
+    virtual void splitscreen_spawn_p2() {}
+    virtual void splitscreen_despawn_p2() {}
+    virtual void splitscreen_dropout() {}
+    virtual bool splitscreen_is_p2_spawned() { return false; }
+    virtual void splitscreen_teleport_p2_to_p1() {}
+    virtual void splitscreen_set_pad(std::uint32_t /*player*/, std::uint32_t /*pad*/) {}
+    virtual std::uint32_t splitscreen_get_pad(std::uint32_t /*player*/) { return 0; }
+    virtual void splitscreen_set_verbose_logging(bool /*enabled*/) {}
+    virtual bool splitscreen_is_pad_connected(std::uint32_t /*pad*/) { return false; }
+    virtual bool splitscreen_is_verbose_logging() { return false; }
+    virtual std::size_t splitscreen_monitor_count() { return 1; }
+    virtual bool splitscreen_is_guest() { return false; }
+    virtual std::string splitscreen_status() { return "unavailable"; }
+    virtual bool splitscreen_is_optimize_graphics() { return false; }
+    virtual void splitscreen_set_optimize_graphics(bool /*optimize*/) {}
+    virtual std::string splitscreen_get_graphics_preset() { return "Low"; }
+    virtual void splitscreen_set_graphics_preset(std::string_view /*preset*/) {}
+    virtual std::vector<std::string> splitscreen_get_graphics_presets() { return {"Low", "Medium", "High", "Ultra"}; }
+    virtual bool splitscreen_is_show_fps() { return false; }
+    virtual void splitscreen_set_show_fps(bool /*show*/) {}
+    virtual bool splitscreen_is_hdr_enabled() { return false; }
 };
 
 // "F7", "Ctrl+K", "Shift+Alt+1", "Space"; or a pad combo, "Pad.LB+Pad.RB", "Pad.A", "Pad.Up"...

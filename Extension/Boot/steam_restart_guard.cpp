@@ -93,7 +93,14 @@ bool start_steam_restart_guard(std::string& error) noexcept {
             if (!steam) throw std::runtime_error("Cannot load verified sibling steam_api64.dll");
         }
         if (!install_steam_restart_guard(steam, error)) return false;
-        return !launcher::offline_mode() || offline_steam::install(steam, error);
+
+        // Splitscreen secondary/guest processes MUST always use offline steam mocks
+        // to prevent multi-instance pipe conflicts with the host process on Steam
+        const bool is_guest = (wcsstr(GetCommandLineW(), L"-splitscreen-guest") != nullptr);
+        if (is_guest || launcher::offline_mode()) {
+            return offline_steam::install(steam, error);
+        }
+        return true;
     } catch (const std::exception& exception) {
         error = exception.what();
         return false;

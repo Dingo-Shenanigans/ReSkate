@@ -208,6 +208,7 @@ add_library(dingosdk_runtime SHARED
     Extension/Skater/client_debug.cpp
     Extension/Skater/ai_skaters.cpp
     Extension/Skater/no_bail.cpp
+    Extension/Splitscreen/splitscreen_service.cpp
     Extension/Skater/physics_tuning.cpp
     Extension/Multiplayer/Remote/remote_collision.cpp
     Extension/Skater/physics_tuning_model.cpp
@@ -287,6 +288,7 @@ add_library(dingosdk_runtime SHARED
     Extension/Progression/neighborhood_unlock_override.cpp
     Extension/Boot/user_data_redirect.cpp
     Extension/Boot/offline_local_settings.cpp
+    Extension/Boot/instance_guard.cpp
     Extension/Boot/ea_app_block.cpp
     Extension/Boot/ea_service_block.cpp
     Extension/Boot/eadp_errors_arena.cpp

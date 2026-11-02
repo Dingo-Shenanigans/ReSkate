@@ -313,7 +313,19 @@ void detour(HMODULE module, const char* name, void* replacement) {
 
 } // namespace
 
-std::uint64_t steam_id() noexcept { return launcher::offline_steam_id(); }
+std::uint64_t steam_id() noexcept {
+    const auto* cmd = GetCommandLineW();
+    if (cmd && wcsstr(cmd, L"-splitscreen-guest") != nullptr) {
+        int slot = 1;
+        const auto* slot_arg = wcsstr(cmd, L"-slot ");
+        if (slot_arg) {
+            slot = _wtoi(slot_arg + 6);
+            if (slot <= 0) slot = 1;
+        }
+        return 0x0110000100000000ull + 1 + static_cast<std::uint64_t>(slot);
+    }
+    return launcher::offline_steam_id();
+}
 
 bool install(HMODULE steam, std::string& error) noexcept {
     try {

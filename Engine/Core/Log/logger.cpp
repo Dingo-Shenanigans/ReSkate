@@ -54,7 +54,9 @@ private:
     }
     // WriteFile already handed each message to Windows. Avoid durable disk
     // flushes in game hooks; crashes perform a final best-effort flush directly.
-    void flush_() override {}
+    void flush_() override {
+        if (file_ != INVALID_HANDLE_VALUE) FlushFileBuffers(file_);
+    }
     HANDLE file_{INVALID_HANDLE_VALUE};
 };
 class WindowConsole final : public spdlog::sinks::base_sink<std::mutex> {
@@ -173,7 +175,11 @@ bool initialize(const Options& options) noexcept {
         }
         try {
             std::filesystem::create_directories(options.directory);
-            sinks.push_back(std::make_shared<SharedFile>(options.directory / L"ReSkate.log", options.truncate_file));
+            wchar_t guest_val[16]{};
+            const bool is_guest = (GetEnvironmentVariableW(L"RESKATE_SPLITSCREEN_GUEST", guest_val, 16) > 0 && guest_val[0] == L'1') ||
+                                  (wcsstr(GetCommandLineW(), L"-splitscreen-guest") != nullptr);
+            const auto log_name = is_guest ? L"ReSkate_Guest.log" : L"ReSkate.log";
+            sinks.push_back(std::make_shared<SharedFile>(options.directory / log_name, is_guest ? false : options.truncate_file));
             s.file_output.store(true);
         } catch (const std::exception& error) { sink_error(error.what()); }
         for (std::size_t i = 0; i < context_count; ++i) {

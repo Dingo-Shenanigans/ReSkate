@@ -241,6 +241,18 @@ static Snapshot decode_document(Json root) {
 Snapshot decode(std::string_view text) { return decode_document(parse_json(text)); }
 
 std::filesystem::path default_path() {
+    const auto* cmd = GetCommandLineW();
+    if (cmd && wcsstr(cmd, L"-splitscreen-guest") != nullptr) {
+        int slot = 1;
+        const auto* slot_arg = wcsstr(cmd, L"-slot ");
+        if (slot_arg) {
+            slot = _wtoi(slot_arg + 6);
+            if (slot <= 0) slot = 1;
+        }
+        auto dir = user_data::root() / L"Splitscreen" / (L"GuestProfile_" + std::to_wstring(slot));
+        std::filesystem::create_directories(dir);
+        return dir / L"reskate.sqlite3";
+    }
     return user_data::root() / L"profiles" / L"offline" / L"reskate.sqlite3";
 }
 std::filesystem::path defaults_path() {

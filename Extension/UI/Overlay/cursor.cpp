@@ -2,6 +2,7 @@
 #include "cursor.h"
 #include "input_capture.h"
 #include "Engine/Core/Log/logging.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 #include <array>
 #include <cfloat>
 #include <climits>
@@ -13,6 +14,7 @@ namespace dingosdk::overlay::detail {
 namespace {
 bool query_foreground(HWND window) {
     if (!window || !IsWindow(window)) return false;
+    if (dingosdk::splitscreen::is_unfocused_render_enabled()) return true;
     const auto root = GetAncestor(window, GA_ROOT);
     return GetForegroundWindow() == (root ? root : window) && !IsIconic(root ? root : window);
 }
@@ -82,6 +84,7 @@ bool recent_sample(HWND window) noexcept {
 } // namespace
 
 bool game_window_foreground(HWND window) {
+    if (dingosdk::splitscreen::is_unfocused_render_enabled()) return true;
     if (recent_sample(window)) return desktop().foreground.load(std::memory_order_relaxed);
     return query_foreground(window); // (before the first sample, or with the sampler stopped)
 }

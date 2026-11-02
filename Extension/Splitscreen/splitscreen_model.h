@@ -1,0 +1,361 @@
+#pragma once
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <string_view>
+#include <vector>
+
+namespace dingosdk::splitscreen {
+
+enum class Layout : std::uint8_t {
+    horizontal,    // Top / Bottom split for 2 players
+    vertical,      // Left / Right split for 2 players
+    multi_monitor  // Spans two distinct physical displays fullscreen
+};
+
+enum class AudioMode : std::uint8_t {
+    full_both,    // Both instances output full stereo audio
+    spatial_pan,  // P1 audio panned Left, P2 audio panned Right
+    mute_guest    // P1 only (P2 / Guest instance audio muted)
+};
+
+inline std::string_view audio_mode_name(AudioMode mode) noexcept {
+    switch (mode) {
+        case AudioMode::full_both:   return "full_both";
+        case AudioMode::spatial_pan: return "spatial_pan";
+        case AudioMode::mute_guest:  return "mute_guest";
+    }
+    return "full_both";
+}
+
+inline AudioMode parse_audio_mode(std::string_view text) noexcept {
+    if (text == "spatial_pan" || text == "pan" || text == "spatial") return AudioMode::spatial_pan;
+    if (text == "mute_guest" || text == "mute_p2" || text == "p1_only") return AudioMode::mute_guest;
+    return AudioMode::full_both;
+}
+
+struct ViewportRect {
+    std::uint32_t x{};
+    std::uint32_t y{};
+    std::uint32_t width{};
+    std::uint32_t height{};
+
+    bool operator==(const ViewportRect& other) const noexcept {
+        return x == other.x && y == other.y && width == other.width && height == other.height;
+    }
+};
+
+inline std::string_view layout_name(Layout l) noexcept {
+    switch (l) {
+        case Layout::horizontal:    return "horizontal";
+        case Layout::vertical:      return "vertical";
+        case Layout::multi_monitor: return "multi_monitor";
+    }
+    return "horizontal";
+}
+
+inline Layout parse_layout(std::string_view text) noexcept {
+    if (text == "vertical" || text == "vert" || text == "v") return Layout::vertical;
+    if (text == "multi_monitor" || text == "multi" || text == "dual" || text == "dual_monitor") return Layout::multi_monitor;
+    return Layout::horizontal;
+}
+
+// Computes 2-player viewports fitting inside (total_w, total_h) on a single display
+inline std::array<ViewportRect, 2> compute_viewports_2p(
+    std::uint32_t total_w,
+    std::uint32_t total_h,
+    Layout lay,
+    bool preserve_aspect_ratio = true) noexcept
+{
+    std::array<ViewportRect, 2> rects{};
+    if (total_w == 0 || total_h == 0) return rects;
+
+    if (lay == Layout::horizontal) {
+        const std::uint32_t half_h = total_h / 2;
+        if (preserve_aspect_ratio) {
+            // Target standard 16:9 aspect ratio without vertical squishing
+            std::uint32_t w = (half_h * 16) / 9;
+            std::uint32_t h = half_h;
+            if (w > total_w) {
+                w = total_w;
+                h = (w * 9) / 16;
+            }
+            const std::uint32_t offset_x = (total_w - w) / 2;
+            const std::uint32_t offset_y = (half_h - h) / 2;
+            rects[0] = {offset_x, offset_y, w, h};
+            rects[1] = {offset_x, half_h + offset_y, w, h};
+        } else {
+            rects[0] = {0, 0, total_w, half_h};
+            rects[1] = {0, half_h, total_w, total_h - half_h};
+        }
+    } else if (lay == Layout::vertical) {
+        const std::uint32_t half_w = total_w / 2;
+        if (preserve_aspect_ratio) {
+            // Target standard 16:9 aspect ratio without horizontal stretching
+            std::uint32_t w = half_w;
+            std::uint32_t h = (w * 9) / 16;
+            if (h > total_h) {
+                h = total_h;
+                w = (h * 16) / 9;
+            }
+            const std::uint32_t offset_x = (half_w - w) / 2;
+            const std::uint32_t offset_y = (total_h - h) / 2;
+            rects[0] = {offset_x, offset_y, w, h};
+            rects[1] = {half_w + offset_x, offset_y, w, h};
+        } else {
+            rects[0] = {0, 0, half_w, total_h};
+            rects[1] = {half_w, 0, total_w - half_w, total_h};
+        }
+    } else {
+        // Multi-monitor on a single display falls back to horizontal split
+        const std::uint32_t half_h = total_h / 2;
+        if (preserve_aspect_ratio) {
+            std::uint32_t w = (half_h * 16) / 9;
+            std::uint32_t h = half_h;
+            if (w > total_w) {
+                w = total_w;
+                h = (w * 9) / 16;
+            }
+            const std::uint32_t offset_x = (total_w - w) / 2;
+            const std::uint32_t offset_y = (half_h - h) / 2;
+            rects[0] = {offset_x, offset_y, w, h};
+            rects[1] = {offset_x, half_h + offset_y, w, h};
+        } else {
+            rects[0] = {0, 0, total_w, half_h};
+            rects[1] = {0, half_h, total_w, total_h - half_h};
+        }
+    }
+    return rects;
+}
+
+// Computes 2-player viewports across physical monitors
+inline std::array<ViewportRect, 2> compute_multi_monitor_viewports(
+    const std::vector<ViewportRect>& monitors) noexcept
+{
+    std::array<ViewportRect, 2> rects{};
+    if (monitors.empty()) return rects;
+    if (monitors.size() >= 2) {
+        rects[0] = monitors[0];
+        rects[1] = monitors[1];
+    } else {
+        // Fall back to horizontal split on the single available monitor
+        const auto& m = monitors[0];
+        const std::uint32_t half_h = m.height / 2;
+        rects[0] = {m.x, m.y, m.width, half_h};
+        rects[1] = {m.x, m.y + half_h, m.width, m.height - half_h};
+    }
+    return rects;
+}
+
+// Pure logic for XInput slot virtualization (Decision 4)
+// When splitscreen is active:
+// - Slot 0 queries route to assigned physical pad
+// - Slots 1..3 return false (disconnected)
+// When inactive:
+// - Pass through query_slot 1:1
+inline bool remap_pad_slot_logic(
+    bool is_guest,
+    bool splitscreen_active,
+    std::uint32_t query_slot,
+    std::uint32_t p1_pad,
+    std::uint32_t guest_pad,
+    std::uint32_t& out_physical_pad) noexcept
+{
+    if (is_guest) {
+        if (query_slot == 0) {
+            out_physical_pad = guest_pad;
+            return true;
+        }
+        return false;
+    }
+
+    if (splitscreen_active) {
+        if (query_slot == 0) {
+            out_physical_pad = p1_pad;
+            return true;
+        }
+        return false;
+    }
+
+    out_physical_pad = query_slot;
+    return true;
+}
+
+// Monotonic clock helper in milliseconds
+inline std::uint64_t current_time_ms() noexcept {
+    using namespace std::chrono;
+    return static_cast<std::uint64_t>(
+        duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count()
+    );
+}
+
+// Graphics optimization presets (Slice 1.8, Decision 56)
+inline std::vector<std::string> default_graphics_presets() noexcept {
+    return {"Low", "Medium", "High", "Ultra"};
+}
+
+inline std::string next_graphics_preset(
+    std::string_view current,
+    const std::vector<std::string>& available) noexcept
+{
+    if (available.empty()) return "Low";
+    for (std::size_t i = 0; i < available.size(); ++i) {
+        if (available[i] == current) {
+            return available[(i + 1) % available.size()];
+        }
+    }
+    return available[0];
+}
+
+// Inter-process state block shared between Host and Guest (Slice 1.8 refinement, Decision 56)
+struct SplitscreenIPCState {
+    std::uint32_t magic{0x53504C54}; // 'SPLT'
+    std::uint32_t version{1};
+    std::uint32_t sequence{0};
+    char graphics_preset[64]{"Low"};
+    bool optimize_graphics{true};
+    bool hdr_enabled{false};
+    bool show_fps{false};
+};
+
+// Two-step controller join state machine (Slice 1.7, Decision 55)
+enum class JoinPromptState : std::uint8_t {
+    idle,
+    armed,
+    spawning
+};
+
+inline std::string_view join_prompt_state_name(JoinPromptState s) noexcept {
+    switch (s) {
+        case JoinPromptState::idle:     return "idle";
+        case JoinPromptState::armed:    return "armed";
+        case JoinPromptState::spawning: return "spawning";
+    }
+    return "idle";
+}
+
+enum class JoinPromptEvent : std::uint8_t {
+    none,
+    prompt_arm,        // First START: shows "Player 2: press START again to join"
+    confirmed,         // Second START within window: spawn P2
+    cancelled,         // Cancelled by another button on the armed pad or disconnect
+    timeout,           // 5s window expired without second START
+    blocked_by_guard   // START pressed but blocked by safety guard (e.g. not singleplayer freeskate)
+};
+
+class JoinPromptStateMachine {
+public:
+    static constexpr std::uint64_t kConfirmWindowMs = 5000;
+
+    JoinPromptState state() const noexcept { return state_; }
+    std::uint32_t armed_slot() const noexcept { return armed_slot_; }
+    std::uint64_t arm_time_ms() const noexcept { return arm_time_ms_; }
+    bool is_armed() const noexcept { return state_ == JoinPromptState::armed; }
+    bool is_spawning() const noexcept { return state_ == JoinPromptState::spawning; }
+
+    void reset() noexcept {
+        state_ = JoinPromptState::idle;
+        armed_slot_ = 0;
+        arm_time_ms_ = 0;
+        for (auto& down : slot_start_down_) {
+            down = false;
+        }
+    }
+
+    JoinPromptEvent check_timeout(std::uint64_t now_ms) noexcept {
+        if (state_ == JoinPromptState::armed) {
+            if (now_ms >= arm_time_ms_ && (now_ms - arm_time_ms_) > kConfirmWindowMs) {
+                reset();
+                return JoinPromptEvent::timeout;
+            }
+        }
+        return JoinPromptEvent::none;
+    }
+
+    // Process a tick for a candidate gamepad slot.
+    // slot: gamepad slot index (0..3)
+    // connected: whether controller is connected
+    // wButtons: XInput wButtons bitmask
+    // now_ms: current monotonic time in milliseconds
+    // guard_passed: true if safety guards allow splitscreen (singleplayer freeskate)
+    JoinPromptEvent update_slot(
+        std::uint32_t slot,
+        bool connected,
+        std::uint16_t wButtons,
+        std::uint64_t now_ms,
+        bool guard_passed) noexcept
+    {
+        if (slot >= 4) return JoinPromptEvent::none;
+
+        if (state_ == JoinPromptState::spawning) {
+            return JoinPromptEvent::none;
+        }
+
+        constexpr std::uint16_t kStartMask = 0x0010; // XINPUT_GAMEPAD_START
+
+        if (state_ == JoinPromptState::armed) {
+            // Check timeout first
+            if (now_ms >= arm_time_ms_ && (now_ms - arm_time_ms_) > kConfirmWindowMs) {
+                reset();
+                return JoinPromptEvent::timeout;
+            }
+
+            // Only inputs on the armed controller affect confirmation/cancellation
+            if (slot == armed_slot_) {
+                if (!connected) {
+                    reset();
+                    return JoinPromptEvent::cancelled;
+                }
+
+                const bool start_down = (wButtons & kStartMask) != 0;
+                const bool other_down = (wButtons & ~kStartMask) != 0;
+
+                if (other_down) {
+                    reset();
+                    return JoinPromptEvent::cancelled;
+                }
+
+                const bool prev_down = slot_start_down_[slot];
+                slot_start_down_[slot] = start_down;
+
+                // A second START press (transition from released to pressed)
+                if (start_down && !prev_down) {
+                    state_ = JoinPromptState::spawning;
+                    return JoinPromptEvent::confirmed;
+                }
+            }
+            return JoinPromptEvent::none;
+        }
+
+        // State is idle
+        if (!connected) {
+            slot_start_down_[slot] = false;
+            return JoinPromptEvent::none;
+        }
+
+        const bool start_down = (wButtons & kStartMask) != 0;
+        const bool prev_down = slot_start_down_[slot];
+        slot_start_down_[slot] = start_down;
+
+        if (start_down && !prev_down) {
+            // Fresh START press while idle
+            if (!guard_passed) {
+                return JoinPromptEvent::blocked_by_guard;
+            }
+            state_ = JoinPromptState::armed;
+            armed_slot_ = slot;
+            arm_time_ms_ = now_ms;
+            return JoinPromptEvent::prompt_arm;
+        }
+
+        return JoinPromptEvent::none;
+    }
+
+private:
+    JoinPromptState state_{JoinPromptState::idle};
+    std::uint32_t armed_slot_{0};
+    std::uint64_t arm_time_ms_{0};
+    std::array<bool, 4> slot_start_down_{false, false, false, false};
+};
+
+} // namespace dingosdk::splitscreen
