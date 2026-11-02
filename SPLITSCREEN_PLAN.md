@@ -39,6 +39,9 @@ flowchart TD
     CoreService -->|"Win32 & Netcode"| Instances["Multi-Instance Skate.exe Processes<br>(Job Object, SetWindowPos, XInput Hooks, Loopback 127.0.0.1:25200)"]
 ```
 
+> [!IMPORTANT]
+> **Splitscreen Source Rule:** *New splitscreen features go in their own file; `splitscreen_service.cpp` stays a thin facade.* Shared internal declarations live in `Extension/Splitscreen/splitscreen_internal.h` under `namespace dingosdk::splitscreen::detail`.
+
 ### Current Status Matrix
 
 | Subsystem | Status | Location / Implementation Details |

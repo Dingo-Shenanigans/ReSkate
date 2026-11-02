@@ -287,14 +287,22 @@ Splitscreen runs two independent `Skate.exe` instances (host and guest), each in
 
 | Piece | File | Role |
 |---|---|---|
-| Service, spawner, tiling, focus hooks | `Extension/Splitscreen/splitscreen_service.cpp` | `GetForegroundWindow`, `GetActiveWindow`, `GetFocus` and `IsIconic` hooks, the focus message loop, `remap_pad_slot`, `XInputSetState` virtualization, `spawn_p2`, Job Object, window tiling |
-| Pure logic | `Extension/Splitscreen/splitscreen_model.h` | layout math, `remap_pad_slot_logic` (unit tested without the game) |
+| Service facade & lifecycle | `Extension/Splitscreen/splitscreen_service.cpp` | `init`, `tick`, guest string localization overrides |
+| Shared state & atomics | `Extension/Splitscreen/splitscreen_state.cpp` | `ServiceContext`, lock-free atomics, `sync_atomics`, getters and setters |
+| Window management & tiling | `Extension/Splitscreen/splitscreen_windows.cpp` | Window enumeration, borderless styling, tiling, placeholder and backdrop windows |
+| Fake focus & hooks | `Extension/Splitscreen/splitscreen_focus.cpp` | `GetForegroundWindow`, `GetActiveWindow`, `GetFocus`, and `IsIconic` hooks, ProtoInput-style message loop |
+| Input virtualization | `Extension/Splitscreen/splitscreen_input.cpp` | Controller slot routing, XInput virtualization, rumble suppression, join prompt state machine |
+| Process spawner & containment | `Extension/Splitscreen/splitscreen_spawn.cpp` | Win32 Job Object containment, child process spawning, command line parsing, remote injection |
+| Graphics optimizations | `Extension/Splitscreen/splitscreen_graphics.cpp` | System HDR detection, graphics optimization overrides, preset cycling and discovery |
+| CPU affinity | `Extension/Splitscreen/splitscreen_cpu.cpp` | Core affinity partitioning, CPU half-masking, tick rate logging |
+| Shared internal declarations | `Extension/Splitscreen/splitscreen_internal.h` | Internal `detail` namespace declarations shared across splitscreen files |
+| Pure logic | `Extension/Splitscreen/splitscreen_model.h` | Layout math, `remap_pad_slot_logic` (unit tested without the game) |
 | Public interface | `Extension/Splitscreen/splitscreen_service.h` | `is_unfocused_render_enabled`, `remap_pad_slot`, `is_pad_active`, `is_verbose_logging` |
-| Window message filter | `Extension/UI/Overlay/overlay_input.cpp` (`window_proc`) | rewrites or swallows deactivation messages before the game sees them |
-| XInput slot virtualization | `Extension/UI/Overlay/input_capture.cpp` | remaps virtual pad 0 to the instance's physical pad; the overlay gate does not blank the pad for the unfocused instance |
-| Present override | `Extension/UI/Overlay/overlay.cpp` | forces `SyncInterval = 0` while unfocused rendering is on |
+| Window message filter | `Extension/UI/Overlay/overlay_input.cpp` (`window_proc`) | Rewrites or swallows deactivation messages before the game sees them |
+| XInput slot virtualization | `Extension/UI/Overlay/input_capture.cpp` | Remaps virtual pad 0 to the instance's physical pad; overlay gate does not blank the pad for unfocused instance |
+| Present override | `Extension/UI/Overlay/overlay.cpp` | Forces `SyncInterval = 0` while unfocused rendering is on |
 | Plugin API | `Extension/Plugins/plugin_api_splitscreen.cpp` | `reskate.splitscreen.*`, behind the splitscreen permission in `plugin_manifest.cpp` |
-| Tests | `Extension/Splitscreen/Test/splitscreen_tests.cpp` | slot mapping and layout; focus, audio and FPS behaviour are checked in game only |
+| Tests | `Extension/Splitscreen/Test/splitscreen_tests.cpp` | Slot mapping and layout; focus, audio and FPS behaviour are checked in game only |
 
 The reasoning and the full technique table are in Decision 61 of [SPLITSCREEN_PLAN.md](SPLITSCREEN_PLAN.md).
 
