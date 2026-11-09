@@ -1531,10 +1531,13 @@ public:
     virtual bool splitscreen_is_preserve_aspect() { return false; }
     virtual void splitscreen_set_audio_mode(std::string_view /*mode*/) {}
     virtual std::string splitscreen_get_audio_mode() { return "full_both"; }
+    virtual void splitscreen_set_audio_inverted(bool /*inverted*/) {}
+    virtual bool splitscreen_is_audio_inverted() { return false; }
     virtual void splitscreen_spawn_p2() {}
     virtual void splitscreen_despawn_p2() {}
     virtual void splitscreen_dropout() {}
     virtual bool splitscreen_is_p2_spawned() { return false; }
+    virtual bool splitscreen_is_active() { return false; }
     virtual void splitscreen_teleport_p2_to_p1() {}
     virtual void splitscreen_set_pad(std::uint32_t /*player*/, std::uint32_t /*pad*/) {}
     virtual std::uint32_t splitscreen_get_pad(std::uint32_t /*player*/) { return 0; }
@@ -1549,9 +1552,29 @@ public:
     virtual std::string splitscreen_get_graphics_preset() { return "Low"; }
     virtual void splitscreen_set_graphics_preset(std::string_view /*preset*/) {}
     virtual std::vector<std::string> splitscreen_get_graphics_presets() { return {"Low", "Medium", "High", "Ultra"}; }
+    virtual std::string splitscreen_get_target_framerate() { return "60 FPS"; }
+    virtual void splitscreen_set_target_framerate(std::string_view /*fps*/) {}
     virtual bool splitscreen_is_show_fps() { return false; }
     virtual void splitscreen_set_show_fps(bool /*show*/) {}
     virtual bool splitscreen_is_hdr_enabled() { return false; }
+    virtual bool splitscreen_is_splitscreen_profile_active() { return false; }
+    virtual void splitscreen_set_splitscreen_profile_active(bool /*active*/) {}
+    struct PluginMonitorInfo {
+        std::size_t index{};
+        std::string name;
+        std::uint32_t width{}, height{};
+        bool is_primary{false};
+    };
+    virtual std::vector<PluginMonitorInfo> splitscreen_get_monitors_info() { return {}; }
+    virtual void splitscreen_identify_monitors() {}
+    virtual std::uint32_t splitscreen_get_player_monitor(std::uint32_t /*player*/) { return 0; }
+    virtual void splitscreen_set_player_monitor(std::uint32_t /*player*/, std::uint32_t /*monitor*/) {}
+    virtual bool splitscreen_is_monitor_windows_hdr(std::size_t /*monitor*/) { return false; }
+    virtual bool splitscreen_is_monitor_hdr(std::size_t /*monitor*/) { return false; }
+    virtual void splitscreen_set_monitor_hdr(std::size_t /*monitor*/, bool /*enabled*/) {}
+    virtual bool splitscreen_apply_tier_setting(std::string_view /*key*/, std::string_view /*value*/) { return false; }
+    virtual std::string splitscreen_read_tier_setting(std::string_view /*key*/) { return {}; }
+    virtual void splitscreen_request_tier_rebuild() {}
 };
 
 // "F7", "Ctrl+K", "Shift+Alt+1", "Space"; or a pad combo, "Pad.LB+Pad.RB", "Pad.A", "Pad.Up"...

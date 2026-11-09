@@ -71,7 +71,7 @@ can only be checked in the game, say so, and say what you did and did not verify
 - **Splitscreen uses a built-in multi-instance architecture.** Couch co-op runs independent `Skate.exe`
   instances coordinated over local loopback (`127.0.0.1:25200`). Core engine primitives (Win32
   `CreateProcessW` spawner, Job Object lifecycle, `SetWindowPos` borderless tiling, per-instance XInput
-  slot virtualization, audio pan hooks) live in `Extension/Splitscreen/`. These are exposed via sandboxed
+  slot virtualization, audio pan hooks) live in `Extension/Splitscreen/`. Splitscreen graphics profiles (`splitscreen.T`) are isolated from singleplayer settings (`skate.T`) via Win32 file redirection hooks in `Extension/Boot/user_data_redirect.cpp`; when active, Frostbite saves to `splitscreen.T`, dynamically renames the pause menu to "Splitscreen Graphics", and applies settings in-place via native `TierManager::set_user_setting` (`apply_tier_user_setting` / `read_tier_user_setting` in `Extension/Rendering/graphics_labels.cpp`) across all primary graphics sections (per-monitor Display HDR, Graphics Preset, Frame Rate, Resolution Scaling, Upscaling, and Graphics), synchronized across instances over IPC. These are exposed via sandboxed
   Luau APIs (`reskate.splitscreen.*`) in `Extension/Plugins/plugin_api_splitscreen.cpp` and presented
   to users through the Thunderstore-distributable plugin mod in `Mods/splitscreen/`.
 - **Plugins are sandboxed; keep them that way.** A new `reskate.*` API goes in

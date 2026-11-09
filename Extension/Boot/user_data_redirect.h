@@ -15,4 +15,11 @@ bool start_user_data_redirect(std::string& error) noexcept;
 // True only after both game folder lookups were redirected successfully.
 bool user_data_redirect_ready() noexcept;
 
+void set_splitscreen_profile_redirect(bool active) noexcept;
+bool is_splitscreen_profile_redirect() noexcept;
+void ensure_splitscreen_profile_container() noexcept;
+bool copy_container_directory(const std::filesystem::path& src, const std::filesystem::path& dst) noexcept;
+std::filesystem::path singleplayer_profile_container_path() noexcept;
+std::filesystem::path splitscreen_profile_container_path() noexcept;
+
 } // namespace dingosdk

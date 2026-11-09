@@ -75,6 +75,21 @@ static int ss_get_audio_mode(lua_State* L) {
     return 1;
 }
 
+static int ss_set_audio_inverted(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.set_audio_inverted");
+    const bool inverted = lua_toboolean(L, 1) != 0;
+    game(plugin).splitscreen_set_audio_inverted(inverted);
+    return 0;
+}
+
+static int ss_is_audio_inverted(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.is_audio_inverted");
+    lua_pushboolean(L, game(plugin).splitscreen_is_audio_inverted());
+    return 1;
+}
+
 static int ss_spawn_p2(lua_State* L) {
     auto& plugin = plugin_of(L);
     need(L, plugin, "splitscreen", "reskate.splitscreen.spawn_p2");
@@ -100,6 +115,13 @@ static int ss_is_p2_spawned(lua_State* L) {
     auto& plugin = plugin_of(L);
     need(L, plugin, "splitscreen", "reskate.splitscreen.is_p2_spawned");
     lua_pushboolean(L, game(plugin).splitscreen_is_p2_spawned());
+    return 1;
+}
+
+static int ss_is_active(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.is_active");
+    lua_pushboolean(L, game(plugin).splitscreen_is_active());
     return 1;
 }
 
@@ -215,6 +237,22 @@ static int ss_get_graphics_presets(lua_State* L) {
     return 1;
 }
 
+static int ss_get_target_framerate(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.get_target_framerate");
+    const auto fps = game(plugin).splitscreen_get_target_framerate();
+    lua_pushlstring(L, fps.data(), fps.size());
+    return 1;
+}
+
+static int ss_set_target_framerate(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.set_target_framerate");
+    const std::string text = checked_text(L, 1, 32, "the target framerate");
+    game(plugin).splitscreen_set_target_framerate(text);
+    return 0;
+}
+
 static int ss_is_show_fps(lua_State* L) {
     auto& plugin = plugin_of(L);
     need(L, plugin, "splitscreen", "reskate.splitscreen.is_show_fps");
@@ -237,6 +275,117 @@ static int ss_is_hdr_enabled(lua_State* L) {
     return 1;
 }
 
+static int ss_is_splitscreen_profile_active(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.is_splitscreen_profile_active");
+    lua_pushboolean(L, game(plugin).splitscreen_is_splitscreen_profile_active());
+    return 1;
+}
+
+static int ss_set_splitscreen_profile_active(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.set_splitscreen_profile_active");
+    const bool on = lua_toboolean(L, 1) != 0;
+    game(plugin).splitscreen_set_splitscreen_profile_active(on);
+    return 0;
+}
+
+static int ss_get_monitors_info(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.get_monitors_info");
+    const auto list = game(plugin).splitscreen_get_monitors_info();
+    lua_createtable(L, static_cast<int>(list.size()), 0);
+    for (int i = 0; i < static_cast<int>(list.size()); ++i) {
+        lua_createtable(L, 0, 5);
+        lua_pushinteger(L, static_cast<lua_Integer>(list[static_cast<std::size_t>(i)].index));
+        lua_setfield(L, -2, "index");
+        lua_pushlstring(L, list[static_cast<std::size_t>(i)].name.data(), list[static_cast<std::size_t>(i)].name.size());
+        lua_setfield(L, -2, "name");
+        lua_pushinteger(L, static_cast<lua_Integer>(list[static_cast<std::size_t>(i)].width));
+        lua_setfield(L, -2, "width");
+        lua_pushinteger(L, static_cast<lua_Integer>(list[static_cast<std::size_t>(i)].height));
+        lua_setfield(L, -2, "height");
+        lua_pushboolean(L, list[static_cast<std::size_t>(i)].is_primary);
+        lua_setfield(L, -2, "is_primary");
+        lua_rawseti(L, -2, i + 1);
+    }
+    return 1;
+}
+
+static int ss_identify_monitors(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.identify_monitors");
+    game(plugin).splitscreen_identify_monitors();
+    return 0;
+}
+
+static int ss_get_player_monitor(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.get_player_monitor");
+    const auto player = static_cast<std::uint32_t>(luaL_checkinteger(L, 1));
+    lua_pushinteger(L, game(plugin).splitscreen_get_player_monitor(player));
+    return 1;
+}
+
+static int ss_set_player_monitor(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.set_player_monitor");
+    const auto player = static_cast<std::uint32_t>(luaL_checkinteger(L, 1));
+    const auto monitor = static_cast<std::uint32_t>(luaL_checkinteger(L, 2));
+    game(plugin).splitscreen_set_player_monitor(player, monitor);
+    return 0;
+}
+
+static int ss_is_monitor_windows_hdr_enabled(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.is_monitor_windows_hdr_enabled");
+    const auto monitor = static_cast<std::size_t>(luaL_checkinteger(L, 1));
+    lua_pushboolean(L, game(plugin).splitscreen_is_monitor_windows_hdr(monitor));
+    return 1;
+}
+
+static int ss_is_monitor_hdr_enabled(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.is_monitor_hdr_enabled");
+    const auto monitor = static_cast<std::size_t>(luaL_checkinteger(L, 1));
+    lua_pushboolean(L, game(plugin).splitscreen_is_monitor_hdr(monitor));
+    return 1;
+}
+
+static int ss_set_monitor_hdr_enabled(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.set_monitor_hdr_enabled");
+    const auto monitor = static_cast<std::size_t>(luaL_checkinteger(L, 1));
+    const bool on = lua_toboolean(L, 2) != 0;
+    game(plugin).splitscreen_set_monitor_hdr(monitor, on);
+    return 0;
+}
+
+static int ss_apply_tier_setting(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.apply_tier_setting");
+    const std::string key = checked_text(L, 1, 64, "the setting key");
+    const std::string value = checked_text(L, 2, 64, "the setting value");
+    lua_pushboolean(L, game(plugin).splitscreen_apply_tier_setting(key, value));
+    return 1;
+}
+
+static int ss_read_tier_setting(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.read_tier_setting");
+    const std::string key = checked_text(L, 1, 64, "the setting key");
+    const auto val = game(plugin).splitscreen_read_tier_setting(key);
+    lua_pushlstring(L, val.data(), val.size());
+    return 1;
+}
+
+static int ss_request_tier_rebuild(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.request_tier_rebuild");
+    game(plugin).splitscreen_request_tier_rebuild();
+    return 0;
+}
+
 } // namespace
 
 void install_splitscreen_api([[maybe_unused]] Plugin& plugin, lua_State* L) {
@@ -249,10 +398,13 @@ void install_splitscreen_api([[maybe_unused]] Plugin& plugin, lua_State* L) {
         {"is_preserve_aspect", ss_is_preserve_aspect},
         {"set_audio_mode", ss_set_audio_mode},
         {"get_audio_mode", ss_get_audio_mode},
+        {"set_audio_inverted", ss_set_audio_inverted},
+        {"is_audio_inverted", ss_is_audio_inverted},
         {"spawn_p2", ss_spawn_p2},
         {"despawn_p2", ss_despawn_p2},
         {"dropout", ss_dropout},
         {"is_p2_spawned", ss_is_p2_spawned},
+        {"is_active", ss_is_active},
         {"teleport_p2_to_p1", ss_teleport_p2},
         {"set_pad", ss_set_pad},
         {"get_pad", ss_get_pad},
@@ -267,9 +419,28 @@ void install_splitscreen_api([[maybe_unused]] Plugin& plugin, lua_State* L) {
         {"get_graphics_preset", ss_get_graphics_preset},
         {"set_graphics_preset", ss_set_graphics_preset},
         {"get_graphics_presets", ss_get_graphics_presets},
+        {"get_target_framerate", ss_get_target_framerate},
+        {"set_target_framerate", ss_set_target_framerate},
         {"is_show_fps", ss_is_show_fps},
         {"set_show_fps", ss_set_show_fps},
-        {"is_hdr_enabled", ss_is_hdr_enabled}
+        {"is_hdr_enabled", ss_is_hdr_enabled},
+                {"is_splitscreen_profile_active", ss_is_splitscreen_profile_active},
+        {"set_splitscreen_profile_active", ss_set_splitscreen_profile_active},
+        {"get_monitors_info", ss_get_monitors_info},
+        {"identify_monitors", ss_identify_monitors},
+        {"get_player_monitor", ss_get_player_monitor},
+        {"set_player_monitor", ss_set_player_monitor},
+        {"is_monitor_windows_hdr_enabled", ss_is_monitor_windows_hdr_enabled},
+        {"is_monitor_hdr_enabled", ss_is_monitor_hdr_enabled},
+        {"set_monitor_hdr_enabled", ss_set_monitor_hdr_enabled},
+        {"apply_tier_setting", ss_apply_tier_setting},
+        {"read_tier_setting", ss_read_tier_setting},
+        {"request_tier_rebuild", ss_request_tier_rebuild},
+        {"is_preserve_aspect_ratio", ss_is_preserve_aspect},
+        {"set_preserve_aspect_ratio", ss_set_preserve_aspect},
+        {"get_player_pad", ss_get_pad},
+        {"set_player_pad", ss_set_pad},
+        {"status_string", ss_status}
     });
 }
 

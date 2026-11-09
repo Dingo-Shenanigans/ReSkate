@@ -215,6 +215,7 @@ add_library(dingosdk_runtime SHARED
     Extension/Splitscreen/splitscreen_focus.cpp
     Extension/Splitscreen/splitscreen_input.cpp
     Extension/Splitscreen/splitscreen_spawn.cpp
+    Extension/Splitscreen/splitscreen_audio.cpp
     Extension/Splitscreen/splitscreen_service.cpp
     Launcher/game_settings.cpp
     Extension/Skater/physics_tuning.cpp

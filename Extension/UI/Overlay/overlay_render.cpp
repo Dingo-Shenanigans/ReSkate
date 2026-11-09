@@ -25,7 +25,39 @@ namespace {
 // The overlay's output transfer (setup_graphics), for the screen look (it grades colour in SDR only)
 // and the viewmodel, with white's brightness in nits.
 int output_transfer{};
-float output_white_nits{80};`r`n// The window-to-buffer scale fit_display_to_buffer last applied, for the mouse positions the item`r`n// browser takes from the window's own messages (item_browser_overlay.cpp). Render thread only.`r`nImVec2 window_scale{1.0f, 1.0f};`r`n`r`nvoid draw_splitscreen_fps() {`r`n    if (!dingosdk::splitscreen::is_show_fps()) return;`r`n    auto* draw = ImGui::GetBackgroundDrawList();`r`n    if (!draw) return;`r`n`r`n    const float fps = ImGui::GetIO().Framerate;`r`n    const std::string text = std::format("{:.0f} FPS", fps);`r`n`r`n    const ImVec2 display_size = ImGui::GetIO().DisplaySize;`r`n    if (display_size.x <= 0 || display_size.y <= 0) return;`r`n`r`n    auto* font = state().menu.bold ? state().menu.bold : ImGui::GetFont();`r`n    const float font_size = 18.0f;`r`n    const ImVec2 text_size = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, text.c_str());`r`n`r`n    const float pad_x = 8.0f;`r`n    const float pad_y = 4.0f;`r`n    const ImVec2 box_max(display_size.x - 12.0f, 12.0f + text_size.y + pad_y * 2.0f);`r`n    const ImVec2 box_min(box_max.x - text_size.x - pad_x * 2.0f, 12.0f);`r`n`r`n    draw->AddRectFilled(box_min, box_max, IM_COL32(0, 0, 0, 160), 4.0f);`r`n    draw->AddRect(box_min, box_max, IM_COL32(255, 255, 255, 40), 4.0f);`r`n    const ImU32 text_col = (fps >= 55.0f) ? IM_COL32(80, 230, 80, 255) :`r`n                           (fps >= 30.0f) ? IM_COL32(240, 200, 50, 255) :`r`n                                            IM_COL32(235, 70, 70, 255);`r`n    draw->AddText(font, font_size, ImVec2(box_min.x + pad_x, box_min.y + pad_y), text_col, text.c_str());`r`n}
+float output_white_nits{80};
+// The window-to-buffer scale fit_display_to_buffer last applied, for the mouse positions the item
+// browser takes from the window's own messages (item_browser_overlay.cpp). Render thread only.
+ImVec2 window_scale{1.0f, 1.0f};
+
+void draw_splitscreen_fps() {
+    if (!dingosdk::splitscreen::is_show_fps()) return;
+    if (!dingosdk::splitscreen::is_guest() && !dingosdk::splitscreen::is_p2_spawned()) return;
+    auto* draw = ImGui::GetBackgroundDrawList();
+    if (!draw) return;
+
+    const float fps = ImGui::GetIO().Framerate;
+    const std::string text = std::format("{:.0f} FPS", fps);
+
+    const ImVec2 display_size = ImGui::GetIO().DisplaySize;
+    if (display_size.x <= 0 || display_size.y <= 0) return;
+
+    auto* font = state().menu.bold ? state().menu.bold : ImGui::GetFont();
+    const float font_size = 18.0f;
+    const ImVec2 text_size = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, text.c_str());
+
+    const float pad_x = 8.0f;
+    const float pad_y = 4.0f;
+    const ImVec2 box_max(display_size.x - 12.0f, 12.0f + text_size.y + pad_y * 2.0f);
+    const ImVec2 box_min(box_max.x - text_size.x - pad_x * 2.0f, 12.0f);
+
+    draw->AddRectFilled(box_min, box_max, IM_COL32(0, 0, 0, 160), 4.0f);
+    draw->AddRect(box_min, box_max, IM_COL32(255, 255, 255, 40), 4.0f);
+    const ImU32 text_col = (fps >= 55.0f) ? IM_COL32(80, 230, 80, 255) :
+                           (fps >= 30.0f) ? IM_COL32(240, 200, 50, 255) :
+                                            IM_COL32(235, 70, 70, 255);
+    draw->AddText(font, font_size, ImVec2(box_min.x + pad_x, box_min.y + pad_y), text_col, text.c_str());
+}
 }
 ImVec2 window_to_buffer_scale() { return window_scale; }
 

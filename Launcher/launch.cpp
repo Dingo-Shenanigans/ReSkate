@@ -952,6 +952,7 @@ DWORD start_game(const Session& session, const launcher::LaunchOptions& options,
             CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, nullptr, paths.directory.c_str(),
             &startup, &process)) win32_failure(L"CreateProcessW(Skate.exe)");
     ChildProcess child(process);
+    AllowSetForegroundWindow(child.id());
     if (created) created(child.id());
     logging::write(logging::Level::info, logging::Channel::launcher, L"Created suspended Skate.exe process " + std::to_wstring(child.id()));
 
@@ -987,6 +988,7 @@ DWORD start_game(const Session& session, const launcher::LaunchOptions& options,
     logging::write(logging::Level::info, logging::Channel::launcher, L"ReSkate.dll initialization confirmed");
 
     loader_gate.resume();
+    AllowSetForegroundWindow(child.id());
     child.release();
     logging::write(logging::Level::info, logging::Channel::launcher, L"Skate.exe resumed; launcher complete");
     return child.id();

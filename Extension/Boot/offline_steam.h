@@ -16,4 +16,7 @@ bool install(HMODULE steam_module, std::string& error) noexcept;
 // The SteamID the stand-in reports (launcher::offline_steam_id).
 std::uint64_t steam_id() noexcept;
 
+// The SteamID assigned to a splitscreen guest instance.
+std::uint64_t guest_steam_id(std::uint32_t slot = 1) noexcept;
+
 } // namespace dingosdk::offline_steam

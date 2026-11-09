@@ -1,8 +1,11 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cwchar>
 #include <cwctype>
 #include <map>
@@ -35,9 +38,62 @@ inline std::string_view audio_mode_name(AudioMode mode) noexcept {
 }
 
 inline AudioMode parse_audio_mode(std::string_view text) noexcept {
-    if (text == "spatial_pan" || text == "pan" || text == "spatial") return AudioMode::spatial_pan;
-    if (text == "mute_guest" || text == "mute_p2" || text == "p1_only") return AudioMode::mute_guest;
+    if (text == "spatial_pan" || text == "pan" || text == "spatial" || text == "separated") return AudioMode::spatial_pan;
+    if (text == "mute_guest" || text == "mute_p2" || text == "p1_only" || text == "mute") return AudioMode::mute_guest;
     return AudioMode::full_both;
+}
+
+struct ChannelVolumes {
+    float left{1.0f};
+    float right{1.0f};
+
+    bool operator==(const ChannelVolumes& other) const noexcept {
+        return std::fabs(left - other.left) < 0.001f && std::fabs(right - other.right) < 0.001f;
+    }
+};
+
+// Computes per-instance master channel volume multipliers (Decisions 7, 53)
+inline ChannelVolumes compute_channel_volumes(
+    AudioMode mode,
+    bool is_guest,
+    Layout layout = Layout::horizontal,
+    bool inverted = false) noexcept
+{
+    if (mode == AudioMode::full_both) {
+        return {1.0f, 1.0f};
+    }
+
+    if (mode == AudioMode::mute_guest) {
+        if (is_guest) {
+            return {0.0f, 0.0f};
+        }
+        return {1.0f, 1.0f};
+    }
+
+    // mode == AudioMode::spatial_pan (Separated Audio)
+    // Vertical split: Left viewport (P1) routes to Left channel, Right viewport (P2) routes to Right channel
+    // Horizontal split / Multi-Monitor: Default P1 -> Left, P2 -> Right
+    (void)layout;
+    bool route_left = !is_guest;
+    if (inverted) {
+        route_left = !route_left;
+    }
+
+    if (route_left) {
+        return {1.0f, 0.0f};
+    } else {
+        return {0.0f, 1.0f};
+    }
+}
+
+// Downmixes stereo PCM audio frames to center-mixed mono across channels 0 and 1 (Decisions 7, 16)
+inline void downmix_stereo_to_mono(float* left, float* right, std::size_t frames) noexcept {
+    if (!left || !right || frames == 0) return;
+    for (std::size_t i = 0; i < frames; ++i) {
+        const float mid = 0.5f * (left[i] + right[i]);
+        left[i] = mid;
+        right[i] = mid;
+    }
 }
 
 struct ViewportRect {
@@ -153,6 +209,32 @@ inline std::array<ViewportRect, 2> compute_multi_monitor_viewports(
     return rects;
 }
 
+// Computes the full-monitor backing layer rectangles for active splitscreen (Slice 1.9, Decision 57).
+// - In Multi-Monitor mode with 2+ displays, each monitor with a tile (monitors 0 and 1) is covered.
+// - In Single-Display mode (Horizontal, Vertical, or Multi-Monitor fallback), the active monitor is covered.
+inline std::vector<ViewportRect> compute_backing_rects(
+    const ViewportRect& active_monitor,
+    const std::vector<ViewportRect>& all_monitors,
+    Layout lay) noexcept
+{
+    std::vector<ViewportRect> rects;
+    if (lay == Layout::multi_monitor && all_monitors.size() >= 2) {
+        if (all_monitors[0].width > 0 && all_monitors[0].height > 0) {
+            rects.push_back(all_monitors[0]);
+        }
+        if (all_monitors[1].width > 0 && all_monitors[1].height > 0) {
+            rects.push_back(all_monitors[1]);
+        }
+        return rects;
+    }
+    if (active_monitor.width > 0 && active_monitor.height > 0) {
+        rects.push_back(active_monitor);
+    } else if (!all_monitors.empty() && all_monitors[0].width > 0 && all_monitors[0].height > 0) {
+        rects.push_back(all_monitors[0]);
+    }
+    return rects;
+}
+
 // Pure logic for XInput slot virtualization (Decision 4)
 // When splitscreen is active:
 // - Slot 0 queries route to assigned physical pad
@@ -213,16 +295,236 @@ inline std::string next_graphics_preset(
     return available[0];
 }
 
+inline int preset_to_level(std::string_view preset) noexcept {
+    std::string lower(preset);
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (lower.find("ultra") != std::string_view::npos || lower.find("max") != std::string_view::npos) return 3;
+    if (lower.find("high") != std::string_view::npos || lower.find("quality") != std::string_view::npos) return 2;
+    if (lower.find("medium") != std::string_view::npos || lower.find("balanced") != std::string_view::npos) return 1;
+    return 0; // Low / Minimum / Performance
+}
+
+inline constexpr std::size_t kMaxMonitors = 4;
+
+// The graphics options written into a guest's settings container. The host's current splitscreen
+// options always win; the preset-derived fallback only fills in when the host has none. (Before,
+// the guest container's own options won whenever they were non-empty, so a guest booted with stale
+// graphics instead of the splitscreen profile.)
+inline std::string guest_options_to_write(std::string_view host_options, std::string_view fallback) {
+    return std::string(host_options.empty() ? fallback : host_options);
+}
+
+// Resolves which physical monitor index (0..kMaxMonitors-1) an instance occupies
+// for a given layout, total monitor count, and per-player monitor indices.
+// - In Multi-Monitor mode with 2+ displays: Host occupies p1_monitor, Guest occupies p2_monitor.
+// - In Horizontal or Vertical splitscreen (or single-display fallback): both Host and Guest
+//   occupy p1_monitor.
+inline std::size_t resolve_monitor_index_for_layout(
+    Layout lay,
+    std::size_t monitor_count,
+    std::size_t p1_monitor,
+    std::size_t p2_monitor,
+    bool for_guest) noexcept
+{
+    if (monitor_count == 0) return 0;
+    const std::size_t max_idx = std::min<std::size_t>(monitor_count - 1, kMaxMonitors - 1);
+    if (lay == Layout::multi_monitor && monitor_count >= 2) {
+        const std::size_t target = for_guest ? p2_monitor : p1_monitor;
+        if (target < monitor_count) {
+            return std::min<std::size_t>(target, max_idx);
+        }
+        return for_guest ? 1 : 0;
+    }
+    if (p1_monitor < monitor_count) {
+        return std::min<std::size_t>(p1_monitor, max_idx);
+    }
+    return 0;
+}
+
+inline std::size_t resolve_monitor_index_for_layout(
+    Layout lay,
+    std::size_t monitor_count,
+    std::size_t host_monitor_index,
+    bool for_guest) noexcept
+{
+    return resolve_monitor_index_for_layout(lay, monitor_count, host_monitor_index, 1, for_guest);
+}
+
+struct PlayerMonitorAssignment {
+    std::uint32_t p1_monitor{};
+    std::uint32_t p2_monitor{};
+
+    bool operator==(const PlayerMonitorAssignment& other) const noexcept {
+        return p1_monitor == other.p1_monitor && p2_monitor == other.p2_monitor;
+    }
+};
+
+// In multi-monitor mode, instances must not occupy the same monitor.
+// If monitor_count equals the number of players (2), rotate them upon selection.
+inline PlayerMonitorAssignment resolve_player_monitors_on_change(
+    std::uint32_t current_p1,
+    std::uint32_t current_p2,
+    std::uint32_t changing_player_slot,
+    std::uint32_t selected_monitor,
+    std::uint32_t monitor_count,
+    Layout layout) noexcept
+{
+    if (monitor_count == 0) {
+        return {0, 0};
+    }
+    const std::uint32_t clamped = std::min(selected_monitor, monitor_count - 1);
+    if (layout != Layout::multi_monitor || monitor_count < 2) {
+        if (changing_player_slot == 0) {
+            return {clamped, current_p2};
+        } else {
+            return {current_p1, clamped};
+        }
+    }
+
+    if (monitor_count == 2) {
+        if (changing_player_slot == 0) {
+            return {clamped, 1 - clamped};
+        } else {
+            return {1 - clamped, clamped};
+        }
+    }
+
+    if (changing_player_slot == 0) {
+        std::uint32_t new_p2 = current_p2;
+        if (new_p2 == clamped) {
+            new_p2 = (clamped + 1) % monitor_count;
+        }
+        return {clamped, new_p2};
+    } else {
+        std::uint32_t new_p1 = current_p1;
+        if (new_p1 == clamped) {
+            new_p1 = (clamped + 1) % monitor_count;
+        }
+        return {new_p1, clamped};
+    }
+}
+
+inline PlayerMonitorAssignment ensure_distinct_monitors_for_layout(
+    std::uint32_t p1,
+    std::uint32_t p2,
+    std::uint32_t monitor_count,
+    Layout layout) noexcept
+{
+    if (layout == Layout::multi_monitor && monitor_count >= 2 && p1 == p2) {
+        if (monitor_count == 2) {
+            return {p1, 1 - p1};
+        }
+        return {p1, (p1 + 1) % monitor_count};
+    }
+    return {p1, p2};
+}
+
 // Inter-process state block shared between Host and Guest (Slice 1.8 refinement, Decision 56)
 struct SplitscreenIPCState {
     std::uint32_t magic{0x53504C54}; // 'SPLT'
     std::uint32_t version{1};
     std::uint32_t sequence{0};
     char graphics_preset[64]{"Low"};
+    char target_framerate[32]{"60 FPS"};
+    char options_str[2048]{};
     bool optimize_graphics{true};
-    bool hdr_enabled{false};
+    bool monitor_hdr[kMaxMonitors]{false, false, false, false};
+    std::uint32_t host_monitor_index{0};
+    std::uint32_t p1_monitor{0};
+    std::uint32_t p2_monitor{1};
     bool show_fps{false};
+    bool splitscreen_profile_active{false};
+    Layout layout{Layout::horizontal};
+    bool preserve_aspect_ratio{true};
+    AudioMode audio_mode{AudioMode::full_both};
+    bool audio_inverted{false};
+
+    // Multiplayer Session Sync (Phase 2, Decision 3)
+    std::uint64_t host_steam_id{0};
+    std::uint64_t host_secret{0};
+    std::uint16_t host_port{25200};
+    bool host_session_active{false};
 };
+
+struct LateralOffset {
+    float x{0.0f};
+    float z{0.0f};
+};
+
+// Computes lateral perpendicular offset from a skater heading in degrees (Decision 44).
+// 0 deg = +Z, 90 deg = +X (clockwise seen from above, trainer telemetry). Perpendicular to skater's right side.
+inline LateralOffset compute_lateral_offset(float heading_deg, float distance = 2.0f) noexcept {
+    const float rad = heading_deg * (3.14159265358979323846f / 180.0f);
+    return { distance * std::cos(rad), -distance * std::sin(rad) };
+}
+
+inline void compute_lateral_offset(float heading_rad, float distance, float& out_dx, float& out_dz) noexcept {
+    out_dx = distance * std::cos(heading_rad);
+    out_dz = -distance * std::sin(heading_rad);
+}
+
+struct ParsedDirectAddress {
+    std::uint32_t ip{0};
+    std::uint16_t port{0};
+};
+
+// Parses IP address and port from text (e.g. "127.0.0.1:25200" or "localhost:25200").
+inline std::optional<ParsedDirectAddress> parse_direct_address(std::string_view text) noexcept {
+    while (!text.empty() && text.front() == ' ') text.remove_prefix(1);
+    while (!text.empty() && text.back() == ' ') text.remove_suffix(1);
+    if (text.empty()) return std::nullopt;
+
+    const auto colon = text.find(':');
+    std::string_view ip_str = text;
+    std::uint16_t port = 0;
+    if (colon != std::string_view::npos) {
+        ip_str = text.substr(0, colon);
+        const auto port_str = text.substr(colon + 1);
+        unsigned parsed_port = 0;
+        if (std::from_chars(port_str.data(), port_str.data() + port_str.size(), parsed_port).ec != std::errc{} ||
+            parsed_port < 1 || parsed_port > 65535) {
+            return std::nullopt;
+        }
+        port = static_cast<std::uint16_t>(parsed_port);
+    }
+
+    std::uint32_t ip = 0;
+    if (ip_str == "127.0.0.1" || ip_str == "localhost") {
+        ip = 0x7F000001;
+        return ParsedDirectAddress{ip, port};
+    }
+
+    unsigned octets[4]{};
+    int octet_idx = 0;
+    std::string_view remaining = ip_str;
+    while (!remaining.empty() && octet_idx < 4) {
+        const auto dot = remaining.find('.');
+        const auto part = (dot == std::string_view::npos) ? remaining : remaining.substr(0, dot);
+        unsigned val = 0;
+        if (std::from_chars(part.data(), part.data() + part.size(), val).ec != std::errc{} || val > 255) {
+            return std::nullopt;
+        }
+        octets[octet_idx++] = val;
+        if (dot == std::string_view::npos) {
+            remaining = {};
+            break;
+        }
+        remaining.remove_prefix(dot + 1);
+    }
+    if (octet_idx == 4 && remaining.empty()) {
+        ip = (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3];
+        return ParsedDirectAddress{ip, port};
+    }
+    return std::nullopt;
+}
+
+inline bool parse_direct_address(std::string_view text, std::uint32_t& out_ip, std::uint16_t& out_port) noexcept {
+    const auto parsed = parse_direct_address(text);
+    if (!parsed) return false;
+    out_ip = parsed->ip;
+    out_port = parsed->port;
+    return true;
+}
 
 // Two-step controller join state machine (Slice 1.7, Decision 55)
 enum class JoinPromptState : std::uint8_t {
@@ -443,6 +745,151 @@ inline std::map<std::wstring, std::wstring, CaseInsensitiveWStringCompare> parse
         }
     }
     return env_map;
+}
+
+// Player badge layout calculation for top-right viewport positioning (Decision 58)
+// Badges are larger and show only the number ("1", "2", ...), with no "P" prefix (Decision 58).
+// Positioned in top-left, scaled with viewport height, rendered with drop shadow without any backing box.
+struct PlayerBadgeGeometry {
+    float x{0.0f};           // Left coordinate (top-left placement)
+    float y{0.0f};           // Top coordinate
+    float font_size{0.0f};   // Font size for the number
+};
+
+inline PlayerBadgeGeometry compute_player_badge_geometry(float screen_w, float screen_h) noexcept {
+    PlayerBadgeGeometry g{};
+    if (screen_w <= 0.0f || screen_h <= 0.0f) return g;
+
+    // Viewport height scale: reference 1080p full height has scale 1.0, 540p half height has scale ~0.7
+    // Clamped between 0.55 and 1.4 for readability across any custom or ultra-wide resolution
+    const float scale = std::clamp(std::sqrt(screen_h / 1080.0f), 0.55f, 1.4f);
+
+    g.font_size = std::round(36.0f * scale);
+    const float margin = std::round(24.0f * scale);
+    g.x = margin;
+    g.y = margin;
+
+    return g;
+}
+
+inline const char* get_player_badge_number(bool is_guest, std::uint32_t slot = 0) noexcept {
+    if (is_guest) {
+        if (slot >= 1) {
+            switch (slot) {
+                case 1: return "2";
+                case 2: return "3";
+                case 3: return "4";
+                default: return "2";
+            }
+        }
+        return "2";
+    }
+    return "1";
+}
+
+inline const char* get_player_badge_color_hex(bool is_guest) noexcept {
+    // Decision 51 & 58: Player 1 = Cyan (#00d2ff), Player 2 = Orange (#ff9900)
+    return is_guest ? "#ff9900" : "#00d2ff";
+}
+
+// Decision 59: Pause menu tab filter for guest (only Map, Splitscreen, and Skater Customization)
+inline bool is_tab_allowed_for_guest(std::string_view tab_name, bool is_reskate_splitscreen_tab = false) noexcept {
+    if (is_reskate_splitscreen_tab) return true;
+    std::string lower(tab_name);
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (lower.find("map") != std::string_view::npos || lower.find("world") != std::string_view::npos) return true;
+    if (lower.find("skater") != std::string_view::npos || lower.find("customiz") != std::string_view::npos ||
+        lower.find("character") != std::string_view::npos || lower.find("cas") != std::string_view::npos ||
+        lower.find("style") != std::string_view::npos || lower == "me" || lower == "id_menu_me" ||
+        lower.find("appearance") != std::string_view::npos || lower.find("look") != std::string_view::npos) return true;
+    return false;
+}
+
+// Decision 59: Additional settings menu row filter for guest (only Skatepedia and Drop Out)
+inline bool is_settings_row_allowed_for_guest(std::string_view row_name) noexcept {
+    std::string lower(row_name);
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (lower.find("skatepedia") != std::string_view::npos) return true;
+    if (lower.find("drop out") != std::string_view::npos || lower.find("dropout") != std::string_view::npos ||
+        lower.find("quit") != std::string_view::npos) return true;
+    return false;
+}
+
+// Decision 62: Chat slash commands validation
+inline bool is_valid_splitscreen_command(std::string_view cmd) noexcept {
+    return cmd == "splitscreen" || cmd == "ss" || cmd == "tp" || cmd == "dropout";
+}
+
+// Decision 66: Dynamic Auto-Optimization Target Framerate Scaler
+struct AutoOptimizerConfig {
+    float target_fps{60.0f};          // 30.0f, 60.0f, 120.0f
+    float budget_ms{16.6667f};        // 1000.0f / target_fps
+    float step_down_threshold_ms{17.54f}; // budget / 0.95 (falling below 95% target FPS)
+    float headroom_threshold_ms{14.16f};  // budget * 0.85 (more than 15% headroom)
+    float eval_window_sec{1.5f};      // 1.5s evaluation window
+    float headroom_required_sec{5.0f};// sustained headroom for 5+ seconds
+};
+
+inline AutoOptimizerConfig make_auto_optimizer_config(float target_fps) noexcept {
+    AutoOptimizerConfig cfg{};
+    cfg.target_fps = (target_fps > 0.0f) ? target_fps : 60.0f;
+    cfg.budget_ms = 1000.0f / cfg.target_fps;
+    cfg.step_down_threshold_ms = cfg.budget_ms / 0.95f; // < 95% target FPS
+    cfg.headroom_threshold_ms = cfg.budget_ms * 0.85f;  // > 15% headroom
+    cfg.eval_window_sec = 1.5f;
+    cfg.headroom_required_sec = 5.0f;
+    return cfg;
+}
+
+enum class ScalerAction {
+    none,
+    step_down,
+    step_up
+};
+
+inline ScalerAction evaluate_performance_scaler(
+    float avg_frame_time_ms,
+    float p1_low_frame_time_ms,
+    float sustained_headroom_sec,
+    const AutoOptimizerConfig& cfg) noexcept
+{
+    // Step-Down: if average frametime exceeds threshold or 1% low drops significantly (>1.3x budget)
+    if (avg_frame_time_ms > cfg.step_down_threshold_ms || p1_low_frame_time_ms > (cfg.budget_ms * 1.30f)) {
+        return ScalerAction::step_down;
+    }
+    // Step-Up: if sustained headroom > 15% for more than 5s without 1% low spikes
+    if (avg_frame_time_ms < cfg.headroom_threshold_ms &&
+        p1_low_frame_time_ms <= (cfg.budget_ms * 1.05f) &&
+        sustained_headroom_sec >= cfg.headroom_required_sec) {
+        return ScalerAction::step_up;
+    }
+    return ScalerAction::none;
+}
+
+inline float parse_target_fps_value(std::string_view fps_str) noexcept {
+    if (fps_str.find("30") != std::string_view::npos) return 30.0f;
+    if (fps_str.find("120") != std::string_view::npos) return 120.0f;
+    return 60.0f;
+}
+
+// Two Frostbite instances each start a job worker per core and the workers spin, so on a shared
+// CPU the one that is not the foreground process (which Windows gives longer time slices) is
+// starved. Each instance gets its own half of the logical processors instead. Halves are split
+// by index, which keeps hyper-thread siblings together.
+inline std::uintptr_t half_affinity_mask(std::uintptr_t system_mask, bool upper_half) noexcept {
+    std::vector<unsigned> bits;
+    for (unsigned i = 0; i < sizeof(std::uintptr_t) * 8; ++i)
+        if (system_mask & (std::uintptr_t{1} << i)) bits.push_back(i);
+    if (bits.size() < 4) return 0;
+    const std::size_t split = bits.size() / 2;
+    std::uintptr_t mask = 0;
+    for (std::size_t i = upper_half ? split : 0; i < (upper_half ? bits.size() : split); ++i)
+        mask |= std::uintptr_t{1} << bits[i];
+    return mask;
+}
+
+namespace detail {
+    using dingosdk::splitscreen::half_affinity_mask;
 }
 
 } // namespace dingosdk::splitscreen

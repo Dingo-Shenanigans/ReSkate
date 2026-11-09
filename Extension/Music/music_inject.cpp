@@ -11,6 +11,7 @@
 #include "Engine/Core/Platform/memory.h"
 #include "Engine/Game/Build/20260929/audio_core.h"
 #include "Engine/Game/Build/addresses.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 #include <Windows.h>
 #include <intrin.h>
 #include <algorithm>
@@ -299,6 +300,7 @@ std::uint64_t process_hook(std::uintptr_t player, std::uintptr_t mixer) {
             (seen ? seen->seconds.load(std::memory_order_relaxed) : seconds) >= 60)
             listen_to(reader, buffer, frames, rate);
         const int mode = which.load(std::memory_order_relaxed);
+        splitscreen::process_music_stream(reinterpret_cast<void*>(buffer), frames, channels);
         const bool sp = spatial_active();
         if ((!mode || !spotify_station::active()) && !sp) return result;
         if (channels < 2 || rate < 8000.0f) return result;
@@ -315,6 +317,7 @@ std::uint64_t process_hook(std::uintptr_t player, std::uintptr_t mixer) {
                 replaced_blocks.fetch_add(1, std::memory_order_relaxed);
                 replaced_frames.fetch_add(frames, std::memory_order_relaxed);
                 if (seen) seen->replaced.fetch_add(1, std::memory_order_relaxed);
+                splitscreen::process_music_stream(reinterpret_cast<void*>(buffer), frames, channels);
             }
         }
         if (sp) {

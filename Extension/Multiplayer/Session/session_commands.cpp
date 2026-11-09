@@ -1,4 +1,5 @@
 #include "session_internal.h"
+#include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/path_text.h"
 #include "Extension/Multiplayer/Steam/steam_social.h"
 #include "Extension/Multiplayer/Hud/native_indicators.h"
@@ -7,6 +8,8 @@
 #include "Extension/Profile/local_profile_runtime.h"
 #include "Extension/Objects/network_object_runtime.h"
 #include "Extension/Objects/ParkEditor/park_editor_runtime.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
+#include "Extension/Splitscreen/splitscreen_model.h"
 #include "Engine/Core/Platform/launcher_support.h"
 #include "Engine/Core/Text/word_filter.h"
 #include "Engine/Game/Multiplayer/session_tools.h"
@@ -680,7 +683,10 @@ bool own_mark_command(std::string_view action) {
 }
 } // namespace
 bool queue_command(std::string_view action, std::string_view argument, std::string_view password) {
-    if (launcher::offline_mode() && !own_mark_command(action)) return false;
+    const bool is_splitscreen_action = splitscreen::is_enabled() || splitscreen::is_guest() ||
+                                       (action == "host" && argument.find("25200") != std::string_view::npos) ||
+                                       (action == "join" && argument.find("127.0.0.1") != std::string_view::npos);
+    if (launcher::offline_mode() && !own_mark_command(action) && !is_splitscreen_action) return false;
     if ((action != "host" && action != "host-config" && action != "join" && action != "rejoin" && action != "join-lobby" && action != "join-friend-lobby" && action != "stop" && action != "stop-map-fetch" &&
          action != "distances" && action != "object-placement" && action != "object-limit" && action != "kick" && action != "clear-objects" &&
          action != "nametags" && action != "chat-visible" && action != "chat-filter" &&
@@ -723,7 +729,10 @@ std::vector<std::string> required_plugins() {
 }
 unsigned required_plugins_serial() noexcept { return session_detail::required_plugins_serial_value.load(std::memory_order_relaxed); }
 std::string command(std::string_view action, std::string_view argument, std::string_view password) {
-    if (launcher::offline_mode() && !own_mark_command(action))
+    const bool is_splitscreen_action = splitscreen::is_enabled() || splitscreen::is_guest() ||
+                                       (action == "host" && argument.find("25200") != std::string_view::npos) ||
+                                       (action == "join" && argument.find("127.0.0.1") != std::string_view::npos);
+    if (launcher::offline_mode() && !own_mark_command(action) && !is_splitscreen_action)
         return "Multiplayer is unavailable in offline mode. Start Steam and relaunch ReSkate.";
     const bool configured_host = action == "host-config";
     if (configured_host) action = "host";
@@ -1083,43 +1092,79 @@ std::string command(std::string_view action, std::string_view argument, std::str
         // Joining is for the host or the server to refuse (a server may opt out of the bans).
         if (action == "host" && reskate_banned(s.transport.status().local_id)) return refuse(std::string(banned_notice));
         if (action == "host" && banned_host(s.transport.status().local_id)) return refuse(std::string(banned_host_notice));
+        std::uint16_t direct_host_port = 0;
         if (action == "host") {
-            const auto space = argument.find(' ');
-            if (space != std::string_view::npos) {
-                visibility = argument.substr(0, space);
-                const auto options = argument.substr(space + 1);
-                const auto name_start = options.find(' ');
-                const auto number = options.substr(0, name_start);
-                if (name_start != std::string_view::npos) lobby_name = options.substr(name_start + 1);
-                const auto result = std::from_chars(number.data(), number.data() + number.size(), capacity);
-                if (result.ec != std::errc{} || result.ptr != number.data() + number.size() || capacity < 2 ||
-                    capacity > multiplayer_lobby_player_limit)
-                    return refuse("Choose a player limit from 2 to " + std::to_string(multiplayer_lobby_player_limit) + ".");
+            auto trim_arg = argument;
+            while (!trim_arg.empty() && trim_arg.front() == ' ') trim_arg.remove_prefix(1);
+            unsigned parsed_num = 0;
+            const auto [ptr, ec] = std::from_chars(trim_arg.data(), trim_arg.data() + trim_arg.size(), parsed_num);
+            if (ec == std::errc{} && parsed_num >= 1024 && parsed_num <= 65535) {
+                direct_host_port = static_cast<std::uint16_t>(parsed_num);
+                capacity = 2; // Default splitscreen capacity
+                visibility = "code";
+                std::string_view remaining(ptr, trim_arg.data() + trim_arg.size() - ptr);
+                while (!remaining.empty() && remaining.front() == ' ') remaining.remove_prefix(1);
+                if (!remaining.empty()) {
+                    unsigned extra_cap = 0;
+                    if (std::from_chars(remaining.data(), remaining.data() + remaining.size(), extra_cap).ec == std::errc{} &&
+                        extra_cap >= 2 && extra_cap <= multiplayer_lobby_player_limit) {
+                        capacity = extra_cap;
+                    }
+                }
+            } else {
+                const auto space = argument.find(' ');
+                if (space != std::string_view::npos) {
+                    visibility = argument.substr(0, space);
+                    const auto options = argument.substr(space + 1);
+                    const auto name_start = options.find(' ');
+                    const auto number = options.substr(0, name_start);
+                    if (name_start != std::string_view::npos) lobby_name = options.substr(name_start + 1);
+                    const auto result = std::from_chars(number.data(), number.data() + number.size(), capacity);
+                    if (result.ec != std::errc{} || result.ptr != number.data() + number.size() || capacity < 2 ||
+                        capacity > multiplayer_lobby_player_limit)
+                        return refuse("Choose a player limit from 2 to " + std::to_string(multiplayer_lobby_player_limit) + ".");
+                }
+                if (!visibility.empty() && visibility != "code" && visibility != "public")
+                    return refuse("Use mp host code <limit> [lobby name] or mp host public <limit> [lobby name].");
+                if (configured_host) {
+                    const auto split = lobby_name.find(' ');
+                    const auto rate = lobby_name.substr(0, split);
+                    const auto result = std::from_chars(rate.data(), rate.data() + rate.size(), tps);
+                    if (result.ec != std::errc{} || result.ptr != rate.data() + rate.size() || !valid_multiplayer_tps(tps))
+                        return refuse("Choose 20, 30, 60, or 120 TPS before hosting.");
+                    lobby_name = split == std::string_view::npos ? std::string_view{} : lobby_name.substr(split + 1);
+                }
+                const auto first = lobby_name.find_first_not_of(' ');
+                lobby_name = first == std::string_view::npos ? std::string_view{}
+                    : lobby_name.substr(first, lobby_name.find_last_not_of(' ') - first + 1);
+                if (lobby_name.size() > 128 || std::any_of(lobby_name.begin(), lobby_name.end(),
+                    [](unsigned char c) { return c < 32 || c == 127; }))
+                    return refuse("Lobby names must be at most 128 bytes with no control characters.");
+                // A lobby browsers refuse to list is no use to anyone: say so while it can be fixed.
+                if (text::contains_bad_words(lobby_name))
+                    return refuse("That lobby name contains blocked words. Choose another one.");
             }
-            if (!visibility.empty() && visibility != "code" && visibility != "public")
-                return refuse("Use mp host code <limit> [lobby name] or mp host public <limit> [lobby name].");
-            if (configured_host) {
-                const auto split = lobby_name.find(' ');
-                const auto rate = lobby_name.substr(0, split);
-                const auto result = std::from_chars(rate.data(), rate.data() + rate.size(), tps);
-                if (result.ec != std::errc{} || result.ptr != rate.data() + rate.size() || !valid_multiplayer_tps(tps))
-                    return refuse("Choose 20, 30, 60, or 120 TPS before hosting.");
-                lobby_name = split == std::string_view::npos ? std::string_view{} : lobby_name.substr(split + 1);
-            }
-            const auto first = lobby_name.find_first_not_of(' ');
-            lobby_name = first == std::string_view::npos ? std::string_view{}
-                : lobby_name.substr(first, lobby_name.find_last_not_of(' ') - first + 1);
-            if (lobby_name.size() > 128 || std::any_of(lobby_name.begin(), lobby_name.end(),
-                [](unsigned char c) { return c < 32 || c == 127; }))
-                return refuse("Lobby names must be at most 128 bytes with no control characters.");
-            // A lobby browsers refuse to list is no use to anyone: say so while it can be fixed.
-            if (text::contains_bad_words(lobby_name))
-                return refuse("That lobby name contains blocked words. Choose another one.");
         }
+        std::uint32_t direct_join_ip = 0;
+        std::uint16_t direct_join_port = 0;
         std::optional<Invite> invitation;
         if (rejoin) invitation = rejoin->invite;
         if (action == "join" || rejoin) {
-            if (!rejoin) invitation = parse_invite(argument);
+            if (!rejoin) {
+                if (splitscreen::parse_direct_address(argument, direct_join_ip, direct_join_port)) {
+                    std::uint64_t target_steam_id = 0;
+                    std::uint64_t session_secret = 0;
+                    splitscreen::get_host_session_info(target_steam_id, session_secret);
+                    if (!target_steam_id) target_steam_id = 0x0110000100000001ull;
+                    if (!session_secret) session_secret = 0x25200ull;
+                    invitation = Invite{target_steam_id, session_secret};
+                    logging::log(logging::Level::info, logging::Channel::network,
+                        "[Splitscreen] Parsed direct address {}: ip=0x{:08x}, port={}, target_id=0x{:016x}, secret=0x{:016x}",
+                        argument, direct_join_ip, direct_join_port, target_steam_id, session_secret);
+                } else {
+                    invitation = parse_invite(argument);
+                }
+            }
             if (!invitation)
                 return refuse("Invalid join code. Paste the complete SteamID-session code from the host.");
             if (blocked_server(invitation->steam_id)) return refuse(std::string(blocked_server_notice));
@@ -1145,6 +1190,9 @@ std::string command(std::string_view action, std::string_view argument, std::str
                 publish(s);
                 return s.status;
             }
+            if (direct_host_port) {
+                s.transport.listen_direct(direct_host_port);
+            }
             s.mode = Mode::host;
             s.host_id = s.transport.status().local_id;
             load_host_preferences(s);
@@ -1159,6 +1207,9 @@ std::string command(std::string_view action, std::string_view argument, std::str
             }
             if (s.lobby_name.empty()) s.lobby_name = "ReSkate session";
             s.invite = format_invite({s.host_id, s.secret});
+            if (direct_host_port) {
+                splitscreen::record_host_session(s.host_id, s.secret, direct_host_port);
+            }
             s.public_host = visibility == "public";
             if (s.public_host)
                 s.lobbies.host(s.invite, capacity, s.password.has_value(), s.lobby_name);
@@ -1181,7 +1232,9 @@ std::string command(std::string_view action, std::string_view argument, std::str
             }
             s.roster_dirty = true;
             save_host_preferences(s);
-            s.status = "Hosting for up to " + std::to_string(capacity) + " players at " + std::to_string(s.tps) + " TPS.";
+            s.status = direct_host_port
+                ? "Hosting splitscreen session on port " + std::to_string(direct_host_port) + " at " + std::to_string(s.tps) + " TPS."
+                : "Hosting for up to " + std::to_string(capacity) + " players at " + std::to_string(s.tps) + " TPS.";
         } else {
             // A server that listens on its own address is connected to directly, with Steam's
             // relays as the fallback (steam_transport.h). The server sees the address of a
@@ -1191,15 +1244,22 @@ std::string command(std::string_view action, std::string_view argument, std::str
             const bool direct_allowed = s.display_preferences_loaded
                                             ? s.prefer_direct
                                             : profile_runtime::local_preference("DirectConnections").value_or(true);
-            std::uint32_t direct_ip{};
-            std::uint16_t direct_port{};
-            if (const auto *listed = s.servers.find(invitation->steam_id);
-                listed && direct_allowed && listed->direct_ip && listed->direct_port > 0) {
-                direct_ip = listed->direct_ip;
-                direct_port = static_cast<std::uint16_t>(listed->direct_port);
+            std::uint32_t direct_ip = direct_join_ip;
+            std::uint16_t direct_port = direct_join_port;
+            if (!direct_ip && !direct_port) {
+                if (const auto *listed = s.servers.find(invitation->steam_id);
+                    listed && direct_allowed && listed->direct_ip && listed->direct_port > 0) {
+                    direct_ip = listed->direct_ip;
+                    direct_port = static_cast<std::uint16_t>(listed->direct_port);
+                }
             }
+            logging::log(logging::Level::info, logging::Channel::network,
+                "[Splitscreen] Invoking transport.join: target=0x{:016x}, direct_ip=0x{:08x}, direct_port={}",
+                invitation->steam_id, direct_ip, direct_port);
             if (!s.transport.join(invitation->steam_id, direct_ip, direct_port)) {
                 s.status = s.transport.status().detail;
+                logging::log(logging::Level::warning, logging::Channel::network,
+                    "[Splitscreen] transport.join failed: status='{}'", s.status);
                 publish(s);
                 return s.status;
             }

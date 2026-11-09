@@ -26,7 +26,10 @@ std::atomic<std::uint32_t> g_guest_pad{1};
 std::atomic<HWND> g_host_window{nullptr};
 std::atomic<HWND> g_child_window{nullptr};
 std::atomic<HWND> g_backdrop_window{nullptr};
+std::atomic<HWND> g_backdrop_window_secondary{nullptr};
 std::atomic<HWND> g_banner_window{nullptr};
+std::atomic<bool> g_splitscreen_active{false};
+std::atomic<AudioMode> g_audio_mode{AudioMode::full_both};
 
 ServiceContext& ctx() noexcept {
     static ServiceContext instance;
@@ -45,7 +48,11 @@ void sync_atomics(const ServiceContext& c) noexcept {
     g_host_window.store(c.host_window, std::memory_order_relaxed);
     g_child_window.store(c.child_window, std::memory_order_relaxed);
     g_backdrop_window.store(c.backdrop_window, std::memory_order_relaxed);
+    g_backdrop_window_secondary.store(c.backdrop_window_secondary, std::memory_order_relaxed);
     g_banner_window.store(c.banner_window, std::memory_order_relaxed);
+    const bool is_ss = is_splitscreen_active_ctx(c);
+    g_splitscreen_active.store(is_ss, std::memory_order_relaxed);
+    g_audio_mode.store(c.audio_mode, std::memory_order_relaxed);
     if (unfocused) {
         start_protoinput_focus_loop();
     } else {
@@ -91,20 +98,86 @@ Layout get_layout() noexcept {
     return c.layout;
 }
 
-void set_layout(Layout layout) noexcept {
+std::uint32_t get_player_monitor(std::uint32_t player_slot) noexcept {
     auto& c = ctx();
+    std::lock_guard lock(c.mutex);
+    return (player_slot == 0) ? c.p1_monitor : c.p2_monitor;
+}
+
+void set_player_monitor(std::uint32_t player_slot, std::uint32_t monitor_idx) noexcept {
+    auto& c = ctx();
+    if (c.is_guest) return;
+    const auto monitors = enumerate_monitors();
+
     bool should_tile = false;
     {
         std::lock_guard lock(c.mutex);
-        if (c.layout == layout) return;
-        c.layout = layout;
-        if (c.is_guest) {
+        const auto resolved = resolve_player_monitors_on_change(
+            c.p1_monitor, c.p2_monitor, player_slot, monitor_idx,
+            static_cast<std::uint32_t>(monitors.size()), c.layout);
+        if (c.p1_monitor == resolved.p1_monitor && c.p2_monitor == resolved.p2_monitor) return;
+        c.p1_monitor = resolved.p1_monitor;
+        c.p2_monitor = resolved.p2_monitor;
+        c.host_monitor_index = c.p1_monitor;
+
+        if (c.ipc_state) {
+            c.ipc_state->p1_monitor = c.p1_monitor;
+            c.ipc_state->p2_monitor = c.p2_monitor;
+            c.ipc_state->host_monitor_index = c.host_monitor_index;
+            for (std::size_t m = 0; m < kMaxMonitors; ++m) {
+                c.ipc_state->monitor_hdr[m] = c.monitor_hdr[m];
+            }
+            ++c.ipc_state->sequence;
+        }
+
+        if (c.child_process || c.windows_tiled || c.is_spawning.load()) {
+            c.pending_preset_update.store(true, std::memory_order_relaxed);
             c.windows_tiled = false;
-        } else if (c.child_process || c.windows_tiled || c.is_spawning.load()) {
             should_tile = true;
         }
     }
     if (should_tile) {
+        c.pending_tile_windows.store(true, std::memory_order_relaxed);
+    }
+}
+
+void set_layout(Layout layout) noexcept {
+    auto& c = ctx();
+    bool should_tile_now = false;
+    {
+        std::lock_guard lock(c.mutex);
+        if (c.layout == layout) return;
+        c.layout = layout;
+
+        const auto monitors = enumerate_monitors();
+        const auto resolved = ensure_distinct_monitors_for_layout(
+            c.p1_monitor, c.p2_monitor, static_cast<std::uint32_t>(monitors.size()), layout);
+        c.p1_monitor = resolved.p1_monitor;
+        c.p2_monitor = resolved.p2_monitor;
+        c.host_monitor_index = c.p1_monitor;
+
+        if (!c.is_guest && c.ipc_state) {
+            c.ipc_state->layout = layout;
+            c.ipc_state->p1_monitor = c.p1_monitor;
+            c.ipc_state->p2_monitor = c.p2_monitor;
+            c.ipc_state->host_monitor_index = c.host_monitor_index;
+            for (std::size_t m = 0; m < kMaxMonitors; ++m) {
+                c.ipc_state->monitor_hdr[m] = c.monitor_hdr[m];
+            }
+            ++c.ipc_state->sequence;
+        }
+        if (c.is_guest) {
+            c.windows_tiled = false;
+        } else if (c.child_process || c.windows_tiled || c.is_spawning.load()) {
+            c.pending_preset_update.store(true, std::memory_order_relaxed);
+            if (c.tick_thread_id != 0 && GetCurrentThreadId() != c.tick_thread_id) {
+                c.pending_tile_windows.store(true, std::memory_order_relaxed);
+            } else {
+                should_tile_now = true;
+            }
+        }
+    }
+    if (should_tile_now) {
         tile_windows_edge_to_edge(c);
     }
 }
@@ -117,19 +190,28 @@ bool is_preserve_aspect_ratio() noexcept {
 
 void set_preserve_aspect_ratio(bool preserve) noexcept {
     auto& c = ctx();
-    bool should_tile = false;
+    bool should_tile_now = false;
     {
         std::lock_guard lock(c.mutex);
         if (c.preserve_aspect_ratio == preserve) return;
         c.preserve_aspect_ratio = preserve;
         SetEnvironmentVariableW(L"RESKATE_SPLITSCREEN_ASPECT", preserve ? L"1" : L"0");
+        if (!c.is_guest && c.ipc_state) {
+            c.ipc_state->preserve_aspect_ratio = preserve;
+            ++c.ipc_state->sequence;
+        }
         if (c.is_guest) {
             c.windows_tiled = false;
         } else if (c.child_process || c.windows_tiled || c.is_spawning.load()) {
-            should_tile = true;
+            c.pending_preset_update.store(true, std::memory_order_relaxed);
+            if (c.tick_thread_id != 0 && GetCurrentThreadId() != c.tick_thread_id) {
+                c.pending_tile_windows.store(true, std::memory_order_relaxed);
+            } else {
+                should_tile_now = true;
+            }
         }
     }
-    if (should_tile) {
+    if (should_tile_now) {
         tile_windows_edge_to_edge(c);
     }
 }
@@ -145,9 +227,15 @@ void set_audio_mode(AudioMode mode) noexcept {
     std::lock_guard lock(c.mutex);
     if (c.audio_mode == mode) return;
     c.audio_mode = mode;
+    g_audio_mode.store(mode, std::memory_order_relaxed);
     const auto name = audio_mode_name(mode);
     const std::wstring wide_name(name.begin(), name.end());
     SetEnvironmentVariableW(L"RESKATE_SPLITSCREEN_AUDIO", wide_name.c_str());
+    if (c.ipc_state) {
+        c.ipc_state->audio_mode = mode;
+        ++c.ipc_state->sequence;
+    }
+    update_audio_routing(c, true);
     logging::log(logging::Level::info, logging::Channel::runtime,
         "[Splitscreen] Audio mode changed to {}", name);
 }
@@ -184,19 +272,64 @@ bool is_p2_spawned() noexcept {
     return GetExitCodeProcess(c.child_process, &exit_code) && (exit_code == STILL_ACTIVE);
 }
 
+bool is_splitscreen_active() noexcept {
+    return g_splitscreen_active.load(std::memory_order_relaxed);
+}
+
 std::string status_string() noexcept {
     auto& c = ctx();
     std::lock_guard lock(c.mutex);
     const char* role = c.is_guest ? "Guest (Instance 2)" : "Host (Instance 1)";
     const char* p2_status = c.is_spawning.load() ? "Spawning..." : (c.child_process ? "Running" : (c.join_prompt.is_armed() ? "Armed (Press START again)" : "Idle"));
+    const bool active_hdr = resolve_hdr_for_role(c, c.is_guest);
     return std::format(
         "Multi-Instance [{}] | P1: Pad {} | P2: Pad {} ({}) | Layout: {} | Aspect: {} | OptGraphics: {} | HDR: {} | FPS: {} | Audio: {}",
         role, c.p1_pad + 1, c.p2_pad + 1, p2_status, layout_name(c.layout),
         c.preserve_aspect_ratio ? "16:9 Preserved" : "Fill Screen",
         c.optimize_graphics ? c.graphics_preset : "Disabled",
-        c.hdr_enabled ? "Enabled" : "Disabled",
+        active_hdr ? "Enabled" : "Disabled",
         c.show_fps ? "On" : "Off",
         audio_mode_name(c.audio_mode));
+}
+
+void record_host_session(std::uint64_t steam_id, std::uint64_t secret, std::uint16_t port) noexcept {
+    auto& c = ctx();
+    std::lock_guard lock(c.mutex);
+    if (!c.ipc_file) {
+        c.ipc_file = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+            sizeof(SplitscreenIPCState), L"Local\\ReSkateSplitscreenIPC");
+    }
+    if (c.ipc_file && !c.ipc_state) {
+        c.ipc_state = reinterpret_cast<SplitscreenIPCState*>(
+            MapViewOfFile(c.ipc_file, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SplitscreenIPCState)));
+    }
+    if (c.ipc_state) {
+        c.ipc_state->host_steam_id = steam_id;
+        c.ipc_state->host_secret = secret;
+        c.ipc_state->host_port = port;
+        c.ipc_state->host_session_active = true;
+        ++c.ipc_state->sequence;
+        log_verbose("[Splitscreen] [Session] Recorded host session into IPC: steam_id={:#x}, secret={:#x}, port={}",
+            steam_id, secret, port);
+    }
+}
+
+void get_host_session_info(std::uint64_t& out_steam_id, std::uint64_t& out_secret) noexcept {
+    auto& c = ctx();
+    std::lock_guard lock(c.mutex);
+    if (!c.ipc_state) {
+        if (!c.ipc_file) {
+            c.ipc_file = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, L"Local\\ReSkateSplitscreenIPC");
+        }
+        if (c.ipc_file) {
+            c.ipc_state = reinterpret_cast<SplitscreenIPCState*>(
+                MapViewOfFile(c.ipc_file, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SplitscreenIPCState)));
+        }
+    }
+    if (c.ipc_state && c.ipc_state->magic == 0x53504C54) {
+        out_steam_id = c.ipc_state->host_steam_id;
+        out_secret = c.ipc_state->host_secret;
+    }
 }
 
 } // namespace dingosdk::splitscreen

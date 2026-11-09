@@ -325,7 +325,7 @@ void insert(const Context& context) {
     bool has_tools{};
     { std::lock_guard callbacks_lock(callbacks_mutex); has_tools = tools_callbacks.read_model != nullptr; }
     const bool offline = launcher::offline_mode() && !splitscreen::is_guest();
-    const auto missing = menu_view::missing_tabs(keys, our_key, has_tools, !offline);
+    const auto missing = menu_view::missing_tabs(keys, our_key, has_tools, !offline, splitscreen::is_guest());
     // Offline, the Multiplayer tab whose key ends the scan above never exists.
     if (offline && missing.empty()) return;
     // Prepare both pages before exposing either. Their initial insertion is
@@ -373,36 +373,81 @@ void insert(const Context& context) {
         const auto selected = read<int>(context.address(context.path(s.core, {content, 0x18f8355b})));
         store_last = missing.size() == 1 && selected >= static_cast<int>(*store);
     }
-    for (const auto slot : missing) {
-        auto& owned = page_state(slot);
-        const auto old_size = values.size(); values.resize(old_size + stride);
-        require(memory::read_bytes(context.address(owned.menu_item), values.data() + old_size, stride),
-                "Native menu item is unavailable.");
-        ++count;
-    }
-    if (store_last) {
-        const auto retained=removed_store_bytes(context);
-        values.insert(values.end(), retained.begin(), retained.end());
-        ++count;
-        store_last_since = GetTickCount64();
-    }
-    context.array(list, values, count);
     if (splitscreen::is_guest()) {
+        std::vector<std::byte> guest_values;
+        unsigned guest_count = 0;
+
         for (unsigned i = 0; i < count; ++i) {
+            std::string label_str;
             try {
                 const auto item = context.element(list, i);
                 const auto tab = context.field(item, tab_data);
-                const auto lbl = context.path(tab, {label, text_field});
-                const auto current_label = context.text(lbl, 64);
-                if (current_label == "Quit Game" || current_label == "Quit" ||
-                    current_label == "ID_MENU_QUIT" || current_label == "ID_MENU_QUITGAME" ||
-                    current_label == "Exit Game" || current_label == "Leave Game" ||
-                    current_label == "QUIT GAME" || current_label == "QUIT")
-                {
-                    context.text(lbl, "Dropout");
-                }
+                label_str = context.text(context.path(tab, {label, text_field}), 64);
             } catch (...) {}
+            logging::printf(logging::Level::info, logging::Channel::ui,
+                "[Splitscreen] Native pause tab %u: '%s'", i, label_str.c_str());
         }
+
+        // 1. Native Tab 0: Map
+        if (count > 0) {
+            const auto item_begin = values.begin();
+            guest_values.insert(guest_values.end(), item_begin, item_begin + stride);
+            ++guest_count;
+        }
+
+        // 2. Splitscreen Tab (slot 0)
+        for (const auto slot : missing) {
+            auto& owned = page_state(slot);
+            const auto old_size = guest_values.size();
+            guest_values.resize(old_size + stride);
+            require(memory::read_bytes(context.address(owned.menu_item), guest_values.data() + old_size, stride),
+                    "Native menu item is unavailable.");
+            ++guest_count;
+        }
+
+        // 3. Native Tab: Skater Customization
+        // Native tab 2 in Skate is Skater Customization (CAS).
+        unsigned skater_idx = 2;
+        for (unsigned i = 1; i < count; ++i) {
+            std::string label_str;
+            try {
+                const auto item = context.element(list, i);
+                const auto tab = context.field(item, tab_data);
+                label_str = context.text(context.path(tab, {label, text_field}), 64);
+            } catch (...) {}
+            if (splitscreen::is_tab_allowed_for_guest(label_str) &&
+                label_str.find("Map") == std::string::npos &&
+                label_str.find("MAP") == std::string::npos &&
+                label_str.find("World") == std::string::npos) {
+                skater_idx = i;
+                break;
+            }
+        }
+
+        if (skater_idx < count) {
+            const auto item_begin = values.begin() + static_cast<std::ptrdiff_t>(skater_idx * stride);
+            guest_values.insert(guest_values.end(), item_begin, item_begin + stride);
+            ++guest_count;
+        }
+
+        values = std::move(guest_values);
+        count = guest_count;
+        context.array(list, values, count);
+    } else {
+        for (const auto slot : missing) {
+            auto& owned = page_state(slot);
+            const auto old_size = values.size(); values.resize(old_size + stride);
+            require(memory::read_bytes(context.address(owned.menu_item), values.data() + old_size, stride),
+                    "Native menu item is unavailable.");
+            ++count;
+        }
+        if (store_last) {
+            const auto retained=removed_store_bytes(context);
+            values.insert(values.end(), retained.begin(), retained.end());
+            ++count;
+            store_last_since = GetTickCount64();
+        }
+        context.array(list, values, count);
     }
     // The menu was reopened (our tabs had gone): refresh every page's Back.
     for (unsigned slot = 0; slot < page_count; ++slot) {
@@ -535,19 +580,12 @@ void initialize(const Context& context, Root root, const MultiplayerModel& model
     context.set(context.field(backdrop_stack, 0x3b14d43c), false);
     context.set(context.field(backdrop_stack, 0x2a98baa3), false);
     build_back_action(context, s);
-<<<<<<< HEAD
     static constexpr std::array<const char*, page_count> tab_names{"Multiplayer", "Mod Options", "Mod Manager"};
     // No big brushed title on ReSkate's pages: the icon bar above already names the page, and the
     // overlay (hub_page.cpp) starts its own tabs and body where the title was. The page model is
     // ReSkate's own, so the game's pages keep theirs. A single space, as the body's section label
     // has always been, rather than an empty string the game has never been given there.
     context.text(context.path(s.page, {0x3781b603, text_field}), " ");
-=======
-    static constexpr std::array<const char*, page_count> titles{"MULTIPLAYER", "MOD OPTIONS", "MOD MANAGER"},
-        tab_names{"Multiplayer", "Mod Options", "Mod Manager"};
-    const char* title_text = (s.slot == 0 && splitscreen::is_guest()) ? "SPLITSCREEN" : titles[s.slot];
-    context.text(context.path(s.page, {0x3781b603, text_field}), title_text);
->>>>>>> 9cb8c12 (Splitscreen: initial multi-instance implementation baseline)
     context.set(context.field(s.page, 0xe1d821a3), true);
     context.set(context.field(s.page, 0x616cb924), false);
     // One body for either page: the overlay draws the page and its tabs.
@@ -893,6 +931,124 @@ overlay::HubPage native_menu_page() noexcept {
 void hold_native_menu_back(bool held) noexcept { back_wanted.store(held, std::memory_order_relaxed); }
 void show_native_menu_page(int slot) noexcept { page_wanted.store(slot, std::memory_order_relaxed); }
 bool native_pause_menu_open() noexcept { return game_in_menu.load(std::memory_order_relaxed); }
+namespace {
+void extract_strings(const Context& context, Address type, Address value, std::vector<std::string>& out, unsigned depth = 0) {
+    if (depth > 5 || !type || !value) return;
+    try {
+        const auto k = kind(type);
+        if (k == 7) { // text / CString
+            const auto str = string(read<Address>(value), 128);
+            if (!str.empty()) out.push_back(str);
+            return;
+        }
+        if (k == 2) { // structure
+            const auto meta = read<Address>(type);
+            const auto fields = read<Address>(meta + 0x60);
+            const auto field_count = read<std::uint16_t>(meta + 0x2a);
+            if (!fields || field_count > 64) return;
+            for (unsigned i = 0; i < field_count; ++i) {
+                const auto entry = fields + i * 24;
+                const auto f_type = read<Address>(entry + 16);
+                const auto offset = read<std::uint16_t>(entry + 8);
+                if (f_type) extract_strings(context, f_type, value + offset, out, depth + 1);
+            }
+        } else if (k == 18) { // handle
+            const auto handle = read<Handle>(value);
+            if (handle) {
+                const auto ref_type = context.type_of(handle);
+                if (ref_type) {
+                    const auto ref_val = game::native_data().models.value(context.manager, handle, 0, 1);
+                    if (ref_val) extract_strings(context, ref_type, ref_val, out, depth + 1);
+                }
+            }
+        }
+    } catch (...) {}
+}
+
+void filter_guest_side_menus(const Context& context) {
+    if (!splitscreen::is_guest()) return;
+    try {
+        for (const auto& root : context.roots()) {
+            if (!root.model.handle || !root.model.type) continue;
+            const auto meta = read<Address>(root.model.type);
+            const auto fields = read<Address>(meta + 0x60);
+            const auto field_count = read<std::uint16_t>(meta + 0x2a);
+            if (!fields || field_count > 64) continue;
+
+            for (unsigned f = 0; f < field_count; ++f) {
+                const auto entry = fields + f * 24;
+                const auto f_hash = read<std::uint32_t>(entry);
+                const auto f_type = read<Address>(entry + 16);
+                if (!f_type || kind(f_type) != 4) continue; // kind 4 = array
+
+                try {
+                    const auto array_val = context.field(root.model, f_hash);
+                    unsigned list_count{}, list_stride{};
+                    auto list_bytes = context.array(array_val, 64, list_count, list_stride);
+                    if (list_count < 2 || list_stride == 0) continue;
+
+                    bool has_quit = false;
+                    bool has_skatepedia = false;
+                    bool has_settings = false;
+
+                    std::vector<std::vector<std::string>> elem_strings(list_count);
+                    for (unsigned i = 0; i < list_count; ++i) {
+                        const auto elem_ptr = list_bytes.data() + i * list_stride;
+                        const auto elem_type = read<Address>(read<Address>(array_val.type) + 0x30);
+                        extract_strings(context, elem_type, reinterpret_cast<Address>(elem_ptr), elem_strings[i]);
+
+                        for (const auto& s : elem_strings[i]) {
+                            std::string lower(s);
+                            for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                            if (lower.find("quit") != std::string::npos || lower.find("dropout") != std::string::npos || lower.find("drop out") != std::string::npos) {
+                                has_quit = true;
+                            }
+                            if (lower.find("skatepedia") != std::string::npos) {
+                                has_skatepedia = true;
+                            }
+                            if (lower.find("settings") != std::string::npos || lower.find("experimental") != std::string::npos || lower.find("options") != std::string::npos) {
+                                has_settings = true;
+                            }
+                        }
+                    }
+
+                    if (has_quit && (has_settings || has_skatepedia)) {
+                        std::vector<std::byte> kept_bytes;
+                        unsigned kept_count = 0;
+                        for (unsigned i = 0; i < list_count; ++i) {
+                            bool should_keep = false;
+                            for (const auto& s : elem_strings[i]) {
+                                std::string lower(s);
+                                for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                                if (lower.find("skatepedia") != std::string::npos ||
+                                    lower.find("quit") != std::string::npos ||
+                                    lower.find("dropout") != std::string::npos ||
+                                    lower.find("drop out") != std::string::npos) {
+                                    should_keep = true;
+                                    break;
+                                }
+                            }
+                            if (should_keep) {
+                                const auto at = list_bytes.begin() + static_cast<std::ptrdiff_t>(i * list_stride);
+                                kept_bytes.insert(kept_bytes.end(), at, at + list_stride);
+                                ++kept_count;
+                            }
+                        }
+
+                        if (kept_count > 0 && kept_count < list_count) {
+                            context.array(array_val, kept_bytes, kept_count);
+                            logging::printf(logging::Level::info, logging::Channel::ui,
+                                "[Splitscreen] Filtered guest pause menu list from %u to %u items (kept Skatepedia & Dropout).",
+                                list_count, kept_count);
+                        }
+                    }
+                } catch (...) {}
+            }
+        }
+    } catch (...) {}
+}
+} // namespace
+
 void tick_native_menu(std::uintptr_t base, bool loading) noexcept {
     const ui::OwnUiWrites own_writes; // Custom labels are not the native trick list.
 #if defined(DINGOSDK_DEV_TOOLS)
@@ -917,6 +1073,15 @@ void tick_native_menu(std::uintptr_t base, bool loading) noexcept {
         process_clipboard();
     }
     current_state = nullptr;
+    const auto ui = menu_data::read<Address>(base + addr::engine::ui_manager);
+    const auto manager = ui ? menu_data::read<Address>(ui + 0x140) : 0;
+    if (manager && splitscreen::is_guest()) {
+        try {
+            const Context context(base, manager);
+            game::ModelWriteLock lock(manager);
+            filter_guest_side_menus(context);
+        } catch (...) {}
+    }
 }
 void set_native_menu_callbacks(const overlay::CallbacksV3& callbacks) {
     std::lock_guard lock(callbacks_mutex);

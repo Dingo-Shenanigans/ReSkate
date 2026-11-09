@@ -235,6 +235,16 @@ void build_objects() {
     set<networking_utils>(12, &local_timestamp); // GetLocalTimestamp
     set<networking_utils>(33, &one);             // SetConfigValue
 
+    auto* get_identity = +[](void*, void* identity_ptr) noexcept -> bool {
+        if (!identity_ptr) return false;
+        auto* id = static_cast<std::uint8_t*>(identity_ptr);
+        *reinterpret_cast<std::int32_t*>(id) = 1;
+        *reinterpret_cast<std::int32_t*>(id + 4) = 8;
+        *reinterpret_cast<std::uint64_t*>(id + 8) = steam_id();
+        return true;
+    };
+    set<networking_sockets>(21, get_identity);
+
     const auto bind = [](int interface, std::array<void*, slot_count>& vtable) {
         objects[interface].vtable = vtable.data();
     };
@@ -313,6 +323,11 @@ void detour(HMODULE module, const char* name, void* replacement) {
 
 } // namespace
 
+std::uint64_t guest_steam_id(std::uint32_t slot) noexcept {
+    if (slot <= 0) slot = 1;
+    return 0x0110000100000000ull + 1 + static_cast<std::uint64_t>(slot);
+}
+
 std::uint64_t steam_id() noexcept {
     const auto* cmd = GetCommandLineW();
     if (cmd && wcsstr(cmd, L"-splitscreen-guest") != nullptr) {
@@ -320,9 +335,8 @@ std::uint64_t steam_id() noexcept {
         const auto* slot_arg = wcsstr(cmd, L"-slot ");
         if (slot_arg) {
             slot = _wtoi(slot_arg + 6);
-            if (slot <= 0) slot = 1;
         }
-        return 0x0110000100000000ull + 1 + static_cast<std::uint64_t>(slot);
+        return guest_steam_id(static_cast<std::uint32_t>(slot));
     }
     return launcher::offline_steam_id();
 }

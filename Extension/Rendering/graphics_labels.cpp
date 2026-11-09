@@ -10,6 +10,7 @@
 
 #include <Windows.h>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -20,7 +21,18 @@ namespace dingosdk {
 namespace {
 using Rebuild = void (*)(std::uintptr_t);
 using Assign = void* (*)(std::uintptr_t, const char*, std::uint32_t);
+using SetUserSetting = void (*)(std::uintptr_t, const void*, const void*, bool, bool);
+using EraseUserSetting = void (*)(std::uintptr_t, const void*);
 namespace labels = addr::graphics_labels;
+
+struct EastlSsoString {
+    const char* data;
+    std::uint32_t size;
+    std::uint32_t capacity_and_heap_flag;
+    std::uint64_t allocator;
+};
+static_assert(sizeof(EastlSsoString) == 24);
+
 // Everything read here is the live tier manager's own data or the image: peeked, without a
 // system call per read (profiled 2026-10-01; the rebuild hook runs often).
 template<class T> bool read(std::uintptr_t address, T& value) noexcept { return memory::peek(address, value); }
@@ -121,7 +133,10 @@ struct State {
     std::uintptr_t base{};
     Rebuild original{};
     Assign assign{};
+    SetUserSetting set_user_setting{};
+    EraseUserSetting erase_user_setting{};
     bool active{};
+    std::atomic<std::uintptr_t> last_manager{};
 } state;
 
 bool read_string(std::uintptr_t address, std::string& value) {
@@ -182,9 +197,16 @@ bool plan_labels(std::uintptr_t manager, std::vector<Patch>& patches) {
         std::uint32_t count{};
         if (!read(address, category) || !read_string(category.key, key) ||
             !count_array(category.settings, count)) return false;
-        if (key != "Frame Rate" && key != "Graphics" && key != "Graphics Quality" &&
+        if (key != "Frame Rate" && key != "Graphics" && key != "Graphics Quality" && key != "GRAPHICS" && key != "GRAPHICS QUALITY" &&
             key != "Resolution Scaling" && key != "Upscaling") continue;
-        if (!add_missing(patches, address + offsetof(Category, label), category.label, key)) return false;
+        std::string upper_key = key;
+        for (char& c : upper_key) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        if (upper_key == "GRAPHICS" || upper_key == "GRAPHICS QUALITY") {
+            const std::string wanted = splitscreen::is_splitscreen_profile_active() ? "Splitscreen Graphics" : "Graphics";
+            if (writable_slot(address + offsetof(Category, label))) {
+                patches.push_back({address + offsetof(Category, label), wanted});
+            }
+        } else if (!add_missing(patches, address + offsetof(Category, label), category.label, key)) return false;
         for (std::uint32_t i = 0; i < count; ++i) {
             const auto slot = category.settings + i * sizeof(Setting);
             Setting setting{};
@@ -221,6 +243,7 @@ bool plan_labels(std::uintptr_t manager, std::vector<Patch>& patches) {
 }
 
 void rebuild(std::uintptr_t manager) {
+    state.last_manager.store(manager, std::memory_order_relaxed);
     state.original(manager);
     const auto last_error = GetLastError();
     try {
@@ -244,6 +267,80 @@ void rebuild(std::uintptr_t manager) {
 }
 }
 
+static std::atomic<bool> s_pending_tier_rebuild{false};
+
+void request_tier_rebuild() noexcept {
+    s_pending_tier_rebuild.store(true, std::memory_order_relaxed);
+}
+
+void consume_pending_tier_rebuild() noexcept {
+    if (!s_pending_tier_rebuild.load(std::memory_order_relaxed)) return;
+    const auto mgr = state.last_manager.load(std::memory_order_relaxed);
+    if (!mgr || !state.original) return;
+    s_pending_tier_rebuild.store(false, std::memory_order_relaxed);
+    rebuild(mgr);
+}
+
+bool apply_tier_user_setting(std::string_view key, std::string_view value) noexcept {
+    try {
+        const auto mgr = state.last_manager.load(std::memory_order_relaxed);
+        if (!mgr || !state.set_user_setting || !state.erase_user_setting) return false;
+        std::uintptr_t vtable{};
+        if (!read(mgr, vtable) || vtable != state.base + labels::tier_manager_vtable) return false;
+
+        const std::string k(key);
+        const std::string v(value);
+        const EastlSsoString k_sso{
+            k.c_str(),
+            static_cast<std::uint32_t>(k.size()),
+            static_cast<std::uint32_t>(k.size()) | 0x80000000u,
+            0
+        };
+        const EastlSsoString v_sso{
+            v.c_str(),
+            static_cast<std::uint32_t>(v.size()),
+            static_cast<std::uint32_t>(v.size()) | 0x80000000u,
+            0
+        };
+
+        // Erase any existing entry in activeUserSettings (mgr + 0x1a0) so set_user_setting
+        // never early-outs when switching back to a preset that was previously serialized in DATA.
+        state.erase_user_setting(mgr + 0x1a0, &k_sso);
+        state.set_user_setting(mgr, &k_sso, &v_sso, false, true);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+std::string read_tier_user_setting(std::string_view target_key) noexcept {
+    try {
+        const auto manager = state.last_manager.load(std::memory_order_relaxed);
+        if (!manager) return {};
+        std::uintptr_t vtable{}, begin{}, end{};
+        if (!read(manager, vtable) || vtable != state.base + labels::tier_manager_vtable ||
+            !read(manager + 0x1c8, begin) || !read(manager + 0x1d0, end) || end < begin ||
+            (end - begin) % sizeof(Category) || (end - begin) / sizeof(Category) > 64) return {};
+        for (auto address = begin; address != end; address += sizeof(Category)) {
+            Category category{};
+            std::uint32_t count{};
+            if (!read(address, category) || !count_array(category.settings, count)) continue;
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const auto slot = category.settings + i * sizeof(Setting);
+                Setting setting{};
+                std::string skey;
+                if (!read(slot, setting) || !read_string(setting.key, skey)) continue;
+                if (skey == target_key) {
+                    std::string ckey;
+                    if (read_string(setting.current.key, ckey)) return ckey;
+                    return {};
+                }
+            }
+        }
+    } catch (...) {}
+    return {};
+}
+
 bool initialize_graphics_labels(std::uintptr_t base, bool authored_offline) {
     if (!authored_offline) return false;
     if (state.active) return state.base == base;
@@ -255,10 +352,16 @@ bool initialize_graphics_labels(std::uintptr_t base, bool authored_offline) {
         launcher::validate_game_file(path.data());
         std::array<unsigned char, labels::tier_rebuild_prefix.size()> actual_rebuild{};
         std::array<unsigned char, labels::string_assign_prefix.size()> actual_assign{};
+        std::array<unsigned char, labels::tier_set_user_setting_prefix.size()> actual_set_setting{};
+        std::array<unsigned char, labels::tier_erase_user_setting_prefix.size()> actual_erase_setting{};
         if (!read(base + labels::tier_rebuild, actual_rebuild) || actual_rebuild != labels::tier_rebuild_prefix ||
-            !read(base + addr::engine::string_assign, actual_assign) || actual_assign != labels::string_assign_prefix) return false;
+            !read(base + addr::engine::string_assign, actual_assign) || actual_assign != labels::string_assign_prefix ||
+            !read(base + labels::tier_set_user_setting, actual_set_setting) || actual_set_setting != labels::tier_set_user_setting_prefix ||
+            !read(base + labels::tier_erase_user_setting, actual_erase_setting) || actual_erase_setting != labels::tier_erase_user_setting_prefix) return false;
         state.base = base;
         state.assign = reinterpret_cast<Assign>(base + addr::engine::string_assign);
+        state.set_user_setting = reinterpret_cast<SetUserSetting>(base + labels::tier_set_user_setting);
+        state.erase_user_setting = reinterpret_cast<EraseUserSetting>(base + labels::tier_erase_user_setting);
         auto* target = reinterpret_cast<void*>(base + labels::tier_rebuild);
         void* original{};
         if (hook_prepare(target, reinterpret_cast<void*>(&rebuild), &original) != HookOk) return false;

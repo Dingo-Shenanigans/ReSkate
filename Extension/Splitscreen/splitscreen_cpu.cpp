@@ -13,24 +13,12 @@ namespace dingosdk::splitscreen::detail {
 // by index, which keeps hyper-thread siblings together.
 static std::atomic<DWORD_PTR> g_original_affinity{0};
 
-DWORD_PTR half_affinity_mask(DWORD_PTR system_mask, bool upper_half) noexcept {
-    std::vector<unsigned> bits;
-    for (unsigned i = 0; i < sizeof(DWORD_PTR) * 8; ++i)
-        if (system_mask & (DWORD_PTR{1} << i)) bits.push_back(i);
-    if (bits.size() < 4) return 0;
-    const std::size_t split = bits.size() / 2;
-    DWORD_PTR mask = 0;
-    for (std::size_t i = upper_half ? split : 0; i < (upper_half ? bits.size() : split); ++i)
-        mask |= DWORD_PTR{1} << bits[i];
-    return mask;
-}
-
 void partition_cpu(bool guest) noexcept {
     DWORD_PTR process_mask = 0, system_mask = 0;
     if (!GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask)) return;
     DWORD_PTR expected = 0;
     g_original_affinity.compare_exchange_strong(expected, process_mask);
-    const DWORD_PTR mask = half_affinity_mask(g_original_affinity.load(), guest);
+    const DWORD_PTR mask = half_affinity_mask(system_mask, guest);
     if (!mask) return;
     const bool ok = SetProcessAffinityMask(GetCurrentProcess(), mask) != 0;
     logging::log(logging::Level::info, logging::Channel::runtime,

@@ -3,6 +3,22 @@
 #include "Extension/Multiplayer/Net/wire_codec.h"
 #include "Engine/Core/Platform/launcher_support.h"
 #include "Engine/Core/Platform/clock.h"
+#include "Engine/Core/Log/logging.h"
+#if defined(DINGOSDK_SERVER)
+namespace dingosdk {
+namespace splitscreen {
+    inline bool is_guest() noexcept { return false; }
+    inline bool is_enabled() noexcept { return false; }
+}
+namespace offline_steam {
+    inline std::uint64_t steam_id() noexcept { return 0; }
+    inline std::uint64_t guest_steam_id(std::uint32_t slot) noexcept { return 0x0110000100000000ull + slot; }
+}
+}
+#else
+#include "Extension/Boot/offline_steam.h"
+#endif
+#include "Extension/Splitscreen/splitscreen_service.h"
 #ifdef _WIN32
 #include <Windows.h>
 #else
@@ -206,6 +222,14 @@ struct SteamTransport::Impl {
         auto *p = callback_owner.load(std::memory_order_acquire);
         if (!p || !event)
             return;
+        try {
+            logging::log(logging::Level::info, logging::Channel::network,
+                "[Network] [Verbose] Connection changed: conn=0x{:x}, state={} (old={}), reason={}, debug='{}', remote_type={}, remote_id=0x{:016x}",
+                event->m_hConn, static_cast<int>(event->m_info.m_eState), static_cast<int>(event->m_eOldState),
+                event->m_info.m_eEndReason, event->m_info.m_szEndDebug,
+                static_cast<int>(event->m_info.m_identityRemote.m_eType),
+                event->m_info.m_identityRemote.GetSteamID64());
+        } catch (...) {}
         bool full{};
         try {
             std::lock_guard lock(p->events_mutex);
@@ -377,11 +401,31 @@ bool SteamTransport::bind(void *library, void *sockets, void *networking_utils) 
     p.release_message =
         symbol<decltype(p.release_message)>(module, "SteamAPI_SteamNetworkingMessage_t_Release");
     SteamNetworkingIdentity identity{};
+    if (splitscreen::is_guest()) {
+        SteamNetworkingIdentity guest_id{};
+        guest_id.SetSteamID64(offline_steam::steam_id());
+        try {
+            auto reset_fn = symbol<void (*)(void *, const SteamNetworkingIdentity *)>(
+                module, "SteamAPI_ISteamNetworkingSockets_ResetIdentity");
+            if (reset_fn) {
+                reset_fn(p.sockets, &guest_id);
+                logging::log(logging::Level::info, logging::Channel::network,
+                    "[Splitscreen] [Guest] Virtualized Steam networking identity to 0x{:016x}", offline_steam::steam_id());
+            }
+        } catch (const std::exception &e) {
+            logging::log(logging::Level::warning, logging::Channel::network,
+                "[Splitscreen] [Guest] Could not call ResetIdentity: {}", e.what());
+        }
+    }
     if (!symbol<bool (*)(void *, SteamNetworkingIdentity *)>(
             module, "SteamAPI_ISteamNetworkingSockets_GetIdentity")(p.sockets, &identity) ||
         identity.m_eType != k_ESteamNetworkingIdentityType_SteamID || !identity.GetSteamID64())
-        throw std::runtime_error("Steam identity is unavailable.");
-    p.state.local_id = identity.GetSteamID64();
+        if (!splitscreen::is_guest())
+            throw std::runtime_error("Steam identity is unavailable.");
+    p.state.local_id = splitscreen::is_guest() ? offline_steam::steam_id() : identity.GetSteamID64();
+    logging::log(logging::Level::info, logging::Channel::network,
+        "[Network] Bound Steam Networking Sockets: local_id=0x{:016x}, is_guest={}",
+        p.state.local_id, splitscreen::is_guest());
     if (!networking_utils)
         throw std::runtime_error("Steam networking utilities are unavailable.");
     // Older Steam adapters retain the existing single-lane send path.
@@ -436,7 +480,10 @@ bool SteamTransport::open() {
         return true;
 #ifdef _WIN32
     try {
-        if (launcher::offline_mode())
+        const bool is_splitscreen = splitscreen::is_guest() || splitscreen::is_enabled();
+        logging::log(logging::Level::info, logging::Channel::network,
+            "[Network] SteamTransport::open: is_splitscreen={}, offline_mode={}", is_splitscreen, launcher::offline_mode());
+        if (launcher::offline_mode() && !is_splitscreen)
             throw std::runtime_error("Multiplayer is unavailable in offline mode. Start Steam and relaunch ReSkate.");
         const auto module = GetModuleHandleW(L"steam_api64.dll");
         if (!module)
@@ -564,6 +611,9 @@ bool SteamTransport::host(unsigned capacity) {
     p.listener = p.listen(p.sockets, virtual_port, static_cast<int>(options.size()), options.data());
     p.state.hosting = p.listener != 0;
     p.state.detail = p.listener ? "Waiting for players to join." : "Steam could not open the P2P listener.";
+    logging::log(logging::Level::info, logging::Channel::network,
+        "[Network] SteamTransport::host: capacity={}, listener=0x{:x}, local_id=0x{:016x}",
+        capacity, p.listener, p.state.local_id);
     return p.listener != 0;
 }
 bool SteamTransport::join(std::uint64_t id, std::uint32_t direct_ip, std::uint16_t direct_port) {
@@ -571,6 +621,9 @@ bool SteamTransport::join(std::uint64_t id, std::uint32_t direct_ip, std::uint16
     if (!open())
         return false;
     auto &p = *impl_;
+    logging::log(logging::Level::info, logging::Channel::network,
+        "[Network] SteamTransport::join: target_id=0x{:016x}, direct_ip=0x{:08x}, direct_port={}, local_id=0x{:016x}",
+        id, direct_ip, direct_port, p.state.local_id);
     if (id == p.state.local_id) {
         p.state.detail = "Use Local Echo to test on one machine, or join from another Steam account.";
         return false;
@@ -580,15 +633,20 @@ bool SteamTransport::join(std::uint64_t id, std::uint32_t direct_ip, std::uint16
     p.capacity = max_players;
     auto options = p.options();
     // Guests listen only for identities admitted in the host's reliable roster.
-    // Failure to listen leaves the host-forwarded path usable.
-    p.listener = p.listen(p.sockets, virtual_port, static_cast<int>(options.size()), options.data());
+    // For splitscreen guests on loopback, direct UDP connect_ip is used exclusively.
+    if (!splitscreen::is_guest()) {
+        p.listener = p.listen(p.sockets, virtual_port, static_cast<int>(options.size()), options.data());
+    }
     // A dedicated server's own address first, when it has one (the header).
     if (direct_ip && direct_port && p.connect_ip) {
         SteamNetworkingIPAddr address{};
         address.Clear();
         address.SetIPv4(direct_ip, direct_port);
         auto by_address = p.direct_options();
-        if (const auto connection = p.connect_ip(p.sockets, &address, static_cast<int>(by_address.size()), by_address.data())) {
+        const auto connection = p.connect_ip(p.sockets, &address, static_cast<int>(by_address.size()), by_address.data());
+        logging::log(logging::Level::info, logging::Channel::network,
+            "[Network] SteamTransport::join connect_ip result: connection=0x{:x}", connection);
+        if (connection) {
             p.closed.erase(id);
             auto &link = p.links.emplace(id, Impl::Link{connection, GetTickCount64(), false, name(id),
                                                        p.lanes.setup(p.sockets, connection)}).first->second;
@@ -639,6 +697,9 @@ bool SteamTransport::listen_direct(std::uint16_t port) {
     auto options = p.direct_options();
     p.listen_rate = p.send_rate;
     p.direct_listener = p.listen_ip(p.sockets, &address, static_cast<int>(options.size()), options.data());
+    logging::log(logging::Level::info, logging::Channel::network,
+        "[Network] SteamTransport::listen_direct: port={}, direct_listener=0x{:x}",
+        port, p.direct_listener);
     return p.direct_listener != 0;
 }
 bool SteamTransport::connect_peer(std::uint64_t id) {
@@ -708,17 +769,27 @@ void SteamTransport::poll() {
             continue;
         }
         const auto id = event.m_info.m_identityRemote.GetSteamID64();
-        const auto existing = p.links.find(id);
+        const bool direct = p.direct_listener && event.m_info.m_hListenSocket == p.direct_listener;
+        auto remote_id = id;
+        if (direct && splitscreen::is_enabled() && (remote_id == p.state.local_id || !remote_id)) {
+            remote_id = offline_steam::guest_steam_id(1);
+            logging::log(logging::Level::info, logging::Channel::network,
+                "[Splitscreen] Remapped loopback guest remote_id from 0x{:016x} to virtualized 0x{:016x}",
+                id, remote_id);
+        }
+        const auto existing = p.links.find(remote_id);
         if (existing != p.links.end() && existing->second.handle == event.m_hConn)
             continue;
-        const bool direct = p.direct_listener && event.m_info.m_hListenSocket == p.direct_listener;
+        logging::log(logging::Level::info, logging::Channel::network,
+            "[Network] [Verbose] Incoming connection event: conn=0x{:x}, direct={}, remote_id=0x{:016x}, remote_type={}",
+            event.m_hConn, direct, remote_id, static_cast<int>(event.m_info.m_identityRemote.m_eType));
         // Once a minute a player: one waiting for a place on a full server asks again every
         // second or so, and each ask used to be a line.
         if (direct) {
             if (p.direct_asked.size() > 512) std::erase_if(p.direct_asked, [&](const auto &asked) { return now - asked.second.since >= 60000; });
-            auto &asked = p.direct_asked[id];
+            auto &asked = p.direct_asked[remote_id];
             if (!asked.since || now - asked.since >= 60000) {
-                p.note_direct("Direct connection asked for by " + std::to_string(id) +
+                p.note_direct("Direct connection asked for by " + std::to_string(remote_id) +
                               (asked.again ? " (and " + std::to_string(asked.again) + " more times in the last minute)." : "."));
                 asked = {now, 0};
             } else {
@@ -726,10 +797,16 @@ void SteamTransport::poll() {
             }
         }
         // (A connection by address names a Steam ID only when Steam has vouched for it.)
-        if ((event.m_info.m_hListenSocket != p.listener && !direct) || !p.listener || !id || id == p.state.local_id ||
-            (!p.state.hosting && !p.allowed.contains(id)) || p.links.size() >= p.capacity - 1 ||
+        if ((event.m_info.m_hListenSocket != p.listener && !direct) || !p.listener || !remote_id || remote_id == p.state.local_id ||
+            (!p.state.hosting && !p.allowed.contains(remote_id)) || p.links.size() >= p.capacity - 1 ||
             existing != p.links.end() ||
-            event.m_info.m_identityRemote.m_eType != k_ESteamNetworkingIdentityType_SteamID) {
+            (!direct && event.m_info.m_identityRemote.m_eType != k_ESteamNetworkingIdentityType_SteamID)) {
+            logging::log(logging::Level::warning, logging::Channel::network,
+                "[Network] Refusing connection 0x{:x}: wrong_socket={}, !listener={}, !id={}, same_id={}, !allowed={}, full={}, existing={}, wrong_type={}",
+                event.m_hConn, (event.m_info.m_hListenSocket != p.listener && !direct), !p.listener, !remote_id,
+                (remote_id == p.state.local_id), (!p.state.hosting && !p.allowed.contains(remote_id)),
+                (p.links.size() >= p.capacity - 1), (existing != p.links.end()),
+                (!direct && event.m_info.m_identityRemote.m_eType != k_ESteamNetworkingIdentityType_SteamID));
             p.close(p.sockets, event.m_hConn, 4002, "ReSkate session full or unavailable", false);
             continue;
         }
@@ -737,8 +814,8 @@ void SteamTransport::poll() {
             p.close(p.sockets, event.m_hConn, 4003, "Cannot accept connection", false);
             continue;
         }
-        p.closed.erase(id);
-        p.links.emplace(id, Impl::Link{event.m_hConn, now, false, name(id),
+        p.closed.erase(remote_id);
+        p.links.emplace(remote_id, Impl::Link{event.m_hConn, now, false, name(remote_id),
                                       p.lanes.setup(p.sockets, event.m_hConn)}).first->second.direct = direct;
         if (p.send_rate != p.listen_rate) p.apply_rate(event.m_hConn);
     }
@@ -769,6 +846,7 @@ void SteamTransport::poll() {
             continue;
         }
         if (trying_direct && info.m_eState == k_ESteamNetworkingConnectionState_Connected &&
+            !splitscreen::is_guest() &&
             (info.m_identityRemote.m_eType != k_ESteamNetworkingIdentityType_SteamID || info.m_identityRemote.GetSteamID64() != id)) {
             // Something else answers at that address: not the server that was asked for.
             p.fall_back(id, link, "another server answered there");
@@ -892,6 +970,9 @@ std::vector<TransportLink> SteamTransport::links() {
     return out;
 }
 std::string SteamTransport::name(std::uint64_t id) {
+    if (id >= offline_steam::guest_steam_id(1) && id <= offline_steam::guest_steam_id(4)) {
+        return "Player " + std::to_string(id - 0x0110000100000000ull);
+    }
     auto &p = *impl_;
     if (!p.friends || !id)
         return {};

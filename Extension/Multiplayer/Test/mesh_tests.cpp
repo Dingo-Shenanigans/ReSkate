@@ -56,6 +56,12 @@ void update_developer_hoodie(std::uintptr_t, std::uintptr_t, std::uint64_t, std:
                              const multiplayer::MarkStyles &) noexcept {}
 void update_developer_board(std::uintptr_t, std::uintptr_t, std::uint64_t, std::uint64_t, DeveloperBoardState &,
                             const multiplayer::MarkStyles &) noexcept {}
+namespace splitscreen {
+bool is_enabled() noexcept { return false; }
+bool is_guest() noexcept { return false; }
+void record_host_session(std::uint64_t, std::uint64_t, std::uint16_t) noexcept {}
+void get_host_session_info(std::uint64_t&, std::uint64_t&) noexcept {}
+}
 }
 namespace dingosdk::multiplayer {
 // The backend's lists are not read here: a check lists the players it means.
@@ -284,6 +290,7 @@ const TransportStatus &SteamTransport::status() const { return impl_->state; }
 std::string SteamTransport::name(std::uint64_t id) { return "Player " + std::to_string(id); }
 bool SteamTransport::socket_test() { return true; }
 std::vector<std::string> SteamTransport::take_direct_notes() { return {}; }
+bool SteamTransport::listen_direct(std::uint16_t) { return true; }
 
 // No native/game/UI calls in this harness.
 NativeFrame tick_frame;

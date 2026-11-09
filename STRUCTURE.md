@@ -293,7 +293,9 @@ Splitscreen runs two independent `Skate.exe` instances (host and guest), each in
 | Fake focus & hooks | `Extension/Splitscreen/splitscreen_focus.cpp` | `GetForegroundWindow`, `GetActiveWindow`, `GetFocus`, and `IsIconic` hooks, ProtoInput-style message loop |
 | Input virtualization | `Extension/Splitscreen/splitscreen_input.cpp` | Controller slot routing, XInput virtualization, rumble suppression, join prompt state machine |
 | Process spawner & containment | `Extension/Splitscreen/splitscreen_spawn.cpp` | Win32 Job Object containment, child process spawning, command line parsing, remote injection |
-| Graphics optimizations | `Extension/Splitscreen/splitscreen_graphics.cpp` | System HDR detection, graphics optimization overrides, preset cycling and discovery |
+| Profile redirection & container isolation | `Extension/Boot/user_data_redirect.cpp` | Win32 file hooks redirecting `\skate.T` -> `\splitscreen.T` for isolated splitscreen graphics profiles |
+| Graphics profiles & synchronization | `Extension/Splitscreen/splitscreen_graphics.cpp` | Per-instance HDR (P1/P2), custom `splitscreen.T` profile loader, full primary graphics menu customization (Display HDR, Graphics Preset, Frame Rate, Resolution Scaling, Upscaling, Graphics), live native `TierManager` application, and IPC synchronization |
+| Dynamic graphics menu labeling & TierManager bridge | `Extension/Rendering/graphics_labels.cpp` | Native `TierManager` hook dynamically renaming "Graphics" category to "Splitscreen Graphics" during active profile redirect, plus `apply_tier_user_setting` (`0x5fb470` / `0x5d8f30`) and `read_tier_user_setting` for live in-place graphics updates |
 | CPU affinity | `Extension/Splitscreen/splitscreen_cpu.cpp` | Core affinity partitioning, CPU half-masking, tick rate logging |
 | Shared internal declarations | `Extension/Splitscreen/splitscreen_internal.h` | Internal `detail` namespace declarations shared across splitscreen files |
 | Pure logic | `Extension/Splitscreen/splitscreen_model.h` | Layout math, `remap_pad_slot_logic` (unit tested without the game) |

@@ -159,6 +159,21 @@ void write_file(const fs::path& path, const Bytes& bytes) {
         }
     }
     if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        // Fallback: If MoveFileExW fails (e.g. sharing violation when Skate.exe has the file open without FILE_SHARE_DELETE),
+        // write directly into the existing file using FILE_SHARE_READ | FILE_SHARE_WRITE.
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            SetFilePointer(file, 0, nullptr, FILE_BEGIN);
+            DWORD written = 0;
+            const BOOL ok = WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
+            if (ok && written == bytes.size()) {
+                SetEndOfFile(file);
+                CloseHandle(file);
+                DeleteFileW(temporary.c_str());
+                return;
+            }
+            CloseHandle(file);
+        }
         DeleteFileW(temporary.c_str());
         fail("Cannot replace the game's settings file; close skate. first");
     }
@@ -453,6 +468,70 @@ const char* level_value(const Setting& setting, int level) {
     return setting.choices[static_cast<std::size_t>(level)].value;
 }
 
+std::string preset_options(std::string_view base_options, int level) {
+    auto options = parse_options(base_options);
+    level = std::clamp(level, 0, 3);
+    for (const auto& opt : graphics_options()) {
+        if (std::string_view(opt.category) != "GRAPHICS") continue;
+        const char* val = level_value(opt, level);
+        if (!val) {
+            if (std::string_view(opt.name) == "Ambient Occlusion") {
+                static constexpr const char* ao_choices[4] = {
+                    "ambient_occlusion_off",
+                    "ambient_occlusion_ssao",
+                    "ambient_occlusion_gtao_half",
+                    "ambient_occlusion_gtao_full"
+                };
+                val = ao_choices[level];
+            } else if (std::string_view(opt.name) == "Depth of Field") {
+                static constexpr const char* dof_choices[4] = {
+                    "depth_of_field_off",
+                    "depth_of_field_low",
+                    "depth_of_field_medium",
+                    "depth_of_field_high"
+                };
+                val = dof_choices[level];
+            } else if (std::string_view(opt.name) == "Motion Blur") {
+                static constexpr const char* mb_choices[4] = {
+                    "motion_blur_off",
+                    "motion_blur_low",
+                    "motion_blur_medium",
+                    "motion_blur_high"
+                };
+                val = mb_choices[level];
+            }
+        }
+        if (!val) continue;
+
+        bool found = false;
+        for (auto& item : options) {
+            if (item.name == opt.name) {
+                item.value = val;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            options.push_back({std::string(opt.name), std::string(val)});
+        }
+    }
+
+    static constexpr const char* k_presets[4] = {
+        "global_graphics_quality_low",
+        "global_graphics_quality_medium",
+        "global_graphics_quality_high",
+        "global_graphics_quality_ultra"
+    };
+    options.erase(
+        std::remove_if(options.begin(), options.end(), [](const Option& item) {
+            return item.name == preset_name || item.name == "Graphics Quality";
+        }),
+        options.end());
+    options.push_back({std::string(preset_name), k_presets[level]});
+
+    return join_options(options);
+}
+
 fs::path save_root() {
     // Empty, as it was without LocalAppData, when the user-data folder cannot be used.
     try { return user_data::root() / L"Game" / L"Skate" / L"data"; } catch (...) { return {}; }
@@ -462,13 +541,26 @@ Saved load(const fs::path& root) {
     Saved saved;
     fs::file_time_type newest{};
     std::error_code error;
+    // Check if root itself is a container directory
+    std::error_code missing;
+    if (fs::is_regular_file(root / L"DATA", missing) && fs::is_regular_file(root / L"INDEX", missing)) {
+        try {
+            auto values = read_values({read_file(root / L"DATA"), read_file(root / L"INDEX")});
+            const auto options = values.find(options_key);
+            if (options != values.end() && std::holds_alternative<std::string>(options->second)) {
+                saved.values = std::move(values);
+                saved.folders.push_back(root);
+                return saved;
+            }
+        } catch (...) {}
+    }
+
     // data\<account>\<title>\<container>\{DATA, INDEX}
     for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, error), end; !error && it != end;
          it.increment(error)) {
-        if (it.depth() > 2) { it.disable_recursion_pending(); continue; }
-        if (it.depth() != 2 || !it->is_directory(error)) continue;
+        if (it.depth() > 3) { it.disable_recursion_pending(); continue; }
+        if (!it->is_directory(error)) continue;
         const auto folder = it->path();
-        std::error_code missing;
         if (!fs::is_regular_file(folder / L"DATA", missing) || !fs::is_regular_file(folder / L"INDEX", missing)) continue;
         try {
             auto values = read_values({read_file(folder / L"DATA"), read_file(folder / L"INDEX")});

@@ -11,6 +11,10 @@
 #include "Extension/UI/Overlay/overlay.h"
 #include "Launcher/game_settings.h"
 #include "Extension/Boot/user_data_redirect.h"
+#include "Extension/Multiplayer/Session/session.h"
+#include "Extension/Profile/local_profile_runtime.h"
+#include "Extension/Trainer/trainer.h"
+#include "Extension/Skater/no_bail.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -94,7 +98,10 @@ std::uintptr_t get_remote_image_base(HANDLE process) noexcept {
 
 bool is_singleplayer_freeskate() noexcept {
     if (multiplayer_session_active()) {
-        return false;
+        const auto& c = ctx();
+        if (!c.ipc_state || !c.ipc_state->host_session_active) {
+            return false;
+        }
     }
     const auto& challenges = profile_runtime::challenge_runtime();
     if (!challenges.selected.empty()) {
@@ -204,6 +211,15 @@ void parse_command_line(ServiceContext& c) noexcept {
         c.audio_mode = parse_audio_mode(narrow_audio);
     }
 
+    wchar_t env_invert[8]{};
+    if (GetEnvironmentVariableW(L"RESKATE_SPLITSCREEN_AUDIO_INVERTED", env_invert, 8) > 0) {
+        c.audio_inverted = (env_invert[0] == L'1');
+    }
+    const wchar_t* invert_arg = cmd ? wcsstr(cmd, L"-audio-inverted ") : nullptr;
+    if (invert_arg) {
+        c.audio_inverted = (invert_arg[16] == L'1');
+    }
+
     wchar_t env_fps[8]{};
     if (GetEnvironmentVariableW(L"RESKATE_SPLITSCREEN_FPS", env_fps, 8) > 0) {
         c.show_fps = (env_fps[0] == L'1');
@@ -217,20 +233,20 @@ void parse_command_line(ServiceContext& c) noexcept {
 
     wchar_t env_hdr[8]{};
     if (GetEnvironmentVariableW(L"RESKATE_HDR", env_hdr, 8) > 0) {
-        c.hdr_enabled = (env_hdr[0] == L'1');
+        c.monitor_hdr.fill(env_hdr[0] == L'1');
     }
     if (GetEnvironmentVariableW(L"RESKATE_SPLITSCREEN_HDR", env_hdr, 8) > 0) {
-        c.hdr_enabled = (env_hdr[0] == L'1');
+        c.monitor_hdr.fill(env_hdr[0] == L'1');
     }
     const wchar_t* hdr_arg = cmd ? wcsstr(cmd, L"-splitscreen-hdr ") : nullptr;
     if (hdr_arg) {
-        c.hdr_enabled = (hdr_arg[17] == L'1');
+        c.monitor_hdr.fill(hdr_arg[17] == L'1');
     }
 }
 
 // Builds an environment block for the guest process inheriting the parent environment
 // but overriding splitscreen-specific settings (resolution, forced windowed, offline steam)
-static std::vector<wchar_t> create_guest_environment_block(std::uint32_t width, std::uint32_t height, std::uint32_t p2_pad, const std::wstring& wide_layout, bool verbose, bool preserve_aspect, const std::wstring& wide_audio, bool mute_guest, const std::wstring& wide_preset, bool show_fps, bool hdr_enabled) {
+static std::vector<wchar_t> create_guest_environment_block(std::uint32_t width, std::uint32_t height, std::uint32_t p2_pad, const std::wstring& wide_layout, bool verbose, bool preserve_aspect, const std::wstring& wide_audio, bool mute_guest, bool audio_inverted, const std::wstring& wide_preset, bool show_fps, bool hdr_enabled) {
     LPWCH env_strings = GetEnvironmentStringsW();
     if (!env_strings) return {};
 
@@ -242,6 +258,7 @@ static std::vector<wchar_t> create_guest_environment_block(std::uint32_t width, 
     env_map[L"RESKATE_SPLITSCREEN_PAD"] = std::to_wstring(p2_pad);
     env_map[L"RESKATE_SPLITSCREEN_LAYOUT"] = wide_layout;
     env_map[L"RESKATE_SPLITSCREEN_AUDIO"] = wide_audio;
+    env_map[L"RESKATE_SPLITSCREEN_AUDIO_INVERTED"] = audio_inverted ? L"1" : L"0";
     if (mute_guest) {
         env_map[L"RESKATE_MUTE"] = L"1";
     }
@@ -251,8 +268,10 @@ static std::vector<wchar_t> create_guest_environment_block(std::uint32_t width, 
     env_map[L"RESKATE_SPLITSCREEN_FPS"] = show_fps ? L"1" : L"0";
     env_map[L"RESKATE_SPLITSCREEN_HDR"] = hdr_enabled ? L"1" : L"0";
     env_map[L"RESKATE_HDR"] = hdr_enabled ? L"1" : L"0";
-    env_map[L"RESKATE_OFFLINE"] = L"1";
-    env_map[L"RESKATE_OFFLINE_STEAM_ID"] = L"76561197960265730";
+    if (launcher::offline_mode()) {
+        env_map[L"RESKATE_OFFLINE"] = L"1";
+        env_map[L"RESKATE_OFFLINE_STEAM_ID"] = std::to_wstring(launcher::offline_steam_id());
+    }
     env_map[L"RESKATE_FORCE_WINDOWED"] = L"1";
     env_map[L"RESKATE_WINDOW_WIDTH"] = std::to_wstring(width);
     env_map[L"RESKATE_WINDOW_HEIGHT"] = std::to_wstring(height);
@@ -271,8 +290,10 @@ static std::vector<wchar_t> create_guest_environment_block(std::uint32_t width, 
 
 } // namespace detail
 
-void prepare_guest_data_container(std::uint32_t slot, bool want_hdr, [[maybe_unused]] std::string_view preset) noexcept {
+void prepare_guest_data_container(std::uint32_t slot, bool want_hdr, std::string_view preset, std::string_view options_str) noexcept {
     try {
+        log_verbose("[Splitscreen] [GuestPrep] prepare_guest_data_container: slot={}, want_hdr={}, preset='{}', options_len={}",
+            slot, want_hdr ? "true" : "false", preset, options_str.size());
         std::wstring local_app(32768, L'\0');
         const auto len = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app.data(), 32768);
         if (len == 0) return;
@@ -295,23 +316,36 @@ void prepare_guest_data_container(std::uint32_t slot, bool want_hdr, [[maybe_unu
             }
         }
 
-        const auto guest_account_dir = guest_data / L"2" / L"skate.T";
         ensure_splitscreen_profile_container();
         auto ss_path = splitscreen_profile_container_path();
         if (ss_path.empty()) {
             ss_path = singleplayer_profile_container_path();
         }
         if (!ss_path.empty() && std::filesystem::exists(ss_path, ec)) {
-            std::filesystem::create_directories(guest_account_dir.parent_path(), ec);
-            std::filesystem::copy(ss_path, guest_account_dir, std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing, ec);
+            for (const auto& candidate : {L"skate.\u2122", L"skate.T"}) {
+                const auto guest_account_dir = guest_data / L"2" / candidate;
+                copy_container_directory(ss_path, guest_account_dir);
+                auto saved = launcher_game_settings::load(guest_account_dir);
+                if (!saved.folders.empty()) {
+                    launcher_game_settings::Values changes;
+                    changes["HDR"] = want_hdr;
+                    std::string fallback_opts;
+                    if (!preset.empty() && preset != "Custom") {
+                        fallback_opts = launcher_game_settings::preset_options("", preset_to_level(preset));
+                    }
+                    const std::string resolved_opts = guest_options_to_write(options_str, fallback_opts);
+                    if (!resolved_opts.empty()) {
+                        changes[launcher_game_settings::options_key] = resolved_opts;
+                    }
+                    launcher_game_settings::save(saved, changes, "");
+                    log_verbose("[Splitscreen] [GuestPrep] Successfully prepared guest settings container: Preset='{}', HDR={}, OptionsLen={}",
+                        preset, want_hdr ? "true" : "false", resolved_opts.size());
+                }
+            }
         }
-
-        auto saved = launcher_game_settings::load(guest_data);
-        if (!saved.folders.empty()) {
-            launcher_game_settings::Values changes;
-            changes["HDR"] = want_hdr;
-            launcher_game_settings::save(saved, changes, "");
-        }
+    } catch (const std::exception& e) {
+        logging::log(logging::Level::warning, logging::Channel::runtime,
+            "[Splitscreen] [GuestPrep] Error preparing guest data container: {}", e.what());
     } catch (...) {}
 }
 
@@ -333,6 +367,7 @@ void spawn_p2() noexcept {
     std::wstring wide_preset;
     bool opt_graphics = false;
     bool mute_guest = false;
+    bool audio_inverted = false;
     std::uint32_t p2_pad = 1;
     HANDLE job = nullptr;
     std::uint32_t p2_w = 960;
@@ -341,6 +376,7 @@ void spawn_p2() noexcept {
     bool preserve = true;
     bool show_fps = false;
     bool hdr_enabled = false;
+    std::string guest_options;
     {
         std::lock_guard lock(c.mutex);
         if (c.is_guest || c.child_process || c.is_spawning.load()) return;
@@ -380,34 +416,59 @@ void spawn_p2() noexcept {
         const auto audio_str = audio_mode_name(c.audio_mode);
         wide_audio = std::wstring(audio_str.begin(), audio_str.end());
         mute_guest = (c.audio_mode == AudioMode::mute_guest);
+        audio_inverted = c.audio_inverted;
         p2_pad = c.p2_pad;
         job = c.job_object;
 
         opt_graphics = c.optimize_graphics;
-        const auto preset_str = c.graphics_preset;
+        // Reload splitscreen.T from disk: the in-memory copy can predate edits made while
+        // in singleplayer, and must not win over the saved splitscreen profile.
+        const auto ss_state = get_splitscreen_graphics_state(true);
+        const auto preset_str = !ss_state.preset.empty() ? ss_state.preset : std::string("Low");
+        c.graphics_preset = preset_str;
+        c.target_framerate = !ss_state.target_framerate.empty() ? ss_state.target_framerate : "60 FPS";
+        c.options_str = ss_state.options_str;
+        guest_options = c.options_str;
         wide_preset = std::wstring(preset_str.begin(), preset_str.end());
         show_fps = c.show_fps;
-        hdr_enabled = is_hdr_enabled();
-        c.hdr_enabled = hdr_enabled;
+        c.monitor_hdr = ss_state.monitor_hdr;
+        c.hdr_initialized = true;
+        c.host_monitor_index = static_cast<std::uint32_t>(get_window_monitor_index(c.host_window));
+        hdr_enabled = resolve_hdr_for_role(c, true);
 
         if (c.ipc_state) {
             strncpy_s(c.ipc_state->graphics_preset, c.graphics_preset.c_str(), sizeof(c.ipc_state->graphics_preset) - 1);
+            strncpy_s(c.ipc_state->target_framerate, c.target_framerate.c_str(), sizeof(c.ipc_state->target_framerate) - 1);
+            strncpy_s(c.ipc_state->options_str, c.options_str.c_str(), sizeof(c.ipc_state->options_str) - 1);
             c.ipc_state->optimize_graphics = opt_graphics;
-            c.ipc_state->hdr_enabled = hdr_enabled;
+            for (std::size_t m = 0; m < kMaxMonitors; ++m) {
+                c.ipc_state->monitor_hdr[m] = c.monitor_hdr[m];
+            }
+            c.ipc_state->host_monitor_index = c.host_monitor_index;
             c.ipc_state->show_fps = show_fps;
+            c.ipc_state->layout = c.layout;
+            c.ipc_state->preserve_aspect_ratio = c.preserve_aspect_ratio;
             ++c.ipc_state->sequence;
+            log_verbose("[Splitscreen] [Spawn] IPC state initialized for P2 launch: seq={}, Preset='{}', TargetFPS='{}', HDR=[M1:{}, M2:{}], P2_HDR={}, ShowFPS={}",
+                c.ipc_state->sequence, c.ipc_state->graphics_preset, c.ipc_state->target_framerate,
+                c.ipc_state->monitor_hdr[0] ? "On" : "Off", c.ipc_state->monitor_hdr[1] ? "On" : "Off",
+                hdr_enabled ? "On" : "Off", show_fps ? "true" : "false");
         }
 
-        const HMONITOR monitor = MonitorFromWindow(c.host_window ? c.host_window : get_effective_game_window(), MONITOR_DEFAULTTOPRIMARY);
-        MONITORINFO mi{sizeof(MONITORINFO)};
-        if (!GetMonitorInfoW(monitor, &mi)) {
-            mi.rcMonitor.left = 0; mi.rcMonitor.top = 0; mi.rcMonitor.right = 1920; mi.rcMonitor.bottom = 1080;
+        const auto monitors = enumerate_monitors();
+        if (c.layout == Layout::multi_monitor && monitors.size() >= 2) {
+            const std::size_t m2_idx = (c.p2_monitor < monitors.size()) ? c.p2_monitor : 1;
+            p2_w = static_cast<std::uint32_t>(monitors[m2_idx].right - monitors[m2_idx].left);
+            p2_h = static_cast<std::uint32_t>(monitors[m2_idx].bottom - monitors[m2_idx].top);
+        } else {
+            const std::size_t mon_idx = (c.p1_monitor < monitors.size()) ? c.p1_monitor : 0;
+            const auto& mon_rect = (mon_idx < monitors.size()) ? monitors[mon_idx] : RECT{0, 0, 1920, 1080};
+            const std::uint32_t screen_w = static_cast<std::uint32_t>(mon_rect.right - mon_rect.left);
+            const std::uint32_t screen_h = static_cast<std::uint32_t>(mon_rect.bottom - mon_rect.top);
+            const auto viewports = compute_viewports_2p(screen_w, screen_h, c.layout, c.preserve_aspect_ratio);
+            p2_w = viewports[1].width;
+            p2_h = viewports[1].height;
         }
-        const std::uint32_t screen_w = static_cast<std::uint32_t>(mi.rcMonitor.right - mi.rcMonitor.left);
-        const std::uint32_t screen_h = static_cast<std::uint32_t>(mi.rcMonitor.bottom - mi.rcMonitor.top);
-        const auto viewports = compute_viewports_2p(screen_w, screen_h, c.layout, c.preserve_aspect_ratio);
-        p2_w = viewports[1].width;
-        p2_h = viewports[1].height;
 
         verbose = c.verbose_logging;
         preserve = c.preserve_aspect_ratio;
@@ -420,23 +481,34 @@ void spawn_p2() noexcept {
     // Immediately tile Host Window 1 and display loading banner on Viewport 2 OUTSIDE c.mutex!
     set_splitscreen_profile_active(true);
     partition_cpu(false);
-    tile_windows_edge_to_edge(c);
+    if (c.tick_thread_id != 0 && GetCurrentThreadId() != c.tick_thread_id) {
+        c.pending_tile_windows.store(true, std::memory_order_relaxed);
+    } else {
+        tile_windows_edge_to_edge(c);
+    }
+
+    // Ensure the host is in an active local multiplayer session on port 25200 (Decision 3)
+    if (!multiplayer_session_active()) {
+        logging::write(logging::Level::info, logging::Channel::runtime,
+            "[Splitscreen] spawn_p2: Initiating local multiplayer host session on port 25200");
+        multiplayer::command("host", "25200");
+    }
 
     logging::log(logging::Level::info, logging::Channel::runtime,
         "[Splitscreen] spawn_p2: Initiating Player 2 launch. Layout={}, P2 dimensions={}x{}, P2 physical pad={}, OptGraphics={}, HDR={}",
         path_utf8(wide_layout), p2_w, p2_h, p2_pad, opt_graphics ? path_utf8(wide_preset) : "Disabled", hdr_enabled ? "Enabled" : "Disabled");
 
     // Launch secondary instance and remote injection asynchronously to prevent freezing host frame loop
-    std::thread([exe_path_str, wide_layout, wide_audio, wide_preset, opt_graphics, mute_guest, p2_pad, p2_w, p2_h, job, verbose, preserve, show_fps, hdr_enabled]() {
+    std::thread([exe_path_str, guest_options, wide_layout, wide_audio, audio_inverted, wide_preset, opt_graphics, mute_guest, p2_pad, p2_w, p2_h, job, verbose, preserve, show_fps, hdr_enabled]() {
         std::wstring cmd_args = std::format(
-            L"\"{}\" -splitscreen-guest -slot 1 -pad-slot {} -layout {} -preserve-aspect {} -audio-mode {}"
+            L"\"{}\" -splitscreen-guest -slot 1 -pad-slot {} -layout {} -preserve-aspect {} -audio-mode {} -audio-inverted {}"
             L" -Window.Width {} -Window.Height {} -Window.AutoSize 0 -Window.FullscreenAutoSize 0"
             L" -RenderDevice.FullscreenModeEnable 0 -RenderDevice.WindowedBorderless 0",
-            exe_path_str, p2_pad, wide_layout, preserve ? 1 : 0, wide_audio, p2_w, p2_h);
+            exe_path_str, p2_pad, wide_layout, preserve ? 1 : 0, wide_audio, audio_inverted ? 1 : 0, p2_w, p2_h);
         if (mute_guest) {
             cmd_args += L" -Audio.Mute 1 -AudioDevice.AudioVolume 0";
         }
-        if (opt_graphics && !wide_preset.empty()) {
+        if (!wide_preset.empty()) {
             cmd_args += std::format(L" -splitscreen-preset {}", wide_preset);
         }
         if (show_fps) {
@@ -454,7 +526,7 @@ void spawn_p2() noexcept {
         std::vector<wchar_t> cmd_buffer(cmd_args.begin(), cmd_args.end());
         cmd_buffer.push_back(L'\0');
 
-        auto env_block = create_guest_environment_block(p2_w, p2_h, p2_pad, wide_layout, verbose, preserve, wide_audio, mute_guest, opt_graphics ? wide_preset : L"", show_fps, hdr_enabled);
+        auto env_block = create_guest_environment_block(p2_w, p2_h, p2_pad, wide_layout, verbose, preserve, wide_audio, mute_guest, audio_inverted, wide_preset, show_fps, hdr_enabled);
         logging::log(logging::Level::info, logging::Channel::runtime,
             "[Splitscreen] spawn_p2: Creating secondary process: {}", path_utf8(cmd_args));
         const auto working_dir = std::filesystem::path(exe_path_str).parent_path().wstring();
@@ -462,7 +534,7 @@ void spawn_p2() noexcept {
         STARTUPINFOW si{sizeof(STARTUPINFOW)};
         PROCESS_INFORMATION pi{};
 
-        prepare_guest_data_container(1, hdr_enabled, path_utf8(wide_preset));
+        prepare_guest_data_container(1, hdr_enabled, path_utf8(wide_preset), guest_options);
 
         const BOOL created = CreateProcessW(
             exe_path_str.c_str(),
@@ -661,6 +733,7 @@ void spawn_p2() noexcept {
             ctx_ref.child_thread = pi.hThread;
             ctx_ref.child_pid = pi.dwProcessId;
             sync_atomics(ctx_ref);
+            update_audio_routing(ctx_ref, true);
         }
 
         logging::log(logging::Level::info, logging::Channel::runtime,
@@ -719,7 +792,6 @@ void despawn_p2() noexcept {
         c.is_spawning.store(false);
         c.join_prompt.reset();
         c.windows_tiled = false;
-        restore_graphics_overrides(c);
         if (c.child_process) {
             proc_to_close = c.child_process;
             thread_to_close = c.child_thread;
@@ -732,10 +804,14 @@ void despawn_p2() noexcept {
         sync_atomics(c);
     }
 
+    set_splitscreen_profile_active(false);
+    c.pending_restore_host.store(true, std::memory_order_relaxed);
+
     destroy_backdrop_window(c);
     destroy_loading_banner(c);
     restore_host_window(c);
     restore_cpu();
+    reset_audio_routing();
 
     if (proc_to_close) {
         logging::log(logging::Level::info, logging::Channel::runtime,
@@ -757,9 +833,78 @@ void despawn_p2() noexcept {
 
 void teleport_p2_to_p1() noexcept {
     auto& c = ctx();
-    std::lock_guard lock(c.mutex);
-    logging::write(logging::Level::info, logging::Channel::runtime,
-        "[Splitscreen] teleport_p2_to_p1 requested");
+    if (c.is_guest) {
+        // Guest instance: teleport local skater to Host
+        const auto model = multiplayer::model();
+        if (model.active) {
+            logging::write(logging::Level::info, logging::Channel::runtime,
+                "[Splitscreen] Guest: Teleporting local skater to Host");
+            multiplayer::command("tp", std::to_string(model.host_id));
+        }
+        return;
+    }
+
+    // Host instance: calculate safe placement beside Host
+    const auto telem = trainer::telemetry();
+    const auto phys_watch = watched_physics_state();
+
+    std::array<float, 3> target_pos = telem.position;
+    bool placed_at_marker = false;
+
+    // If P1 is moving at high speed (>15 km/h, i.e. >4.1667 m/s), airborne, or ragdoll bailing,
+    // fallback to Player 1's Session Marker
+    const bool p1_unstable = !telem.skater || telem.airborne || (telem.speed > 4.1667f) || (phys_watch.valid && phys_watch.ragdoll);
+    if (p1_unstable) {
+        const auto v = trainer::view();
+        if (v && v->slot >= 0 && v->slot < static_cast<int>(v->markers.size()) && v->markers[static_cast<std::size_t>(v->slot)].set) {
+            target_pos = v->markers[static_cast<std::size_t>(v->slot)].position;
+            placed_at_marker = true;
+            logging::log(logging::Level::info, logging::Channel::runtime,
+                "[Splitscreen] Host is moving ({:.1f} km/h), airborne ({}), or bailing ({}). Falling back to session marker at ({:.2f}, {:.2f}, {:.2f})",
+                telem.speed * 3.6f, telem.airborne ? "yes" : "no", (phys_watch.valid && phys_watch.ragdoll) ? "yes" : "no",
+                target_pos[0], target_pos[1], target_pos[2]);
+        }
+    }
+
+    if (!placed_at_marker && telem.skater) {
+        // Compute 2m lateral offset perpendicular to P1's heading
+        const auto offset = compute_lateral_offset(telem.heading, 2.0f);
+        const float target_x = telem.position[0] + offset.x;
+        const float target_z = telem.position[2] + offset.z;
+        float target_y = telem.position[1];
+
+        // Raycast down to query safe collision ground surface height
+        if (const auto hit = local_ground_height(target_x, target_z, target_y + 2.0f, target_y - 4.0f)) {
+            target_y = *hit + 0.1f;
+        }
+        target_pos = {target_x, target_y, target_z};
+        logging::log(logging::Level::info, logging::Channel::runtime,
+            "[Splitscreen] Computed 2m lateral placement at ({:.2f}, {:.2f}, {:.2f}) beside Host",
+            target_pos[0], target_pos[1], target_pos[2]);
+    }
+
+    // Teleport Guest to target_pos via host_teleport
+    const auto model = multiplayer::model();
+    std::uint64_t guest_id = 0;
+    for (const auto& player : model.roster) {
+        if (player.id != model.local_id && player.connected) {
+            guest_id = player.id;
+            break;
+        }
+    }
+    if (guest_id == 0) {
+        guest_id = 0x0110000100000002ull;
+    }
+
+    const auto err = multiplayer::host_teleport(guest_id, target_pos);
+    if (!err.empty()) {
+        logging::log(logging::Level::warning, logging::Channel::runtime,
+            "[Splitscreen] teleport_p2_to_p1: host_teleport returned '{}'", err);
+    } else {
+        logging::log(logging::Level::info, logging::Channel::runtime,
+            "[Splitscreen] teleport_p2_to_p1: Teleported Guest (ID {:#x}) to ({:.2f}, {:.2f}, {:.2f})",
+            guest_id, target_pos[0], target_pos[1], target_pos[2]);
+    }
 }
 
 } // namespace dingosdk::splitscreen

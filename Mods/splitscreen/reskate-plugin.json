@@ -9,6 +9,10 @@
     "storage",
     "hud",
     "console",
-    "overlay"
+    "overlay",
+    "strings",
+    "chat.commands",
+    "net.session",
+    "session.read"
   ]
 }

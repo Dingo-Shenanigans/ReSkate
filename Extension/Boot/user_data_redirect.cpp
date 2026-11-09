@@ -3,6 +3,7 @@
 #include "Engine/Core/Hooks/hooks.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/user_data_paths.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 
 #include <Windows.h>
 #include <ShlObj.h>
@@ -11,6 +12,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cwchar>
+#include <fstream>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -27,14 +29,133 @@ namespace {
 using FolderPath = HRESULT (WINAPI*)(HWND, int, HANDLE, DWORD, LPWSTR);
 using KnownFolderPath = HRESULT (WINAPI*)(REFKNOWNFOLDERID, DWORD, HANDLE, PWSTR*);
 
+using CreateFileW_Fn = HANDLE (WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+using GetFileAttributesW_Fn = DWORD (WINAPI*)(LPCWSTR);
+using GetFileAttributesExW_Fn = BOOL (WINAPI*)(LPCWSTR, GET_FILEEX_INFO_LEVELS, LPVOID);
+using CreateDirectoryW_Fn = BOOL (WINAPI*)(LPCWSTR, LPSECURITY_ATTRIBUTES);
+
 std::atomic<FolderPath> original_folder_path{};
 std::atomic<KnownFolderPath> original_known_folder_path{};
 std::atomic<bool> redirect_ready{};
+
+std::atomic<CreateFileW_Fn> original_create_file_w{};
+std::atomic<GetFileAttributesW_Fn> original_get_file_attributes_w{};
+std::atomic<GetFileAttributesExW_Fn> original_get_file_attributes_ex_w{};
+std::atomic<CreateDirectoryW_Fn> original_create_directory_w{};
+
+std::atomic<bool> g_splitscreen_profile_redirect{false};
 std::uintptr_t game_begin{}, game_end{};
 
 bool from_game(const void* return_address) noexcept {
     const auto address = reinterpret_cast<std::uintptr_t>(return_address);
     return address >= game_begin && address < game_end;
+}
+
+static bool from_reskate(const void* return_address) noexcept {
+    static const auto [reskate_begin, reskate_end] = []() -> std::pair<std::uintptr_t, std::uintptr_t> {
+        HMODULE reskate = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&from_game), &reskate);
+        if (!reskate) return {0, 0};
+        const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(reskate);
+        const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(reinterpret_cast<std::uintptr_t>(reskate) + dos->e_lfanew);
+        return {reinterpret_cast<std::uintptr_t>(reskate), reinterpret_cast<std::uintptr_t>(reskate) + nt->OptionalHeader.SizeOfImage};
+    }();
+    const auto addr = reinterpret_cast<std::uintptr_t>(return_address);
+    return addr >= reskate_begin && addr < reskate_end;
+}
+
+thread_local bool t_in_redirect_hook{false};
+
+struct ScopedRedirectGuard {
+    ScopedRedirectGuard() noexcept { t_in_redirect_hook = true; }
+    ~ScopedRedirectGuard() noexcept { t_in_redirect_hook = false; }
+};
+
+fs::path local_app_data() {
+    std::wstring value(32768, L'\0');
+    const auto length = GetEnvironmentVariableW(L"LOCALAPPDATA", value.data(), static_cast<DWORD>(value.size()));
+    if (!length || length >= value.size()) throw std::runtime_error("LOCALAPPDATA is unavailable");
+    value.resize(length);
+    return value;
+}
+
+static bool is_guest_process() noexcept {
+    const auto* cmd = GetCommandLineW();
+    return cmd && wcsstr(cmd, L"-splitscreen-guest") != nullptr;
+}
+
+static std::wstring redirect_if_splitscreen(LPCWSTR path) {
+    if (!path) return {};
+    if (is_guest_process()) {
+        // Guest process uses its own isolated save directory structure; do not collide with Host
+        return {};
+    }
+    if (!g_splitscreen_profile_redirect.load(std::memory_order_relaxed)) {
+        return {};
+    }
+
+    const wchar_t* found_skate = wcsstr(path, L"\\skate.\u2122");
+    std::size_t skate_len = 8;
+    if (!found_skate) {
+        found_skate = wcsstr(path, L"\\skate.T");
+    }
+
+    if (!found_skate) return {};
+
+    std::wstring result = path;
+    const auto pos = static_cast<std::size_t>(found_skate - path);
+    result.replace(pos, skate_len, L"\\splitscreen.T");
+    return result;
+}
+
+HANDLE WINAPI hooked_create_file_w(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
+    LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition,
+    DWORD dwFlagsAndAttributes, HANDLE hTemplateFile) {
+    if (t_in_redirect_hook || from_reskate(_ReturnAddress())) {
+        return original_create_file_w.load()(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
+            dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
+    }
+    ScopedRedirectGuard guard;
+    const auto redirected = redirect_if_splitscreen(lpFileName);
+    const LPCWSTR path = !redirected.empty() ? redirected.c_str() : lpFileName;
+    // Always permit shared reading and writing for splitscreen container files so
+    // Host and Guest instances can concurrently access and update the shared splitscreen.T profile.
+    if (path && (wcsstr(path, L"splitscreen.T") != nullptr || wcsstr(path, L"splitscreen.\u2122") != nullptr)) {
+        dwShareMode |= (FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    return original_create_file_w.load()(path, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
+        dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
+}
+
+DWORD WINAPI hooked_get_file_attributes_w(LPCWSTR lpFileName) {
+    if (t_in_redirect_hook || from_reskate(_ReturnAddress())) {
+        return original_get_file_attributes_w.load()(lpFileName);
+    }
+    ScopedRedirectGuard guard;
+    const auto redirected = redirect_if_splitscreen(lpFileName);
+    const LPCWSTR path = !redirected.empty() ? redirected.c_str() : lpFileName;
+    return original_get_file_attributes_w.load()(path);
+}
+
+BOOL WINAPI hooked_get_file_attributes_ex_w(LPCWSTR lpFileName, GET_FILEEX_INFO_LEVELS fInfoLevelId, LPVOID lpFileInformation) {
+    if (t_in_redirect_hook || from_reskate(_ReturnAddress())) {
+        return original_get_file_attributes_ex_w.load()(lpFileName, fInfoLevelId, lpFileInformation);
+    }
+    ScopedRedirectGuard guard;
+    const auto redirected = redirect_if_splitscreen(lpFileName);
+    const LPCWSTR path = !redirected.empty() ? redirected.c_str() : lpFileName;
+    return original_get_file_attributes_ex_w.load()(path, fInfoLevelId, lpFileInformation);
+}
+
+BOOL WINAPI hooked_create_directory_w(LPCWSTR lpPathName, LPSECURITY_ATTRIBUTES lpSecurityAttributes) {
+    if (t_in_redirect_hook || from_reskate(_ReturnAddress())) {
+        return original_create_directory_w.load()(lpPathName, lpSecurityAttributes);
+    }
+    ScopedRedirectGuard guard;
+    const auto redirected = redirect_if_splitscreen(lpPathName);
+    const LPCWSTR path = !redirected.empty() ? redirected.c_str() : lpPathName;
+    return original_create_directory_w.load()(path, lpSecurityAttributes);
 }
 
 // How logs name the redirect target: without the Windows user name (logs travel with crash
@@ -116,7 +237,7 @@ HRESULT WINAPI known_folder_path(REFKNOWNFOLDERID id, DWORD flags, HANDLE token,
 template<class Fn>
 void hook(HMODULE module, const char* name, void* replacement, std::atomic<Fn>& original) {
     const auto target = reinterpret_cast<void*>(GetProcAddress(module, name));
-    if (!target) throw std::runtime_error(std::string("shell32 is missing ") + name);
+    if (!target) throw std::runtime_error(std::string("Missing ") + name);
     void* relay{};
     const auto create = hook_prepare(target, replacement, &relay);
     if (create != HookOk) throw std::runtime_error(std::string("Cannot hook ") + name + ": " + hook_status_string(create));
@@ -152,15 +273,42 @@ fs::path redirected_local_app_data() {
                     fs::copy_file(src, dst, fs::copy_options::skip_existing, ec);
                 }
             }
-            // Copy host settings containers so guest inherits host's authored profile (HDR, display, etc.)
-            for (const auto& entry : fs::directory_iterator(host_data, ec)) {
-                if (entry.is_directory(ec)) {
-                    const auto dirname = entry.path().filename();
-                    if (dirname != L"cache" && dirname != L"catalog") {
-                        fs::copy(entry.path(), guest_data / dirname, fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
+
+            // Ensure guest account container (account 2) inherits splitscreen container (or host's container)
+            for (const auto& candidate : {L"skate.\u2122", L"skate.T"}) {
+                const auto guest_account_dir = guest_data / L"2" / candidate;
+                if (!fs::exists(guest_account_dir, ec)) {
+                    for (const auto& entry : fs::directory_iterator(host_data, ec)) {
+                        if (entry.is_directory(ec) && entry.path().filename() != L"cache" && entry.path().filename() != L"catalog") {
+                            const auto host_ss = entry.path() / L"splitscreen.T";
+                            const auto host_skate_tm = entry.path() / L"skate.\u2122";
+                            const auto host_skate_t = entry.path() / L"skate.T";
+                            const auto host_container = fs::exists(host_ss, ec) ? host_ss :
+                                (fs::exists(host_skate_tm, ec) ? host_skate_tm : host_skate_t);
+                            if (fs::exists(host_container, ec)) {
+                                copy_container_directory(host_container, guest_account_dir);
+                                break;
+                            }
+                        }
                     }
                 }
             }
+
+            // Synchronize settings (HDR and graphics preset) in guest save containers
+            const bool want_hdr = (cmd && wcsstr(cmd, L"-splitscreen-hdr 1") != nullptr);
+            const wchar_t* preset_arg = cmd ? wcsstr(cmd, L"-splitscreen-preset ") : nullptr;
+            std::string preset = "Low";
+            if (preset_arg) {
+                char buf[64]{};
+                int p_idx = 0;
+                const wchar_t* p = preset_arg + 20;
+                while (*p && *p != L' ' && p_idx < 63) {
+                    buf[p_idx++] = static_cast<char>(*p++);
+                }
+                preset = buf;
+            }
+            splitscreen::prepare_guest_data_container(static_cast<std::uint32_t>(slot), want_hdr, preset);
+
             return root;
         }
         auto root = user_data::root() / L"Game";
@@ -171,6 +319,120 @@ fs::path redirected_local_app_data() {
         return root;
     }();
     return path;
+}
+
+void set_splitscreen_profile_redirect(bool active) noexcept {
+    if (active) {
+        ensure_splitscreen_profile_container();
+    }
+    g_splitscreen_profile_redirect.store(active, std::memory_order_release);
+    logging::log(logging::Level::info, logging::Channel::runtime,
+        "[Splitscreen] Save container profile redirect: {}", active ? "splitscreen.T" : "skate.T");
+}
+
+bool is_splitscreen_profile_redirect() noexcept {
+    return g_splitscreen_profile_redirect.load(std::memory_order_acquire);
+}
+
+bool copy_container_directory(const fs::path& src, const fs::path& dst) noexcept {
+    try {
+        std::error_code ec;
+        if (!fs::exists(src, ec)) return false;
+        fs::create_directories(dst, ec);
+        for (const auto& entry : fs::recursive_directory_iterator(src, fs::directory_options::skip_permission_denied, ec)) {
+            if (ec) break;
+            const auto rel = fs::relative(entry.path(), src, ec);
+            if (ec) continue;
+            const auto target = dst / rel;
+            if (entry.is_directory(ec)) {
+                fs::create_directories(target, ec);
+            } else if (entry.is_regular_file(ec)) {
+                fs::copy_file(entry.path(), target, fs::copy_options::overwrite_existing, ec);
+            }
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void ensure_splitscreen_profile_container() noexcept {
+    try {
+        const auto local = local_app_data();
+        const auto host_data = local / L"ReSkate" / L"Game" / L"Skate" / L"data";
+        std::error_code ec;
+        for (const auto& entry : fs::directory_iterator(host_data, ec)) {
+            if (entry.is_directory(ec)) {
+                const auto name = entry.path().filename().wstring();
+                if (name != L"cache" && name != L"catalog") {
+                    fs::path sp_dir;
+                    for (const auto& sub : fs::directory_iterator(entry.path(), ec)) {
+                        if (sub.is_directory(ec)) {
+                            const auto subname = sub.path().filename().wstring();
+                            if (subname.rfind(L"skate.", 0) == 0 && subname != L"splitscreen.T") {
+                                sp_dir = sub.path();
+                                break;
+                            }
+                        }
+                    }
+                    const auto ss_dir = entry.path() / L"splitscreen.T";
+                    if (!sp_dir.empty() && !fs::exists(ss_dir, ec)) {
+                        copy_container_directory(sp_dir, ss_dir);
+                        logging::log(logging::Level::info, logging::Channel::runtime,
+                            "[Splitscreen] Created splitscreen.T by cloning singleplayer container");
+                    }
+                }
+            }
+        }
+    } catch (...) {}
+}
+
+fs::path singleplayer_profile_container_path() noexcept {
+    try {
+        const auto local = local_app_data();
+        const auto host_data = local / L"ReSkate" / L"Game" / L"Skate" / L"data";
+        std::error_code ec;
+        for (const auto& entry : fs::directory_iterator(host_data, ec)) {
+            if (entry.is_directory(ec)) {
+                const auto name = entry.path().filename().wstring();
+                if (name != L"cache" && name != L"catalog") {
+                    for (const auto& sub : fs::directory_iterator(entry.path(), ec)) {
+                        if (sub.is_directory(ec)) {
+                            const auto subname = sub.path().filename().wstring();
+                            if (subname.rfind(L"skate.", 0) == 0 && subname != L"splitscreen.T") {
+                                return sub.path();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } catch (...) {}
+    return {};
+}
+
+fs::path splitscreen_profile_container_path() noexcept {
+    try {
+        const auto local = local_app_data();
+        const auto host_data = local / L"ReSkate" / L"Game" / L"Skate" / L"data";
+        std::error_code ec;
+        for (const auto& entry : fs::directory_iterator(host_data, ec)) {
+            if (entry.is_directory(ec)) {
+                const auto name = entry.path().filename().wstring();
+                if (name != L"cache" && name != L"catalog") {
+                    const auto ss_dir = entry.path() / L"splitscreen.T";
+                    if (fs::exists(ss_dir, ec)) return ss_dir;
+                    for (const auto& sub : fs::directory_iterator(entry.path(), ec)) {
+                        if (sub.is_directory(ec)) {
+                            const auto subname = sub.path().filename().wstring();
+                            if (subname.rfind(L"skate.", 0) == 0) return ss_dir;
+                        }
+                    }
+                }
+            }
+        }
+    } catch (...) {}
+    return {};
 }
 
 bool start_user_data_redirect(std::string& error) noexcept {
@@ -184,12 +446,21 @@ bool start_user_data_redirect(std::string& error) noexcept {
         game_begin = game;
         game_end = game + nt->OptionalHeader.SizeOfImage;
         redirected_local_app_data();
+        ensure_splitscreen_profile_container();
         const auto shell = LoadLibraryExW(L"shell32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!shell) throw std::runtime_error("Cannot load shell32.dll");
 #pragma warning(push)
 #pragma warning(disable: 4191)
         hook(shell, "SHGetFolderPathW", reinterpret_cast<void*>(&folder_path), original_folder_path);
         hook(shell, "SHGetKnownFolderPath", reinterpret_cast<void*>(&known_folder_path), original_known_folder_path);
+
+        const auto kernel32 = LoadLibraryExW(L"kernel32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (kernel32) {
+            hook(kernel32, "CreateFileW", reinterpret_cast<void*>(&hooked_create_file_w), original_create_file_w);
+            hook(kernel32, "GetFileAttributesW", reinterpret_cast<void*>(&hooked_get_file_attributes_w), original_get_file_attributes_w);
+            hook(kernel32, "GetFileAttributesExW", reinterpret_cast<void*>(&hooked_get_file_attributes_ex_w), original_get_file_attributes_ex_w);
+            hook(kernel32, "CreateDirectoryW", reinterpret_cast<void*>(&hooked_create_directory_w), original_create_directory_w);
+        }
 #pragma warning(pop)
         error = shown_target();
         redirect_ready.store(true, std::memory_order_release);

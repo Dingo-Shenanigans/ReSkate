@@ -499,8 +499,8 @@ void apply_style() {
 
 // True once `process` shows its startup splash (ReSkateStartupWindow) or, if the
 // splash is disabled, the game's own window.
-bool game_window_shown(DWORD process) {
-    struct Search { DWORD process; bool found; } search{process, false};
+HWND find_game_window_handle(DWORD process) {
+    struct Search { DWORD process; HWND window; } search{process, nullptr};
     EnumWindows([](HWND window, LPARAM parameter) -> BOOL {
         auto& target = *reinterpret_cast<Search*>(parameter);
         DWORD owner{};
@@ -509,10 +509,14 @@ bool game_window_shown(DWORD process) {
         std::array<wchar_t, 64> name{};
         GetClassNameW(window, name.data(), static_cast<int>(name.size()));
         const std::wstring_view kind(name.data());
-        if (kind == L"ReSkateStartupWindow" || kind == L"Skate") { target.found = true; return FALSE; }
+        if (kind == L"ReSkateStartupWindow" || kind == L"Skate") { target.window = window; return FALSE; }
         return TRUE;
     }, reinterpret_cast<LPARAM>(&search));
-    return search.found;
+    return search.window;
+}
+
+bool game_window_shown(DWORD process) {
+    return find_game_window_handle(process) != nullptr;
 }
 
 
@@ -763,6 +767,10 @@ int run(const launcher_app::Session& session, const std::vector<std::wstring>& a
             }
             if (game) {
                 if (!hidden && game_window_shown(game_id)) {
+                    if (const HWND gw = find_game_window_handle(game_id)) {
+                        SetForegroundWindow(gw);
+                        BringWindowToTop(gw);
+                    }
                     ShowWindow(window, SW_HIDE);
                     hidden = true;
                 }

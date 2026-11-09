@@ -4347,6 +4347,70 @@ void plugins_add_chat_commands() {
     check(game.chat_command_list.empty(), "A plugin's chat commands go when it stops");
 }
 
+void splitscreen_plugin_runs_with_permission() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("ss_test", R"(
+        assert(reskate.splitscreen ~= nil, "splitscreen api exists")
+        assert(type(reskate.splitscreen.apply_tier_setting) == "function")
+        assert(type(reskate.splitscreen.read_tier_setting) == "function")
+        assert(type(reskate.splitscreen.request_tier_rebuild) == "function")
+        assert(type(reskate.splitscreen.get_monitors_info) == "function")
+        assert(type(reskate.splitscreen.identify_monitors) == "function")
+        assert(type(reskate.splitscreen.get_player_monitor) == "function")
+        assert(type(reskate.splitscreen.set_player_monitor) == "function")
+        assert(type(reskate.splitscreen.is_monitor_windows_hdr_enabled) == "function")
+        assert(type(reskate.splitscreen.is_monitor_hdr_enabled) == "function")
+        assert(type(reskate.splitscreen.set_monitor_hdr_enabled) == "function")
+        assert(type(reskate.splitscreen.get_player_pad) == "function")
+        assert(type(reskate.splitscreen.set_player_pad) == "function")
+        assert(type(reskate.splitscreen.is_preserve_aspect_ratio) == "function")
+        assert(type(reskate.splitscreen.set_preserve_aspect_ratio) == "function")
+        assert(type(reskate.splitscreen.status_string) == "function")
+        assert(type(reskate.splitscreen.get_target_framerate) == "function")
+        assert(type(reskate.splitscreen.set_target_framerate) == "function")
+        assert(type(reskate.splitscreen.is_optimize_graphics) == "function")
+        assert(type(reskate.splitscreen.set_optimize_graphics) == "function")
+
+        reskate.splitscreen.enable(true)
+        assert(reskate.splitscreen.is_enabled() == false)
+        reskate.splitscreen.set_preserve_aspect(true)
+        assert(reskate.splitscreen.is_preserve_aspect_ratio() == false)
+        reskate.splitscreen.apply_tier_setting("Global Graphics Quality", "global_graphics_quality_low")
+        reskate.splitscreen.request_tier_rebuild()
+        local mons = reskate.splitscreen.get_monitors_info()
+        assert(type(mons) == "table")
+        reskate.splitscreen.identify_monitors()
+        reskate.log("splitscreen api fine")
+    )", R"("splitscreen")")});
+    running(host, "ss_test", environment);
+    check(environment.logged("splitscreen api fine"), "Splitscreen API works with permission\n" + environment.all());
+}
+
+void splitscreen_menu_survives_player_joining() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    const auto directory = std::filesystem::path(RESKATE_SOURCE_DIR) / "Mods" / "splitscreen";
+    host.apply({{"splitscreen", directory, "1", check_package_files(directory)}});
+    running(host, "splitscreen", environment);
+    ticks(host, environment, 5);
+    environment.panels_open = true;
+    environment.shown = "splitscreen";
+    ticks(host, environment, 5);
+    check(!environment.pages.empty(), "Splitscreen page published");
+    // Simulate player joining session
+    environment.session_now = {true, false, {{1, "Player 1", true, true}, {2, "Player 2", false, false}}};
+    ticks(host, environment, 2);
+    // Guest sends perf IPC packet to Host
+    for (int i = 0; i < 15; ++i) {
+        environment.incoming.push_back({2, wire::encode(wire::channel_of("Splitscreen"), 0, R"({"type":"perf","avg_ft":16.6,"low_ft":16.6})")});
+        ticks(host, environment, 1);
+    }
+    // Print logs
+    for (const auto& l : environment.logs) std::cout << "LOG: " << l << "\n";
+    check(!environment.pages.empty(), "Splitscreen page still published after player joined\n" + environment.all());
+}
+
 void a_permission_must_be_declared() {
     TestEnvironment environment;
     Host host(environment, Side::client);
@@ -4372,6 +4436,10 @@ void a_permission_must_be_declared() {
         ok, err = pcall(reskate.splitscreen.set_preserve_aspect, true)
         assert(not ok and err:find("needs the \"splitscreen\" permission"), err)
         ok, err = pcall(reskate.splitscreen.is_preserve_aspect)
+        assert(not ok and err:find("needs the \"splitscreen\" permission"), err)
+        ok, err = pcall(reskate.splitscreen.apply_tier_setting, "Global Graphics Quality", "global_graphics_quality_low")
+        assert(not ok and err:find("needs the \"splitscreen\" permission"), err)
+        ok, err = pcall(reskate.splitscreen.get_monitors_info)
         assert(not ok and err:find("needs the \"splitscreen\" permission"), err)
         ok, err = pcall(reskate.board.parameters, "deck")
         assert(not ok and err:find("needs the \"board\" permission"), err)
@@ -10954,6 +11022,8 @@ int main() {
         run(a_score_line_keeps_row_ids_across_host_ticks);
         run(a_score_line_refusal_comes_back_to_the_plugin);
         run(one_plugins_score_line_shows_at_a_time);
+        run(splitscreen_plugin_runs_with_permission);
+        run(splitscreen_menu_survives_player_joining);
         run(plugins_choose_stand_ins);
         run(plugins_read_and_hide_other_players_items);
         run(plugins_add_chat_commands);
