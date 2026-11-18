@@ -1,4 +1,5 @@
 #include "multiplayer_menu_internal.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 #include "Extension/UI/skate_theme.h"
 #include "Engine/Core/Text/ascii.h"
 #include <algorithm>
@@ -143,13 +144,18 @@ float direct_join_height() {
 }
 void direct_join(SkateMenu &menu, const MultiplayerModel &mp) {
     begin_card(menu, "join-code", "JOIN WITH A CODE");
-    const bool available = !mp.active && !mp.lobby_joining;
+    const bool ss_locked = splitscreen::active_guest_count() > 0 || splitscreen::is_guest();
+    const bool available = !mp.active && !mp.lobby_joining && !ss_locked;
     ImGui::SetNextItemWidth(-FLT_MIN);
     const bool enter = ImGui::InputTextWithHint(
         "##join-code", "Paste a friend's join code", menu.multiplayer_join_code.data(),
         menu.multiplayer_join_code.size(), ImGuiInputTextFlags_EnterReturnsTrue);
-    const int pressed = button_row(menu, "join-code-actions", {{"JOIN", available, true}, {"WITH PASSWORD", available}});
-    note("Joining loads the host's map for you.");
+    const char *ss_tip = ss_locked ? splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data() : nullptr;
+    ImGui::BeginDisabled(ss_locked);
+    const int pressed = button_row(menu, "join-code-actions", {{"JOIN", available, true, ss_tip}, {"WITH PASSWORD", available, false, ss_tip}});
+    ImGui::EndDisabled();
+    if (ss_locked) warn(splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data());
+    else note("Joining loads the host's map for you.");
     end_card();
     const bool password_pressed = pressed == 1;
     if (available && (pressed == 0 || enter || password_pressed)) {
@@ -195,7 +201,9 @@ void password_popup(SkateMenu &menu, const Model &model) {
         const auto &mp = model.multiplayer;
         const bool by_code = !menu.multiplayer_password_code.empty();
         std::string unavailable;
-        if (!by_code && !menu.multiplayer_password_lobby)
+        if (splitscreen::active_guest_count() > 0 || splitscreen::is_guest())
+            unavailable = std::string(splitscreen::kMultiplayerDisabledBySplitscreenTooltip);
+        else if (!by_code && !menu.multiplayer_password_lobby)
             unavailable = "Select a lobby again.";
         else if (mp.active || mp.lobby_joining)
             unavailable = "Another session is already active or connecting.";
@@ -287,9 +295,11 @@ void join_page(SkateMenu &menu, const Model &model, const CallbacksV3 &callbacks
     if (tool == 3) send_console(menu, callbacks, "mp browse");
 
     const auto &rows = lobby_list(menu, model);
+    const bool ss_locked = splitscreen::active_guest_count() > 0 || splitscreen::is_guest();
     const auto shown = std::to_string(rows.size()) + " of " + std::to_string(mp.lobbies.size()) + " servers" +
         (mp.browser_status.empty() ? std::string{} : "  -  " + mp.browser_status);
     note(shown.c_str());
+    if (ss_locked) warn(splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data());
 
     // A row per server in a list that scrolls on its own, so the code card below always stays in
     // view. The card's real height from the last frame; the estimate only covers the first.
@@ -302,7 +312,7 @@ void join_page(SkateMenu &menu, const Model &model, const CallbacksV3 &callbacks
         // From a session they joined a player can hop straight to another; a host ends theirs first.
         const bool here = mp.active && lobby.id == mp.public_lobby;
         const bool hop = mp.active && !mp.hosting && !mp.echo && !here;
-        const bool joinable = (!mp.active || hop) && !mp.lobby_joining && !row.self && !row.full;
+        const bool joinable = (!mp.active || hop) && !mp.lobby_joining && !row.self && !row.full && !ss_locked;
         // The team's own servers are ReSkate blue, and the ones friends are skating in green; a blue
         // edge marks the ones on your map.
         const bool with_friends = !lobby.friends.empty() && !lobby.official;
@@ -321,7 +331,8 @@ void join_page(SkateMenu &menu, const Model &model, const CallbacksV3 &callbacks
         entry.hint = "A to join, or for more about this server.";
         if (!open_row(menu, id.c_str(), entry)) continue;
         // What joining does from here, or why it cannot (a controller has no tooltips).
-        const auto about = row.self ? std::string("This is your lobby.") : here ? std::string("You are skating here.")
+        const auto about = ss_locked ? std::string(splitscreen::kMultiplayerDisabledBySplitscreenTooltip)
+                         : row.self ? std::string("This is your lobby.") : here ? std::string("You are skating here.")
                          : row.full ? std::string("This server is full.")
                          : mp.lobby_joining ? std::string("A lobby join is in progress.")
                          : !joinable ? std::string("End your session before joining another.")
@@ -330,9 +341,13 @@ void join_page(SkateMenu &menu, const Model &model, const CallbacksV3 &callbacks
                          : !row.same_map ? "Joining loads " + row.map + " for you." : std::string{};
         if (!about.empty()) note(about.c_str());
         if (!lobby.friends.empty()) info(menu, "Friends here", lobby_friends_text(lobby, lobby.friends.size()));
+        const char *pw_tip = ss_locked ? splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data() : "Type the server's password before joining.";
+        ImGui::BeginDisabled(ss_locked);
         const int pressed = action_chips(menu, "join",
-            {{row.self ? "YOURS" : here ? "HERE" : row.full ? "FULL" : "JOIN", joinable, true},
-             {"WITH PASSWORD", joinable, false, "Type the server's password before joining."}});
+            {{ss_locked ? "JOIN" : row.self ? "YOURS" : here ? "HERE" : row.full ? "FULL" : "JOIN", joinable, true,
+              ss_locked ? splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data() : nullptr},
+             {"WITH PASSWORD", joinable, false, pw_tip}});
+        ImGui::EndDisabled();
         if (pressed == 0) {
             if (lobby.password_required) prompt_password(menu, &lobby);
             else send_private(menu, "join-lobby", id, menu.multiplayer_join_password, false);

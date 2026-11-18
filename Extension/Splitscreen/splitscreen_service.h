@@ -23,14 +23,15 @@ void set_player_monitor(std::uint32_t player_slot, std::uint32_t monitor_idx) no
 
 Layout get_layout() noexcept;
 void set_layout(Layout layout) noexcept;
+Layout get_monitor_layout(std::size_t monitor_index) noexcept;
+void set_monitor_layout(std::size_t monitor_index, Layout layout) noexcept;
 bool is_preserve_aspect_ratio() noexcept;
 void set_preserve_aspect_ratio(bool preserve) noexcept;
 AudioMode get_audio_mode() noexcept;
 void set_audio_mode(AudioMode mode) noexcept;
 bool is_audio_inverted() noexcept;
 void set_audio_inverted(bool inverted) noexcept;
-bool is_center_mix_music_active() noexcept;
-void process_music_stream(void* buffer, std::uint32_t frames, std::uint32_t channels) noexcept;
+void on_environmental_music_grabbed(std::uint32_t playlist_id) noexcept;
 std::size_t monitor_count() noexcept;
 
 struct MonitorInfo {
@@ -43,6 +44,7 @@ struct MonitorInfo {
 
 std::vector<MonitorInfo> get_monitors_info() noexcept;
 void identify_monitors() noexcept;
+std::uint32_t get_primary_monitor() noexcept;
 
 // Graphics optimization & preset controls (Slice 1.8, Decision 56)
 struct SplitscreenGraphicsState {
@@ -93,21 +95,33 @@ bool is_unfocused_render_enabled() noexcept;
 bool is_pad_active() noexcept;
 void install_focus_hooks() noexcept;
 
-// Player 2 lifecycle (Slice 1.1, Slice 1.4, Slice 1.7)
+// Player lifecycle & multi-instance expansion (Slice 1.1, Slice 1.4, Slice 1.7, Slice 6.1)
 bool is_p2_spawned() noexcept;
+bool is_guest_spawned(std::uint32_t slot) noexcept;
+std::uint32_t active_guest_count() noexcept;
+std::uint32_t active_player_count() noexcept;
 JoinPromptState get_join_prompt_state() noexcept;
+std::uint32_t get_join_prompt_armed_slot() noexcept;
+std::uint32_t get_join_prompt_target_player() noexcept;
 void spawn_p2() noexcept;
 void despawn_p2() noexcept;
+void spawn_guest(std::uint32_t slot, std::uint32_t pad_slot = 0) noexcept;
+void despawn_guest(std::uint32_t slot) noexcept;
+void despawn_all_guests() noexcept;
 void dropout() noexcept;
 void teleport_p2_to_p1() noexcept;
+void teleport_guest_to_p1(std::uint32_t slot) noexcept;
 
 // Gamepad routing & XInput slot virtualization (Slice 1.3, Decision 4)
 // Maps user queries to physical pads; returns false if pad is not connected in splitscreen.
 bool remap_pad_slot(unsigned long query_slot, unsigned long& physical_slot) noexcept;
 unsigned long query_raw_xinput(unsigned long slot, void* state) noexcept;
+bool read_shared_xinput_state(unsigned long physical_slot, void* out_state, unsigned long& out_result) noexcept;
+bool read_shared_xinput_capabilities(unsigned long physical_slot, void* out_caps, unsigned long& out_result) noexcept;
 void log_xinput_poll(const char* src, unsigned long query_slot, unsigned long physical_slot, unsigned long result, const void* state_ptr = nullptr) noexcept;
 std::uint32_t get_player_pad(std::uint32_t player_slot) noexcept;
 void set_player_pad(std::uint32_t player_slot, std::uint32_t pad_slot) noexcept;
+void set_guest_pad(std::uint32_t pad_slot) noexcept;
 bool is_pad_connected(std::uint32_t pad_slot) noexcept;
 std::uint32_t next_connected_pad(std::uint32_t current_pad) noexcept;
 
@@ -121,11 +135,20 @@ void set_guest_rumble(bool rumble) noexcept;
 bool is_guest_show_badge() noexcept;
 void set_guest_show_badge(bool show) noexcept;
 
+// Customization / CAS (Slice 4.3 - R3 maximize removed per user directive)
+bool is_in_cas() noexcept;
+inline bool is_cas_maximized() noexcept { return false; }
+inline void set_cas_maximized(bool) noexcept {}
+inline bool toggle_cas_maximized() noexcept { return false; }
+inline void handle_cas_gamepad_buttons(std::uint16_t) noexcept {}
+
 // Status & diagnostics
 std::string status_string() noexcept;
 
-// Multiplayer Session Sync helpers (Phase 2, Decision 3)
+// Multiplayer Session Sync helpers (Phase 2, Decision 3; Phase 7, Decision 89)
 void record_host_session(std::uint64_t steam_id, std::uint64_t secret, std::uint16_t port) noexcept;
+void clear_host_session() noexcept;
 void get_host_session_info(std::uint64_t& out_steam_id, std::uint64_t& out_secret) noexcept;
+bool is_online_session_blocking_splitscreen() noexcept;
 
 } // namespace dingosdk::splitscreen

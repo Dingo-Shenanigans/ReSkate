@@ -20,6 +20,7 @@
 namespace dingosdk {
 namespace {
 using Rebuild = void (*)(std::uintptr_t);
+using TierUpdate = void (*)(std::uintptr_t);
 using Assign = void* (*)(std::uintptr_t, const char*, std::uint32_t);
 using SetUserSetting = void (*)(std::uintptr_t, const void*, const void*, bool, bool);
 using EraseUserSetting = void (*)(std::uintptr_t, const void*);
@@ -78,12 +79,14 @@ std::string choice_label(const Definition& def, std::string_view key) {
     if (!key.starts_with(def.prefix)) return {};
     auto value = key.substr(def.prefix.size());
     struct Replacement { std::string_view key, label; };
-    constexpr Replacement replacements[]{
+    const Replacement replacements[]{
         {"xe_ss", "XeSS"}, {"dlss", "DLSS"}, {"fsr", "FSR"}, {"pssr", "PSSR"},
         {"dlaa", "DLAA"}, {"none", "Off"}, {"native", "Native"},
         {"30_present", "30 FPS"}, {"30_present_tltr", "30 FPS"},
         {"60_present", "60 FPS"}, {"60_present_tltr", "60 FPS"},
-        {"uncapped_present_tltr", "Uncapped"}, {"30_sim", "30 Hz"}, {"60_sim", "60 Hz"},
+        {"120_present", "120 FPS"}, {"120_present_tltr", "120 FPS"},
+        {"uncapped_present_tltr", splitscreen::is_splitscreen_profile_active() ? "120 FPS" : "Uncapped"},
+        {"30_sim", "30 Hz"}, {"60_sim", "60 Hz"},
         {"1_2", "Half refresh rate"}, {"1_3", "One-third refresh rate"}, {"1_4", "Quarter refresh rate"},
         {"0_5_to_0_66_30_fps", "50-66% (30 FPS)"}, {"0_5_to_0_8", "50-80%"},
         {"0_5_to_1", "50-100%"}, {"0_66_to_1", "66-100%"},
@@ -132,6 +135,7 @@ struct Patch { std::uintptr_t slot; std::string text; };
 struct State {
     std::uintptr_t base{};
     Rebuild original{};
+    TierUpdate tier_update{};
     Assign assign{};
     SetUserSetting set_user_setting{};
     EraseUserSetting erase_user_setting{};
@@ -268,6 +272,7 @@ void rebuild(std::uintptr_t manager) {
 }
 
 static std::atomic<bool> s_pending_tier_rebuild{false};
+static std::atomic<std::uint64_t> s_last_tier_rebuild_ms{0};
 
 void request_tier_rebuild() noexcept {
     s_pending_tier_rebuild.store(true, std::memory_order_relaxed);
@@ -276,9 +281,24 @@ void request_tier_rebuild() noexcept {
 void consume_pending_tier_rebuild() noexcept {
     if (!s_pending_tier_rebuild.load(std::memory_order_relaxed)) return;
     const auto mgr = state.last_manager.load(std::memory_order_relaxed);
-    if (!mgr || !state.original) return;
+    if (!mgr) return;
+
+    // Rate-limit full tier updates so Frostbite rendering pipeline is never repeatedly frozen
+    const auto now_ms = GetTickCount64();
+    if (now_ms - s_last_tier_rebuild_ms.load(std::memory_order_relaxed) < 3000) {
+        return;
+    }
+    s_last_tier_rebuild_ms.store(now_ms, std::memory_order_relaxed);
+
     s_pending_tier_rebuild.store(false, std::memory_order_relaxed);
-    rebuild(mgr);
+    *reinterpret_cast<std::uint8_t*>(mgr + 0x91) = 1;
+    logging::log(logging::Level::info, logging::Channel::graphics,
+        "[TierManager] Consuming pending rebuild: triggering tier_update on manager=0x{:x}", mgr);
+    if (state.tier_update) {
+        state.tier_update(mgr);
+    } else if (state.original) {
+        rebuild(mgr);
+    }
 }
 
 bool apply_tier_user_setting(std::string_view key, std::string_view value) noexcept {
@@ -307,6 +327,8 @@ bool apply_tier_user_setting(std::string_view key, std::string_view value) noexc
         // never early-outs when switching back to a preset that was previously serialized in DATA.
         state.erase_user_setting(mgr + 0x1a0, &k_sso);
         state.set_user_setting(mgr, &k_sso, &v_sso, false, true);
+        logging::log(logging::Level::info, logging::Channel::graphics,
+            "[TierManager] Applied tier user setting: key='{}', value='{}'", key, value);
         return true;
     } catch (...) {
         return false;
@@ -351,14 +373,17 @@ bool initialize_graphics_labels(std::uintptr_t base, bool authored_offline) {
         if (!size || size >= path.size()) return false;
         launcher::validate_game_file(path.data());
         std::array<unsigned char, labels::tier_rebuild_prefix.size()> actual_rebuild{};
+        std::array<unsigned char, labels::tier_update_prefix.size()> actual_update{};
         std::array<unsigned char, labels::string_assign_prefix.size()> actual_assign{};
         std::array<unsigned char, labels::tier_set_user_setting_prefix.size()> actual_set_setting{};
         std::array<unsigned char, labels::tier_erase_user_setting_prefix.size()> actual_erase_setting{};
         if (!read(base + labels::tier_rebuild, actual_rebuild) || actual_rebuild != labels::tier_rebuild_prefix ||
+            !read(base + labels::tier_update, actual_update) || actual_update != labels::tier_update_prefix ||
             !read(base + addr::engine::string_assign, actual_assign) || actual_assign != labels::string_assign_prefix ||
             !read(base + labels::tier_set_user_setting, actual_set_setting) || actual_set_setting != labels::tier_set_user_setting_prefix ||
             !read(base + labels::tier_erase_user_setting, actual_erase_setting) || actual_erase_setting != labels::tier_erase_user_setting_prefix) return false;
         state.base = base;
+        state.tier_update = reinterpret_cast<TierUpdate>(base + labels::tier_update);
         state.assign = reinterpret_cast<Assign>(base + addr::engine::string_assign);
         state.set_user_setting = reinterpret_cast<SetUserSetting>(base + labels::tier_set_user_setting);
         state.erase_user_setting = reinterpret_cast<EraseUserSetting>(base + labels::tier_erase_user_setting);

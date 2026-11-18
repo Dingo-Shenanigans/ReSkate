@@ -123,6 +123,7 @@ struct Widget {
     std::array<float, 3> colour{};
     float step{};
     int rows{};
+    bool enabled{true};
 };
 struct Panel {
     std::string plugin, title;
@@ -132,6 +133,7 @@ struct Panel {
                    // 3 no panel at all (the plugin draws its own with the draw handler)
     float width{}; // a docked screen's share of the window's width
     bool page{};   // the plugin's page (reskate.menu.page); else a panel, a card on that page
+    int columns{}; // column layout (0: default/auto 2-col, 1: single-column)
 };
 // A plugin with a page in the menu's PLUGINS section: its id, and the page's name there (its page's
 // title, else the plugin's id when it only has panels).

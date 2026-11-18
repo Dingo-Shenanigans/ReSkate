@@ -10,6 +10,8 @@
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Text/word_filter.h"
 #include "Extension/Skater/physics_tuning.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
+#include "Extension/Boot/offline_steam.h"
 #include <cmath>
 #include <utility>
 #include <algorithm>
@@ -763,6 +765,23 @@ std::pair<std::uint32_t, std::string> player_role(Session &s, std::uint64_t send
     if (dedicated && sender == s.host_id) return {s.server_chat_badge, "Server"}; // the server itself
     const auto *peer = local ? nullptr : find_peer(s, sender);
     const bool vouched = local || (peer && steam_vouched(s, *peer));
+
+    // Splitscreen Couch Co-op Quad Visual Identity (Decision 79, Slice 6.6)
+    if (splitscreen::is_splitscreen_active()) {
+        if (sender == offline_steam::guest_steam_id(1) || (local && splitscreen::is_guest() && splitscreen::guest_slot() == 1)) {
+            return {nametag_p2, "P2"};
+        }
+        if (sender == offline_steam::guest_steam_id(2) || (local && splitscreen::is_guest() && splitscreen::guest_slot() == 2)) {
+            return {nametag_p3, "P3"};
+        }
+        if (sender == offline_steam::guest_steam_id(3) || (local && splitscreen::is_guest() && splitscreen::guest_slot() == 3)) {
+            return {nametag_p4, "P4"};
+        }
+        if (sender == s.host_id || (local && !splitscreen::is_guest())) {
+            return {nametag_p1, "P1"};
+        }
+    }
+
     // Who the backend says a player is comes before what they are in this lobby, unless they
     // have turned their tag off (the STYLE tab), which their appearance tells everyone. A player
     // on several lists shows the one they chose, while they are on it (identity_tag).

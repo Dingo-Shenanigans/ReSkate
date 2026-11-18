@@ -28,6 +28,7 @@
 #include "Extension/UI/score_line_hud.h"
 #include "Extension/Trainer/trainer.h"
 #include "Extension/Throwdowns/throwdown_kit.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 #include <Windows.h>
 #include <ShlObj.h>
 #include <array>
@@ -551,8 +552,22 @@ void watch() {
 // separate. Otherwise empty, as before, when LocalAppData cannot be found, and storage then goes
 // beside the game.
 std::filesystem::path local_storage() {
-    if (user_data::development_requested()) return user_data::known_folder_root() / L"Plugins";
-    try { return user_data::known_folder_root() / L"Plugins"; } catch (...) { return {}; }
+    auto root = [&]() -> std::filesystem::path {
+        if (user_data::development_requested()) return user_data::known_folder_root();
+        try { return user_data::known_folder_root(); } catch (...) { return {}; }
+    }();
+    if (root.empty()) return {};
+    const auto* cmd = GetCommandLineW();
+    if (cmd && wcsstr(cmd, L"-splitscreen-guest") != nullptr) {
+        int slot = 1;
+        const auto* slot_arg = wcsstr(cmd, L"-slot ");
+        if (slot_arg) {
+            slot = _wtoi(slot_arg + 6);
+            if (slot <= 0) slot = 1;
+        }
+        return root / L"Splitscreen" / (L"GuestProfile_" + std::to_wstring(slot)) / L"Plugins";
+    }
+    return root / L"Plugins";
 }
 }
 
@@ -570,6 +585,18 @@ bool start(std::uintptr_t image_base) noexcept {
         approvals = new Approvals(storage.parent_path() / L"plugin_approvals.json");
         listings = new Listings(storage.parent_path() / L"plugin_listings.json");
         try { approvals->set_developer(initfs::plugin_developer_mode(data_root)); } catch (const std::exception&) {}
+        if (splitscreen::is_guest()) {
+            try {
+                approvals->set_developer(true);
+                const auto ss_dir = data_root / "Mods" / "splitscreen";
+                if (std::filesystem::exists(ss_dir)) {
+                    const auto fp = plugin_fingerprint(ss_dir);
+                    if (!fp.empty()) {
+                        approvals->set("splitscreen", fp, true);
+                    }
+                }
+            } catch (...) {}
+        }
         server_environment = new GameEnvironment(storage / L"server", true);
         environment = new GameEnvironment(std::move(storage), false);
         try {

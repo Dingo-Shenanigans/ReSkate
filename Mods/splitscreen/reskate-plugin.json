@@ -13,6 +13,12 @@
     "strings",
     "chat.commands",
     "net.session",
-    "session.read"
+    "session.read",
+    "session.skaters",
+    "events.tricks",
+    "events.skater",
+    "skater.teleport",
+    "skater.read",
+    "skater.control"
   ]
 }

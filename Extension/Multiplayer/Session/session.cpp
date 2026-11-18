@@ -22,6 +22,7 @@
 #include "Extension/Throwdowns/throwdown_relay.h"
 #include "Extension/Progression/script_natives.h"
 #include "Extension/Multiplayer/Steam/steam_social.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 #include "Extension/Profile/local_profile_runtime.h"
 #include "Extension/Customization/local_customization_runtime.h"
 #include "Extension/Objects/network_object_runtime.h"
@@ -214,6 +215,7 @@ void stop(Session &s, std::string reason) {
     s.sound_streams.clear();
     s.sound_upload = {};
     s.local_pose_count = s.logged_local_pose_count = 0;
+    splitscreen::clear_host_session();
     s.status = std::move(reason);
 }
 // Release world-owned objects and buffered state, keeping Steam connections,

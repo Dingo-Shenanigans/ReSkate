@@ -48,6 +48,11 @@ unsigned dimension(const wchar_t* name, unsigned minimum) {
 }
 
 bool start_display_settings(std::uintptr_t base) {
+    std::string error;
+    if (!lua_startup::initialize_lua_startup(base, error)) {
+        logging::log(logging::Level::error, logging::Channel::graphics, "Lua startup initialize failed: {}", error);
+        return false;
+    }
     const auto width = dimension(L"RESKATE_WINDOW_WIDTH", 320);
     const auto height = dimension(L"RESKATE_WINDOW_HEIGHT", 200);
     if (!width && !height) return true; // Respect saved settings unless explicitly overridden.
@@ -58,7 +63,7 @@ bool start_display_settings(std::uintptr_t base) {
         "\nRenderDevice.FullscreenHeight=" + std::to_string(height) +
         "\nWindow.AutoSize=false\nWindow.FullscreenAutoSize=false"
         "\nRenderDevice.FullscreenModeEnable=false\nRenderDevice.WindowedBorderless=false";
-    std::string error;
+    error.clear();
     const bool ready = lua_startup::add_callback(base, &apply_display, error);
     if (!ready) logging::log(logging::Level::error, logging::Channel::graphics, "Display startup hook: {}", error);
     return ready;

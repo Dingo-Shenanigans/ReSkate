@@ -11,6 +11,7 @@
 #include "Extension/Assets/map_download.h"
 #include "Extension/Assets/mod_store.h"
 #include "Extension/Multiplayer/Steam/steam_avatars.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 #include "Extension/Plugins/plugin_runtime.h"
 #include "Extension/Music/local_music_playback.h"
 #include "Extension/Profile/local_profile_runtime.h"
@@ -580,6 +581,9 @@ const Row *selected_row(const Hub &h) {
     return nullptr;
 }
 void join(Hub &h, const Row &row) {
+    if (dingosdk::splitscreen::active_guest_count() > 0 || dingosdk::splitscreen::is_guest()) {
+        return say(h, std::string(dingosdk::splitscreen::kMultiplayerDisabledBySplitscreenTooltip));
+    }
     if (!row.joinable) return;
     if (row.lobby->password_required && h.password.empty()) {
         // (Its password box is in the actions under the row.)
@@ -605,6 +609,9 @@ void to_tab(Hub &h, Tab tab) {
 // One that needs a password opens its row in the list instead (the filters cleared if they hide
 // it), with the focus in its password box.
 void join_lobby(Hub &h, const MultiplayerLobby &lobby) {
+    if (dingosdk::splitscreen::active_guest_count() > 0 || dingosdk::splitscreen::is_guest()) {
+        return say(h, std::string(dingosdk::splitscreen::kMultiplayerDisabledBySplitscreenTooltip));
+    }
     if (!view::can_join(h.model, lobby)) return;
     if (lobby.password_required) {
         if (std::none_of(h.rows.begin(), h.rows.end(), [&](const Row &row) { return row.lobby->id == lobby.id; })) {
@@ -772,7 +779,9 @@ void code_card(Ui &ui, ImVec2 a, ImVec2 z) {
     y += 50 * u;
     label(draw, ui.body, 32 * u, ImVec2(left, y), middle - inset, sub_ink, "You will travel to their map.");
     y += 80 * u;
-    label(draw, ui.body, 30 * u, ImVec2(left, y), middle - inset, theme::muted, view::caption(!h.notice.empty() ? h.notice : mp.status, 96));
+    const bool ss_locked = dingosdk::splitscreen::active_guest_count() > 0 || dingosdk::splitscreen::is_guest();
+    label(draw, ui.body, 30 * u, ImVec2(left, y), middle - inset, ss_locked ? skate_theme::warning : theme::muted,
+          view::caption(!h.notice.empty() ? h.notice : ss_locked ? std::string(dingosdk::splitscreen::kMultiplayerDisabledBySplitscreenTooltip) : mp.status, 96));
     y = a.y + inset;
     draw->AddText(ui.bold, 28 * u, ImVec2(middle, y), theme::muted, "JOIN CODE");
     y += 40 * u;
@@ -782,10 +791,15 @@ void code_card(Ui &ui, ImVec2 a, ImVec2 z) {
     y += 40 * u;
     go |= field(ui, hash("code-password"), ImVec2(middle, y), ImVec2(edge, y + bar), h.code_password, "Only if it has one", true);
     y += bar + 36 * u;
-    const bool idle = !mp.active && !mp.lobby_joining;
+    const bool idle = !mp.active && !mp.lobby_joining && !ss_locked;
     const float split = middle + (edge - middle) * .55f;
-    go |= action(ui, hash("join-code"), ImVec2(middle, y), ImVec2(split - 8 * u, y + tall), mp.lobby_joining ? "JOINING..." : idle ? "JOIN" : "LEAVE YOUR SESSION FIRST",
+    const ImVec2 join_btn_a(middle, y), join_btn_b(split - 8 * u, y + tall);
+    go |= action(ui, hash("join-code"), join_btn_a, join_btn_b,
+                 ss_locked ? "DISABLED IN SPLITSCREEN" : mp.lobby_joining ? "JOINING..." : idle ? "JOIN" : "LEAVE YOUR SESSION FIRST",
                  true, true, idle && !h.code.empty());
+    if (ss_locked && ui.input && inside(ui.mouse, join_btn_a, join_btn_b)) {
+        ImGui::SetTooltip("%s", dingosdk::splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data());
+    }
     if (go && idle && !h.code.empty() && send(h, "join", h.code, h.code_password)) h.joining_name.clear(), asked_join(h), say(h, "Joining..."), wipe(h.code_password);
     if (action(ui, hash("code-back"), ImVec2(split + 8 * u, y), ImVec2(edge, y + tall), "BACK TO THE LIST", false, true)) h.code_mode = false, h.focus_next = hash("hero-code");
 }
@@ -818,18 +832,22 @@ void browser_page(Ui &ui, ImVec2 a, ImVec2 z) {
     // (Once a model read, and not while the overlay's own menu, with a map grid of its own, is over the page.)
     if (ui.input && !std::exchange(h.pictures_asked, true)) want_grid_pictures(h.grid);
     bool changed{};
+    const bool ss_locked = dingosdk::splitscreen::active_guest_count() > 0 || dingosdk::splitscreen::is_guest();
     // ---- the tiles
     {
         const float w = (z.x - a.x - gap * 2) / 3;
         const auto at = [&](int i) { return a.x + (w + gap) * static_cast<float>(i); };
-        std::string line = mp.friends_skating.empty() ? std::string("No friends skating")
+        std::string line = ss_locked ? std::string(dingosdk::splitscreen::kMultiplayerDisabledBySplitscreenTooltip)
+                           : mp.friends_skating.empty() ? std::string("No friends skating")
                            : std::to_string(mp.friends_skating.size()) + (mp.friends_skating.size() == 1 ? " friend skating, not on a public server" : " friends skating, none on a public server");
         bool joinable{};
-        if (const auto *crew = h.crew) {
-            const auto who = view::caption(crew->friends.front(), 24) + (crew->friends.size() > 1 ? " and " + std::to_string(crew->friends.size() - 1) + " more" : "");
-            joinable = view::can_join(mp, *crew);
-            line = mp.active && crew->id == mp.public_lobby ? who + (crew->friends.size() > 1 ? " are" : " is") + " here with you"
-                   : who + " on " + view::caption(crew->name, 40) + (crew->players >= crew->capacity ? " (full)" : "");
+        if (!ss_locked) {
+            if (const auto *crew = h.crew) {
+                const auto who = view::caption(crew->friends.front(), 24) + (crew->friends.size() > 1 ? " and " + std::to_string(crew->friends.size() - 1) + " more" : "");
+                joinable = view::can_join(mp, *crew);
+                line = mp.active && crew->id == mp.public_lobby ? who + (crew->friends.size() > 1 ? " are" : " is") + " here with you"
+                       : who + " on " + view::caption(crew->name, 40) + (crew->players >= crew->capacity ? " (full)" : "");
+            }
         }
         // With nobody to join, it goes to the FRIENDS tab instead.
         if (hero(ui, hash("hero-friends"), ImVec2(at(0), a.y), ImVec2(at(0) + w, a.y + tiles), "JOIN YOUR FRIENDS", line, joinable)) {
@@ -843,7 +861,8 @@ void browser_page(Ui &ui, ImVec2 a, ImVec2 z) {
             h.code_mode = !h.code_mode;
             if (h.code_mode) h.focus_next = hash("code");
         }
-        const auto host = !mp.active ? "Your map, your rules, up to " + std::to_string(multiplayer_lobby_player_limit) + " skaters"
+        const auto host = ss_locked ? std::string(dingosdk::splitscreen::kMultiplayerDisabledBySplitscreenTooltip)
+                          : !mp.active ? "Your map, your rules, up to " + std::to_string(multiplayer_lobby_player_limit) + " skaters"
                           : std::string(mp.hosting ? "You are hosting a session" : "Leave your session to host your own");
         if (hero(ui, hash("hero-host"), ImVec2(at(2), a.y), ImVec2(at(2) + w, a.y + tiles), "HOST A LOBBY", host, false)) to_tab(h, Tab::host);
     }
@@ -1013,12 +1032,18 @@ void browser_page(Ui &ui, ImVec2 a, ImVec2 z) {
             const float y0 = top + row_height, y1 = y0 + strip - 28 * u;
             const float left = name_left;
             float x = left;
-            const char *does = mp.lobby_joining ? "JOINING..." : row.here ? "YOU ARE HERE" : row.own ? "YOURS" : row.full ? "FULL"
+            const char *does = ss_locked ? "DISABLED IN SPLITSCREEN"
+                               : mp.lobby_joining ? "JOINING..." : row.here ? "YOU ARE HERE" : row.own ? "YOURS" : row.full ? "FULL"
                                : mp.active && mp.hosting ? "END YOUR SESSION FIRST" : "JOIN";
+            const bool row_joinable = row.joinable && !ss_locked;
             const auto join_id = hash("row-join"), favorite_id = hash("row-favorite"), password_id = hash("password");
             list.reveal(join_id, top, block), list.reveal(favorite_id, top, block), list.reveal(password_id, top, block);
             const float join_width = width_of(ui.bold, 36 * u, does) + 120 * u;
-            if (action(ui, join_id, ImVec2(x, y0), ImVec2(x + join_width, y1), does, true, false, row.joinable, &list.box)) join(h, row);
+            const ImVec2 join_a(x, y0), join_b(x + join_width, y1);
+            if (action(ui, join_id, join_a, join_b, does, true, false, row_joinable, &list.box)) join(h, row);
+            if (ss_locked && ui.input && inside(ui.mouse, join_a, join_b) && inside(ui.mouse, list.box.a, list.box.b)) {
+                ImGui::SetTooltip("%s", dingosdk::splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data());
+            }
             x += join_width + 16 * u;
             if (lobby.dedicated) {
                 const char *text = row.favorite ? "REMOVE FAVORITE" : "FAVORITE";
@@ -1026,7 +1051,7 @@ void browser_page(Ui &ui, ImVec2 a, ImVec2 z) {
                 if (action(ui, favorite_id, ImVec2(x, y0), ImVec2(x + w, y1), text, false, false, true, &list.box)) toggle_favorite(h, lobby);
                 x += w + 16 * u;
             }
-            if (lobby.password_required && row.joinable) {
+            if (lobby.password_required && row_joinable) {
                 const float w = std::min(640 * u, right - pad_x - x);
                 if (w > 240 * u) {
                     if (field(ui, password_id, ImVec2(x, y0), ImVec2(x + w, y1), h.password, "Password", true, 64, field_on_white, &list.box)) join(h, row);
@@ -1035,7 +1060,9 @@ void browser_page(Ui &ui, ImVec2 a, ImVec2 z) {
             }
             if (!drawn) continue;
             // What joining from here does, beside them.
-            const auto status = !h.notice.empty() ? h.notice : mp.active && !mp.hosting && !mp.echo && row.joinable ? std::string("Joining leaves the session you are in.") : std::string();
+            const auto status = !h.notice.empty() ? h.notice
+                              : ss_locked ? std::string(dingosdk::splitscreen::kMultiplayerDisabledBySplitscreenTooltip)
+                              : mp.active && !mp.hosting && !mp.echo && row.joinable ? std::string("Joining leaves the session you are in.") : std::string();
             if (!status.empty()) {
                 const float w = std::min(width_of(ui.body, 28 * u, status), std::max(0.f, right - pad_x - x));
                 label(draw, ui.body, 28 * u, ImVec2(right - pad_x - w, y0 + (y1 - y0 - 28 * u) * .5f), right - pad_x, sub_ink_lit, view::caption(status, 96));
@@ -1122,6 +1149,7 @@ void friends_page(Ui &ui, ImVec2 a, ImVec2 z) {
     };
     const bool fresh_input = ui.input && !h.typing;
     const std::uint32_t pressed = ui.pad.buttons & ~h.pad_before;
+    const bool ss_locked = dingosdk::splitscreen::active_guest_count() > 0 || dingosdk::splitscreen::is_guest();
     if (fresh_input && (pressed & 0x4000) && !wait) queue_multiplayer_action("browse", "");      // X / Square
     if (fresh_input && ((pressed & 0x20) || ImGui::IsKeyPressed(ImGuiKey_C, false))) join_by_code(); // View / Select, or C
     // Y / Triangle (or P) opens the profile of the friend whose card has the focus, found as it is drawn.
@@ -1189,6 +1217,7 @@ void friends_page(Ui &ui, ImVec2 a, ImVec2 z) {
             list.reveal(id, p.y, q.y - p.y);
             if (hit.press) {
                 if (over_profile && ui.clicked) view_profile(h, who);
+                else if (ss_locked) say(h, std::string(dingosdk::splitscreen::kMultiplayerDisabledBySplitscreenTooltip));
                 else if (row.joinable) join_lobby(h, *row.where);
                 else say(h, row.here ? "You are skating with them already." : full ? "Their session is full."
                             : lobby && mp.active && mp.hosting ? "End your session first, then join them."
@@ -1269,12 +1298,16 @@ void friends_page(Ui &ui, ImVec2 a, ImVec2 z) {
                 }
                 label(draw, ui.body, 28 * u, ImVec2(p.x + pad, y + 52 * u), q.x - pad, sub, line);
                 // JOIN on the blue, or why not on grey.
-                const char *does = mp.lobby_joining ? "JOINING..." : row.joinable ? "JOIN" : row.here ? "YOU ARE HERE" : full ? "FULL"
+                const bool can_join_friend = row.joinable && !ss_locked;
+                const char *does = ss_locked ? "DISABLED IN SPLITSCREEN" : mp.lobby_joining ? "JOINING..." : can_join_friend ? "JOIN" : row.here ? "YOU ARE HERE" : full ? "FULL"
                                    : mp.active && mp.hosting ? "END YOUR SESSION FIRST" : "JOIN";
-                theme::tile_rect(draw, join_a, join_b, row.joinable ? (focused ? skate_theme::black : over_join && !h.ring ? primary_hover : primary_rest) : focused ? track_lit : track, 0x5c, u * 2);
+                theme::tile_rect(draw, join_a, join_b, can_join_friend ? (focused ? skate_theme::black : over_join && !h.ring ? primary_hover : primary_rest) : focused ? track_lit : track, 0x5c, u * 2);
                 const float size = 32 * u, w = width_of(ui.bold, size, does);
                 label(draw, ui.bold, size, ImVec2(join_a.x + std::max(16 * u, (join_b.x - join_a.x - w) * .5f), join_a.y + (buttons - size) * .5f), join_b.x - 16 * u,
-                      row.joinable ? (focused ? theme::paper : focus_ink) : focused ? focus_ink : chip_ink, does);
+                      can_join_friend ? (focused ? theme::paper : focus_ink) : focused ? focus_ink : chip_ink, does);
+                if (ss_locked && over_join) {
+                    ImGui::SetTooltip("%s", dingosdk::splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data());
+                }
             }
             // VIEW PROFILE: a lighter tile under the pointer.
             {
@@ -1348,11 +1381,14 @@ void host_page(Ui &ui, ImVec2 a, ImVec2 z) {
     }
     if (!h.host_named && !mp.local_name.empty()) h.host_name = mp.local_name + "'s lobby", h.host_named = true;
     static bool password_on{};
-    const bool idle = !mp.active && !mp.lobby_joining;
-    const bool public_lobby = mp.hosting ? mp.public_host : h.public_lobby;
-    const unsigned capacity = mp.hosting ? static_cast<unsigned>(mp.capacity) : h.capacity;
-    const auto tps = mp.hosting ? mp.tps : h.tps;
-    const std::string busy = mp.lobby_joining ? "A join is under way." : "You are in a session: leave it (Current session) to host your own.";
+    const bool ss_locked = dingosdk::splitscreen::active_guest_count() > 0 || dingosdk::splitscreen::is_guest();
+    const bool online_hosting = mp.hosting && !ss_locked;
+    const bool idle = !mp.active && !mp.lobby_joining && !ss_locked;
+    const bool public_lobby = online_hosting ? mp.public_host : h.public_lobby;
+    const unsigned capacity = online_hosting ? static_cast<unsigned>(mp.capacity) : h.capacity;
+    const auto tps = online_hosting ? mp.tps : h.tps;
+    const std::string busy = ss_locked ? std::string(dingosdk::splitscreen::kMultiplayerDisabledBySplitscreenTooltip)
+                           : mp.lobby_joining ? "A join is under way." : "You are in a session: leave it (Current session) to host your own.";
 
     // ---- left: the map, and how the lobby will list
     const float left_w = std::clamp((z.x - a.x) * .36f, 1100 * u, 1500 * u);
@@ -1449,16 +1485,21 @@ void host_page(Ui &ui, ImVec2 a, ImVec2 z) {
 
     // HOST, at the foot: what it hosts, or why it cannot.
     const bool ready = idle && mp.local_ready && (!password_on || !h.host_password.empty());
-    const char *does = !idle ? "SESSION ALREADY ACTIVE" : !mp.local_ready ? "LOAD A MAP TO HOST" : password_on && h.host_password.empty() ? "TYPE A PASSWORD FIRST"
+    const char *does = ss_locked ? "DISABLED IN SPLITSCREEN" : !idle ? "SESSION ALREADY ACTIVE" : !mp.local_ready ? "LOAD A MAP TO HOST" : password_on && h.host_password.empty() ? "TYPE A PASSWORD FIRST"
                      : h.public_lobby ? "HOST PUBLIC LOBBY" : "HOST WITH JOIN CODE";
-    if (button(ui, hash("host"), ImVec2(rx, z.y - host_h), ImVec2(z.x, z.y), does, Look::primary, ready)) {
+    const ImVec2 host_btn_a(rx, z.y - host_h), host_btn_b(z.x, z.y);
+    if (button(ui, hash("host"), host_btn_a, host_btn_b, does, Look::primary, ready)) {
         if (h.host_name.size() > 128) say(h, "Lobby name is too long. Use a shorter name.");
         else if (send(h, "host-config", std::string(h.public_lobby ? "public " : "code ") + std::to_string(h.capacity) + " " + std::to_string(h.tps) + " " + h.host_name,
                       password_on ? h.host_password : std::string()))
             wipe(h.host_password);
     }
-    if (!h.notice.empty() || !mp.status.empty())
-        label(draw, ui.body, 28 * u, ImVec2(a.x, z.y + 20 * u), a.x + left_w, theme::muted, view::caption(!h.notice.empty() ? h.notice : mp.status, 110));
+    if (ss_locked && ui.input && inside(ui.mouse, host_btn_a, host_btn_b)) {
+        ImGui::SetTooltip("%s", dingosdk::splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data());
+    }
+    if (ss_locked || !h.notice.empty() || !mp.status.empty())
+        label(draw, ui.body, 28 * u, ImVec2(a.x, z.y + 20 * u), a.x + left_w, ss_locked ? skate_theme::warning : theme::muted,
+              view::caption(ss_locked ? std::string(dingosdk::splitscreen::kMultiplayerDisabledBySplitscreenTooltip) : !h.notice.empty() ? h.notice : mp.status, 110));
 }
 
 // ---------------------------------------------------------------- the session
@@ -2190,7 +2231,8 @@ void hub_frame(Hub &h, ImDrawList *draw, float u, ImVec2 a, ImVec2 z, float tabs
     // Going into a session shows it; leaving one goes back to the browser.
     // In a session, as far as the tabs go: not one that is still waiting on a map being fetched,
     // which the player may yet turn down.
-    const bool in_session = mp.active && !mp.lobby_joining && !mp.map_fetching;
+    const bool ss_locked = dingosdk::splitscreen::active_guest_count() > 0 || dingosdk::splitscreen::is_guest();
+    const bool in_session = mp.active && !mp.lobby_joining && !mp.map_fetching && !ss_locked;
     // A join under way (connecting, the host's map loading): a card over the page says so until
     // the player is in, or calls it off. A map that has to be fetched first has a card of its
     // own (map_download_card.cpp), which takes this one's place.

@@ -51,6 +51,8 @@ std::shared_ptr<const std::vector<plugin_ui::PageEntry>>& held_pages() {
 // One page or panel's widgets. A card opens with ui:card and closes at the next card or the end; a
 // panel is a card of its own, titled with its title.
 void draw_widgets(SkateMenu& menu, const plugin_ui::Panel& panel, double now) {
+    const bool prev_single = is_single_column_cards();
+    if (panel.columns == 1) set_single_column_cards(true);
     bool in_card = false;
     if (!panel.page) {
         begin_card(menu, "plugin-panel", panel.title.c_str());
@@ -130,12 +132,14 @@ void draw_widgets(SkateMenu& menu, const plugin_ui::Panel& panel, double now) {
         case Kind::info: info(menu, w.text.c_str(), w.help); break;
         case Kind::separator: ImGui::Separator(); break;
         case Kind::button:
-            if (w.on ? primary_button(menu, w.text.c_str()) : button_row(menu, "##button", {{w.text.c_str(), true, false, w.help.empty() ? nullptr : help}}) == 0)
+            if (w.on ? primary_button(menu, w.text.c_str(), w.enabled) : button_row(menu, "##button", {{w.text.c_str(), w.enabled, false, w.help.empty() ? nullptr : help}}) == 0)
                 send({}, {});
             break;
         case Kind::buttons: {
+            if (!w.enabled) ImGui::BeginDisabled(true);
             const int pressed = button_grid(menu, "##buttons", w.choices, w.chosen - 1);
-            if (pressed >= 0) {
+            if (!w.enabled) ImGui::EndDisabled();
+            if (w.enabled && pressed >= 0) {
                 plugin_ui::Action action;
                 action.chosen = pressed + 1;
                 send(action, {false, 0, pressed + 1});
@@ -212,7 +216,7 @@ void draw_widgets(SkateMenu& menu, const plugin_ui::Panel& panel, double now) {
         case Kind::toggle: {
             bool on = edit != all.end() ? edit->second.on : w.on;
             if (edit != all.end() && edit->second.on == w.on) all.erase(edit);
-            if (toggle_row(menu, w.text.c_str(), help, on)) {
+            if (toggle_row(menu, w.text.c_str(), help, on, w.enabled)) {
                 plugin_ui::Action action;
                 action.on = on;
                 send(action, {on});
@@ -221,18 +225,20 @@ void draw_widgets(SkateMenu& menu, const plugin_ui::Panel& panel, double now) {
         }
         case Kind::slider: {
             float value = edit != all.end() ? edit->second.value : w.value;
+            if (!w.enabled) ImGui::BeginDisabled(true);
             field(menu, w.text.c_str());
             if (slider_float("##slider", &value, w.minimum, w.maximum, w.format.empty() ? "%.2f" : w.format.c_str(), ImGuiSliderFlags_AlwaysClamp)) {
                 plugin_ui::Action action;
                 action.value = value;
                 send(action, {false, value});
             }
+            if (!w.enabled) ImGui::EndDisabled();
             break;
         }
         case Kind::dropdown: {
             int selected = (edit != all.end() ? edit->second.chosen : w.chosen) - 1;
             if (edit != all.end() && edit->second.chosen == w.chosen) all.erase(edit);
-            if (option_row(menu, w.text.c_str(), help, selected, w.choices)) {
+            if (option_row(menu, w.text.c_str(), help, selected, w.choices, w.enabled)) {
                 plugin_ui::Action action;
                 action.chosen = selected + 1;
                 send(action, {false, 0, selected + 1});
@@ -246,6 +252,7 @@ void draw_widgets(SkateMenu& menu, const plugin_ui::Panel& panel, double now) {
         ImGui::PopID();
     }
     if (in_card) end_card();
+    set_single_column_cards(prev_single);
 }
 
 // A plugin's page body: its page first, then its panels as cards under it. False while it has

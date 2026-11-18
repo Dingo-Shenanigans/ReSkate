@@ -687,6 +687,14 @@ bool queue_command(std::string_view action, std::string_view argument, std::stri
                                        (action == "host" && argument.find("25200") != std::string_view::npos) ||
                                        (action == "join" && argument.find("127.0.0.1") != std::string_view::npos);
     if (launcher::offline_mode() && !own_mark_command(action) && !is_splitscreen_action) return false;
+    const auto active_guests = splitscreen::active_guest_count();
+    const bool is_guest = splitscreen::is_guest();
+    if (!splitscreen::is_session_command_allowed(action, argument, active_guests, is_guest)) {
+        logging::log(logging::Level::warning, logging::Channel::network,
+            "[Splitscreen] Rejected queued external session action '{}' while splitscreen is active (guests={}, is_guest={})",
+            action, active_guests, is_guest);
+        return false;
+    }
     if ((action != "host" && action != "host-config" && action != "join" && action != "rejoin" && action != "join-lobby" && action != "join-friend-lobby" && action != "stop" && action != "stop-map-fetch" &&
          action != "distances" && action != "object-placement" && action != "object-limit" && action != "kick" && action != "clear-objects" &&
          action != "nametags" && action != "chat-visible" && action != "chat-filter" &&
@@ -734,6 +742,17 @@ std::string command(std::string_view action, std::string_view argument, std::str
                                        (action == "join" && argument.find("127.0.0.1") != std::string_view::npos);
     if (launcher::offline_mode() && !own_mark_command(action) && !is_splitscreen_action)
         return "Multiplayer is unavailable in offline mode. Start Steam and relaunch ReSkate.";
+    const auto active_guests = splitscreen::active_guest_count();
+    const bool is_guest = splitscreen::is_guest();
+    if (!splitscreen::is_session_command_allowed(action, argument, active_guests, is_guest)) {
+        logging::log(logging::Level::warning, logging::Channel::network,
+            "[Splitscreen] Blocked external session command '{}' while splitscreen is active (guests={}, is_guest={})",
+            action, active_guests, is_guest);
+        auto &s = session();
+        s.status = std::string(splitscreen::kExternalSessionBlockedMessage);
+        publish(s);
+        return s.status;
+    }
     const bool configured_host = action == "host-config";
     if (configured_host) action = "host";
     PrivateRequest input;
@@ -1100,7 +1119,7 @@ std::string command(std::string_view action, std::string_view argument, std::str
             const auto [ptr, ec] = std::from_chars(trim_arg.data(), trim_arg.data() + trim_arg.size(), parsed_num);
             if (ec == std::errc{} && parsed_num >= 1024 && parsed_num <= 65535) {
                 direct_host_port = static_cast<std::uint16_t>(parsed_num);
-                capacity = 2; // Default splitscreen capacity
+                capacity = 4; // Default splitscreen capacity (Host + up to 3 Guests)
                 visibility = "code";
                 std::string_view remaining(ptr, trim_arg.data() + trim_arg.size() - ptr);
                 while (!remaining.empty() && remaining.front() == ' ') remaining.remove_prefix(1);

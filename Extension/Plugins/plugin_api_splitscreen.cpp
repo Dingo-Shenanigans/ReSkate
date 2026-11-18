@@ -104,6 +104,60 @@ static int ss_despawn_p2(lua_State* L) {
     return 0;
 }
 
+static int ss_spawn_guest(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.spawn_guest");
+    const auto slot = static_cast<std::uint32_t>(luaL_checkinteger(L, 1));
+    const auto pad = static_cast<std::uint32_t>(luaL_optinteger(L, 2, 0));
+    game(plugin).splitscreen_spawn_guest(slot, pad);
+    return 0;
+}
+
+static int ss_despawn_guest(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.despawn_guest");
+    const auto slot = static_cast<std::uint32_t>(luaL_checkinteger(L, 1));
+    game(plugin).splitscreen_despawn_guest(slot);
+    return 0;
+}
+
+static int ss_despawn_all_guests(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.despawn_all_guests");
+    game(plugin).splitscreen_despawn_all_guests();
+    return 0;
+}
+
+static int ss_is_guest_spawned(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.is_guest_spawned");
+    const auto slot = static_cast<std::uint32_t>(luaL_checkinteger(L, 1));
+    lua_pushboolean(L, game(plugin).splitscreen_is_guest_spawned(slot));
+    return 1;
+}
+
+static int ss_active_player_count(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.active_player_count");
+    lua_pushinteger(L, static_cast<lua_Integer>(game(plugin).splitscreen_active_player_count()));
+    return 1;
+}
+
+static int ss_guest_slot(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.guest_slot");
+    lua_pushinteger(L, static_cast<lua_Integer>(game(plugin).splitscreen_guest_slot()));
+    return 1;
+}
+
+static int ss_teleport_guest_to_p1(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.teleport_guest_to_p1");
+    const auto slot = static_cast<std::uint32_t>(luaL_optinteger(L, 1, 1));
+    game(plugin).splitscreen_teleport_guest_to_p1(slot);
+    return 0;
+}
+
 static int ss_dropout(lua_State* L) {
     auto& plugin = plugin_of(L);
     need(L, plugin, "splitscreen", "reskate.splitscreen.dropout");
@@ -138,6 +192,14 @@ static int ss_set_pad(lua_State* L) {
     const auto player = static_cast<std::uint32_t>(luaL_checkinteger(L, 1));
     const auto pad = static_cast<std::uint32_t>(luaL_checkinteger(L, 2));
     game(plugin).splitscreen_set_pad(player, pad);
+    return 0;
+}
+
+static int ss_set_guest_pad(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.set_guest_pad");
+    const auto pad = static_cast<std::uint32_t>(luaL_checkinteger(L, 1));
+    game(plugin).splitscreen_set_pad(game(plugin).splitscreen_guest_slot(), pad);
     return 0;
 }
 
@@ -319,6 +381,13 @@ static int ss_identify_monitors(lua_State* L) {
     return 0;
 }
 
+static int ss_get_primary_monitor(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.get_primary_monitor");
+    lua_pushinteger(L, static_cast<lua_Integer>(game(plugin).splitscreen_get_primary_monitor()));
+    return 1;
+}
+
 static int ss_get_player_monitor(lua_State* L) {
     auto& plugin = plugin_of(L);
     need(L, plugin, "splitscreen", "reskate.splitscreen.get_player_monitor");
@@ -333,6 +402,24 @@ static int ss_set_player_monitor(lua_State* L) {
     const auto player = static_cast<std::uint32_t>(luaL_checkinteger(L, 1));
     const auto monitor = static_cast<std::uint32_t>(luaL_checkinteger(L, 2));
     game(plugin).splitscreen_set_player_monitor(player, monitor);
+    return 0;
+}
+
+static int ss_get_monitor_layout(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.get_monitor_layout");
+    const auto monitor = static_cast<std::size_t>(luaL_checkinteger(L, 1));
+    const auto name = game(plugin).splitscreen_get_monitor_layout(monitor);
+    lua_pushlstring(L, name.data(), name.size());
+    return 1;
+}
+
+static int ss_set_monitor_layout(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.set_monitor_layout");
+    const auto monitor = static_cast<std::size_t>(luaL_checkinteger(L, 1));
+    const std::string text = checked_text(L, 2, 32, "the layout name");
+    game(plugin).splitscreen_set_monitor_layout(monitor, text);
     return 0;
 }
 
@@ -386,6 +473,50 @@ static int ss_request_tier_rebuild(lua_State* L) {
     return 0;
 }
 
+static int ss_is_in_cas(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.is_in_cas");
+    lua_pushboolean(L, game(plugin).splitscreen_is_in_cas());
+    return 1;
+}
+
+static int ss_is_cas_maximized(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.is_cas_maximized");
+    lua_pushboolean(L, game(plugin).splitscreen_is_cas_maximized());
+    return 1;
+}
+
+static int ss_set_cas_maximized(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.set_cas_maximized");
+    const bool on = lua_toboolean(L, 1) != 0;
+    game(plugin).splitscreen_set_cas_maximized(on);
+    return 0;
+}
+
+static int ss_toggle_cas_maximized(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.toggle_cas_maximized");
+    lua_pushboolean(L, game(plugin).splitscreen_toggle_cas_maximized());
+    return 1;
+}
+
+static int ss_is_guest_rumble(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.is_guest_rumble");
+    lua_pushboolean(L, game(plugin).splitscreen_is_guest_rumble());
+    return 1;
+}
+
+static int ss_set_guest_rumble(lua_State* L) {
+    auto& plugin = plugin_of(L);
+    need(L, plugin, "splitscreen", "reskate.splitscreen.set_guest_rumble");
+    const bool on = lua_toboolean(L, 1) != 0;
+    game(plugin).splitscreen_set_guest_rumble(on);
+    return 0;
+}
+
 } // namespace
 
 void install_splitscreen_api([[maybe_unused]] Plugin& plugin, lua_State* L) {
@@ -402,6 +533,13 @@ void install_splitscreen_api([[maybe_unused]] Plugin& plugin, lua_State* L) {
         {"is_audio_inverted", ss_is_audio_inverted},
         {"spawn_p2", ss_spawn_p2},
         {"despawn_p2", ss_despawn_p2},
+        {"spawn_guest", ss_spawn_guest},
+        {"despawn_guest", ss_despawn_guest},
+        {"despawn_all_guests", ss_despawn_all_guests},
+        {"is_guest_spawned", ss_is_guest_spawned},
+        {"active_player_count", ss_active_player_count},
+        {"guest_slot", ss_guest_slot},
+        {"teleport_guest_to_p1", ss_teleport_guest_to_p1},
         {"dropout", ss_dropout},
         {"is_p2_spawned", ss_is_p2_spawned},
         {"is_active", ss_is_active},
@@ -428,18 +566,28 @@ void install_splitscreen_api([[maybe_unused]] Plugin& plugin, lua_State* L) {
         {"set_splitscreen_profile_active", ss_set_splitscreen_profile_active},
         {"get_monitors_info", ss_get_monitors_info},
         {"identify_monitors", ss_identify_monitors},
+        {"get_primary_monitor", ss_get_primary_monitor},
         {"get_player_monitor", ss_get_player_monitor},
         {"set_player_monitor", ss_set_player_monitor},
+        {"get_monitor_layout", ss_get_monitor_layout},
+        {"set_monitor_layout", ss_set_monitor_layout},
         {"is_monitor_windows_hdr_enabled", ss_is_monitor_windows_hdr_enabled},
         {"is_monitor_hdr_enabled", ss_is_monitor_hdr_enabled},
         {"set_monitor_hdr_enabled", ss_set_monitor_hdr_enabled},
         {"apply_tier_setting", ss_apply_tier_setting},
         {"read_tier_setting", ss_read_tier_setting},
         {"request_tier_rebuild", ss_request_tier_rebuild},
+        {"is_in_cas", ss_is_in_cas},
+        {"is_cas_maximized", ss_is_cas_maximized},
+        {"set_cas_maximized", ss_set_cas_maximized},
+        {"toggle_cas_maximized", ss_toggle_cas_maximized},
+        {"is_guest_rumble", ss_is_guest_rumble},
+        {"set_guest_rumble", ss_set_guest_rumble},
         {"is_preserve_aspect_ratio", ss_is_preserve_aspect},
         {"set_preserve_aspect_ratio", ss_set_preserve_aspect},
         {"get_player_pad", ss_get_pad},
         {"set_player_pad", ss_set_pad},
+        {"set_guest_pad", ss_set_guest_pad},
         {"status_string", ss_status}
     });
 }

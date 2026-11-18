@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <set>
 
 namespace dingosdk::multiplayer {
 using namespace menu_data;
@@ -325,7 +326,8 @@ void insert(const Context& context) {
     bool has_tools{};
     { std::lock_guard callbacks_lock(callbacks_mutex); has_tools = tools_callbacks.read_model != nullptr; }
     const bool offline = launcher::offline_mode() && !splitscreen::is_guest();
-    const auto missing = menu_view::missing_tabs(keys, our_key, has_tools, !offline, splitscreen::is_guest());
+    const bool allow_mp = !is_native_menu_option_disabled("Multiplayer") && !is_native_menu_option_disabled("Splitscreen");
+    const auto missing = menu_view::missing_tabs(keys, our_key, has_tools, !offline && allow_mp, splitscreen::is_guest());
     // Offline, the Multiplayer tab whose key ends the scan above never exists.
     if (offline && missing.empty()) return;
     // Prepare both pages before exposing either. Their initial insertion is
@@ -390,13 +392,22 @@ void insert(const Context& context) {
 
         // 1. Native Tab 0: Map
         if (count > 0) {
-            const auto item_begin = values.begin();
-            guest_values.insert(guest_values.end(), item_begin, item_begin + stride);
-            ++guest_count;
+            std::string label_str;
+            try {
+                const auto item = context.element(list, 0);
+                const auto tab = context.field(item, tab_data);
+                label_str = context.text(context.path(tab, {label, text_field}), 64);
+            } catch (...) {}
+            if (!is_native_menu_option_disabled(label_str) && !is_native_menu_option_disabled("Map")) {
+                const auto item_begin = values.begin();
+                guest_values.insert(guest_values.end(), item_begin, item_begin + stride);
+                ++guest_count;
+            }
         }
 
         // 2. Splitscreen Tab (slot 0)
         for (const auto slot : missing) {
+            if (is_native_menu_option_disabled("Splitscreen") || is_native_menu_option_disabled("Multiplayer")) continue;
             auto& owned = page_state(slot);
             const auto old_size = guest_values.size();
             guest_values.resize(old_size + stride);
@@ -416,6 +427,7 @@ void insert(const Context& context) {
                 label_str = context.text(context.path(tab, {label, text_field}), 64);
             } catch (...) {}
             if (splitscreen::is_tab_allowed_for_guest(label_str) &&
+                !is_native_menu_option_disabled(label_str) &&
                 label_str.find("Map") == std::string::npos &&
                 label_str.find("MAP") == std::string::npos &&
                 label_str.find("World") == std::string::npos) {
@@ -425,23 +437,51 @@ void insert(const Context& context) {
         }
 
         if (skater_idx < count) {
-            const auto item_begin = values.begin() + static_cast<std::ptrdiff_t>(skater_idx * stride);
-            guest_values.insert(guest_values.end(), item_begin, item_begin + stride);
-            ++guest_count;
+            std::string label_str;
+            try {
+                const auto item = context.element(list, skater_idx);
+                const auto tab = context.field(item, tab_data);
+                label_str = context.text(context.path(tab, {label, text_field}), 64);
+            } catch (...) {}
+            if (!is_native_menu_option_disabled(label_str) && !is_native_menu_option_disabled("Skater Customization")) {
+                const auto item_begin = values.begin() + static_cast<std::ptrdiff_t>(skater_idx * stride);
+                guest_values.insert(guest_values.end(), item_begin, item_begin + stride);
+                ++guest_count;
+            }
         }
 
         values = std::move(guest_values);
         count = guest_count;
         context.array(list, values, count);
     } else {
+        std::vector<std::byte> filtered_values;
+        unsigned filtered_count = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            std::string label_str;
+            try {
+                const auto item = context.element(list, i);
+                const auto tab = context.field(item, tab_data);
+                label_str = context.text(context.path(tab, {label, text_field}), 64);
+            } catch (...) {}
+            if (!is_native_menu_option_disabled(label_str)) {
+                const auto item_begin = values.begin() + static_cast<std::ptrdiff_t>(i * stride);
+                filtered_values.insert(filtered_values.end(), item_begin, item_begin + stride);
+                ++filtered_count;
+            }
+        }
+        values = std::move(filtered_values);
+        count = filtered_count;
+
+        static constexpr std::array<const char*, page_count> page_tab_names{"Multiplayer", "Mod Options", "Mod Manager"};
         for (const auto slot : missing) {
+            if (slot < page_tab_names.size() && is_native_menu_option_disabled(page_tab_names[slot])) continue;
             auto& owned = page_state(slot);
             const auto old_size = values.size(); values.resize(old_size + stride);
             require(memory::read_bytes(context.address(owned.menu_item), values.data() + old_size, stride),
                     "Native menu item is unavailable.");
             ++count;
         }
-        if (store_last) {
+        if (store_last && !is_native_menu_option_disabled("Store")) {
             const auto retained=removed_store_bytes(context);
             values.insert(values.end(), retained.begin(), retained.end());
             ++count;
@@ -931,119 +971,680 @@ overlay::HubPage native_menu_page() noexcept {
 void hold_native_menu_back(bool held) noexcept { back_wanted.store(held, std::memory_order_relaxed); }
 void show_native_menu_page(int slot) noexcept { page_wanted.store(slot, std::memory_order_relaxed); }
 bool native_pause_menu_open() noexcept { return game_in_menu.load(std::memory_order_relaxed); }
+
 namespace {
-void extract_strings(const Context& context, Address type, Address value, std::vector<std::string>& out, unsigned depth = 0) {
-    if (depth > 5 || !type || !value) return;
+std::mutex s_disabled_options_mutex;
+std::vector<std::string> s_disabled_options;
+std::atomic<std::uint64_t> s_disabled_options_generation{1};
+}
+
+void disable_native_menu_option(std::string_view name) {
+    if (name.empty()) return;
+    std::string lower(name);
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    std::lock_guard lock(s_disabled_options_mutex);
+    if (std::find(s_disabled_options.begin(), s_disabled_options.end(), lower) == s_disabled_options.end()) {
+        s_disabled_options.push_back(std::move(lower));
+        s_disabled_options_generation.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void enable_native_menu_option(std::string_view name) {
+    std::string lower(name);
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    std::lock_guard lock(s_disabled_options_mutex);
+    if (std::erase(s_disabled_options, lower) > 0) {
+        s_disabled_options_generation.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void clear_disabled_native_menu_options() noexcept {
+    std::lock_guard lock(s_disabled_options_mutex);
+    if (!s_disabled_options.empty()) {
+        s_disabled_options.clear();
+        s_disabled_options_generation.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+bool is_native_menu_option_disabled(std::string_view name) noexcept {
+    if (name.empty() || name.size() > 128) return false;
+    if (name.find('/') != std::string_view::npos || name.find('\\') != std::string_view::npos) return false;
+    std::string lower(name);
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (lower == "back" || lower == "select" || lower == "resume" || lower == "close" ||
+        lower == "confirm" || lower == "cancel" || lower == "togglemenu") {
+        return false;
+    }
+    std::lock_guard lock(s_disabled_options_mutex);
+    if (lower.find("skatepedia") != std::string::npos) {
+        return std::find(s_disabled_options.begin(), s_disabled_options.end(), "skatepedia") != s_disabled_options.end();
+    }
+    if (lower.find("quit") != std::string::npos || lower.find("drop out") != std::string::npos ||
+        lower.find("dropout") != std::string::npos || lower.find("logout") != std::string::npos ||
+        lower.find("log out") != std::string::npos) {
+        return std::find(s_disabled_options.begin(), s_disabled_options.end(), "quit") != s_disabled_options.end() ||
+               std::find(s_disabled_options.begin(), s_disabled_options.end(), "drop out") != s_disabled_options.end() ||
+               std::find(s_disabled_options.begin(), s_disabled_options.end(), "dropout") != s_disabled_options.end() ||
+               std::find(s_disabled_options.begin(), s_disabled_options.end(), "logout") != s_disabled_options.end() ||
+               std::find(s_disabled_options.begin(), s_disabled_options.end(), "log out") != s_disabled_options.end();
+    }
+    const bool allow_substring =
+        !lower.starts_with("id_settings_") &&
+        !lower.starts_with("id_replay_settings_") &&
+        !lower.starts_with("id_icon_") &&
+        !lower.starts_with("id_prompt_") &&
+        lower != "applysettings" &&
+        lower != "confirmsettings" &&
+        lower != "settings_user_agreement" &&
+        !lower.starts_with("accessibility_") &&
+        !lower.starts_with("accessiblity_") &&
+        !lower.starts_with("replay_") &&
+        !lower.starts_with("replay)_") &&
+        lower != "game_gesture_settings";
+    for (const auto& disabled : s_disabled_options) {
+        if (disabled.empty()) continue;
+        if (lower == disabled) return true;
+        if (allow_substring && lower.find(disabled) != std::string::npos) return true;
+    }
+    return false;
+}
+
+std::vector<std::string> disabled_native_menu_options() {
+    std::lock_guard lock(s_disabled_options_mutex);
+    return s_disabled_options;
+}
+namespace {
+Value resolve_handle(const Context& context, Handle raw_handle) {
+    if (!raw_handle) return {};
+    if (const auto t = context.type_of(raw_handle)) return {raw_handle, t};
+    const auto clean = raw_handle & ~std::uint64_t{1};
+    if (clean && clean != raw_handle) {
+        if (const auto t = context.type_of(clean)) return {clean, t};
+    }
+    return {};
+}
+
+void add_unique_string(std::vector<std::string>& out, std::string s) {
+    if (s.empty() || s.size() > 128) return;
+    if (s.find('/') != std::string::npos || s.find('\\') != std::string::npos) return;
+    if (std::find(out.begin(), out.end(), s) == out.end()) {
+        out.push_back(std::move(s));
+    }
+}
+
+bool is_style_or_transition_field(std::uint32_t key) noexcept {
+    return key == 0x8cc042ef || key == 0xa1e84eb1 || key == 0x25189231 || key == 0xf94d8cc6 ||
+           key == 0xfc23a999 || key == 0x8a3e2159 || key == 0x54c9abee || key == 0xd78d240b ||
+           key == 0x85b8c3e6 || key == 655725074U;
+}
+
+void extract_value_strings(const Context& context, Value value, std::vector<std::string>& out,
+                           std::set<Address>& visited_raw, std::set<Handle>& visited_handles, unsigned depth = 0);
+
+void extract_raw_strings(const Context& context, Address type, Address value, std::vector<std::string>& out,
+                         std::set<Address>& visited_raw, std::set<Handle>& visited_handles, unsigned depth = 0) {
+    if (depth > 12 || !type || !value || visited_raw.size() > 256) return;
     try {
         const auto k = kind(type);
-        if (k == 7) { // text / CString
-            const auto str = string(read<Address>(value), 128);
-            if (!str.empty()) out.push_back(str);
+        if (k == 7) {
+            add_unique_string(out, string(read<Address>(value), 128));
             return;
         }
-        if (k == 2) { // structure
+        if (k == 18) {
+            if (const auto resolved = resolve_handle(context, read<Handle>(value)); resolved.handle) {
+                extract_value_strings(context, resolved, out, visited_raw, visited_handles, depth + 1);
+            }
+            return;
+        }
+        if (k == 3) {
+            const auto asset = read<Address>(value);
+            if (asset && read<Address>(asset + 8) == context.base + addr::native_menu::asset_record_type) {
+                extract_raw_strings(context, read<Address>(asset + 0x18), read<Address>(asset + 0x20),
+                                    out, visited_raw, visited_handles, depth + 1);
+            }
+            return;
+        }
+        if (k == 2) {
             const auto meta = read<Address>(type);
+            const auto hash = read<std::uint32_t>(meta);
+            if (hash == presenter.hash) {
+                const auto w = read<Widget>(value);
+                if (const auto resolved = resolve_handle(context, w.data.handle); resolved.handle) {
+                    extract_value_strings(context, resolved, out, visited_raw, visited_handles, depth + 1);
+                }
+                if (w.data.record && read<Address>(w.data.record + 8) == context.base + addr::native_menu::asset_record_type) {
+                    extract_raw_strings(context, read<Address>(w.data.record + 0x18), read<Address>(w.data.record + 0x20),
+                                        out, visited_raw, visited_handles, depth + 1);
+                }
+                return;
+            }
+            if (hash == 0x62088281) {
+                const auto ref = read<Ref>(value);
+                if (const auto resolved = resolve_handle(context, ref.handle); resolved.handle) {
+                    extract_value_strings(context, resolved, out, visited_raw, visited_handles, depth + 1);
+                }
+                if (ref.record && read<Address>(ref.record + 8) == context.base + addr::native_menu::asset_record_type) {
+                    extract_raw_strings(context, read<Address>(ref.record + 0x18), read<Address>(ref.record + 0x20),
+                                        out, visited_raw, visited_handles, depth + 1);
+                }
+                return;
+            }
+            if (!visited_raw.insert(value).second) return;
             const auto fields = read<Address>(meta + 0x60);
             const auto field_count = read<std::uint16_t>(meta + 0x2a);
-            if (!fields || field_count > 64) return;
+            if (!fields || field_count > 128) return;
             for (unsigned i = 0; i < field_count; ++i) {
                 const auto entry = fields + i * 24;
+                const auto key = read<std::uint32_t>(entry);
+                if (is_style_or_transition_field(key)) continue;
                 const auto f_type = read<Address>(entry + 16);
                 const auto offset = read<std::uint16_t>(entry + 8);
-                if (f_type) extract_strings(context, f_type, value + offset, out, depth + 1);
-            }
-        } else if (k == 18) { // handle
-            const auto handle = read<Handle>(value);
-            if (handle) {
-                const auto ref_type = context.type_of(handle);
-                if (ref_type) {
-                    const auto ref_val = game::native_data().models.value(context.manager, handle, 0, 1);
-                    if (ref_val) extract_strings(context, ref_type, ref_val, out, depth + 1);
+                if (f_type) {
+                    extract_raw_strings(context, f_type, value + offset, out, visited_raw, visited_handles, depth + 1);
                 }
             }
         }
     } catch (...) {}
 }
 
-void filter_guest_side_menus(const Context& context) {
-    if (!splitscreen::is_guest()) return;
+void extract_value_strings(const Context& context, Value value, std::vector<std::string>& out,
+                           std::set<Address>& visited_raw, std::set<Handle>& visited_handles, unsigned depth) {
+    if (depth > 12 || !value.handle || !value.type || visited_handles.size() > 256) return;
     try {
-        for (const auto& root : context.roots()) {
-            if (!root.model.handle || !root.model.type) continue;
-            const auto meta = read<Address>(root.model.type);
+        const auto k = kind(value.type);
+        if (k == 7) {
+            add_unique_string(out, context.text(value, 128));
+            return;
+        }
+        if (k == 18) {
+            if (const auto resolved = resolve_handle(context, read<Handle>(context.address(value))); resolved.handle) {
+                extract_value_strings(context, resolved, out, visited_raw, visited_handles, depth + 1);
+            }
+            return;
+        }
+        if (k == 3) {
+            const auto asset = read<Address>(context.address(value));
+            if (asset && read<Address>(asset + 8) == context.base + addr::native_menu::asset_record_type) {
+                extract_raw_strings(context, read<Address>(asset + 0x18), read<Address>(asset + 0x20),
+                                    out, visited_raw, visited_handles, depth + 1);
+            }
+            return;
+        }
+        const auto meta = read<Address>(value.type);
+        const auto hash = read<std::uint32_t>(meta);
+        if (hash == presenter.hash) {
+            const auto w = read<Widget>(context.address(value));
+            if (const auto resolved = resolve_handle(context, w.data.handle); resolved.handle) {
+                extract_value_strings(context, resolved, out, visited_raw, visited_handles, depth + 1);
+            }
+            if (w.data.record && read<Address>(w.data.record + 8) == context.base + addr::native_menu::asset_record_type) {
+                extract_raw_strings(context, read<Address>(w.data.record + 0x18), read<Address>(w.data.record + 0x20),
+                                    out, visited_raw, visited_handles, depth + 1);
+            }
+            return;
+        }
+        if (hash == 0x62088281) {
+            const auto ref = read<Ref>(context.address(value));
+            if (const auto resolved = resolve_handle(context, ref.handle); resolved.handle) {
+                extract_value_strings(context, resolved, out, visited_raw, visited_handles, depth + 1);
+            }
+            if (ref.record && read<Address>(ref.record + 8) == context.base + addr::native_menu::asset_record_type) {
+                extract_raw_strings(context, read<Address>(ref.record + 0x18), read<Address>(ref.record + 0x20),
+                                    out, visited_raw, visited_handles, depth + 1);
+            }
+            return;
+        }
+        if (!visited_handles.insert(value.handle).second) return;
+        if (k == 4) {
+            unsigned count{}, stride{};
+            const auto bytes = context.array(value, 32, count, stride);
+            const auto elem_type = read<Address>(meta + 0x30);
+            const auto elem_hash = (elem_type && kind(elem_type) == 2) ? read<std::uint32_t>(read<Address>(elem_type)) : 0u;
+            for (unsigned i = 0; i < count && i < 24; ++i) {
+                if (stride == sizeof(Handle) && (!elem_type || (kind(elem_type) != 2 && kind(elem_type) != 7))) {
+                    Handle h{};
+                    std::memcpy(&h, bytes.data() + i * stride, sizeof(Handle));
+                    if (const auto resolved = resolve_handle(context, h); resolved.handle) {
+                        extract_value_strings(context, resolved, out, visited_raw, visited_handles, depth + 1);
+                    }
+                } else if (elem_hash == 0x62088281 && stride == sizeof(Ref)) {
+                    extract_raw_strings(context, elem_type, reinterpret_cast<Address>(bytes.data() + i * stride),
+                                        out, visited_raw, visited_handles, depth + 1);
+                } else {
+                    try {
+                        extract_value_strings(context, context.element(value, i), out, visited_raw, visited_handles, depth + 1);
+                    } catch (...) {}
+                    if (elem_type) {
+                        extract_raw_strings(context, elem_type, reinterpret_cast<Address>(bytes.data() + i * stride),
+                                            out, visited_raw, visited_handles, depth + 1);
+                    }
+                }
+            }
+            return;
+        }
+        if (k == 2) {
             const auto fields = read<Address>(meta + 0x60);
             const auto field_count = read<std::uint16_t>(meta + 0x2a);
-            if (!fields || field_count > 64) continue;
-
-            for (unsigned f = 0; f < field_count; ++f) {
-                const auto entry = fields + f * 24;
-                const auto f_hash = read<std::uint32_t>(entry);
-                const auto f_type = read<Address>(entry + 16);
-                if (!f_type || kind(f_type) != 4) continue; // kind 4 = array
-
+            if (!fields || field_count > 128) return;
+            for (unsigned i = 0; i < field_count; ++i) {
+                const auto entry = fields + i * 24;
+                const auto key = read<std::uint32_t>(entry);
+                if (is_style_or_transition_field(key)) continue;
                 try {
-                    const auto array_val = context.field(root.model, f_hash);
-                    unsigned list_count{}, list_stride{};
-                    auto list_bytes = context.array(array_val, 64, list_count, list_stride);
-                    if (list_count < 2 || list_stride == 0) continue;
-
-                    bool has_quit = false;
-                    bool has_skatepedia = false;
-                    bool has_settings = false;
-
-                    std::vector<std::vector<std::string>> elem_strings(list_count);
-                    for (unsigned i = 0; i < list_count; ++i) {
-                        const auto elem_ptr = list_bytes.data() + i * list_stride;
-                        const auto elem_type = read<Address>(read<Address>(array_val.type) + 0x30);
-                        extract_strings(context, elem_type, reinterpret_cast<Address>(elem_ptr), elem_strings[i]);
-
-                        for (const auto& s : elem_strings[i]) {
-                            std::string lower(s);
-                            for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                            if (lower.find("quit") != std::string::npos || lower.find("dropout") != std::string::npos || lower.find("drop out") != std::string::npos) {
-                                has_quit = true;
-                            }
-                            if (lower.find("skatepedia") != std::string::npos) {
-                                has_skatepedia = true;
-                            }
-                            if (lower.find("settings") != std::string::npos || lower.find("experimental") != std::string::npos || lower.find("options") != std::string::npos) {
-                                has_settings = true;
-                            }
-                        }
-                    }
-
-                    if (has_quit && (has_settings || has_skatepedia)) {
-                        std::vector<std::byte> kept_bytes;
-                        unsigned kept_count = 0;
-                        for (unsigned i = 0; i < list_count; ++i) {
-                            bool should_keep = false;
-                            for (const auto& s : elem_strings[i]) {
-                                std::string lower(s);
-                                for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                                if (lower.find("skatepedia") != std::string::npos ||
-                                    lower.find("quit") != std::string::npos ||
-                                    lower.find("dropout") != std::string::npos ||
-                                    lower.find("drop out") != std::string::npos) {
-                                    should_keep = true;
-                                    break;
-                                }
-                            }
-                            if (should_keep) {
-                                const auto at = list_bytes.begin() + static_cast<std::ptrdiff_t>(i * list_stride);
-                                kept_bytes.insert(kept_bytes.end(), at, at + list_stride);
-                                ++kept_count;
-                            }
-                        }
-
-                        if (kept_count > 0 && kept_count < list_count) {
-                            context.array(array_val, kept_bytes, kept_count);
-                            logging::printf(logging::Level::info, logging::Channel::ui,
-                                "[Splitscreen] Filtered guest pause menu list from %u to %u items (kept Skatepedia & Dropout).",
-                                list_count, kept_count);
-                        }
-                    }
+                    const auto child = context.field(value, key);
+                    extract_value_strings(context, child, out, visited_raw, visited_handles, depth + 1);
                 } catch (...) {}
             }
+        }
+    } catch (...) {}
+}
+
+void collect_array_element_strings(const Context& context, Value array_val, const std::vector<std::byte>& bytes,
+                                   unsigned index, unsigned stride, std::vector<std::string>& out) {
+    std::set<Address> visited_raw;
+    std::set<Handle> visited_handles;
+    try {
+        const auto elem_type = read<Address>(read<Address>(array_val.type) + 0x30);
+        const auto elem_hash = (elem_type && kind(elem_type) == 2) ? read<std::uint32_t>(read<Address>(elem_type)) : 0u;
+        const auto elem_ptr = reinterpret_cast<Address>(bytes.data() + index * stride);
+        if (stride == sizeof(Handle) && (!elem_type || (kind(elem_type) != 2 && kind(elem_type) != 7))) {
+            Handle h{};
+            std::memcpy(&h, bytes.data() + index * stride, sizeof(Handle));
+            if (const auto resolved = resolve_handle(context, h); resolved.handle) {
+                extract_value_strings(context, resolved, out, visited_raw, visited_handles, 0);
+            }
+            return;
+        }
+        if (elem_hash == 0x62088281 && stride == sizeof(Ref)) {
+            extract_raw_strings(context, elem_type, elem_ptr, out, visited_raw, visited_handles, 0);
+            return;
+        }
+        try {
+            extract_value_strings(context, context.element(array_val, index), out, visited_raw, visited_handles, 0);
+        } catch (...) {}
+        if (elem_type) {
+            extract_raw_strings(context, elem_type, elem_ptr, out, visited_raw, visited_handles, 0);
+        }
+    } catch (...) {}
+}
+
+void hide_button_in_place(const Context& context, Value btn) {
+    if (!btn.handle || !btn.type) return;
+    try {
+        context.set_if_changed(context.field(btn, 0x38ff5206), false); // HasText
+        context.set_if_changed(context.field(btn, 0xd0e76f2a), false); // HasTelemetryId
+        const auto lbl_field = context.field(btn, label);
+        if (read<std::uint32_t>(read<Address>(lbl_field.type)) == 0x62088281) {
+            const auto ref = read<Ref>(context.address(lbl_field));
+            if (const auto lbl = resolve_handle(context, ref.handle); lbl.handle) {
+                context.text(context.field(lbl, text_field), "");
+                context.set_if_changed(context.field(lbl, 0x042924a4), false);
+            }
+        } else if (kind(lbl_field.type) == 2) {
+            context.text(context.field(lbl_field, text_field), "");
+            context.set_if_changed(context.field(lbl_field, 0x042924a4), false);
+        }
+        const auto core_btn = context.field(btn, button_field);
+        context.set_if_changed(context.path(core_btn, {0xa704272a, 0xc52416ef, 0xa704272a, 0x1e60b7ff}), false);
+        context.set_if_changed(context.path(core_btn, {0xa704272a, 0xc52416ef, 0xa704272a, 0xa2b71c93, 0x9c76b86c}), Address{});
+        context.set_if_changed(context.path(core_btn, {0xa704272a, 0xc52416ef, 0x89643a6d, 0xa704272a, 0x26b7a4f7, 0xd78d240b}), Ref{});
+    } catch (...) {}
+}
+
+void disable_menu_item_tree(const Context& context, Value val, std::set<Handle>& visited, unsigned depth = 0) {
+    if (depth > 8 || !val.handle || !val.type || !visited.insert(val.handle).second) return;
+    try {
+        const auto meta = read<Address>(val.type);
+        const auto hash = read<std::uint32_t>(meta);
+        if (hash == button.hash) {
+            hide_button_in_place(context, val);
+            return;
+        }
+        if (hash == 0x0e3be640) { // AnchoredContentPresenter
+            try {
+                const auto w_field = context.field(val, 0x214d4984);
+                const auto w = read<Widget>(context.address(w_field));
+                if (const auto child = resolve_handle(context, w.data.handle); child.handle) {
+                    disable_menu_item_tree(context, child, visited, depth + 1);
+                }
+                context.set_if_changed(w_field, Widget{});
+                context.set_if_changed(context.field(val, 0x1cff7243), std::array<float, 2>{0.f, 0.f});
+                context.set_if_changed(context.field(val, 0x144aee01), false);
+            } catch (...) {}
+            return;
+        }
+        if (hash == 0xcbe47f59 || hash == stack_item.hash) { // ContentPresenterTile or StackItem
+            try {
+                const auto c_field = context.field(val, content);
+                const auto w = read<Widget>(context.address(c_field));
+                if (const auto child = resolve_handle(context, w.data.handle); child.handle) {
+                    disable_menu_item_tree(context, child, visited, depth + 1);
+                }
+                context.set_if_changed(c_field, Widget{});
+            } catch (...) {}
+            return;
+        }
+        if (hash == presenter.hash) {
+            const auto w = read<Widget>(context.address(val));
+            if (const auto child = resolve_handle(context, w.data.handle); child.handle) {
+                disable_menu_item_tree(context, child, visited, depth + 1);
+            }
+            return;
+        }
+        if (hash == 0x62088281) {
+            const auto ref = read<Ref>(context.address(val));
+            if (const auto child = resolve_handle(context, ref.handle); child.handle) {
+                disable_menu_item_tree(context, child, visited, depth + 1);
+            }
+            return;
+        }
+        if (kind(val.type) == 2) {
+            const auto fields = read<Address>(meta + 0x60);
+            const auto field_count = read<std::uint16_t>(meta + 0x2a);
+            if (!fields || field_count > 64) return;
+            for (unsigned i = 0; i < field_count; ++i) {
+                const auto entry = fields + i * 24;
+                const auto key = read<std::uint32_t>(entry);
+                if (is_style_or_transition_field(key)) continue;
+                try {
+                    disable_menu_item_tree(context, context.field(val, key), visited, depth + 1);
+                } catch (...) {}
+            }
+        }
+    } catch (...) {}
+}
+
+bool is_side_menu_keyword(std::string_view str) noexcept {
+    if (str.empty() || str.size() > 128) return false;
+    if (str.find('/') != std::string_view::npos || str.find('\\') != std::string_view::npos) return false;
+    std::string lower(str);
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (lower.starts_with("id_settings_") || lower.starts_with("id_replay_settings_") ||
+        lower.starts_with("id_icon_") || lower.starts_with("id_prompt_")) {
+        return false;
+    }
+    return lower.find("skatepedia") != std::string::npos ||
+           lower.find("quit") != std::string::npos ||
+           lower.find("drop out") != std::string::npos ||
+           lower.find("dropout") != std::string::npos ||
+           lower.find("logout") != std::string::npos ||
+           lower.find("log out") != std::string::npos ||
+           lower.find("settings") != std::string::npos ||
+           lower.find("experimental") != std::string::npos ||
+           lower.find("report") != std::string::npos ||
+           lower.find("feedback") != std::string::npos ||
+           lower.find("credits") != std::string::npos;
+}
+
+bool is_side_menu_list(const std::vector<std::vector<std::string>>& elem_strings) noexcept {
+    unsigned matching_items = 0;
+    bool has_anchor_item = false;
+    for (const auto& strings : elem_strings) {
+        bool item_matched = false;
+        for (const auto& s : strings) {
+            std::string lower(s);
+            for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (lower.find("skatepedia") != std::string::npos ||
+                lower.find("quit") != std::string::npos ||
+                lower.find("drop out") != std::string::npos ||
+                lower.find("dropout") != std::string::npos ||
+                lower.find("logout") != std::string::npos ||
+                lower.find("log out") != std::string::npos) {
+                has_anchor_item = true;
+            }
+            if (is_side_menu_keyword(s)) {
+                item_matched = true;
+            }
+        }
+        if (item_matched) ++matching_items;
+    }
+    return has_anchor_item && matching_items >= 2;
+}
+
+std::map<Handle, unsigned> s_filtered_list_counts;
+
+void filter_linear_list(const Context& context, Value list_val) {
+    try {
+        const auto owned_val = context.field(list_val, 0x345b75b1);
+        const auto items_val = context.field(list_val, 0x67223da7);
+        const auto handles_val = context.field(list_val, 0xf2c90867);
+        unsigned owned_n{}, owned_s{}, items_n{}, items_s{}, handles_n{}, handles_s{};
+        const auto owned_bytes = context.array(owned_val, 32, owned_n, owned_s);
+        const auto items_bytes = context.array(items_val, 32, items_n, items_s);
+        const auto handles_bytes = context.array(handles_val, 32, handles_n, handles_s);
+
+        const unsigned max_n = std::max({owned_n, items_n, handles_n});
+        if (max_n < 2 || max_n > 24) return;
+        if (const auto it = s_filtered_list_counts.find(list_val.handle); it != s_filtered_list_counts.end() && it->second == max_n) {
+            return;
+        }
+
+        std::vector<std::vector<std::string>> elem_strings(max_n);
+        for (unsigned i = 0; i < max_n; ++i) {
+            if (i < owned_n && owned_s > 0) {
+                collect_array_element_strings(context, owned_val, owned_bytes, i, owned_s, elem_strings[i]);
+            }
+            if (i < items_n && items_s > 0) {
+                collect_array_element_strings(context, items_val, items_bytes, i, items_s, elem_strings[i]);
+            }
+            if (i < handles_n && handles_s > 0) {
+                collect_array_element_strings(context, handles_val, handles_bytes, i, handles_s, elem_strings[i]);
+            }
+        }
+
+        if (!is_side_menu_list(elem_strings)) {
+            s_filtered_list_counts[list_val.handle] = max_n;
+            return;
+        }
+
+        std::vector<bool> keep(max_n, true);
+        unsigned kept_count = 0;
+        std::string removed_names;
+        std::set<Handle> disabled_visited;
+        for (unsigned i = 0; i < max_n; ++i) {
+            for (const auto& s : elem_strings[i]) {
+                if (is_native_menu_option_disabled(s)) {
+                    keep[i] = false;
+                    if (!removed_names.empty()) removed_names += ", ";
+                    removed_names += s;
+                    break;
+                }
+            }
+            if (keep[i]) {
+                ++kept_count;
+            } else {
+                if (i < owned_n) {
+                    try { disable_menu_item_tree(context, context.element(owned_val, i), disabled_visited); } catch (...) {}
+                }
+                if (i < items_n && items_s == sizeof(Ref)) {
+                    Ref ref{};
+                    std::memcpy(&ref, items_bytes.data() + i * items_s, sizeof(Ref));
+                    if (const auto resolved = resolve_handle(context, ref.handle); resolved.handle) {
+                        disable_menu_item_tree(context, resolved, disabled_visited);
+                    }
+                }
+                if (i < handles_n && handles_s == sizeof(Handle)) {
+                    Handle h{};
+                    std::memcpy(&h, handles_bytes.data() + i * handles_s, sizeof(Handle));
+                    if (const auto resolved = resolve_handle(context, h); resolved.handle) {
+                        disable_menu_item_tree(context, resolved, disabled_visited);
+                    }
+                }
+            }
+        }
+
+        if (kept_count < max_n) {
+            if (owned_n == max_n && owned_s > 0) {
+                std::vector<std::byte> kept;
+                for (unsigned i = 0; i < max_n; ++i) {
+                    if (keep[i]) {
+                        const auto at = owned_bytes.begin() + static_cast<std::ptrdiff_t>(i * owned_s);
+                        kept.insert(kept.end(), at, at + owned_s);
+                    }
+                }
+                context.array(owned_val, kept, kept_count);
+            }
+            if (items_n == max_n && items_s > 0) {
+                std::vector<std::byte> kept;
+                for (unsigned i = 0; i < max_n; ++i) {
+                    if (keep[i]) {
+                        const auto at = items_bytes.begin() + static_cast<std::ptrdiff_t>(i * items_s);
+                        kept.insert(kept.end(), at, at + items_s);
+                    }
+                }
+                context.array(items_val, kept, kept_count);
+            }
+            if (handles_n == max_n && handles_s > 0) {
+                std::vector<std::byte> kept;
+                for (unsigned i = 0; i < max_n; ++i) {
+                    if (keep[i]) {
+                        const auto at = handles_bytes.begin() + static_cast<std::ptrdiff_t>(i * handles_s);
+                        kept.insert(kept.end(), at, at + handles_s);
+                    }
+                }
+                context.array(handles_val, kept, kept_count);
+            }
+            try {
+                context.set_if_changed(context.field(list_val, 0xda410b99), static_cast<std::int32_t>(kept_count));
+            } catch (...) {}
+            logging::printf(logging::Level::info, logging::Channel::ui,
+                "[UI] Filtered LinearList (%llx) from %u to %u items (removed: %s).",
+                static_cast<unsigned long long>(list_val.handle), max_n, kept_count, removed_names.c_str());
+        }
+        s_filtered_list_counts[list_val.handle] = kept_count;
+    } catch (...) {}
+}
+
+void filter_struct_arrays(const Context& context, Value model, std::set<Handle>& visited, unsigned depth = 0) {
+    if (depth > 3 || !model.handle || !model.type || !visited.insert(model.handle).second) return;
+    try {
+        const auto meta = read<Address>(model.type);
+        const auto schema_hash = read<std::uint32_t>(meta);
+        if (schema_hash == 0xe6ab1489) return; // Never touch bottom button_bar ("Back", "Settings_Skatepedia")
+        if (schema_hash == linear_list.hash) {
+            filter_linear_list(context, model);
+        }
+        const auto fields = read<Address>(meta + 0x60);
+        const auto field_count = read<std::uint16_t>(meta + 0x2a);
+        if (!fields || field_count > 128) return;
+
+        for (unsigned f = 0; f < field_count; ++f) {
+            const auto entry = fields + f * 24;
+            const auto f_hash = read<std::uint32_t>(entry);
+            const auto f_type = read<Address>(entry + 16);
+            if (!f_type || is_style_or_transition_field(f_hash)) continue;
+            // Skip the main pause menu top tab stack on core (managed by insert())
+            if (schema_hash == core.hash && f_hash == content) continue;
+
+            const auto fk = kind(f_type);
+            if (fk == 2) {
+                try {
+                    const auto child = context.field(model, f_hash);
+                    const auto child_hash = read<std::uint32_t>(read<Address>(child.type));
+                    if (child_hash == presenter.hash) {
+                        const auto w = read<Widget>(context.address(child));
+                        if (const auto resolved = resolve_handle(context, w.data.handle); resolved.handle) {
+                            filter_struct_arrays(context, resolved, visited, depth + 1);
+                        }
+                    } else if (child_hash == 0x62088281) {
+                        const auto ref = read<Ref>(context.address(child));
+                        if (const auto resolved = resolve_handle(context, ref.handle); resolved.handle) {
+                            filter_struct_arrays(context, resolved, visited, depth + 1);
+                        }
+                    } else {
+                        filter_struct_arrays(context, child, visited, depth + 1);
+                    }
+                } catch (...) {}
+                continue;
+            }
+            if (fk != 4) continue;
+
+            try {
+                const auto array_val = context.field(model, f_hash);
+                unsigned list_count{}, list_stride{};
+                auto list_bytes = context.array(array_val, 32, list_count, list_stride);
+                if (list_count < 2 || list_count > 24 || list_stride == 0) continue;
+                if (const auto it = s_filtered_list_counts.find(array_val.handle);
+                    it != s_filtered_list_counts.end() && it->second == list_count) {
+                    continue;
+                }
+
+                std::vector<std::vector<std::string>> elem_strings(list_count);
+                for (unsigned i = 0; i < list_count; ++i) {
+                    collect_array_element_strings(context, array_val, list_bytes, i, list_stride, elem_strings[i]);
+                }
+
+                if (!is_side_menu_list(elem_strings)) {
+                    s_filtered_list_counts[array_val.handle] = list_count;
+                    continue;
+                }
+
+                std::vector<std::byte> kept_bytes;
+                unsigned kept_count = 0;
+                std::string removed_names;
+                std::set<Handle> disabled_visited;
+                for (unsigned i = 0; i < list_count; ++i) {
+                    bool should_keep = true;
+                    for (const auto& s : elem_strings[i]) {
+                        if (is_native_menu_option_disabled(s)) {
+                            should_keep = false;
+                            if (!removed_names.empty()) removed_names += ", ";
+                            removed_names += s;
+                            break;
+                        }
+                    }
+                    if (should_keep) {
+                        const auto at = list_bytes.begin() + static_cast<std::ptrdiff_t>(i * list_stride);
+                        kept_bytes.insert(kept_bytes.end(), at, at + list_stride);
+                        ++kept_count;
+                    } else {
+                        try {
+                            if (list_stride == sizeof(Handle)) {
+                                Handle h{};
+                                std::memcpy(&h, list_bytes.data() + i * list_stride, sizeof(Handle));
+                                if (const auto resolved = resolve_handle(context, h); resolved.handle) {
+                                    disable_menu_item_tree(context, resolved, disabled_visited);
+                                }
+                            } else {
+                                disable_menu_item_tree(context, context.element(array_val, i), disabled_visited);
+                            }
+                        } catch (...) {}
+                    }
+                }
+
+                if (kept_count < list_count) {
+                    context.array(array_val, kept_bytes, kept_count);
+                    logging::printf(logging::Level::info, logging::Channel::ui,
+                        "[UI] Filtered pause menu list (schema %08x, field %08x) from %u to %u items (removed: %s).",
+                        schema_hash, f_hash, list_count, kept_count, removed_names.c_str());
+                }
+                s_filtered_list_counts[array_val.handle] = kept_count;
+            } catch (...) {}
+        }
+    } catch (...) {}
+}
+
+bool is_owned_by_reskate_menu(Handle handle) noexcept {
+    if (!handle) return false;
+    for (unsigned slot = 0; slot < page_count; ++slot) {
+        const auto& st = page_state(slot);
+        if (st.page.handle == handle || st.list.handle == handle || st.menu_item.handle == handle) return true;
+        for (const auto& [id, r] : st.rows) {
+            if (r.model.handle == handle || r.presenter.handle == handle) return true;
+        }
+    }
+    return false;
+}
+
+void filter_pause_side_menus(const Context& context) {
+    const auto disabled = disabled_native_menu_options();
+    if (disabled.empty()) return;
+    try {
+        std::set<Handle> visited;
+        const auto pause_roots = context.roots({core.hash, 0x02024827u, 0x9d521e69u, linear_list.hash});
+        for (const auto& root : pause_roots) {
+            if (!root.model.handle || !root.model.type || is_owned_by_reskate_menu(root.model.handle)) continue;
+            filter_struct_arrays(context, root.model, visited, 0);
         }
     } catch (...) {}
 }
@@ -1057,9 +1658,10 @@ void tick_native_menu(std::uintptr_t base, bool loading) noexcept {
     // The menu sounds the overlay's pages asked for (ui_sound.h).
     tick_ui_sounds(base, loading);
     // (Read here: it takes the UI model's lock, which a page's tick then holds.)
-    game_in_menu.store(!loading && sample_game_ui_state(base).in_menu, std::memory_order_relaxed);
+    const bool in_menu_now = !loading && sample_game_ui_state(base).in_menu;
+    game_in_menu.store(in_menu_now, std::memory_order_relaxed);
     if (lifetime.blocked()) return;
-    tick_native_throwdown_menu(base, loading, game_in_menu.load(std::memory_order_relaxed));
+    tick_native_throwdown_menu(base, loading, in_menu_now);
     if (native_throwdown_match_active()) {
         page_seen.store(0,std::memory_order_relaxed);
         return;
@@ -1073,14 +1675,37 @@ void tick_native_menu(std::uintptr_t base, bool loading) noexcept {
         process_clipboard();
     }
     current_state = nullptr;
-    const auto ui = menu_data::read<Address>(base + addr::engine::ui_manager);
-    const auto manager = ui ? menu_data::read<Address>(ui + 0x140) : 0;
-    if (manager && splitscreen::is_guest()) {
-        try {
-            const Context context(base, manager);
-            game::ModelWriteLock lock(manager);
-            filter_guest_side_menus(context);
-        } catch (...) {}
+    static std::uint64_t s_last_filter_ms = 0;
+    static std::uint64_t s_last_disabled_gen = 0;
+    static unsigned s_menu_open_scans = 0;
+    if (!in_menu_now) {
+        if (!s_filtered_list_counts.empty()) {
+            s_filtered_list_counts.clear();
+        }
+        s_last_filter_ms = 0;
+        s_menu_open_scans = 0;
+    } else if (!disabled_native_menu_options().empty()) {
+        const auto cur_gen = s_disabled_options_generation.load(std::memory_order_relaxed);
+        if (cur_gen != s_last_disabled_gen) {
+            s_last_disabled_gen = cur_gen;
+            s_filtered_list_counts.clear();
+            s_last_filter_ms = 0;
+            s_menu_open_scans = 0;
+        }
+        const auto now_ms = GetTickCount64();
+        if (s_menu_open_scans < 3 || now_ms - s_last_filter_ms >= 150) {
+            s_last_filter_ms = now_ms;
+            ++s_menu_open_scans;
+            const auto ui = menu_data::read<Address>(base + addr::engine::ui_manager);
+            const auto manager = ui ? menu_data::read<Address>(ui + 0x140) : 0;
+            if (manager) {
+                try {
+                    const Context context(base, manager);
+                    game::ModelWriteLock lock(manager);
+                    filter_pause_side_menus(context);
+                } catch (...) {}
+            }
+        }
     }
 }
 void set_native_menu_callbacks(const overlay::CallbacksV3& callbacks) {

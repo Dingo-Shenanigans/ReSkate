@@ -567,7 +567,9 @@ DWORD WINAPI captured_front(DWORD user, XINPUT_STATE* output) {
     native_input_source::begin(outer, query_user, passive_poll);
     note_prompt_read(prompt_xinput);
     DWORD result;
-    {
+    if (outer && dingosdk::splitscreen::read_shared_xinput_state(user, output, result)) {
+        // Read directly from host-authoritative deduplicated shared state!
+    } else {
         OverlayInputAccess access;
         SetLastError(entry_error);
         result = original<DWORD(WINAPI*)(DWORD, XINPUT_STATE*)>(input_hooks().xinput_front[I])(user, output);
@@ -1131,7 +1133,9 @@ DWORD WINAPI captured_xinput(DWORD user, XINPUT_STATE* output) {
     native_input_source::begin(game_poll, query_user, passive_poll);
     note_prompt_read(prompt_xinput);
     DWORD result;
-    { // XInput exports can forward through another hooked XInput export.
+    if (game_poll && dingosdk::splitscreen::read_shared_xinput_state(user, output, result)) {
+        // Read directly from host-authoritative deduplicated shared state!
+    } else { // XInput exports can forward through another hooked XInput export.
         OverlayInputAccess access;
         SetLastError(entry_error);
         result = original<DWORD(WINAPI*)(DWORD, XINPUT_STATE*)>(hook)(user, output);
@@ -1192,8 +1196,13 @@ DWORD WINAPI captured_capabilities(DWORD user, DWORD flags, XINPUT_CAPABILITIES*
         return ERROR_DEVICE_NOT_CONNECTED;
     }
     user = physical_user;
-    OverlayInputAccess access;
-    const DWORD result = original<DWORD(WINAPI*)(DWORD, DWORD, XINPUT_CAPABILITIES*)>(input_hooks().xinput_capabilities[I])(user, flags, output);
+    DWORD result;
+    if (dingosdk::splitscreen::read_shared_xinput_capabilities(user, output, result)) {
+        // Handled via authoritative capabilities
+    } else {
+        OverlayInputAccess access;
+        result = original<DWORD(WINAPI*)(DWORD, DWORD, XINPUT_CAPABILITIES*)>(input_hooks().xinput_capabilities[I])(user, flags, output);
+    }
     // The stand-in pad is connected while a script plays (the character room's walk): a game that has no controller reads
     // only pads it has seen arrive (scripted_pad.h, wake_controller_reads).
     if (result != ERROR_SUCCESS && query_user == 0 && output && stand_in_connected()) {

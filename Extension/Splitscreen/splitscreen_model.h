@@ -9,6 +9,7 @@
 #include <cwchar>
 #include <cwctype>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -52,38 +53,102 @@ struct ChannelVolumes {
     }
 };
 
-// Computes per-instance master channel volume multipliers (Decisions 7, 53)
+// Computes per-instance master channel volume multipliers (Decisions 7, 53, 77)
+// slot: 0 for Player 1 (Host), 1 for Player 2, 2 for Player 3, 3 for Player 4
+// active_slots: Bitmask/array of active player slots
 inline ChannelVolumes compute_channel_volumes(
     AudioMode mode,
-    bool is_guest,
+    std::uint32_t slot,
+    const std::array<bool, 4>& active_slots,
     Layout layout = Layout::horizontal,
     bool inverted = false) noexcept
 {
-    if (mode == AudioMode::full_both) {
+    (void)layout;
+    std::uint32_t active_count = 0;
+    for (std::size_t i = 0; i < 4; ++i) {
+        if (active_slots[i]) ++active_count;
+    }
+
+    if (mode == AudioMode::full_both || active_count <= 1) {
         return {1.0f, 1.0f};
     }
 
     if (mode == AudioMode::mute_guest) {
-        if (is_guest) {
+        if (slot > 0) {
             return {0.0f, 0.0f};
         }
         return {1.0f, 1.0f};
     }
 
     // mode == AudioMode::spatial_pan (Separated Audio)
-    // Vertical split: Left viewport (P1) routes to Left channel, Right viewport (P2) routes to Right channel
-    // Horizontal split / Multi-Monitor: Default P1 -> Left, P2 -> Right
-    (void)layout;
-    bool route_left = !is_guest;
-    if (inverted) {
-        route_left = !route_left;
+    ChannelVolumes vols{1.0f, 1.0f};
+
+    if (active_count == 3) {
+        // 3 Players: Top Host T-Split (Decision 77)
+        // Host (slot 0) is top half: Combined (1.0, 1.0)
+        // First active guest (bottom-left quadrant): Left (1.0, 0.0)
+        // Second active guest (bottom-right quadrant): Right (0.0, 1.0)
+        if (slot == 0) {
+            vols = {1.0f, 1.0f};
+        } else {
+            std::uint32_t guest_ordinal = 0;
+            for (std::uint32_t s = 1; s < slot && s < 4; ++s) {
+                if (active_slots[s]) ++guest_ordinal;
+            }
+            if (guest_ordinal == 0) {
+                vols = {1.0f, 0.0f}; // Bottom-Left quadrant
+            } else {
+                vols = {0.0f, 1.0f}; // Bottom-Right quadrant
+            }
+        }
+    } else if (active_count >= 4) {
+        // 4 Players: 2x2 Quadrant Grid (Decision 77)
+        // Left-side players (P1 Top-Left & P3 Bottom-Left) = Left (1.0, 0.0)
+        // Right-side players (P2 Top-Right & P4 Bottom-Right) = Right (0.0, 1.0)
+        if (slot == 0 || slot == 2) {
+            vols = {1.0f, 0.0f};
+        } else {
+            vols = {0.0f, 1.0f};
+        }
+    } else {
+        // 2 Players: P1 = Left (1.0, 0.0), Guest = Right (0.0, 1.0)
+        if (slot == 0) {
+            vols = {1.0f, 0.0f};
+        } else {
+            vols = {0.0f, 1.0f};
+        }
     }
 
-    if (route_left) {
-        return {1.0f, 0.0f};
-    } else {
-        return {0.0f, 1.0f};
+    if (inverted) {
+        std::swap(vols.left, vols.right);
     }
+
+    return vols;
+}
+
+// Backwards-compatible overload for player_index and active_players_count
+inline ChannelVolumes compute_channel_volumes(
+    AudioMode mode,
+    std::uint32_t player_index,
+    std::uint32_t active_players_count = 2,
+    Layout layout = Layout::horizontal,
+    bool inverted = false) noexcept
+{
+    std::array<bool, 4> active_slots{true, false, false, false};
+    for (std::uint32_t i = 1; i < active_players_count && i < 4; ++i) {
+        active_slots[i] = true;
+    }
+    return compute_channel_volumes(mode, player_index, active_slots, layout, inverted);
+}
+
+// Backwards-compatible overload for 2-player calls
+inline ChannelVolumes compute_channel_volumes(
+    AudioMode mode,
+    bool is_guest,
+    Layout layout = Layout::horizontal,
+    bool inverted = false) noexcept
+{
+    return compute_channel_volumes(mode, is_guest ? 1u : 0u, 2u, layout, inverted);
 }
 
 // Downmixes stereo PCM audio frames to center-mixed mono across channels 0 and 1 (Decisions 7, 16)
@@ -122,6 +187,118 @@ inline Layout parse_layout(std::string_view text) noexcept {
     return Layout::horizontal;
 }
 
+// Fits a 16:9 viewport inside an allocated bounding box [box_x, box_y, box_w, box_h]
+inline ViewportRect fit_aspect_ratio_16_9(
+    std::uint32_t box_x,
+    std::uint32_t box_y,
+    std::uint32_t box_w,
+    std::uint32_t box_h) noexcept
+{
+    if (box_w == 0 || box_h == 0) return {box_x, box_y, 0, 0};
+    std::uint32_t w = (box_h * 16) / 9;
+    std::uint32_t h = box_h;
+    if (w > box_w) {
+        w = box_w;
+        h = (w * 9) / 16;
+    }
+    const std::uint32_t offset_x = (box_w - w) / 2;
+    const std::uint32_t offset_y = (box_h - h) / 2;
+    return {box_x + offset_x, box_y + offset_y, w, h};
+}
+
+// Computes viewports for any count of players (1..4) inside (total_w, total_h) (Decisions 1, 75)
+// - 1 Player: Fullscreen (0, 0, W, H)
+// - 2 Players: Horizontal (Top/Bottom) or Vertical (Left/Right)
+// - 3 Players (Top Host T-Split): Host (P1) top half, Guest 1 (P2) bottom-left, Guest 2 (P3) bottom-right
+// - 4 Players (2x2 Quadrant Grid): Top-Left (P1), Top-Right (P2), Bottom-Left (P3), Bottom-Right (P4)
+inline std::vector<ViewportRect> compute_viewports(
+    std::uint32_t player_count,
+    std::uint32_t total_w,
+    std::uint32_t total_h,
+    Layout lay,
+    bool preserve_aspect_ratio = true) noexcept
+{
+    std::vector<ViewportRect> rects;
+    if (total_w == 0 || total_h == 0 || player_count == 0) return rects;
+
+    if (player_count == 1) {
+        if (preserve_aspect_ratio) {
+            rects.push_back(fit_aspect_ratio_16_9(0, 0, total_w, total_h));
+        } else {
+            rects.push_back({0, 0, total_w, total_h});
+        }
+        return rects;
+    }
+
+    if (player_count == 2) {
+        if (lay == Layout::horizontal || lay == Layout::multi_monitor) {
+            const std::uint32_t half_h = total_h / 2;
+            if (preserve_aspect_ratio) {
+                rects.push_back(fit_aspect_ratio_16_9(0, 0, total_w, half_h));
+                rects.push_back(fit_aspect_ratio_16_9(0, half_h, total_w, total_h - half_h));
+            } else {
+                rects.push_back({0, 0, total_w, half_h});
+                rects.push_back({0, half_h, total_w, total_h - half_h});
+            }
+        } else { // Layout::vertical
+            const std::uint32_t half_w = total_w / 2;
+            if (preserve_aspect_ratio) {
+                rects.push_back(fit_aspect_ratio_16_9(0, 0, half_w, total_h));
+                rects.push_back(fit_aspect_ratio_16_9(half_w, 0, total_w - half_w, total_h));
+            } else {
+                rects.push_back({0, 0, half_w, total_h});
+                rects.push_back({half_w, 0, total_w - half_w, total_h});
+            }
+        }
+        return rects;
+    }
+
+    if (player_count == 3) {
+        // 3 Players: Top Host T-Split (Decision 75)
+        // Host (P1) receives full top half (0, 0, W, H/2)
+        // Guest 1 (P2) receives bottom-left quarter (0, H/2, W/2, H/2)
+        // Guest 2 (P3) receives bottom-right quarter (W/2, H/2, W/2, H/2)
+        const std::uint32_t half_w = total_w / 2;
+        const std::uint32_t half_h = total_h / 2;
+        const std::uint32_t rem_w = total_w - half_w;
+        const std::uint32_t rem_h = total_h - half_h;
+
+        if (preserve_aspect_ratio) {
+            rects.push_back(fit_aspect_ratio_16_9(0, 0, total_w, half_h));
+            rects.push_back(fit_aspect_ratio_16_9(0, half_h, half_w, rem_h));
+            rects.push_back(fit_aspect_ratio_16_9(half_w, half_h, rem_w, rem_h));
+        } else {
+            rects.push_back({0, 0, total_w, half_h});
+            rects.push_back({0, half_h, half_w, rem_h});
+            rects.push_back({half_w, half_h, rem_w, rem_h});
+        }
+        return rects;
+    }
+
+    // 4 Players: 2x2 Quadrant Grid (Decision 75)
+    // Viewport 1 (Top-Left): (0, 0, W/2, H/2)
+    // Viewport 2 (Top-Right): (W/2, 0, W/2, H/2)
+    // Viewport 3 (Bottom-Left): (0, H/2, W/2, H/2)
+    // Viewport 4 (Bottom-Right): (W/2, H/2, W/2, H/2)
+    const std::uint32_t half_w = total_w / 2;
+    const std::uint32_t half_h = total_h / 2;
+    const std::uint32_t rem_w = total_w - half_w;
+    const std::uint32_t rem_h = total_h - half_h;
+
+    if (preserve_aspect_ratio) {
+        rects.push_back(fit_aspect_ratio_16_9(0, 0, half_w, half_h));
+        rects.push_back(fit_aspect_ratio_16_9(half_w, 0, rem_w, half_h));
+        rects.push_back(fit_aspect_ratio_16_9(0, half_h, half_w, rem_h));
+        rects.push_back(fit_aspect_ratio_16_9(half_w, half_h, rem_w, rem_h));
+    } else {
+        rects.push_back({0, 0, half_w, half_h});
+        rects.push_back({half_w, 0, rem_w, half_h});
+        rects.push_back({0, half_h, half_w, rem_h});
+        rects.push_back({half_w, half_h, rem_w, rem_h});
+    }
+    return rects;
+}
+
 // Computes 2-player viewports fitting inside (total_w, total_h) on a single display
 inline std::array<ViewportRect, 2> compute_viewports_2p(
     std::uint32_t total_w,
@@ -129,65 +306,11 @@ inline std::array<ViewportRect, 2> compute_viewports_2p(
     Layout lay,
     bool preserve_aspect_ratio = true) noexcept
 {
-    std::array<ViewportRect, 2> rects{};
-    if (total_w == 0 || total_h == 0) return rects;
-
-    if (lay == Layout::horizontal) {
-        const std::uint32_t half_h = total_h / 2;
-        if (preserve_aspect_ratio) {
-            // Target standard 16:9 aspect ratio without vertical squishing
-            std::uint32_t w = (half_h * 16) / 9;
-            std::uint32_t h = half_h;
-            if (w > total_w) {
-                w = total_w;
-                h = (w * 9) / 16;
-            }
-            const std::uint32_t offset_x = (total_w - w) / 2;
-            const std::uint32_t offset_y = (half_h - h) / 2;
-            rects[0] = {offset_x, offset_y, w, h};
-            rects[1] = {offset_x, half_h + offset_y, w, h};
-        } else {
-            rects[0] = {0, 0, total_w, half_h};
-            rects[1] = {0, half_h, total_w, total_h - half_h};
-        }
-    } else if (lay == Layout::vertical) {
-        const std::uint32_t half_w = total_w / 2;
-        if (preserve_aspect_ratio) {
-            // Target standard 16:9 aspect ratio without horizontal stretching
-            std::uint32_t w = half_w;
-            std::uint32_t h = (w * 9) / 16;
-            if (h > total_h) {
-                h = total_h;
-                w = (h * 16) / 9;
-            }
-            const std::uint32_t offset_x = (half_w - w) / 2;
-            const std::uint32_t offset_y = (total_h - h) / 2;
-            rects[0] = {offset_x, offset_y, w, h};
-            rects[1] = {half_w + offset_x, offset_y, w, h};
-        } else {
-            rects[0] = {0, 0, half_w, total_h};
-            rects[1] = {half_w, 0, total_w - half_w, total_h};
-        }
-    } else {
-        // Multi-monitor on a single display falls back to horizontal split
-        const std::uint32_t half_h = total_h / 2;
-        if (preserve_aspect_ratio) {
-            std::uint32_t w = (half_h * 16) / 9;
-            std::uint32_t h = half_h;
-            if (w > total_w) {
-                w = total_w;
-                h = (w * 9) / 16;
-            }
-            const std::uint32_t offset_x = (total_w - w) / 2;
-            const std::uint32_t offset_y = (half_h - h) / 2;
-            rects[0] = {offset_x, offset_y, w, h};
-            rects[1] = {offset_x, half_h + offset_y, w, h};
-        } else {
-            rects[0] = {0, 0, total_w, half_h};
-            rects[1] = {0, half_h, total_w, total_h - half_h};
-        }
+    const auto v = compute_viewports(2, total_w, total_h, lay, preserve_aspect_ratio);
+    if (v.size() >= 2) {
+        return {v[0], v[1]};
     }
-    return rects;
+    return {};
 }
 
 // Computes 2-player viewports across physical monitors
@@ -235,12 +358,171 @@ inline std::vector<ViewportRect> compute_backing_rects(
     return rects;
 }
 
+struct ScreenRect {
+    int left{};
+    int top{};
+    int right{};
+    int bottom{};
+
+    bool operator==(const ScreenRect& other) const noexcept {
+        return left == other.left && top == other.top && right == other.right && bottom == other.bottom;
+    }
+};
+
+template <typename Win32Rect>
+inline ScreenRect from_win32_rect(const Win32Rect& r) noexcept {
+    return {static_cast<int>(r.left), static_cast<int>(r.top), static_cast<int>(r.right), static_cast<int>(r.bottom)};
+}
+
+template <typename Win32Rect>
+inline Win32Rect to_win32_rect(const ScreenRect& r) noexcept {
+    Win32Rect res{};
+    res.left = static_cast<decltype(res.left)>(r.left);
+    res.top = static_cast<decltype(res.top)>(r.top);
+    res.right = static_cast<decltype(res.right)>(r.right);
+    res.bottom = static_cast<decltype(res.bottom)>(r.bottom);
+    return res;
+}
+
+struct AssignedPlayerViewport {
+    std::uint32_t slot{0}; // 0 = P1 (Host), 1 = P2, 2 = P3, 3 = P4
+    std::size_t monitor_idx{0};
+    std::size_t ordinal_on_monitor{0};
+    std::size_t total_on_monitor{0};
+    ViewportRect local_rect{};
+    ScreenRect global_rect{};
+
+    bool operator==(const AssignedPlayerViewport& other) const noexcept {
+        return slot == other.slot &&
+               monitor_idx == other.monitor_idx &&
+               ordinal_on_monitor == other.ordinal_on_monitor &&
+               total_on_monitor == other.total_on_monitor &&
+               local_rect == other.local_rect &&
+               global_rect == other.global_rect;
+    }
+};
+
+// Generalized Layout & Viewport Geometry Engine (Decisions 1, 75)
+// Computes local & global desktop coordinates for any combination of active players (1..4)
+// distributed across any monitor configuration (1..4 physical displays).
+inline std::vector<AssignedPlayerViewport> compute_assigned_viewports(
+    const std::vector<ScreenRect>& monitors,
+    const std::array<bool, 4>& active_slots,
+    const std::array<std::uint32_t, 4>& player_monitors,
+    Layout layout,
+    bool preserve_aspect_ratio = true,
+    const std::array<Layout, 4>& monitor_layouts = {Layout::horizontal, Layout::horizontal, Layout::horizontal, Layout::horizontal}) noexcept
+{
+    std::vector<AssignedPlayerViewport> result;
+    const std::vector<ScreenRect> effective_monitors = monitors.empty()
+        ? std::vector<ScreenRect>{{0, 0, 1920, 1080}}
+        : monitors;
+    const std::size_t mon_count = effective_monitors.size();
+
+    // Group active players by target monitor index.
+    // If layout != Layout::multi_monitor or mon_count < 2, all active players are routed to player_monitors[0].
+    std::vector<std::vector<std::uint32_t>> players_per_monitor(mon_count);
+    for (std::uint32_t slot = 0; slot < 4; ++slot) {
+        if (!active_slots[slot]) continue;
+        std::size_t target_m = 0;
+        if (layout == Layout::multi_monitor && mon_count >= 2) {
+            target_m = std::min<std::size_t>(player_monitors[slot], mon_count - 1);
+        } else {
+            target_m = std::min<std::size_t>(player_monitors[0], mon_count - 1);
+        }
+        players_per_monitor[target_m].push_back(slot);
+    }
+
+    // Compute viewports per monitor
+    for (std::size_t m_idx = 0; m_idx < mon_count; ++m_idx) {
+        const auto& players_on_m = players_per_monitor[m_idx];
+        if (players_on_m.empty()) continue;
+
+        const auto& mon_rect = effective_monitors[m_idx];
+        const int mon_w = mon_rect.right - mon_rect.left;
+        const int mon_h = mon_rect.bottom - mon_rect.top;
+        if (mon_w <= 0 || mon_h <= 0) continue;
+
+        const Layout m_layout = (layout == Layout::multi_monitor)
+            ? (m_idx < 4 ? monitor_layouts[m_idx] : Layout::horizontal)
+            : layout;
+
+        const auto vps = compute_viewports(
+            static_cast<std::uint32_t>(players_on_m.size()),
+            static_cast<std::uint32_t>(mon_w),
+            static_cast<std::uint32_t>(mon_h),
+            m_layout,
+            preserve_aspect_ratio);
+
+        for (std::size_t ord = 0; ord < players_on_m.size() && ord < vps.size(); ++ord) {
+            const std::uint32_t slot = players_on_m[ord];
+            const auto& vp = vps[ord];
+            AssignedPlayerViewport avp{};
+            avp.slot = slot;
+            avp.monitor_idx = m_idx;
+            avp.ordinal_on_monitor = ord;
+            avp.total_on_monitor = players_on_m.size();
+            avp.local_rect = vp;
+            avp.global_rect.left = mon_rect.left + static_cast<int>(vp.x);
+            avp.global_rect.top = mon_rect.top + static_cast<int>(vp.y);
+            avp.global_rect.right = avp.global_rect.left + static_cast<int>(vp.width);
+            avp.global_rect.bottom = avp.global_rect.top + static_cast<int>(vp.height);
+            result.push_back(avp);
+        }
+    }
+
+    // Sort by player slot for predictable indexing
+    std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) {
+        return a.slot < b.slot;
+    });
+
+    return result;
+}
+
+inline const AssignedPlayerViewport* find_viewport_for_slot(
+    const std::vector<AssignedPlayerViewport>& viewports,
+    std::uint32_t slot) noexcept
+{
+    for (const auto& vp : viewports) {
+        if (vp.slot == slot) return &vp;
+    }
+    return nullptr;
+}
+
+template <typename Win32Rect>
+inline std::vector<AssignedPlayerViewport> compute_assigned_viewports_win32(
+    const std::vector<Win32Rect>& win32_monitors,
+    const bool active_slots[4],
+    const std::uint32_t player_monitors[4],
+    Layout layout,
+    bool preserve_aspect_ratio = true,
+    const Layout monitor_layouts[4] = nullptr) noexcept
+{
+    std::vector<ScreenRect> monitors;
+    monitors.reserve(win32_monitors.size());
+    for (const auto& r : win32_monitors) {
+        monitors.push_back(from_win32_rect(r));
+    }
+    std::array<bool, 4> slots_arr{active_slots[0], active_slots[1], active_slots[2], active_slots[3]};
+    std::array<std::uint32_t, 4> mons_arr{player_monitors[0], player_monitors[1], player_monitors[2], player_monitors[3]};
+    std::array<Layout, 4> lay_arr{
+        monitor_layouts ? monitor_layouts[0] : Layout::horizontal,
+        monitor_layouts ? monitor_layouts[1] : Layout::horizontal,
+        monitor_layouts ? monitor_layouts[2] : Layout::horizontal,
+        monitor_layouts ? monitor_layouts[3] : Layout::horizontal
+    };
+    return compute_assigned_viewports(monitors, slots_arr, mons_arr, layout, preserve_aspect_ratio, lay_arr);
+}
+
+// Sentinel indicating a player's controller is currently disconnected / unassigned
+inline constexpr std::uint32_t kUnassignedPad = 0xFFu;
+
 // Pure logic for XInput slot virtualization (Decision 4)
 // When splitscreen is active:
-// - Slot 0 queries route to assigned physical pad
-// - Slots 1..3 return false (disconnected)
+// - Slot 0 queries route to assigned physical pad (if < 4)
+// - Slots 1..3 (or unassigned pad >= 4) return false (disconnected)
 // When inactive:
-// - Pass through query_slot 1:1
+// - Pass through query_slot 1:1 (if < 4)
 inline bool remap_pad_slot_logic(
     bool is_guest,
     bool splitscreen_active,
@@ -250,7 +532,7 @@ inline bool remap_pad_slot_logic(
     std::uint32_t& out_physical_pad) noexcept
 {
     if (is_guest) {
-        if (query_slot == 0) {
+        if (query_slot == 0 && guest_pad < 4) {
             out_physical_pad = guest_pad;
             return true;
         }
@@ -258,16 +540,283 @@ inline bool remap_pad_slot_logic(
     }
 
     if (splitscreen_active) {
-        if (query_slot == 0) {
+        if (query_slot == 0 && p1_pad < 4) {
             out_physical_pad = p1_pad;
             return true;
         }
         return false;
     }
 
-    out_physical_pad = query_slot;
-    return true;
+    if (query_slot < 4) {
+        out_physical_pad = query_slot;
+        return true;
+    }
+    return false;
 }
+
+struct RawGamepadSample {
+    bool connected{false};
+    std::uint32_t packet{0};
+    std::uint16_t buttons{0};
+    std::uint8_t left_trigger{0};
+    std::uint8_t right_trigger{0};
+    std::int16_t thumb_lx{0};
+    std::int16_t thumb_ly{0};
+    std::int16_t thumb_rx{0};
+    std::int16_t thumb_ry{0};
+};
+
+// Filters ghost/mirrored controller states where a higher XInput slot reports the exact same
+// non-zero packet and active non-neutral analog/button state as an earlier connected slot.
+inline void deduplicate_xinput_samples(std::array<RawGamepadSample, 4>& samples) noexcept {
+    for (std::size_t k = 1; k < 4; ++k) {
+        if (!samples[k].connected || samples[k].packet == 0) continue;
+        const bool has_active_input =
+            samples[k].buttons != 0 ||
+            samples[k].left_trigger > 10 ||
+            samples[k].right_trigger > 10 ||
+            std::abs(int{samples[k].thumb_lx}) > 4000 ||
+            std::abs(int{samples[k].thumb_ly}) > 4000 ||
+            std::abs(int{samples[k].thumb_rx}) > 4000 ||
+            std::abs(int{samples[k].thumb_ry}) > 4000;
+        if (!has_active_input) continue;
+
+        for (std::size_t j = 0; j < k; ++j) {
+            if (!samples[j].connected) continue;
+            if (samples[j].packet == samples[k].packet &&
+                samples[j].buttons == samples[k].buttons &&
+                samples[j].left_trigger == samples[k].left_trigger &&
+                samples[j].right_trigger == samples[k].right_trigger &&
+                samples[j].thumb_lx == samples[k].thumb_lx &&
+                samples[j].thumb_ly == samples[k].thumb_ly &&
+                samples[j].thumb_rx == samples[k].thumb_rx &&
+                samples[j].thumb_ry == samples[k].thumb_ry)
+            {
+                samples[k].connected = false;
+                break;
+            }
+        }
+    }
+}
+
+struct ControllerTransition {
+    enum class Type : std::uint8_t {
+        disconnected,
+        reconnected,
+        swapped,
+        assigned
+    };
+    Type type{Type::disconnected};
+    std::uint32_t player_slot{0};           // 0..3 (P1..P4)
+    std::uint32_t pad_slot{kUnassignedPad}; // 0..3 or kUnassignedPad
+    std::uint32_t other_player_slot{0};
+    std::uint32_t other_pad_slot{kUnassignedPad};
+};
+
+// Host-authoritative controller assignment and reconnection state machine.
+// Guarantees:
+// 1. No two active connected players ever share the same physical pad.
+// 2. When an active player's pad disconnects, that player transitions to kUnassignedPad (disconnected).
+// 3. When any physical pad connects (and is not already owned by a connected active player), it is
+//    assigned strictly to the lowest-numbered disconnected active player (P1 -> P2 -> P3 -> P4).
+// 4. Higher disconnected active players remain kUnassignedPad until another physical pad connects.
+class ControllerAssignmentManager {
+public:
+    ControllerAssignmentManager() noexcept = default;
+
+    const std::array<std::uint32_t, 4>& player_pads() const noexcept { return player_pads_; }
+    const std::array<bool, 4>& player_connected() const noexcept { return player_connected_; }
+
+    std::uint32_t get_player_pad(std::uint32_t player_slot) const noexcept {
+        if (player_slot >= 4) return kUnassignedPad;
+        return player_pads_[player_slot];
+    }
+
+    bool is_player_connected(std::uint32_t player_slot) const noexcept {
+        if (player_slot >= 4) return false;
+        return player_connected_[player_slot];
+    }
+
+    bool all_active_players_connected(const std::array<bool, 4>& active_players) const noexcept {
+        for (std::size_t p = 0; p < 4; ++p) {
+            if (active_players[p] && !player_connected_[p]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool is_pad_assigned_to_active_player(const std::array<bool, 4>& active_players, std::uint32_t pad) const noexcept {
+        if (pad >= 4) return false;
+        for (std::size_t p = 0; p < 4; ++p) {
+            if (active_players[p] && player_connected_[p] && player_pads_[p] == pad) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void on_guest_spawned(
+        std::uint32_t guest_slot,
+        std::uint32_t requested_pad,
+        const std::array<bool, 4>& active_players,
+        const std::array<bool, 4>& physical_connected) noexcept
+    {
+        if (guest_slot < 1 || guest_slot > 3) return;
+
+        bool can_use_requested = (requested_pad < 4) && physical_connected[requested_pad];
+        if (can_use_requested) {
+            for (std::size_t p = 0; p < 4; ++p) {
+                if (p != guest_slot && active_players[p] && player_connected_[p] && player_pads_[p] == requested_pad) {
+                    can_use_requested = false;
+                    break;
+                }
+            }
+        }
+
+        if (can_use_requested) {
+            player_pads_[guest_slot] = requested_pad;
+            player_connected_[guest_slot] = true;
+            normalize_inactive_players(active_players, physical_connected);
+        } else {
+            player_pads_[guest_slot] = kUnassignedPad;
+            player_connected_[guest_slot] = false;
+            update(active_players, physical_connected, nullptr);
+        }
+    }
+
+    bool set_player_pad_manual(
+        std::uint32_t player_slot,
+        std::uint32_t target_pad,
+        const std::array<bool, 4>& active_players,
+        const std::array<bool, 4>& physical_connected,
+        std::uint32_t* out_swapped_player = nullptr,
+        std::uint32_t* out_swapped_pad = nullptr) noexcept
+    {
+        if (player_slot >= 4 || target_pad >= 4) return false;
+        if (out_swapped_player) *out_swapped_player = kUnassignedPad;
+        if (out_swapped_pad) *out_swapped_pad = kUnassignedPad;
+
+        const std::uint32_t old_pad = player_pads_[player_slot];
+        if (old_pad == target_pad && player_connected_[player_slot] == physical_connected[target_pad]) {
+            return true;
+        }
+
+        for (std::uint32_t other = 0; other < 4; ++other) {
+            if (other == player_slot) continue;
+            if (player_pads_[other] == target_pad) {
+                player_pads_[other] = old_pad;
+                player_connected_[other] = (old_pad < 4) && physical_connected[old_pad];
+                if (out_swapped_player) *out_swapped_player = other;
+                if (out_swapped_pad) *out_swapped_pad = old_pad;
+                break;
+            }
+        }
+
+        player_pads_[player_slot] = target_pad;
+        player_connected_[player_slot] = physical_connected[target_pad];
+        normalize_inactive_players(active_players, physical_connected);
+        return true;
+    }
+
+    bool update(
+        const std::array<bool, 4>& active_players,
+        const std::array<bool, 4>& physical_connected,
+        std::vector<ControllerTransition>* out_transitions = nullptr) noexcept
+    {
+        const auto before_pads = player_pads_;
+        const auto before_conn = player_connected_;
+
+        // Step 1: Detect disconnections and enforce strict 1:1 pad ownership among active players
+        std::array<bool, 4> pad_claimed{false, false, false, false};
+        for (std::uint32_t p = 0; p < 4; ++p) {
+            if (!active_players[p]) continue;
+            const std::uint32_t pad = player_pads_[p];
+            if (pad < 4 && physical_connected[pad] && !pad_claimed[pad]) {
+                pad_claimed[pad] = true;
+                player_connected_[p] = true;
+            } else {
+                const bool was_connected = player_connected_[p];
+                player_pads_[p] = kUnassignedPad;
+                player_connected_[p] = false;
+                if (initialized_ && was_connected && out_transitions) {
+                    out_transitions->push_back({
+                        ControllerTransition::Type::disconnected,
+                        p,
+                        pad,
+                        0,
+                        kUnassignedPad
+                    });
+                }
+            }
+        }
+
+        // Step 2: Assign any unclaimed connected physical pad strictly to the lowest disconnected active player (P1 -> P2 -> P3 -> P4)
+        for (std::uint32_t pad = 0; pad < 4; ++pad) {
+            if (!physical_connected[pad] || pad_claimed[pad]) continue;
+
+            for (std::uint32_t p = 0; p < 4; ++p) {
+                if (active_players[p] && !player_connected_[p]) {
+                    player_pads_[p] = pad;
+                    player_connected_[p] = true;
+                    pad_claimed[pad] = true;
+                    if (out_transitions) {
+                        out_transitions->push_back({
+                            ControllerTransition::Type::reconnected,
+                            p,
+                            pad,
+                            0,
+                            kUnassignedPad
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Step 3: Ensure inactive players hold non-conflicting default pad slots for menu readiness
+        normalize_inactive_players(active_players, physical_connected);
+
+        initialized_ = true;
+        return (player_pads_ != before_pads) || (player_connected_ != before_conn);
+    }
+
+private:
+    void normalize_inactive_players(
+        const std::array<bool, 4>& active_players,
+        const std::array<bool, 4>& physical_connected) noexcept
+    {
+        std::array<bool, 4> used_pads{false, false, false, false};
+        for (std::uint32_t p = 0; p < 4; ++p) {
+            if (active_players[p] && player_pads_[p] < 4) {
+                used_pads[player_pads_[p]] = true;
+            }
+        }
+        for (std::uint32_t p = 0; p < 4; ++p) {
+            if (active_players[p]) continue;
+            const std::uint32_t cur = player_pads_[p];
+            if (cur < 4 && !used_pads[cur]) {
+                used_pads[cur] = true;
+                player_connected_[p] = physical_connected[cur];
+            } else {
+                std::uint32_t assigned = kUnassignedPad;
+                for (std::uint32_t cand = 0; cand < 4; ++cand) {
+                    if (!used_pads[cand]) {
+                        assigned = cand;
+                        used_pads[cand] = true;
+                        break;
+                    }
+                }
+                player_pads_[p] = assigned;
+                player_connected_[p] = (assigned < 4) && physical_connected[assigned];
+            }
+        }
+    }
+
+    std::array<std::uint32_t, 4> player_pads_{0, 1, 2, 3};
+    std::array<bool, 4> player_connected_{false, false, false, false};
+    bool initialized_{false};
+};
 
 // Monotonic clock helper in milliseconds
 inline std::uint64_t current_time_ms() noexcept {
@@ -360,7 +909,7 @@ struct PlayerMonitorAssignment {
 };
 
 // In multi-monitor mode, instances must not occupy the same monitor.
-// If monitor_count equals the number of players (2), rotate them upon selection.
+// In horizontal or vertical split mode, both players are forced onto the same monitor.
 inline PlayerMonitorAssignment resolve_player_monitors_on_change(
     std::uint32_t current_p1,
     std::uint32_t current_p2,
@@ -374,11 +923,7 @@ inline PlayerMonitorAssignment resolve_player_monitors_on_change(
     }
     const std::uint32_t clamped = std::min(selected_monitor, monitor_count - 1);
     if (layout != Layout::multi_monitor || monitor_count < 2) {
-        if (changing_player_slot == 0) {
-            return {clamped, current_p2};
-        } else {
-            return {current_p1, clamped};
-        }
+        return {clamped, clamped};
     }
 
     if (monitor_count == 2) {
@@ -408,15 +953,14 @@ inline PlayerMonitorAssignment ensure_distinct_monitors_for_layout(
     std::uint32_t p1,
     std::uint32_t p2,
     std::uint32_t monitor_count,
-    Layout layout) noexcept
+    Layout /*layout*/ = Layout::horizontal) noexcept
 {
-    if (layout == Layout::multi_monitor && monitor_count >= 2 && p1 == p2) {
-        if (monitor_count == 2) {
-            return {p1, 1 - p1};
-        }
-        return {p1, (p1 + 1) % monitor_count};
+    if (monitor_count == 0) {
+        return {0, 0};
     }
-    return {p1, p2};
+    const std::uint32_t clamped_p1 = std::min(p1, monitor_count - 1);
+    const std::uint32_t clamped_p2 = std::min(p2, monitor_count - 1);
+    return {clamped_p1, clamped_p2};
 }
 
 // Inter-process state block shared between Host and Guest (Slice 1.8 refinement, Decision 56)
@@ -431,19 +975,47 @@ struct SplitscreenIPCState {
     bool monitor_hdr[kMaxMonitors]{false, false, false, false};
     std::uint32_t host_monitor_index{0};
     std::uint32_t p1_monitor{0};
-    std::uint32_t p2_monitor{1};
+    std::uint32_t p2_monitor{0};
     bool show_fps{false};
     bool splitscreen_profile_active{false};
     Layout layout{Layout::horizontal};
     bool preserve_aspect_ratio{true};
     AudioMode audio_mode{AudioMode::full_both};
     bool audio_inverted{false};
+    float master_volume{1.0f};
 
     // Multiplayer Session Sync (Phase 2, Decision 3)
     std::uint64_t host_steam_id{0};
     std::uint64_t host_secret{0};
     std::uint16_t host_port{25200};
     bool host_session_active{false};
+
+    // Customization / CAS Maximize (Phase 4, Slice 4.3, Decision 45)
+    bool p1_cas_maximized{false};
+    bool p2_cas_maximized{false};
+
+    // 3-4 Player Multi-Instance Expansion (Phase 6, Decisions 9, 74)
+    std::uint32_t player_count{2};
+    std::uint32_t p3_monitor{0};
+    std::uint32_t p4_monitor{0};
+    bool p3_cas_maximized{false};
+    bool p4_cas_maximized{false};
+    bool active_slots[4]{true, false, false, false}; // slot 0=P1, 1=P2, 2=P3, 3=P4
+    Layout monitor_layouts[kMaxMonitors]{Layout::horizontal, Layout::horizontal, Layout::horizontal, Layout::horizontal};
+
+    // Host-Authoritative Controller State & XInput Synchronization
+    bool xinput_authoritative{false};
+    std::uint32_t player_pads[4]{0, 1, 2, 3}; // 0..3 or kUnassignedPad (0xFF)
+    bool player_pad_connected[4]{false, false, false, false};
+    bool physical_pad_connected[4]{false, false, false, false};
+    RawGamepadSample physical_pad_states[4]{};
+    std::uint32_t guest_vibration_seq[4]{0, 0, 0, 0};
+    std::uint16_t guest_vibration_left[4]{0, 0, 0, 0};
+    std::uint16_t guest_vibration_right[4]{0, 0, 0, 0};
+
+    // Environmental Music Grab Synchronization (Phase 6, Slice 6.5)
+    std::uint32_t grab_playlist_id{0};
+    std::uint32_t grab_sequence{0};
 };
 
 struct LateralOffset {
@@ -481,15 +1053,27 @@ inline std::optional<ParsedDirectAddress> parse_direct_address(std::string_view 
         ip_str = text.substr(0, colon);
         const auto port_str = text.substr(colon + 1);
         unsigned parsed_port = 0;
-        if (std::from_chars(port_str.data(), port_str.data() + port_str.size(), parsed_port).ec != std::errc{} ||
+        const auto port_res = std::from_chars(port_str.data(), port_str.data() + port_str.size(), parsed_port);
+        if (port_res.ec != std::errc{} || port_res.ptr != port_str.data() + port_str.size() ||
             parsed_port < 1 || parsed_port > 65535) {
             return std::nullopt;
         }
         port = static_cast<std::uint16_t>(parsed_port);
     }
 
+    auto is_localhost = [](std::string_view host) noexcept {
+        constexpr std::string_view target = "localhost";
+        if (host.size() != target.size()) return false;
+        for (std::size_t i = 0; i < target.size(); ++i) {
+            const char c = host[i];
+            const char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+            if (lower != target[i]) return false;
+        }
+        return true;
+    };
+
     std::uint32_t ip = 0;
-    if (ip_str == "127.0.0.1" || ip_str == "localhost") {
+    if (ip_str == "127.0.0.1" || is_localhost(ip_str)) {
         ip = 0x7F000001;
         return ParsedDirectAddress{ip, port};
     }
@@ -501,13 +1085,17 @@ inline std::optional<ParsedDirectAddress> parse_direct_address(std::string_view 
         const auto dot = remaining.find('.');
         const auto part = (dot == std::string_view::npos) ? remaining : remaining.substr(0, dot);
         unsigned val = 0;
-        if (std::from_chars(part.data(), part.data() + part.size(), val).ec != std::errc{} || val > 255) {
+        const auto oct_res = std::from_chars(part.data(), part.data() + part.size(), val);
+        if (oct_res.ec != std::errc{} || oct_res.ptr != part.data() + part.size() || val > 255) {
             return std::nullopt;
         }
         octets[octet_idx++] = val;
         if (dot == std::string_view::npos) {
             remaining = {};
             break;
+        }
+        if (octet_idx == 4) {
+            return std::nullopt;
         }
         remaining.remove_prefix(dot + 1);
     }
@@ -524,6 +1112,119 @@ inline bool parse_direct_address(std::string_view text, std::uint32_t& out_ip, s
     out_ip = parsed->ip;
     out_port = parsed->port;
     return true;
+}
+
+inline constexpr std::uint16_t kLoopbackPort = 25200;
+inline constexpr std::string_view kExternalSessionBlockedMessage =
+    "[Error] Cannot host or join external sessions while splitscreen is active. Despawn guests first.";
+
+// True when `argument` targets local splitscreen loopback (127.0.0.1 or localhost, optionally :25200).
+inline bool is_loopback_address(std::string_view argument) noexcept {
+    const auto parsed = parse_direct_address(argument);
+    return parsed.has_value() && parsed->ip == 0x7F000001u &&
+           (parsed->port == 0 || parsed->port == kLoopbackPort);
+}
+
+// True when `host` arguments target the local loopback port (25200 [capacity]) rather than a Steam lobby.
+inline bool is_loopback_host_argument(std::string_view argument) noexcept {
+    while (!argument.empty() && (argument.front() == ' ' || argument.front() == '\t')) argument.remove_prefix(1);
+    while (!argument.empty() && (argument.back() == ' ' || argument.back() == '\t')) argument.remove_suffix(1);
+    if (argument.empty()) return false;
+    unsigned port = 0;
+    const auto [ptr, ec] = std::from_chars(argument.data(), argument.data() + argument.size(), port);
+    if (ec != std::errc{} || port != kLoopbackPort) return false;
+    std::string_view rest(ptr, static_cast<std::size_t>(argument.data() + argument.size() - ptr));
+    if (rest.empty()) return true;
+    if (rest.front() != ' ' && rest.front() != '\t') return false;
+    while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) rest.remove_prefix(1);
+    if (rest.empty()) return true;
+    unsigned capacity = 0;
+    const auto [cap_ptr, cap_ec] = std::from_chars(rest.data(), rest.data() + rest.size(), capacity);
+    return cap_ec == std::errc{} && cap_ptr == rest.data() + rest.size() && capacity >= 2 && capacity <= 32;
+}
+
+// Session isolation guard (Decisions 22, 89 - Slice 7.1):
+// While 1+ splitscreen guests are active (or running as a guest), only local loopback host/join actions are allowed.
+inline bool is_session_command_allowed(
+    std::string_view action,
+    std::string_view argument,
+    std::uint32_t active_guests,
+    bool is_guest = false) noexcept
+{
+    if (active_guests == 0 && !is_guest) return true;
+    if (action == "host") return !is_guest && is_loopback_host_argument(argument);
+    if (action == "join") return is_loopback_address(argument);
+    if (action == "host-config" || action == "rejoin" ||
+        action == "join-lobby" || action == "join-friend-lobby") {
+        return false;
+    }
+    return true;
+}
+
+inline constexpr std::string_view kOnlineBlocksSplitscreenToast =
+    "Cannot start splitscreen while connected online. Disconnect to start couch co-op.";
+inline constexpr std::string_view kMultiplayerDisabledBySplitscreenTooltip =
+    "Disabled while splitscreen is active. Despawn guests to play online.";
+inline constexpr std::string_view kSteamInviteBlockedToast =
+    "Cannot join online lobby while splitscreen is active.";
+
+// Online-to-splitscreen launch guard (Decision 89 - Slice 7.2):
+// True when P1 is connected to, hosting, or joining an external (non-loopback) multiplayer session.
+// P1's own splitscreen loopback host session is only valid while 1+ guests are active/spawning
+// (active_guests > 0) and loopback_host_active is true and !mp_lobby_joining.
+inline bool is_online_multiplayer_blocking_splitscreen(
+    bool mp_active,
+    bool mp_lobby_joining,
+    bool loopback_host_active,
+    std::uint32_t active_guests,
+    bool is_guest = false) noexcept
+{
+    if (is_guest) return true;
+    if (mp_lobby_joining) return true;
+    if (!mp_active) return false;
+    if (loopback_host_active && active_guests > 0) return false;
+    return true;
+}
+
+// Multiplayer UI lock state (Decisions 22, 89 - Slice 7.3):
+struct MultiplayerUiLockState {
+    bool tabs_browsable{true};
+    bool actions_disabled{false};
+    std::string_view disabled_reason{};
+};
+
+inline MultiplayerUiLockState compute_multiplayer_ui_lock_state(
+    std::uint32_t active_guests,
+    bool is_guest = false) noexcept
+{
+    const bool locked = (active_guests > 0) || is_guest;
+    return {
+        true,
+        locked,
+        locked ? kMultiplayerDisabledBySplitscreenTooltip : std::string_view{}
+    };
+}
+
+// Presence suppression & incoming invite guard (Decisions 22, 89 - Slice 7.4):
+inline bool should_suppress_online_presence(std::uint32_t active_guests, bool is_guest = false) noexcept {
+    return (active_guests > 0) || is_guest;
+}
+
+inline bool should_allow_incoming_online_invite(std::uint32_t active_guests, bool is_guest = false) noexcept {
+    return (active_guests == 0) && !is_guest;
+}
+
+// Loopback teardown check on guest dropout (Decision 89 - Slice 7.5):
+inline bool should_teardown_loopback_session_on_dropout(
+    std::uint32_t previous_active_guests,
+    std::uint32_t current_active_guests,
+    bool any_guest_spawning,
+    bool loopback_host_active,
+    bool is_guest = false) noexcept
+{
+    if (is_guest) return false;
+    if (current_active_guests > 0 || any_guest_spawning) return false;
+    return previous_active_guests > 0 || loopback_host_active;
 }
 
 // Two-step controller join state machine (Slice 1.7, Decision 55)
@@ -557,6 +1258,8 @@ public:
 
     JoinPromptState state() const noexcept { return state_; }
     std::uint32_t armed_slot() const noexcept { return armed_slot_; }
+    std::uint32_t target_guest_slot() const noexcept { return target_guest_slot_; }
+    void set_target_guest_slot(std::uint32_t slot) noexcept { target_guest_slot_ = slot; }
     std::uint64_t arm_time_ms() const noexcept { return arm_time_ms_; }
     bool is_armed() const noexcept { return state_ == JoinPromptState::armed; }
     bool is_spawning() const noexcept { return state_ == JoinPromptState::spawning; }
@@ -564,6 +1267,7 @@ public:
     void reset() noexcept {
         state_ = JoinPromptState::idle;
         armed_slot_ = 0;
+        target_guest_slot_ = 1;
         arm_time_ms_ = 0;
         for (auto& down : slot_start_down_) {
             down = false;
@@ -586,12 +1290,14 @@ public:
     // wButtons: XInput wButtons bitmask
     // now_ms: current monotonic time in milliseconds
     // guard_passed: true if safety guards allow splitscreen (singleplayer freeskate)
+    // target_guest_slot: 1 for Player 2, 2 for Player 3, 3 for Player 4
     JoinPromptEvent update_slot(
         std::uint32_t slot,
         bool connected,
         std::uint16_t wButtons,
         std::uint64_t now_ms,
-        bool guard_passed) noexcept
+        bool guard_passed,
+        std::uint32_t target_guest_slot = 1) noexcept
     {
         if (slot >= 4) return JoinPromptEvent::none;
 
@@ -628,6 +1334,10 @@ public:
 
                 // A second START press (transition from released to pressed)
                 if (start_down && !prev_down) {
+                    if (!guard_passed) {
+                        reset();
+                        return JoinPromptEvent::blocked_by_guard;
+                    }
                     state_ = JoinPromptState::spawning;
                     return JoinPromptEvent::confirmed;
                 }
@@ -652,6 +1362,7 @@ public:
             }
             state_ = JoinPromptState::armed;
             armed_slot_ = slot;
+            target_guest_slot_ = (target_guest_slot >= 1 && target_guest_slot <= 3) ? target_guest_slot : 1;
             arm_time_ms_ = now_ms;
             return JoinPromptEvent::prompt_arm;
         }
@@ -662,6 +1373,7 @@ public:
 private:
     JoinPromptState state_{JoinPromptState::idle};
     std::uint32_t armed_slot_{0};
+    std::uint32_t target_guest_slot_{1};
     std::uint64_t arm_time_ms_{0};
     std::array<bool, 4> slot_start_down_{false, false, false, false};
 };
@@ -787,9 +1499,15 @@ inline const char* get_player_badge_number(bool is_guest, std::uint32_t slot = 0
     return "1";
 }
 
-inline const char* get_player_badge_color_hex(bool is_guest) noexcept {
-    // Decision 51 & 58: Player 1 = Cyan (#00d2ff), Player 2 = Orange (#ff9900)
-    return is_guest ? "#ff9900" : "#00d2ff";
+inline const char* get_player_badge_color_hex(bool is_guest, std::uint32_t slot = 1) noexcept {
+    // Decisions 51, 58, 79: Player 1 = Cyan (#00d2ff), Player 2 = Orange (#ff9900), Player 3 = Lime Green (#00ff66), Player 4 = Magenta (#ff00aa)
+    if (!is_guest || slot == 0) return "#00d2ff";
+    switch (slot) {
+        case 1: return "#ff9900";
+        case 2: return "#00ff66";
+        case 3: return "#ff00aa";
+        default: return "#ff9900";
+    }
 }
 
 // Decision 59: Pause menu tab filter for guest (only Map, Splitscreen, and Skater Customization)
@@ -873,14 +1591,17 @@ inline float parse_target_fps_value(std::string_view fps_str) noexcept {
 }
 
 // Two Frostbite instances each start a job worker per core and the workers spin, so on a shared
-// CPU the one that is not the foreground process (which Windows gives longer time slices) is
-// starved. Each instance gets its own half of the logical processors instead. Halves are split
-// by index, which keeps hyper-thread siblings together.
+// Frostbite job workers require sufficient parallel hardware threads to maintain 60 ticks/s.
+// On systems with fewer than 16 logical threads (e.g. 6-core Ryzen or 8-core CPUs), hard partitioning
+// affinity restricts each instance to 3 or 4 cores, choking Frostbite's worker thread pool and
+// causing game simulation tick drops (slow motion). On such systems, both instances share the full
+// CPU topology dynamically with Elevated Process Priority and disabled Power Throttling.
+// On 16+ logical processor systems (8 cores / 16 threads or more), disjoint halves are assigned.
 inline std::uintptr_t half_affinity_mask(std::uintptr_t system_mask, bool upper_half) noexcept {
     std::vector<unsigned> bits;
     for (unsigned i = 0; i < sizeof(std::uintptr_t) * 8; ++i)
         if (system_mask & (std::uintptr_t{1} << i)) bits.push_back(i);
-    if (bits.size() < 4) return 0;
+    if (bits.size() < 16) return 0;
     const std::size_t split = bits.size() / 2;
     std::uintptr_t mask = 0;
     for (std::size_t i = upper_half ? split : 0; i < (upper_half ? bits.size() : split); ++i)

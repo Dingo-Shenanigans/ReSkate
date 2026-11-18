@@ -1,6 +1,7 @@
 #include "splitscreen_internal.h"
 #include "splitscreen_service.h"
 #include "splitscreen_model.h"
+#include "Extension/Music/local_music_playback.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Game/Build/20260929/audio_core.h"
 
@@ -166,23 +167,160 @@ static bool apply_wasapi_channel_volumes(float left_volume, float right_volume, 
     return true;
 }
 
+bool query_wasapi_master_volume(float& out_volume) noexcept {
+    out_volume = 1.0f;
+    const HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool need_uninit = SUCCEEDED(hr_co);
+
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    HRESULT hr = CoCreateInstance(
+        __uuidof(MMDeviceEnumerator),
+        nullptr,
+        CLSCTX_ALL,
+        __uuidof(IMMDeviceEnumerator),
+        reinterpret_cast<void**>(&enumerator));
+    if (FAILED(hr) || !enumerator) {
+        if (need_uninit) CoUninitialize();
+        return false;
+    }
+
+    ComPtr<IMMDevice> device;
+    hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+    if (FAILED(hr) || !device) {
+        hr = enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device);
+    }
+    if (FAILED(hr) || !device) {
+        if (need_uninit) CoUninitialize();
+        return false;
+    }
+
+    ComPtr<IAudioSessionManager2> session_mgr;
+    hr = device->Activate(
+        __uuidof(IAudioSessionManager2),
+        CLSCTX_ALL,
+        nullptr,
+        reinterpret_cast<void**>(&session_mgr));
+    if (FAILED(hr) || !session_mgr) {
+        if (need_uninit) CoUninitialize();
+        return false;
+    }
+
+    ComPtr<IAudioSessionControl> default_ctrl;
+    if (SUCCEEDED(session_mgr->GetAudioSessionControl(nullptr, 0, &default_ctrl)) && default_ctrl) {
+        ComPtr<ISimpleAudioVolume> simple_vol;
+        if (SUCCEEDED(default_ctrl->QueryInterface(__uuidof(ISimpleAudioVolume), reinterpret_cast<void**>(&simple_vol))) && simple_vol) {
+            float vol = 1.0f;
+            if (SUCCEEDED(simple_vol->GetMasterVolume(&vol))) {
+                out_volume = vol;
+                if (need_uninit) CoUninitialize();
+                return true;
+            }
+        }
+    }
+
+    if (need_uninit) CoUninitialize();
+    return false;
+}
+
+bool apply_wasapi_master_volume(float volume) noexcept {
+    const HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool need_uninit = SUCCEEDED(hr_co);
+
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    HRESULT hr = CoCreateInstance(
+        __uuidof(MMDeviceEnumerator),
+        nullptr,
+        CLSCTX_ALL,
+        __uuidof(IMMDeviceEnumerator),
+        reinterpret_cast<void**>(&enumerator));
+    if (FAILED(hr) || !enumerator) {
+        if (need_uninit) CoUninitialize();
+        return false;
+    }
+
+    ComPtr<IMMDevice> device;
+    hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+    if (FAILED(hr) || !device) {
+        hr = enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device);
+    }
+    if (FAILED(hr) || !device) {
+        if (need_uninit) CoUninitialize();
+        return false;
+    }
+
+    ComPtr<IAudioSessionManager2> session_mgr;
+    hr = device->Activate(
+        __uuidof(IAudioSessionManager2),
+        CLSCTX_ALL,
+        nullptr,
+        reinterpret_cast<void**>(&session_mgr));
+    if (FAILED(hr) || !session_mgr) {
+        if (need_uninit) CoUninitialize();
+        return false;
+    }
+
+    ComPtr<IAudioSessionControl> default_ctrl;
+    if (SUCCEEDED(session_mgr->GetAudioSessionControl(nullptr, 0, &default_ctrl)) && default_ctrl) {
+        ComPtr<ISimpleAudioVolume> simple_vol;
+        if (SUCCEEDED(default_ctrl->QueryInterface(__uuidof(ISimpleAudioVolume), reinterpret_cast<void**>(&simple_vol))) && simple_vol) {
+            simple_vol->SetMasterVolume(volume, nullptr);
+        }
+    }
+
+    ComPtr<IAudioSessionEnumerator> session_enum;
+    if (SUCCEEDED(session_mgr->GetSessionEnumerator(&session_enum)) && session_enum) {
+        int session_count = 0;
+        if (SUCCEEDED(session_enum->GetCount(&session_count))) {
+            const DWORD my_pid = GetCurrentProcessId();
+            for (int i = 0; i < session_count; ++i) {
+                ComPtr<IAudioSessionControl> ctrl;
+                if (FAILED(session_enum->GetSession(i, &ctrl)) || !ctrl) continue;
+
+                ComPtr<IAudioSessionControl2> ctrl2;
+                if (FAILED(ctrl->QueryInterface(__uuidof(IAudioSessionControl2), reinterpret_cast<void**>(&ctrl2))) || !ctrl2) continue;
+
+                DWORD session_pid = 0;
+                if (SUCCEEDED(ctrl2->GetProcessId(&session_pid)) && session_pid == my_pid) {
+                    ComPtr<ISimpleAudioVolume> simple_vol;
+                    if (SUCCEEDED(ctrl->QueryInterface(__uuidof(ISimpleAudioVolume), reinterpret_cast<void**>(&simple_vol))) && simple_vol) {
+                        simple_vol->SetMasterVolume(volume, nullptr);
+                    }
+                }
+            }
+        }
+    }
+
+    if (need_uninit) CoUninitialize();
+    return true;
+}
+
 void update_audio_routing(ServiceContext& c, bool force) noexcept {
     const auto now_ms = current_time_ms();
     const bool ss_active = is_splitscreen_active_ctx(c);
 
     if (!ss_active) {
         // Splitscreen audio routing only applies while in an active splitscreen session.
-        // During singleplayer, restore default stereo mix (1.0, 1.0) if previously altered.
-        if (c.audio_initialized && (c.last_applied_left != 1.0f || c.last_applied_right != 1.0f)) {
+        // During singleplayer, restore default stereo mix (1.0, 1.0) and master volume if not yet initialized or altered.
+        if (!c.audio_initialized || c.last_applied_left != 1.0f || c.last_applied_right != 1.0f || c.last_applied_master_vol != 1.0f) {
             reset_audio_routing();
+            c.audio_initialized = true;
             c.last_applied_left = 1.0f;
             c.last_applied_right = 1.0f;
+            c.last_applied_master_vol = 1.0f;
             c.last_audio_apply_ms = now_ms;
         }
         return;
     }
 
-    const auto target_vols = compute_channel_volumes(c.audio_mode, c.is_guest, c.layout, c.audio_inverted);
+    const std::uint32_t my_player_index = c.is_guest ? c.guest_slot : 0;
+    const auto active_mask = active_players_mask(c);
+    const std::uint32_t active_count = static_cast<std::uint32_t>(total_active_players(c));
+    const auto target_vols = compute_channel_volumes(
+        c.audio_mode,
+        my_player_index,
+        active_mask,
+        c.layout,
+        c.audio_inverted);
 
     const bool vols_changed = (std::fabs(target_vols.left - c.last_applied_left) > 0.001f ||
                                std::fabs(target_vols.right - c.last_applied_right) > 0.001f);
@@ -204,14 +342,34 @@ void update_audio_routing(ServiceContext& c, bool force) noexcept {
 
         if (vols_changed || force) {
             logging::log(logging::Level::info, logging::Channel::runtime,
-                "[Splitscreen Audio] Applied {} Audio to '{}' (PID {}): Channel Matrix [L: {:.2f}, R: {:.2f}], Inverted={}, CenterMix={}",
-                audio_mode_name(c.audio_mode), device_name, GetCurrentProcessId(),
-                target_vols.left, target_vols.right,
-                c.audio_inverted ? "true" : "false",
-                is_center_mix_music_active() ? "Active" : "Disabled");
+                "[Splitscreen Audio] Applied {} Audio to '{}' (Player {}, PID {}): Channel Matrix [L: {:.2f}, R: {:.2f}] (Active Players: {}), Inverted={}",
+                audio_mode_name(c.audio_mode), device_name, my_player_index + 1, GetCurrentProcessId(),
+                target_vols.left, target_vols.right, active_count,
+                c.audio_inverted ? "true" : "false");
         } else {
-            log_verbose("[Splitscreen Audio] [Verbose] Routine sync to '{}': Matrix [L: {:.2f}, R: {:.2f}] across {} active session(s)",
-                device_name, target_vols.left, target_vols.right, sessions_count);
+            log_verbose("[Splitscreen Audio] [Verbose] Routine sync to '{}' (Player {}): Matrix [L: {:.2f}, R: {:.2f}] across {} active session(s)",
+                device_name, my_player_index + 1, target_vols.left, target_vols.right, sessions_count);
+        }
+    }
+
+    // Dynamic live master volume synchronization (Slice 3.6)
+    if (!c.is_guest) {
+        float host_vol = 1.0f;
+        if (query_wasapi_master_volume(host_vol)) {
+            if (c.ipc_state && std::fabs(c.ipc_state->master_volume - host_vol) > 0.01f) {
+                c.ipc_state->master_volume = host_vol;
+                ++c.ipc_state->sequence;
+            }
+        }
+    } else {
+        if (c.ipc_state) {
+            const float target_vol = c.ipc_state->master_volume;
+            if (std::fabs(c.last_applied_master_vol - target_vol) > 0.01f || force) {
+                if (apply_wasapi_master_volume(target_vol)) {
+                    c.last_applied_master_vol = target_vol;
+                    log_verbose("[Splitscreen Audio] Mirrored Host Master Volume: {:.2f}", target_vol);
+                }
+            }
         }
     }
 }
@@ -220,39 +378,34 @@ void reset_audio_routing() noexcept {
     std::string device_name;
     std::size_t sessions = 0;
     apply_wasapi_channel_volumes(1.0f, 1.0f, device_name, sessions);
+    apply_wasapi_master_volume(1.0f);
     auto& c = ctx();
     c.last_applied_left = 1.0f;
     c.last_applied_right = 1.0f;
+    c.last_applied_master_vol = 1.0f;
     c.last_audio_apply_ms = current_time_ms();
     logging::log(logging::Level::info, logging::Channel::runtime,
         "[Splitscreen Audio] Restored default stereo mix [L: 1.00, R: 1.00] on '{}'", device_name);
 }
 
-bool is_center_mix_music_active() noexcept {
-    return g_splitscreen_active.load(std::memory_order_relaxed) &&
-           (g_audio_mode.load(std::memory_order_relaxed) == AudioMode::spatial_pan);
+void on_environmental_music_grabbed(std::uint32_t playlist_id) noexcept {
+    auto& c = ctx();
+    if (!c.ipc_state) return;
+    InterlockedExchange(reinterpret_cast<volatile LONG*>(&c.ipc_state->grab_playlist_id), static_cast<LONG>(playlist_id));
+    InterlockedIncrement(reinterpret_cast<volatile LONG*>(&c.ipc_state->grab_sequence));
+    logging::log(logging::Level::info, logging::Channel::runtime,
+        "[Splitscreen Audio] Guest grabbed environmental music (Playlist ID: 0x{:X}), signaled Host via IPC", playlist_id);
 }
 
-void process_music_stream(void* buffer, std::uint32_t frames, std::uint32_t channels) noexcept {
-    if (!buffer || frames == 0 || channels < 2) return;
-    if (!is_center_mix_music_active()) return;
-
-    __try {
-        const auto buf_addr = reinterpret_cast<std::uintptr_t>(buffer);
-        const auto data = *reinterpret_cast<const std::uintptr_t*>(buf_addr + ac::buffer_data);
-        const bool together = *reinterpret_cast<const std::uint8_t*>(buf_addr + ac::buffer_together) != 0;
-        const auto stride = *reinterpret_cast<const std::uint16_t*>(buf_addr + ac::buffer_stride);
-        if (!data || (together && stride < frames)) return;
-
-        const auto channel = [&](std::uint32_t index) {
-            return together ? reinterpret_cast<float*>(data + std::size_t{stride} * index * 4) : *reinterpret_cast<float**>(data + std::size_t{index} * 8);
-        };
-        float* const left = channel(0);
-        float* const right = channel(1);
-        if (!left || !right) return;
-
-        downmix_stereo_to_mono(left, right, frames);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+void apply_music_grab_on_host(std::uint32_t playlist_id) noexcept {
+    const bool ok = profile_runtime::bind_music_playlist_on_host(playlist_id);
+    if (ok) {
+        logging::log(logging::Level::info, logging::Channel::runtime,
+            "[Splitscreen Audio] Host bound soundtrack player to grabbed Playlist ID: 0x{:X}", playlist_id);
+    } else {
+        logging::log(logging::Level::warning, logging::Channel::runtime,
+            "[Splitscreen Audio] Could not bind soundtrack player to Playlist ID: 0x{:X} on Host", playlist_id);
+    }
 }
 
 } // namespace detail
@@ -278,12 +431,12 @@ void set_audio_inverted(bool inverted) noexcept {
         "[Splitscreen Audio] Audio channel inversion set to {}", inverted ? "ON" : "OFF");
 }
 
-bool is_center_mix_music_active() noexcept {
-    return detail::is_center_mix_music_active();
+void on_environmental_music_grabbed(std::uint32_t playlist_id) noexcept {
+    detail::on_environmental_music_grabbed(playlist_id);
 }
 
-void process_music_stream(void* buffer, std::uint32_t frames, std::uint32_t channels) noexcept {
-    detail::process_music_stream(buffer, frames, channels);
+void apply_music_grab_on_host(std::uint32_t playlist_id) noexcept {
+    detail::apply_music_grab_on_host(playlist_id);
 }
 
 } // namespace dingosdk::splitscreen

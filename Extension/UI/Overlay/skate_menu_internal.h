@@ -57,6 +57,8 @@ inline void category_tabs(SkateMenu& menu, int& selected, std::initializer_list<
 //   primary_button         a card's main action: blue, full width
 void begin_card(SkateMenu& menu, const char* id, const char* title = nullptr, const char* subtitle = nullptr);
 void end_card();
+void set_single_column_cards(bool single) noexcept;
+bool is_single_column_cards() noexcept;
 // A card that folds: a click on its title row (or A on the controller) closes it down to that row and opens it again.
 // Returns whether the body is to be drawn; end_card() follows either way:
 //     if (fold_card(menu, "id", "TITLE")) { ... }

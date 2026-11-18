@@ -62,6 +62,7 @@ int main() {
               "offline mode leaves the Multiplayer tab out");
         check(missing_tabs({1, 2, 3, 4}, 8, false) == std::vector<unsigned>{0},
             "The Multiplayer page does not wait for the overlay's tool callbacks; the Mod Manager waits for Mod Options");
+        check(missing_tabs({1, 2, 3, 4}, 8, true, true, true).empty(), "Guest splitscreen instance omits all owned tabs");
         MultiplayerModel model;
         const BrowserOptions by_name{{}, false, Sort::name};
         model.local_id = 77; model.map = "Levels/San_Vansterdam";

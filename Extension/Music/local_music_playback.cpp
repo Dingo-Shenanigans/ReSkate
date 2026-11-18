@@ -1,6 +1,7 @@
 #include "local_music_playback.h"
 #include "Extension/Music/spotify_station.h"
 #include "Extension/Music/spotify_rows.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 
 #include "local_music_playback_policy.h"
 #include "Engine/Core/Hooks/hooks.h"
@@ -32,6 +33,7 @@ std::atomic<bool> shuffle_enabled{};
 std::atomic<bool> playback_available{};
 MusicSelectNext select_next{};
 MusicChannelPlaylistBind bind_channel_playlist{};
+std::atomic<std::uintptr_t> s_host_channel_pointer{};
 std::array<std::atomic<std::uint64_t>, 256> last_logged_channel_bindings{};
 // The channels the music player's own queues select for (apply_policy learns them: the game
 // supplies the numbers, they are not written down here). Only those are ever given Favorites
@@ -722,6 +724,25 @@ std::uintptr_t __fastcall music_channel_playlist_bind_hook(std::uintptr_t channe
             return bind_channel_playlist(channel_pointer, reinterpret_cast<std::uintptr_t>(&own));
         }
     }
+
+    if (have_binding && !splitscreen::is_guest()) {
+        s_host_channel_pointer.store(channel_pointer, std::memory_order_release);
+    }
+
+    if (splitscreen::is_splitscreen_active() && have_binding && playlist_id != 0) {
+        constexpr std::uintptr_t music_screen_return = addr::local_music::music_screen_return;
+        void* frames[16]{};
+        const auto count = CaptureStackBackTrace(0, 16, frames, nullptr);
+        const auto image = image_base.load(std::memory_order_acquire);
+        bool from_screen{};
+        for (unsigned i = 0; i < count; ++i) {
+            from_screen = from_screen || reinterpret_cast<std::uintptr_t>(frames[i]) == image + music_screen_return;
+        }
+        if (!from_screen && splitscreen::is_guest()) {
+            splitscreen::on_environmental_music_grabbed(playlist_id);
+        }
+    }
+
     const auto result = favorites_remapped ? bind_channel_playlist(channel_pointer, reinterpret_cast<std::uintptr_t>(&playlist_id))
         : bind_channel_playlist(channel_pointer, playlist_id_pointer);
     if (have_binding && channel < bound_playlist.size()) bound_playlist[channel].store(playlist_id, std::memory_order_relaxed);
@@ -763,5 +784,20 @@ bool music_shuffle_enabled() noexcept { return shuffle_enabled.load(std::memory_
 
 void set_music_shuffle_enabled(bool enabled) noexcept {
     shuffle_enabled.store(enabled, std::memory_order_release);
+}
+
+std::uintptr_t host_music_channel_pointer() noexcept {
+    return s_host_channel_pointer.load(std::memory_order_acquire);
+}
+
+bool bind_music_playlist_on_host(std::uint32_t playlist_id) noexcept {
+    const auto ch_ptr = s_host_channel_pointer.load(std::memory_order_acquire);
+    if (!ch_ptr || !bind_channel_playlist) return false;
+    __try {
+        bind_channel_playlist(ch_ptr, reinterpret_cast<std::uintptr_t>(&playlist_id));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 } // namespace dingosdk::profile_runtime

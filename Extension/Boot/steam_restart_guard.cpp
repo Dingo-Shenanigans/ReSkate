@@ -94,8 +94,6 @@ bool start_steam_restart_guard(std::string& error) noexcept {
         }
         if (!install_steam_restart_guard(steam, error)) return false;
 
-        // Splitscreen secondary/guest processes MUST always use offline steam mocks
-        // to prevent multi-instance pipe conflicts with the host process on Steam
         if (launcher::offline_mode()) {
             return offline_steam::install(steam, error);
         }

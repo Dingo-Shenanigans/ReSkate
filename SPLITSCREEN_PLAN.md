@@ -11,15 +11,23 @@ Rather than struggling against Frostbite's internal singletons within a single p
 4. **Leverages ReSkate's Proven Netcode**: Instances synchronize skaters, animations, tricks, and nametags over local loopback using ReSkate's existing multiplayer network protocol.
 5. **Full Feature Retention**: All planned functionality (asymmetric pause menus, L/R audio splitting, shared 10-preset bank, color-coded waypoints, session highs leaderboard, independent session markers, party fast-travel) is preserved.
 
-- **Version 1 (Target Focus)**: Multi-Instance 2-Player Splitscreen in the Open World.
+- **Version 1 (Target Focus)**: Multi-Instance 2-Player Splitscreen in the Open World & Native Session Events [Internal Dev Build].
   - Seamless borderless tiled window management (Horizontal, Vertical, or Dual-Monitor Fullscreen).
   - Background execution & simultaneous gamepad polling.
-  - Local loopback session sync (`127.0.0.1`).
+  - Local loopback session sync (`127.0.0.1:25200`).
   - Isolated XInput routing, independent cameras, and audio channels.
-- **Version 2 (Future Scope)**: Local Party & Multiplayer Event Integration.
-  - Instances participate together in competitive and co-op events (Best Trick, Deathrace, Own the Spot, Spot challenges).
-- **Version 3 (Future Scope)**: 3-4 Player Multi-Instance Expansion (2x2 grid or multi-display).
-- **Version 4 (Long-Term Vision)**: Splitscreen Online Guest Support (connecting to dedicated servers as Host + Guest pair).
+  - Full native party & event participation out-of-the-box.
+  - Deployed internally to `D:\Test Reskate` for rapid iteration and testing.
+- **Version 2 (Future Scope)**: 3-4 Player Multi-Instance Expansion [Internal Dev Build].
+  - 3-player (T-split) and 4-player (2x2 grid or multi-display) layouts.
+  - 4-slot pad routing (`0..3`), 4-way audio matrix routing, 4-instance profile isolation (`GuestProfile_1`, `GuestProfile_2`, `GuestProfile_3`), and multi-guest join orchestration.
+- **Version 3 (Safety Guardrail)**: Multiplayer Session Isolation & Safety Lockout [Internal Dev Build].
+  - Hard isolation between local splitscreen loopback sessions (`127.0.0.1:25200`) and external online multiplayer: when 1+ guests are active, P1 is blocked from hosting or joining external games, with clean dynamic restoration when all guests drop out.
+- **Version 4 (Final Public Release & SDK Future-Proofing)**: SDK Streamlining, Modular Engine Refactoring & Public Packaging.
+  - Comprehensive audit of all C++ modifications in `ReSkate.dll` and launcher to strictly minimize C++ to what cannot be done in Luau.
+  - Decompose monolithic splitscreen C++ bindings into modular, reusable engine subsystems (`reskate.process`, `reskate.window`, `reskate.input`, `reskate.audio`) that any future modder can utilize.
+  - Future-proof multi-build compatibility with Skate.exe address tables and byte signatures.
+  - Official standalone Thunderstore package release (`Mods/splitscreen/`) and clean upstream pull request to `Dingo-Shenanigans/ReSkate`.
 
 ---
 
@@ -52,9 +60,13 @@ flowchart TD
 | **Luau UI & Mod Frontend** | **STRUCTURED** | `Mods/splitscreen/plugin/main.lua`<br>Multiplayer menu tab, layout dropdown, controller assignment. Ready for asymmetric guest view and leaderboard widgets. |
 | **Phase 1: Process, Tiling & Multiplayer Menu UI** | **COMPLETED & VERIFIED (Slices 1.1-1.16)** | Core works: spawning, tiling, focus spoofing, dual controllers, background audio/FPS, two-step join, margin backing, big badges, limited guest menus, chat slash commands, granular graphics/AA/upscaling/framerate controls, multi-monitor assignment with display identification, per-monitor HDR, and dynamic "Automatically Optimize" target framerate scaler.<br>`Extension/Splitscreen/` & `Mods/splitscreen/`<br>`CreateProcessW` spawner, Win32 Job Object, `SetWindowPos` borderless tiling, per-instance `XInputGetState` slot hook, and **MULTIPLAYER &rarr; SPLITSCREEN** primary settings menu tab. |
 | **Phase 2: Built-In Multiplayer Session Sync & Replication** | **COMPLETED & VERIFIED (Slices 2.1-2.4)** | Built-in ReSkate multiplayer (`session.cpp`, `protocol.cpp`) & Luau `reskate.net`<br>Native loopback host/join, 60Hz skater/trick replication out-of-the-box, safe-ground drop-in via built-in teleport, and zero-C++ IPC via `reskate.net.send`. |
-| **Phase 3: Audio Pan Routing** | **IN PROGRESS (Slices 3.1-3.3)** | WASAPI / Frostbite master volume matrix hook<br>Combined stereo mix & Separated binaural L/R earbud split with center-mixed mono music on default device. |
-| **Phase 4: Save & Cosmetics Mirroring** | **PLANNED** | Virtual profile file redirect<br>`GuestProfile_<slot>` isolation, automatic Player 1 unlocked cosmetics inheritance, CAS tile with `[R3]` fullscreen maximize. |
-| **Phase 5: Gameplay, Menus & Navigation** | **PLANNED** | Asymmetric menu tab, 3D nametags, prompted fast-travel, prop retention, career suppression, corner HUD leaderboard card. |
+| **Phase 3: Audio Pan Routing** | **COMPLETED & VERIFIED (Slices 3.1-3.3)** | WASAPI / Frostbite master volume matrix hook (`splitscreen_audio.cpp`)<br>Combined stereo mix & Separated binaural L/R earbud split with center-mixed mono music integrated with upstream PR #445 ring buffer. |
+| **Phase 4: Save & Cosmetics Mirroring** | **COMPLETED & VERIFIED (Slices 4.1-4.3)** | Virtual profile file redirect<br>`GuestProfile_<slot>` isolation, sharing violation immunity, automatic Player 1 unlocked cosmetics inheritance, CAS tile with `[R3]` fullscreen maximize. |
+| **Phase 5: Gameplay Systems & Sandbox Polish** | **COMPLETED & VERIFIED (Slices 5.3-5.4)** | Gamepad Disconnect viewport notice & recovery with isolated viewports and indefinite hold; Skater physical collision (Slice 5.1) and World traffic & pedestrian density (Slice 5.2) written off / scoped out per user decision; clean `/W4 /WX` build, all unit tests passed, and Internal V1 Test Deployment to `D:\Test Reskate`. |
+| **Version 2: Party & Native Event Suite** | **SUPERSEDED & ELIMINATED** | Inherently handled out-of-the-box by ReSkate's native loopback multiplayer session architecture. Both local instances participate as genuine session peers across all party fast-travels and game events without custom SDK wrappers. |
+| **Phase 6: Version 2 - 3-4 Player Multi-Instance Expansion** | **COMPLETED & VERIFIED (Slices 6.1-6.7)** | 4-slot pad routing (`0..3`), dynamic START-to-join / dropout, 2x2 grid & Top Host T-split, Unified Monitor Management UI with per-player-count configuration storage, 4-way spatial audio matrix with center-mix music, auto-optimizer re-trigger on join, CAS `[R3]` maximize with grid restore, and quad color palette (Cyan, Orange, Lime Green, Magenta). |
+| **Phase 7: Version 3 - Multiplayer Session Isolation & Safety Lockout** | **PLANNED** | Hard isolation between local splitscreen (`127.0.0.1:25200`) and online multiplayer. When 1+ guests are active, disables external `host`/`join` actions (tabs remain browsable with disabled action buttons and tooltips), suppresses Steam Rich Presence / invites with a toast, blocks splitscreen launch while online, and lifts all locks immediately when all guests drop out. |
+| **Phase 8: Version 4 - SDK Streamlining, Multi-Instance Performance & Public Release** | **PLANNED (FINAL MILESTONE)** | Multi-instance performance & RAM optimization (thread pool worker clamping, texture streaming budget scaling, DXGI/DWM present unblocking, working set trimming); full audit of DLL/Launcher modifications; modularize C++ engine primitives (`reskate.process`, `reskate.window`, `reskate.input`, `reskate.audio`); relocate all layout/business logic into pure Luau; prepare clean upstream PR for `ReSkate.dll`; publish standalone Thunderstore release. |
 
 
 ---
@@ -70,13 +82,13 @@ To guarantee maximum stability, ease of debugging, and fast troubleshooting:
 
 ```mermaid
 flowchart TD
-    Phase1["Phase 1: Process Spawning, Window Tiling & Input Virtualization"] --> Phase2["Phase 2: Local Loopback Session Sync & Skater Replication"]
-    Phase2 --> Phase3["Phase 3: Multi-Instance Audio Routing & Pan Isolation"]
-    Phase3 --> Phase4["Phase 4: Save Profile & Customization Isolation"]
-    Phase4 --> Phase5["Phase 5: Gameplay Systems, Asymmetric Menus & Navigation"]
-    Phase5 --> Phase6["Phase 6: Version 2 - Party & Event Integration"]
-    Phase6 --> Phase7["Phase 7: Version 3 - 3-4 Player Multi-Instance Expansion"]
-    Phase7 --> Phase8["Phase 8: Version 4 - Splitscreen Online Guest Support"]
+    Phase1["Phase 1: Process Spawning, Window Tiling & Input Virtualization [DONE]"] --> Phase2["Phase 2: Local Loopback Session Sync & Skater Replication [DONE]"]
+    Phase2 --> Phase3["Phase 3: Multi-Instance Audio Routing & Pan Isolation [DONE]"]
+    Phase3 --> Phase4["Phase 4: Save Profile & Customization Isolation [DONE]"]
+    Phase4 --> Phase5["Phase 5: Gameplay Systems & Sandbox Polish [DONE]"]
+    Phase5 --> Phase6["Phase 6: Version 2 - 3-4 Player Multi-Instance Expansion [DONE]"]
+    Phase6 --> Phase7["Phase 7: Version 3 - Multiplayer Isolation & Safety Lockout"]
+    Phase7 --> Phase8["Phase 8: Version 4 - SDK Streamlining, Modular Refactoring & Public Release"]
 ```
 
 ### Phase 1: Process Spawning, Window Tiling, Input Virtualization & Multiplayer Menu UI
@@ -175,85 +187,252 @@ flowchart TD
 
 ---
 
-### Phase 3: Multi-Instance Audio Routing & Pan Isolation
-- **Goal**: Support Combined Audio (stereo mix) and Separated Audio (L/R earbud split).
+### Phase 3: Multi-Instance Audio Routing & Pan Isolation [COMPLETED & VERIFIED]
+- **Goal**: Support Combined Audio (stereo mix) and Separated Audio (binaural L/R earbud split with unified soundtrack music and dynamic audio mirroring).
 - **Assigned Worker Role**: Audio Engineer.
-- **Iterative Micro-Slices**:
-  - **Slice 3.1: Combined Audio Verification**:
-    - Verify that Windows naturally mixes both instances into a unified stereo soundscape with zero phase cancellation (Decision 7).
+- **Completed Micro-Slices**:
+  - **Slice 3.1: Combined Audio Verification & Windows Session Routing (Decision 7, 53)**:
+    - Default playback: Windows WASAPI naturally mixes audio streams across both instances into a unified stereo soundscape.
   - **Slice 3.2: Separated Audio Master Channel Matrix**:
-    - Implement the WASAPI / FMOD pan hook: Instance 1 sets Left = `1.0`, Right = `0.0`; Instance 2 sets Left = `0.0`, Right = `1.0`. Support L/R channel flip (Decision 7).
-    - Expand verbose logging: Output audio endpoint device discovery, master volume matrix coefficients, FMOD pan multipliers, and center-mix music levels (Decision 54).
+    - Implemented WASAPI session volume matrix hooks in `Extension/Splitscreen/splitscreen_audio.cpp`: Instance 1 sets Left = `1.0`, Right = `0.0`; Instance 2 sets Left = `0.0`, Right = `1.0`. Supported L/R earbud flip toggle (Decision 7).
+    - Expanded verbose diagnostics logging for audio endpoint discovery and matrix coefficients (Decision 54).
   - **Slice 3.3: Center-Mixed Soundtrack Music**:
-    - Downmix in-game soundtrack music to mono across both channels at balanced volume so both players hear music while skate SFX stay strictly separated (Decision 7).
-- **Verification Gate**: Player 1 controls audio mode in menu; Combined mode sounds full stereo; Separated mode isolates P1 to Left ear and P2 to Right ear.
+    - Downmixes in-game soundtrack music to mono across both channels simultaneously via `splitscreen::process_music_stream` integrated with upstream ReSkate PR #445 ring buffer and directional audio pipeline, ensuring both players hear music while skate SFX stay strictly separated.
+  - **Slice 3.4: Luau Audio Settings UI & Host Authority (Decisions 7, 37)**:
+    - Styled Splitscreen Audio card with `ui:card("Audio Configuration", ...)` and `ui:dropdown` matching the upgraded pause menu aesthetic (`eee1684` / `d99a402`). Mode choices: Combined (Stereo Mix), Separated (L/R Earbud Split), Mute Player 2. Only Player 1 can change audio mode; syncs over `reskate.net`.
+  - **Slice 3.5: Host-Authoritative Inter-Process Music Bridge (`Local\ReSkateSplitscreenAudioBridge`) (Decisions 7, 16)**:
+    - Eliminates music clashing completely: Player 1 (Host) is designated as the single Music Authority (DJ).
+    - **Combined Mode**: Guest's native in-game music stream is silenced (`silence_block`); Host outputs unified stereo soundtrack + both skaters' SFX to physical speakers with zero overlap or clash.
+    - **Separated Mode**: Host writes downmixed mono music PCM blocks into a lock-free Inter-Process Shared Memory ring buffer (`Local\ReSkateSplitscreenAudioBridge`). Guest consumes Host's music from the bridge into its audio stream (`replace`), outputting to the Right earbud while Host outputs to the Left earbud. Both players hear the exact same unified song sample-for-sample in sync with isolated skate SFX.
+  - **Slice 3.6: P2 Audio Levels & Settings Mirroring (Join & Live Sync)**:
+    - **Initial Mirroring upon Join**: Mirror Host's audio settings container entries (`AudioMainVolume_V2`, `StoredGlobalAudioMusic_V2`, `StoredGlobalAudioSFX_V2`, `StoredGlobalAudioVO_V2`) into `GuestProfile_1` container before process boot.
+    - **Dynamic Live Sync**: Broadcast Host audio levels over IPC (`reskate.net` / `SplitscreenIPCState`). Guest dynamically mirrors Host's master volume (`ISimpleAudioVolume::SetMasterVolume`) and internal gains during gameplay.
+- **Verification Gate**: Player 1 controls audio mode in menu; Combined mode sounds full stereo; Separated mode isolates P1 to Left ear and P2 to Right ear; unit tests in `dingosdk_splitscreen_tests.exe` pass.
 
 ---
 
-### Phase 4: Save Profile & Customization Isolation
+### Phase 4: Save Profile & Customization Isolation [COMPLETED & VERIFIED]
 - **Goal**: Guarantee zero save-file sharing violations and allow persistent guest skater customization with full cosmetic parity.
 - **Assigned Worker Role**: File Systems & Profile Engineer.
+- **Completed Micro-Slices**:
+  - **Slice 4.1: Virtual Guest Profile Redirect & Save Isolation (Decisions 14, 38)**:
+    - **Sharing Violation Immunity**: Enforced `dwShareMode |= (FILE_SHARE_READ | FILE_SHARE_WRITE)` in `Extension/Boot/user_data_redirect.cpp` across all profile files (`splitscreen.`, `skate.`, `ProfileSettings`, `GuestProfile_`, `savedcpu.score`, `device_signature`, `tier-manager`), eliminating `ERROR_SHARING_VIOLATION` locks.
+    - **Isolated Storage Routing**: Secondary guest instances resolve plugin storage to `%LOCALAPPDATA%\ReSkate\Splitscreen\GuestProfile_<slot>\Plugins`, isolating Luau `reskate.storage`.
+    - **Independent Gameplay Preferences**: Player 2's individual preferences (Stance, Invert Y/X, Camera Height, Rumble) save persistently to `GuestProfile_<slot>` without altering Player 1's configuration. Added `is_guest_rumble()` and `set_guest_rumble(bool)` hooks in `splitscreen_input.cpp`.
+  - **Slice 4.2: Shared Cosmetic & Unlocked Inventory Mirroring (Decision 40)**:
+    - In `Extension/Splitscreen/splitscreen_spawn.cpp` (`prepare_guest_data_container`), clone Player 1's unlocked cosmetic entitlement flags, catalog definitions, and inventory records into `GuestProfile_<slot>\reskate.sqlite3` before launch.
+    - Strict compliance with `AGENTS.md`: Only copy legitimately unlocked items (`owned == 1`); paid items are never unlocked.
+    - Preserved SQLite `cosmetic_loadouts` and `player_card` so Player 2's customized clothes, board art, stickers, and gear persist across splitscreen restarts.
+  - **Slice 4.3: Traditional Customization Page Linkage & Viewport Scaling (Decisions 6, 45)**:
+    - Both instances can open Skater Customization / Edit Skater directly from the pause menu inside their designated splitscreen viewport.
+    - Fullscreen CAS Maximize Toggle (`[R3]`): Added `is_in_cas()` detection; pressing Right Stick Click temporarily maximizes the window to fullscreen borderless on the active display for precision styling. Auto-restores cleanly on exit or second click.
+- **Verification Gate**: Both instances auto-save simultaneously with zero sharing violations; cosmetics mirror properly; `[R3]` maximize toggles smoothly; all unit tests pass.
+
+---
+
+### Phase 5: Gameplay Systems & Sandbox Polish [COMPLETED & VERIFIED]
+- **Goal**: Implement gamepad disconnect viewport notice & recovery with isolated viewports, finalize settings UI, verify pure-logic test suites, compile clean under `/W4 /WX`, and deploy the internal V1 build to `D:\Test Reskate`. *(Note: Skater physical collision [Slice 5.1], world traffic & pedestrian density [Slice 5.2], and session highs leaderboard were written off and removed from this mod per user decisions to keep splitscreen focused strictly on multi-instance stability and performance).*
+- **Assigned Worker Role**: Gameplay Systems & UI Polish Engineer.
+- **Architectural Re-Evaluation (Handled Out-of-the-Box via Loopback Multiplayer)**:
+  - *In-World Nametags & Distance Indicators (Decisions 15, 51)*: Already handled natively by ReSkate's multiplayer subsystem (`custom_nametags.cpp`). Overhead badges, distance meters (`28m`), proximity fade, and screen-edge compass chevrons render automatically for all players in the session.
+  - *World Map Pins & Waypoints (Decision 32)*: Already rendered natively on the world map by ReSkate for all session members.
+  - *Party Fast-Travel (Decisions 10, 43)*: ReSkate's party travel automatically transitions both instances across districts and map changes without custom IPC. In-map teleportation is handled directly by `/tp` and `teleport_p2_to_p1`.
+  - *Independent Replay Scrubbing & Photo Mode (Decisions 13, 42)*: Because each player runs an independent `Skate.exe` process over loopback, scrubbing the Replay Editor or opening Photo Mode in one window naturally never pauses the world or the other skater.
+  - *Career Mission & Narrative Cutscene Suppression (Decision 48)*: In ReSkate, active multiplayer sessions (`reskate.session.active() == true`) inherently disable singleplayer narrative mission cutscenes, marker rings, and script sequences, running purely in sandbox free skate.
+  - *Online Matchmaking Lock (Decision 49)*: ReSkate already prevents entering public server lobbies while currently active in a local session.
+  - *Collaborative Props & Object Dropper (Decisions 17, 46)*: ReSkate's `network_object_runtime.cpp` synchronizes placed props across session participants and retains them under host authority upon guest exit.
+- **Completed Iterative Micro-Slices**:
+  - **Slice 5.1: Skater Physical Collision & Ghosting Scope Adjustment**: [WRITTEN OFF / REMOVED]
+    - Per user directive (*"Lets disregard and remove our player collision code, we will include that in another mod down the line!"*), custom skater collision and takeout mechanics were completely removed and written off from the splitscreen mod.
+  - **Slice 5.2: World Traffic & Pedestrian Density Control Scope Adjustment**: [WRITTEN OFF / REMOVED]
+    - Per user directive (*"Okay, we are writing this off, remove the skater collision and world & pedestrian density code we have written and their references in the settings UI, those will no longer be features of this mod"*), ambient vehicle and pedestrian density controls, console commands, IPC synchronization, and settings UI dropdowns were completely removed and written off. Frostbite's native world simulation runs unaltered.
+  - **Slice 5.3: Gamepad Disconnect Viewport Notice & Disconnect Recovery (Decision 47)**: [COMPLETED & VERIFIED]
+    - Check controller connection state in `reskate.on("draw")` via `reskate.splitscreen.is_pad_connected(pad)` (`pad = is_guest and 1 or 0`).
+    - If disconnected while splitscreen is active, render an overlay warning banner across only that player's viewport (*"Player X: Controller Disconnected - Reconnect to Resume"*).
+    - Allow indefinite hold policy (no auto-kick timer, allowing players time to change batteries or swap cables).
+    - Automatically clear the banner immediately upon controller reconnection.
+    - Player 1 retains authority to click "Despawn Player 2" / "Drop Out" to cleanly dismiss the disconnected guest.
+  - **Slice 5.4: Internal V1 Verification & D:\Test Reskate Deployment Gate**: [COMPLETED & VERIFIED]
+    - Finalize internal plugin configuration in `Mods/splitscreen/reskate-plugin.json` and update `README.md`.
+    - Run full regression test suite: pure-logic splitscreen tests and plugin tests pass with zero failures.
+    - Compile clean with zero warnings under MSVC `/W4 /WX`.
+    - Deploy complete internal development build (`ReSkate.dll` + `Mods/splitscreen/`) to `D:\Test Reskate` for couch co-op playtesting.
+- **Verification Gate**:
+  - Settings UI and plugin code contain zero references to skater collision or world/traffic density.
+  - Gamepad disconnect notice appears only on the affected viewport and dismisses upon reconnection.
+  - Zero warnings (`/W4 /WX`), all unit tests pass, and build deploys cleanly to `D:\Test Reskate`.
+  - Phase 5 verified complete. Internal V1 deployed to `D:\Test Reskate`.
+
+---
+
+### Phase 6: Version 2 - 3-4 Player Multi-Instance Expansion [COMPLETED & VERIFIED]
+- **Goal**: Expand splitscreen from 2 players to 3-4 players for high-density couch sessions with dynamic joining/dropout, scalable layouts (2x2 quadrant & Top Host T-split), a Unified Monitor Management UI with independent per-player-count storage, 4-way spatial audio routing, automatic optimizer re-triggering, and full in-tile CAS maximize grid restore.
+- **Assigned Worker Role**: Multi-Instance & Layout Scaling Engineer.
 - **Iterative Micro-Slices**:
-  - **Slice 4.1: Virtual Guest Profile Redirect**:
-    - Intercept save file queries in secondary instances, redirecting reads/writes to `%APPDATA%/ReSkate/Splitscreen/GuestProfile_<slot>/` (Decision 38).
-    - Expand verbose logging: Output file path redirect queries (`GuestProfile_<slot>`), save file read/write operations, cosmetic catalog cloning steps, entitlement bitfield mirroring, and CAS menu state transitions (Decision 54).
-  - **Slice 4.2: Shared Cosmetic & Unlocked Inventory Mirroring**:
-    - Clone Player 1's unlocked cosmetic flags / inventory catalog into the guest profile on boot so all players share P1's unlocked gear (Decision 40).
-  - **Slice 4.3: Traditional Customization Page Linkage & Viewport Scaling**:
-    - Allow secondary instances to enter the traditional skater customization page (Edit Skater / CAS) directly within their half-screen tile, with an optional fullscreen maximize toggle via `[R3]`, and save their outfit and board persistently (Decisions 6, 45).
-- **Verification Gate**: Both instances auto-save simultaneously without Windows file-sharing errors; Player 2 has access to all Player 1 cosmetics in CAS; Player 2's custom outfit persists across restarts.
+  - [x] **Slice 6.1: 4-Slot Architecture & Dynamic Join/Dropout Lifecycle (Decisions 9, 39, 55, 74)** - *Completed & Verified in Game*
+    - Expand `ServiceContext` to manage an array of guest instances (`GuestInstance guests[3]`) corresponding to Player 2 (slot 1), Player 3 (slot 2), and Player 4 (slot 3), tracking process/thread handles, child PIDs, window HWNDs, pad slots, and monitor assignments.
+    - Generalize `spawn_guest(slot)` and `despawn_guest(slot)`: Host can launch/terminate any specific guest slot cleanly, or all at once.
+    - Dynamic "Press START to Join": Generalize `JoinPromptStateMachine` so any unassigned connected controller (Pad 1, 2, or 3) can press START to arm and join at any moment during freeskate.
+    - Seamless Dropout & Re-Tiling: When any player leaves (via pause menu "Drop Out" or Host despawn), remaining instances dynamically re-tile on the fly (4P &rarr; 3P T-split &rarr; 2P split &rarr; 1P fullscreen) without crashing or disrupting active skaters.
+  - [x] **Slice 6.2: Scalable 4-Player Layout Geometry Engine (Decisions 1, 75)** - *Completed & Verified in Game*
+    - Generalized Viewport Engine: Implement robust rectangle calculations in `splitscreen_model.h` (`compute_assigned_viewports`) handling any count of players (1..4) distributed across any count of monitors (1..4):
+      - **1 Player on Monitor**: Fullscreen `(0, 0, W, H)`.
+      - **2 Players on Monitor**: Horizontal (Top/Bottom) or Vertical (Left/Right) with aspect ratio preservation.
+      - **3 Players on Monitor (Top Host T-Split)**: Host (P1) gets the full top half `(0, 0, W, H/2)`; Guest 1 and Guest 2 split the bottom half side-by-side `(0, H/2, W/2, H/2)` and `(W/2, H/2, W/2, H/2)`.
+      - **4 Players on Monitor (2x2 Quadrant Grid)**: 4 equal quadrants: Top-Left (P1), Top-Right (P2), Bottom-Left (P3), Bottom-Right (P4).
+    - Window Framing & Backing: Expand `create_or_update_backdrop_window` to render dark slate framing and dividers for T-split and 2x2 cross-hair borders across up to 4 monitors.
+    - User Adjustment: Removed [R3] fullscreen CAS maximize per user directive as unnecessary; viewports remain locked in splitscreen geometry during customization.
+  - [x] **Slice 6.3: Unified Monitor Management UI & 5-Tab Categorized Menu Structure (Decisions 64, 76, 80)** - *Completed & Verified in Game*
+    - **5-Tab Menu Re-Organization**: Refactor the sprawling pause menu panel in `Mods/splitscreen/plugin/main.lua` into 5 clean, focused tabs:
+      - `[Players]`: Session lifecycle, hardware controller connectivity status, dynamic START-to-join monitor, manual spawn/despawn/teleport actions, and dedicated pad dropdowns for P1..P4.
+      - `[Displays]`: The Unified Monitor Management UI with real-time topology visualization.
+      - `[Audio]`: Audio mode (Combined stereo vs. Position-based separated split), L/R channel flip toggle, and center-mix music controls.
+      - `[Graphics]`: Automatically Optimize toggle, target framerate selector (30, 60, 120 FPS), graphics preset selector, granular visual tiers, resolution scaling, and upscaling options.
+      - `[Gameplay]`: Viewport badges toggle, host player preferences (Stance, Invert Y/X, Camera Height, Rumble), and verbose diagnostic logging toggle.
+    - **Unified Monitor Management Panel (Displays Tab)**:
+      - **Player Count Selector**: Top buttons to choose active topology configuration: `[ 2 Players | 3 Players | 4 Players ]`.
+      - **Independent Storage**: Discrete layout configurations stored in `reskate.storage` (`monitor_config_2p`, `monitor_config_3p`, `monitor_config_4p`).
+      - **Visual Monitor Topology**: Renders physical monitors in their exact Windows spatial arrangement and aspect ratio.
+      - **Per-Monitor Toggles**:
+        - Layout toggle: `[ Horizontal | Vertical ]` (active when exactly 2 players share that monitor; greyed out if 1 or 3+ players).
+        - HDR toggle: `[ HDR: On / Off ]` (enabled only if Windows HDR is supported on that display).
+      - **Interactive Player Assignor**: Quad-colored chips `[ P1 ] [ P2 ] [ P3 ] [ P4 ]`: click player, then click monitor to assign!
+  - [x] **Slice 6.4: 4-Way Gamepad Routing & Disconnect Recovery (Decisions 4, 47, 74)** - *Completed & Verified in Game*
+    - In the Splitscreen menu, display 4 distinct player cards (P1, P2, P3, P4) each with their own dedicated controller dropdown (`Pad 0`, `Pad 1`, `Pad 2`, `Pad 3`) and real-time hardware status indicator (Green Check / Red X).
+    - Update `remap_pad_slot_logic` in C++ to map user queries on slot 0 directly to the assigned physical pad index for that specific instance (`-pad-slot <n>`), with all other slots reporting disconnected.
+    - Per-Viewport Disconnect Notice: In `reskate.on("draw")`, check `is_pad_connected(assigned_pad)` for each instance. Render the warning banner centered only across the disconnected player's viewport with indefinite hold policy and instant auto-clear upon reconnection.
+  - [x] **Slice 6.5: Multi-Instance Audio Architecture (Simplified & Robust Routing) (Decisions 7, 53, 77)** - *Completed & Verified via Pure-Logic Test Suite*
+    - Generalize `compute_channel_volumes` in `splitscreen_model.h` and WASAPI volume matrix in `splitscreen_audio.cpp`:
+      - **Combined Audio (`full_both`, Default)**: All active instances output full stereo (1.0, 1.0). Guests (P2–P4) have native soundtrack/menu music muted (`silence_block` in `music_inject.cpp`), while Host acts as DJ broadcasting soundtrack music across both speakers for everyone to hear.
+      - **Separated Audio (`spatial_pan`, Split Mode)**:
+        - *2 Players*: P1 = Left (1.0, 0.0), P2 = Right (0.0, 1.0).
+        - *3 Players*: P1 = Combined (1.0, 1.0), P2 = Left (1.0, 0.0), P3 = Right (0.0, 1.0).
+        - *4 Players (Position-Based Spatial Split)*: Left-side players (P1 Top-Left & P3 Bottom-Left) = Left (1.0, 0.0); Right-side players (P2 Top-Right & P4 Bottom-Right) = Right (0.0, 1.0).
+        - In Split Audio mode, soundtrack and menu music are completely silenced across all instances (`dur >= 30`). Skating sounds, environmental boomboxes/radios, and UI clicks pass through cleanly into each player's assigned ear with zero sound clashing, distortion, or crushed audio.
+      - **Audio UI Notice**: Clean blurb in the Audio menu explaining that music is disabled in Split Audio mode, and in Combined Audio mode guests listen to P1's music.
+      - **Cross-Instance Environmental Music Grab (L3)**: When any player holds L3 near an environmental speaker, Guest communicates the playlist ID over IPC (`grab_playlist_id`, `grab_sequence`), prompting Host to bind its soundtrack player to that playlist via `bind_music_playlist_on_host`. In Combined Audio mode, the grabbed track immediately broadcasts across both speakers for all viewports.
+      - **Code Cleanup & Deprecation**: Completely removed the deprecated WASAPI background playback worker and shared-memory audio bridge ring buffer streaming, drastically simplifying the codebase and eliminating buffer underflows.
+      - **Singleplayer Audio Isolation**: Guaranteed singleplayer audio is never panned by removing splitscreen graphics profile checks from `is_splitscreen_active_ctx` and enforcing routine restoration of default stereo mix (1.0, 1.0) when singleplayer is active.
+  - [x] **Slice 6.6: Profile Isolation, Real-Time Optimization HUD & Quad Visual Identity (Decisions 6, 40, 67, 78, 79, 81)** - *Completed & Verified in Game*
+    - **Multi-Guest Profile Isolation**: Route save files, SQLite databases, and plugin storage to `GuestProfile_1`, `GuestProfile_2`, and `GuestProfile_3` with sharing-violation immunity and P1 cosmetic catalog cloning.
+    - **Real-Time Auto-Optimization HUD & Smart FPS Auto-Hide (Decision 81)**:
+      - When `Automatically Optimize` is active (during the 15-second dial-in window on join/dropout or map reload), renders a sleek, bottom-center translucent HUD pill across **all instances** (Host and Guests) styled with each player's quad identity color displaying:
+        `Optimizing Graphics...  XX FPS (Target: YY FPS)`
+      - While active, real-time rolling FPS is computed and displayed dynamically on each instance's viewport.
+      - **Smart Restore on Lock**: Once the 15-second window expires and graphics tiers are permanently locked for the session, the "Optimizing..." widget auto-hides across all instances. If the user did not manually toggle "Show FPS Counter" on in Graphics settings, the FPS counter also auto-hides, returning to a completely clean screen.
+    - **Auto-Optimizer Re-Trigger on Join & Dropout**: Spawning or dropping any player, or changing active player count, resets the 15-second optimization dial-in timer across all instances over IPC (`trigger_optimization_window()`) and shows the bottom-center optimization HUD widget.
+    - **Quad Visual Identity & Color Accents**:
+      - **Player Badges**: Viewport badges render in distinctive colors: P1 Cyan (`#00d2ff`), P2 Orange (`#ff9900`), P3 Lime Green (`#00ff66`), and P4 Magenta/Pink (`#ff00aa`).
+      - **Player Color-Coded 3D Nametags**: In `session_view.cpp` / `custom_nametags.h`, overridden overhead nametags with the player's quad identity color (`nametag_p1`, `nametag_p2`, `nametag_p3`, `nametag_p4` in IM_COL32) and role badges (`P1`, `P2`, `P3`, `P4`) matching each skater's player index.
+      - **Color-Coded Controller Disconnect Notifications**: In `Mods/splitscreen/plugin/main.lua`, dynamically styles the disconnect warning banner's border and header text using `my_player_index`'s quad color.
+      - **Color-Coded Loading Windows**: In `Extension/Splitscreen/splitscreen_windows.cpp`, dynamically sets `SetTextColor` for `"PLAYER X JOINING..."` using the joining player's quad color (Slot 1 / P2 = Orange, Slot 2 / P3 = Lime Green, Slot 3 / P4 = Magenta).
+    - **Dropout Audio Matrix & IPC Synchronization Strengthening**:
+      - Fully resolved dropout audio routing for any combination of active players.
+      - Generalized guest ordinal calculation for 3-player T-split geometry so remaining bottom players properly map to Left and Right channels.
+      - Added `ServiceContext::last_active_slots` tracking to reliably detect active player mask changes on guests and trigger immediate WASAPI matrix re-application.
+      - Ensured process terminations (`any_child_terminated`) immediately update `c.ipc_state->active_slots` and `player_count`.
+  - [x] **Slice 6.7: Unit Tests, Pure-Logic Test Suite & Internal Verification Gate** - *Completed & Verified via Pure-Logic Test Suite*
+    - Expand `Extension/Splitscreen/Test/splitscreen_tests.cpp` to cover 3P T-split math, 4P 2x2 grid math, flexible monitor assignments, 4-way pad remapping, and audio volume matrices.
+    - Run `cmake --build --preset release --parallel 4` with 0 warnings (`/W4 /WX`).
+    - Deploy complete build (`ReSkate.dll` + `Mods/splitscreen/`) to `D:\Test Reskate`.
+- **Verification Gate**:
+  - 1 to 4 players join and drop out dynamically via START or menu, re-tiling viewports on the fly.
+  - Unified Monitor Management UI allows custom assignment of players across 1 to 4 monitors with independent configs per player count.
+  - 4-way controller routing functions with zero input bleed.
+  - Separated audio routes 3P and 4P cleanly with center-mixed soundtrack music.
+  - Auto-optimizer re-triggers dial-in window when player count changes.
+  - Viewports remain locked in designated splitscreen geometry during skater customization.
+  - All unit tests pass with zero warnings; build deploys to `D:\Test Reskate`.
+  - Phase 6 verified complete. Multi-instance 3-4 player expansion deployed to `D:\Test Reskate`.
 
 ---
 
-### Phase 5: Gameplay Systems, Asymmetric Menus & Navigation
-- **Goal**: Polish the user experience with asymmetric menus, in-world tracking, session records, collision toggles, and safe sandbox guards.
-- **Assigned Worker Role**: UI & Gameplay Systems Engineer.
+### Phase 7: Version 3 - Multiplayer Session Isolation & Safety Lockout `[COMPLETE]`
+- **Goal**: Enforce strict, unbreakable isolation between local splitscreen couch co-op (running on `127.0.0.1:25200` loopback) and external online multiplayer. Online splitscreen guest multiplexing is permanently out of scope; whenever 1 or more guests are connected, Player 1 is prevented from hosting or joining external multiplayer games, and splitscreen cannot be started while P1 is already in an online session.
+- **Assigned Worker Role**: Session Security & UI Guard Engineer.
 - **Iterative Micro-Slices**:
-  - **Slice 5.1: Asymmetric Splitscreen Tab & Session Guards**:
-    - Extend the **MULTIPLAYER &rarr; SPLITSCREEN** tab built in Phase 1 with asymmetric permissions: Host (Player 1) retains full management console authority (audio routing, divider, traffic, quality); Guests (Players 2-4) see personal session actions (Teleport to P1, Drop Out, Player Settings [Stance/Invert/Rumble], UI Scale) in accordance with Decision 36 and the limited non-P1 pause menu rules established in Slice 1.11 / Decision 59 (Map, Splitscreen, Skater Customization, Skatepedia, and Drop Out only).
-    - Suppress open-world singleplayer career mission markers and story cutscene triggers (Decision 48).
-    - Lock online matchmaking and reject incoming Steam friend game invites with a toast notice while splitscreen is active (Decision 49).
-    - Handle gamepad disconnects with indefinite viewport warning banner and host dismiss authority (Decision 47).
-    - Expand verbose logging: Output asymmetric menu permission checks, in-world waypoint tracking broadcasts, Havok skater collision filter modifications, collaborative prop budget mutations, traffic slider changes, and session leaderboard record events (Decision 54).
-  - **Slice 5.2: In-World Navigation, Fixed Identity & Prompted Fast-Travel**:
-    - Render fixed `Player 1` (Cyan) and `Player 2` (Orange) 3D overhead nametags and off-screen edge chevrons (Decisions 15, 51).
-    - Add dual color-coded map pins (Cyan for P1, Orange for P2) (Decision 32).
-    - Implement prompted co-op fast-travel (*"Player X is fast traveling to [Spot]. Hold A to join / B to stay"*) via IPC (Decision 43).
-  - **Slice 5.3: Session Highs Leaderboard, Reset Action & Replay Scrubbing**:
-    - Build real-time corner HUD leaderboard card (Best Single Trick, Highest Combo Line, Total Points, and HOM score) with menu toggle `Session Leaderboard: ON / OFF` (Decisions 23, 50).
-    - Add **"Reset Session Records"** button in Player 1's splitscreen tab for instant spot competitions (Decision 52).
-    - Enable independent viewport Replay Editor scrubbing without pausing the loopback world (Decisions 13, 42).
-  - **Slice 5.4: Skater Collision, Prop Retention & World Traffic**:
-    - Enable physical Havok collision by default with a `Skater Collision: ON / OFF` toggle (Decision 11).
-    - Automatically retain and transfer ownership of Player 2's placed props to Player 1 upon guest dropout (Decisions 17, 46).
-    - Wire the `World Traffic Density: High/Normal/Low/Off` slider (Decision 26).
-  - **Slice 5.5: Automated Pure-Logic Unit Test Suite**:
-    - Expand `Extension/Splitscreen/Test/splitscreen_tests.cpp` to cover window layout math, IPC packet serialization, and channel matrices (Decision 35).
-- **Verification Gate**: Menus, waypoints, session leaderboards, collision, and props behave robustly with zero regressions; unit test suite passes under `/W4 /WX`.
+  - **Slice 7.1: External `host` & `join` Command Guarding & Loopback Whitelist (Decisions 22, 89)**: `[COMPLETE]`
+    - In `Extension/Multiplayer/Session/session_commands.cpp`, intercept `join` and `host` commands (and programmatic session join/host entry points).
+    - If 1 or more splitscreen guests are active (`splitscreen::active_guest_count() > 0`) and the target is **not** local loopback (`127.0.0.1` / `localhost`), abort immediately and display: `[Error] Cannot host or join external sessions while splitscreen is active. Despawn guests first.`
+  - **Slice 7.2: Online-to-Splitscreen Launch Guard (Hard Guard Toast) (Decision 89)**: `[COMPLETE]`
+    - Intercept splitscreen join/spawn triggers in `splitscreen_service.cpp`, `JoinPromptStateMachine` (Pad 2–4 START-to-join), and `Mods/splitscreen/plugin/main.lua` ("Spawn Guest" buttons).
+    - If P1 is currently connected to or hosting a non-loopback online multiplayer session, refuse the spawn request and display a clear toast alert: *"Cannot start splitscreen while connected online. Disconnect to start couch co-op."*
+  - **Slice 7.3: Multiplayer Menu UI Action Disabling & Tooltips (Decision 89)**: `[COMPLETE]`
+    - Update `Extension/UI/Overlay/multiplayer_menu.cpp` (and native multiplayer hub UI):
+      - When 1 or more guests are active, keep the **Server Browser**, **Quick Match**, and **Host Session** tabs clickable and browsable so players can still inspect servers and settings.
+      - Disable all **"Join"**, **"Connect"**, **"Quick Match"**, and **"Host"** action buttons using `ImGui::BeginDisabled()`, displaying an informational banner and hover tooltip: *"Disabled while splitscreen is active. Despawn guests to play online."*
+  - **Slice 7.4: Steam Rich Presence Suppression & Incoming Invite Guard (Decision 89)**: `[COMPLETE]`
+    - While splitscreen loopback is active, suppress/set Steam Rich Presence and lobby visibility to Private/Hidden (`Extension/Multiplayer/Steam/`) so Steam friends cannot click "Join Game" on Player 1 (which would fail on `127.0.0.1`).
+    - Intercept incoming Steam friend game invites while 1+ guests are active, blocking the join and displaying a non-disruptive toast: *"Cannot join online lobby while splitscreen is active."*
+  - **Slice 7.5: Dynamic Auto-Unlock & Clean Loopback Teardown on Guest Dropout (Decision 89)**: `[COMPLETE]`
+    - When the last guest drops out (via "Drop Out", P1 despawn, or process exit) so active guest count returns to 0:
+      - Cleanly tear down P1's local loopback session (`127.0.0.1:25200`), restoring standard singleplayer freeskate state.
+      - Immediately lift all multiplayer locks, restore Steam Rich Presence, and re-enable all **Join / Connect / Host** action buttons without requiring a `Skate.exe` restart.
+  - **Slice 7.6: Pure-Logic Guard Tests & `D:\Test Reskate` Verification Gate**: `[COMPLETE]`
+    - Add unit tests in `Extension/Splitscreen/Test/splitscreen_tests.cpp` and `Extension/Multiplayer/Test/multiplayer_tests.cpp`:
+      - Command guard checks (loopback `127.0.0.1` permitted, external IP/lobby blocked while guests > 0, external permitted once guests == 0).
+      - Online-to-splitscreen spawn refusal while in non-loopback multiplayer.
+    - Compile clean under MSVC `/W4 /WX` across `dingosdk_runtime` and test targets.
+    - Deploy `ReSkate.dll` and `Mods/splitscreen/` to `D:\Test Reskate`.
+- **Verification Gate**:
+  - With 1–3 guests connected, P1 can still open and browse the Server Browser / Multiplayer tabs, while Join / Connect / Host action buttons are visibly disabled with clear tooltips.
+  - Console `join <ip>` or `host` is blocked while guests are active; local loopback (`127.0.0.1:25200`) remains functional.
+  - Steam friends cannot join P1's loopback session, and incoming Steam invites show a non-disruptive refusal toast.
+  - Pressing START on Pad 2 or clicking Spawn while P1 is in an online server refuses with a toast alert.
+  - Despawning all guests cleanly closes loopback and immediately restores full online multiplayer capability without restarting.
 
 ---
 
-### Phase 6: Version 2 - Party & Full Native Event Suite
-- **Goal**: Treat local players as full party members participating in competitive and cooperative events.
-- **Assigned Worker Role**: Multiplayer & Event Systems Architect.
-- **Key Tasks**:
-  1. Wire loopback instances into game event managers (Decision 20).
-  2. Support the full native event suite: Best Trick / Jam, Own the Spot (OTS), Deathrace, Game of S.K.A.T.E., Hall of Meat Battles, 1-Up, Domination, and Co-Op Milestones (Decision 20).
-- **Verification**: Both players can enter any event lobby together locally and compete for scores, times, and spot ownership with unified event rules.
-
----
-
-### Phase 7: Version 3 - 3-4 Player Expansion
-- **Goal**: Expand splitscreen from 2 players to 3-4 players.
-- **Key Tasks**:
-  1. Implement 3-player (T-split) and 4-player (2x2 quadrant) viewport mathematics and window positioning (Decision 9).
-  2. Extend XInput virtualization hooks to pads 2 and 3.
-  3. Expand HUD scaling and 4-way audio channel matrix routing.
-
----
-
-### Phase 8: Version 4 - Splitscreen Online Guest Support
-- **Goal**: Connect to ReSkate dedicated servers as a "Host + Local Guest" pair over a single client connection (Decision 22).
+### Phase 8: Version 4 - SDK Streamlining, Multi-Instance Performance & Public Release
+- **Goal**: Deliver major multi-instance performance improvements (slashing 3-4 player RAM footprint from 24+ GB to 8-12 GB, eliminating thread contention and presentation stalls to unlock higher framerates on underutilized hardware), perform an exhaustive audit of all `ReSkate.dll` and launcher modifications, separate necessary C++ engine primitives from Luau mod logic, decompose C++ into clean, modular building blocks (`reskate.window`, `reskate.input`, `reskate.audio`, `reskate.process`) that future modders can leverage, future-proof multi-build game addresses, and assemble the final public release (upstream ReSkate PR and standalone Thunderstore mod package).
+- **Assigned Worker Role**: Principal SDK Architect & Performance Systems Engineer.
+- **Iterative Micro-Slices**:
+  - **Slice 8.1: C++ / Luau Boundary Audit & Codebase Minimization**:
+    - Scrutinize every line added to `Extension/Splitscreen/`, `Extension/Boot/`, and `Extension/Plugins/`.
+    - Move all non-engine logic (window layout calculations, margin offsets, resolution aspect math, optimization heuristics, menu state machines, and IPC coordination) strictly into Luau in `Mods/splitscreen/`.
+    - Strip dead code, redundant helpers, and prototype scaffolding from `ReSkate.dll`.
+  - **Slice 8.2: Multi-Instance Engine Resource Scaling & Contention Elimination (Decisions 82, 88)**:
+    - **Frostbite Worker Thread Pool Clamping (Resolving ~70% CPU Contention)**:
+      - Frostbite by default queries system CPU core counts and spawns 16-24 worker threads per instance. 4 instances create 64-96 high-priority threads fighting over 12-16 logical cores, causing explosive context-switch overhead, L3 cache thrashing, and internal spinlock stalls.
+      - Solution: Dynamically clamp guest thread pools at launch in `splitscreen_spawn.cpp`:
+        `-JobManager.MaxWorkerThreads <n> -JobManager.ConcurrentWorkerThreadCount <n>` (budgeted as `max(2, num_logical_cores / total_instances)`).
+      - On a 12-thread or 16-thread CPU, each instance operates with 3-4 dedicated worker threads, eliminating context-switch storms and keeping hot worker loops resident in CPU cache.
+    - **Aggressive RAM & Texture Streaming Pool Scaling (Resolving 24+ GB RAM Bloat)**:
+      - Each Frostbite instance allocates 2-4 GB dedicated texture streaming and geometry caches.
+      - Solution: Pass scaled streaming memory parameters to guest instances:
+        `-TextureStreaming.PoolSizeMB 512 -RenderDevice.TextureStreamingMemoryBudgetMB 512 -RenderDevice.RenderAheadLimit 1 -RenderDevice.TripleBufferingEnable 0`, and set ReSkate's native `RESKATE_MESH_POOL_MB=520` environment override (from upstream `aaab4f00`) in the guest process environment block to cap Frostbite's per-guest mesh streaming pool without custom hooks.
+      - Host (P1) preserves full visual fidelity, while guest instances use compact texture & mesh pools, dropping total system RAM/VRAM footprint by 50-60% (from 24+ GB down to ~8-12 GB for all 4 instances combined).
+      - Leverage upstream PR #459 (`Extension/Boot/descriptor_heap_size.cpp` single-heap GI fix) and PR #452 (`Extension/Settings/engine_tweaks.cpp` job worker wait-state guards) to eliminate multi-instance GPU/CPU stalls.
+      - Hook Win32 `SetProcessWorkingSetSizeEx` or periodic working set trimming during map loads to purge stale unreferenced physical pages.
+    - **DXGI / DWM Presentation Contention & Queue Latency Decoupling (Resolving ~60% GPU Stall)**:
+      - When 4 independent swapchains present via DXGI flip model to Windows DWM, composition buffer queue depth stalls and vertical blank synchronization waits in `dxgkrnl.sys` hold back GPU throughput.
+      - Solution:
+        - Enforce `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` / `DXGI_PRESENT_ALLOW_TEARING` across all instances.
+        - Enforce `IDXGIDevice1::SetMaximumFrameLatency(1)` to eliminate multi-frame presentation queue lag.
+        - Hook / wrap `IDXGISwapChain::Present` to prevent blocking waits in DWM composition locks, allowing the GPU to push full framerate to all active viewports.
+    - **Disk I/O & Archive File Cache Optimization**:
+      - Add caching optimization flags to Win32 file hooks (`FILE_FLAG_RANDOM_ACCESS`) so the Windows file cache efficiently serves shared `.cas` / `.toc` chunk data without storage bottleneck stalls.
+  - **Slice 8.3: Modular Engine Primitives for Future Modders (Decisions 70, 73)**:
+    - Replace monolithic `reskate.splitscreen.*` APIs with reusable, general engine namespaces adhering strictly to `AGENTS.md` ("The SDK offers general APIs, not modes"):
+      - `reskate.process.*`: Win32 child process spawning with Job Object lifecycle management, inheritance controls, and command-line propagation.
+      - `reskate.window.*`: Borderless window positioning, rect calculations, multi-display enumeration with friendly monitor names (`GetMonitorInfoW` / `QueryDisplayConfig`), display identification overlay triggers, and ProtoInput-style background fake focus.
+      - `reskate.input.*`: Low-level XInput pad routing, per-instance virtualization slot filtering, and rumble pass-through controls.
+      - `reskate.audio.*`: Master WASAPI session volume matrix manipulation, per-instance stereo pan coefficients, and music stream tap downmixing.
+    - Document each API with clean type annotations and example Luau scripts for future ReSkate mod developers.
+  - **Slice 8.4: Future-Proofing & Multi-Build Compatibility**:
+    - Verify that every game address, offset, and patch lives cleanly under `Engine/Game/Build/<build>/` with prefix byte verification guards.
+    - Confirm zero hardcoded memory addresses exist in feature code.
+    - Ensure new Skate.exe builds can be supported simply by populating new build address headers.
+  - **Slice 8.5: Upstream ReSkate Pull Request Assembly & Thunderstore Release Packaging**:
+    - Verify the core engine PR compiles cleanly with `/W4 /WX` across all presets (`vs2022-x64` and `vs2022-x64-dev`).
+    - Run the complete automated test suite (`dingosdk_splitscreen_tests`, `dingosdk_plugin_tests`, etc.).
+    - Package the standalone splitscreen Thunderstore mod in `Mods/splitscreen/` with `manifest.json`, high-res `icon.png`, and comprehensive `README.md`.
+    - Prepare a surgical, clean pull request for `Dingo-Shenanigans/ReSkate`.
+- **Verification Gate**:
+  - 3-4 player RAM footprint drops substantially (below 12 GB total); CPU context switching and GPU presentation stalls eliminated, yielding smooth high framerates on multi-core PCs.
+  - `ReSkate.dll` contains zero hardcoded splitscreen game modes -- only general, reusable engine primitives.
+  - Splitscreen operates 100% via the Luau plugin using the new modular APIs.
+  - All unit tests pass with zero warnings; clean upstream PR ready; Thunderstore package ready for upload.
 
 ---
 
@@ -423,7 +602,13 @@ flowchart TD
 - **Display Toggle**:
   - Menu toggle in splitscreen display settings: `Partner Markers: ON / OFF`.
 
-### Decision 16: Background Soundtrack in Separated Audio Mode
+### Decision 16: Unified Soundtrack, Audio Level Mirroring & Inter-Process Bridge
+- **Single Music Authority (Zero Clash)**:
+  - In splitscreen, Player 1 (Host) is designated as the sole DJ/music source.
+  - **Combined Mode**: Guest's music stream is silenced (`silence_block`) so physical speakers play 1 clean stereo soundtrack without overlapping songs.
+  - **Separated Mode**: Host's mono music PCM frames are pushed to a shared-memory bridge (`Local\ReSkateSplitscreenAudioBridge`) and pulled by Guest, giving both players the identical soundtrack in sync while keeping their gameplay SFX isolated to their assigned ears.
+- **Audio Levels & Settings Mirroring**:
+  - Player 2's master, SFX, music, and voice-over volume levels mirror Player 1's exact levels upon join via container cloning, and update dynamically during gameplay via IPC broadcasts.
 - **Dual-Channel Center-Mix for Music**:
   - When Separated Audio (L/R earbud split) is enabled, background soundtrack music (licensed tracks, EA radio, in-world boomboxes, and music helpers) is downmixed to mono and played into **both channels simultaneously**.
 - **Isolated Gameplay SFX**:
@@ -455,18 +640,11 @@ flowchart TD
   - The failing player's camera follows their ragdoll body within their own viewport.
   - The other player continues skating completely uninterrupted at normal game speed with zero physics hiccups or timing stutters.
 
-### Decision 20: Version 2 Event Suite & Telemetry Contracts
-- **Full Native Event Suite Target**:
-  - Version 2 will support the complete roster of competitive and cooperative event modes:
-    - **Best Trick / Jam**: Timed runs, highest single trick or run score.
-    - **Own the Spot (OTS)**: Spot domination and point thresholds.
-    - **Deathrace**: Downhill checkpoint racing through traffic and city streets.
-    - **Game of S.K.A.T.E.**: Turn-based trick matching with letter tracking.
-    - **Hall of Meat Battles**: Body velocity, trajectory distance, and bone break scores.
-    - **1-Up & Domination**: Area/spot capture rounds.
-    - **Co-Op Milestones**: Shared team objective challenges.
-- **Underlying Telemetry Requirements for Version 1**:
-  - The `LocalPartyManager` established in Phase 1-3 will structure trick registration, bail telemetry (impact velocity, bone break events), and spatial checkpoint triggers so Phase 5 can plug into this full suite without entity refactoring.
+### Decision 20: Native Multiplayer Event & Party Suite (Handled Out-of-the-Box)
+- **Inherently Supported via Multi-Instance Architecture**:
+  - Former Version 2 (Party & Event Integration) is eliminated as a dedicated engineering phase because ReSkate's built-in loopback multiplayer session architecture inherently handles it out-of-the-box.
+  - Both local instances are registered as legitimate, synchronized peers in the session.
+  - Any competitive and cooperative event mode supported by ReSkate's native multiplayer netcode (Best Trick / Jam, Own the Spot, Deathrace, Game of S.K.A.T.E., Hall of Meat Battles, 1-Up, Domination, and Co-Op Milestones) functions automatically without custom SDK event wrappers.
 
 ### Decision 21: Rendering Performance Scaling & Ultra-Wide Display Support
 - **Splitscreen Quality Profile Toggle** *(superseded by Decision 56: toggle plus preset dropdown)*:
@@ -480,14 +658,13 @@ flowchart TD
     - 21:9 and 32:9 Super Ultra-Wide monitors.
     - Dual-monitor borderless setups (e.g. 3840x1080), where a vertical split cleanly delivers two full 16:9 monitor viewports.
 
-### Decision 22: Online / Dedicated Server Isolation & Lock (Versions 1-3)
-- **Hard Lock on Online Browsing & Server Joins**:
-  - While splitscreen is active, ReSkate locks and disables online matchmaking and server browser actions:
-    - In **MULTIPLAYER**, the **Server Browser** and **Quick Match** tabs display an informational badge: *"Offline splitscreen active. Despawn Player 2 to join online servers"*.
-    - Incoming Steam friend game invites display a non-disruptive toast notice: *"Cannot join online lobby while splitscreen is active"*.
-  - Completely prevents accidental session destruction and protects online multiplayer netcode (Decision 49).
-- **Protocol Forward-Compatibility for Version 4 (Online Guest Mode)**:
-  - Structure `LocalPartyManager` and skater network serialization packets so that Version 4 can multiplex secondary local player telemetry over a single network socket, allowing a couch pair (`[Name]` and `[Name](2)`) to join ReSkate dedicated servers together.
+### Decision 22: Permanent Online / Dedicated Server Isolation & Lock (Local Couch Co-Op Only)
+- **Hard Isolation Between Splitscreen and Online Multiplayer**:
+  - Online splitscreen guest multiplexing is permanently out of scope. Whenever 1 or more splitscreen guests are connected, ReSkate locks out external online multiplayer actions while keeping local loopback (`127.0.0.1:25200`) functional:
+    - In **MULTIPLAYER**, tabs (**Server Browser**, **Quick Match**, **Host**) remain browsable, but action buttons (**Join**, **Connect**, **Host**) are disabled with warning tooltips: *"Disabled while splitscreen is active. Despawn guests to play online."*
+    - Incoming Steam friend game invites are intercepted with a non-disruptive toast notice: *"Cannot join online lobby while splitscreen is active"*, and Steam Rich Presence / lobby visibility is hidden so friends cannot attempt to join `127.0.0.1`.
+    - Console `join`/`host` commands targeting non-loopback addresses are blocked, and splitscreen cannot be launched while P1 is already in an online session.
+  - See **Decision 89** for the complete lockout and dynamic auto-unlock specification.
 
 ### Decision 23: Open-World Free Skate Session Leaderboard & Hall of Meat Integration
 - **Compact Corner HUD Leaderboard Card**:
@@ -704,12 +881,11 @@ flowchart TD
 - **Dynamic Physics & In-Air Safety Guard**:
   - If Player 1 is currently traveling above 15 km/h, airborne/jumping, or in a ragdoll bail sequence, Player 2 automatically spawns safely at Player 1's active Session Marker (or nearest grounded node) to avoid instant mid-air collisions, physics impulses, or bails.
 
-### Decision 45: Skater Customization (CAS) Viewport Presentation & Fullscreen Toggle
+### Decision 45: Skater Customization (CAS) Viewport Presentation (R3 Maximize Deprecated)
 - **Tiled Viewport by Default (Non-Blocking)**:
-  - When a player enters Create-A-Skater / Edit Skater, the customization interface renders within that player's existing half-screen window. The other player continues skating freely in real time.
-- **Quick Fullscreen Maximize Toggle (`[R3]`)**:
-  - An on-screen prompt allows the player to press Right Stick Click (`[R3]`) to temporarily maximize their window to fullscreen for precise sticker placement, deck art editing, or apparel inspection.
-  - Clicking `[R3]` again, or exiting the customization menu, seamlessly restores the window to its tiled splitscreen position.
+  - When a player enters Create-A-Skater / Edit Skater, the customization interface renders within that player's existing designated viewport tile. The other players continue skating freely in real time.
+- **R3 Maximize Removal (Phase 6)**:
+  - The `[R3]` fullscreen CAS maximize toggle was removed per user request as unnecessary. Viewports remain locked in their assigned splitscreen layout during customization with no fullscreen expansion.
 
 ### Decision 46: Collaborative Prop Retention on Guest Dropout
 - **Full World Prop Retention**:
@@ -770,7 +946,7 @@ flowchart TD
   - **Loopback Networking & Sync (Phase 2)**: Host socket bind (`127.0.0.1:25200`), client handshakes, 60Hz pose stream serialization, IPC control packet encode/decode payloads (`SPLITSCREEN_MSG_*`), and spawn position safe-ground validation.
   - **Audio Pipeline (Phase 3)**: Audio endpoint identifiers, WASAPI master volume matrices, FMOD channel pan multipliers, and center-mix music downmix calculations.
   - **Save Isolation & Cosmetics (Phase 4)**: File path redirect queries (`GuestProfile_<slot>`), save file sync timings, cosmetic entitlement mirroring bitfields, and CAS menu state transitions.
-  - **Gameplay & Navigation (Phase 5)**: Waypoint coordinate broadcasts, Havok skater collision filter modifications, collaborative prop budget mutations, traffic slider changes, and session leaderboard record events.
+  - **Gameplay & Navigation (Phase 5)**: Gamepad disconnect viewport isolation and recovery banners. (Skater collision and world density controls written off).
 
 
 
@@ -943,3 +1119,278 @@ flowchart TD
       4. Mesh LOD distances adjust.
     - **Step-Up (Headroom Sustained)**: If performance has sustained >15% headroom for more than 5 seconds without any 1% low spikes, the scaler steps graphics tiers back up toward maximum settings.
   - All adjustments apply smoothly in-place via `TierManager` without stutter or reloading.
+
+### Decision 67: Auto-Optimizer 15-Second Dial-In Window (Bug 1 Resolution)
+- **15-Second Bounded Optimization**:
+  - Auto-optimization adjustments and tier rebuild requests are restricted to the first 15 seconds after Player 2 joins / spawns, and for 15 seconds following any level load (`level_loaded` event).
+  - A 2.5-second warm-up grace period lets initial asset loading settle before evaluating frame times.
+  - Once the 15-second dial-in window elapses, the optimizer locks the settings permanently for that session/map, completely eliminating pipeline rebuilds and constant reloading during active freeskate.
+
+### Decision 68: Single-Column Splitscreen Menu Layout (Bug 2 Resolution)
+- **SDK UI Layout Option (`columns = 1`)**:
+  - `reskate.menu.page(title, [opts,] build)` and `ui:columns(count)` allow plugins to specify a single-column card layout (`columns = 1`).
+  - Overlay menu renderer respects `single_column_cards`, bypassing two-column balancing so Splitscreen cards stack cleanly in one vertical column.
+
+### Decision 69: Luau Native Menu Curation API (Bug 3 Resolution)
+- **General Menu Filtering Architecture**:
+  - In alignment with `AGENTS.md` ("The SDK offers general APIs, not modes"), rather than hardcoding guest menu removals in C++, ReSkate exposes general menu control APIs under the `"menu"` permission:
+    - `reskate.menu.disable_option(name_or_list)`
+    - `reskate.menu.enable_option(name_or_list)`
+    - `reskate.menu.clear_disabled_options()`
+    - `reskate.menu.is_option_disabled(name)`
+    - `reskate.menu.disabled_options()`
+  - Frostbite pause menu tabs and submenu rows are dynamically checked against disabled options in `native_menu.cpp`.
+  - Splitscreen guest player 2 disables "Store", "Social", "Hub", "Mod Options", and "Settings" entirely via `Mods/splitscreen/plugin/main.lua`.
+
+### Decision 70: CPU Topology Partitioning Threshold & Priority Elevation (Player 2 Slow Motion Resolution)
+- **Root Cause of Slow Motion**:
+  - Frostbite (`Skate.exe`) utilizes a multi-threaded job worker pool (culling, render, physics simulation, streaming, audio).
+  - Previously, `half_affinity_mask` divided system processors in half if `bits.size() >= 4`. On 6-core / 12-thread CPUs (such as AMD Ryzen 5 7600), guest process affinity was choked to only 3 logical cores (`0x38`).
+  - Choked worker threads caused Frostbite's main game/physics loop to drop from 60 ticks/s to 50.4 ticks/s, resulting in a ~19.2% slow motion dilation.
+- **Topology Partitioning Threshold**:
+  - `half_affinity_mask` now requires at least 16 logical processors (`bits.size() >= 16`) before partitioning CPU affinity into disjoint halves.
+  - On systems with fewer than 16 logical threads, `half_affinity_mask` returns 0, allowing both instances to dynamically utilize all available CPU cores. If an instance inherited a restricted mask from a parent or launcher, it is restored to `system_mask`.
+- **Anti-Starvation Process Tuning**:
+  - Engages high-resolution timer periods via `timeBeginPeriod(1)`.
+  - Disables Windows EcoQoS / Power Throttling on background windows (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED` set to 0).
+  - Elevates process priority to `ABOVE_NORMAL_PRIORITY_CLASS` for both instances to prevent Windows scheduler foreground boost starvation.
+
+### Decision 71: Guest Social & Multiplayer Menu Page Suppression (Bug 2 Resolution)
+- **Top Tab Curation**:
+  - `missing_tabs` in `native_menu_view.h` and tab injection in `native_menu.cpp` respect `is_native_menu_option_disabled("Multiplayer")` and `is_native_menu_option_disabled("Splitscreen")`.
+  - When "Multiplayer" is disabled via Luau API, ReSkate's slot 0 Multiplayer page is completely excluded from the guest pause menu.
+  - Native Social / Hub tabs (`ID_MENU_HUB`, `ID_MENU_SOCIAL`) are also filtered when disabled.
+  - Player 2 pause menu retains only Map and Skater Customization (CAS), leaving online social/multiplayer screens inaccessible.
+
+### Decision 72: Pause Side Menu Option Filtering API (Bug 3 Resolution)
+- **General Side Menu Filtering**:
+  - `filter_pause_side_menus` scans pause menu lists (`has_quit || (has_settings && has_skatepedia)`) and filters items matching `is_native_menu_option_disabled(s)`.
+  - Does not modify non-pause lists (such as trick lists, cosmetic inventories, or challenges).
+  - `is_native_menu_option_disabled` verifies exact matches and substring matches without matching short false positives.
+  - Exposes `reskate.menu.disable_side_option`, `reskate.menu.enable_side_option`, and `reskate.menu.is_side_option_disabled` alongside `disable_option`.
+  - In `Mods/splitscreen/plugin/main.lua`, Player 2 disables "Settings", "Experimental Settings", "Report", "Feedback", and "Credits".
+
+### Decision 73: Modular SDK Architecture & Version 4 Upstream Pull Request Strategy
+- **Strict Compliance with `AGENTS.md`**:
+  - ReSkate's founding principle dictates: *"The SDK offers general APIs, not modes. No C++ that knows one particular game mode, menu or feature that a plugin could provide."*
+  - Over Versions 1 through 3, C++ additions are kept functional and tested internally against `D:\Test Reskate`.
+  - In Version 4, the entire codebase undergoes a rigorous architectural audit:
+    1. **C++ Scope**: Win32 process spawning, Job Object management, borderless `SetWindowPos`, ProtoInput fake focus, XInput slot hook virtualization, WASAPI volume matrix hooks, and profile redirect hooks.
+    2. **Luau Scope**: All menus, HUD overlays, layout sizing, display assignment dropdowns, auto-optimizer feedback loops, collision toggles, traffic controls, and IPC message handling.
+    3. **Modular Subsystems**: C++ primitives are exposed as general building blocks (`reskate.process`, `reskate.window`, `reskate.input`, `reskate.audio`) so any future modder (e.g. multi-window replay tools, secondary camera monitors, custom controller remappers) can use them without touching C++.
+- **Single Packaging Gate at Version 4**:
+  - No public Thunderstore upload or upstream GitHub PR is submitted during Versions 1 through 3. All milestone builds remain internal to `D:\Test Reskate` until Version 4's SDK streamlining, future-proofing, and test suites are 100% verified.
+
+### Decision 74: Dynamic Multi-Instance Join & Dropout Orchestration (1-4 Players)
+- **Dynamic "Press START to Join" for All Controllers**:
+  - Eliminates hardcoded 2-player assumptions.
+  - Any connected physical gamepad not currently assigned to an active instance (P2 on Pad 1, P3 on Pad 2, P4 on Pad 3) can press **START** at any time during freeskate to initiate a two-step join.
+  - First press arms the 5-second join confirmation window; second press confirms and launches that specific guest instance (`-slot <n> -pad-slot <p>`).
+- **Dynamic Re-Tiling on Dropout**:
+  - When any guest instance exits (via pause menu "Drop Out" or Host despawn in the menu), the surviving instances dynamically recalculate their layout and snap to the new arrangement (4P &rarr; 3P T-split &rarr; 2P split &rarr; 1P fullscreen) without world pauses or game restarts.
+
+### Decision 75: 3-Player T-Split & 4-Player 2x2 Quadrant Grid Layout Mathematics
+- **Standard Single-Display Arrangements**:
+  - **3 Players (Top Host T-Split)**:
+    - Host (P1) receives the full top half `(0, 0, W, H/2)`.
+    - Guest 1 (P2) receives the bottom-left quarter `(0, H/2, W/2, H/2)`.
+    - Guest 2 (P3) receives the bottom-right quarter `(W/2, H/2, W/2, H/2)`.
+    - When `preserve_aspect_ratio` is enabled, 16:9 aspect-fitting is applied within each allocated rectangle with dark slate backing framing.
+  - **4 Players (2x2 Quadrant Grid)**:
+    - Viewport 1 (Top-Left): `(0, 0, W/2, H/2)`
+    - Viewport 2 (Top-Right): `(W/2, 0, W/2, H/2)`
+    - Viewport 3 (Bottom-Left): `(0, H/2, W/2, H/2)`
+    - Viewport 4 (Bottom-Right): `(W/2, H/2, W/2, H/2)`
+
+### Decision 76: Unified Monitor Management UI with Per-Player-Count Storage
+- **Unified Monitor Management Panel**:
+  - Replaces disparate layout, display, and HDR submenus with a single, intuitive interface under **MULTIPLAYER &rarr; SPLITSCREEN**:
+    - **Target Player Count Dropdown**: `[ 2 Players | 3 Players | 4 Players ]`.
+    - **Independent Per-Count Storage**: Stores discrete layout topology configurations in `reskate.storage` (`monitor_config_2p`, `monitor_config_3p`, `monitor_config_4p`) so switching from 2 to 4 players automatically loads the player's saved preferences for that party size.
+    - **Visual Monitor Topology**: Renders real-time spatial monitor cards reflecting exact OS desktop coordinates, resolutions, and aspect ratios.
+    - **Per-Monitor Mode & HDR Toggles**:
+      - Layout Toggle: `[ Horizontal | Vertical ]` (functional when exactly 2 players share that display; greyed out if 1 or 3+ players).
+      - HDR Toggle: `[ HDR: On / Off ]` (enabled only if Windows reports OS HDR support for that display adapter).
+    - **Interactive Player Assignor**: Displays a bottom row of player chips `[ P1 ] [ P2 ] [ P3 ] [ P4 ]` colored in quad theme. The user selects a player chip, then selects a monitor to assign that player to that screen.
+
+### Decision 77: 4-Way Audio Architecture (Combined DJ & Split Pure-SFX Routing)
+- **Generalized Multi-Instance Audio Routing**:
+  - **Combined Audio Mode (Default)**: All active instances output full stereo (1.0, 1.0). Guests (P2–P4) have native soundtrack/menu music muted, allowing Host (P1) to act as the single Music Authority (DJ) broadcasting soundtrack audio across both physical speakers for everyone with zero music clash.
+  - **Separated Audio Mode (Split Mode)**:
+    - **2 Players**: P1 = Left (1.0, 0.0), P2 = Right (0.0, 1.0).
+    - **3 Players**: P1 = Combined (1.0, 1.0), P2 = Left (1.0, 0.0), P3 = Right (0.0, 1.0).
+    - **4 Players**: Left-side instances (P1 & P3 in 2x2 grid, or left monitor) = Left (1.0, 0.0); Right-side instances (P2 & P4 in 2x2 grid, or right monitor) = Right (0.0, 1.0).
+    - **Pure-SFX Focus**: In Split Audio mode, soundtrack and menu music are silenced across all instances (`dur >= 30`), completely avoiding distorted downmixes and crushed audio. Each skater hears pure, crisp board-feel SFX and 3D world sounds in their designated ear.
+  - **Environmental Music Grab (L3)**:
+    - Guests grabbing world radio/boombox music via L3 replicate their grab request over IPC to Host, prompting Host to switch to the grabbed playlist across all channels in Combined Audio.
+  - **Singleplayer Audio Isolation**:
+    - Removed profile-active false positives from splitscreen active checks, ensuring singleplayer runs in pristine default stereo (1.0, 1.0) without inadvertent panning.
+
+### Decision 78: Dynamic Auto-Optimization Reset on Player Join
+- **Workload Re-Evaluation**:
+  - Running 3 or 4 concurrent `Skate.exe` instances imposes significant extra draw call and GPU compute demands.
+  - When `Automatically Optimize` is enabled in splitscreen settings, spawning or dropping a player resets the 15-second optimization dial-in timer (`opt_window_start = now`).
+  - The rolling frametime sampler evaluates performance under the new multi-instance workload and steps down graphics tiers if the target framerate budget is exceeded, maintaining locked 30, 60, or 120 FPS.
+
+### Decision 79: Quad-Player Color Palette & In-Tile CAS Maximize Grid Restore
+- **Quad Player Color Scheme**:
+  - Standardized color accents across nametags, overhead chevrons, viewport badges, and UI chips:
+    - **Player 1**: Cyan (`#00d2ff`)
+    - **Player 2**: Orange (`#ff9900`)
+    - **Player 3**: Lime Green (`#00ff66`)
+    - **Player 4**: Magenta / Pink (`#ff00aa`)
+- **CAS [R3] Fullscreen Maximize & Grid Restore**:
+  - In a 3-player or 4-player session, any player opening Skater Customization (CAS) can click Right Stick (`[R3]`) to temporarily maximize their window to fullscreen borderless on their assigned display.
+  - The other instances continue running underneath.
+  - Pressing `[R3]` again or exiting CAS instantly snaps the window back into its allocated quadrant or T-split tile without displacing the other viewports.
+
+### Decision 80: 5-Tab Categorized Splitscreen Management Interface
+- **Categorized Menu Navigation**:
+  - Re-organizes the Splitscreen menu panel into 5 dedicated tabs:
+    1. **`[Players]`**: Session status, hardware pad connectivity, dynamic START-to-join monitor, manual spawn/despawn/teleport actions, and dedicated pad dropdowns for P1..P4.
+    2. **`[Displays]`**: The Unified Monitor Management UI with real-time topology visualization, player count dropdown (`2P`, `3P`, `4P`), per-monitor layout & HDR toggles, and click-to-assign player chips.
+    3. **`[Audio]`**: Audio mode (Combined stereo vs. Position-based separated split), L/R channel flip toggle, and center-mix music controls.
+    4. **`[Graphics]`**: Automatically Optimize toggle, target framerate selector (30, 60, 120 FPS), graphics preset selector, granular visual tiers, resolution scaling, and upscaling options.
+    5. **`[Gameplay]`**: Skater physical collision toggle (Solid vs. Ghosted), world traffic & pedestrian density selector (High / Normal / Low / Off), and verbose diagnostic logging toggle.
+- **Asymmetric Role Adaptations**:
+  - Host (Player 1) sees all 5 tabs and retains full administrative control.
+  - Guests (Players 2-4) see only their personal actions (Teleport to P1, Drop Out, Player Preferences [Stance, Invert, Rumble], and Viewport Badge toggle).
+
+### Decision 81: Real-Time Auto-Optimization HUD Widget & Smart FPS Auto-Hide
+- **Top-Right Optimization Status Pill**:
+  - Whenever automatic optimization is actively sampling and adjusting settings (the 15-second dial-in window after player join/dropout or map reload), a sleek, semi-transparent HUD pill is rendered in the top-right corner of the host viewport (where the FPS counter lives):
+    - Format: `Optimizing Graphics...  XX FPS (Target: YY FPS)`
+    - Real-time rolling framerate is displayed and updated every frame.
+- **Auto-Dismiss & Smart Restore**:
+  - Once the 15-second dial-in window expires and settings lock, the "Optimizing..." widget is cleanly dismissed.
+  - **Smart FPS Auto-Hide**:
+    - If the user had *not* manually toggled "Show FPS Counter" ON in Graphics settings, the FPS counter is automatically removed along with the optimization widget, ensuring a clean screen during freeskate.
+    - If the user *had* explicitly enabled "Show FPS Counter", the FPS display remains visible as requested.
+
+### Decision 82: Displays Tab 3-Section Layout & In-Menu Safety Architecture
+- **Displays Tab 3-Section Layout**:
+  1. `Configuration Manager`: "Edit Display Layout For" dropdown (`2 Players`, `3 Players`, `4 Players`) and "Preserve 16:9 Aspect Ratio" toggle.
+  2. `Player Assignment`: Identify Displays action button, vertical player list with dynamic per-display buttons (`[Display 1]`, `[Display 2]`, ...), lighting up the active display and updating instantly.
+  3. `Monitor Configuration`: Per-display card showing resolution, primary flag, occupied players, per-monitor HDR toggle, and an orientation toggle (`Split: Horizontal / Vertical`) rendered when exactly 2 players share that monitor.
+- **In-Menu Safety Architecture**:
+  - All storage serialization (`reskate.storage.set`) converted to pure 1-to-N lists or string-keyed dictionaries to prevent JSON format exceptions.
+  - Page builder callback is fully wrapped in `pcall` with inline error recovery cards, preventing any transient error from ever terminating the plugin VM.
+
+### Decision 83: Finalized Out-of-the-Box & Reset Defaults Configuration Matrix
+- **1. Topology & Displays**:
+  - Out-of-the-box 2-Player Split: **Horizontal (Top / Bottom split)**.
+  - Aspect Ratio Preservation: **On (16:9 Pillarbox / Letterbox)** (maintains singleplayer camera FOV and perspective).
+  - Multi-Monitor Initial Assignment: **Single Monitor by Default** (all players start sharing the Primary Display; multi-monitor tiling is configured on-demand in the Displays tab).
+- **2. Audio Routing**:
+  - Default Audio Mode: **Combined (Full Stereo)** (`full_both`).
+  - Inverted Channels: **Off** (P1 Left, P2 Right).
+  - Pan Spread: 75% pan / 25% bleed.
+- **3. Graphics & Performance**:
+  - Automatically Optimize Graphics: **On** (dynamically adapts fidelity to maintain target framerate).
+  - Default Target Framerate: **60 FPS**.
+  - Default Base Graphics Preset: **Medium**.
+  - Resolution Scaling: Enabled with 90% floor; Sharpness default 50%.
+- **4. Gameplay & HUD**:
+  - Viewport Badges: **On** (quad-colored corner number indicators).
+  - Controller Vibration: **Host Rumble: On**, **Guest Rumble: On**.
+  - Diagnostics: **Verbose Logging: Off**.
+
+### Decision 84: Framerate Parity, Target Framerate Synchronization & Primary Display Default
+- **Removal of "Unlimited" Target Framerate**:
+  - Uncapped rendering in multi-instance splitscreen causes DX12 GPU scheduling starvation where one instance monopolizes GPU compute (e.g. running at 200+ FPS) while others drop to ~25 FPS.
+  - Allowed Target Framerate limits are strictly: `"30 FPS"`, `"60 FPS"`, and `"120 FPS"`. Any legacy uncapped value maps to `"60 FPS"`.
+- **Authoritative In-Memory Framerate & Disk Revert Elimination**:
+  - Target Framerate dropdown changes in Lua call `reskate.splitscreen.set_target_framerate(fps)` alone.
+  - `apply_profile_container_settings_impl` calls `get_splitscreen_graphics_state(false)`, ensuring in-memory settings are authoritative and never clobbered by asynchronous disk persistence.
+- **Rigid Guest Frame Rate Clamping**:
+  - Guest instances derive target framerate directly from IPC shared memory and continuously enforce `ThreeLaneTimeRegulator.DefaultRenderFrequency` (`"30.0"`, `"60.0"`, or `"120.0"`), guaranteeing that guests never run unconstrained.
+- **Primary Display Default Assignment**:
+  - Default monitor assignments dynamically detect the Windows Primary Display (`is_primary == true`) or current host window monitor, ensuring instances remain on the display the game launched on rather than forcing Display 1 (index 0).
+- **Auto-Optimizer Scope Definition**:
+  - Explicitly documents and communicates to the user that Auto-Optimizer manages compute-scaling parameters (Presets, Dynamic Resolution, Upscaler Quality, Shadows, AO, Lighting, Effects, Mesh, Post-Process) while preserving user control over hardware/aesthetic choices (Target FPS, VSync, Upscaler Method, Textures, Ray-Tracing).
+
+### Decision 85: Multi-Monitor Arbitrary Assignment, Minimum Baseline Preset & Cross-Instance Parity
+- **Default Baseline Preset to Minimum ("Low")**:
+  - Out-of-the-box and reset splitscreen graphics preset is changed from `"Medium"` to `"Low"` (minimum) across `SplitscreenIPCState`, `SplitscreenGraphicsState`, `ServiceContext`, `splitscreen.T` seeding, and `main.lua`. This guarantees optimal GPU headroom across 2–4 simultaneous instances on a single system.
+- **Arbitrary Multi-Monitor Layout Freedom**:
+  - `ensure_distinct_monitors_for_layout` clamped indices to `< monitor_count` without forcibly separating players sharing a monitor. When P1 and P2 share Monitor 2 and P3 is on Monitor 3, P2 is no longer displaced to Monitor 3.
+  - Process creation viewport calculation in `splitscreen_spawn.cpp` now uses `compute_assigned_viewports_win32`, ensuring guest processes spawn with exact layout dimensions for their assigned display.
+- **Total Cross-Instance Graphics Parity**:
+  - In `apply_profile_container_settings_impl`, individual settings in `parsed_opts` are now applied unconditionally (not restricted to `"Custom"` preset), ensuring all instances reflect identical shadows, AO, mesh, lighting, and effects.
+- **Uncapped / Unlimited Framerate Elimination**:
+  - Removed `"Unlimited"` from `Launcher/game_settings.cpp`.
+  - In `graphics_labels.cpp`, `plan_labels` truncates `target_uncapped_present_tltr` when `is_splitscreen_profile_active()` is true, ensuring the native pause menu only offers 30, 60, and 120 FPS.
+- **Authoritative Framerate Regulation (60 -> 120 FPS Fix)**:
+  - `set_splitscreen_graphics_state` unconditionally queues `fps_reapply_ticks = 20`, `pending_preset_update = true`, and `pending_fps_update = true`, forcing the game engine to reapply the time regulator when changing between 60 FPS and 120 FPS.
+  - Added periodic 60-tick regulation reinforcement in `splitscreen_service.cpp`.
+
+### Decision 86: Widget String Length Compliance, Controller Menu Navigation Isolation & Aspect Ratio Guidance
+- **Widget String Limit Compliance (<300 chars)**:
+  - Fixed graphics menu build crash caused by `ui:note` exceeding ReSkate's strict 300-character widget length limit (307 characters).
+  - Partitioned into two concise, informative notes (<150 chars each) detailing auto-optimizer dynamic scaling and manual hardware preferences.
+  - Restored full rendering of the Graphics tab, including the "Show FPS Counter" overlay toggle and all post-processing controls.
+- **Controller Menu Navigation Isolation**:
+  - In `Extension/UI/Overlay/overlay_input.cpp:read_controller_sample()`, singleplayer previously OR-merged buttons and sticks across all 4 XInput slots into a unified menu sample.
+  - In multi-instance splitscreen (and when multiple physical gamepads are connected), menu navigation is now strictly isolated to the instance's assigned controller (`get_player_pad(0)` for Host/Player 1, and `get_player_pad(guest_slot)` for Guest instances). Non-assigned controllers are ignored during menu polling, preventing other players' controllers from navigating or altering menu options.
+- **Aspect Ratio Architecture & Guidance**:
+  - Documented engine architectural constraint: Frostbite sets its DirectX 12 swapchain and camera projection matrix strictly at process boot based on startup window parameters (`-Window.Width` / `-Window.Height`).
+  - Guests spawn directly in the tile aspect ratio (e.g. 32:9) and thus project a native ultra-wide FOV without distortion. Host (P1) is already running in 16:9 monitor mode; tiling edge-to-edge on a single monitor causes Windows DWM to scale the 16:9 swapchain into 32:9.
+  - "Preserve 16:9 Aspect Ratio" is confirmed as the necessary, mathematically distortion-free mode for single-monitor splits, maintaining 16:9 framing for both Host and Guests. Added an informative in-menu note clarifying this when Preserve 16:9 is disabled.
+
+  - `set_splitscreen_graphics_state` queues `c.fps_reapply_ticks = 20` and `c.pending_fps_update = true` unconditionally so framerate changes apply immediately on the game thread.
+  - Host and Guest both enforce `ThreeLaneTimeRegulator.DefaultRenderFrequency` (`"30.0"`, `"60.0"`, or `"120.0"`) every 30–60 ticks.
+- **Dedicated Primary Display API & Reset Persistence**:
+  - Added `reskate.splitscreen.get_primary_monitor()` engine API.
+  - Resetting to defaults in `main.lua` explicitly generates and persists `monitor_config_2p`, `monitor_config_3p`, and `monitor_config_4p` targeting the Windows Primary Display.
+
+### Decision 87: Frostbite Runtime Display Re-initialization, 120 FPS Native Key Parity & Continuous Auto-Optimization
+- **Issue 1 Fix (P1 Graphics Dynamic Update in Auto-Optimizer)**:
+  - Removed brittle `reskate.session.active()` guard that held warmup active indefinitely on local loopback.
+  - Replaced rigid 4.0s / 15.0s countdown cutoff (`OPT_WINDOW_DURATION`) with continuous steady-state monitoring: when performance is within budget for 4 seconds without stepping down, the optimizer saves its profile to storage (`save_optimized_graphics_config`) and continues monitoring quietly.
+  - Toggling "Automatically Optimize Graphics" ON in the UI now immediately resets evaluation timers, allowing real-time step adjustments.
+  - In `set_tier_level`: added explicit `reskate.splitscreen.request_tier_rebuild()` to ensure quality steps immediately trigger in-engine pipeline recompilation on Host.
+- **Issue 2 Fix (120 FPS Clamping to 30 FPS Resolved)**:
+  - Root Cause: Skate's Frostbite `TierManager` only defines three choices for `Target Framerate`: `target_30_present_tltr` (30 FPS), `target_60_present_tltr` (60 FPS), and `target_uncapped_present_tltr` (Uncapped). When passing `"target_120_present"`, TierManager failed choice validation and defaulted to index 0 (30 FPS). Additionally, previous code in `graphics_labels.cpp` mutated `*count_ptr = choices - 1`, truncating the choice array in memory.
+  - Solution:
+    - Removed memory count truncation from `graphics_labels.cpp`.
+    - In `graphics_labels.cpp`, mapped `target_uncapped_present_tltr` to display as `"120 FPS"` during splitscreen (`is_splitscreen_profile_active()`).
+    - In `splitscreen_graphics.cpp` and `splitscreen_service.cpp`, mapped `"120 FPS"` to `"target_uncapped_present_tltr"`.
+    - `ThreeLaneTimeRegulator.DefaultRenderFrequency` is set to `"120.0"`.
+    - TierManager successfully accepts the choice without falling back, and Frostbite's regulator caps the frame rate at exactly 120 FPS across all instances.
+- **Issue 3 Implementation (P1 Frostbite Runtime Resolution Re-initialization)**:
+  - Enabled Frostbite runtime display re-initialization on Host (P1) using `execute_contract` (`0x18c7640`), `get_context_contract` (`0x18c6f90`), and `reload_settings_contract` (`0x18d3360`).
+  - Added `lua_startup::apply_runtime_display_resolution(width, height)`: executes Lua script updating `Window.Width`, `Window.Height`, `RenderDevice.FullscreenWidth`, and `RenderDevice.FullscreenHeight`, then invokes native `reload_settings(*settings_manager)`.
+  - When splitscreen starts and tiles windows (e.g. 1920x540 for 32:9 or 960x1080 for 8:9), `tile_windows_edge_to_edge` invokes `apply_runtime_display_resolution` with Host's new dimensions. Frostbite re-evaluates its swapchain and camera projection aspect ratio, eliminating squishing/distortion on P1 when "Preserve 16:9" is disabled.
+  - When splitscreen ends and singleplayer is restored, `restore_host_window` restores Frostbite back to original fullscreen dimensions (e.g. 1920x1080).
+
+### Decision 88: Multi-Instance Resource Scaling & Contention Elimination (RAM & Throughput Optimization)
+- **Root Cause Analysis of 3-4 Player Performance Bottlenecks**:
+  1. **Thread Pool Contention (~70% CPU Underutilization)**:
+     - Frostbite's `JobManager` auto-detects system logical core counts and creates 16-24 worker threads per process. 4 running instances create 64-96 high-priority threads contending for 12-16 CPU cores. Context-switch thrashing and L3 cache invalidations degrade throughput while leaving overall CPU utilization around ~70% due to lock spinwaits.
+  2. **Memory Bloat (24+ GB RAM Footprint)**:
+     - Each independent `Skate.exe` allocates its own full texture streaming pool (2-4 GB) and mesh geometry caches, scaling RAM usage to 20-30 GB and causing paging stalls on systems with 16-32 GB RAM.
+  3. **DXGI / DWM Presentation Serialization (~60% GPU Underutilization)**:
+     - 4 borderless popups presenting simultaneously via DXGI flip-model experience composition queue latency and vertical blank mutex stalls in `dxgkrnl.sys`, preventing the GPU from achieving full pipeline saturation.
+- **Architectural Solutions Implemented in Phase 8**:
+  - **Thread Pool Worker Budgeting**: In `splitscreen_spawn.cpp`, launch secondary instances with clamped worker thread limits (`-JobManager.MaxWorkerThreads <n> -JobManager.ConcurrentWorkerThreadCount <n>` budgeted as `num_logical_cores / total_instances`), ensuring total worker threads match physical hardware.
+  - **Scaled Texture Streaming Memory Pools**: Pass `-TextureStreaming.PoolSizeMB 512 -RenderDevice.TextureStreamingMemoryBudgetMB 512 -RenderDevice.RenderAheadLimit 1 -RenderDevice.TripleBufferingEnable 0` to guest instances. Reduces per-guest memory footprint by 50-60% without affecting Player 1 visual quality.
+  - **DXGI Tear & Latency Unblocking**: Enforce `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` / `DXGI_PRESENT_ALLOW_TEARING` and `IDXGIDevice1::SetMaximumFrameLatency(1)` across all instances to prevent composition blocking stalls.
+  - **Working Set Trimming**: Periodically invoke Win32 `SetProcessWorkingSetSizeEx` during level transitions to return unused physical memory pages to the OS.
+### Decision 89: Permanent Online Multiplayer Isolation & Safety Lockout Architecture
+- **Strategic Pivot**:
+  - Online multiplayer guest support (multiplexing 1–4 couch players over a single SteamID onto `ReSkateServer.exe` or remote P2P hosts) is permanently scrapped to avoid protocol complexity, server-side `routed_source` security exceptions, and multi-player bandwidth/desync debt.
+  - Splitscreen is dedicated 100% to self-contained local couch co-op over local loopback (`127.0.0.1:25200`).
+- **6-Point Isolation & UX Specification**:
+  1. **Dedicated Safety Lockout Phase (Phase 7)**:
+     - Implemented as its own dedicated phase (**Phase 7: Version 3 - Multiplayer Session Isolation & Safety Lockout**) prior to **Phase 8 (Version 4 - Performance, SDK Streamlining & Public Release)**.
+  2. **Online-to-Splitscreen Guard (Hard Guard Toast)**:
+     - If Player 1 is already connected to or hosting an online multiplayer session, pressing START on Controller 2–4 or clicking "Spawn Guest" is refused with a toast: *"Cannot start splitscreen while connected online. Disconnect to start couch co-op."*
+  3. **Browsable Tabs with Disabled Action Buttons**:
+     - While 1+ guests are active, the **Server Browser**, **Quick Match**, and **Host** tabs in the Multiplayer menu remain clickable and browsable, but all **Join / Connect / Host** action buttons are disabled (`ImGui::BeginDisabled`) with explanatory tooltips.
+  4. **Steam Presence Suppression & Invite Toast**:
+     - Steam Rich Presence and lobby advertisement are suppressed/hidden during splitscreen so remote friends cannot attempt to join P1's `127.0.0.1` loopback session.
+     - Incoming Steam invites are blocked with a non-disruptive toast: *"Cannot join online lobby while splitscreen is active."*
+  5. **Console & API Command Guarding**:
+     - `Extension/Multiplayer/Session/session_commands.cpp` intercepts `join` and `host` commands, blocking any non-loopback session creation/connection while `active_guest_count() > 0`.
+  6. **Immediate Dynamic Auto-Unlock on Guest Dropout**:
+     - As soon as all guests leave (guest count drops to 0), P1's loopback session tears down cleanly, Steam Rich Presence restores, and all online multiplayer action buttons re-enable immediately with zero restart required.

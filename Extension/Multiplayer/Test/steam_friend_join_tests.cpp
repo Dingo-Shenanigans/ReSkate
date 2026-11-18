@@ -54,6 +54,14 @@ int main() {
         check(steam_session_presence(model).empty(), "A guest is not told before admission");
         model.connected = true;
         check(steam_session_presence(model) == "9001", "A connected guest tells friends the server they are on");
+        // Phase 7 Slice 7.4: splitscreen suppresses Steam Rich Presence and restores when inactive.
+        check(steam_join_presence(model, true).empty(), "Splitscreen suppresses Steam join presence");
+        check(steam_session_presence(model, true).empty(), "Splitscreen suppresses Steam session presence");
+        model = open;
+        check(steam_join_presence(model, true).empty(), "Splitscreen suppresses host join presence");
+        check(steam_session_presence(model, true).empty(), "Splitscreen suppresses host session presence");
+        check(steam_join_presence(model, false) == "+reskate_lobby 9001", "Ending splitscreen restores join presence");
+        check(steam_session_presence(model, false) == "9001", "Ending splitscreen restores session presence");
         std::cout << "Steam friend join checks passed.\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

@@ -1,5 +1,7 @@
 #include "steam_friend_join.h"
 #include "Extension/Multiplayer/Session/session.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
+#include "Extension/UI/Overlay/overlay.h"
 #include "Engine/Core/Platform/launcher_support.h"
 #include "Engine/Core/Log/logging.h"
 #include <Windows.h>
@@ -83,6 +85,7 @@ struct Api {
     std::uint64_t next_open{}, next_presence{};
     std::string owned, previous, session;
     bool reported_error{};
+    bool last_splitscreen_active{};
     void open() {
         const auto loaded = GetModuleHandleW(L"steam_api64.dll");
         if (!loaded || module) return;
@@ -129,18 +132,35 @@ void tick_steam_friend_join() noexcept {
         if (!api->module || !api->user_handle()) return;
         std::deque<JoinEvent> events;
         { auto& queue = inbox(); std::lock_guard lock(queue.mutex); events.swap(queue.events); }
+        const std::uint32_t guests = splitscreen::active_guest_count();
+        const bool is_guest = splitscreen::is_guest();
+        const bool ss_active = splitscreen::should_suppress_online_presence(guests, is_guest);
+        bool notified_invite_blocked = false;
         for (const auto& event : events) {
             if (now - event.received > 10000) continue;
             // Ignore the base game's lobby events unless the friend explicitly
             // advertised this lobby using ReSkate's namespaced connect value.
             if (!event.rich && (!event.friend_id || steam_join_target(bounded(api->get(api->friends, event.friend_id, "connect"))) != event.lobby)) continue;
+            if (!splitscreen::should_allow_incoming_online_invite(guests, is_guest)) {
+                if (!notified_invite_blocked) {
+                    notified_invite_blocked = true;
+                    overlay::notify(overlay::NoticeLevel::warning, "Splitscreen",
+                        std::string(splitscreen::kSteamInviteBlockedToast));
+                }
+                continue;
+            }
             queue_command("join-friend-lobby", std::to_string(event.lobby), {});
+        }
+        if (ss_active != api->last_splitscreen_active) {
+            api->last_splitscreen_active = ss_active;
+            api->next_presence = 0;
         }
         if (now >= api->next_presence) {
             api->next_presence = now + 2000;
-            api->presence(steam_join_presence(model()));
+            const auto mp = model();
+            api->presence(steam_join_presence(mp, ss_active));
             // Only written when it changes; cleared (an empty value removes the key) on leaving.
-            if (auto session = steam_session_presence(model()); session != api->session &&
+            if (auto session = steam_session_presence(mp, ss_active); session != api->session &&
                 api->set(api->friends, steam_session_key.data(), session.c_str()))
                 api->session = std::move(session);
         }

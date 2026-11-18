@@ -121,18 +121,13 @@ static std::string tier_key_to_preset(std::string_view key) noexcept {
 }
 
 static const char* fps_to_tier_key(std::string_view fps) noexcept {
-    if (fps == "30 FPS" || fps == "30" || fps == "target_30_present_tltr") return "target_30_present_tltr";
-    if (fps == "120 FPS" || fps == "120" || fps == "target_120_present" ||
-        fps == "Uncapped" || fps == "Unlimited" || fps == "target_uncapped_present_tltr") return "target_uncapped_present_tltr";
+    if (fps.find("30") != std::string_view::npos) return "target_30_present_tltr";
     return "target_60_present_tltr";
 }
 
 static std::string tier_key_to_fps(std::string_view key) noexcept {
     if (key.find("30") != std::string_view::npos) return "30 FPS";
-    if (key.find("120") != std::string_view::npos) return "120 FPS";
-    if (key.find("uncapped") != std::string_view::npos || key.find("Unlimited") != std::string_view::npos || key == "0") return "Uncapped";
-    if (key.find("60") != std::string_view::npos) return "60 FPS";
-    return {};
+    return "60 FPS";
 }
 
 static const char* default_value_for_setting(const launcher_game_settings::Setting& setting, int level) noexcept {
@@ -212,9 +207,6 @@ static std::string ensure_complete_options(std::string_view base_options, std::s
             tf_val = "target_30_present_tltr";
             sim_val = "target_30_sim";
         } else if (target_fps == "120 FPS") {
-            tf_val = "target_120_present";
-            sim_val = "target_60_sim";
-        } else if (target_fps == "Uncapped") {
             tf_val = "target_uncapped_present_tltr";
             sim_val = "target_60_sim";
         }
@@ -293,12 +285,6 @@ static void capture_singleplayer_state(
         for (const auto& setting : launcher_game_settings::graphics_options()) {
             auto live_val = read_tier_user_setting(setting.name);
             if (!live_val.empty()) {
-                if (std::string_view(setting.name) == "Target Framerate" && live_val == "target_uncapped_present_tltr") {
-                    const auto freq = named_setting_value("ThreeLaneTimeRegulator.DefaultRenderFrequency");
-                    if (freq.has_value() && freq->starts_with("120")) {
-                        live_val = "target_120_present";
-                    }
-                }
                 set_opt(setting.name, live_val);
             }
         }
@@ -354,12 +340,20 @@ bool apply_profile_container_settings_impl(bool splitscreen) noexcept {
         const std::size_t active_mon_idx = resolve_target_monitor_index(c, c.is_guest);
 
         if (splitscreen) {
-            // Force reload latest splitscreen profile from splitscreen.T on disk
-            const auto ss_state = get_splitscreen_graphics_state(true);
-            want_preset = !ss_state.preset.empty() ? ss_state.preset : "Low";
-            want_fps = !ss_state.target_framerate.empty() ? ss_state.target_framerate : "60 FPS";
-            want_options_str = !ss_state.options_str.empty() ? ss_state.options_str : ensure_complete_options("", want_preset, want_fps);
-            want_hdr = resolve_hdr_for_role(c, c.is_guest);
+            if (c.is_guest) {
+                // For Guest, authoritative profile settings are pushed from Host via IPC
+                want_preset = !c.graphics_preset.empty() ? c.graphics_preset : "Low";
+                want_fps = !c.target_framerate.empty() ? c.target_framerate : "60 FPS";
+                want_options_str = !c.options_str.empty() ? c.options_str : ensure_complete_options("", want_preset, want_fps);
+                want_hdr = resolve_hdr_for_role(c, true);
+            } else {
+                // Host reads in-memory state; only reads disk if in-memory is not initialized (force_disk_load = false)
+                const auto ss_state = get_splitscreen_graphics_state(false);
+                want_preset = !ss_state.preset.empty() ? ss_state.preset : "Low";
+                want_fps = !ss_state.target_framerate.empty() ? ss_state.target_framerate : "60 FPS";
+                want_options_str = !ss_state.options_str.empty() ? ss_state.options_str : ensure_complete_options("", want_preset, want_fps);
+                want_hdr = resolve_hdr_for_role(c, false);
+            }
         } else {
             if (c.saved_sp_options_str.empty()) {
                 capture_singleplayer_state(c, c.saved_sp_preset, c.saved_sp_target_framerate, c.saved_sp_options_str, c.saved_sp_hdr);
@@ -400,10 +394,9 @@ bool apply_profile_container_settings_impl(bool splitscreen) noexcept {
             return false;
         };
 
-        // Pass 2a: Apply GRAPHICS category settings first (when Custom or always to keep TierManager exact)
+        // Pass 2a: Apply GRAPHICS category settings (always applied to keep TierManager exact and parity across instances)
         for (const auto& opt : parsed_opts) {
             if (!is_graphics_category_setting(opt.name)) continue;
-            if (want_preset != "Custom") continue;
 
             std::string tier_val = opt.value;
             if (opt.name == "Ambient Occlusion" && opt.value == "ambient_occlusion_off") {
@@ -449,10 +442,6 @@ bool apply_profile_container_settings_impl(bool splitscreen) noexcept {
         // 3. Apply frame rate regulator cvars immediately and schedule post-TierManager reapply ticks
         if (want_fps == "30 FPS") {
             (void)change_named_setting("ThreeLaneTimeRegulator.DefaultRenderFrequency", "30.0", false);
-        } else if (want_fps == "120 FPS") {
-            (void)change_named_setting("ThreeLaneTimeRegulator.DefaultRenderFrequency", "120.0", false);
-        } else if (want_fps == "Uncapped") {
-            (void)change_named_setting("ThreeLaneTimeRegulator.DefaultRenderFrequency", "240.0", false);
         } else {
             (void)change_named_setting("ThreeLaneTimeRegulator.DefaultRenderFrequency", "60.0", false);
         }
@@ -546,7 +535,7 @@ void set_optimize_graphics(bool enabled) noexcept {
     std::lock_guard lock(c.mutex);
     if (c.is_guest) return; // P1 only (Decision 56, Decision 59)
     c.optimize_graphics = enabled;
-    if (c.splitscreen_profile_active || c.child_process || c.is_spawning.load()) {
+    if (is_splitscreen_active_ctx(c) || c.splitscreen_profile_active) {
         c.pending_preset_update.store(true, std::memory_order_relaxed);
     }
     if (c.ipc_state) {
@@ -627,7 +616,7 @@ void set_show_fps(bool show) noexcept {
     if (c.is_guest) return; // P1 only
     c.show_fps = show;
     g_show_fps.store(show, std::memory_order_relaxed);
-    if (c.splitscreen_profile_active || c.child_process || c.is_spawning.load()) {
+    if (is_splitscreen_active_ctx(c) || c.splitscreen_profile_active) {
         c.pending_fps_update.store(true, std::memory_order_relaxed);
     }
     if (c.ipc_state) {
@@ -829,6 +818,8 @@ void set_splitscreen_graphics_state(const SplitscreenGraphicsState& state) noexc
         }
     } catch (...) {}
 
+    if (resolved_fps != "30 FPS") resolved_fps = "60 FPS";
+
     std::string resolved_opts = ensure_complete_options(state.options_str, resolved_preset, resolved_fps);
 
     // Sync target_framerate, Target Simulation, and per-monitor HDR flags into resolved_opts
@@ -893,11 +884,10 @@ void set_splitscreen_graphics_state(const SplitscreenGraphicsState& state) noexc
                 c.ipc_state->sequence, c.ipc_state->graphics_preset, c.ipc_state->target_framerate,
                 c.ipc_state->monitor_hdr[0] ? "On" : "Off", c.ipc_state->monitor_hdr[1] ? "On" : "Off");
         }
-        if (c.splitscreen_profile_active || c.child_process || c.is_spawning.load()) {
-            log_verbose("[Splitscreen] [Graphics] Splitscreen active; queuing live TierManager update on game thread.");
-            c.pending_preset_update.store(true, std::memory_order_relaxed);
-            c.pending_fps_update.store(true, std::memory_order_relaxed);
-        }
+        c.fps_reapply_ticks = 20;
+        c.pending_preset_update.store(true, std::memory_order_relaxed);
+        c.pending_fps_update.store(true, std::memory_order_relaxed);
+        log_verbose("[Splitscreen] [Graphics] Queued live TierManager and FPS regulator update on game thread.");
     }
 
     // 2. Persist to splitscreen.T on disk asynchronously so the calling thread (UI / Lua) is never stalled
@@ -939,30 +929,43 @@ void apply_splitscreen_graphics_preset(std::string_view preset) noexcept {
         current.options_str = launcher_game_settings::preset_options(current.options_str, level);
     }
     set_splitscreen_graphics_state(current);
+    auto& c = ctx();
+    if (is_splitscreen_active_ctx(c) || c.splitscreen_profile_active) {
+        c.pending_preset_update.store(true, std::memory_order_relaxed);
+    }
 }
 
 void reset_splitscreen_graphics_to_defaults() noexcept {
     try {
-        auto& c = ctx();
-        std::string sp_preset;
-        std::string sp_framerate;
-        std::string sp_options_str;
-        bool sp_hdr = false;
-
-        if (c.graphics_overridden && !c.saved_sp_options_str.empty()) {
-            sp_preset = c.saved_sp_preset;
-            sp_framerate = c.saved_sp_target_framerate;
-            sp_options_str = c.saved_sp_options_str;
-            sp_hdr = c.saved_sp_hdr;
-        } else {
-            capture_singleplayer_state(c, sp_preset, sp_framerate, sp_options_str, sp_hdr);
-        }
+        bool sp_hdr = detect_system_hdr();
 
         SplitscreenGraphicsState reset_state{};
-        reset_state.preset = sp_preset;
-        reset_state.target_framerate = sp_framerate;
-        reset_state.options_str = sp_options_str;
-        reset_state.monitor_hdr.fill(sp_hdr);
+        reset_state.preset = "Low";
+        reset_state.target_framerate = "60 FPS";
+        reset_state.options_str = launcher_game_settings::preset_options("", 0);
+        try {
+            auto opts = launcher_game_settings::parse_options(reset_state.options_str);
+            const auto set_opt = [&](std::string_view name, std::string_view val) {
+                for (auto& o : opts) {
+                    if (o.name == name) { o.value = std::string(val); return; }
+                }
+                opts.push_back({std::string(name), std::string(val)});
+            };
+            set_opt("Resolution Scale Enable", "resolution_scaling_on");
+            set_opt("Resolution", "resolution_scale_1");
+            set_opt("Frame Synthesis Mode", "frame_synthesis_mode_off");
+            set_opt("Target Framerate", "target_60_present_tltr");
+            set_opt("Target Simulation", "target_60_sim");
+            set_opt("Global Graphics Quality", "global_graphics_quality_low");
+            for (std::size_t m = 0; m < kMaxMonitors; ++m) {
+                set_opt(std::format("SplitscreenHDR_M{}", m + 1), is_monitor_windows_hdr_enabled(m) ? "1" : "0");
+            }
+            reset_state.options_str = launcher_game_settings::join_options(opts);
+        } catch (...) {}
+
+        for (std::size_t m = 0; m < kMaxMonitors; ++m) {
+            reset_state.monitor_hdr[m] = is_monitor_windows_hdr_enabled(m);
+        }
         reset_state.show_fps = is_show_fps();
         log_verbose("[Splitscreen] [Graphics] Reset state resolved: Preset='{}', TargetFPS='{}', HDR={}, ShowFPS={}",
             reset_state.preset, reset_state.target_framerate, sp_hdr ? "On" : "Off", reset_state.show_fps ? "true" : "false");
@@ -970,8 +973,8 @@ void reset_splitscreen_graphics_to_defaults() noexcept {
         set_splitscreen_graphics_state(reset_state);
 
         logging::log(logging::Level::info, logging::Channel::runtime,
-            "[Splitscreen] Reset splitscreen graphics to singleplayer defaults: Preset={}, Target={}, HDR={}",
-            sp_preset, sp_framerate, sp_hdr ? "On" : "Off");
+            "[Splitscreen] Reset splitscreen graphics to defaults: Preset={}, Target={}, HDR={}",
+            reset_state.preset, reset_state.target_framerate, sp_hdr ? "On" : "Off");
     } catch (const std::exception& e) {
         logging::log(logging::Level::warning, logging::Channel::runtime,
             "[Splitscreen] reset_splitscreen_graphics_to_defaults error: {}", e.what());
@@ -983,59 +986,93 @@ void reset_splitscreen_graphics_to_defaults() noexcept {
 
 bool splitscreen_apply_tier_setting(std::string_view key, std::string_view value) noexcept {
     auto& c = ctx();
-    if (c.is_guest) {
-        return apply_tier_user_setting(key, value);
-    }
 
-    auto state = get_splitscreen_graphics_state(false);
-    launcher_game_settings::Options opts;
-    try {
-        opts = launcher_game_settings::parse_options(state.options_str);
-    } catch (...) {}
-
-    bool found = false;
-    for (auto& o : opts) {
-        if (o.name == key) {
-            o.value = std::string(value);
-            found = true;
-            break;
+    {
+        std::lock_guard lock(c.mutex);
+        if (c.options_str.empty()) {
+            const auto state = get_splitscreen_graphics_state(false);
+            c.options_str = state.options_str;
+            c.graphics_preset = state.preset;
+            c.target_framerate = state.target_framerate;
         }
-    }
-    if (!found) {
-        opts.push_back({std::string(key), std::string(value)});
-    }
 
-    if (key == "Target Framerate") {
-        const auto fps = tier_key_to_fps(value);
-        if (!fps.empty()) state.target_framerate = fps;
-    } else if (key == "Global Graphics Quality" || key == "Graphics Quality") {
-        const auto p = tier_key_to_preset(value);
-        if (!p.empty()) state.preset = p;
-    } else if (state.preset != "Custom") {
-        state.preset = "Custom";
+        launcher_game_settings::Options opts;
+        try {
+            opts = launcher_game_settings::parse_options(c.options_str);
+        } catch (...) {}
+
+        bool found = false;
         for (auto& o : opts) {
-            if (o.name == "Global Graphics Quality" || o.name == "Graphics Quality") {
-                o.value = "Custom";
+            if (o.name == key) {
+                o.value = std::string(value);
+                found = true;
+                break;
             }
         }
+        if (!found) {
+            opts.push_back({std::string(key), std::string(value)});
+        }
+
+        if (key == "Target Framerate") {
+            const auto fps = tier_key_to_fps(value);
+            if (!fps.empty()) c.target_framerate = fps;
+        } else if (key == "Global Graphics Quality" || key == "Graphics Quality") {
+            const auto p = tier_key_to_preset(value);
+            if (!p.empty()) c.graphics_preset = p;
+        } else if (c.graphics_preset != "Custom") {
+            c.graphics_preset = "Custom";
+            for (auto& o : opts) {
+                if (o.name == "Global Graphics Quality" || o.name == "Graphics Quality") {
+                    o.value = "Custom";
+                }
+            }
+        }
+
+        try {
+            c.options_str = launcher_game_settings::join_options(opts);
+        } catch (...) {}
+
+        if (c.ipc_state) {
+            strncpy_s(c.ipc_state->graphics_preset, c.graphics_preset.c_str(), sizeof(c.ipc_state->graphics_preset) - 1);
+            strncpy_s(c.ipc_state->target_framerate, c.target_framerate.c_str(), sizeof(c.ipc_state->target_framerate) - 1);
+            strncpy_s(c.ipc_state->options_str, c.options_str.c_str(), sizeof(c.ipc_state->options_str) - 1);
+            ++c.ipc_state->sequence;
+        }
     }
 
-    try {
-        state.options_str = launcher_game_settings::join_options(opts);
-    } catch (...) {}
-    set_splitscreen_graphics_state(state);
+    const bool ok = apply_tier_user_setting(key, value);
 
-    if (c.splitscreen_profile_active || c.child_process || c.is_spawning.load()) {
-        return apply_tier_user_setting(key, value);
+    if (key == "Mesh Quality") {
+        if (value.find("ultra") != std::string_view::npos) {
+            (void)apply_tier_user_setting("Scalablearchitecture", "scalable_architecture_ultra");
+        } else if (value.find("high") != std::string_view::npos) {
+            (void)apply_tier_user_setting("Scalablearchitecture", "scalable_architecture_high");
+        } else if (value.find("medium") != std::string_view::npos) {
+            (void)apply_tier_user_setting("Scalablearchitecture", "scalable_architecture_medium");
+        } else {
+            (void)apply_tier_user_setting("Scalablearchitecture", "scalable_architecture_low");
+        }
     }
-    return true;
+
+    return ok;
 }
 
 std::string splitscreen_read_tier_setting(std::string_view key) noexcept {
     auto& c = ctx();
-    if (c.is_guest || c.splitscreen_profile_active || c.child_process) {
-        return read_tier_user_setting(key);
+    // 1. Authoritative check: live in-memory options_str (reflects splitscreen_apply_tier_setting immediately)
+    {
+        std::lock_guard lock(c.mutex);
+        if (!c.options_str.empty()) {
+            try {
+                const auto opts = launcher_game_settings::parse_options(c.options_str);
+                for (const auto& o : opts) {
+                    if (o.name == key) return o.value;
+                }
+            } catch (...) {}
+        }
     }
+
+    // 2. Check splitscreen state options_str from disk / cache
     const auto state = get_splitscreen_graphics_state(false);
     try {
         const auto opts = launcher_game_settings::parse_options(state.options_str);
@@ -1043,6 +1080,8 @@ std::string splitscreen_read_tier_setting(std::string_view key) noexcept {
             if (o.name == key) return o.value;
         }
     } catch (...) {}
+
+    // 3. Fall back to reading live TierManager UI tree
     return read_tier_user_setting(key);
 }
 

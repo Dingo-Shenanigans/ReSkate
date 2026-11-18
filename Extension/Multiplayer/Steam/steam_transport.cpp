@@ -128,13 +128,14 @@ struct SteamTransport::Impl {
     ESteamNetworkingAvailability (*relay_network)(void *, RelayNetwork *){};
     void (*debug_output)(void *, ESteamNetworkingSocketsDebugOutputType, void (*)(ESteamNetworkingSocketsDebugOutputType, const char *)){};
     // The options of a connection by address: as options(), without the one about relays.
-    std::array<SteamNetworkingConfigValue_t, 5> direct_options() {
-        std::array<SteamNetworkingConfigValue_t, 5> out{};
+    std::array<SteamNetworkingConfigValue_t, 6> direct_options() {
+        std::array<SteamNetworkingConfigValue_t, 6> out{};
         out[4].SetInt32(k_ESteamNetworkingConfig_NagleTime, packing_us ? packing_us : 5000);
         out[0] = callback_option();
         out[1].SetInt32(k_ESteamNetworkingConfig_SendRateMax, send_rate);
         out[2].SetInt32(k_ESteamNetworkingConfig_SendRateMin, send_rate);
         out[3].SetInt32(k_ESteamNetworkingConfig_SendBufferSize, 4 * 1024 * 1024);
+        out[5].SetInt32(k_ESteamNetworkingConfig_IPLocalHost_AllowWithoutAuth, 2);
         return out;
     }
     // A guest's direct attempt at its host did not come up (no answer, refused, or not the
@@ -772,7 +773,13 @@ void SteamTransport::poll() {
         const bool direct = p.direct_listener && event.m_info.m_hListenSocket == p.direct_listener;
         auto remote_id = id;
         if (direct && splitscreen::is_enabled() && (remote_id == p.state.local_id || !remote_id)) {
-            remote_id = offline_steam::guest_steam_id(1);
+            for (std::uint32_t slot = 1; slot <= 3; ++slot) {
+                const auto candidate = offline_steam::guest_steam_id(slot);
+                if (p.links.find(candidate) == p.links.end()) {
+                    remote_id = candidate;
+                    break;
+                }
+            }
             logging::log(logging::Level::info, logging::Channel::network,
                 "[Splitscreen] Remapped loopback guest remote_id from 0x{:016x} to virtualized 0x{:016x}",
                 id, remote_id);

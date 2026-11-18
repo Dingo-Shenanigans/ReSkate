@@ -483,11 +483,31 @@ ControllerSample read_controller_sample() {
     auto& slots = xinput_slots();
     if (get_state) request_xinput_probe(slots);
     const auto connected_slots = slots.connected.load();
+
+    // Determine if menu input should be isolated to a single player's pad.
+    // In splitscreen (or guest instance) or when multiple controllers are connected,
+    // restrict menu navigation to the instance's assigned controller so other players'
+    // controllers do not bleed into the menu.
+    DWORD isolate_slot = XUSER_MAX_COUNT;
+    bool enforce_isolation = false;
+    if (dingosdk::splitscreen::is_guest()) {
+        enforce_isolation = true;
+        isolate_slot = dingosdk::splitscreen::get_player_pad(dingosdk::splitscreen::guest_slot());
+    } else if (dingosdk::splitscreen::is_enabled() || dingosdk::splitscreen::is_splitscreen_active()) {
+        enforce_isolation = true;
+        isolate_slot = dingosdk::splitscreen::get_player_pad(0);
+    }
+
+    if (enforce_isolation && isolate_slot >= XUSER_MAX_COUNT) {
+        return {};
+    }
+
     unsigned connected = 0;
     ControllerSample result;
     for (DWORD slot = 0; get_state && slot < XUSER_MAX_COUNT; ++slot) {
+        if (isolate_slot < XUSER_MAX_COUNT && slot != isolate_slot) continue;
         const unsigned bit = 1u << slot;
-        if (!(connected_slots & bit)) continue;
+        if (isolate_slot == XUSER_MAX_COUNT && !(connected_slots & bit)) continue;
         XINPUT_STATE sample{};
         if (get_state(slot, &sample) != ERROR_SUCCESS) { slots.connected.fetch_and(~bit); continue; }
         connected |= bit;

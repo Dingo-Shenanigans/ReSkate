@@ -1826,6 +1826,31 @@ struct FakeGame final : Game {
         return {true, {}, favorite_keys, favorite_generation};
     }
     std::uint64_t favorites_generation() override { return favorite_generation; }
+    std::set<std::string> disabled_menu_options;
+    void menu_disable_option(std::string_view name) override {
+        disabled_menu_options.insert(std::string(name));
+    }
+    void menu_enable_option(std::string_view name) override {
+        disabled_menu_options.erase(std::string(name));
+    }
+    void menu_clear_disabled_options() override {
+        disabled_menu_options.clear();
+    }
+    bool menu_is_option_disabled(std::string_view name) override {
+        return disabled_menu_options.find(std::string(name)) != disabled_menu_options.end();
+    }
+    std::vector<std::string> menu_disabled_options() override {
+        return {disabled_menu_options.begin(), disabled_menu_options.end()};
+    }
+    std::map<std::string, std::string> splitscreen_tier_settings;
+    bool splitscreen_apply_tier_setting(std::string_view key, std::string_view value) override {
+        splitscreen_tier_settings[std::string(key)] = std::string(value);
+        return true;
+    }
+    std::string splitscreen_read_tier_setting(std::string_view key) override {
+        const auto it = splitscreen_tier_settings.find(std::string(key));
+        return it != splitscreen_tier_settings.end() ? it->second : std::string{};
+    }
     bool called(std::string_view part) const {
         return std::any_of(calls.begin(), calls.end(), [&](const auto& c) { return c.find(part) != std::string::npos; });
     }
@@ -4357,6 +4382,7 @@ void splitscreen_plugin_runs_with_permission() {
         assert(type(reskate.splitscreen.request_tier_rebuild) == "function")
         assert(type(reskate.splitscreen.get_monitors_info) == "function")
         assert(type(reskate.splitscreen.identify_monitors) == "function")
+        assert(type(reskate.splitscreen.get_primary_monitor) == "function")
         assert(type(reskate.splitscreen.get_player_monitor) == "function")
         assert(type(reskate.splitscreen.set_player_monitor) == "function")
         assert(type(reskate.splitscreen.is_monitor_windows_hdr_enabled) == "function")
@@ -4377,6 +4403,10 @@ void splitscreen_plugin_runs_with_permission() {
         reskate.splitscreen.set_preserve_aspect(true)
         assert(reskate.splitscreen.is_preserve_aspect_ratio() == false)
         reskate.splitscreen.apply_tier_setting("Global Graphics Quality", "global_graphics_quality_low")
+        reskate.splitscreen.apply_tier_setting("Resolution Scale Enable", "resolution_scaling_on")
+        assert(reskate.splitscreen.read_tier_setting("Resolution Scale Enable") == "resolution_scaling_on", "read_tier_setting returns applied value")
+        reskate.splitscreen.apply_tier_setting("Shadows", "shadows_medium")
+        assert(reskate.splitscreen.read_tier_setting("Shadows") == "shadows_medium", "read_tier_setting returns applied shadows")
         reskate.splitscreen.request_tier_rebuild()
         local mons = reskate.splitscreen.get_monitors_info()
         assert(type(mons) == "table")
@@ -4409,6 +4439,65 @@ void splitscreen_menu_survives_player_joining() {
     // Print logs
     for (const auto& l : environment.logs) std::cout << "LOG: " << l << "\n";
     check(!environment.pages.empty(), "Splitscreen page still published after player joined\n" + environment.all());
+    check(!environment.panels.empty() && environment.panels[0].columns == 1,
+          "Splitscreen menu page uses 1-column layout\n" + environment.all());
+}
+
+void plugins_can_disable_and_enable_menu_options() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    host.apply({script("menu-control", R"(
+        assert(reskate.menu.is_option_disabled("Store") == false)
+        reskate.menu.disable_option("Store")
+        assert(reskate.menu.is_option_disabled("Store") == true)
+        reskate.menu.disable_option({"Social", "Hub"})
+        assert(reskate.menu.is_option_disabled("Social") == true)
+        assert(reskate.menu.is_option_disabled("Hub") == true)
+        local list = reskate.menu.disabled_options()
+        assert(#list == 3)
+
+        reskate.menu.enable_option("Hub")
+        assert(reskate.menu.is_option_disabled("Hub") == false)
+        assert(reskate.menu.is_option_disabled("Store") == true)
+
+        reskate.menu.clear_disabled_options()
+        assert(reskate.menu.is_option_disabled("Store") == false)
+        assert(#reskate.menu.disabled_options() == 0)
+
+        assert(reskate.menu.is_side_option_disabled("Settings") == false)
+        reskate.menu.disable_side_option("Settings")
+        assert(reskate.menu.is_side_option_disabled("Settings") == true)
+        reskate.menu.disable_side_option({"Experimental Settings", "Report", "Feedback", "Credits"})
+        assert(reskate.menu.is_side_option_disabled("Credits") == true)
+        reskate.menu.enable_side_option("Settings")
+        assert(reskate.menu.is_side_option_disabled("Settings") == false)
+        reskate.menu.clear_disabled_options()
+        reskate.menu.page("OneCol", {columns = 1}, function(ui)
+            ui:columns(1)
+            ui:label("One column page")
+        end)
+        reskate.log("menu options controlled")
+    )", R"("menu")"), script("menu-control-denied", R"(
+        local ok, why = pcall(reskate.menu.disable_option, "Store")
+        assert(not ok and why:find('needs the "menu" permission', 1, true), tostring(why))
+        ok, why = pcall(reskate.menu.is_option_disabled, "Store")
+        assert(not ok and why:find('needs the "menu" permission', 1, true), tostring(why))
+        reskate.log("menu control permission denied")
+    )")});
+    running(host, "menu-control", environment);
+    running(host, "menu-control-denied", environment);
+    check(environment.logged("menu options controlled"),
+          "A plugin with menu permission can disable, check, and clear menu options\n" + environment.all());
+    check(environment.logged("menu control permission denied"),
+          "Without menu permission disable_option and is_option_disabled are rejected\n" + environment.all());
+    check(game.disabled_menu_options.empty(), "clear_disabled_options cleared fake game disabled options");
+
+    environment.panels_open = true;
+    environment.shown = "menu-control";
+    ticks(host, environment, 5);
+    check(!environment.panels.empty() && environment.panels[0].columns == 1,
+          "Page with {columns = 1} records 1 column in panel\n" + environment.all());
 }
 
 void a_permission_must_be_declared() {
@@ -4440,6 +4529,8 @@ void a_permission_must_be_declared() {
         ok, err = pcall(reskate.splitscreen.apply_tier_setting, "Global Graphics Quality", "global_graphics_quality_low")
         assert(not ok and err:find("needs the \"splitscreen\" permission"), err)
         ok, err = pcall(reskate.splitscreen.get_monitors_info)
+        assert(not ok and err:find("needs the \"splitscreen\" permission"), err)
+        ok, err = pcall(reskate.splitscreen.get_primary_monitor)
         assert(not ok and err:find("needs the \"splitscreen\" permission"), err)
         ok, err = pcall(reskate.board.parameters, "deck")
         assert(not ok and err:find("needs the \"board\" permission"), err)
@@ -11024,6 +11115,7 @@ int main() {
         run(one_plugins_score_line_shows_at_a_time);
         run(splitscreen_plugin_runs_with_permission);
         run(splitscreen_menu_survives_player_joining);
+        run(plugins_can_disable_and_enable_menu_options);
         run(plugins_choose_stand_ins);
         run(plugins_read_and_hide_other_players_items);
         run(plugins_add_chat_commands);

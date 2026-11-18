@@ -1799,6 +1799,8 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
         if (static std::uint64_t next_presence{}; dingosdk::discord_presence::available() && GetTickCount64() >= next_presence) {
             next_presence = GetTickCount64() + 2000;
             const auto mp = dingosdk::multiplayer::model();
+            const bool ss_active = dingosdk::splitscreen::should_suppress_online_presence(
+                dingosdk::splitscreen::active_guest_count(), dingosdk::splitscreen::is_guest());
             const bool session = mp.active && !mp.echo && (mp.hosting || mp.connected);
             // A destination is "root|level": the level names the map. Maps ReSkate adds are "reskate <name>".
             const std::string_view destination = session && !mp.map.empty() ? std::string_view(mp.map) : std::string_view(r.multiplayer_map);
@@ -1806,7 +1808,9 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
             if (map.size() > 8 && (map.starts_with("reskate ") || map.starts_with("ReSkate "))) map.erase(0, 8);
             dingosdk::discord_presence::Presence presence;
             presence.details = map.empty() ? std::string("Skating") : "On " + map;
-            if (!session) {
+            if (ss_active) {
+                presence.state = "Couch co-op splitscreen";
+            } else if (!session) {
                 presence.state = "Solo skating";
             } else {
                 // A session behind a password keeps its name to itself.
@@ -1826,8 +1830,17 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
         // A session the player chose to join from Discord, once the game can join one.
         if (static std::string discord_join; dingosdk::discord_presence::available()) {
             if (auto asked = dingosdk::discord_presence::take_join(); !asked.empty()) discord_join = std::move(asked);
-            if (!discord_join.empty() && multiplayer_ready && dingosdk::multiplayer::queue_command("join", discord_join, ""))
-                discord_join.clear();
+            if (!discord_join.empty() && multiplayer_ready) {
+                if (!dingosdk::splitscreen::is_session_command_allowed(
+                        "join", discord_join, dingosdk::splitscreen::active_guest_count(),
+                        dingosdk::splitscreen::is_guest())) {
+                    discord_join.clear();
+                    dingosdk::overlay::notify(dingosdk::overlay::NoticeLevel::warning, "Splitscreen",
+                        "Cannot join online lobby while splitscreen is active.");
+                } else if (dingosdk::multiplayer::queue_command("join", discord_join, "")) {
+                    discord_join.clear();
+                }
+            }
         }
         dingosdk::tick_local_developer_hoodie(r.base, client, multiplayer_ready);
         dingosdk::tick_local_developer_board(r.base, client, multiplayer_ready);

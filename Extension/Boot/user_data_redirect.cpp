@@ -4,6 +4,7 @@
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/user_data_paths.h"
 #include "Extension/Splitscreen/splitscreen_service.h"
+#include "Launcher/game_settings.h"
 
 #include <Windows.h>
 #include <ShlObj.h>
@@ -109,6 +110,15 @@ static std::wstring redirect_if_splitscreen(LPCWSTR path) {
     return result;
 }
 
+static std::string narrow_path(LPCWSTR wstr) {
+    if (!wstr) return {};
+    int size = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
+    if (size <= 1) return {};
+    std::string s(static_cast<std::size_t>(size - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wstr, -1, s.data(), size, nullptr, nullptr);
+    return s;
+}
+
 HANDLE WINAPI hooked_create_file_w(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
     LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition,
     DWORD dwFlagsAndAttributes, HANDLE hTemplateFile) {
@@ -119,13 +129,31 @@ HANDLE WINAPI hooked_create_file_w(LPCWSTR lpFileName, DWORD dwDesiredAccess, DW
     ScopedRedirectGuard guard;
     const auto redirected = redirect_if_splitscreen(lpFileName);
     const LPCWSTR path = !redirected.empty() ? redirected.c_str() : lpFileName;
-    // Always permit shared reading and writing for splitscreen container files so
-    // Host and Guest instances can concurrently access and update the shared splitscreen.T profile.
-    if (path && (wcsstr(path, L"splitscreen.T") != nullptr || wcsstr(path, L"splitscreen.\u2122") != nullptr)) {
+    // Always permit shared reading and writing for splitscreen container and save profile files so
+    // Host and Guest instances can concurrently access and update profiles without sharing violations.
+    const bool is_save_or_profile = path && (
+        wcsstr(path, L"splitscreen.") != nullptr ||
+        wcsstr(path, L"skate.") != nullptr ||
+        wcsstr(path, L"ProfileSettings") != nullptr ||
+        wcsstr(path, L"GuestProfile_") != nullptr ||
+        wcsstr(path, L"savedcpu.score") != nullptr ||
+        wcsstr(path, L"device_signature") != nullptr ||
+        wcsstr(path, L"tier-manager") != nullptr
+    );
+    if (is_save_or_profile) {
         dwShareMode |= (FILE_SHARE_READ | FILE_SHARE_WRITE);
     }
-    return original_create_file_w.load()(path, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
+    const auto handle = original_create_file_w.load()(path, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
         dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
+    if (is_save_or_profile && splitscreen::is_verbose_logging()) {
+        const auto err = (handle == INVALID_HANDLE_VALUE) ? GetLastError() : 0;
+        logging::log(handle == INVALID_HANDLE_VALUE ? logging::Level::warning : logging::Level::debug,
+            logging::Channel::runtime,
+            "[Splitscreen] CreateFileW {}: {} (share=0x{:x}, access=0x{:x}, err={})",
+            handle == INVALID_HANDLE_VALUE ? "FAILED" : "OK",
+            narrow_path(path), dwShareMode, dwDesiredAccess, err);
+    }
+    return handle;
 }
 
 DWORD WINAPI hooked_get_file_attributes_w(LPCWSTR lpFileName) {
@@ -197,6 +225,11 @@ HRESULT WINAPI folder_path(HWND owner, int folder, HANDLE token, DWORD flags, LP
     const bool isolated = local && user_data::development_requested();
     try {
         note("SHGetFolderPathW", static_cast<unsigned long>(folder & CSIDL_FOLDER_MASK), local && SUCCEEDED(result));
+        if (splitscreen::is_verbose_logging() && path) {
+            logging::log(logging::Level::debug, logging::Channel::runtime,
+                "[Splitscreen] SHGetFolderPathW (folder=0x{:x}, redirected={}) -> {}",
+                folder, (local && SUCCEEDED(result)), narrow_path(path));
+        }
         if (!local || FAILED(result) || !path) return result;
         const auto target = redirected_local_app_data().wstring();
         if (target.size() >= MAX_PATH) {
@@ -217,6 +250,11 @@ HRESULT WINAPI known_folder_path(REFKNOWNFOLDERID id, DWORD flags, HANDLE token,
     const bool isolated = local && user_data::development_requested();
     try {
         note("SHGetKnownFolderPath", id.Data1, local && SUCCEEDED(result));
+        if (splitscreen::is_verbose_logging() && path && *path) {
+            logging::log(logging::Level::debug, logging::Channel::runtime,
+                "[Splitscreen] SHGetKnownFolderPath (redirected={}) -> {}",
+                (local && SUCCEEDED(result)), narrow_path(*path));
+        }
         if (!local || FAILED(result) || !path) return result;
         const auto target = redirected_local_app_data().wstring();
         const auto bytes = (target.size() + 1) * sizeof(wchar_t);
@@ -378,8 +416,30 @@ void ensure_splitscreen_profile_container() noexcept {
                     const auto ss_dir = entry.path() / L"splitscreen.T";
                     if (!sp_dir.empty() && !fs::exists(ss_dir, ec)) {
                         copy_container_directory(sp_dir, ss_dir);
+                        try {
+                            auto saved = launcher_game_settings::load(ss_dir);
+                            if (!saved.folders.empty()) {
+                                launcher_game_settings::Values changes;
+                                const std::string low_opts = launcher_game_settings::preset_options("", 0);
+                                auto opts = launcher_game_settings::parse_options(low_opts);
+                                const auto set_opt = [&](std::string_view name, std::string_view val) {
+                                    for (auto& o : opts) {
+                                        if (o.name == name) { o.value = std::string(val); return; }
+                                    }
+                                    opts.push_back({std::string(name), std::string(val)});
+                                };
+                                set_opt("Resolution Scale Enable", "resolution_scaling_on");
+                                set_opt("Resolution", "resolution_scale_1");
+                                set_opt("Frame Synthesis Mode", "frame_synthesis_mode_off");
+                                set_opt("Target Framerate", "target_60_present_tltr");
+                                set_opt("Target Simulation", "target_60_sim");
+                                set_opt("Global Graphics Quality", "global_graphics_quality_low");
+                                changes[launcher_game_settings::options_key] = launcher_game_settings::join_options(opts);
+                                launcher_game_settings::save(saved, changes, "");
+                            }
+                        } catch (...) {}
                         logging::log(logging::Level::info, logging::Channel::runtime,
-                            "[Splitscreen] Created splitscreen.T by cloning singleplayer container");
+                            "[Splitscreen] Created splitscreen.T with Low preset defaults");
                     }
                 }
             }

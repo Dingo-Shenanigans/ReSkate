@@ -322,6 +322,9 @@ public:
         if (action == "boost_offboard") return queue(DebugAction::add_offboard_up_velocity, true);
         return "there is no such control";
     }
+    void run_console_command(std::string_view command) override {
+        dingosdk::runtime::detail::execute_console_command(std::string(command));
+    }
     // The game's whole HUD, as `hideui` hides it, while any plugin asks; as it was when none does.
     void hide_hud(std::string_view plugin, bool hidden) override {
         const bool before = !hud_hiders_.empty();
@@ -2965,10 +2968,17 @@ private:
     bool splitscreen_is_audio_inverted() override { return splitscreen::is_audio_inverted(); }
     void splitscreen_spawn_p2() override { splitscreen::spawn_p2(); }
     void splitscreen_despawn_p2() override { splitscreen::despawn_p2(); }
+    void splitscreen_spawn_guest(std::uint32_t slot, std::uint32_t pad_slot) override { splitscreen::spawn_guest(slot, pad_slot); }
+    void splitscreen_despawn_guest(std::uint32_t slot) override { splitscreen::despawn_guest(slot); }
+    void splitscreen_despawn_all_guests() override { splitscreen::despawn_all_guests(); }
     void splitscreen_dropout() override { splitscreen::dropout(); }
     bool splitscreen_is_p2_spawned() override { return splitscreen::is_p2_spawned(); }
+    bool splitscreen_is_guest_spawned(std::uint32_t slot) override { return splitscreen::is_guest_spawned(slot); }
+    std::uint32_t splitscreen_active_player_count() override { return splitscreen::active_player_count(); }
+    std::uint32_t splitscreen_guest_slot() override { return splitscreen::guest_slot(); }
     bool splitscreen_is_active() override { return splitscreen::is_splitscreen_active(); }
     void splitscreen_teleport_p2_to_p1() override { splitscreen::teleport_p2_to_p1(); }
+    void splitscreen_teleport_guest_to_p1(std::uint32_t slot) override { splitscreen::teleport_guest_to_p1(slot); }
     void splitscreen_set_pad(std::uint32_t player, std::uint32_t pad) override { splitscreen::set_player_pad(player, pad); }
     std::uint32_t splitscreen_get_pad(std::uint32_t player) override { return splitscreen::get_player_pad(player); }
     void splitscreen_set_verbose_logging(bool enabled) override { splitscreen::set_verbose_logging(enabled); }
@@ -3006,11 +3016,20 @@ private:
     void splitscreen_identify_monitors() override {
         splitscreen::identify_monitors();
     }
+    std::uint32_t splitscreen_get_primary_monitor() override {
+        return splitscreen::get_primary_monitor();
+    }
     std::uint32_t splitscreen_get_player_monitor(std::uint32_t player) override {
         return splitscreen::get_player_monitor(player);
     }
     void splitscreen_set_player_monitor(std::uint32_t player, std::uint32_t monitor) override {
         splitscreen::set_player_monitor(player, monitor);
+    }
+    std::string splitscreen_get_monitor_layout(std::size_t monitor) override {
+        return std::string(splitscreen::layout_name(splitscreen::get_monitor_layout(monitor)));
+    }
+    void splitscreen_set_monitor_layout(std::size_t monitor, std::string_view layout) override {
+        splitscreen::set_monitor_layout(monitor, splitscreen::parse_layout(layout));
     }
     bool splitscreen_is_monitor_windows_hdr(std::size_t monitor) override {
         return splitscreen::is_monitor_windows_hdr_enabled(monitor);
@@ -3029,6 +3048,39 @@ private:
     }
     void splitscreen_request_tier_rebuild() override {
         request_tier_rebuild();
+    }
+    bool splitscreen_is_in_cas() override {
+        return splitscreen::is_in_cas();
+    }
+    bool splitscreen_is_cas_maximized() override {
+        return splitscreen::is_cas_maximized();
+    }
+    void splitscreen_set_cas_maximized(bool maximize) override {
+        splitscreen::set_cas_maximized(maximize);
+    }
+    bool splitscreen_toggle_cas_maximized() override {
+        return splitscreen::toggle_cas_maximized();
+    }
+    bool splitscreen_is_guest_rumble() override {
+        return splitscreen::is_guest_rumble();
+    }
+    void splitscreen_set_guest_rumble(bool rumble) override {
+        splitscreen::set_guest_rumble(rumble);
+    }
+    void menu_disable_option(std::string_view name) override {
+        multiplayer::disable_native_menu_option(name);
+    }
+    void menu_enable_option(std::string_view name) override {
+        multiplayer::enable_native_menu_option(name);
+    }
+    void menu_clear_disabled_options() override {
+        multiplayer::clear_disabled_native_menu_options();
+    }
+    bool menu_is_option_disabled(std::string_view name) override {
+        return multiplayer::is_native_menu_option_disabled(name);
+    }
+    std::vector<std::string> menu_disabled_options() override {
+        return multiplayer::disabled_native_menu_options();
     }
 
     std::uintptr_t base_;

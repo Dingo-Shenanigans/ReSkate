@@ -426,6 +426,12 @@ std::vector<int> plan_card_columns(const std::vector<float>& heights) {
     return columns;
 }
 }
+namespace {
+bool s_single_column_cards = false;
+}
+void set_single_column_cards(bool single) noexcept { s_single_column_cards = single; }
+bool is_single_column_cards() noexcept { return s_single_column_cards; }
+
 void begin_card(SkateMenu& menu, const char* id, const char* title, const char* subtitle) {
     ImGui::PushID(id);
     ImGuiWindow* window = ImGui::GetCurrentWindow();
@@ -434,7 +440,9 @@ void begin_card(SkateMenu& menu, const char* id, const char* title, const char* 
     const ImGuiID card_id = ImGui::GetID("##card");
     float left = cursor.x, right = cursor.x + avail, top = cursor.y;
     int column = -1;
-    if (card_depth == 0 && shown_layout == menu_layout_hub && avail >= px(two_column_width)) {
+    if (s_single_column_cards) {
+        right = cursor.x + std::min(avail, px(single_card_width));
+    } else if (card_depth == 0 && shown_layout == menu_layout_hub && avail >= px(two_column_width)) {
         auto& flow = card_flow;
         const int frame_count = ImGui::GetFrameCount();
         const bool carries_on = flow.window == window && flow.frame == frame_count && std::abs(cursor.x - flow.next.x) < 0.5f &&

@@ -46,21 +46,14 @@ bool Context::execute(std::string_view source) const {
     return native && source.size() <= std::numeric_limits<unsigned>::max() &&
         execute_native(native, source.data(), static_cast<unsigned>(source.size()), nullptr);
 }
-bool add_callback(std::uintptr_t base, Callback callback, std::string& error) {
+bool initialize_lua_startup(std::uintptr_t base, std::string& error) {
     std::lock_guard lock(install_mutex);
     error.clear();
-    const auto count = callback_count.load(std::memory_order_relaxed);
-    if (!callback || count >= callbacks.size() || (installed_base && installed_base != base)) {
-        error = "Cannot register the Lua startup callback"; return false;
+    if (installed_base && installed_base == base) return true;
+    if (installed_base && installed_base != base) {
+        error = "Lua startup already initialized with a different base";
+        return false;
     }
-    for (std::size_t index = 0; index < count; ++index) if (callbacks[index] == callback) return true;
-    if (installed_base) {
-        callbacks[count] = callback;
-        callback_count.store(count + 1, std::memory_order_release);
-        return true;
-    }
-    // Shared with the explicit display override so only one Detours hook owns
-    // native startup. These are the previously inspected September 2026 ABIs.
     namespace lua = addr::lua_startup;
     constexpr game::build::Fingerprint contracts[]{
         lua::startup_contract, lua::execute_contract, lua::get_context_contract, lua::reload_settings_contract};
@@ -69,14 +62,33 @@ bool add_callback(std::uintptr_t base, Callback callback, std::string& error) {
         SIZE_T read{};
         if (!base || !ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(base + contract.rva),
                 actual.data(), actual.size(), &read) || read != actual.size() || actual != contract.bytes) {
-            error = "Native Lua startup contract does not match the supported game"; return false;
+            error = "Native Lua startup contract does not match the supported game";
+            return false;
         }
     }
-    auto* target = reinterpret_cast<void*>(base + contracts[0].rva);
     execute_native = reinterpret_cast<Execute>(base + contracts[1].rva);
     get_context = reinterpret_cast<decltype(get_context)>(base + contracts[2].rva);
     reload_settings = reinterpret_cast<decltype(reload_settings)>(base + contracts[3].rva);
     settings_manager = reinterpret_cast<void**>(base + addr::engine::settings_manager);
+    installed_base = base;
+    return true;
+}
+bool add_callback(std::uintptr_t base, Callback callback, std::string& error) {
+    if (!initialize_lua_startup(base, error)) return false;
+    std::lock_guard lock(install_mutex);
+    error.clear();
+    const auto count = callback_count.load(std::memory_order_relaxed);
+    if (!callback || count >= callbacks.size()) {
+        error = "Cannot register the Lua startup callback"; return false;
+    }
+    for (std::size_t index = 0; index < count; ++index) if (callbacks[index] == callback) return true;
+    if (original.load(std::memory_order_acquire)) {
+        callbacks[count] = callback;
+        callback_count.store(count + 1, std::memory_order_release);
+        return true;
+    }
+    namespace lua = addr::lua_startup;
+    auto* target = reinterpret_cast<void*>(base + lua::startup_contract.rva);
     Startup trampoline{};
     auto status = hook_prepare(target, reinterpret_cast<void*>(&startup), reinterpret_cast<void**>(&trampoline));
     if (status != HookOk || !trampoline) {
@@ -91,7 +103,34 @@ bool add_callback(std::uintptr_t base, Callback callback, std::string& error) {
         hook_remove(target); callback_count.store(0, std::memory_order_release);
         error = "Cannot enable Lua startup hook: " + std::to_string(status); return false;
     }
-    installed_base = base;
     return true;
+}
+
+bool apply_runtime_display_resolution(unsigned width, unsigned height) {
+    std::lock_guard lock(install_mutex);
+    if (!execute_native || !get_context || !reload_settings || !settings_manager || !*settings_manager) {
+        return false;
+    }
+    void* ctx = get_context();
+    if (!ctx) return false;
+
+    const std::string script = "Window=Window or {}\nRenderDevice=RenderDevice or {}\nWindow.Width=" +
+        std::to_string(width) + "\nWindow.Height=" + std::to_string(height) +
+        "\nRenderDevice.FullscreenWidth=" + std::to_string(width) +
+        "\nRenderDevice.FullscreenHeight=" + std::to_string(height) +
+        "\nWindow.AutoSize=false\nWindow.FullscreenAutoSize=false"
+        "\nRenderDevice.FullscreenModeEnable=false\nRenderDevice.WindowedBorderless=false";
+
+    if (!execute_native(ctx, script.data(), static_cast<unsigned>(script.size()), nullptr)) {
+        return false;
+    }
+    try {
+        reload_settings(*settings_manager);
+        logging::log(logging::Level::info, logging::Channel::graphics,
+            "[Display] Successfully re-initialized runtime display resolution: {}x{}", width, height);
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 }

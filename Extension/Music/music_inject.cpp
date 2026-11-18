@@ -294,30 +294,42 @@ std::uint64_t process_hook(std::uintptr_t player, std::uintptr_t mixer) {
             seen->rate.store(static_cast<std::uint32_t>(rate), std::memory_order_relaxed);
             if (seconds) seen->seconds.store(seconds, std::memory_order_relaxed);
         }
+        const std::uint32_t dur = seen ? seen->seconds.load(std::memory_order_relaxed) : seconds;
+        const bool stations_own = seen && station_file[0] && std::strncmp(seen->name, station_file, sizeof(station_file)) == 0;
+        const bool is_soundtrack = stations_own || (dur >= 30);
+
+        if (splitscreen::is_splitscreen_active()) {
+            const auto s_mode = splitscreen::get_audio_mode();
+            if (s_mode == splitscreen::AudioMode::spatial_pan) {
+                // Split Audio: No music at all in any game or menu
+                if (is_soundtrack) {
+                    silence_block(buffer, frames, channels);
+                }
+                return result;
+            } else {
+                // Combined Audio: P2-P4 have music muted; P1 music is listened to by all
+                if (splitscreen::is_guest() && is_soundtrack) {
+                    silence_block(buffer, frames, channels);
+                    return result;
+                }
+            }
+        }
+
         // A song of the game's own (a minute or more, both sides), for plugins listening to the
         // music, while the station's sound is not going through the game in its place.
-        if (channels >= 2 && rate >= 8000.0f && music_listen::wanted() && !flowing() &&
-            (seen ? seen->seconds.load(std::memory_order_relaxed) : seconds) >= 60)
+        if (channels >= 2 && rate >= 8000.0f && music_listen::wanted() && !flowing() && dur >= 60)
             listen_to(reader, buffer, frames, rate);
         const int mode = which.load(std::memory_order_relaxed);
-        splitscreen::process_music_stream(reinterpret_cast<void*>(buffer), frames, channels);
         const bool sp = spatial_active();
         if ((!mode || !spotify_station::active()) && !sp) return result;
         if (channels < 2 || rate < 8000.0f) return result;
 
-        // The station's own carrier was captured on the first process_hook after song_begun
-        // (via station_song_begins -> capture_next). Every other reader is a world emitter or
-        // short loop; mode 1 skips < 60s readers that aren't the station, mode 3 skips all
-        // non-station readers.
-        const bool stations_own = seen && station_file[0] && std::strncmp(seen->name, station_file, sizeof(station_file)) == 0;
-        const std::uint32_t dur = seen ? seen->seconds.load(std::memory_order_relaxed) : seconds;
         if (mode && spotify_station::active() && !(mode == 1 && !stations_own && dur < 60) && !(mode == 3 && !stations_own)) {
             if (replace(reader, buffer, frames, channels, rate)) {
                 last_replaced.store(GetTickCount64(), std::memory_order_relaxed);
                 replaced_blocks.fetch_add(1, std::memory_order_relaxed);
                 replaced_frames.fetch_add(frames, std::memory_order_relaxed);
                 if (seen) seen->replaced.fetch_add(1, std::memory_order_relaxed);
-                splitscreen::process_music_stream(reinterpret_cast<void*>(buffer), frames, channels);
             }
         }
         if (sp) {

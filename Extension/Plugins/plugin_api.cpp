@@ -643,6 +643,14 @@ struct ApiFunctions {
         plugin.print(text_of(L, 1));
         return 0;
     }
+    static int console_run(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "console", "reskate.console.run");
+        std::size_t length = 0;
+        const char* text = luaL_checklstring(L, 1, &length);
+        game_of(plugin).run_console_command(std::string_view(text, length));
+        return 0;
+    }
     static int storage_get(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "storage", "reskate.storage");
@@ -952,7 +960,7 @@ void Api::install(Plugin& plugin, lua_State* L) {
     add_functions(L, "level", {{"current", F::level}});
     add_functions(L, "package", {{"read", F::read}, {"read_json", F::read_json}, {"list", F::list}, {"variants", F::variants}, {"choose", F::choose}});
     add_functions(L, "json", {{"encode", F::encode}, {"decode", F::decode}});
-    add_functions(L, "console", {{"command", F::command}, {"print", F::console_print}});
+    add_functions(L, "console", {{"command", F::command}, {"print", F::console_print}, {"run", F::console_run}});
     add_functions(L, "storage", {{"get", F::storage_get}, {"set", F::storage_set}, {"add", F::storage_add}, {"keys", F::storage_keys}});
     add_functions(L, "skater", {{"get", F::skater_get}, {"position", F::skater_position}, {"heading", F::skater_heading},
                                 {"speed", F::skater_speed}, {"on_ground", F::skater_on_ground}, {"teleport", F::skater_teleport}});

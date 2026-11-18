@@ -4,22 +4,46 @@
 #include <cstdint>
 #include <vector>
 #include <Windows.h>
+#include <timeapi.h>
 
 namespace dingosdk::splitscreen::detail {
 
-// Two Frostbite instances each start a job worker per core and the workers spin, so on a shared
-// CPU the one that is not the foreground process (which Windows gives longer time slices) is
-// starved. Each instance gets its own half of the logical processors instead. Halves are split
-// by index, which keeps hyper-thread siblings together.
+// Two Frostbite instances each start a job worker per core. On systems with >=16 logical threads,
+// disjoint halves of processors are assigned to keep instances from competing for time slices.
+// On systems with <16 logical threads, partitioning affinity starves Frostbite's worker threads and
+// drops tick rate below 60 Hz (causing slow motion); instead, high-resolution timer periods (1ms),
+// disabling Windows EcoQoS power throttling, and elevating process priority to ABOVE_NORMAL ensure
+// neither instance is starved regardless of which window has OS focus.
 static std::atomic<DWORD_PTR> g_original_affinity{0};
 
 void partition_cpu(bool guest) noexcept {
+    timeBeginPeriod(1);
+
+#if defined(PROCESS_POWER_THROTTLING_CURRENT_VERSION)
+    PROCESS_POWER_THROTTLING_STATE power_throttling{};
+    power_throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    power_throttling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    power_throttling.StateMask = 0;
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &power_throttling, sizeof(power_throttling));
+#endif
+
+    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+
     DWORD_PTR process_mask = 0, system_mask = 0;
     if (!GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask)) return;
     DWORD_PTR expected = 0;
     g_original_affinity.compare_exchange_strong(expected, process_mask);
     const DWORD_PTR mask = half_affinity_mask(system_mask, guest);
-    if (!mask) return;
+    if (!mask) {
+        if (process_mask != system_mask && system_mask != 0) {
+            SetProcessAffinityMask(GetCurrentProcess(), system_mask);
+            logging::log(logging::Level::info, logging::Channel::runtime,
+                "[Splitscreen] CPU affinity restored to full system mask for {}: {:#x} -> {:#x}",
+                guest ? "guest" : "host",
+                static_cast<std::uint64_t>(process_mask), static_cast<std::uint64_t>(system_mask));
+        }
+        return;
+    }
     const bool ok = SetProcessAffinityMask(GetCurrentProcess(), mask) != 0;
     logging::log(logging::Level::info, logging::Channel::runtime,
         "[Splitscreen] CPU affinity for {}: {:#x} -> {:#x} ({})", guest ? "guest" : "host",
@@ -27,6 +51,8 @@ void partition_cpu(bool guest) noexcept {
 }
 
 void restore_cpu() noexcept {
+    timeEndPeriod(1);
+    SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
     const DWORD_PTR original = g_original_affinity.exchange(0);
     if (original) SetProcessAffinityMask(GetCurrentProcess(), original);
 }

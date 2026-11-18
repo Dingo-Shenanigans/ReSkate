@@ -413,6 +413,7 @@ public:
     // "noclip_on", "noclip_off", "boost_forward", "boost_up", "boost_offboard": queued as the
     // console's own are, under the host's rules.
     virtual std::string control(std::string_view) { return unavailable; }
+    virtual void run_console_command(std::string_view /*command*/) {}
     // The game's HUD hidden while any plugin asks; given back when the last one stops asking.
     virtual void hide_hud(std::string_view /*plugin*/, bool) {}
     // ---- the world -------------------------------------------------------------------------------
@@ -1535,10 +1536,17 @@ public:
     virtual bool splitscreen_is_audio_inverted() { return false; }
     virtual void splitscreen_spawn_p2() {}
     virtual void splitscreen_despawn_p2() {}
+    virtual void splitscreen_spawn_guest(std::uint32_t /*slot*/, std::uint32_t /*pad_slot*/) {}
+    virtual void splitscreen_despawn_guest(std::uint32_t /*slot*/) {}
+    virtual void splitscreen_despawn_all_guests() {}
     virtual void splitscreen_dropout() {}
     virtual bool splitscreen_is_p2_spawned() { return false; }
+    virtual bool splitscreen_is_guest_spawned(std::uint32_t /*slot*/) { return false; }
+    virtual std::uint32_t splitscreen_active_player_count() { return 1; }
+    virtual std::uint32_t splitscreen_guest_slot() { return 0; }
     virtual bool splitscreen_is_active() { return false; }
     virtual void splitscreen_teleport_p2_to_p1() {}
+    virtual void splitscreen_teleport_guest_to_p1(std::uint32_t /*slot*/) {}
     virtual void splitscreen_set_pad(std::uint32_t /*player*/, std::uint32_t /*pad*/) {}
     virtual std::uint32_t splitscreen_get_pad(std::uint32_t /*player*/) { return 0; }
     virtual void splitscreen_set_verbose_logging(bool /*enabled*/) {}
@@ -1567,14 +1575,30 @@ public:
     };
     virtual std::vector<PluginMonitorInfo> splitscreen_get_monitors_info() { return {}; }
     virtual void splitscreen_identify_monitors() {}
+    virtual std::uint32_t splitscreen_get_primary_monitor() { return 0; }
     virtual std::uint32_t splitscreen_get_player_monitor(std::uint32_t /*player*/) { return 0; }
     virtual void splitscreen_set_player_monitor(std::uint32_t /*player*/, std::uint32_t /*monitor*/) {}
+    virtual std::string splitscreen_get_monitor_layout(std::size_t /*monitor*/) { return "horizontal"; }
+    virtual void splitscreen_set_monitor_layout(std::size_t /*monitor*/, std::string_view /*layout*/) {}
     virtual bool splitscreen_is_monitor_windows_hdr(std::size_t /*monitor*/) { return false; }
     virtual bool splitscreen_is_monitor_hdr(std::size_t /*monitor*/) { return false; }
     virtual void splitscreen_set_monitor_hdr(std::size_t /*monitor*/, bool /*enabled*/) {}
     virtual bool splitscreen_apply_tier_setting(std::string_view /*key*/, std::string_view /*value*/) { return false; }
     virtual std::string splitscreen_read_tier_setting(std::string_view /*key*/) { return {}; }
     virtual void splitscreen_request_tier_rebuild() {}
+    virtual bool splitscreen_is_in_cas() { return false; }
+    virtual bool splitscreen_is_cas_maximized() { return false; }
+    virtual void splitscreen_set_cas_maximized(bool /*maximize*/) {}
+    virtual bool splitscreen_toggle_cas_maximized() { return false; }
+    virtual bool splitscreen_is_guest_rumble() { return true; }
+    virtual void splitscreen_set_guest_rumble(bool /*rumble*/) {}
+
+    // ---- menu options -------------------------------------------------------------------------------
+    virtual void menu_disable_option(std::string_view /*name*/) {}
+    virtual void menu_enable_option(std::string_view /*name*/) {}
+    virtual void menu_clear_disabled_options() {}
+    virtual bool menu_is_option_disabled(std::string_view /*name*/) { return false; }
+    virtual std::vector<std::string> menu_disabled_options() { return {}; }
 };
 
 // "F7", "Ctrl+K", "Shift+Alt+1", "Space"; or a pad combo, "Pad.LB+Pad.RB", "Pad.A", "Pad.Up"...

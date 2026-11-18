@@ -630,6 +630,7 @@ std::vector<plugin_ui::Panel> Plugin::build_panels(const std::vector<plugin_ui::
         if (state_ != State::running) break;
         plugin_ui::Panel panel{id_, entry.title, {}};
         panel.page = page;
+        panel.columns = entry.columns;
         building_ = &panel;
         lua_getref(L_, entry.function);
         lua_getref(L_, ui_table_);

@@ -115,18 +115,23 @@ bool per_device_group(std::uintptr_t group) {
 }
 // Runs on every get of an option outside the cloud groups: the key is compared first, and
 // only a key from the table costs anything more.
-void apply_own_default(std::uintptr_t group, const char* key, const NativeSettingValue* result) {
+void apply_own_default(std::uintptr_t group, const char* key, const NativeSettingValue*& result) {
     char text[64];
     const auto length = memory::peek_cstring(reinterpret_cast<std::uintptr_t>(key), text, sizeof(text));
     if (length <= 0) return;
     const std::string_view name(text, static_cast<std::size_t>(length));
     for (const auto& own : own_defaults) {
         if (name != own.key) continue;
-        if (!per_device_group(group) || local_preference(own.applied).value_or(false)) return;
+        static const bool is_guest = (wcsstr(GetCommandLineW(), L"-splitscreen-guest") != nullptr);
+        if (!per_device_group(group) || (!is_guest && local_preference(own.applied).value_or(false))) return;
         NativeSettingValue native{};
         const auto current = native_setting_json(result);
         if (!current || !current->is_boolean() || !memory::peek(reinterpret_cast<std::uintptr_t>(result), native)) return;
-        if (current->get<bool>() != own.value && !restore_native_scalar<bool>(group, key, native.type, dingosdk::Json(own.value))) return;
+        if (current->get<bool>() != own.value) {
+            if (!restore_native_scalar<bool>(group, key, native.type, dingosdk::Json(own.value))) return;
+            result = native_settings().get(group, key);
+        }
+        if (local_preference(own.applied).value_or(false)) return;
         set_local_preference(own.applied, true);
         dingosdk::logging::event(dingosdk::logging::Channel::settings,
             dingosdk::Json{{"event", "local_native_default_applied"}, {"key", std::string(own.key)}, {"value", own.value}}.dump().c_str());
@@ -152,6 +157,17 @@ bool replace_camera_height(const char* key, std::uintptr_t type, const NativeSet
         !memory::peek(reinterpret_cast<std::uintptr_t>(native.data), byte) || byte > 1) return false;
     high = listener(byte != 0);
     return high != (byte != 0);
+}
+
+bool block_guest_party_narration(const char* key, std::uintptr_t type, bool& forced) noexcept {
+    static const bool is_guest = (wcsstr(GetCommandLineW(), L"-splitscreen-guest") != nullptr);
+    if (!is_guest || type != local_runtime().base + native_types::native_bool) return false;
+    constexpr std::string_view kKey = "Accessibility_Party_Menu_Narration";
+    char text[kKey.size() + 1];
+    if (memory::peek_cstring(reinterpret_cast<std::uintptr_t>(key), text, sizeof(text)) !=
+            static_cast<std::ptrdiff_t>(kKey.size()) || kKey != text) return false;
+    forced = false;
+    return true;
 }
 }
 
@@ -209,7 +225,7 @@ bool native_setting_set(std::uintptr_t group, const char* key, std::uintptr_t ty
     bool high{};
     const NativeSettingValue kept{type, &high};
     // The original setter clones the boxed value, so `kept` only needs to outlive the call.
-    if (replace_camera_height(key, type, value, high)) value = &kept;
+    if (replace_camera_height(key, type, value, high) || block_guest_party_narration(key, type, high)) value = &kept;
     const bool changed = native_settings().set(group, key, type, value);
     PreserveError preserve;
     try {
