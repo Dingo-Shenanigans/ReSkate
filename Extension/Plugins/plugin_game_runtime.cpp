@@ -2167,8 +2167,10 @@ public:
     // And not while chat, the console or a search box is typed in: reskate.input.key is read by
     // plugins that never ask reskate.input.allowed, and a letter of a chat message opened their
     // menus and drove their vehicles (binds were always held back there, take_presses above).
+    // Secondary splitscreen guest instances spoof GetForegroundWindow() for pad/render focus,
+    // so they never read Player 1's physical keyboard presses via reskate.input.key.
     bool key_down(int virtual_key) override {
-        return joystick::game_in_foreground() && !overlay::text_entry_open() && overlay::key_down(virtual_key);
+        return !splitscreen::is_guest() && joystick::game_in_foreground() && !overlay::text_entry_open() && overlay::key_down(virtual_key);
     }
     int mouse_wheel() override { return overlay::take_mouse_wheel(); }
     // One read of the overlay's mouse a call, shared out: every plugin that read it in the last two

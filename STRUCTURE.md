@@ -113,7 +113,8 @@ The game's native ABI and plain data models, no hooks:
 |---|---|
 | `Abi/` | native strings, data layouts, transforms, callback queue |
 | `Build/` | `supported_build.h` (hashes, Steam depot/manifest pins), `fingerprint.h`, `image_identity`, `addresses.h` |
-| `Build/20260929/` | one header per area with every address, fingerprint and patch for this `Skate.exe` build, as `addr::<area>::<name>` |`r`n| `Input/` | controller bindings, PlayStation reports, voice input, a plugin's replacement pad output (`pad_output.h`), held gameplay options |
+| `Build/20260929/` | one header per area with every address, fingerprint and patch for this `Skate.exe` build, as `addr::<area>::<name>` |
+| `Input/` | controller bindings, PlayStation reports, voice input, a plugin's replacement pad output (`pad_output.h`), held gameplay options |
 | `Multiplayer/` | session model and limits, tick/voice/distance settings, role commands, chat rate |
 | `Profile/` | progression, player card, object persistence models |
 | `Rendering/` | draw packets, graphics controls |
@@ -146,7 +147,8 @@ commands and a `Test/` folder.
 | `ReplayKeyframes/` | replay keyframe curves and settings |
 | `Scripting/` | Lua startup, native blocking |
 | `Settings/` | gameplay/native/user settings, input bindings, engine tweaks, replay drafts |
-| `Skater/` | first person, noclip, free flight, physics tuning, no-bail, AI skaters, x-ray, breakable deck, launches and pad hiding for plugins, trick watch, pose offsets on the drawn pose, rail target choice and movement reads for plugins |`r`n| `Splitscreen/` | multi-instance local splitscreen service: child process spawner, Win32 Job Object lifecycle, `SetWindowPos` borderless tiling, ProtoInput-style fake focus (focus API hooks, focus message loop), per-instance XInput virtualization, audio pan matrix, local loopback IPC. See "Splitscreen architecture" below |
+| `Skater/` | first person, noclip, free flight, physics tuning, no-bail, AI skaters, x-ray, breakable deck, launches and pad hiding for plugins, trick watch, pose offsets on the drawn pose, rail target choice and movement reads for plugins |
+| `Splitscreen/` | multi-instance local splitscreen service: child process spawner, Win32 Job Object lifecycle, `SetWindowPos` borderless tiling, ProtoInput-style fake focus (focus API hooks, focus message loop), per-instance XInput virtualization, audio pan matrix, local loopback IPC. See "Splitscreen architecture" below |
 | `Throwdowns/` | native throwdowns, custom (plugin) modes, relay and wire format |
 | `Trainer/` | trick trainer: waypoints, jumps, landings, presets |
 | `Travel/` | location travel |
@@ -181,8 +183,8 @@ SDK's own, display only and never counted.
 The Luau plugin host. A plugin is a folder in `Mods/` with a `reskate-plugin.json`.
 - `plugin_discovery`, `plugin_manifest` — find and read plugins.
 - `plugin_vm`, `plugin_runtime`, `plugin_host` — the sandboxed Luau VM and plugin lifecycle.
-- `plugin_api*.cpp` â€” the `reskate.*` API (game, world, physics, UI, splitscreen, more); `plugin_game*`, `plugin_camera`, `plugin_joystick`.
-- `Test/` â€” the host tests, and in `Test/fixtures/` the plugins they load.
+- `plugin_api*.cpp` — the `reskate.*` API (game, world, physics, UI, splitscreen, more); `plugin_game*`, `plugin_camera`, `plugin_joystick`.
+- `Test/` — the host tests, and in `Test/fixtures/` the plugins they load.
 - `plugin_ui`, `plugin_sound`, `plugin_wave`, `plugin_http`, `plugin_session_feed`, `plugin_wire` — pages, audio, HTTP, multiplayer messages.
 - `plugin_picture`, `plugin_api_picture` — [`reskate.picture`](https://docs.reskate.dev/plugins/api/picture): a picture composed
   from drawing steps and written as a PNG, drawn off the client thread (WIC for pictures, DirectWrite for fonts; Windows only).

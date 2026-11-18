@@ -390,6 +390,7 @@ flowchart TD
   - **Slice 8.1: C++ / Luau Boundary Audit & Codebase Minimization**:
     - Scrutinize every line added to `Extension/Splitscreen/`, `Extension/Boot/`, and `Extension/Plugins/`.
     - Move all non-engine logic (window layout calculations, margin offsets, resolution aspect math, optimization heuristics, menu state machines, and IPC coordination) strictly into Luau in `Mods/splitscreen/`.
+    - Evaluate leveraging new upstream `reskate.files`, `reskate.picture`, `reskate.screen.shader`, and `reskate.ui` primitives where applicable to further shrink C++ helper surface.
     - Strip dead code, redundant helpers, and prototype scaffolding from `ReSkate.dll`.
   - **Slice 8.2: Multi-Instance Engine Resource Scaling & Contention Elimination (Decisions 82, 88)**:
     - **Frostbite Worker Thread Pool Clamping (Resolving ~70% CPU Contention)**:
@@ -1394,3 +1395,13 @@ flowchart TD
      - `Extension/Multiplayer/Session/session_commands.cpp` intercepts `join` and `host` commands, blocking any non-loopback session creation/connection while `active_guest_count() > 0`.
   6. **Immediate Dynamic Auto-Unlock on Guest Dropout**:
      - As soon as all guests leave (guest count drops to 0), P1's loopback session tears down cleanly, Steam Rich Presence restores, and all online multiplayer action buttons re-enable immediately with zero restart required.
+
+### Decision 90: Upstream `origin/main` (`8515e164`) Rebase Integrations & Compatibility
+- **Integrated Engine & Plugin Infrastructure**:
+  - **`reskate.input.key` Guest Keyboard Isolation (`952e9d41`, `plugin_game_runtime.cpp`)**: Gated `RealGame::key_down` with `!splitscreen::is_guest()` alongside upstream's `joystick::game_in_foreground() && !overlay::text_entry_open()`, ensuring background guest processes spoofing `GetForegroundWindow()` never read Player 1's physical keyboard presses via `reskate.input.key` while retaining virtual gamepad reads.
+  - **Guest Mesh Pool Scaling (`aaab4f00`, `splitscreen_spawn.cpp`)**: `create_guest_environment_block` injects `RESKATE_MESH_POOL_MB=520` by default for child instances unless overridden in the host environment, capping Frostbite's mesh streaming pool on both San Vansterdam and custom maps regardless of the host's `RESKATE_MAP_MESH_POOL_MB` launcher setting.
+  - **Same-Tick Plugin Teleports (`aaab4f00`, `client_tick.cpp`)**: `dingosdk::send_waiting_teleport()` runs immediately after `plugins::tick_plugin_settings()`, reducing spawn-to-P1 and `/tp` execution latency to a single frame.
+  - **Sharp Plugin Fonts & Retained-Memory GC (`295a6b86`, `b4c82795`, `8515e164`, `plugin_overlay.cpp`, `plugin_vm.cpp`)**: Splitscreen's viewport badges (`d:text` scaled fonts) automatically select the sharpest font face nearest the pixel size, and the plugin VM uses retained-memory garbage collection (`collect_when_nearly_full`, 512 MB default heap, user-configurable `PLUGINS -> LIMITS`).
+  - **Multi-Instance Engine & GPU Stall Fixes (`8597e1bc`, `67593a1e`, `7aa2c6ed`)**: Integrated single-heap GI descriptor heap layout (`descriptor_heap_size.cpp`), macOS Wine job worker wait-state guards (`engine_tweaks.cpp`), and DLSS frame generation resource retention (`frame_generation_retain.cpp`).
+  - **Host Menu Lobby Limit Clamping (`e4b7eacd`, `multiplayer_menu.cpp`)**: Phase 7 host lockout UI seamlessly preserves `ImGuiSliderFlags_AlwaysClamp` on `multiplayer_lobby_player_limit` (32 players).
+  - **Permissions Registry (`plugin_manifest.cpp`, `plugin_approval.cpp`)**: Merged all 6 new upstream capabilities (`effects.game`, `screen.shader`, `world.shader`, `world.sets`, `skater.copy`, `files.folders`) with `"splitscreen"` for 71 total recognized permissions.

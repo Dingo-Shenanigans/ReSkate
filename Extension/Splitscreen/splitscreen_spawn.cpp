@@ -298,6 +298,11 @@ static std::vector<wchar_t> create_guest_environment_block(std::uint32_t slot, s
     env_map[L"RESKATE_WINDOW_HEIGHT"] = std::to_wstring(height);
     env_map[L"RESKATE_SPLITSCREEN_VERBOSE"] = verbose ? L"1" : L"0";
     env_map[L"RESKATE_SPLITSCREEN_ASPECT"] = preserve_aspect ? L"1" : L"0";
+    // Cap Frostbite's per-guest mesh streaming pool via upstream's RESKATE_MESH_POOL_MB override
+    // (Runtime/client_tick.cpp) unless already overridden by the host environment.
+    if (env_map.find(L"RESKATE_MESH_POOL_MB") == env_map.end()) {
+        env_map[L"RESKATE_MESH_POOL_MB"] = L"520";
+    }
 
     std::vector<wchar_t> buffer;
     for (const auto& [k, v] : env_map) {
