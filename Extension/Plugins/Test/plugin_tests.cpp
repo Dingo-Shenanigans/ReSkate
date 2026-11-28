@@ -1616,6 +1616,8 @@ struct FakeGame final : Game {
     GameMenu game_menu() override { ++menu_reads; return menu_now; }
     MenuState menu_state_now; // what is up over the game (menu.state, menu_changed)
     MenuState menu_state() override { return menu_state_now; }
+    std::optional<double> replay_time_now; // the replay editor's playhead (menu.replay_time)
+    std::optional<double> replay_time() override { return replay_time_now; }
     std::string capture_start(std::string_view plugin, const CaptureStart& request) override {
         capture_starts.push_back(request);
         capture_now = {"recording"};
@@ -9301,6 +9303,32 @@ void plugins_know_what_menu_is_up() {
     check(heard == 5, std::format("Once each, not every tick ({} heard)\n", heard) + environment.all());
 }
 
+// The replay editor's playhead, in seconds: read with menu.replay_time, nil while there is none. A plugin without the menu
+// permission cannot read it.
+void a_plugin_reads_the_replay_time() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    host.apply({script("replay", R"(
+        local none = reskate.menu.replay_time()
+        reskate.log("replay time at load " .. tostring(none))
+        reskate.on("tick", function()
+            reskate.log("replay time now " .. tostring(reskate.menu.replay_time()))
+        end)
+    )", R"("menu")"), script("blind", R"(
+        local ok, err = pcall(reskate.menu.replay_time)
+        assert(not ok and err:find("needs the \"menu\" permission"), err)
+        reskate.log("blind refused")
+    )")});
+    running(host, "replay", environment);
+    running(host, "blind", environment);
+    check(environment.logged("replay time at load nil") && environment.logged("blind refused"),
+          "No time outside the editor, and none without the permission\n" + environment.all());
+    game.replay_time_now = 12.5;
+    ticks(host, environment, 2);
+    check(environment.logged("replay time now 12.5"), "The playhead is read\n" + environment.all());
+}
+
 void timers_run_when_due() {
     TestEnvironment environment;
     Host host(environment, Side::client);
@@ -9911,6 +9939,7 @@ int main() {
         run(a_manifest_says_what_a_plugin_is);
         run(a_variant_can_wait_for_the_next_launch);
         run(a_plugin_holds_a_trainer_preset);
+        run(a_plugin_reads_the_replay_time);
         run(the_skater_surface_sound_is_set_for_some_fields);
         run(the_time_of_day_and_world_controls_are_read);
         run(ui_value_reservations_enforce_limits_and_collisions);

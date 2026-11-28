@@ -608,6 +608,9 @@ public:
         bool operator==(const MenuState&) const = default;
     };
     virtual MenuState menu_state() { return {}; }
+    // Where the replay editor's playhead is, in seconds from the start of the clip (reskate.menu.replay_time): nothing while
+    // the editor is not open. Not part of MenuState: it changes every frame and menu_changed would be heard each tick.
+    virtual std::optional<double> replay_time() { return std::nullopt; }
     // The customization grid that has the focus (Extension/Customization/item_browser.h), when one does.
     struct MenuGrid {
         std::string focused, title, category; // the highlighted item: key, title, catalog category
