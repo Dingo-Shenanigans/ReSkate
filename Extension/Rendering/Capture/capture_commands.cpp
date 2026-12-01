@@ -27,7 +27,8 @@ void register_capture_commands(Commands& registry) {
     arguments.complete = [](const Model&, auto) { return std::vector<std::string>{"depth"}; };
     auto command = action("capture",
                           "Research aids for plugins' screen captures (reskate.capture): depth (the game's depth buffers over the next frames, "
-                          "as pictures with depth-probe.txt in Captures\\depth beside Skate.exe). Answers go to the log.",
+                          "and their stencil where they have one, as pictures with depth-probe.txt in Captures\\depth beside Skate.exe). "
+                          "Answers go to the log.",
                           Group::console, {std::move(arguments)});
     command.run = [](const Model&, const Values& values, const Output& out) {
         std::istringstream words(values.empty() ? std::string{} : std::get<std::string>(values[0]));
@@ -38,7 +39,7 @@ void register_capture_commands(Commands& registry) {
             std::error_code error;
             std::filesystem::create_directories(folder, error);
             overlay::request_depth_probe(folder.c_str());
-            out("Taking the game's depth buffers over the next frames: depth-probe.txt and depth-*.pgm go to Captures\\depth.");
+            out("Taking the game's depth buffers over the next frames: depth-probe.txt, depth-*.pgm and stencil-*.pgm go to Captures\\depth.");
         } else {
             out("capture depth");
         }

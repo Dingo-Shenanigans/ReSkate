@@ -2009,6 +2009,7 @@ public:
         state.replay_editor = multiplayer::replay_editor_open(base_);
         return state;
     }
+    std::optional<double> replay_time() override { return base_ ? multiplayer::replay_playhead(base_) : std::nullopt; }
     std::optional<MenuGrid> menu_grid() override {
         const auto view = item_browser::view();
         if (!view.open) return std::nullopt;

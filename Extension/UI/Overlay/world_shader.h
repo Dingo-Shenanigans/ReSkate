@@ -36,6 +36,8 @@
 //       distance along the view is near / depth);
 //   t2  the plugin's data (shader_data): StructuredBuffer<float4>, reskate_clock.z of them;
 //   t3  the ground heights round the camera (when asked for: reskate_clock.w is 1): heights_layout says how;
+//   t4  the world's stencil, copied with the depth (R8_UINT, as the game left it; 0 where none was read): the game
+//       marks every skater and every board with bit 5 (reskate_stencil_skater), so a shader can leave them out;
 //   s0  linear filtering, clamped; s1 the nearest pixel, clamped.
 // Its input: SV_Position (pixels) and TEXCOORD0 (0..1 across, y down); its output one float4 at SV_Target0, which
 // replaces the pixel of the world's picture (alpha is not blended).
@@ -75,6 +77,10 @@ Texture2D<float4> reskate_picture : register(t0);
 Texture2D<float> reskate_depth : register(t1);
 StructuredBuffer<float4> reskate_data : register(t2);
 StructuredBuffer<float4> reskate_heights : register(t3);
+Texture2D<uint> reskate_stencil : register(t4);
+// The game's mark in the stencil on every skater and every board: the player's, other players', one dropped on the
+// ground, and those played back in the replay editor.
+static const uint reskate_stencil_skater = 0x20;
 SamplerState reskate_linear : register(s0);
 SamplerState reskate_point : register(s1);
 #line 1
