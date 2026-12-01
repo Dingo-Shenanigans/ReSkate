@@ -5,6 +5,7 @@
 #include "Engine/Core/Hooks/patches.h"
 #include "Engine/Core/Log/logging.h"
 #include "Extension/Plugins/plugin_camera.h"
+#include "Extension/Skater/xray.h"
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -45,10 +46,14 @@ constexpr DXGI_FORMAT depth_copy_format = DXGI_FORMAT_R32_FLOAT;
 // editor, from `capture depth`, 2026-11-30), so a shader can leave them out exactly.
 constexpr DXGI_FORMAT stencil_copy_format = DXGI_FORMAT_R8_UINT;
 // Each command allocator's own shader views in our heap (a list in flight reads its own): the
-// picture's copy, our depth copy and our stencil copy (t0, t1 and t4). Each frame's cover is drawn afresh: blended with last frame's,
+// picture's copy, our depth copy, our stencil copy and the body's coordinates (t0, t1, t4 and t5). Each frame's cover is drawn afresh: blended with last frame's,
 // found with the camera as the client last read it (a frame apart from the GPU's at times), everything
 // that moved left an outline of itself in the snow (2026-11-10).
-constexpr UINT views_each = 3;
+constexpr UINT views_each = 4;
+// The local skater's body coordinates (t5, body_reach): a float target the size of the picture, with a depth of its own
+// for the front-most, drawn from the x-ray's skeleton.
+constexpr DXGI_FORMAT body_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+constexpr UINT body_vertex_bytes = 32; // where on the screen (clip space), where in the rest pose (and 1 + its body)
 // The world is found with the camera of 1.15 frames before this one (between the two before, blended): the
 // camera is read as the shader is drawn, and the game is about that far ahead of its picture by then. With this
 // frame's, world-fixed things swam as the camera moved. Tried in the game (2026-11-13): two frames before was better
@@ -126,6 +131,7 @@ struct Asked {
     std::uint64_t key{};
     std::array<float, value_count> values{};
     bool heights{};
+    bool body{};
     std::shared_ptr<const std::string> data;
     std::uint64_t data_version{};
     std::optional<std::array<float, 3>> anchor;
@@ -166,6 +172,7 @@ void refuse(Program& program, std::string_view name, std::string why) {
     logging::write(logging::Level::warning, logging::Channel::graphics, std::format("World shader {} is off for this run: {}.", name, program.why));
 }
 std::atomic<bool> wanted{};
+std::atomic<bool> body_wanted{}; // the plugin's shader asked for the body's coordinates (t5)
 std::atomic<bool> allowed{};     // the world has been in play for a moment (allow)
 // The calls followed on the game's lists while a world shader is on (each list's, counted in as it is next reset):
 // what the following costs the game's recording threads, which the GPU's budget does not see. Said with the cost.
@@ -251,6 +258,19 @@ struct Shared {
     ComPtr<ID3D12Resource> stencil_copy; // made and let go with depth_copy
     ComPtr<ID3D12PipelineState> stencil_pipeline;
     bool said_stencil{};
+    // The body's coordinates (draw_body): the target, its depth and the views of both, the pipeline and its own root
+    // signature (vertices in, nothing else), the skeleton's triangles (made again only for another mesh), and each
+    // allocator's part of a buffer of its vertices.
+    ComPtr<ID3D12Resource> body_target, body_depth, body_indices, body_vertices;
+    ComPtr<ID3D12DescriptorHeap> body_depth_view;
+    ComPtr<ID3D12RootSignature> body_root;
+    ComPtr<ID3D12PipelineState> body_pipeline;
+    const void* body_mesh{};
+    UINT body_index_count{};
+    UINT64 body_slice{};
+    std::uint8_t* body_vertices_cpu{};
+    bool body_cleared{}; // the target holds nothing (cleared, and not drawn since)
+    bool body_failed{};  // the pass could not be made: t5 stays empty (logged)
     std::uint64_t depth_copied_frame{~std::uint64_t{0}}; // the frame our depth copy was taken in
     std::array<float, 12> last_camera{};
     std::optional<plugin_camera::Projector> last_projector; // the last camera read, and when (camera_now)
@@ -616,6 +636,13 @@ Interpolated vs_main(uint id : SV_VertexID) {
 float ps_depth(Interpolated input) : SV_Target { return depth.Load(int3(int2(input.position.xy), 0)); }
 // And its stencil into ours (t4 is the game's own here).
 uint ps_stencil(Interpolated input) : SV_Target { return stencil.Load(int3(int2(input.position.xy), 0)).g; }
+// The body's coordinates: the skeleton's vertices placed on the screen by the CPU (clip space), each with where it is in
+// the rest pose.
+// the rest pose and its body (w: 1 + skater_body.h's, the same for a whole triangle).
+struct BodyVertex { float4 clip : POSITION; float4 rest : TEXCOORD0; };
+struct BodyPixel { float4 position : SV_Position; float3 rest : TEXCOORD0; nointerpolation float part : TEXCOORD1; };
+BodyPixel vs_body(BodyVertex input) { BodyPixel o; o.position = input.clip; o.rest = input.rest.xyz; o.part = input.rest.w; return o; }
+float4 ps_body(BodyPixel input) : SV_Target { return float4(input.rest, input.part); }
 float depth_at(int2 p) {
     p = clamp(p, int2(0, 0), int2(up_width.w, back_height.w) - 1);
     return depth.Load(int3(p, 0));
@@ -664,7 +691,7 @@ bool build_root(Shared& s) {
     ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     ranges[0].NumDescriptors = 2; // t0 the picture, t1 the depth
     ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    ranges[1].NumDescriptors = 1; // t4 the stencil, the table's third (t2 and t3 are root views of their own)
+    ranges[1].NumDescriptors = 2; // t4 the stencil and t5 the body, the table's third and fourth (t2 and t3 are root views)
     ranges[1].BaseShaderRegister = 4;
     ranges[1].OffsetInDescriptorsFromTableStart = 2;
     std::array<D3D12_ROOT_PARAMETER, 4> parameters{};
@@ -716,7 +743,7 @@ struct Compiled {
     std::atomic<int> state{}; // 0 not started, 1 compiling, 2 ready, 3 failed
 };
 Compiled& compiled() { static auto* value = new Compiled; return *value; }
-constexpr std::pair<const char*, const char*> builtin_entries[]{{"vs_main", "vs_5_0"}, {"ps_measure", "ps_5_0"}, {"ps_depth", "ps_5_0"}, {"ps_stencil", "ps_5_0"}};
+constexpr std::pair<const char*, const char*> builtin_entries[]{{"vs_main", "vs_5_0"}, {"ps_measure", "ps_5_0"}, {"ps_depth", "ps_5_0"}, {"ps_stencil", "ps_5_0"}, {"vs_body", "vs_5_0"}, {"ps_body", "ps_5_0"}};
 void start_compiling() {
     auto& c = compiled();
     int idle = 0;
@@ -857,7 +884,8 @@ bool build_list(Shared& s) {
         views.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         D3D12_DESCRIPTOR_HEAP_DESC targets{};
         targets.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        targets.NumDescriptors = 5; // the picture, the picture drawn inside a game's list, our stencil copy, our depth copy, the measurements
+        targets.NumDescriptors = 6; // the picture, the picture drawn inside a game's list, our stencil copy, our depth copy, the measurements,
+                                    // the body's coordinates
         if (FAILED(s.device->CreateDescriptorHeap(&views, IID_PPV_ARGS(&s.views))) || FAILED(s.device->CreateDescriptorHeap(&targets, IID_PPV_ARGS(&s.targets)))) {
             say_failed("no descriptor heaps.");
             return false;
@@ -975,6 +1003,219 @@ void create_stencil_view(Shared& s, D3D12_CPU_DESCRIPTOR_HANDLE view) {
     s.device->CreateShaderResourceView(s.stencil_copy.Get(), &stencil_view, view);
 }
 
+// t5 of a world shader: the body's coordinates while the plugin's shader asked for them, else a view of nothing (zeros).
+void create_body_view(Shared& s, D3D12_CPU_DESCRIPTOR_HANDLE view) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC body_view{};
+    body_view.Format = body_format;
+    body_view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    body_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    body_view.Texture2D.MipLevels = 1;
+    const bool shown = body_wanted.load() && s.body_target && !s.body_failed;
+    s.device->CreateShaderResourceView(shown ? s.body_target.Get() : nullptr, &body_view, view);
+}
+
+// The body pass's own parts, made once (the target and its depth again for another size). False when they cannot be
+// made: said once, and t5 stays empty; the rest of the world shader goes on.
+bool build_body(Shared& s, UINT64 width, UINT height) {
+    if (s.body_failed) return false;
+    const auto fail = [&](const char* why) {
+        s.body_failed = true;
+        logging::printf(logging::Level::warning, logging::Channel::graphics, "World shader: no body coordinates (t5): %s", why);
+        return false;
+    };
+    if (!s.body_root) {
+        D3D12_ROOT_SIGNATURE_DESC description{};
+        description.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        ComPtr<ID3DBlob> blob, error;
+        if (FAILED(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)) || !blob ||
+            FAILED(s.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&s.body_root))))
+            return fail("its root signature could not be made");
+    }
+    if (!s.body_pipeline) {
+        const auto vertex = builtin(s, "vs_body"), pixel = builtin(s, "ps_body");
+        if (!vertex || !pixel) return false; // (still compiling, or said)
+        const D3D12_INPUT_ELEMENT_DESC inputs[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC description{};
+        description.pRootSignature = s.body_root.Get();
+        description.VS = {vertex->GetBufferPointer(), vertex->GetBufferSize()};
+        description.PS = {pixel->GetBufferPointer(), pixel->GetBufferSize()};
+        description.InputLayout = {inputs, 2};
+        description.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        description.SampleMask = UINT_MAX;
+        description.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        description.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        description.RasterizerState.DepthClipEnable = TRUE;
+        // Reversed, as the game's: the nearer the bigger, cleared to 0.
+        description.DepthStencilState.DepthEnable = TRUE;
+        description.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        description.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
+        description.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        description.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        description.NumRenderTargets = 1;
+        description.RTVFormats[0] = body_format;
+        description.SampleDesc.Count = 1;
+        if (FAILED(s.device->CreateGraphicsPipelineState(&description, IID_PPV_ARGS(&s.body_pipeline)))) return fail("its pipeline was refused");
+    }
+    if (!s.body_depth_view) {
+        D3D12_DESCRIPTOR_HEAP_DESC heap{};
+        heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+        heap.NumDescriptors = 1;
+        if (FAILED(s.device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&s.body_depth_view)))) return fail("no depth view heap");
+    }
+    if (!s.body_target || s.body_target->GetDesc().Width != width || s.body_target->GetDesc().Height != height) {
+        if (s.body_target) s.retiring.push_back({s.fence_value, s.body_target});
+        if (s.body_depth) s.retiring.push_back({s.fence_value, s.body_depth});
+        s.body_target.Reset();
+        s.body_depth.Reset();
+        D3D12_HEAP_PROPERTIES gpu{};
+        gpu.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = width;
+        desc.Height = height;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.Format = body_format;
+        desc.SampleDesc.Count = 1;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        D3D12_CLEAR_VALUE nothing{};
+        nothing.Format = body_format;
+        if (FAILED(s.device->CreateCommittedResource(&gpu, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &nothing,
+                                                     IID_PPV_ARGS(&s.body_target))))
+            return fail("no target could be made");
+        desc.Format = DXGI_FORMAT_D32_FLOAT;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+        nothing.Format = DXGI_FORMAT_D32_FLOAT;
+        nothing.DepthStencil.Depth = 0.0f;
+        if (FAILED(s.device->CreateCommittedResource(&gpu, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_DEPTH_WRITE, &nothing,
+                                                     IID_PPV_ARGS(&s.body_depth))))
+            return fail("no depth could be made");
+        D3D12_DEPTH_STENCIL_VIEW_DESC depth_view{};
+        depth_view.Format = DXGI_FORMAT_D32_FLOAT;
+        depth_view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        s.device->CreateDepthStencilView(s.body_depth.Get(), &depth_view, s.body_depth_view->GetCPUDescriptorHandleForHeapStart());
+        s.body_cleared = false;
+    }
+    return true;
+}
+
+// Upload-heap buffer of `bytes`, mapped into `cpu`.
+bool upload_buffer(Shared& s, UINT64 bytes, ComPtr<ID3D12Resource>& buffer, std::uint8_t** cpu) {
+    D3D12_HEAP_PROPERTIES upload{};
+    upload.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = bytes;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    void* mapped{};
+    if (FAILED(s.device->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&buffer))) ||
+        FAILED(buffer->Map(0, nullptr, &mapped)) || !mapped)
+        return false;
+    *cpu = static_cast<std::uint8_t*>(mapped);
+    return true;
+}
+
+// On our list, in snapshot_depth (this allocator's part `at`): the local skater's skeleton as the renderer last drew them,
+// posed by that picture's skinning and seen by its camera (the x-ray's, xray::latest), each vertex grown by body_reach
+// along its normal so the bones take in the body and the clothes over them, drawn into the body's target with where each
+// is in the rest pose; the front-most where they overlap (an arm before the chest). Nothing to draw (no picture of the
+// skater, not asked for): the target cleared once.
+void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT64 width, UINT height) {
+    if (!body_wanted.load() && (s.body_cleared || !s.body_target)) return;
+    if (!build_body(s, width, height)) return;
+    static xray::Pose pose; // (under the lock: one at a time; reused frame to frame)
+    bool drawing = body_wanted.load() && xray::latest(pose);
+    const auto* mesh = drawing ? pose.mesh.get() : nullptr;
+    const std::size_t count = mesh ? mesh->vertices.size() : 0;
+    drawing = drawing && count > 0 && pose.positions.size() == count && pose.normals.size() == count && mesh->triangles.size() >= 3 &&
+              pose.vertical_fov > 1 && pose.vertical_fov < 175;
+    if (drawing && s.body_mesh != mesh) {
+        // The skeleton's triangles (once a mesh), and room for its vertices in each allocator's part.
+        if (s.body_indices) s.retiring.push_back({s.fence_value, s.body_indices});
+        if (s.body_vertices) s.retiring.push_back({s.fence_value, s.body_vertices});
+        s.body_indices.Reset(), s.body_vertices.Reset();
+        s.body_vertices_cpu = nullptr;
+        s.body_mesh = nullptr;
+        std::uint8_t* indices{};
+        const UINT64 index_bytes = mesh->triangles.size() * sizeof(std::uint32_t);
+        s.body_slice = (count * body_vertex_bytes + 255) / 256 * 256;
+        if (!upload_buffer(s, index_bytes, s.body_indices, &indices) ||
+            !upload_buffer(s, s.body_slice * s.allocators.size(), s.body_vertices, &s.body_vertices_cpu)) {
+            s.body_failed = true;
+            logging::printf(logging::Level::warning, logging::Channel::graphics, "World shader: no body coordinates (t5): no buffers for the skeleton");
+            return;
+        }
+        std::memcpy(indices, mesh->triangles.data(), index_bytes);
+        s.body_index_count = static_cast<UINT>(mesh->triangles.size() / 3 * 3);
+        s.body_mesh = mesh;
+    }
+    if (drawing) {
+        const auto& m = pose.camera;
+        const std::array<float, 3> right{m[0], m[1], m[2]}, up{m[4], m[5], m[6]}, back{m[8], m[9], m[10]}, origin{m[12], m[13], m[14]};
+        const float focal = static_cast<float>(height) / (2.0f * std::tan(pose.vertical_fov * 3.14159265f / 360.0f));
+        const float half_w = static_cast<float>(width) * 0.5f, half_h = static_cast<float>(height) * 0.5f;
+        auto* out = reinterpret_cast<float*>(s.body_vertices_cpu + s.body_slice * at);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& p = pose.positions[i];
+            const auto& n = pose.normals[i];
+            const auto& rest = mesh->vertices[i];
+            const std::array<float, 3> grown{p[0] + n[0] * body_reach - origin[0], p[1] + n[1] * body_reach - origin[1], p[2] + n[2] * body_reach - origin[2]};
+            const float along = -(grown[0] * back[0] + grown[1] * back[1] + grown[2] * back[2]);
+            // Clip space: x and y as the screen (the x-ray's projection), w how far along the view, and z a fixed near
+            // distance, so z / w is the reversed depth (nearer, bigger) the target's depth keeps the front-most by.
+            out[0] = (grown[0] * right[0] + grown[1] * right[1] + grown[2] * right[2]) * focal / half_w;
+            out[1] = (grown[0] * up[0] + grown[1] * up[1] + grown[2] * up[2]) * focal / half_h;
+            out[2] = 0.05f;
+            out[3] = along;
+            out[4] = rest.position[0] + rest.normal[0] * body_reach;
+            out[5] = rest.position[1] + rest.normal[1] * body_reach;
+            out[6] = rest.position[2] + rest.normal[2] * body_reach;
+            out[7] = 1.0f + (i < mesh->parts.size() ? static_cast<float>(mesh->parts[i]) : 0.0f);
+            out += 8;
+        }
+    }
+    transition(list, s.body_target.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    auto target = s.targets->GetCPUDescriptorHandleForHeapStart();
+    target.ptr += SIZE_T{s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)} * 5;
+    D3D12_RENDER_TARGET_VIEW_DESC target_view{};
+    target_view.Format = body_format;
+    target_view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    s.device->CreateRenderTargetView(s.body_target.Get(), &target_view, target);
+    const auto depth = s.body_depth_view->GetCPUDescriptorHandleForHeapStart();
+    constexpr float nothing[4]{};
+    list->ClearRenderTargetView(target, nothing, 0, nullptr);
+    list->ClearDepthStencilView(depth, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
+    if (drawing) {
+        list->SetGraphicsRootSignature(s.body_root.Get());
+        list->SetPipelineState(s.body_pipeline.Get());
+        const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(width), static_cast<float>(height), 0, 1};
+        const D3D12_RECT scissor{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+        list->RSSetViewports(1, &viewport);
+        list->RSSetScissorRects(1, &scissor);
+        list->OMSetRenderTargets(1, &target, FALSE, &depth);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        D3D12_VERTEX_BUFFER_VIEW vertices{};
+        vertices.BufferLocation = s.body_vertices->GetGPUVirtualAddress() + s.body_slice * at;
+        vertices.SizeInBytes = static_cast<UINT>(count * body_vertex_bytes);
+        vertices.StrideInBytes = body_vertex_bytes;
+        D3D12_INDEX_BUFFER_VIEW indices{};
+        indices.BufferLocation = s.body_indices->GetGPUVirtualAddress();
+        indices.SizeInBytes = s.body_index_count * sizeof(std::uint32_t);
+        indices.Format = DXGI_FORMAT_R32_UINT;
+        list->IASetVertexBuffers(0, 1, &vertices);
+        list->IASetIndexBuffer(&indices);
+        list->DrawIndexedInstanced(s.body_index_count, 1, 0, 0, 0);
+    }
+    transition(list, s.body_target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    s.body_cleared = !drawing;
+}
+
 // The view format the game's stencil plane is read through (its stencil in .g), or UNKNOWN: a depth without one.
 DXGI_FORMAT stencil_read_format(Shared& s, const D3D12_RESOURCE_DESC& d) {
     if (d.Format == DXGI_FORMAT_R32G8X24_TYPELESS) return DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
@@ -1076,6 +1317,15 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original) {
         stencil_view.Texture2D.PlaneSlice = stencil_readable ? 1 : 0;
         s.device->CreateShaderResourceView(stencil_readable ? s.main_depth : nullptr, &stencil_view, view);
     }
+    view.ptr += view_step; // t5: not read here
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC body_view{};
+        body_view.Format = body_format;
+        body_view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        body_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        body_view.Texture2D.MipLevels = 1;
+        s.device->CreateShaderResourceView(nullptr, &body_view, view);
+    }
     D3D12_RENDER_TARGET_VIEW_DESC target_view{};
     target_view.Format = depth_copy_format;
     target_view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
@@ -1117,6 +1367,8 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original) {
         }
         transition(list, s.stencil_copy.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
+    // The local skater's body coordinates, for this frame's shader (t5): the renderer has drawn the skater by now.
+    draw_body(s, list, at, d.Width, d.Height);
     if (FAILED(list->Close())) return false;
     ID3D12CommandList* ours[] = {list};
     original(queue, 1, ours);
@@ -1507,7 +1759,8 @@ bool record_shader(Shared& s) {
     const bool anchored = a.anchor && now < a.anchor_until;
     // This allocator's part of the upload buffer.
     std::uint8_t* const slice = s.upload_cpu + at * upload_slice;
-    // Views: the picture's copy as the target's format reads it, and our copies of the depth and the stencil.
+    // Views: the picture's copy as the target's format reads it, our copies of the depth and the stencil, and the body's
+    // coordinates.
     const UINT view_step = s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     auto view = s.views->GetCPUDescriptorHandleForHeapStart();
     view.ptr += SIZE_T{view_step} * views_each * at; // this allocator's own views
@@ -1526,6 +1779,8 @@ bool record_shader(Shared& s) {
     s.device->CreateShaderResourceView(s.depth_copy.Get(), &depth_view, view);
     view.ptr += view_step;
     create_stencil_view(s, view);
+    view.ptr += view_step;
+    create_body_view(s, view);
     // Last frame's camera counts only if the shader was drawn on the frame before this one.
     const bool have_last = s.last_drawn_frame + 1 == s.frame;
     // The target: the picture.
@@ -1909,7 +2164,8 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
     const std::size_t part = s.allocators.size() + slot; // the upload buffer's parts after the allocators'
     std::uint8_t* const slice = s.upload_cpu + part * upload_slice;
     fill_slice(s, a, slice, s.inside_data_uploaded[slot], s.inside_heights_uploaded[slot], camera, projector->focal, width, height, have_last);
-    // Views: the picture's copy and our copies of the depth and the stencil, in this draw's own three after the allocators'.
+    // Views: the picture's copy, our copies of the depth and the stencil, and the body's coordinates, in this draw's own four
+    // after the allocators'.
     const UINT view_step = s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     const UINT first_view = views_each * static_cast<UINT>(part);
     auto view = s.views->GetCPUDescriptorHandleForHeapStart();
@@ -1929,6 +2185,8 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
     s.device->CreateShaderResourceView(s.depth_copy.Get(), &depth_view, view);
     view.ptr += view_step;
     create_stencil_view(s, view);
+    view.ptr += view_step;
+    create_body_view(s, view);
     // The target: the picture (the RTV heap's second slot).
     D3D12_RENDER_TARGET_VIEW_DESC target_view{};
     target_view.Format = s.colour_format;
@@ -2113,7 +2371,7 @@ static void compile(std::shared_ptr<Program> program, std::string name, std::sha
 }
 
 std::string set(std::string_view owner, std::string_view name, std::shared_ptr<const std::string> bytes, Kind kind,
-                const std::array<float, value_count>& values, bool heights) noexcept {
+                const std::array<float, value_count>& values, bool heights, bool body) noexcept {
     try {
         if (!bytes) return "it has no content";
         auto& a = asked();
@@ -2140,9 +2398,13 @@ std::string set(std::string_view owner, std::string_view name, std::shared_ptr<c
             a.name = std::string(name);
             a.key = key;
             a.heights = heights;
+            a.body = body;
             for (std::size_t i = 0; i < value_count; ++i) a.values[i] = std::isfinite(values[i]) ? values[i] : 0.0f;
         }
         if (start) compile(std::move(start), std::string(name), std::move(bytes));
+        // The x-ray's skeleton and the renderer's hooks it is posed by, while the body is asked for.
+        if (body != body_wanted.load()) xray::prepare("world shader", body);
+        body_wanted.store(body);
         wanted.store(true);
         ensure_hooks();
         return {};
@@ -2159,7 +2421,9 @@ void clear(std::string_view owner) noexcept {
     a.data.reset();
     a.anchor.reset();
     a.heights = false;
+    a.body = false;
     a.cost_ms.reset();
+    if (body_wanted.exchange(false)) xray::prepare("world shader", false);
 }
 std::string set_data(std::string_view owner, std::shared_ptr<const std::string> bytes) noexcept {
     auto& a = asked();
@@ -2552,6 +2816,13 @@ void release() noexcept {
         s.depth_pipeline.Reset();
         s.stencil_copy.Reset();
         s.stencil_pipeline.Reset();
+        s.body_target.Reset(), s.body_depth.Reset(), s.body_indices.Reset(), s.body_vertices.Reset();
+        s.body_depth_view.Reset();
+        s.body_root.Reset();
+        s.body_pipeline.Reset();
+        s.body_mesh = nullptr;
+        s.body_vertices_cpu = nullptr;
+        s.body_cleared = false;
         s.measure.Reset();
         s.measure_readback.Reset();
         s.measure_cpu = nullptr;
