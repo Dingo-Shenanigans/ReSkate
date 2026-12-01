@@ -35,7 +35,7 @@ using Microsoft::WRL::ComPtr;
 // Slots of the D3D12 interfaces' tables (d3d12.h's declaration order).
 constexpr std::size_t queue_execute = 10;
 // The cbuffer (prelude): 22 float4s, in a part of its own of the upload buffer.
-constexpr std::size_t cbuffer_floats = 23 * 4; // (the prelude's cbuffer: reskate_light last)
+constexpr std::size_t cbuffer_floats = 24 * 4; // (the prelude's cbuffer: reskate_view last)
 constexpr UINT64 cbuffer_bytes = 512;
 // Our copy of the game's depth, taken as soon as the game has finished it each frame (snapshot_depth):
 // read at the shader's moment the game's own had sometimes been used for something else by then, and
@@ -46,14 +46,17 @@ constexpr DXGI_FORMAT depth_copy_format = DXGI_FORMAT_R32_FLOAT;
 // editor, from `capture depth`, 2026-11-30), so a shader can leave them out exactly.
 constexpr DXGI_FORMAT stencil_copy_format = DXGI_FORMAT_R8_UINT;
 // Each command allocator's own shader views in our heap (a list in flight reads its own): the
-// picture's copy, our depth copy, our stencil copy and the body's coordinates (t0, t1, t4 and t5). Each frame's cover is drawn afresh: blended with last frame's,
+// picture's copy, our depth copy, our stencil copy, the body's coordinates and its ray (t0, t1, t4, t5 and t6). Each frame's cover is drawn afresh: blended with last frame's,
 // found with the camera as the client last read it (a frame apart from the GPU's at times), everything
 // that moved left an outline of itself in the snow (2026-11-10).
-constexpr UINT views_each = 4;
+constexpr UINT views_each = 5;
 // The local skater's body coordinates (t5, body_reach): a float target the size of the picture, with a depth of its own
 // for the front-most, drawn from the x-ray's skeleton.
 constexpr DXGI_FORMAT body_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-constexpr UINT body_vertex_bytes = 32; // where on the screen (clip space), where in the rest pose (and 1 + its body)
+constexpr DXGI_FORMAT body_ray_format = DXGI_FORMAT_R32G32B32A32_FLOAT; // (t6: the way into the rest pose, how far)
+// A vertex: where on the screen (clip space), where in the rest pose (and 1 + its body), and the camera's ray to it in the rest
+// pose (for each metre along the view) with how far along the view it is.
+constexpr UINT body_vertex_bytes = 48;
 // The world is found with the camera of 1.15 frames before this one (between the two before, blended): the
 // camera is read as the shader is drawn, and the game is about that far ahead of its picture by then. With this
 // frame's, world-fixed things swam as the camera moved. Tried in the game (2026-11-13): two frames before was better
@@ -261,7 +264,8 @@ struct Shared {
     // The body's coordinates (draw_body): the target, its depth and the views of both, the pipeline and its own root
     // signature (vertices in, nothing else), the skeleton's triangles (made again only for another mesh), and each
     // allocator's part of a buffer of its vertices.
-    ComPtr<ID3D12Resource> body_target, body_depth, body_indices, body_vertices;
+    ComPtr<ID3D12Resource> body_target, body_ray, body_depth, body_indices, body_vertices;
+    std::array<float, 4> view{}; // reskate_view: the game's near and far planes, its vertical field of view, 1 once known
     ComPtr<ID3D12DescriptorHeap> body_depth_view;
     ComPtr<ID3D12RootSignature> body_root;
     ComPtr<ID3D12PipelineState> body_pipeline;
@@ -619,7 +623,7 @@ constexpr const char* builtin_source = R"hlsl(
 cbuffer ReSkateWorld : register(b0) {
     float4 right_focal; float4 up_width; float4 back_height; float4 eye_near;
     float4 last_right; float4 last_up; float4 last_back; float4 last_eye;
-    float4 anchor; float4 clock; float4 values[12]; float4 light;
+    float4 anchor; float4 clock; float4 values[12]; float4 light; float4 view;
 };
 Texture2D<float4> picture : register(t0);
 Texture2D<float> depth : register(t1);
@@ -638,11 +642,30 @@ float ps_depth(Interpolated input) : SV_Target { return depth.Load(int3(int2(inp
 uint ps_stencil(Interpolated input) : SV_Target { return stencil.Load(int3(int2(input.position.xy), 0)).g; }
 // The body's coordinates: the skeleton's vertices placed on the screen by the CPU (clip space), each with where it is in
 // the rest pose.
-// the rest pose and its body (w: 1 + skater_body.h's, the same for a whole triangle).
-struct BodyVertex { float4 clip : POSITION; float4 rest : TEXCOORD0; };
-struct BodyPixel { float4 position : SV_Position; float3 rest : TEXCOORD0; nointerpolation float part : TEXCOORD1; };
-BodyPixel vs_body(BodyVertex input) { BodyPixel o; o.position = input.clip; o.rest = input.rest.xyz; o.part = input.rest.w; return o; }
-float4 ps_body(BodyPixel input) : SV_Target { return float4(input.rest, input.part); }
+// the rest pose and its body (w: 1 + skater_body.h's, the same for a whole triangle), and the camera's ray to it in the rest
+// pose for each metre along the view, with how far along the view it is (t6).
+struct BodyVertex { float4 clip : POSITION; float4 rest : TEXCOORD0; float4 ray : TEXCOORD1; };
+struct BodyPixel {
+    float4 position : SV_Position;
+    float3 rest : TEXCOORD0;
+    nointerpolation float part : TEXCOORD1;
+    float4 ray : TEXCOORD2;
+};
+BodyPixel vs_body(BodyVertex input) {
+    BodyPixel o;
+    o.position = input.clip;
+    o.rest = input.rest.xyz;
+    o.part = input.rest.w;
+    o.ray = input.ray;
+    return o;
+}
+struct BodyOut { float4 rest : SV_Target0; float4 ray : SV_Target1; };
+BodyOut ps_body(BodyPixel input) {
+    BodyOut o;
+    o.rest = float4(input.rest, input.part);
+    o.ray = input.ray;
+    return o;
+}
 float depth_at(int2 p) {
     p = clamp(p, int2(0, 0), int2(up_width.w, back_height.w) - 1);
     return depth.Load(int3(p, 0));
@@ -691,7 +714,7 @@ bool build_root(Shared& s) {
     ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     ranges[0].NumDescriptors = 2; // t0 the picture, t1 the depth
     ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    ranges[1].NumDescriptors = 2; // t4 the stencil and t5 the body, the table's third and fourth (t2 and t3 are root views)
+    ranges[1].NumDescriptors = 3; // t4 the stencil, t5 the body, t6 its ray, after t0 and t1 (t2 and t3 are root views)
     ranges[1].BaseShaderRegister = 4;
     ranges[1].OffsetInDescriptorsFromTableStart = 2;
     std::array<D3D12_ROOT_PARAMETER, 4> parameters{};
@@ -884,8 +907,8 @@ bool build_list(Shared& s) {
         views.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         D3D12_DESCRIPTOR_HEAP_DESC targets{};
         targets.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        targets.NumDescriptors = 6; // the picture, the picture drawn inside a game's list, our stencil copy, our depth copy, the measurements,
-                                    // the body's coordinates
+        targets.NumDescriptors = 7; // the picture, the picture drawn inside a game's list, our stencil copy, our depth copy, the measurements,
+                                    // the body's coordinates, its ray
         if (FAILED(s.device->CreateDescriptorHeap(&views, IID_PPV_ARGS(&s.views))) || FAILED(s.device->CreateDescriptorHeap(&targets, IID_PPV_ARGS(&s.targets)))) {
             say_failed("no descriptor heaps.");
             return false;
@@ -1010,8 +1033,18 @@ void create_body_view(Shared& s, D3D12_CPU_DESCRIPTOR_HANDLE view) {
     body_view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     body_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     body_view.Texture2D.MipLevels = 1;
-    const bool shown = body_wanted.load() && s.body_target && !s.body_failed;
+    const bool shown = body_wanted.load() && s.body_target && s.body_ray && !s.body_failed;
     s.device->CreateShaderResourceView(shown ? s.body_target.Get() : nullptr, &body_view, view);
+}
+// t6: the body's ray (as create_body_view).
+void create_body_ray_view(Shared& s, D3D12_CPU_DESCRIPTOR_HANDLE view) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC ray_view{};
+    ray_view.Format = body_ray_format;
+    ray_view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    ray_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    ray_view.Texture2D.MipLevels = 1;
+    const bool shown = body_wanted.load() && s.body_target && s.body_ray && !s.body_failed;
+    s.device->CreateShaderResourceView(shown ? s.body_ray.Get() : nullptr, &ray_view, view);
 }
 
 // The body pass's own parts, made once (the target and its depth again for another size). False when they cannot be
@@ -1036,13 +1069,15 @@ bool build_body(Shared& s, UINT64 width, UINT height) {
         if (!vertex || !pixel) return false; // (still compiling, or said)
         const D3D12_INPUT_ELEMENT_DESC inputs[] = {
             {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
-            {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 32, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
         D3D12_GRAPHICS_PIPELINE_STATE_DESC description{};
         description.pRootSignature = s.body_root.Get();
         description.VS = {vertex->GetBufferPointer(), vertex->GetBufferSize()};
         description.PS = {pixel->GetBufferPointer(), pixel->GetBufferSize()};
-        description.InputLayout = {inputs, 2};
+        description.InputLayout = {inputs, 3};
         description.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        description.BlendState.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
         description.SampleMask = UINT_MAX;
         description.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
         description.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
@@ -1053,8 +1088,9 @@ bool build_body(Shared& s, UINT64 width, UINT height) {
         description.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
         description.DSVFormat = DXGI_FORMAT_D32_FLOAT;
         description.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        description.NumRenderTargets = 1;
+        description.NumRenderTargets = 2;
         description.RTVFormats[0] = body_format;
+        description.RTVFormats[1] = body_ray_format;
         description.SampleDesc.Count = 1;
         if (FAILED(s.device->CreateGraphicsPipelineState(&description, IID_PPV_ARGS(&s.body_pipeline)))) return fail("its pipeline was refused");
     }
@@ -1064,10 +1100,12 @@ bool build_body(Shared& s, UINT64 width, UINT height) {
         heap.NumDescriptors = 1;
         if (FAILED(s.device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&s.body_depth_view)))) return fail("no depth view heap");
     }
-    if (!s.body_target || s.body_target->GetDesc().Width != width || s.body_target->GetDesc().Height != height) {
+    if (!s.body_target || !s.body_ray || s.body_target->GetDesc().Width != width || s.body_target->GetDesc().Height != height) {
         if (s.body_target) s.retiring.push_back({s.fence_value, s.body_target});
+        if (s.body_ray) s.retiring.push_back({s.fence_value, s.body_ray});
         if (s.body_depth) s.retiring.push_back({s.fence_value, s.body_depth});
         s.body_target.Reset();
+        s.body_ray.Reset();
         s.body_depth.Reset();
         D3D12_HEAP_PROPERTIES gpu{};
         gpu.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -1085,6 +1123,11 @@ bool build_body(Shared& s, UINT64 width, UINT height) {
         if (FAILED(s.device->CreateCommittedResource(&gpu, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &nothing,
                                                      IID_PPV_ARGS(&s.body_target))))
             return fail("no target could be made");
+        desc.Format = body_ray_format;
+        nothing.Format = body_ray_format;
+        if (FAILED(s.device->CreateCommittedResource(&gpu, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &nothing,
+                                                     IID_PPV_ARGS(&s.body_ray))))
+            return fail("no target for its ray could be made");
         desc.Format = DXGI_FORMAT_D32_FLOAT;
         desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
         nothing.Format = DXGI_FORMAT_D32_FLOAT;
@@ -1134,7 +1177,9 @@ void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT6
     const auto* mesh = drawing ? pose.mesh.get() : nullptr;
     const std::size_t count = mesh ? mesh->vertices.size() : 0;
     drawing = drawing && count > 0 && pose.positions.size() == count && pose.normals.size() == count && mesh->triangles.size() >= 3 &&
-              pose.vertical_fov > 1 && pose.vertical_fov < 175;
+              pose.vertical_fov > 1 && pose.vertical_fov < 175 && pose.skin.size() >= mesh->bone_count;
+    s.view = drawing && pose.near_plane > 0 ? std::array<float, 4>{pose.near_plane, pose.far_plane, pose.vertical_fov * 3.14159265f / 180.0f, 1.0f}
+                                          : std::array<float, 4>{};
     if (drawing && s.body_mesh != mesh) {
         // The skeleton's triangles (once a mesh), and room for its vertices in each allocator's part.
         if (s.body_indices) s.retiring.push_back({s.fence_value, s.body_indices});
@@ -1177,19 +1222,42 @@ void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT6
             out[5] = rest.position[1] + rest.normal[1] * body_reach;
             out[6] = rest.position[2] + rest.normal[2] * body_reach;
             out[7] = 1.0f + (i < mesh->parts.size() ? static_cast<float>(mesh->parts[i]) : 0.0f);
-            out += 8;
+            // The camera's ray to it, in the rest pose, for each metre along the view: back through the vertex's skinning
+            // (its bones' matrices by their weights; turned back by each row over its length squared, as a turn and a
+            // scale), so a shader can follow the ray from this surface to the cloth's own depth and find where that is at
+            // rest. And how far along the view the vertex is.
+            std::array<std::array<float, 3>, 3> rows{};
+            for (std::size_t slot = 0; slot < xray::max_influences && rest.weights[slot] > 0; ++slot) {
+                if (rest.bones[slot] >= pose.skin.size()) continue;
+                const auto& skin = pose.skin[rest.bones[slot]];
+                for (std::size_t r = 0; r < 3; ++r)
+                    for (std::size_t c = 0; c < 3; ++c) rows[r][c] += skin[r][c] * rest.weights[slot];
+            }
+            const float per_metre = along > 1e-3f ? 1.0f / along : 0.0f;
+            for (std::size_t r = 0; r < 3; ++r) {
+                const float squared = rows[r][0] * rows[r][0] + rows[r][1] * rows[r][1] + rows[r][2] * rows[r][2];
+                out[8 + r] = squared > 1e-8f ? (grown[0] * rows[r][0] + grown[1] * rows[r][1] + grown[2] * rows[r][2]) * per_metre / squared : 0.0f;
+            }
+            out[11] = along;
+            out += 12;
         }
     }
     transition(list, s.body_target.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    auto target = s.targets->GetCPUDescriptorHandleForHeapStart();
-    target.ptr += SIZE_T{s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)} * 5;
+    transition(list, s.body_ray.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    const UINT target_step = s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 2> targets{s.targets->GetCPUDescriptorHandleForHeapStart(), s.targets->GetCPUDescriptorHandleForHeapStart()};
+    targets[0].ptr += SIZE_T{target_step} * 5;
+    targets[1].ptr += SIZE_T{target_step} * 6;
     D3D12_RENDER_TARGET_VIEW_DESC target_view{};
     target_view.Format = body_format;
     target_view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-    s.device->CreateRenderTargetView(s.body_target.Get(), &target_view, target);
+    s.device->CreateRenderTargetView(s.body_target.Get(), &target_view, targets[0]);
+    target_view.Format = body_ray_format;
+    s.device->CreateRenderTargetView(s.body_ray.Get(), &target_view, targets[1]);
     const auto depth = s.body_depth_view->GetCPUDescriptorHandleForHeapStart();
     constexpr float nothing[4]{};
-    list->ClearRenderTargetView(target, nothing, 0, nullptr);
+    list->ClearRenderTargetView(targets[0], nothing, 0, nullptr);
+    list->ClearRenderTargetView(targets[1], nothing, 0, nullptr);
     list->ClearDepthStencilView(depth, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
     if (drawing) {
         list->SetGraphicsRootSignature(s.body_root.Get());
@@ -1198,7 +1266,7 @@ void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT6
         const D3D12_RECT scissor{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
         list->RSSetViewports(1, &viewport);
         list->RSSetScissorRects(1, &scissor);
-        list->OMSetRenderTargets(1, &target, FALSE, &depth);
+        list->OMSetRenderTargets(2, targets.data(), FALSE, &depth);
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         D3D12_VERTEX_BUFFER_VIEW vertices{};
         vertices.BufferLocation = s.body_vertices->GetGPUVirtualAddress() + s.body_slice * at;
@@ -1213,6 +1281,7 @@ void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT6
         list->DrawIndexedInstanced(s.body_index_count, 1, 0, 0, 0);
     }
     transition(list, s.body_target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    transition(list, s.body_ray.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     s.body_cleared = !drawing;
 }
 
@@ -1324,6 +1393,9 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original) {
         body_view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         body_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         body_view.Texture2D.MipLevels = 1;
+        s.device->CreateShaderResourceView(nullptr, &body_view, view);
+        view.ptr += view_step; // t6: not read here
+        body_view.Format = body_ray_format;
         s.device->CreateShaderResourceView(nullptr, &body_view, view);
     }
     D3D12_RENDER_TARGET_VIEW_DESC target_view{};
@@ -1607,6 +1679,8 @@ void fill_slice(Shared& s, Asked& a, std::uint8_t* slice, std::uint64_t& data_up
     constants[89] = s.light_known ? s.light_raw : 0.0f;
     constants[90] = s.light_known ? 1.0f : 0.0f;
     constants[91] = s.far_known ? s.far_light : 0.0f;
+    // reskate_view: the game's own view as the body was drawn (its near and far planes, its vertical field of view), 1 then.
+    for (std::size_t i = 0; i < 4; ++i) constants[92 + i] = body_wanted.load() ? s.view[i] : 0.0f;
     std::memcpy(slice, constants.data(), sizeof(constants));
     s.last_camera = camera;
 }
@@ -1781,6 +1855,8 @@ bool record_shader(Shared& s) {
     create_stencil_view(s, view);
     view.ptr += view_step;
     create_body_view(s, view);
+    view.ptr += view_step;
+    create_body_ray_view(s, view);
     // Last frame's camera counts only if the shader was drawn on the frame before this one.
     const bool have_last = s.last_drawn_frame + 1 == s.frame;
     // The target: the picture.
@@ -2187,6 +2263,8 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
     create_stencil_view(s, view);
     view.ptr += view_step;
     create_body_view(s, view);
+    view.ptr += view_step;
+    create_body_ray_view(s, view);
     // The target: the picture (the RTV heap's second slot).
     D3D12_RENDER_TARGET_VIEW_DESC target_view{};
     target_view.Format = s.colour_format;
@@ -2816,7 +2894,7 @@ void release() noexcept {
         s.depth_pipeline.Reset();
         s.stencil_copy.Reset();
         s.stencil_pipeline.Reset();
-        s.body_target.Reset(), s.body_depth.Reset(), s.body_indices.Reset(), s.body_vertices.Reset();
+        s.body_target.Reset(), s.body_ray.Reset(), s.body_depth.Reset(), s.body_indices.Reset(), s.body_vertices.Reset();
         s.body_depth_view.Reset();
         s.body_root.Reset();
         s.body_pipeline.Reset();

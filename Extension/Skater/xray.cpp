@@ -84,6 +84,8 @@ bool latest(Pose& pose) {
     if (!mesh || !latest_picture(picture) || !pose_skeleton(*mesh, picture.skin, posed)) return false;
     pose.camera = picture.camera;
     pose.vertical_fov = picture.vertical_fov;
+    pose.near_plane = picture.near_plane, pose.far_plane = picture.far_plane;
+    pose.skin = std::move(picture.skin);
     pose.positions = std::move(posed.positions);
     pose.normals = std::move(posed.normals);
     pose.mesh = std::move(mesh);

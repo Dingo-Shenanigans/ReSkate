@@ -40,7 +40,11 @@
 //       marks every skater and every board with bit 5 (reskate_stencil_skater), so a shader can leave them out;
 //   t5  the local skater's body coordinates (when asked for: `body`): where each pixel of them is on their body, in its
 //       rest pose (xyz, metres, the skeleton's own space), and w which part of it, 1 + Engine/Game/Skater/skater_body.h's
-//       Bone (2 the head, 4 and 8 the hands), 0 off the skater. The skater's skeleton (the x-ray's,
+//       Bone (2 the head, 4 and 8 the hands), 0 off the skater.
+//   t6  with the body: the camera's ray through that pixel in the rest pose, for each metre along the view (xyz), and how
+//       far along the view the grown skeleton is there (w). The skeleton is grown over the bones, so it is not on the
+//       cloth: where the cloth itself is at rest is reskate_body.xyz + xyz * (reskate_view.x / depth - w), its depth read from
+//       t1 (as near as the skinning of the nearest bones turns a few centimetres); The skater's skeleton (the x-ray's,
 //       Extension/Skater/xray.h) posed by the skinning and seen by the camera the game drew that very picture with, grown
 //       by body_reach over its surface to take in the clothes, and drawn front-most first: so a mark kept by it stays on
 //       the body as the skater and the camera move, which a place found from the depth and the camera cannot;
@@ -79,6 +83,9 @@ cbuffer ReSkateWorld : register(b0) {
                                  // a second; this frame's own; 1 once measured; the open sky's (taken once, then eased over
                                  // about 30 s, kept while none is in view, taken afresh as the world's depth is made anew),
                                  // 0 until seen
+    float4 reskate_view;         // with the body (t5): the game's own view the skater was drawn with, read from it: its near
+                                 // plane's distance (the depth is near / distance along the view, exactly), its far plane's,
+                                 // its vertical field of view (radians), 1 then; 0 without
 };
 Texture2D<float4> reskate_picture : register(t0);
 Texture2D<float> reskate_depth : register(t1);
@@ -86,6 +93,7 @@ StructuredBuffer<float4> reskate_data : register(t2);
 StructuredBuffer<float4> reskate_heights : register(t3);
 Texture2D<uint> reskate_stencil : register(t4);
 Texture2D<float4> reskate_body : register(t5);
+Texture2D<float4> reskate_body_ray : register(t6);
 // reskate_body's w: 1 + the part of the body (Engine/Game/Skater/skater_body.h), 0 off the skater.
 static const float reskate_body_head = 2, reskate_body_left_hand = 4, reskate_body_right_hand = 8;
 // The game's mark in the stencil on every skater and every board: the player's, other players', one dropped on the

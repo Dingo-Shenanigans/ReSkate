@@ -22,6 +22,7 @@ struct Picture {
     std::vector<game::LinearTransform> skin; // each render bone's skinning matrix: from model space into the world
     std::array<float, 16> camera{};          // the camera's world matrix: right, up, back, position rows
     float vertical_fov{};                    // degrees
+    float near_plane{}, far_plane{};         // the view's near and far planes' distances (metres)
 };
 // Render thread: the latest picture's, while the renderer draws the local skater.
 bool latest_picture(Picture& picture) noexcept;

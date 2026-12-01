@@ -40,6 +40,7 @@ struct State {
     std::uint64_t skin_at{};
     std::array<float, 16> camera{};
     float vertical_fov{};
+    float near_plane{}, far_plane{};
     std::uint64_t camera_at{};
 };
 State& state() { static auto* value = new State; return *value; }
@@ -154,6 +155,10 @@ void observe_view(std::uintptr_t view) {
     float radians{};
     std::memcpy(camera.data(), data.data() + build::view_camera_offset, sizeof(camera));
     std::memcpy(&radians, data.data() + build::view_fov_offset, sizeof(radians));
+    float near_plane{}, far_plane{};
+    std::memcpy(&near_plane, data.data() + build::view_near_offset, sizeof(near_plane));
+    std::memcpy(&far_plane, data.data() + build::view_far_offset, sizeof(far_plane));
+    if (!(near_plane > 0.001f && near_plane < 10.0f && far_plane > near_plane)) near_plane = far_plane = 0; // (not known)
     for (std::size_t row = 0; row < 4; ++row) {
         for (std::size_t axis = 0; axis < 3; ++axis)
             if (!std::isfinite(camera[row * 4 + axis]) || std::abs(camera[row * 4 + axis]) > 1e7f) return;
@@ -177,6 +182,7 @@ void observe_view(std::uintptr_t view) {
     std::lock_guard guard(s.lock);
     s.camera = camera;
     s.vertical_fov = fov;
+    s.near_plane = near_plane, s.far_plane = far_plane;
     s.camera_at = GetTickCount64();
 }
 void render_view_hook(std::uintptr_t blackboard, std::uintptr_t current, std::uintptr_t previous, std::uint8_t jitter) {
@@ -283,6 +289,7 @@ bool latest_picture(Picture& picture) noexcept {
     }
     picture.camera = s.camera;
     picture.vertical_fov = s.vertical_fov;
+    picture.near_plane = s.near_plane, picture.far_plane = s.far_plane;
     return true;
 }
 }
