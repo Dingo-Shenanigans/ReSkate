@@ -176,6 +176,9 @@ void refuse(Program& program, std::string_view name, std::string why) {
 }
 std::atomic<bool> wanted{};
 std::atomic<bool> body_wanted{}; // the plugin's shader asked for the body's coordinates (t5)
+// A draw inside a game's list not yet submitted after this many frames never will be (the game reset that list): its slot
+// is free again.
+constexpr std::uint64_t inside_abandoned_frames = 16;
 std::atomic<bool> allowed{};     // the world has been in play for a moment (allow)
 // The calls followed on the game's lists while a world shader is on (each list's, counted in as it is next reset):
 // what the following costs the game's recording threads, which the GPU's budget does not see. Said with the cost.
@@ -299,6 +302,7 @@ struct Shared {
     std::array<bool, measure_slots> measure_fresh{};
     // A draw inside a game's list: the fence value once its list has run (set when the list is submitted, ~0 before).
     std::array<UINT64, inside_ring> inside_fence{};
+    std::array<std::uint64_t, inside_ring> inside_recorded{}; // the frame each draw inside was recorded in
     std::size_t inside_last_slot{};
     // The picture's brightness (reskate_light): the last measured, and eased over about half a second, and when.
     float light_raw{}, light{};
@@ -313,6 +317,8 @@ struct Shared {
     ComPtr<ID3D12Resource> timer_readback;
     const std::uint64_t* timer_cpu{};
     std::array<bool, allocator_count> timer_waiting{};
+    std::array<bool, allocator_count> body_timer_waiting{}; // the body pass's own two timestamps (after the shader's)
+    double body_ms{}; // the body pass's last time on the GPU, counted in with the shader's against the budget
     std::array<std::uint64_t, allocator_count> timer_key{};
     UINT64 timer_frequency{};
     double gpu_ms_total{}, gpu_ms_most{};
@@ -398,6 +404,24 @@ struct Shared {
     std::size_t finals_next{};
 };
 Shared& shared() { static auto* value = new Shared; return *value; }
+
+// What may still be in use on the GPU is let go only once the GPU is past every list that can use it (the reviewer's,
+// 2026-12-02). Our own lists signal the fence as they go; a draw inside a game's list (draw_inside) is recorded into a list
+// the game submits later, so what is replaced while one is waiting to be submitted waits for that (~0) until it has been.
+bool inside_pending(const Shared& s) {
+    for (std::size_t k = 0; k < inside_ring; ++k)
+        if (s.inside_fence[k] == ~UINT64{0} && s.frame - s.inside_recorded[k] <= inside_abandoned_frames) return true;
+    return false;
+}
+void retire(Shared& s, ComPtr<ID3D12Pageable> pageable) {
+    if (pageable) s.retiring.push_back({inside_pending(s) ? ~UINT64{0} : s.fence_value, std::move(pageable)});
+}
+// Once no draw inside is waiting to be submitted, what waited for one waits for the fence's value now (past those lists).
+void settle_retiring(Shared& s) {
+    if (inside_pending(s)) return;
+    for (auto& r : s.retiring)
+        if (r.first == ~UINT64{0}) r.first = s.fence_value;
+}
 
 std::atomic<ID3D12Resource*> main_depth_now{};
 std::atomic<ID3D12Resource*> colour_now{};
@@ -594,6 +618,7 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
                 queue->Signal(s.fence.Get(), ++s.fence_value);
                 for (std::size_t k = 0; k < inside_ring; ++k)
                     if (inside_submitted[k]) s.inside_fence[k] = s.fence_value;
+                settle_retiring(s);
             }
         }
         if (depth_finished) {
@@ -943,12 +968,12 @@ bool build_list(Shared& s) {
     if (!s.timer_heap && s.queue && SUCCEEDED(s.queue->GetTimestampFrequency(&s.timer_frequency)) && s.timer_frequency) {
         D3D12_QUERY_HEAP_DESC queries{};
         queries.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-        queries.Count = static_cast<UINT>(allocator_count * 2);
+        queries.Count = static_cast<UINT>(allocator_count * 4); // the shader's two a list, then the body pass's two
         D3D12_HEAP_PROPERTIES readback{};
         readback.Type = D3D12_HEAP_TYPE_READBACK;
         D3D12_RESOURCE_DESC bytes{};
         bytes.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        bytes.Width = allocator_count * 2 * sizeof(std::uint64_t);
+        bytes.Width = allocator_count * 4 * sizeof(std::uint64_t);
         bytes.Height = 1, bytes.DepthOrArraySize = 1, bytes.MipLevels = 1, bytes.SampleDesc.Count = 1;
         bytes.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         void* read{};
@@ -972,7 +997,7 @@ bool build_list(Shared& s) {
 bool build_resources(Shared& s, const D3D12_RESOURCE_DESC& colour) {
     if (!build_list(s)) return false;
     if (!s.picture || s.picture_desc.Width != colour.Width || s.picture_desc.Height != colour.Height || s.picture_desc.Format != colour.Format) {
-        if (s.picture) s.retiring.push_back({s.fence_value, s.picture});
+        retire(s, s.picture);
         s.picture.Reset();
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -1101,9 +1126,9 @@ bool build_body(Shared& s, UINT64 width, UINT height) {
         if (FAILED(s.device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&s.body_depth_view)))) return fail("no depth view heap");
     }
     if (!s.body_target || !s.body_ray || s.body_target->GetDesc().Width != width || s.body_target->GetDesc().Height != height) {
-        if (s.body_target) s.retiring.push_back({s.fence_value, s.body_target});
-        if (s.body_ray) s.retiring.push_back({s.fence_value, s.body_ray});
-        if (s.body_depth) s.retiring.push_back({s.fence_value, s.body_depth});
+        retire(s, s.body_target);
+        retire(s, s.body_ray);
+        retire(s, s.body_depth);
         s.body_target.Reset();
         s.body_ray.Reset();
         s.body_depth.Reset();
@@ -1170,10 +1195,23 @@ bool upload_buffer(Shared& s, UINT64 bytes, ComPtr<ID3D12Resource>& buffer, std:
 // is in the rest pose; the front-most where they overlap (an arm before the chest). Nothing to draw (no picture of the
 // skater, not asked for): the target cleared once.
 void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT64 width, UINT height) {
-    if (!body_wanted.load() && (s.body_cleared || !s.body_target)) return;
+    // Only for a shader that is on and ready: cleared, its plugin gone, or refused (it did not compile, the driver turned it
+    // down, it went over the GPU's budget), the pass stops and the x-ray's hooks are let go (the reviewer's, 2026-12-02);
+    // while it compiles, nothing is drawn yet.
+    bool ready = false;
+    {
+        auto& a = asked();
+        std::lock_guard lock(a.mutex);
+        const auto found = a.programs.find(a.key);
+        const bool refused = found == a.programs.end() || found->second->state == Program::State::refused;
+        ready = wanted.load() && !refused && found->second->state == Program::State::ready;
+        if (body_wanted.load() && (!wanted.load() || refused) && body_wanted.exchange(false)) xray::prepare("world shader", false);
+    }
+    if (!ready || !body_wanted.load()) s.body_ms = 0;
+    if ((!ready || !body_wanted.load()) && (s.body_cleared || !s.body_target)) return;
     if (!build_body(s, width, height)) return;
     static xray::Pose pose; // (under the lock: one at a time; reused frame to frame)
-    bool drawing = body_wanted.load() && xray::latest(pose);
+    bool drawing = ready && body_wanted.load() && xray::latest(pose);
     const auto* mesh = drawing ? pose.mesh.get() : nullptr;
     const std::size_t count = mesh ? mesh->vertices.size() : 0;
     drawing = drawing && count > 0 && pose.positions.size() == count && pose.normals.size() == count && mesh->triangles.size() >= 3 &&
@@ -1182,8 +1220,8 @@ void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT6
                                           : std::array<float, 4>{};
     if (drawing && s.body_mesh != mesh) {
         // The skeleton's triangles (once a mesh), and room for its vertices in each allocator's part.
-        if (s.body_indices) s.retiring.push_back({s.fence_value, s.body_indices});
-        if (s.body_vertices) s.retiring.push_back({s.fence_value, s.body_vertices});
+        retire(s, s.body_indices);
+        retire(s, s.body_vertices);
         s.body_indices.Reset(), s.body_vertices.Reset();
         s.body_vertices_cpu = nullptr;
         s.body_mesh = nullptr;
@@ -1320,8 +1358,8 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original) {
     // Our copies, the depth's size; ones replaced are kept until the GPU is done with them.
     bool stencil_new = false;
     if (!s.depth_copy || !s.stencil_copy || s.depth_copy->GetDesc().Width != d.Width || s.depth_copy->GetDesc().Height != d.Height) {
-        if (s.depth_copy) s.retiring.push_back({s.fence_value, s.depth_copy});
-        if (s.stencil_copy) s.retiring.push_back({s.fence_value, s.stencil_copy});
+        retire(s, s.depth_copy);
+        retire(s, s.stencil_copy);
         s.depth_copy.Reset();
         s.stencil_copy.Reset();
         D3D12_HEAP_PROPERTIES heap{};
@@ -1439,8 +1477,21 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original) {
         }
         transition(list, s.stencil_copy.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
-    // The local skater's body coordinates, for this frame's shader (t5): the renderer has drawn the skater by now.
+    // The local skater's body coordinates, for this frame's shader (t5): the renderer has drawn the skater by now. Timed (its
+    // own two timestamps, after the shader's), and counted in with the shader's time against the budget (record_shader).
+    if (s.body_timer_waiting[at] && s.timer_cpu && s.timer_frequency) {
+        const auto start = s.timer_cpu[allocator_count * 2 + at * 2], end = s.timer_cpu[allocator_count * 2 + at * 2 + 1];
+        if (end > start) s.body_ms = static_cast<double>(end - start) * 1000.0 / static_cast<double>(s.timer_frequency);
+    }
+    s.body_timer_waiting[at] = false;
+    const bool timing = s.timer_heap && body_wanted.load();
+    if (timing) list->EndQuery(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, static_cast<UINT>(allocator_count * 2 + at * 2));
     draw_body(s, list, at, d.Width, d.Height);
+    if (timing) {
+        list->EndQuery(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, static_cast<UINT>(allocator_count * 2 + at * 2 + 1));
+        list->ResolveQueryData(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, static_cast<UINT>(allocator_count * 2 + at * 2), 2, s.timer_readback.Get(),
+                               (allocator_count * 2 + at * 2) * sizeof(std::uint64_t));
+    }
     if (FAILED(list->Close())) return false;
     ID3D12CommandList* ours[] = {list};
     original(queue, 1, ours);
@@ -1448,6 +1499,7 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original) {
     s.allocator_fence[at] = s.fence_value;
     s.depth_copied_frame = s.frame;
     ++s.depth_copies;
+    s.body_timer_waiting[at] = timing;
     return true;
 }
 
@@ -1744,6 +1796,7 @@ bool record_shader(Shared& s) {
     // What was replaced and the GPU has finished with goes now.
     if (s.fence) {
         const UINT64 done = s.fence->GetCompletedValue();
+        settle_retiring(s);
         std::erase_if(s.retiring, [&](const auto& r) { return r.first <= done; });
     }
     // An allocator the GPU has finished with, or none this frame.
@@ -1767,7 +1820,8 @@ bool record_shader(Shared& s) {
         const auto key = s.timer_key[at];
         const auto program = a.programs.find(key);
         if (end > start && program != a.programs.end()) {
-            const double ms = static_cast<double>(end - start) * 1000.0 / static_cast<double>(s.timer_frequency);
+            // With the body pass's last time (its own list, earlier in the frame): its cost is the shader's too.
+            const double ms = static_cast<double>(end - start) * 1000.0 / static_cast<double>(s.timer_frequency) + s.body_ms;
             s.gpu_ms_total += ms, s.gpu_ms_most = std::max(s.gpu_ms_most, ms), ++s.gpu_samples;
             if (key != s.budget_key) s.budget_key = key, s.budget_ms = 0, s.budget_frames = 0, s.budget_long = 0;
             const std::string name = key == a.key ? a.name : std::string("(an earlier one)");
@@ -2217,7 +2271,22 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
     if (found == a.programs.end() || found->second->state != Program::State::ready) return false;
     auto* const pipeline = plugin_pipeline(s, a.key, *found->second, a.name, s.colour_format);
     if (!pipeline) return false;
+    // A slot the GPU is done with: its views and its part of the upload buffer are written below, and an earlier draw in it
+    // may still be waiting to run (its list not yet submitted, or submitted and not yet past). None free: not drawn inside.
     const std::size_t slot = s.inside_next;
+    {
+        const UINT64 slot_fence = s.inside_fence[slot];
+        const bool abandoned = slot_fence == ~UINT64{0} && s.frame - s.inside_recorded[slot] > inside_abandoned_frames;
+        const bool free = slot_fence == 0 || abandoned || (slot_fence != ~UINT64{0} && s.fence && s.fence->GetCompletedValue() >= slot_fence);
+        if (!free) {
+            s.why = "the draws inside the game's lists are all still in use";
+            return false;
+        }
+        if (abandoned) {
+            s.inside_fence[slot] = 0;
+            s.measure_waiting[s.allocators.size() + slot] = false; // (its list never ran: nothing measured)
+        }
+    }
     s.inside_next = (slot + 1) % inside_ring;
     // This slot's last measurements, once the game's list they were in has run (its fence); until then none taken here.
     // Only the picture's brightness: the near distance is not taken from a draw inside a game's list, whose depth copy can
@@ -2311,8 +2380,10 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
         s.measure_waiting[measured_at] = true;
         s.measure_anchored[measured_at] = false; // (its near distance's points are not read)
         s.measure_fresh[measured_at] = false;
-        s.inside_fence[slot] = ~UINT64{0}; // set when its list is submitted
     }
+    // In use from now until its list is submitted and the GPU is past it (its fence, set as the batch goes).
+    s.inside_fence[slot] = ~UINT64{0};
+    s.inside_recorded[slot] = s.frame;
     s.inside_last_slot = slot;
     move(picture, D3D12_RESOURCE_STATE_RENDER_TARGET, before);
     move(s.picture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -2762,7 +2833,7 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
             // The world's depth is found again when the shader is back: a level loaded meanwhile has a
             // new one, and the old one is the game's to free.
             if (s.main_depth) {
-                if (s.main_depth_hold) s.retiring.push_back({s.fence_value, s.main_depth_hold});
+                retire(s, s.main_depth_hold);
                 s.main_depth_hold.Reset();
                 s.main_depth = nullptr;
                 s.candidate = nullptr;
@@ -2778,7 +2849,8 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
             }
             if (s.fence) {
                 const UINT64 done = s.fence->GetCompletedValue();
-                std::erase_if(s.retiring, [&](const auto& r) { return r.first <= done; });
+                settle_retiring(s);
+        std::erase_if(s.retiring, [&](const auto& r) { return r.first <= done; });
             }
             return;
         }
@@ -2915,6 +2987,9 @@ void release() noexcept {
         s.timer_readback.Reset();
         s.timer_cpu = nullptr;
         s.timer_waiting = {};
+        s.body_timer_waiting = {};
+        s.body_ms = 0;
+        s.inside_recorded = {};
         s.relearning = false;
         s.cameras_known = 0;
         s.nears.clear();
@@ -3162,7 +3237,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
         // anew too, so the screen's ones known from before are forgotten.
         s.finals = {};
         s.far_known = false; // (the sky's light taken afresh: a time of day changed, most often)
-        if (s.main_depth_hold) s.retiring.push_back({s.fence_value, s.main_depth_hold});
+        retire(s, s.main_depth_hold);
         s.main_depth_hold = resource;
         s.main_depth = resource;
         main_depth_now.store(resource);
