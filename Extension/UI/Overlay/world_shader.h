@@ -41,9 +41,11 @@
 //       distance along the view is near / depth);
 //   t2  the plugin's data (shader_data): StructuredBuffer<float4>, reskate_clock.z of them;
 //   t3  the ground heights round the camera (when asked for: reskate_clock.w is 1): heights_layout says how;
-//   t4 to t7  the plugin's pictures (set_image): 8 bits a channel as the file has them (its colours not made linear),
+//   t4  the world's stencil, copied with the depth (R8_UINT, as the game left it; 0 where none was read): the game
+//       marks every skater and every board with bit 5 (reskate_stencil_skater), so a shader can leave them out;
+//   t5 to t8  the plugin's pictures (set_image): 8 bits a channel as the file has them (its colours not made linear),
 //       alpha not multiplied in; 0 for a slot with none, and while a picture is still on its way to the GPU;
-//   t8, t9  the game's display mapping, measured (display_mapping_table.h), which the prelude's reskate_shown and
+//   t9, t10  the game's display mapping, measured (display_mapping_table.h), which the prelude's reskate_shown and
 //       reskate_unshown read: the picture the shader draws into is shown through it, so a shader that grades colour as
 //       the screen shows it reads the picture through reskate_shown and writes its result through reskate_unshown;
 //   s0  linear filtering (mips too), clamped; s1 the nearest pixel, clamped.
@@ -60,7 +62,7 @@ inline constexpr unsigned world_budget_frames = 120;
 inline constexpr double world_frame_most_ms = 100.0; // a long frame: left out of the average, and counted
 inline constexpr unsigned world_long_frames = 3;     // long frames in one stretch of world_budget_frames that turn it off
 inline constexpr std::size_t most_data_bytes = screen_shader::world_data_most_bytes; // the plugin's data: 4096 float4s
-inline constexpr std::size_t image_count = screen_shader::world_image_count;           // the plugin's pictures (t4 to t7)
+inline constexpr std::size_t image_count = screen_shader::world_image_count;           // the plugin's pictures (t5 to t8)
 inline constexpr std::size_t most_image_bytes = screen_shader::world_image_most_bytes; // a picture's file
 inline constexpr unsigned most_image_side = screen_shader::world_image_most_side;      // and its width and height
 
@@ -93,17 +95,21 @@ Texture2D<float4> reskate_picture : register(t0);
 Texture2D<float> reskate_depth : register(t1);
 StructuredBuffer<float4> reskate_data : register(t2);
 StructuredBuffer<float4> reskate_heights : register(t3);
-Texture2D<float4> reskate_image0 : register(t4);
-Texture2D<float4> reskate_image1 : register(t5);
-Texture2D<float4> reskate_image2 : register(t6);
-Texture2D<float4> reskate_image3 : register(t7);
-Texture3D<float4> reskate_shown_table : register(t8);
-Texture3D<float4> reskate_unshown_table : register(t9);
+Texture2D<uint> reskate_stencil : register(t4);
+// The game's mark in the stencil on every skater and every board: the player's, other players', one dropped on the
+// ground, and those played back in the replay editor.
+static const uint reskate_stencil_skater = 0x20;
+Texture2D<float4> reskate_image0 : register(t5);
+Texture2D<float4> reskate_image1 : register(t6);
+Texture2D<float4> reskate_image2 : register(t7);
+Texture2D<float4> reskate_image3 : register(t8);
+Texture3D<float4> reskate_shown_table : register(t9);
+Texture3D<float4> reskate_unshown_table : register(t10);
 SamplerState reskate_linear : register(s0);
 SamplerState reskate_point : register(s1);
 )hlsl";
 inline constexpr const char* display_functions = R"hlsl(
-// The game's display mapping (t8, t9): what the screen shows of a value of the world's picture (linear light, 1 its
+// The game's display mapping (t9, t10): what the screen shows of a value of the world's picture (linear light, 1 its
 // white), and the picture's value that shows a colour, or the nearest colour it can show. The mapping is not one curve a
 // channel: it lifts a bright, saturated colour's other channels toward white. A curve a channel gives where the tables
 // leave off: past 128 the last of them, under 1/64 a channel's own part going on down as the curve's does.
@@ -233,7 +239,7 @@ std::string set(std::string_view owner, std::string_view name, std::shared_ptr<c
 void clear(std::string_view owner = {}) noexcept;
 // The owner's data (t2): float4s, at most most_data_bytes; kept until replaced. Empty, or why not.
 std::string set_data(std::string_view owner, std::shared_ptr<const std::string> bytes) noexcept;
-// The owner's picture `slot` (0 to 3: t4 to t7) from a picture file's bytes (a PNG, JPEG or BMP, as Windows reads them),
+// The owner's picture `slot` (0 to 3: t5 to t8) from a picture file's bytes (a PNG, JPEG or BMP, as Windows reads them),
 // at most most_image_side pixels a side; kept until replaced, none without bytes. The same file again is kept as it is.
 // Decoded on a thread of its own, then put on the GPU: the shader reads 0 there until it is. Empty, or why not (a
 // picture that could not be read is said in the log, and refused when it is asked for again).

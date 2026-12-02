@@ -42,23 +42,27 @@ constexpr UINT64 cbuffer_bytes = 512;
 // read at the shader's moment the game's own had sometimes been used for something else by then, and
 // the snow vanished for a frame or came out in stripes (2026-11-11).
 constexpr DXGI_FORMAT depth_copy_format = DXGI_FORMAT_R32_FLOAT;
+// And of its stencil, taken with it: one byte a pixel, as the game left it. The game marks every skater and every board
+// in it (bit 5, 0x20: the player's, other players', a board dropped on the ground, and those played back in the replay
+// editor, from `capture depth`, 2026-11-30), so a shader can leave them out exactly.
+constexpr DXGI_FORMAT stencil_copy_format = DXGI_FORMAT_R8_UINT;
 // Each command allocator's own shader views in our heap (a list in flight reads its own): the
-// picture's copy and our depth copy, then the plugin's pictures (t4 to t7, set_image), the display mapping's tables (t8,
-// t9), and each of the picture's mips alone (make_mips draws each from the one above). Each frame's cover is drawn
-// afresh: blended with last frame's, found with the camera as the client last read it (a frame apart from the GPU's
-// at times), everything that moved left an outline of itself in the snow (2026-11-10).
+// picture's copy, our depth copy and our stencil copy (t0, t1 and t4), then the plugin's pictures (t5 to t8, set_image),
+// the display mapping's tables (t9, t10), and each of the picture's mips alone (make_mips draws each from the one above).
+// Each frame's cover is drawn afresh: blended with last frame's, found with the camera as the client last read it (a frame
+// apart from the GPU's at times), everything that moved left an outline of itself in the snow (2026-11-10).
 constexpr UINT table_views = 2;
 constexpr UINT most_mips = 15; // a picture up to 16384 pixels a side
-constexpr UINT block_views = 2 + static_cast<UINT>(image_count) + table_views; // a table's: t0, t1, t4 to t9
+constexpr UINT block_views = 3 + static_cast<UINT>(image_count) + table_views; // a table's: t0, t1, t4 to t10
 // Then, for the picture as shown (set's `shown`), a block like the first with the game's picture itself as t0: the pass
 // that copies it through the display mapping reads it there, and the tables.
 constexpr UINT raw_block = block_views + most_mips;
 constexpr UINT views_each = raw_block + block_views;
 // Past the last part's views: a mip's table starts at the mip above it, and the root signature's ranges read on from there.
-constexpr UINT views_spare = 2 + static_cast<UINT>(image_count) + table_views;
-// The render target views' heap: the picture, the picture drawn inside a game's list, a mip being made, (1 free), our
-// depth copy, the measurements.
-constexpr UINT mip_target = 2;
+constexpr UINT views_spare = block_views;
+// The render target views' heap: the picture, the picture drawn inside a game's list, our stencil copy, our depth copy,
+// the measurements, a mip being made.
+constexpr UINT mip_target = 5;
 // The world is found with the camera of 1.15 frames before this one (between the two before, blended): the
 // camera is read as the shader is drawn, and the game is about that far ahead of its picture by then. With this
 // frame's, world-fixed things swam as the camera moved. Tried in the game (2026-11-13): two frames before was better
@@ -213,6 +217,8 @@ struct Notes {
     D3D12_RESOURCE_STATES colour_state{};
     bool depth_state_known{};
     D3D12_RESOURCE_STATES depth_state{}; // the main depth's state when the list ends
+    bool stencil_state_known{};
+    D3D12_RESOURCE_STATES stencil_state{}; // and its stencil plane's (the game moves the planes apart at times)
     bool unsafe{};         // a split or aliasing barrier on the colour or depth: no shader this frame
     std::uint64_t last_written{}; // the kind (format, flags, compute or drawn) of the last full-size float picture written on it
     // The frame's last list: the screen goes from PRESENT to a render target on it, and the float
@@ -265,6 +271,8 @@ struct Shared {
     D3D12_RESOURCE_STATES colour_state{};
     bool depth_state_known{};
     D3D12_RESOURCE_STATES depth_state{}; // the main depth's state after the lists submitted so far
+    bool stencil_state_known{};
+    D3D12_RESOURCE_STATES stencil_state{}; // and its stencil plane's
     bool depth_elsewhere{}; // a list for another queue changed the depth's state this frame
     bool main_seen{};      // the main depth went through a barrier since the last present
     unsigned main_missed{}; // presents in a row it did not: after 30 another may take its place
@@ -296,6 +304,9 @@ struct Shared {
     DXGI_FORMAT chosen_format{DXGI_FORMAT_UNKNOWN};
     ComPtr<ID3D12Resource> depth_copy;
     ComPtr<ID3D12PipelineState> depth_pipeline;
+    ComPtr<ID3D12Resource> stencil_copy; // made and let go with depth_copy
+    ComPtr<ID3D12PipelineState> stencil_pipeline;
+    bool said_stencil{};
     std::uint64_t depth_copied_frame{~std::uint64_t{0}}; // the frame our depth copy was taken in
     std::array<float, 12> last_camera{};
     std::optional<plugin_camera::Projector> last_projector; // the last camera read, and when (camera_now)
@@ -303,7 +314,7 @@ struct Shared {
     std::uint64_t last_drawn_frame{~std::uint64_t{0}};
     ComPtr<ID3D12DescriptorHeap> views, targets;
     ComPtr<ID3D12RootSignature> root;
-    // The plugin's pictures on the GPU (t4 to t7): each put there by a list of ours of its own, read by the shader only
+    // The plugin's pictures on the GPU (t5 to t8): each put there by a list of ours of its own, read by the shader only
     // once the fence has passed the value that list signals (`ready`); until then, and for a slot with none, an empty view.
     struct GpuImage {
         ComPtr<ID3D12Resource> texture;
@@ -311,7 +322,7 @@ struct Shared {
         UINT64 ready{};
     };
     std::array<GpuImage, image_count> images{};
-    // The game's display mapping's tables (t8, t9: display_mapping_table.h), put on the GPU once by the pictures' list.
+    // The game's display mapping's tables (t9, t10: display_mapping_table.h), put on the GPU once by the pictures' list.
     std::array<GpuImage, table_views> tables{};
     bool tables_failed{};
     // The picture's copy's mips (1: none), and the pipeline that makes each from the one above, for the copy's format.
@@ -344,10 +355,11 @@ struct Shared {
     // A draw inside a game's list: the fence value once its list has run (set when the list is submitted, ~0 before).
     std::array<UINT64, inside_ring> inside_fence{};
     std::size_t inside_last_slot{};
-    // What each draw inside a game's list reads (the picture's copy, our copy of the depth, the plugin's pictures, the
-    // tables), held until that list has run: the game records lists ahead and submits them later, so one replaced after
-    // the draw was recorded (the picture resized: a picture shape, an export at another size) and let go on our fence
-    // was gone before the game's list read it, and the GPU faulted (2026-11-22). And the frame each slot was drawn into.
+    // What each draw inside a game's list reads (the picture's copy, our copies of the depth and the stencil, the plugin's
+    // pictures, the tables), held until that list has run: the game records lists ahead and submits them later, so one
+    // replaced after the draw was recorded (the picture resized: a picture shape, an export at another size) and let go on
+    // our fence was gone before the game's list read it, and the GPU faulted (2026-11-22). And the frame each slot was
+    // drawn into.
     std::array<std::vector<ComPtr<ID3D12Pageable>>, inside_ring> inside_keep;
     std::array<std::uint64_t, inside_ring> inside_drawn_frame{};
     // The picture's brightness (reskate_light): the last measured, and eased over about half a second, and when.
@@ -602,6 +614,10 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
                 s.depth_state = n.depth_state;
                 depth_finished = true; // copied once this batch has run, if it is readable now
             }
+            if (n.stencil_state_known) {
+                s.stencil_state_known = true;
+                s.stencil_state = n.stencil_state;
+            }
             if (n.unsafe) s.unsafe = true;
             // A finished picture on a list that is not the screen's: kept for the screen's batch, if it comes later.
             // The last of the kind locked onto it finished, else the first of any (before one is locked).
@@ -675,8 +691,9 @@ cbuffer ReSkateWorld : register(b0) {
 };
 Texture2D<float4> picture : register(t0);
 Texture2D<float> depth : register(t1);
-Texture3D<float4> reskate_shown_table : register(t8);
-Texture3D<float4> reskate_unshown_table : register(t9);
+Texture2D<uint2> stencil : register(t4); // (the game's own stencil plane here: its stencil in .g)
+Texture3D<float4> reskate_shown_table : register(t9);
+Texture3D<float4> reskate_unshown_table : register(t10);
 SamplerState reskate_linear : register(s0);
 struct Interpolated { float4 position : SV_Position; float2 uv : TEXCOORD0; };
 Interpolated vs_main(uint id : SV_VertexID) {
@@ -688,6 +705,8 @@ Interpolated vs_main(uint id : SV_VertexID) {
 }
 // The game's depth into ours (t1 is the game's own here).
 float ps_depth(Interpolated input) : SV_Target { return depth.Load(int3(int2(input.position.xy), 0)); }
+// And its stencil into ours (t4 is the game's own here).
+uint ps_stencil(Interpolated input) : SV_Target { return stencil.Load(int3(int2(input.position.xy), 0)).g; }
 // One of the picture's mips from the one above it (t0, that mip alone): each pixel the average of the four under it (of
 // a side with an odd number of pixels, the last row or column is left out, as a mip chain of boxes has it).
 float4 ps_down(Interpolated input) : SV_Target {
@@ -751,7 +770,7 @@ struct CopyOf {
 CopyOf picture_copy(Shared& s, ID3D12Resource* raw) {
     return {s.picture.Get(), s.picture_desc, s.picture_mips, s.picture_format, s.picture_shown, raw, s.colour_format};
 }
-// The plugin's pictures' views (t4 to t7), from `first` on: each one on the GPU whose upload has run, else an empty view
+// The plugin's pictures' views (t5 to t8), from `first` on: each one on the GPU whose upload has run, else an empty view
 // (the shader reads 0 there). Under the mutex.
 void write_image_views(Shared& s, D3D12_CPU_DESCRIPTOR_HANDLE first, UINT step) {
     const UINT64 done = s.fence ? s.fence->GetCompletedValue() : 0;
@@ -773,7 +792,7 @@ bool tables_ready(Shared& s) {
         if (!t.texture || t.ready > done) return false;
     return true;
 }
-// The display mapping's tables' views (t8, t9), from `first` on: empty until their upload has run.
+// The display mapping's tables' views (t9, t10), from `first` on: empty until their upload has run.
 void write_table_views(Shared& s, D3D12_CPU_DESCRIPTOR_HANDLE first, UINT step) {
     const bool ready = tables_ready(s);
     D3D12_SHADER_RESOURCE_VIEW_DESC view{};
@@ -784,8 +803,10 @@ void write_table_views(Shared& s, D3D12_CPU_DESCRIPTOR_HANDLE first, UINT step) 
     for (std::size_t i = 0; i < table_views; ++i, first.ptr += step)
         s.device->CreateShaderResourceView(ready ? s.tables[i].texture.Get() : nullptr, &view, first);
 }
+void create_stencil_view(Shared& s, D3D12_CPU_DESCRIPTOR_HANDLE view);
 // A part's views (an allocator's, or a draw inside a game's list's), from `first` on: the picture's copy with all its mips
-// (t0), our copy of the depth (t1), the plugin's pictures (t4 to t7), the display mapping's tables (t8, t9), then each of
+// (t0), our copies of the depth (t1) and the stencil (t4), the plugin's pictures (t5 to t8), the display mapping's tables
+// (t9, t10), then each of
 // the copy's mips alone (make_mips reads them). Under asked()'s lock.
 void write_views(Shared& s, D3D12_CPU_DESCRIPTOR_HANDLE first, UINT step, const CopyOf& c) {
     auto view = first;
@@ -803,6 +824,8 @@ void write_views(Shared& s, D3D12_CPU_DESCRIPTOR_HANDLE first, UINT step, const 
     depth_view.Texture2D.MipLevels = 1;
     s.device->CreateShaderResourceView(s.depth_copy.Get(), &depth_view, view);
     view.ptr += step;
+    create_stencil_view(s, view);
+    view.ptr += step;
     write_image_views(s, view, step);
     view.ptr += SIZE_T{step} * image_count;
     write_table_views(s, view, step);
@@ -813,8 +836,8 @@ void write_views(Shared& s, D3D12_CPU_DESCRIPTOR_HANDLE first, UINT step, const 
         one.Texture2D.MipLevels = 1;
         s.device->CreateShaderResourceView(mip < c.mips ? c.copy : nullptr, &one, view);
     }
-    // The raw block: the game's picture itself as t0 (ps_shown and ps_frame read it), the depth, the pictures and the
-    // tables again.
+    // The raw block: the game's picture itself as t0 (ps_shown and ps_frame read it), the depth, the stencil, the pictures
+    // and the tables again.
     if (!c.shown) return;
     D3D12_SHADER_RESOURCE_VIEW_DESC game_view{};
     game_view.Format = c.raw_format;
@@ -824,6 +847,8 @@ void write_views(Shared& s, D3D12_CPU_DESCRIPTOR_HANDLE first, UINT step, const 
     s.device->CreateShaderResourceView(c.raw, &game_view, view);
     view.ptr += step;
     s.device->CreateShaderResourceView(s.depth_copy.Get(), &depth_view, view);
+    view.ptr += step;
+    create_stencil_view(s, view);
     view.ptr += step;
     write_image_views(s, view, step);
     view.ptr += SIZE_T{step} * image_count;
@@ -1105,17 +1130,15 @@ void upload_images(Shared& s) {
 
 bool build_root(Shared& s) {
     if (s.root) return true;
-    std::array<D3D12_DESCRIPTOR_RANGE, 3> ranges{};
+    std::array<D3D12_DESCRIPTOR_RANGE, 2> ranges{};
     ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     ranges[0].NumDescriptors = 2; // t0 the picture, t1 the depth
     ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    ranges[1].NumDescriptors = static_cast<UINT>(image_count); // t4 to t7 the plugin's pictures, after them in the table
+    // t4 the stencil, t5 to t8 the plugin's pictures, t9 and t10 the display mapping's tables, after t1 in the table (t2
+    // and t3 are root views of their own)
+    ranges[1].NumDescriptors = 1 + static_cast<UINT>(image_count) + table_views;
     ranges[1].BaseShaderRegister = 4;
     ranges[1].OffsetInDescriptorsFromTableStart = 2;
-    ranges[2].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    ranges[2].NumDescriptors = table_views; // t8 and t9 the display mapping's tables, after the pictures
-    ranges[2].BaseShaderRegister = 8;
-    ranges[2].OffsetInDescriptorsFromTableStart = 2 + static_cast<UINT>(image_count);
     std::array<D3D12_ROOT_PARAMETER, 4> parameters{};
     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; // b0
     parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -1173,7 +1196,8 @@ float4 ps_shown(Interpolated input) : SV_Target { return float4(reskate_shown(pi
 float4 ps_frame(Interpolated input) : SV_Target { return float4(reskate_srgb_to_linear(picture.Load(int3(int2(input.position.xy), 0)).rgb), 1.0); }
 )hlsl";
 constexpr std::pair<const char*, const char*> builtin_entries[]{
-    {"vs_main", "vs_5_0"}, {"ps_measure", "ps_5_0"}, {"ps_depth", "ps_5_0"}, {"ps_down", "ps_5_0"}, {"ps_shown", "ps_5_0"}, {"ps_frame", "ps_5_0"}};
+    {"vs_main", "vs_5_0"}, {"ps_measure", "ps_5_0"}, {"ps_depth", "ps_5_0"}, {"ps_stencil", "ps_5_0"},
+    {"ps_down", "ps_5_0"}, {"ps_shown", "ps_5_0"}, {"ps_frame", "ps_5_0"}};
 void start_compiling() {
     auto& c = compiled();
     int idle = 0;
@@ -1257,7 +1281,9 @@ bool build_single(Shared& s, const char* entry, DXGI_FORMAT format, ComPtr<ID3D1
     if (made_for) *made_for = format;
     return true;
 }
-bool build_depth_pipeline(Shared& s) { return build_single(s, "ps_depth", depth_copy_format, s.depth_pipeline); }
+bool build_depth_pipeline(Shared& s) {
+    return build_single(s, "ps_depth", depth_copy_format, s.depth_pipeline) && build_single(s, "ps_stencil", stencil_copy_format, s.stencil_pipeline);
+}
 // The plugin's shader's pipeline for the picture's format: null while ReSkate's are compiling, or when the driver
 // refuses it (the program is refused then). Under asked()'s lock.
 ID3D12PipelineState* plugin_pipeline(Shared& s, std::uint64_t key, Program& program, std::string_view name, DXGI_FORMAT format) {
@@ -1316,7 +1342,9 @@ bool build_list(Shared& s) {
         views.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         D3D12_DESCRIPTOR_HEAP_DESC targets{};
         targets.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        targets.NumDescriptors = 5; // the picture, the picture drawn inside a game's list, a mip (mip_target), (1 free), our depth copy, the measurements
+        // the picture, the picture drawn inside a game's list, our stencil copy, our depth copy, the measurements, a mip
+        // (mip_target)
+        targets.NumDescriptors = 6;
         if (FAILED(s.device->CreateDescriptorHeap(&views, IID_PPV_ARGS(&s.views))) || FAILED(s.device->CreateDescriptorHeap(&targets, IID_PPV_ARGS(&s.targets)))) {
             say_failed("no descriptor heaps.");
             return false;
@@ -1442,6 +1470,27 @@ DXGI_FORMAT depth_read_format(Shared& s, const D3D12_RESOURCE_DESC& d) {
     return DXGI_FORMAT_UNKNOWN;
 }
 
+// t4 of a world shader: our copy of the stencil.
+void create_stencil_view(Shared& s, D3D12_CPU_DESCRIPTOR_HANDLE view) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC stencil_view{};
+    stencil_view.Format = stencil_copy_format;
+    stencil_view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    stencil_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    stencil_view.Texture2D.MipLevels = 1;
+    s.device->CreateShaderResourceView(s.stencil_copy.Get(), &stencil_view, view);
+}
+
+// The view format the game's stencil plane is read through (its stencil in .g), or UNKNOWN: a depth without one.
+DXGI_FORMAT stencil_read_format(Shared& s, const D3D12_RESOURCE_DESC& d) {
+    if (d.Format == DXGI_FORMAT_R32G8X24_TYPELESS) return DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+    if (d.Format == DXGI_FORMAT_R24G8_TYPELESS) return DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+    if (casting_typed(s.device)) {
+        if (d.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) return DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+        if (d.Format == DXGI_FORMAT_D24_UNORM_S8_UINT) return DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+    }
+    return DXGI_FORMAT_UNKNOWN;
+}
+
 // Under the lock, right after a batch of the game's in which its depth became readable: our list
 // draws it into our copy (read where it is, in the state the game left it; nothing of the game's is
 // moved or written). The cover reads the copy later in the frame. The copy taken last before the
@@ -1463,10 +1512,13 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original) {
         return false;
     }
     if (!build_list(s) || !build_depth_pipeline(s)) return false;
-    // Our copy, the depth's size; one replaced is kept until the GPU is done with it.
-    if (!s.depth_copy || s.depth_copy->GetDesc().Width != d.Width || s.depth_copy->GetDesc().Height != d.Height) {
+    // Our copies, the depth's size; ones replaced are kept until the GPU is done with them.
+    bool stencil_new = false;
+    if (!s.depth_copy || !s.stencil_copy || s.depth_copy->GetDesc().Width != d.Width || s.depth_copy->GetDesc().Height != d.Height) {
         if (s.depth_copy) s.retiring.push_back({s.fence_value, s.depth_copy});
+        if (s.stencil_copy) s.retiring.push_back({s.fence_value, s.stencil_copy});
         s.depth_copy.Reset();
+        s.stencil_copy.Reset();
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC desc{};
@@ -1483,6 +1535,27 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original) {
             say_failed("no copy of the depth could be made.");
             return false;
         }
+        desc.Format = stencil_copy_format;
+        if (FAILED(s.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                     IID_PPV_ARGS(&s.stencil_copy)))) {
+            s.depth_copy.Reset();
+            say_failed("no copy of the stencil could be made.");
+            return false;
+        }
+        stencil_new = true;
+    }
+    // The stencil is copied only while its plane is readable as well; otherwise the last copy stands (a new one is
+    // cleared: nothing marked).
+    const DXGI_FORMAT stencil_read = stencil_read_format(s, d);
+    const bool stencil_readable = stencil_read != DXGI_FORMAT_UNKNOWN && s.stencil_state_known &&
+                                  (s.stencil_state & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) &&
+                                  !(s.stencil_state & (D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    if (!stencil_readable && !s.said_stencil) {
+        s.said_stencil = true;
+        logging::printf(logging::Level::info, logging::Channel::graphics,
+                        "World shader: the game's stencil is not copied this time (format %u, its plane %s); world shaders see the last copy.",
+                        static_cast<unsigned>(d.Format),
+                        stencil_read == DXGI_FORMAT_UNKNOWN ? "not readable" : s.stencil_state_known ? "not in a readable state" : "not seen moved yet");
     }
     const std::size_t at = s.next_allocator;
     if (s.fence->GetCompletedValue() < s.allocator_fence[at]) return false;
@@ -1497,12 +1570,28 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original) {
     depth_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     depth_view.Texture2D.MipLevels = 1;
     s.device->CreateShaderResourceView(s.main_depth, &depth_view, view);
+    view.ptr += view_step; // t4: the game's stencil plane (plane 1)
+    {
+        // (a null view where it is not read: every view the root signature's table holds is a valid one)
+        D3D12_SHADER_RESOURCE_VIEW_DESC stencil_view{};
+        stencil_view.Format = stencil_readable ? stencil_read : DXGI_FORMAT_R8G8_UINT;
+        stencil_view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        stencil_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        stencil_view.Texture2D.MipLevels = 1;
+        stencil_view.Texture2D.PlaneSlice = stencil_readable ? 1 : 0;
+        s.device->CreateShaderResourceView(stencil_readable ? s.main_depth : nullptr, &stencil_view, view);
+    }
     D3D12_RENDER_TARGET_VIEW_DESC target_view{};
     target_view.Format = depth_copy_format;
     target_view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    const UINT target_step = s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     auto target = s.targets->GetCPUDescriptorHandleForHeapStart();
-    target.ptr += SIZE_T{s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)} * 3;
+    target.ptr += SIZE_T{target_step} * 3;
     s.device->CreateRenderTargetView(s.depth_copy.Get(), &target_view, target);
+    auto stencil_target = s.targets->GetCPUDescriptorHandleForHeapStart();
+    stencil_target.ptr += SIZE_T{target_step} * 2;
+    target_view.Format = stencil_copy_format;
+    s.device->CreateRenderTargetView(s.stencil_copy.Get(), &target_view, stencil_target);
 
     auto* list = s.list.Get();
     transition(list, s.depth_copy.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -1521,6 +1610,18 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original) {
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     list->DrawInstanced(3, 1, 0, 0);
     transition(list, s.depth_copy.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (stencil_readable || stencil_new) {
+        transition(list, s.stencil_copy.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        list->OMSetRenderTargets(1, &stencil_target, FALSE, nullptr);
+        if (stencil_readable) {
+            list->SetPipelineState(s.stencil_pipeline.Get());
+            list->DrawInstanced(3, 1, 0, 0);
+        } else {
+            constexpr float nothing[4]{};
+            list->ClearRenderTargetView(stencil_target, nothing, 0, nullptr);
+        }
+        transition(list, s.stencil_copy.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    }
     if (FAILED(list->Close())) return false;
     ID3D12CommandList* ours[] = {list};
     original(queue, 1, ours);
@@ -1793,7 +1894,7 @@ bool record_shader(Shared& s) {
     if (s.failed || !s.colour || (depth_needed && !s.main_depth)) return false;
     // Our copy of the game's depth, taken this frame as soon as the game had finished it. Else the last frame's, still
     // there, up to six frames old: a frame now and then had none (the depth not readable when its batch went).
-    if (depth_needed && (!s.depth_copy || s.depth_copied_frame > s.frame || s.frame - s.depth_copied_frame > 6)) {
+    if (depth_needed && (!s.depth_copy || !s.stencil_copy || s.depth_copied_frame > s.frame || s.frame - s.depth_copied_frame > 6)) {
         s.why = "no copy of this frame's depth";
         return false;
     }
@@ -1920,7 +2021,7 @@ bool record_shader(Shared& s) {
     const bool anchored = a.anchor && now < a.anchor_until;
     // This allocator's part of the upload buffer.
     std::uint8_t* const slice = s.upload_cpu + at * upload_slice;
-    // Views: the picture's copy as the target's format reads it, our copy of the depth, the plugin's pictures, the display
+    // Views: the picture's copy as the target's format reads it, our copies of the depth and the stencil, the plugin's pictures, the display
     // mapping's tables and the copy's mips (write_views).
     const UINT view_step = s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     auto view = s.views->GetCPUDescriptorHandleForHeapStart();
@@ -2281,7 +2382,8 @@ void restore(ID3D12GraphicsCommandList* list, const ListState& st) {
 bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* picture, D3D12_RESOURCE_STATES before,
                  void(STDMETHODCALLTYPE* barrier)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*)) {
     const bool depth_needed = depth_wanted.load(std::memory_order_relaxed);
-    if (!barrier || !following() || s.failed || !s.device || !s.locked || !s.picture || (depth_needed && !s.depth_copy) || !s.root || !s.upload_cpu || !s.views ||
+    if (!barrier || !following() || s.failed || !s.device || !s.locked || !s.picture || (depth_needed && (!s.depth_copy || !s.stencil_copy)) || !s.root ||
+        !s.upload_cpu || !s.views ||
         !s.targets)
         return false;
     const auto known = list_states.find(list);
@@ -2332,8 +2434,8 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
     const std::size_t part = s.allocators.size() + slot; // the upload buffer's parts after the allocators'
     std::uint8_t* const slice = s.upload_cpu + part * upload_slice;
     fill_slice(s, a, slice, s.inside_data_uploaded[slot], s.inside_heights_uploaded[slot], camera, projector->focal, width, height, have_last);
-    // Views: the picture's copy, our copy of the depth, the plugin's pictures, the tables and the mips (write_views), in this
-    // draw's own after the allocators'.
+    // Views: the picture's copy, our copies of the depth and the stencil, the plugin's pictures, the tables and the mips
+    // (write_views), in this draw's own after the allocators'.
     const UINT view_step = s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     const UINT first_view = views_each * static_cast<UINT>(part);
     auto view = s.views->GetCPUDescriptorHandleForHeapStart();
@@ -2414,6 +2516,7 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
         keep.clear();
         keep.push_back(s.picture);
         keep.push_back(s.depth_copy);
+        keep.push_back(s.stencil_copy);
         for (const auto& g : s.images)
             if (g.texture) keep.push_back(g.texture);
         for (const auto& t : s.tables)
@@ -2568,6 +2671,7 @@ bool draw_frame(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* fram
         keep.clear();
         keep.push_back(s.frame_copy);
         keep.push_back(s.depth_copy);
+        keep.push_back(s.stencil_copy);
         for (const auto& g : s.images)
             if (g.texture) keep.push_back(g.texture);
         for (const auto& t : s.tables)
@@ -3230,6 +3334,8 @@ void release() noexcept {
         s.retiring.clear(); // the overlay waits for the GPU before it tears down
         s.depth_copy.Reset();
         s.depth_pipeline.Reset();
+        s.stencil_copy.Reset();
+        s.stencil_pipeline.Reset();
         s.measure.Reset();
         s.measure_readback.Reset();
         s.measure_cpu = nullptr;
@@ -3484,6 +3590,11 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
             if (b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE) n.unsafe = true;
             n.depth_state_known = true;
             n.depth_state = b.Transition.StateAfter;
+            // The stencil plane (subresource 1: one mip, no array) where the barrier takes it.
+            if (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || b.Transition.Subresource == 1) {
+                n.stencil_state_known = true;
+                n.stencil_state = b.Transition.StateAfter;
+            }
             return;
         }
         // Which depth buffer is the world's: the first screen-shaped one each frame that goes from being
@@ -3532,6 +3643,8 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
         s.main_depth = resource;
         main_depth_now.store(resource);
         s.depth_state_known = false;
+        s.stencil_state_known = false;
+        s.said_stencil = false;
         s.main_seen = true;
         s.main_missed = 0;
         s.depth_width = static_cast<std::uint32_t>(desc.Width);
@@ -3544,6 +3657,10 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
         auto& n = s.notes[list];
         n.depth_state_known = true;
         n.depth_state = b.Transition.StateAfter;
+        if (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
+            n.stencil_state_known = true;
+            n.stencil_state = b.Transition.StateAfter;
+        }
     } catch (...) {}
 }
 } // namespace dingosdk::world_shader
