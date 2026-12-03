@@ -392,6 +392,12 @@ struct WorldApi {
     //               They show once skate. has made a trick row of its own in the level (its first
     //               scored action); until then a line shows without them. A line that opens after a
     //               closed one, or after none, starts its rows again, so a repeated name comes in anew.
+    //   trick_ids   optional dense list of the same length as tricks, in the same order: distinct
+    //               whole-number ids from 1 to 9007199254740991. Keep an id while its row stays in the
+    //               line; a new name or id makes a new row, even if the other is unchanged. Omitted
+    //               or nil keeps name-only comparison. Ids may restart after nil, a plugin restart,
+    //               or a closed line. After an unavailable UI update, the latest list is compared
+    //               with the last rows actually shown; only its retained five rows can be recovered.
     //   points      the current action's points, the big number beside the ring: 0 to 999,999,999,
     //               floored. Default 0.
     //   line        what the line has banked, shown as "LINE: N" while above 0: 0 to 999,999,999,
@@ -411,15 +417,15 @@ struct WorldApi {
         need(L, plugin, "hud.score", "reskate.hud.score_line");
         if (lua_isnoneornil(L, 1)) return result(L, game_of(plugin).score_line(plugin.id(), std::nullopt));
         if (!lua_istable(L, 1)) luaL_error(L, "reskate.hud.score_line takes a table, or nil to clear the line");
-        static constexpr std::array<std::string_view, 6> keys{"tricks", "points", "line", "multiplier", "timer", "closed"};
+        static constexpr std::array<std::string_view, 7> keys{"tricks", "trick_ids", "points", "line", "multiplier", "timer", "closed"};
         lua_pushnil(L);
         while (lua_next(L, 1)) {
-            if (lua_type(L, -2) != LUA_TSTRING) luaL_error(L, "reskate.hud.score_line: a line's keys are tricks, points, line, multiplier, timer and closed");
+            if (lua_type(L, -2) != LUA_TSTRING) luaL_error(L, "reskate.hud.score_line: a line's keys are tricks, trick_ids, points, line, multiplier, timer and closed");
             std::size_t length = 0;
             const char* name = lua_tolstring(L, -2, &length);
             if (std::find(keys.begin(), keys.end(), std::string_view(name, length)) == keys.end()) {
                 const std::string shown(name, std::min<std::size_t>(length, 32));
-                luaL_error(L, "reskate.hud.score_line: no key \"%s\" (tricks, points, line, multiplier, timer, closed)", shown.c_str());
+                luaL_error(L, "reskate.hud.score_line: no key \"%s\" (tricks, trick_ids, points, line, multiplier, timer, closed)", shown.c_str());
             }
             lua_pop(L, 1);
         }
@@ -450,6 +456,38 @@ struct WorldApi {
                 if (std::any_of(trick.begin(), trick.end(), [](char c) { return static_cast<unsigned char>(c) < 0x20 || c == 0x7f; }))
                     luaL_error(L, "reskate.hud.score_line: a trick's name holds no control characters");
                 line.tricks.emplace_back(trick);
+                lua_pop(L, 1);
+            }
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "trick_ids");
+        const int ids = lua_gettop(L);
+        if (!lua_isnil(L, ids)) {
+            constexpr const char* not_list = "reskate.hud.score_line: trick_ids is a dense list matching tricks";
+            if (!lua_istable(L, ids)) luaL_error(L, "%s", not_list);
+            const auto count = static_cast<int>(line.tricks.size());
+            int entries = 0;
+            lua_pushnil(L);
+            while (lua_next(L, ids)) {
+                if (lua_type(L, -2) != LUA_TNUMBER) luaL_error(L, "%s", not_list);
+                const double index = lua_tonumber(L, -2);
+                if (!std::isfinite(index) || index < 1 || index > count || index != std::floor(index))
+                    luaL_error(L, "%s", not_list);
+                ++entries;
+                lua_pop(L, 1);
+            }
+            if (entries != count) luaL_error(L, "%s", not_list);
+            for (int index = 1; index <= count; ++index) {
+                lua_rawgeti(L, ids, index);
+                if (lua_type(L, -1) != LUA_TNUMBER)
+                    luaL_error(L, "reskate.hud.score_line: trick_ids holds whole numbers from 1 to 9007199254740991");
+                const double value = lua_tonumber(L, -1);
+                if (!std::isfinite(value) || value < 1 || value > score_line::most_trick_id || value != std::floor(value))
+                    luaL_error(L, "reskate.hud.score_line: trick_ids holds whole numbers from 1 to 9007199254740991");
+                const auto id = static_cast<std::uint64_t>(value);
+                if (std::find(line.trick_ids.begin(), line.trick_ids.end(), id) != line.trick_ids.end())
+                    luaL_error(L, "reskate.hud.score_line: trick_ids holds no duplicate ids");
+                line.trick_ids.push_back(id);
                 lua_pop(L, 1);
             }
         }
@@ -776,10 +814,10 @@ struct WorldApi {
     // surface normal or velocity is supplied. Each call is one of the tick's raycasts, like
     // world.raycast and world.pick, and its native casts also count against the VM's native cast
     // budget, which only world.probe and world.physics.probe_batch spend.
-    static int world_probe(lua_State* L) {
+    static int world_query(lua_State* L, bool contact) {
         auto& plugin = plugin_of(L);
-        need(L, plugin, "world.raycast", "reskate.world.probe");
-        if (lua_gettop(L) != 2) luaL_error(L, "world.probe takes only the ray's start and end");
+        need(L, plugin, "world.raycast", contact ? "reskate.world.trace" : "reskate.world.probe");
+        if (lua_gettop(L) != 2) luaL_error(L, "world.%s takes only the ray's start and end", contact ? "trace" : "probe");
         const auto from = position_of(L, 1, "the ray's start");
         const auto to = position_of(L, 2, "the ray's end");
         const float dx = to[0] - from[0], dy = to[1] - from[1], dz = to[2] - from[2];
@@ -791,7 +829,8 @@ struct WorldApi {
         // The counted native ray refuses segments below this squared length. Do not call it for
         // one, or label a nonexistent direction clear; the request still counts as a raycast.
         const auto allowed = std::min(plugin.native_casts_.remaining(), body_query::casts_per_ray);
-        const auto counted = distance_squared < 1e-10f || !allowed ? Game::CountedProbe{} : game_of(plugin).world_probe_bounded(from, to, allowed);
+        const auto counted = distance_squared < 1e-10f || !allowed ? Game::CountedProbe{} :
+            contact ? game_of(plugin).world_trace_bounded(from, to, allowed) : game_of(plugin).world_probe_bounded(from, to, allowed);
         const bool accounted = plugin.native_casts_.consume(counted.native_casts, allowed);
         const auto& probe = counted.probe;
         const bool ran = accounted && counted.native_casts && probe.available;
@@ -807,9 +846,22 @@ struct WorldApi {
             lua_setfield(L, -2, "position");
             lua_pushnumber(L, probe.fraction);
             lua_setfield(L, -2, "fraction");
+            if (contact) {
+                const auto& n = probe.normal;
+                const float size = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+                const bool normal = probe.normal_available && std::isfinite(size) && std::abs(size - 1.0f) < 0.001f;
+                lua_pushboolean(L, normal);
+                lua_setfield(L, -2, "normal_available");
+                if (normal) {
+                    push_position(L, n);
+                    lua_setfield(L, -2, "normal");
+                }
+            }
         }
         return 1;
     }
+    static int world_probe(lua_State* L) { return world_query(L, false); }
+    static int world_trace(lua_State* L) { return world_query(L, true); }
     // world.pick(from, to): where the ray meets the world, and the object it meets: {position,
     // object = {blueprint?, position, heading, transform = {matrix}}?}, or nil when it is clear.
     // world.map(): what the game's own map of the loaded level covers, {centre, size} in metres (its
@@ -2870,11 +2922,53 @@ struct WorldApi {
         need(L, plugin, "audio", "reskate.audio.play");
         const auto what = checked_text(L, 1, 200, "a sound");
         SoundStart start;
-        if (what != "motor") start.wave = wave_at(L, plugin, what);
         sound_options(L, 2, &start, nullptr);
+        bool stream = false;
+        if (lua_istable(L, 2)) {
+            lua_getfield(L, 2, "stream");
+            if (!lua_isnil(L, -1)) stream = luaL_checkboolean(L, -1) != 0;
+            lua_pop(L, 1);
+            lua_getfield(L, 2, "clear");
+            if (!lua_isnil(L, -1)) start.clear = luaL_checkboolean(L, -1) != 0;
+            lua_pop(L, 1);
+        }
+        if (stream && what == "motor") luaL_error(L, "a stream plays a packaged PCM WAVE");
+        if ((stream || start.clear) && start.position) luaL_error(L, "direct audio plays at the listener");
+        if (start.clear && what == "motor") luaL_error(L, "clear playback requires a packaged sound");
+        if (!stream && what != "motor") start.wave = wave_at(L, plugin, what);
         if (!within(plugin.services_.now_ms(), plugin.wave_second_, plugin.wave_starts_, 60)) return result(L, "more than 60 sounds in a second");
+        if (stream || start.clear) {
+            const auto seconds = [&](const char* key) -> std::optional<double> {
+                lua_getfield(L, 2, key);
+                std::optional<double> value;
+                if (!lua_isnil(L, -1)) {
+                    const double n = luaL_checknumber(L, -1);
+                    if (!(n >= 0 && n <= 1200)) luaL_error(L, "%s must be between 0 and 1200 seconds", key);
+                    value = n;
+                }
+                lua_pop(L, 1);
+                return value;
+            };
+            const auto from = seconds(stream ? "loop_from" : "from"), length = seconds(stream ? "loop_length" : "length");
+            if (stream) {
+                if ((from || length) && !start.loop) luaL_error(L, "loop points require loop=true");
+                std::string why;
+                start.stream = open_stream_wave(package_file(L, plugin, what), why);
+                if (!start.stream) return result(L, why);
+            }
+            if (!stream || from || length) {
+                const auto rate = stream ? start.stream->rate : wave_rate;
+                const auto frames = static_cast<std::uint32_t>(stream ? start.stream->frames() : start.wave->samples.size());
+                const auto at = static_cast<std::uint32_t>(std::llround(from.value_or(0) * rate));
+                if (at >= frames) return result(L, "range starts outside the sound");
+                const auto count = length ? static_cast<std::uint32_t>(std::llround(*length * rate)) : frames - at;
+                if (!count || count > frames - at) return result(L, "range length is outside the sound");
+                (stream ? start.music_loop : start.sample_range) = {at, count};
+            }
+            start.listener = true;
+        }
         const auto id = game_of(plugin).play_sound(plugin.id(), std::move(start));
-        if (!id) return result(L, "it plays 128 sounds already, or there is no level");
+        if (!id) return result(L, stream ? "no music voice available" : "it plays 128 sounds already, or there is no level");
         lua_pushnumber(L, static_cast<double>(id));
         return 1;
     }
@@ -3626,6 +3720,15 @@ struct WorldApi {
         }
         return 1;
     }
+    // rumble(low, high, milliseconds): a bounded pulse on the local XInput pad.
+    static int input_rumble(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "input", "reskate.input.rumble");
+        const auto low = luaL_checknumber(L, 1), high = luaL_checknumber(L, 2), ms = luaL_checknumber(L, 3);
+        if (!(low >= 0 && low <= 1 && high >= 0 && high <= 1 && ms >= 0 && ms <= 250))
+            luaL_error(L, "rumble motors are 0 to 1 and duration is 0 to 250 ms");
+        return result(L, game_of(plugin).rumble_pad(plugin.id(), static_cast<float>(low), static_cast<float>(high), static_cast<unsigned>(ms)));
+    }
     static int input_capture(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "input", "reskate.input.capture");
@@ -4108,7 +4211,7 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
                                   {"ready", entities_ready}, {"blueprints", entities_blueprints},
                                   {"bounds", entities_bounds}});
     add_functions(L, "world", {{"set_time", set_time}, {"time", time_now}, {"set_control", set_control}, {"set_park", set_park}, {"controls", controls},
-                               {"controls_text", controls_text}, {"set_atmosphere", set_atmosphere}, {"pick", world_pick}, {"probe", world_probe}, {"map", world_map},
+                               {"controls_text", controls_text}, {"set_atmosphere", set_atmosphere}, {"pick", world_pick}, {"probe", world_probe}, {"trace", world_trace}, {"map", world_map},
                                {"shader", world_shader_set}, {"shader_data", world_shader_data}, {"shader_anchor", world_shader_anchor},
                                {"shader_cost", world_shader_cost}, {"shader_clock", world_shader_clock}});
     add_functions(L, "travel", {{"locations", locations}, {"levels", levels}, {"go", go}, {"load", load}});
@@ -4137,7 +4240,7 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
                                {"game", game_current}, {"game_next", game_next}});
     add_functions(L, "progression", {{"get", progress}});
     add_functions(L, "settings", {{"game", setting}, {"names", setting_names}, {"set", setting_set}});
-    add_functions(L, "input", {{"bind", bind}, {"flight", input_flight}, {"gamepad", input_gamepad}, {"joystick", input_joystick}, {"joysticks", input_joysticks}, {"capture", input_capture},
+    add_functions(L, "input", {{"bind", bind}, {"flight", input_flight}, {"gamepad", input_gamepad}, {"joystick", input_joystick}, {"joysticks", input_joysticks}, {"capture", input_capture}, {"rumble", input_rumble},
                                {"write", input_write}, {"hide", input_hide}, {"cursor", input_cursor}, {"text", input_text}});
     add_functions(L, "room", {{"open", room_open}, {"leave", room_leave}, {"state", room_state}, {"show", room_show}, {"place", room_place}});
     add_functions(L, "ui", {{"screen", screen}, {"open", open}, {"close", close}});

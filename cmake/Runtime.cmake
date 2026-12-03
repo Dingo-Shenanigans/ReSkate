@@ -154,11 +154,13 @@ add_library(dingosdk_runtime SHARED
     Extension/Rendering/plugin_effects.cpp
     Extension/Plugins/plugin_joystick.cpp
     Extension/Skater/skater_animation.cpp
+    Extension/Plugins/plugin_music.cpp
     Extension/Plugins/plugin_sound.cpp
     Extension/Skater/skater_events.cpp
     Extension/Skater/outfit_overlay.cpp
     Extension/Skater/layer_materials.cpp
     Extension/Skater/board_pose.cpp
+    Extension/Skater/animation_states.cpp
     Extension/Skater/skater_physics.cpp
     Extension/Skater/xray.cpp
     Extension/Skater/xray_render.cpp
