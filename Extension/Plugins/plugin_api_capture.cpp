@@ -232,6 +232,15 @@ struct CaptureApi {
         push_menu_state(L, game_of(plugin).menu_state());
         return 1;
     }
+    // menu.replay_time(): where the replay editor's playhead is, in seconds from the start of the clip; nil when the editor is not
+    // open (or the game's value cannot be read). menu.state() says whether it is open.
+    static int menu_replay_time(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "menu", "reskate.menu.replay_time");
+        if (const auto time = game_of(plugin).replay_time()) lua_pushnumber(L, *time);
+        else lua_pushnil(L);
+        return 1;
+    }
     static int menu_grid(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "menu", "reskate.menu.grid");
@@ -374,7 +383,7 @@ struct CaptureApi {
         add_functions(L, "capture", {{"start", start}, {"stop", stop}, {"discard", discard}, {"state", state}, {"compare", compare},
                                      {"kept", kept}, {"save", save}});
         add_functions(L, "room", {{"turn", room_turn}, {"pose", room_pose}});
-        add_functions(L, "menu", {{"game", menu_game}, {"state", menu_state}, {"grid", menu_grid}, {"grid_show", grid_show},
+        add_functions(L, "menu", {{"game", menu_game}, {"state", menu_state}, {"replay_time", menu_replay_time}, {"grid", menu_grid}, {"grid_show", grid_show},
                                   {"grid_mark", grid_mark}, {"favorites", menu_favorites}});
         add_functions(L, "outfit", {{"worn", outfit_worn}, {"board", outfit_board}, {"title", outfit_title}, {"on_top", on_top}, {"on_top_state", on_top_state}});
         add_functions(L, "files", {{"reveal", files_reveal}});
