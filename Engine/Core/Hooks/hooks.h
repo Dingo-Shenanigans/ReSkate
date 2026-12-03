@@ -51,4 +51,19 @@ const char* WINAPI hook_status_string(HookStatus status);
 // has resumed enlisted threads. Read before issuing another hook operation.
 struct HookFailure { const char* operation{"none"}; LONG error{}; DWORD thread_id{}; };
 HookFailure hook_last_failure() noexcept;
+// What one hook operation met when threads refused suspension under its transaction: how many
+// tries started over, how long it waited for such threads in all and at the longest, and the id
+// of the last such thread. reused_ids is apart from those: how many thread ids of a transaction's
+// snapshot had by the time they were opened gone to a thread of another process that refused to
+// be opened, and were passed over (hooks.cpp, collect()). The service waits, starts over and
+// passes over without a word; the runtime writes these to the log (bootstrap.cpp), so a log shows
+// when a transaction met one and what that cost.
+struct HookRetries { unsigned tries{}; unsigned long long waited_us{}, longest_wait_us{}; DWORD thread_id{}; unsigned reused_ids{}; };
+// Called on the calling thread after a hook operation that waited, started over or passed over a
+// reused id, once every thread runs again and the service's lock is released, with the operation's
+// result: HookOk when the threads it met were ending and the operation went through, a failure
+// when one refused and did not end or the tries ran out. One observer for the process; null takes
+// it away. It must not call the hook service.
+using HookRetryObserver = void (*)(const HookRetries&, HookStatus result);
+void WINAPI hook_observe_retries(HookRetryObserver observer) noexcept;
 }
