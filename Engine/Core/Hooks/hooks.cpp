@@ -75,11 +75,13 @@ HookStatus create_relay(Hook& hook) {
 // (client_tick.cpp: one detached thread a line) wrote its line 5 ms before the overlay enabled its
 // swapchain hooks: the enable failed on that thread ("enlist thread", error 5), the overlay never
 // drew, and the plugins' button binds, which read the pad through the overlay's window, did nothing
-// in that session. A thread that refuses to be opened gets the same wait; that was not seen. The
-// wait runs with no thread suspended and ends as soon as the thread has. The 200 ms are a bound,
-// not what it takes: in the stress test on one PC (Test/exiting_threads_tests.cpp, six runs, 188
-// hook calls that met an ending thread) the longest wait was 0.4 ms, and in five of the runs all
-// waits together took under 0.01 ms.
+// in that session. A thread of this process that refuses to be opened gets the same wait. The one
+// "open thread" refusal reported (review of #486) was most likely an id that had passed to another
+// process's thread, which collect() now tells apart; a thread of ours that took longer to end
+// than this wait is not ruled out. The wait runs with no thread suspended and ends as soon as the
+// thread has. The 200 ms are a bound, not what it takes: in the stress test on one PC
+// (Test/exiting_threads_tests.cpp, six runs, 188 hook calls that met an ending thread) the longest
+// wait was 0.4 ms, and in five of the runs all waits together took under 0.01 ms.
 constexpr DWORD exiting_wait_ms = 200;
 // How many times a transaction is tried when a thread it met had ended or was ending. Four were not
 // enough: with threads ending without pause (Test/exiting_threads_tests.cpp) four tries in a row
@@ -104,6 +106,27 @@ bool ended_within(HANDLE thread, DWORD wait_ms, DWORD thread_id) {
     last_retries.thread_id = thread_id;
     return ended;
 }
+// Where a snapshot taken now lists the id: as a thread of this process, of another, or not at all.
+// Of this process also when the snapshot cannot be taken or read to its end: the caller passes a
+// thread over only on a clear answer. This is one more snapshot of every thread of the system for
+// each id that refuses, taken with no thread suspended; such ids are rare.
+enum class Listed { here, elsewhere, nowhere };
+Listed listed(DWORD thread_id) {
+    const auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return Listed::here;
+    THREADENTRY32 entry{}; entry.dwSize = sizeof(entry);
+    auto where = Listed::here;
+    if (Thread32First(snapshot, &entry)) {
+        do {
+            if (entry.th32ThreadID != thread_id) continue;
+            CloseHandle(snapshot);
+            return entry.th32OwnerProcessID == GetCurrentProcessId() ? Listed::here : Listed::elsewhere;
+        } while (Thread32Next(snapshot, &entry));
+        if (GetLastError() == ERROR_NO_MORE_FILES) where = Listed::nowhere;
+    }
+    CloseHandle(snapshot);
+    return where;
+}
 struct Threads {
     std::vector<HANDLE> handles;
     ~Threads() { for (const auto thread : handles) CloseHandle(thread); }
@@ -115,8 +138,38 @@ struct Threads {
         if (!Thread32First(snapshot, &entry)) error = static_cast<LONG>(GetLastError());
         else do {
             if (entry.th32OwnerProcessID != GetCurrentProcessId() || entry.th32ThreadID == GetCurrentThreadId()) continue;
-            const auto thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
-                FALSE, entry.th32ThreadID);
+            const auto open = [&] {
+                return OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                    FALSE, entry.th32ThreadID);
+            };
+            auto thread = open();
+            if (!thread && GetLastError() == ERROR_ACCESS_DENIED) {
+                // Thread ids are shared by every process, and an id is given out again once its
+                // thread has ended and the last handle to it is closed (a detached thread's is
+                // closed at once). So a thread of this process that ended after the snapshot can
+                // have left its id to a thread of another process, and one that this process may
+                // not open (a service's, a protected process's) answers access denied here. That
+                // is no thread of ours refusing, but the code below took it for one and failed
+                // the transaction with "open thread", error 5: at once when that thread refuses
+                // SYNCHRONIZE too, after waiting exiting_wait_ms for it when it does not.
+                // Test/exiting_threads_tests.cpp forces the case and fails without this check. It
+                // is the likely cause of the "open thread", error 5 refusal (the first of four)
+                // that that test's loop met while a build kept the CPU busy (review of #486,
+                // 2026-12-02): the longer the time between the snapshot and this open, the more
+                // ids come round.
+                // An id that a snapshot taken now does not list under this process names no
+                // thread of ours that can run the code being patched, whether it is another
+                // process's by now or a thread of ours that has left the list on its way out, so
+                // it is passed over; one that is another process's is counted for whoever
+                // observes (hooks.h, HookRetries), since nothing else would show it happened. One
+                // that is listed here is opened once more, for the id may be back with a new
+                // thread of ours; one that still refuses takes the path below, as before: it is
+                // given exiting_wait_ms to end and fails the transaction if it has not.
+                const auto where = listed(entry.th32ThreadID);
+                if (where == Listed::elsewhere) ++last_retries.reused_ids;
+                if (where != Listed::here) continue;
+                thread = open();
+            }
             if (!thread) {
                 const auto failure = GetLastError();
                 if (failure == ERROR_INVALID_PARAMETER) continue; // Thread exited during enumeration.
@@ -207,7 +260,7 @@ template<class F> HookStatus locked(F action) {
     } catch (const std::bad_alloc&) { return HookOutOfMemory; }
     // The lock is released and every thread runs: the observer may write its line. HookBatch
     // ends through here in a destructor, so nothing the observer throws leaves this function.
-    if (last_retries.tries || last_retries.waited_us)
+    if (last_retries.tries || last_retries.waited_us || last_retries.reused_ids)
         if (const auto observer = retry_observer.load()) {
             const auto met = last_retries;
             try { observer(met, result); } catch (...) {}
