@@ -257,76 +257,200 @@ void the_clock_follows_the_replays_chunks() {
     check(next_streak(3, 5.0, 4.0) == 0 && next_streak(3, 1.0, 2.0) == 0, "a jump back, or of over half a second, starts again");
 }
 
-// Keyframes put back (replay_restore.h): only into sessions with no keys; a key that could not be written, or a session
-// that could not be rebuilt, is said, and calling again with the copy finishes it (each of the session's keys written
-// again, none made twice, the finished sessions left alone); a session the copy began that the player has keyed since is
-// left as it is; keys off the footage are not put.
+// The game's keyframes as a restore sees them (replay_restore.h), for the tests below. The copy: three keys in session 1,
+// one in session 2, and one in session 3 past the footage (100 s). A key's value stands for its 0x120 bytes: the copy's
+// key i writes 100 + i; the game's add fills a new key with the camera as it is (-1); the player's edits are their own.
+const std::vector<RestoreKey> restore_copy{{1, 1.0}, {1, 2.0}, {1, 3.0}, {2, 5.0}, {3, 200.0}};
+struct FakeKeys {
+    std::map<int, std::map<double, int>> keys; // each session's keys: time, value
+    std::set<std::size_t> failing;             // the copy's keys whose write fails (the add has made the key by then)
+    std::set<std::size_t> unmade;              // and those the add makes no key for
+    std::set<int> unbuilt;                     // the sessions whose rebuild fails
+    std::vector<int> rebuilt;
+    unsigned made{}, written{}; // keys made by the add; values written
+    Begun begun;                // kept with the copy
+    // As the game's own add: a key made changes something of each other key of its session (counted here, and part of a
+    // key's stamp), which no player did.
+    bool adds_touch_others{};
+    std::map<int, std::map<double, int>> touched;
+
+    std::map<double, int>::iterator at(int session, double time) {
+        auto& session_keys = keys[session];
+        return std::find_if(session_keys.begin(), session_keys.end(), [&](const auto& key) { return std::abs(key.first - time) < same_key_time; });
+    }
+    RestoreGame game() {
+        RestoreGame g;
+        g.placeable = [](double time) { return time >= 0 && time <= 100; };
+        g.put = [this](std::size_t i) {
+            // As the game's add: a key made where its session has none at its time; then the copy's value written.
+            const auto& key = restore_copy[i];
+            auto found = at(key.session, key.time);
+            if (found == keys[key.session].end()) {
+                if (unmade.contains(i)) return false;
+                if (adds_touch_others)
+                    for (const auto& other : keys[key.session]) ++touched[key.session][other.first];
+                found = keys[key.session].emplace(key.time, -1).first;
+                ++made;
+            }
+            if (failing.contains(i)) return false;
+            found->second = 100 + static_cast<int>(i);
+            ++written;
+            return true;
+        };
+        g.rebuild = [this](int session) {
+            rebuilt.push_back(session);
+            return !unbuilt.contains(session);
+        };
+        g.stamp = [this](std::size_t i) -> std::optional<std::uint64_t> {
+            const auto& key = restore_copy[i];
+            const auto found = at(key.session, key.time);
+            if (found == keys[key.session].end()) return std::nullopt;
+            return static_cast<std::uint64_t>(static_cast<std::int64_t>(found->second)) * 1000 +
+                   static_cast<std::uint64_t>(touched[key.session][found->first]);
+        };
+        return g;
+    }
+    RestoreResult put_back() {
+        std::map<int, std::vector<double>> present;
+        for (const auto& [session, session_keys] : keys)
+            for (const auto& key : session_keys) present[session].push_back(key.first);
+        return restore(restore_copy, present, begun, game());
+    }
+    bool began(std::set<int> sessions) const {
+        std::set<int> now;
+        for (const auto& [session, left] : begun) now.insert(session);
+        return now == sessions;
+    }
+    int value(int session, double time) {
+        const auto found = at(session, time);
+        return found == keys[session].end() ? 0 : found->second;
+    }
+};
+
+// Keyframes put back: only into sessions with no keys; a key that could not be written, or a session that could not be
+// rebuilt, is said, and calling again with the copy finishes it (only the key left unwritten written, none made twice, the
+// finished sessions left alone); a session the copy began that the player has keyed since is left as it is; keys off the
+// footage are not put; a session emptied (the editor's next visit) is put back whole.
 void a_restore_is_finished_by_calling_again() {
-    // The copy: three keys in session 1, one in session 2, and one in session 3 past the footage (100 s).
-    const std::vector<RestoreKey> copy{{1, 1.0}, {1, 2.0}, {1, 3.0}, {2, 5.0}, {3, 200.0}};
-    struct Fake {
-        std::map<int, std::vector<double>> keys; // each session's keys' times
-        std::set<std::size_t> failing;           // the copy's keys whose write fails
-        std::set<int> unbuilt;                   // the sessions whose rebuild fails
-        std::vector<int> rebuilt;
-        unsigned made{}; // keys made by the add
-    } fake;
-    fake.keys[4] = {9.0}; // the player's own
-    RestoreGame game;
-    game.placeable = [](double time) { return time >= 0 && time <= 100; };
-    game.put = [&](std::size_t i) {
-        // As the game's add: a key made where its session has none at its time (one whose write then fails is there too).
-        auto& session_keys = fake.keys[copy[i].session];
-        if (std::none_of(session_keys.begin(), session_keys.end(), [&](double t) { return std::abs(t - copy[i].time) < same_key_time; })) {
-            session_keys.push_back(copy[i].time);
-            ++fake.made;
-        }
-        return !fake.failing.contains(i);
-    };
-    game.rebuild = [&](int session) {
-        fake.rebuilt.push_back(session);
-        return !fake.unbuilt.contains(session);
-    };
-    std::set<int> begun;
-    const auto put_back = [&] { return restore(copy, std::map<int, std::vector<double>>(fake.keys), begun, game); };
+    FakeKeys fake;
+    fake.keys[4] = {{9.0, 7}}; // the player's own
 
     // The second key cannot be written: the others go back, and it is said.
     fake.failing = {1};
-    auto r = put_back();
+    auto r = fake.put_back();
     check(r.put == 3 && r.unfinished && r.why.find("1 of its 4 key(s) could not be written") != std::string::npos, "A key not written is said");
-    check(begun == std::set<int>{1} && fake.rebuilt == std::vector<int>{1, 2}, "its session is left begun, and each one written into is rebuilt");
-    check(!fake.keys.contains(3) && fake.keys[4] == std::vector<double>{9.0}, "Nothing off the footage, nothing into the player's session");
-    // Called again: the begun session (each of its keys the copy's) is finished; the finished one is not touched.
+    check(fake.began({1}) && fake.rebuilt == std::vector<int>{1, 2}, "its session is left begun, and each one written into is rebuilt");
+    check(!fake.keys.contains(3) && fake.keys[4] == std::map<double, int>{{9.0, 7}}, "Nothing off the footage, nothing into the player's session");
+    // Called again: the begun session (each of its keys at the copy's times) is finished; the finished one is not touched.
     fake.failing.clear();
     fake.rebuilt.clear();
-    r = put_back();
-    check(r.put == 3 && r.why.empty() && !r.unfinished && begun.empty(), "Calling again finishes it");
-    check(fake.made == 4 && fake.keys[1].size() == 3 && fake.rebuilt == std::vector<int>{1}, "with no key made twice, and only that session rebuilt");
-    r = put_back();
+    r = fake.put_back();
+    check(r.put == 3 && r.why.empty() && !r.unfinished && fake.began({}), "Calling again finishes it");
+    check(fake.made == 4 && fake.written == 4 && fake.keys[1].size() == 3 && fake.rebuilt == std::vector<int>{1},
+          "writing only the key left unwritten, with no key made twice, and only that session rebuilt");
+    check(fake.value(1, 1.0) == 100 && fake.value(1, 2.0) == 101 && fake.value(1, 3.0) == 102 && fake.value(2, 5.0) == 103, "(each as the copy has it)");
+    r = fake.put_back();
     check(r.put == 0 && !r.unfinished && r.why == "none of its keys are on footage the replay still has, in sessions with no keys",
           "A copy put back goes in no more");
 
-    // A session that cannot be rebuilt: said, and finished the same way.
+    // A session that cannot be rebuilt: said, and finished the same way, without its key written again.
     fake.keys = {};
     fake.unbuilt = {2};
-    r = put_back();
-    check(r.put == 4 && r.unfinished && r.why.find("1 session(s) could not be rebuilt") != std::string::npos && begun == std::set<int>{2},
+    r = fake.put_back();
+    check(r.put == 4 && r.unfinished && r.why.find("1 session(s) could not be rebuilt") != std::string::npos && fake.began({2}),
           "A session not rebuilt is said, and left begun");
     fake.unbuilt.clear();
-    r = put_back();
-    check(r.put == 1 && !r.unfinished && r.why.empty() && begun.empty(), "and calling again rebuilds it");
+    const auto written = fake.written;
+    r = fake.put_back();
+    check(r.put == 1 && !r.unfinished && r.why.empty() && fake.began({}) && fake.written == written, "and calling again rebuilds it");
 
     // A session the copy began that the player has keyed since: left as it is, and said.
     fake.keys = {};
     fake.failing = {0};
-    r = put_back();
-    check(r.unfinished && begun == std::set<int>{1}, "(begun again)");
+    r = fake.put_back();
+    check(r.unfinished && fake.began({1}), "(begun again)");
     fake.failing.clear();
-    fake.keys[1].push_back(2.5);
+    fake.keys[1][2.5] = 7;
     const auto before = fake.keys[1];
-    r = put_back();
+    r = fake.put_back();
     check(r.put == 0 && !r.unfinished && r.why == "the sessions it began putting back have keys of their own now" && fake.keys[1] == before,
           "A session the player has keyed since is left as it is");
+
+    // The editor's next visit (every session new and empty): put back whole, what the earlier call left forgotten.
+    fake.keys = {};
+    fake.rebuilt.clear();
+    r = fake.put_back();
+    check(r.put == 4 && !r.unfinished && r.why.empty() && fake.began({}) && fake.value(1, 1.0) == 100 && fake.value(1, 2.0) == 101,
+          "A session emptied is put back whole");
+}
+
+// A keyframe changed in the editor between two calls stays as the player has it (the review, 2026-12-03): the retry writes
+// only what the last call left unwritten, and only while it is still as that call left it, whatever its time.
+void an_edit_between_calls_stays() {
+    // A key that went back, changed at its own time before the call that finishes the rest: not written again.
+    {
+        FakeKeys fake;
+        fake.failing = {1};
+        auto r = fake.put_back();
+        check(r.unfinished && fake.value(1, 1.0) == 100 && fake.value(1, 2.0) == -1, "(the first key went back, the second's write failed)");
+        fake.keys[1][1.0] = 555; // the player's edit: the same time, another camera
+        fake.failing.clear();
+        r = fake.put_back();
+        check(r.put == 3 && r.changed == 0 && !r.unfinished && r.why.empty() && fake.began({}), "The retry finishes it");
+        check(fake.value(1, 1.0) == 555, "and a key that went back and was edited since keeps the player's edit");
+        check(fake.value(1, 2.0) == 101 && fake.written == 4, "while the one left unwritten is written, and nothing else");
+    }
+    // The key a failed write left (the add's), changed at its time before the next call: the player's now.
+    {
+        FakeKeys fake;
+        fake.failing = {1, 2};
+        auto r = fake.put_back();
+        check(r.unfinished && fake.value(1, 2.0) == -1 && fake.value(1, 3.0) == -1, "(two keys' writes failed)");
+        fake.keys[1][2.0] = 777;
+        fake.failing = {2};
+        r = fake.put_back();
+        check(r.unfinished && r.changed == 1 && fake.value(1, 2.0) == 777, "A key edited where a write failed is left as the player has it");
+        check(r.why == "1 of its 1 key(s) could not be written (1 went back, 1 changed in the editor since and left as they are; calling put_keys "
+                       "again with this copy finishes it)",
+              "and said, beside what is still unfinished");
+        fake.failing.clear();
+        r = fake.put_back();
+        check(r.put == 2 && r.changed == 0 && !r.unfinished && r.why.empty() && fake.began({}), "The next call finishes the rest");
+        check(fake.value(1, 2.0) == 777 && fake.value(1, 3.0) == 102, "still without touching the edited key");
+    }
+    // A key that went back and was deleted since is not made again; one the add could not make, made by the player since,
+    // is theirs; one still missing is made.
+    {
+        FakeKeys fake;
+        fake.unmade = {1, 2};
+        auto r = fake.put_back();
+        check(r.unfinished && fake.value(1, 1.0) == 100 && fake.keys[1].size() == 1, "(two keys not made)");
+        fake.keys[1].erase(1.0);    // the player deletes the key that went back
+        fake.keys[1][2.0] = 888;    // and keys the moment of one not made
+        fake.unmade.clear();
+        const auto made = fake.made;
+        r = fake.put_back();
+        check(r.put == 2 && r.changed == 1 && !r.unfinished && r.why.empty() && fake.began({}), "The retry finishes it");
+        check(!fake.keys[1].contains(1.0) && fake.value(1, 2.0) == 888 && fake.value(1, 3.0) == 102 && fake.made == made + 1,
+              "making only the key still missing: one deleted or made by the player since is left as it is");
+    }
+}
+
+// A call looks at every key left open in a session before it writes anything there: the game's add of one key changes the
+// others' bytes too, and a key looked at after its neighbour was made would seem changed by the player.
+void a_retry_looks_before_it_writes() {
+    FakeKeys fake;
+    fake.adds_touch_others = true;
+    fake.unmade = {0};  // the first key not made
+    fake.failing = {1}; // the second made, its write failed
+    auto r = fake.put_back();
+    check(r.unfinished && !fake.keys[1].contains(1.0) && fake.value(1, 2.0) == -1 && fake.value(1, 3.0) == 102, "(one key not made, one not written)");
+    fake.unmade.clear();
+    fake.failing.clear();
+    r = fake.put_back();
+    check(r.put == 3 && r.changed == 0 && !r.unfinished && r.why.empty() && fake.began({}),
+          "The retry finishes both: making the first does not make the second seem changed");
+    check(fake.value(1, 1.0) == 100 && fake.value(1, 2.0) == 101 && fake.value(1, 3.0) == 102, "(each as the copy has it)");
 }
 
 int main() {
@@ -338,6 +462,8 @@ int main() {
         settings_are_kept_as_left();
         the_clock_follows_the_replays_chunks();
         a_restore_is_finished_by_calling_again();
+        an_edit_between_calls_stays();
+        a_retry_looks_before_it_writes();
         std::cout << "replay keyframes tests passed\n";
         return 0;
     } catch (const std::exception& error) {

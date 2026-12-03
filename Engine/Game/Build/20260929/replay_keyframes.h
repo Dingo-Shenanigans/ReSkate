@@ -56,6 +56,10 @@ inline constexpr std::size_t session_id = 0x20, session_framing_keys = 0x60, map
 // 1 free), field of view and playback speed (floats).
 inline constexpr std::size_t value_bytes = 0x120;
 inline constexpr std::size_t value_time = 0xf8, value_fov = 0x104, value_camera = 0x108, value_speed = 0x114;
+// What the game writes into a key itself as other keys of its session are made, not what the player sets: from 0x70 to
+// 0xa0 (eleven floats from 0x70 went from 0 to 1, and a flag at 0x9c from 0 to 1, as a second key was added before the
+// first; seen in game, 2026-12-03). An edit of the key in the editor (its camera switched) changed none of it.
+inline constexpr std::size_t value_kept_by_game_from = 0x70, value_kept_by_game_to = 0xa0;
 // Every frame the manager also keeps where the replay has the skater, for the replay's camera: the body, the upper body and
 // the board, vec4s (world) from +0x90 (read 2026-11-18: the editor's Target: Body and the keys it makes take theirs from
 // there). Not the skater standing where play stopped: the replay draws one of its own.

@@ -107,7 +107,8 @@ struct Reader {
             std::array<std::uint8_t, kf::value_bytes> value{};
         };
         std::vector<Kept> keys;
-        std::set<int> begun; // the sessions a put_keys of it began and did not finish (replay_restore.h)
+        // The sessions a put_keys of it began and did not finish, and what it left of each key there (replay_restore.h).
+        replay_keyframes::Begun begun;
     };
     std::map<std::string, std::deque<Copy>, std::less<>> copies;
     std::uint64_t next_copy{1};
@@ -443,7 +444,7 @@ std::uint64_t copy_keys(Address base, std::string_view owner) noexcept {
 }
 
 PutResult put_keys(Address base, std::string_view owner, std::uint64_t id) noexcept {
-    std::set<int> begun;
+    replay_keyframes::Begun begun;
     bool loaded = false;
     // What the copy began and did not finish, kept with it for the next call (unless it has gone meanwhile: 8 are kept).
     const auto keep_begun = [&] {
@@ -522,6 +523,24 @@ PutResult put_keys(Address base, std::string_view owner, std::uint64_t id) noexc
                    memory::peek_bytes(node + kf::framing_key_value, written.data(), written.size()) && written == value;
         };
         game.rebuild = [&](int session) { return call_rebuild(rebuild, manager, session); };
+        // The session's key at the copy's key's time as it is now: its time and its value (FNV-1a), so that a key the player
+        // changed between two calls (a new camera, its FOV, its speed...) is told from one left as it was. Not what the
+        // game writes into a key itself as others are made round it (kf::value_kept_by_game_from): that is no edit.
+        game.stamp = [&](std::size_t i) -> std::optional<std::uint64_t> {
+            const auto& key = kept[i];
+            const auto node = key_node(manager, key.session, key.time);
+            if (!node) return std::nullopt;
+            std::array<std::uint8_t, sizeof(double)> time{};
+            std::array<std::uint8_t, kf::value_bytes> value{};
+            if (!memory::peek_bytes(node + kf::framing_key_time, time.data(), time.size()) ||
+                !memory::peek_bytes(node + kf::framing_key_value, value.data(), value.size()))
+                return std::uint64_t{0}; // (unreadable: a stamp of its own)
+            std::uint64_t hash = 14695981039346656037ull;
+            for (const auto byte : time) hash = (hash ^ byte) * 1099511628211ull;
+            for (std::size_t at = 0; at < value.size(); ++at)
+                if (at < kf::value_kept_by_game_from || at >= kf::value_kept_by_game_to) hash = (hash ^ value[at]) * 1099511628211ull;
+            return hash;
+        };
         loaded = true;
         const auto done = replay_keyframes::restore(keys, present, begun, game);
         keep_begun();

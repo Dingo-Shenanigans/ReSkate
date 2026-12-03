@@ -50,9 +50,11 @@ std::vector<Key> keys(std::uintptr_t base) noexcept;
 std::uint64_t copy_keys(std::uintptr_t base, std::string_view owner) noexcept;
 // That copy put back (replay_restore.h): each key made by the game's own add (its node, its place in the map), then given
 // its kept value byte for byte and read back; only into sessions with no keys of their own (or ones an earlier call with
-// this copy began, while all their keys are the copy's), only those on footage the replay still has and within what the
-// editor shows; each session written into rebuilt by the game. How many went back, or why not, and whether part of it
-// went back that calling again with the same copy finishes: nothing is taken back.
+// this copy began, while all their keys are at the copy's times), only those on footage the replay still has and within
+// what the editor shows; each session written into rebuilt by the game. How many went back, or why not, and whether part
+// of it went back that calling again with the same copy finishes: nothing is taken back, and a call that finishes writes
+// only the keys the last one left unwritten, each only while it is still as that call left it (one the player has
+// changed since is left as it is).
 struct PutResult {
     std::size_t put{};
     std::string why; // empty: done

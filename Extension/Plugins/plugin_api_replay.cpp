@@ -94,7 +94,8 @@ int replay_copy_keys(lua_State* L) {
 // replay.put_keys(copy) (permission "replay.write"): that copy put back, as the editor had it: each key made by the game's
 // own add, then given its kept value and read back, only into sessions with no keys of their own and only those on footage
 // the replay still has, within what the editor shows; each session written into rebuilt. How many went back; or nil and
-// why not, and true when part of it went back: calling again with the same copy finishes that (Extension/ReplayKeyframes/
+// why not, and true when part of it went back: calling again with the same copy finishes that, writing only what was left
+// unwritten and still is as it was left (a key changed in the editor meanwhile stays as it is: Extension/ReplayKeyframes/
 // replay_restore.h).
 int replay_put_keys(lua_State* L) {
     auto& plugin = permitted(L, "replay.write", "reskate.replay.put_keys");
