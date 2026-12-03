@@ -1715,11 +1715,12 @@ detail::PictureCamera picture_camera(Shared& s, const plugin_camera::Projector& 
         s.cameras[0] = {m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10], m[12], m[13], m[14]};
         s.cameras_known = std::min(s.cameras_known + 1, camera_history);
     }
-    // The frame time, eased, for how old the renderer's view may be (picture_camera.h).
+    // The frame time, eased, for how old the renderer's view may be (picture_camera.h). A gap over 250 ms is a pause (a
+    // menu, the shader resting, a hitch), not a frame: counted in, it loosened the limit for about 20 frames after it.
     const double now_seconds = static_cast<double>(now_us()) / 1e6;
     if (s.camera_seconds > 0) {
-        const double ms = std::clamp((now_seconds - s.camera_seconds) * 1000.0, 1.0, 250.0);
-        s.frame_ms = s.frame_ms > 0 ? s.frame_ms + (ms - s.frame_ms) * 0.1 : ms;
+        const double ms = (now_seconds - s.camera_seconds) * 1000.0;
+        if (ms <= 250.0) s.frame_ms = s.frame_ms > 0 ? s.frame_ms + (std::max(ms, 1.0) - s.frame_ms) * 0.1 : std::max(ms, 1.0);
     }
     s.camera_seconds = now_seconds;
     // The camera the renderer really drew this picture with, and its zoom, where the x-ray follows it (a shader with the
