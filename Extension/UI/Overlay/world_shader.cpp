@@ -484,13 +484,45 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original);
 bool depth_shaped(const D3D12_RESOURCE_DESC& d, std::uint32_t width, std::uint32_t height);
 void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) {
     const auto original = original_execute.load();
-    if (!active.load(std::memory_order_relaxed) || !lists || !count) return original(queue, count, lists);
+    if (!lists || !count || (!active.load() && !inside_unsubmitted.load(std::memory_order_relaxed)))
+        return original(queue, count, lists);
+    bool forwarded = false;
     try {
         auto& s = shared();
         std::unique_lock lock(s.mutex);
         if (queue != s.queue) {
             lock.unlock();
+            forwarded = true;
             return original(queue, count, lists);
+        }
+        // Submission belongs to the recorded slots, even when drawing is disabled and frame notes
+        // have been cleared. Mark the batch before forwarding so a Reset cannot discard queued work.
+        const auto forward = [&] {
+            detail::InsideSlots<inside_ring>::Batch recordings{};
+            if (s.inside.unsubmitted()) {
+                for (UINT i = 0; i < count; ++i)
+                    s.inside.submitting(static_cast<ID3D12GraphicsCommandList*>(lists[i]), recordings);
+                count_unsubmitted(s);
+            }
+            const bool submitted = std::any_of(recordings.begin(), recordings.end(), [](auto id) { return id != 0; });
+            const auto fence = submitted ? s.fence : ComPtr<ID3D12Fence>{};
+            lock.unlock();
+            forwarded = true;
+            original(queue, count, lists);
+            if (!fence) return;
+
+            std::lock_guard again(s.mutex);
+            if (s.queue != queue || s.fence.Get() != fence.Get()) return;
+            const auto value = s.fence_value + 1;
+            if (FAILED(queue->Signal(fence.Get(), value))) return;
+            s.fence_value = value;
+            for (std::size_t k = 0; k < inside_ring; ++k)
+                (void)s.inside.fenced(k, recordings[k], value);
+            settle_retiring(s);
+        };
+        if (!active.load(std::memory_order_relaxed)) {
+            forward();
+            return;
         }
         // The frame's last batch, which puts the finished scene on the screen with the UI (a layer of its
         // own): the shader goes into the scene's picture just before it, in a list of ours. The game draws
@@ -594,20 +626,10 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             }
         }
         bool depth_finished = false;
-        std::array<bool, inside_ring> inside_submitted{}; // the draws inside this batch's lists (their fence, below)
-        std::array<std::uint64_t, inside_ring> inside_recordings{}; // and which recording each was
-        bool any_inside = false;
         for (UINT i = 0; i < count; ++i) {
             const auto found = s.notes.find(static_cast<ID3D12GraphicsCommandList*>(lists[i]));
             if (found == s.notes.end()) continue;
             const auto& n = found->second;
-            // (submitted from now: a Reset of the list after this is not its being thrown away). Only if the slot still holds the
-            // recording the note was kept for: a note left from one the game threw away must not mark another list's draw in
-            // that slot as submitted, nor give it this batch's fence (the review, 2026-12-03).
-            if (n.drawn_inside && s.inside.submitting(n.inside_slot, found->first, n.inside_recording)) {
-                inside_submitted[n.inside_slot] = any_inside = true;
-                inside_recordings[n.inside_slot] = n.inside_recording;
-            }
             if (n.depth_state_known) {
                 s.depth_state_known = true;
                 s.depth_state = n.depth_state;
@@ -647,24 +669,14 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             }
             s.notes.erase(found);
         }
-        count_unsubmitted(s);
-        lock.unlock();
-        original(queue, count, lists);
-        if (any_inside) {
-            // When the GPU is past this batch, the measurements drawn inside its lists can be read.
-            std::lock_guard again(s.mutex);
-            if (s.fence) queue->Signal(s.fence.Get(), ++s.fence_value);
-            for (std::size_t k = 0; k < inside_ring; ++k)
-                if (inside_submitted[k]) (void)s.inside.fenced(k, inside_recordings[k], s.fence ? s.fence_value : 0);
-            count_unsubmitted(s);
-            settle_retiring(s);
-        }
+        forward();
         if (depth_finished) {
             std::lock_guard again(s.mutex);
-            (void)snapshot_depth(s, queue, original);
+            if (s.queue == queue && active.load(std::memory_order_relaxed))
+                (void)snapshot_depth(s, queue, original);
         }
     } catch (...) {
-        original(queue, count, lists);
+        if (!forwarded) original(queue, count, lists);
     }
 }
 

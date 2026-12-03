@@ -35,6 +35,14 @@ template <std::size_t N> struct InsideSlots {
         fence[k] = submitted;
         return true;
     }
+    // The queue receives command lists even when rendering is off and the frame notes are gone.
+    // Use the recorded lists to mark everything this batch actually submits.
+    using Batch = std::array<std::uint64_t, N>;
+    void submitting(const void* of, Batch& batch) {
+        if (!of) return;
+        for (std::size_t k = 0; k < N; ++k)
+            if (submitting(k, of, recording[k])) batch[k] = recording[k];
+    }
     // That batch's fence is known (0 without a fence: then nothing waits for it); again only for that very recording.
     bool fenced(std::size_t k, std::uint64_t which, std::uint64_t value) {
         if (k >= N || which == 0 || recording[k] != which || fence[k] != submitted) return false;

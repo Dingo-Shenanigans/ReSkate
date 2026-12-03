@@ -90,6 +90,27 @@ int main() {
         expect(!Slots::thrown(reset, freed, 3, which), "the note stays when the Reset failed");
         expect(slots.submitting(3, &list_a, which), "and its recording can still be submitted");
     }
+    {
+        // Drawing is off and the frame notes are gone. The recorded slots still identify the actual batch.
+        Slots slots;
+        slots.record(0, &list_a);
+        slots.record(2, &list_a);
+        slots.record(1, &list_b);
+        const auto a_first = slots.recording[0], a_second = slots.recording[2];
+        int unrelated_list{};
+        Slots::Batch batch{};
+        slots.submitting(&unrelated_list, batch);
+        expect(batch == Slots::Batch{} && slots.unsubmitted() == 3, "an unrelated batch leaves recorded slots alone");
+        slots.submitting(&list_a, batch);
+        expect(batch[0] == a_first && batch[2] == a_second && batch[1] == 0, "the list submits all its recorded draws without frame notes");
+        expect(slots.unsubmitted() == 1 && slots.fence[1] == Slots::recorded, "the other list is still waiting for submission");
+        const auto reset = slots.resetting(&list_a);
+        expect(!reset.any, "a reset after forwarding cannot discard the submitted draws");
+        expect(!slots.free(0, 1000) && !slots.free(2, 1000), "both slots wait for the batch fence");
+        expect(slots.fenced(0, batch[0], 17) && slots.fenced(2, batch[2], 17), "the submitted draws take the batch fence");
+        expect(!slots.free(0, 16) && slots.free(0, 17) && !slots.free(2, 16) && slots.free(2, 17),
+            "both slots are reusable after the GPU completes the batch");
+    }
     if (failures == 0) std::printf("inside slots: all passed\n");
     return failures == 0 ? 0 : 1;
 }
