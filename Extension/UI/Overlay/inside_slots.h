@@ -1,0 +1,72 @@
+#pragma once
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+// The slots of a world shader's draws inside the game's own command lists (world_shader.cpp, draw_inside): each draw's
+// views and its part of the upload buffer, kept for it from its recording until the GPU can no longer use it. That is
+// once its list has been submitted and the GPU is past that batch's fence, or once the game has reset the list without
+// submitting it. A Reset frees the slot only if it succeeded: a failed Reset leaves the recording as it was, and it may
+// still be submitted. Kept apart from the D3D12 code so it can be tested without a GPU (Test/inside_slots_tests.cpp).
+namespace dingosdk::world_shader::detail {
+template <std::size_t N> struct InsideSlots {
+    // A slot's fence: 0 free, `recorded` from its recording until its batch goes to the queue, `submitted` from then until
+    // that batch's fence is known, then that fence's value.
+    static constexpr std::uint64_t recorded = ~std::uint64_t{0}, submitted = ~std::uint64_t{0} - 1;
+    std::array<std::uint64_t, N> fence{};
+    std::array<const void*, N> list{};        // the game's list each was recorded into
+    std::array<std::uint64_t, N> recording{}; // which recording that was (a Reset frees only the recordings it saw)
+    std::uint64_t recordings{};
+
+    // Free for a new draw: never used, or its list has run past its fence (`completed`, the fence's value reached).
+    bool free(std::size_t k, std::uint64_t completed) const { return fence[k] == 0 || (fence[k] < submitted && completed >= fence[k]); }
+    void record(std::size_t k, const void* into) {
+        fence[k] = recorded;
+        list[k] = into;
+        recording[k] = ++recordings;
+    }
+    // Its batch is going to the queue: from now a Reset of its list is the game's own after submitting, not its throwing
+    // the recording away.
+    void submitting(std::size_t k) {
+        if (fence[k] == recorded) fence[k] = submitted;
+    }
+    // That batch's fence is known (0 without a fence: then nothing waits for it).
+    void fenced(std::size_t k, std::uint64_t value) {
+        if (fence[k] == submitted) fence[k] = value;
+    }
+    // Any recorded or submitted without its fence yet: what is replaced meanwhile waits for it.
+    bool pending() const {
+        for (std::size_t k = 0; k < N; ++k)
+            if (fence[k] == recorded || fence[k] == submitted) return true;
+        return false;
+    }
+    unsigned unsubmitted() const {
+        unsigned n = 0;
+        for (std::size_t k = 0; k < N; ++k) n += fence[k] == recorded ? 1u : 0u;
+        return n;
+    }
+    // Before the game's Reset of `of`: the recordings into it not yet submitted, which that Reset would throw away.
+    struct Reset {
+        std::array<std::uint64_t, N> recordings{}; // 0: none in that slot
+        bool any{};
+    };
+    Reset resetting(const void* of) const {
+        Reset reset;
+        for (std::size_t k = 0; k < N; ++k)
+            if (fence[k] == recorded && list[k] == of) reset.recordings[k] = recording[k], reset.any = true;
+        return reset;
+    }
+    // After it: only if it succeeded, those very recordings are gone and their slots free. Which slots were freed.
+    std::array<bool, N> reset_done(const Reset& reset, bool succeeded) {
+        std::array<bool, N> freed{};
+        if (!succeeded) return freed;
+        for (std::size_t k = 0; k < N; ++k) {
+            if (!reset.recordings[k] || fence[k] != recorded || recording[k] != reset.recordings[k]) continue;
+            fence[k] = 0;
+            list[k] = nullptr;
+            freed[k] = true;
+        }
+        return freed;
+    }
+};
+} // namespace dingosdk::world_shader::detail

@@ -6,6 +6,7 @@
 #include "Engine/Core/Log/logging.h"
 #include "Extension/Plugins/plugin_camera.h"
 #include "Extension/Skater/xray.h"
+#include "inside_slots.h"
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -177,10 +178,8 @@ void refuse(Program& program, std::string_view name, std::string why) {
 std::atomic<bool> wanted{};
 std::atomic<bool> body_wanted{}; // the plugin's shader asked for the body's coordinates (t5)
 // A draw inside a game's list (draw_inside) holds its slot from being recorded until its list is submitted and the GPU is
-// past it, or until the game resets that list without submitting it (hooked_reset): inside_fence is inside_recorded_mark
-// from its recording, inside_submitted_mark from its batch going to the queue until that batch's fence is known, then that
-// fence. A timeout (16 frames, at first) could let a slot go that a later submission still needed (the review, 2026-12-03).
-constexpr UINT64 inside_recorded_mark = ~UINT64{0}, inside_submitted_mark = ~UINT64{0} - 1;
+// past it, or until the game resets that list without submitting it and that Reset succeeds (hooked_reset): inside_slots.h.
+// A timeout (16 frames, at first) could let a slot go that a later submission still needed (the review, 2026-12-03).
 std::atomic<unsigned> inside_unsubmitted{}; // slots recorded and not yet submitted: the Reset hook looks only while any are
 std::atomic<bool> allowed{};     // the world has been in play for a moment (allow)
 // The calls followed on the game's lists while a world shader is on (each list's, counted in as it is next reset):
@@ -304,8 +303,7 @@ struct Shared {
     // since) measured the near distance too short, and it was held (0.056 m for 0.060, 2026-11-12).
     std::array<bool, measure_slots> measure_fresh{};
     // A draw inside a game's list: the fence value once its list has run (set when the list is submitted, ~0 before).
-    std::array<UINT64, inside_ring> inside_fence{};
-    std::array<ID3D12GraphicsCommandList*, inside_ring> inside_list{}; // the game's list each draw inside was recorded into
+    detail::InsideSlots<inside_ring> inside; // each draw inside's slot: held until the GPU is done with it (inside_slots.h)
     std::array<bool, inside_ring> inside_timer_waiting{};          // its timestamps (after the allocators' and the body pass's)
     std::array<std::uint64_t, inside_ring> inside_timer_key{};
     std::size_t inside_last_slot{};
@@ -413,16 +411,8 @@ Shared& shared() { static auto* value = new Shared; return *value; }
 // What may still be in use on the GPU is let go only once the GPU is past every list that can use it (the reviewer's,
 // 2026-12-02). Our own lists signal the fence as they go; a draw inside a game's list (draw_inside) is recorded into a list
 // the game submits later, so what is replaced while one is waiting to be submitted waits for that (~0) until it has been.
-bool inside_pending(const Shared& s) {
-    for (std::size_t k = 0; k < inside_ring; ++k)
-        if (s.inside_fence[k] == inside_recorded_mark || s.inside_fence[k] == inside_submitted_mark) return true;
-    return false;
-}
-void count_unsubmitted(const Shared& s) {
-    unsigned n = 0;
-    for (std::size_t k = 0; k < inside_ring; ++k) n += s.inside_fence[k] == inside_recorded_mark ? 1u : 0u;
-    inside_unsubmitted.store(n, std::memory_order_relaxed);
-}
+bool inside_pending(const Shared& s) { return s.inside.pending(); }
+void count_unsubmitted(const Shared& s) { inside_unsubmitted.store(s.inside.unsubmitted(), std::memory_order_relaxed); }
 void retire(Shared& s, ComPtr<ID3D12Pageable> pageable) {
     if (pageable) s.retiring.push_back({inside_pending(s) ? ~UINT64{0} : s.fence_value, std::move(pageable)});
 }
@@ -609,7 +599,7 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             if (n.drawn_inside) {
                 inside_submitted[n.inside_slot] = any_inside = true;
                 // (submitted from now: a Reset of the list after this is not its being thrown away)
-                if (s.inside_fence[n.inside_slot] == inside_recorded_mark) s.inside_fence[n.inside_slot] = inside_submitted_mark;
+                s.inside.submitting(n.inside_slot);
             }
             if (n.depth_state_known) {
                 s.depth_state_known = true;
@@ -658,7 +648,7 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             std::lock_guard again(s.mutex);
             if (s.fence) queue->Signal(s.fence.Get(), ++s.fence_value);
             for (std::size_t k = 0; k < inside_ring; ++k)
-                if (inside_submitted[k] && s.inside_fence[k] == inside_submitted_mark) s.inside_fence[k] = s.fence ? s.fence_value : 0;
+                if (inside_submitted[k]) s.inside.fenced(k, s.fence ? s.fence_value : 0);
             count_unsubmitted(s);
             settle_retiring(s);
         }
@@ -2093,28 +2083,35 @@ std::atomic<ConstantsFn> original_constants{}, original_compute_constants{};
 std::atomic<AddressFn> original_cbv{}, original_srv{}, original_uav{}, original_compute_cbv{}, original_compute_srv{}, original_compute_uav{};
 std::atomic<TargetsFn> original_targets{};
 
-// A game's list reset that holds a draw inside not yet submitted: the game threw it away, and the draw never runs. Its slot is
-// free, and what waited for it to be submitted goes by the fence (draw_inside, inside_fence). Not our own list: it is reset
-// under the lock.
-void inside_list_reset(ID3D12GraphicsCommandList* list) {
+// A game's list reset while it holds a draw inside not yet submitted: once that Reset has succeeded, the recording is gone and
+// the draw never runs, so its slot is free and what waited for it goes by the fence. A Reset that fails leaves the recording
+// (and the slot, and what waits for it) as it was: it may still be submitted (the review, 2026-12-03). Only the recordings
+// seen before the Reset are let go. Not our own list: it is reset under the lock.
+detail::InsideSlots<inside_ring>::Reset inside_list_resetting(ID3D12GraphicsCommandList* list) {
     auto& s = shared();
     std::lock_guard lock(s.mutex);
-    bool freed = false;
+    return s.inside.resetting(list);
+}
+void inside_list_reset(const detail::InsideSlots<inside_ring>::Reset& reset, bool succeeded) {
+    auto& s = shared();
+    std::lock_guard lock(s.mutex);
+    const auto freed = s.inside.reset_done(reset, succeeded);
+    bool any = false;
     for (std::size_t k = 0; k < inside_ring; ++k) {
-        if (s.inside_fence[k] != inside_recorded_mark || s.inside_list[k] != list) continue;
-        s.inside_fence[k] = 0;
-        s.inside_list[k] = nullptr;
+        if (!freed[k]) continue;
         s.measure_waiting[s.allocators.size() + k] = false; // (it never ran: nothing measured, nothing timed)
         s.inside_timer_waiting[k] = false;
-        freed = true;
+        any = true;
     }
-    if (!freed) return;
+    if (!any) return;
     count_unsubmitted(s);
     settle_retiring(s);
 }
 HRESULT STDMETHODCALLTYPE hooked_reset(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator* allocator, ID3D12PipelineState* pipeline) {
-    if (inside_unsubmitted.load(std::memory_order_relaxed) > 0 && list != our_list.load(std::memory_order_relaxed)) inside_list_reset(list);
+    detail::InsideSlots<inside_ring>::Reset thrown{};
+    if (inside_unsubmitted.load(std::memory_order_relaxed) > 0 && list != our_list.load(std::memory_order_relaxed)) thrown = inside_list_resetting(list);
     const HRESULT result = original_reset.load()(list, allocator, pipeline);
+    if (thrown.any) inside_list_reset(thrown, SUCCEEDED(result));
     if (following()) {
         auto& st = state_of(list);
         followed_calls.fetch_add(st.calls, std::memory_order_relaxed);
@@ -2313,15 +2310,14 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
     // may still be waiting to run (its list not yet submitted, or submitted and not yet past). None free: not drawn inside.
     const std::size_t slot = s.inside_next;
     {
-        const UINT64 slot_fence = s.inside_fence[slot];
-        const bool free = slot_fence == 0 || (slot_fence < inside_submitted_mark && s.fence && s.fence->GetCompletedValue() >= slot_fence);
+        const bool free = s.inside.free(slot, s.fence ? s.fence->GetCompletedValue() : 0);
         if (!free) {
             s.why = "the draws inside the game's lists are all still in use";
             return false;
         }
     }
     // Its last draw's time on the GPU (its list has run): the shader's, with the body pass's, against the budget.
-    if (s.inside_timer_waiting[slot] && s.timer_cpu && s.timer_frequency && s.inside_fence[slot] != 0) {
+    if (s.inside_timer_waiting[slot] && s.timer_cpu && s.timer_frequency && s.inside.fence[slot] != 0) {
         const std::size_t base = allocator_count * 4 + slot * 2;
         const auto start = s.timer_cpu[base], end = s.timer_cpu[base + 1];
         if (end > start) count_gpu_time(s, a, s.inside_timer_key[slot], static_cast<double>(end - start) * 1000.0 / static_cast<double>(s.timer_frequency) + s.body_ms);
@@ -2336,7 +2332,7 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
     bool measure_here = s.measure && s.measure_pipeline && s.measure_cpu && s.fence;
     // (The slot is free by now: its list has run, past its fence, or was thrown away, which left nothing waiting.)
     if (s.measure_waiting[measured_at]) {
-        if (s.inside_fence[slot] != 0) take_light(s, s.measure_cpu + measured_at * measure_slice);
+        if (s.inside.fence[slot] != 0) take_light(s, s.measure_cpu + measured_at * measure_slice);
         s.measure_waiting[measured_at] = false;
     }
     const auto camera = picture_camera(s, *projector);
@@ -2428,8 +2424,7 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
     }
     // In use from now until its list is submitted and the GPU is past it (its fence, set as the batch goes), or the game
     // throws the list away (hooked_reset).
-    s.inside_fence[slot] = inside_recorded_mark;
-    s.inside_list[slot] = list;
+    s.inside.record(slot, list);
     count_unsubmitted(s);
     s.inside_last_slot = slot;
     move(picture, D3D12_RESOURCE_STATE_RENDER_TARGET, before);
@@ -3027,7 +3022,7 @@ void release() noexcept {
         s.measure_waiting = {};
         s.measure_fresh = {};
         s.measure_anchored = {};
-        s.inside_fence = {};
+        s.inside = {};
         s.light_known = s.far_known = false;
         s.light = s.light_raw = s.far_light = 0;
         s.timer_heap.Reset();
@@ -3036,7 +3031,6 @@ void release() noexcept {
         s.timer_waiting = {};
         s.body_timer_waiting = {};
         s.body_ms = 0;
-        s.inside_list = {};
         s.inside_timer_waiting = {};
         s.inside_timer_key = {};
         inside_unsubmitted.store(0);
