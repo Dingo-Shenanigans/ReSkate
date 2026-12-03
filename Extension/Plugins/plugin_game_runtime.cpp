@@ -1,4 +1,6 @@
 #include "plugin_game_runtime.h"
+#include "Extension/Input/native_menu_observation.h"
+#include "Engine/Game/Input/plugin_input_policy.h"
 #include "plugin_ui_values.h"
 #include "Extension/Rendering/plugin_effects.h"
 #include "Extension/Objects/placement_physics.h"
@@ -1283,7 +1285,8 @@ public:
     }
     std::string hide_pad(std::string_view plugin, const PadHidden& h) override {
         if (!pad_hide::available()) return "hiding pad controls is unavailable for this game build";
-        pad_hide::hide(plugin, {h.left_trigger, h.right_trigger, h.left_x_grinding, h.right_stick, h.left_stick_click, h.right_stick_click, h.buttons});
+        pad_hide::hide(plugin, {h.left_trigger, h.right_trigger, h.left_x_grinding, h.right_stick, h.left_stick_click, h.right_stick_click,
+            static_cast<std::uint16_t>(h.buttons & ~input::menu_button)});
         return {};
     }
     std::optional<Vec3> board_spin() override { return skater_events::board_spin(); }
@@ -1533,14 +1536,20 @@ public:
         }
         const auto now = GetTickCount64();
         if (!presents_input_scene(plugin, now)) return "only while the plugin's camera or full-screen scene is shown";
-        if (capturer_ != plugin && capturing()) return "another plugin owns the gameplay input";
+        if (capturer_ != plugin && capture_held(now)) return "another plugin owns the gameplay input";
         capturer_ = plugin;
         capture_until_ = now + 250;
         return {};
     }
+    // Who holds the gameplay input, also while an open game menu has it back for now: another plugin
+    // cannot take it over in the menu.
+    bool capture_held(std::uint64_t now) const noexcept {
+        return !capturer_.empty() && now < capture_until_ && presents_input_scene(capturer_, now);
+    }
+    // Whether the gameplay input is kept from the game: not while a game menu is known to be open.
     bool capturing() const noexcept {
         const auto now = GetTickCount64();
-        return !capturer_.empty() && now < capture_until_ && presents_input_scene(capturer_, now);
+        return !native_menu_observation::known_open(now) && capture_held(now);
     }
     // ---- skater.animation ---------------------------------------------------------------------------
     // The game's own clips, read in the background from the first ask.
@@ -2258,7 +2267,8 @@ public:
         DWORD process{};
         const auto window = GetForegroundWindow();
         const bool focused = window && GetWindowThreadProcessId(window, &process) && process == GetCurrentProcessId();
-        return focused && !overlay::interface_open() && multiplayer::native_throwdown_gameplay_input_allowed();
+        return focused && !native_menu_observation::known_open(GetTickCount64()) &&
+            !overlay::interface_open() && multiplayer::native_throwdown_gameplay_input_allowed();
     }
     std::string free_camera(std::string_view plugin, bool on) override {
         if (on) free_camera_owner_ = plugin;
