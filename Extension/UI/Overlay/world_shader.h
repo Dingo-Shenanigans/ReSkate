@@ -52,10 +52,11 @@
 // Its input: SV_Position (pixels) and TEXCOORD0 (0..1 across, y down); its output one float4 at SV_Target0, which
 // replaces the pixel of the world's picture (alpha is not blended).
 //
-// It runs on the GPU in the game's frame, so it is watched there: each frame is timed, and one that takes more than
-// world_budget_ms a frame on average (or world_long_frames frames over world_frame_most_ms in one stretch: one alone
-// can be the game's window left and come back to) is turned off for the rest of the run, as is one that does not
-// compile or that the driver refuses. Nothing it draws is read back for the plugin.
+// It runs on the GPU in the game's frame, so it is watched there: each draw is timed (those inside the game's own lists,
+// a replay export's frames among them, as well), and one that takes more than world_budget_ms a frame on average (or
+// world_long_frames frames over world_frame_most_ms in one stretch: one alone can be the game's window left and come
+// back to) is turned off for the rest of the run, as is one that does not compile or that the driver refuses. Nothing
+// it draws is read back for the plugin.
 namespace dingosdk::world_shader {
 inline constexpr double world_budget_ms = 12.0;     // on average, over world_budget_frames frames
 inline constexpr unsigned world_budget_frames = 120;
