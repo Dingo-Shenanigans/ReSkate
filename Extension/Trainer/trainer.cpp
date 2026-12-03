@@ -1463,7 +1463,7 @@ std::string apply_preset(std::string_view name) {
             // beside the one it took the place of (the review, 2026-12-03).
             if (count == 0)
                 return std::format("error: none of {}'s values could be set ({}).", user_name,
-                                   locked ? std::format("{} frozen: untick their boxes in Tune to let presets change them", locked)
+                                   locked ? std::format("{} frozen: unlock them in Tune to let presets change them", locked)
                                           : std::string("none of them is in this game"));
             applied = user_name;
             break;
@@ -1495,7 +1495,7 @@ std::string apply_preset(std::string_view name) {
     s.active.push_back(applied);
     changed();
     return std::format("{}: {} values set{}.", applied, count,
-                       locked ? std::format("; {} locked values left alone (untick their boxes in Tune to let presets change them)", locked) : "");
+                       locked ? std::format("; {} locked values left alone (unlock them in Tune to let presets change them)", locked) : "");
 }
 
 // ---- maps ------------------------------------------------------------------------------
