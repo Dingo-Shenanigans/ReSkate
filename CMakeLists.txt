@@ -467,8 +467,10 @@ if(DINGOSDK_BUILD_HOOKS_TESTS AND WIN32)
     target_link_libraries(dingosdk_hook_threads_tests PRIVATE dingosdk_hooks)
     target_compile_options(dingosdk_hook_threads_tests PRIVATE /W4 /WX)
     add_test(NAME hooks_exiting_threads COMMAND dingosdk_hook_threads_tests)
-    # It starts about a million threads, so it runs alone.
-    set_tests_properties(hooks_exiting_threads PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+    # It starts about a million threads, so it runs alone. How long it takes grows with how busy
+    # the CPUs are: about 30 s on an idle PC with 8 CPUs, about a minute beside 16 busy loops and
+    # up to two and a half beside 32.
+    set_tests_properties(hooks_exiting_threads PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
 endif()
 option(DINGOSDK_BUILD_CAPTURE_TESTS "Build screen capture regression tests" OFF)
 if(DINGOSDK_BUILD_CAPTURE_TESTS AND TARGET dingosdk_capture)
