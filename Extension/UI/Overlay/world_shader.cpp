@@ -1247,7 +1247,7 @@ bool upload_buffer(Shared& s, UINT64 bytes, ComPtr<ID3D12Resource>& buffer, std:
 // skater, not asked for): the target cleared once.
 void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT64 width, UINT height) {
     // Only for a shader that is on and ready: cleared, its plugin gone, or refused (it did not compile, the driver turned it
-    // down, it went over the GPU's budget), the pass stops and the x-ray's hooks are let go (the reviewer's, 2026-12-02);
+    // down, it went over the GPU's budget), the pass stops and it releases its x-ray request (review, 2026-12-02);
     // while it compiles, nothing is drawn yet.
     bool ready = false;
     {
@@ -2618,7 +2618,7 @@ std::string set(std::string_view owner, std::string_view name, std::shared_ptr<c
             for (std::size_t i = 0; i < value_count; ++i) a.values[i] = std::isfinite(values[i]) ? values[i] : 0.0f;
         }
         if (start) compile(std::move(start), std::string(name), std::move(bytes));
-        // The x-ray's skeleton and the renderer's hooks it is posed by, while the body is asked for.
+        // Follow the x-ray pose while the body is requested.
         if (body != body_wanted.load()) xray::prepare("world shader", body);
         body_wanted.store(body);
         wanted.store(true);

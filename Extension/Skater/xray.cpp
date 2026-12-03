@@ -15,7 +15,6 @@ struct State {
     std::mutex mutex;
     std::set<std::string, std::less<>> owners; // client thread
     std::set<std::string, std::less<>> hiders; // client thread: plugins hiding the local skater
-    bool hooked{};                             // client thread
     std::atomic<std::uint64_t> drawn_at{};     // render thread -> client tick
 };
 State& state() {
@@ -68,8 +67,9 @@ void tick() noexcept {
         const bool drawn = GetTickCount64() - s.drawn_at.load(std::memory_order_acquire) < follow_ms;
         follow_render((xray && drawn) || hiding);
         hide_skater(hiding);
-        const bool wanted = xray || hiding;
-        if (wanted != s.hooked && hook_render(wanted)) s.hooked = wanted;
+        // Attaching suspends game threads. After the first use, disable observation by clearing
+        // the render indices above so toggling an effect need not patch the renderer again.
+        if (xray || hiding) (void)enable_render_hooks();
     } catch (...) {
     }
 }
