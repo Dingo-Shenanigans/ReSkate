@@ -1414,9 +1414,12 @@ std::string remove_preset(std::string_view name, bool matching = false) {
         }
     if (removed.empty()) return "error: no preset is called \"" + std::string(name) + "\".";
     std::erase(s.active, removed);
-    // Presets that are still on may share values with the one switched off: set theirs again.
+    // Presets that are still on may share values with the one switched off: set theirs again. One that can no longer be (one
+    // of the player's own whose values have all been frozen since) is off: it sets nothing, and shown ON it would not be
+    // what is in force.
     const auto still_on = s.active;
-    for (const auto &other : still_on) (void)apply_preset(other);
+    for (const auto &other : still_on)
+        if (apply_preset(other).starts_with("error:")) std::erase(s.active, other);
     changed();
     return std::format("{} off: {} values put back.", removed, count);
 }
@@ -3417,8 +3420,14 @@ std::string run(std::string_view verb, const std::vector<std::string> &a) {
             const auto on_before = s.active;
             auto result = apply_preset(name);
             if (result.starts_with("error:") || !own(name)) return result;
-            for (const auto &other : on_before)
-                if (own(other) && ascii_lower(other) != ascii_lower(name)) (void)remove_preset(other);
+            // And says which it turned off, so the one the player had does not go without a word.
+            std::string turned_off;
+            for (const auto &other : on_before) {
+                if (!own(other) || ascii_lower(other) == ascii_lower(name)) continue;
+                if (remove_preset(other).starts_with("error:")) continue;
+                turned_off += (turned_off.empty() ? "" : ", ") + other;
+            }
+            if (!turned_off.empty()) result += std::format(" {} off.", turned_off);
             return result;
         }
         if (action == "save") {
