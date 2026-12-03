@@ -69,20 +69,30 @@ HookStatus create_relay(Hook& hook) {
     hook.relay = allocation; hook.original = pointer;
     return HookOk;
 }
-// How long a transaction waits for a thread that refused suspension with access denied to finish
-// ending. A thread on its way out refuses before its handle is signaled, and a transaction that met
-// one failed at once. In a game launch of 2026-11-26 the runtime's own memory-line thread
+// How long one hook operation waits in all for threads that refused suspension with access denied
+// to finish ending. A thread on its way out refuses before its handle is signaled, and a transaction
+// that met one failed at once. In a game launch of 2026-11-26 the runtime's own memory-line thread
 // (client_tick.cpp: one detached thread a line) wrote its line 5 ms before the overlay enabled its
 // swapchain hooks: the enable failed on that thread ("enlist thread", error 5), the overlay never
 // drew, and the plugins' button binds, which read the pad through the overlay's window, did nothing
 // in that session. A thread of this process that refuses to be opened gets the same wait. The one
 // "open thread" refusal reported (review of #486) was most likely an id that had passed to another
 // process's thread, which collect() now tells apart; a thread of ours that took longer to end
-// than this wait is not ruled out. The wait runs with no thread suspended and ends as soon as the
-// thread has. The 200 ms are a bound, not what it takes: in the stress test on one PC
-// (Test/exiting_threads_tests.cpp, six runs, 188 hook calls that met an ending thread) the longest
-// wait was 0.4 ms, and in five of the runs all waits together took under 0.01 ms.
-constexpr DWORD exiting_wait_ms = 200;
+// than the 200 ms a wait then was is not ruled out.
+// A wait runs with no thread suspended and ends as soon as the thread has, so the bound costs
+// nothing unless a thread refuses and does not end; then the operation fails when the bound is
+// used up. It is a bound, not what it takes: on an idle PC (Test/exiting_threads_tests.cpp as it
+// was in #486, six runs, 188 hook calls that met an ending thread) the longest wait was 0.4 ms,
+// and in five of the runs all waits together took under 0.01 ms. But an ending thread needs a
+// CPU to finish, and with the CPUs busy it waits its turn: in that test on 8 CPUs (2026-12-03)
+// the caller waited up to 163 ms for one thread beside a build of this tree, 188 ms beside a
+// build and 8 busy loops, 147 ms beside 16 busy loops (226 ms in one call over two tries) and
+// 407 ms beside 32. The caller's own wait for a CPU is in those figures, and no hook call failed
+// in any of these runs, about half of them made while the bound was still 200 ms for each wait.
+// Waits like these left that bound no room, so it is 2 s now, a margin for heavier load than
+// was measured, and it is for the whole operation (ended_within()): at 200 ms for each wait, the
+// 16 tries of one transaction could take 3.2 s between them.
+constexpr DWORD exiting_wait_ms = 2000;
 // How many times a transaction is tried when a thread it met had ended or was ending. Four were not
 // enough: with threads ending without pause (Test/exiting_threads_tests.cpp) four tries in a row
 // met one once or twice in 800 transactions, which puts it at about one try in five. A thread that
@@ -91,9 +101,13 @@ constexpr unsigned transaction_tries = 16;
 // What the operation running on this thread has met so far (hooks.h), and who is told.
 thread_local HookRetries last_retries;
 std::atomic<HookRetryObserver> retry_observer{};
-// Whether the thread has ended, waiting up to wait_ms for it. A wait is timed and added to the
-// operation's account. Never called with a thread suspended.
+// Whether the thread has ended, waiting for it for what is left of wait_ms: the bound is for the
+// whole operation, so what its earlier waits took comes off, and once it is used up the thread is
+// only asked. A wait is timed and added to the operation's account. Never called with a thread
+// suspended.
 bool ended_within(HANDLE thread, DWORD wait_ms, DWORD thread_id) {
+    const auto spent_ms = last_retries.waited_us / 1000;
+    wait_ms = spent_ms < wait_ms ? static_cast<DWORD>(wait_ms - spent_ms) : 0;
     if (!wait_ms) return WaitForSingleObject(thread, 0) == WAIT_OBJECT_0;
     LARGE_INTEGER from{}, to{}, per_second{};
     QueryPerformanceCounter(&from);
