@@ -1,11 +1,11 @@
 // The hook service's transactions (Engine/Core/Hooks/hooks.h) while other threads of the process
 // are ending. A thread on its way out refuses to be suspended (access denied) before its handle is
 // signaled. A transaction that met one failed unless that thread had ended by the time the service
-// looked, and in a game launch of 2026-11-26 that cost the overlay its swapchain hooks for the
-// whole session. Here one thread starts short-lived threads as fast as it can, with at most
-// most_unrun of them not yet run, while a hook is attached and detached over and over, and every
-// transaction has to succeed. The hook service as it was had transactions refused in most runs of
-// this loop; main() has the counts.
+// looked, and on its fourth try whatever the thread had done. In a game launch of 2026-11-26 that
+// cost the overlay its swapchain hooks for the whole session. Here one thread starts short-lived
+// threads as fast as it can, with at most most_unrun of them not yet run, while a hook is attached
+// and detached over and over, and every transaction has to succeed. The hook service as it was
+// had transactions refused in most runs of this loop; main() has the counts.
 //
 // Before that loop come cases that need no luck, about a thread the service cannot open.
 // Thread ids are shared by every process and are given out again, so the id of a thread of this
@@ -232,8 +232,9 @@ int main() {
         // growing: beside 16 busy loops on 8 CPUs (2026-12-02) the test process held 873
         // thousand threads ten minutes in, and the PC answered almost nothing for an hour and a
         // half, until the process had been ended. Held to 1024, a snapshot lists about 2,000
-        // threads on the idle PC, and beside 16 busy loops no snapshot listed more than 1,601
-        // threads of the process and the loop took about a minute.
+        // threads on the idle PC, and under load the process stays small: counted every 3 s, it
+        // held 1,778 threads at most beside 16 busy loops, 1,939 beside 32 and 2,937 beside a
+        // build.
         // The bound has not cost the loop what it catches (idle PC, 2026-12-03, of the 200
         // transactions of a run). The service as it was when this test was written (upstream
         // 086fb03e: up to four tries, and it gave up at once unless the thread that refused had
@@ -256,10 +257,11 @@ int main() {
     });
 
     // 100 rounds are 200 transactions: about 30 s and a million threads on an idle PC with 8
-    // CPUs, about a minute and ten thousand threads beside 16 busy loops, about two minutes
-    // beside 32. What the service as it was had refused of them is with the starter above. Its
-    // first runs under this loop, without the bound (2026-11-27), had 12 to 21 refused in each of
-    // six; the same PC did not come near that on 2026-12-03, and why is not known.
+    // CPUs, about 40 s (63 at most) and three to twenty-two thousand threads beside 16 busy
+    // loops, about 90 s (129 at most) beside 32. What the service as it was had refused of the
+    // 200 is with the starter above. Its first runs under this loop, without the bound
+    // (2026-11-27), had 12 to 21 refused in each of six; the same PC did not come near that on
+    // 2026-12-03, and why is not known.
     constexpr int rounds = 100;
     unsigned refused = 0, wrong = 0;
     HookStatus first_status = HookOk;
