@@ -810,6 +810,7 @@ struct FakeGame final : Game {
         }
         calls.push_back(std::format("world {} {} {} {} {} {:.2f} {:.2f}", plugin, s->file, static_cast<int>(s->kind), s->bytes ? s->bytes->size() : 0,
                                     s->heights, s->values[0], s->values[47]));
+        if (s->body) calls.push_back(std::format("world body {} {}", plugin, s->file));
         return {};
     }
     std::string world_shader_data(std::string_view plugin, std::shared_ptr<const std::string> bytes) override {
@@ -7489,6 +7490,7 @@ void plugins_run_a_world_shader() {
         assert(not pcall(reskate.world.shader_data, buffer.create(65536 + 16)), "at most 64 KB")
         assert(not pcall(reskate.world.shader_data, "not a buffer"), "a buffer")
         assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {heights = "yes"}), "heights is true or false")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {body = true}), "the body needs skater.read")
         assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {values = {"a"}}), "values are numbers")
         assert(not pcall(reskate.world.shader, "shaders/vertex.dxil"), "a pixel shader")
         assert(not pcall(reskate.world.shader_anchor, "here"), "an anchor is a position")
@@ -7516,6 +7518,17 @@ void plugins_run_a_world_shader() {
     check(environment.logged("[sneaky] world false false false false false"), "world.shader is needed\n" + environment.all());
     check(!game.called("world sneaky") && !game.called("world data sneaky") && !game.called("world anchor sneaky"),
           "Nothing of a plugin without it reaches the game");
+    check(!game.called("world body world"), "The body is not asked for by a plugin without skater.read");
+    // With "skater.read" too, the body coordinates are asked for.
+    host.apply({package("bodied", {{manifest_file, manifest(R"("world.shader", "skater.read")")}, {"shaders/tint.hlsl", files.at("shaders/tint.hlsl")},
+                                   {"plugin/main.lua", R"(
+        assert(reskate.world.shader("shaders/tint.hlsl", {body = true}))
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {body = "yes"}), "body is true or false")
+        reskate.log("bodied")
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[bodied] bodied") && game.called("world body bodied shaders/tint.hlsl"),
+          "A plugin with skater.read asks for the body\n" + environment.all());
 }
 
 void plugins_reach_cruise_and_read_the_mouse() {

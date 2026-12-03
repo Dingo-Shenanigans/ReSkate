@@ -28,7 +28,9 @@ void tick() noexcept;
 struct Pose {
     std::array<float, 16> camera{}; // world matrix: right, up, back, position rows
     float vertical_fov{};           // degrees
+    float near_plane{}, far_plane{}; // the view's (metres; 0 when not known)
     std::vector<game::Vec3> positions, normals; // one per vertex
+    std::vector<game::LinearTransform> skin;    // each render bone's skinning matrix, rest pose into the world
     std::shared_ptr<const SkeletonMesh> mesh;   // its triangles, and each vertex's body
 };
 // Render thread, as a plugin draws it: false while there is no picture of the skater.

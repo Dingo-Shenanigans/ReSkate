@@ -3943,10 +3943,11 @@ struct WorldApi {
         shader.kind = file.kind;
         return result(L, game_of(plugin).screen_shader(plugin.id(), std::move(shader)));
     }
-    // world.shader(file, {values = {...}, heights = bool}): the plugin's own pixel shader in the game's lit picture of
-    // the world, before its UI (Extension/UI/Overlay/world_shader.h says what it is given), on until nil. One plugin's at
-    // a time. `heights`: the ground heights round the camera are measured for it (t3). True, or false and why it is not
-    // drawn; a file that is not a shader at all, or options that are not as said, are an error.
+    // world.shader(file, {values = {...}, heights = bool, body = bool}): the plugin's own pixel shader in the game's lit
+    // picture of the world, before its UI (Extension/UI/Overlay/world_shader.h says what it is given), on until nil. One
+    // plugin's at a time. `heights`: the ground heights round the camera are measured for it (t3). `body`: the local
+    // skater's body coordinates are drawn for it (t5; needs "skater.read"). True, or false and why it is not drawn; a file
+    // that is not a shader at all, or options that are not as said, are an error.
     static int world_shader_set(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "world.shader", "reskate.world.shader");
@@ -3963,6 +3964,13 @@ struct WorldApi {
             if (!lua_isnil(L, -1) && lua_type(L, -1) != LUA_TBOOLEAN) luaL_error(L, "a world shader's heights is true or false");
             shader.heights = lua_toboolean(L, -1) != 0;
             lua_pop(L, 1);
+            // `body`: where each pixel of the local skater is on their body (t5). It shows the skater's pose, so it needs
+            // "skater.read" too.
+            lua_getfield(L, 2, "body");
+            if (!lua_isnil(L, -1) && lua_type(L, -1) != LUA_TBOOLEAN) luaL_error(L, "a world shader's body is true or false");
+            shader.body = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
+            if (shader.body) need(L, plugin, "skater.read", "reskate.world.shader's body");
         }
         const auto& file = shader_file(L, plugin, path, "world shader");
         shader.bytes = file.bytes;
