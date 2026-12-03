@@ -466,14 +466,15 @@ bool set_startup_timer(std::uintptr_t timer, std::uint32_t state, float left) no
         return false;
     }
 }
-// Leaving a given-up load: a level waiting in the timer would be asked for the moment the client is in
-// Startup, so the timer counts instead (the game's own 30 s), and the menu comes when end_startup_wait
-// ends the count.
+// Leaving a given-up load, and on every update until the menu is asked for (MenuWait::holding): a
+// level waiting in the timer would be asked for the moment the client is in Startup, so the timer
+// counts instead, and its count is put back to the game's own 30 s each time, so it never runs out by
+// itself. The menu comes when end_startup_wait ends the count.
 constexpr float startup_wait_s = 30.0f;
 // The timer's state as it was: ~0u when it is not there.
 std::uint32_t hold_startup_wait() noexcept {
     std::uint32_t state{~0u};
-    if (const auto timer = startup_timer(state); timer && state == ll::startup_timer_waiting)
+    if (const auto timer = startup_timer(state); timer && (state == ll::startup_timer_waiting || state == ll::startup_timer_counting))
         (void)set_startup_timer(timer, ll::startup_timer_counting, startup_wait_s);
     return state;
 }
@@ -668,27 +669,13 @@ std::uint64_t told_lost{};
 // request list. When the menu followed within a second, the game crashed (a worker of the game's on a
 // lock already freed, Skate.exe+0x417a08e; a texture's slot emptied while still in the manager's set,
 // Skate.exe+0x3e677a2) or the menu's load waited for good on the world, in about one return of five.
-// So the client leaves the load at once, and at the title screen the timer counts (hold_startup_wait,
-// no_reload_on_startup) until the map is quiet (`Quiet`: for `settle_ms` no texture lost and no final
-// answer given to the request list, and no batch of textures in flight), at most `menu_max_ms` after
-// leaving; the answers stay final until the menu's load begins. With that, 29 returns in a row came
-// back to the menu, each about 4 s after the give-up.
-struct Quiet {
-    std::uint64_t since{}, skipped{};
-    std::uint32_t answers{}, batches{~0u};
-    void look(std::uint64_t now, std::uint64_t lost_so_far, std::uint32_t answers_so_far, std::uint32_t in_flight) noexcept {
-        if (lost_so_far != skipped || answers_so_far != answers) skipped = lost_so_far, answers = answers_so_far, since = now;
-        batches = in_flight;
-    }
-    bool settled(std::uint64_t now) const noexcept { return now >= since + settle_ms && batches == 0; }
-    static constexpr std::uint64_t settle_ms = 1000;
-};
-Quiet quiet;
-bool menu_asked{};
-std::uint64_t given_up_at{}, left_at{};
-constexpr std::uint64_t menu_max_ms = 10000;
-// The menu not up this long after leaving (past even the title screen's own 30 s): it will not come.
-constexpr std::uint64_t menu_stuck_ms = 45000;
+// So the client leaves the load at once, and the title screen's timer is held (hold_startup_wait,
+// no_reload_on_startup) until the map is quiet (MenuWait); the answers stay final until the menu's
+// load begins. With that, 29 returns in a row came back to the menu, each about 4 s after the give-up.
+// A map that never goes quiet keeps the menu from loading for good, and the player is told to close
+// the game.
+MenuWait menu_wait;
+std::uint64_t given_up_at{};
 constexpr const char* stopped_title = "This map needs too many textures";
 constexpr const char* card_label = "TEXTURES";
 
@@ -699,8 +686,7 @@ constexpr const char* cannot_leave =
 // The game's own way out: the connection closes as when its world stops answering, and the client goes
 // to Lost connection, which a client only reaches by itself from a level that is up: there it unloads
 // the level, its textures with it, and starts again from the menu.
-void leave_now(std::uintptr_t client, std::uint64_t now) noexcept {
-    left_at = now;
+void leave_now(std::uintptr_t client) noexcept {
     no_reload_on_startup(client);
     [[maybe_unused]] const auto timer = hold_startup_wait();
 #if defined(DINGOSDK_DEV_TOOLS)
@@ -754,13 +740,14 @@ void give_up(std::uintptr_t client, unsigned state, std::uint64_t lost) noexcept
         giving_up.store(true);
         leaving(true);
         given_up_at = GetTickCount64();
-        menu_asked = false;
-        quiet = {given_up_at, std::uint64_t{counter(skipped_streamed_at)} + counter(skipped_on_demand_at), counter(finished_at)};
-        leave_now(client, given_up_at);
+        menu_wait.leave(given_up_at, std::uint64_t{counter(skipped_streamed_at)} + counter(skipped_on_demand_at), counter(finished_at));
+        leave_now(client);
     }
 }
-// A given-up load still loading well after (LoadWatch::stuck_ms), or a menu not up long after leaving
-// (`menu_stuck_ms`): the game cannot go back, and the player is told to close it.
+// A given-up load still loading well after (LoadWatch::stuck_ms), a given-up map that never goes quiet
+// (MenuWait::settle_max_ms) or a menu not up long after it was asked for (MenuWait::menu_up_max_ms):
+// the game cannot go back, and the player is told to close it. Until the menu is asked for, the title
+// screen's timer stays held (MenuWait::holding), so the menu never loads over the map.
 void say_stuck(unsigned state, std::uint64_t seconds) noexcept {
     returning = false;
     giving_up.store(false);
@@ -817,12 +804,8 @@ void tick(std::uintptr_t client) noexcept {
         case LoadWatch::Step::stuck: say_stuck(client_state, LoadWatch::stuck_ms / 1000); break;
         case LoadWatch::Step::nothing: break;
         }
-        if (returning) {
-            std::uintptr_t manager{};
-            std::uint32_t batches{~0u};
-            if (image && memory::peek(image + ts::manager, manager) && manager) (void)memory::peek(manager + ts::batches_in_flight, batches);
-            quiet.look(now, skipped, counter(finished_at), batches);
-        }
+        // The title screen's timer never runs out by itself while the given-up map may still be loading.
+        if (menu_wait.holding()) (void)hold_startup_wait();
 #if defined(DINGOSDK_DEV_TOOLS)
         say_waiting(client_state, now, skipped);
 #endif
@@ -835,8 +818,12 @@ void tick(std::uintptr_t client) noexcept {
         // held back again.
         if (returning) {
             if (!LoadWatch::loading(client_state) && !LoadWatch::at_menu(client_state)) left_level = true;
+            std::uintptr_t manager{};
+            std::uint32_t batches{~0u};
+            if (image && memory::peek(image + ts::manager, manager) && manager) (void)memory::peek(manager + ts::batches_in_flight, batches);
+            const bool title_screen = client_state == LoadWatch::startup, menu_up = left_level && client_state == LoadWatch::active;
 #if defined(DINGOSDK_DEV_TOOLS)
-            if (client_state == LoadWatch::startup && !menu_asked) {
+            if (title_screen && !menu_wait.asked) {
                 static std::uint64_t seen_for{};
                 std::uint32_t timer_state{~0u};
                 (void)startup_timer(timer_state);
@@ -844,14 +831,14 @@ void tick(std::uintptr_t client) noexcept {
                     seen_for = given_up_at;
                     try {
                         logging::log(logging::Level::info, logging::Channel::runtime,
-                            "Texture streaming (dev): at the title screen {} ms after leaving; its timer is {}; quiet {}.", now - left_at,
-                            timer_state, quiet.settled(now));
+                            "Texture streaming (dev): at the title screen {} ms after leaving; its timer is {}; quiet {}.",
+                            now - menu_wait.left_at, timer_state, menu_wait.settled(now));
                     } catch (...) {}
                 }
             }
 #endif
-            if (client_state == LoadWatch::startup && !menu_asked && (quiet.settled(now) || now >= left_at + menu_max_ms)) {
-                menu_asked = true;
+            switch (menu_wait.step(now, skipped, counter(finished_at), batches, title_screen, menu_up)) {
+            case MenuWait::Step::menu:
                 if (end_startup_wait()) {
                     try {
                         logging::log(logging::Level::info, logging::Channel::runtime,
@@ -859,7 +846,24 @@ void tick(std::uintptr_t client) noexcept {
                             now - given_up_at);
                     } catch (...) {}
                 }
+                break;
+            case MenuWait::Step::stuck:
+                if (!menu_wait.asked) {
+                    try {
+                        logging::log(logging::Level::error, logging::Channel::runtime,
+                            "Texture streaming: the given-up map was still loading {} s after the client left it ({}); the menu is not "
+                            "loaded over it.",
+                            MenuWait::settle_max_ms / 1000,
+                            batches == ~0u ? std::string("its batches in flight could not be read") :
+                                             std::to_string(batches) + " batch(es) of textures in flight");
+                    } catch (...) {}
+                }
+                say_stuck(client_state, (now - given_up_at) / 1000);
+                break;
+            case MenuWait::Step::wait: break;
             }
+        }
+        if (returning) {
             if (left_level && !told_at_menu && client_state == LoadWatch::active) {
                 told_at_menu = true;
                 giving_up.store(false);
@@ -888,8 +892,6 @@ void tick(std::uintptr_t client) noexcept {
             if (left_level && client_state == LoadWatch::active) {
                 returning = false;
                 hold_back(kept_back);
-            } else if (now >= left_at + menu_stuck_ms) {
-                say_stuck(client_state, (now - given_up_at) / 1000);
             }
         }
     }

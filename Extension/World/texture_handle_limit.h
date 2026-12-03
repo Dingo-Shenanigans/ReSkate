@@ -74,4 +74,59 @@ struct LoadWatch {
     std::uint64_t given_up_at{}, skipped_before{};
     bool in_load{}, given_up{}, leaving{};
 };
+
+// Going back to the menu once a load is given up. The world that held the given-up map goes on
+// loading it for a second or two after the client leaves, and the menu's load ends that world: when
+// the menu came while the map was still loading, the game crashed or the menu's load waited for good
+// (texture_handle_limit.cpp, give_up). So the menu is asked for only once the map is quiet: for
+// `settle_ms` no texture lost and no final answer given to the request list, and no batch of textures
+// in flight. Until then the title screen's own timer is held (`holding`), so the game does not load
+// the menu by itself either. A map still not quiet `settle_max_ms` after leaving is not going to be:
+// the menu is never loaded over it, and the player is told to close the game. A menu asked for and
+// not up `menu_up_max_ms` later is not coming either.
+struct MenuWait {
+    static constexpr std::uint64_t settle_ms = 1000, settle_max_ms = 30000, menu_up_max_ms = 35000;
+    enum class Step { wait, menu, stuck };
+
+    // Leaving: the time, and how many textures have gone without a slot and final answers have been
+    // given since the game started.
+    void leave(std::uint64_t now, std::uint64_t lost_so_far, std::uint32_t answers_so_far) noexcept {
+        *this = {};
+        left = true;
+        left_at = since = now;
+        lost = lost_so_far;
+        answers = answers_so_far;
+    }
+    // One look: the time, the same two counts, the texture manager's batches in flight (~0u when it
+    // could not be read), whether the client is at the title screen and whether the menu's level is up.
+    Step step(std::uint64_t now, std::uint64_t lost_so_far, std::uint32_t answers_so_far, std::uint32_t in_flight, bool title_screen,
+        bool menu_up) noexcept {
+        if (!left || over) return Step::wait;
+        if (lost_so_far != lost || answers_so_far != answers) lost = lost_so_far, answers = answers_so_far, since = now;
+        batches = in_flight;
+        if (!asked) {
+            if (title_screen && settled(now)) {
+                asked = true;
+                asked_at = now;
+                return Step::menu;
+            }
+            if (now < left_at + settle_max_ms) return Step::wait;
+        } else if (menu_up) {
+            over = true;
+            return Step::wait;
+        } else if (now < asked_at + menu_up_max_ms) {
+            return Step::wait;
+        }
+        over = true;
+        return Step::stuck;
+    }
+    bool settled(std::uint64_t now) const noexcept { return now >= since + settle_ms && batches == 0; }
+    // The title screen's timer is held from leaving until the menu is asked for, and for good when it
+    // never is.
+    bool holding() const noexcept { return left && !asked; }
+
+    std::uint64_t left_at{}, asked_at{}, since{}, lost{};
+    std::uint32_t answers{}, batches{~0u};
+    bool left{}, asked{}, over{};
+};
 }
