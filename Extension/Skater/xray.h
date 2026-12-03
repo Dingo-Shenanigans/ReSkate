@@ -35,6 +35,15 @@ struct Pose {
 };
 // Render thread, as a plugin draws it: false while there is no picture of the skater.
 bool latest(Pose& pose);
+// Render thread: the main view the renderer last drew with, with or without the skater in the picture.
+struct View {
+    std::array<float, 16> camera{}; // world matrix: right, up, back, position rows
+    float vertical_fov{};           // degrees
+    float near_plane{}, far_plane{}; // metres; 0 when not known
+    std::uint64_t age_ms{};         // how long ago it was seen
+};
+// False while no view was seen lately.
+bool latest_view(View& view);
 // Client thread: the local skater not drawn on this screen while any plugin asks (reskate.skater.hide),
 // through the same renderer hook. False when the renderer's hooks are unavailable.
 bool hide(std::string_view owner, bool on);

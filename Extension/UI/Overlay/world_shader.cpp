@@ -7,6 +7,7 @@
 #include "Extension/Plugins/plugin_camera.h"
 #include "Extension/Skater/xray.h"
 #include "inside_slots.h"
+#include "picture_camera.h"
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -358,6 +359,7 @@ struct Shared {
     ComPtr<ID3D12Resource> upload; // a slice a command allocator (upload_slice bytes each)
     std::uint8_t* upload_cpu{};
     double last_seconds{};
+    double camera_seconds{}, frame_ms{}; // picture_camera: when it last ran, and the frame time eased
     ComPtr<ID3D12Fence> fence;
     UINT64 fence_value{};
     bool failed{}, said_drawn{}, said_late{}, said_depth{}, said_waiting{}, said_target{};
@@ -1269,6 +1271,14 @@ void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT6
               pose.vertical_fov > 1 && pose.vertical_fov < 175 && pose.skin.size() >= mesh->bone_count;
     s.view = drawing && pose.near_plane > 0 ? std::array<float, 4>{pose.near_plane, pose.far_plane, pose.vertical_fov * 3.14159265f / 180.0f, 1.0f}
                                           : std::array<float, 4>{};
+    // With the skater out of the picture (the camera turned away from them) there is no pose, but the view is still the
+    // game's: reskate_view from it alone, so a shader keeps the game's near plane instead of falling back to its own
+    // measured near distance on those frames.
+    if (!drawing && ready && body_wanted.load()) {
+        xray::View view;
+        if (xray::latest_view(view) && view.near_plane > 0 && view.vertical_fov > 1 && view.vertical_fov < 175)
+            s.view = {view.near_plane, view.far_plane, view.vertical_fov * 3.14159265f / 180.0f, 1.0f};
+    }
     if (drawing && s.body_mesh != mesh) {
         // The skeleton's triangles (once a mesh), and room for its vertices in each allocator's part.
         retire(s, s.body_indices);
@@ -1698,25 +1708,44 @@ void record_measure(Shared& s, ID3D12GraphicsCommandList* list, std::size_t slot
 // Records our list: the picture copied, then drawn back through the plugin's shader. Under the lock.
 // The camera the picture was drawn with (camera_delay), this frame's taken into the history first: between the two kept
 // either side of it, blended (its axes made unit again); the oldest kept, until there are enough.
-std::array<float, camera_floats> picture_camera(Shared& s, const plugin_camera::Projector& projector) {
+detail::PictureCamera picture_camera(Shared& s, const plugin_camera::Projector& projector) {
     {
         const auto& m = projector.m;
         for (std::size_t c = camera_history - 1; c > 0; --c) s.cameras[c] = s.cameras[c - 1];
         s.cameras[0] = {m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10], m[12], m[13], m[14]};
         s.cameras_known = std::min(s.cameras_known + 1, camera_history);
     }
+    // The frame time, eased, for how old the renderer's view may be (picture_camera.h).
+    const double now_seconds = static_cast<double>(now_us()) / 1e6;
+    if (s.camera_seconds > 0) {
+        const double ms = std::clamp((now_seconds - s.camera_seconds) * 1000.0, 1.0, 250.0);
+        s.frame_ms = s.frame_ms > 0 ? s.frame_ms + (ms - s.frame_ms) * 0.1 : ms;
+    }
+    s.camera_seconds = now_seconds;
+    // The camera the renderer really drew this picture with, and its zoom, where the x-ray follows it (a shader with the
+    // body): the guess below is off when the frame rate is not the one it was tried at, and world-fixed things then swam
+    // as the camera turned. Trails, which must lie within a few centimetres of the ground found, faded out while the camera
+    // panned and came back once it stopped (2026-12-03).
+    if (body_wanted.load()) {
+        xray::View view;
+        if (xray::latest_view(view))
+            if (const auto rendered = detail::rendered_picture_camera({view.camera, view.vertical_fov, view.age_ms}, s.frame_ms, projector.height))
+                return *rendered;
+    }
     const float back = std::min(camera_delay, static_cast<float>(s.cameras_known - 1));
     const auto delay = static_cast<std::size_t>(back);
     const std::size_t older = std::min(delay + 1, s.cameras_known - 1);
     const float blend = back - static_cast<float>(delay);
-    std::array<float, camera_floats> camera{};
+    detail::PictureCamera guessed;
+    guessed.focal = projector.focal;
+    auto& camera = guessed.camera;
     for (std::size_t k = 0; k < camera_floats; ++k) camera[k] = s.cameras[delay][k] + (s.cameras[older][k] - s.cameras[delay][k]) * blend;
     for (std::size_t axis = 0; axis < 3; ++axis) {
         float* const v = camera.data() + axis * 3;
         const float length = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
         if (length > 1e-6f) v[0] /= length, v[1] /= length, v[2] /= length;
     }
-    return camera;
+    return guessed;
 }
 
 // A part of an upload buffer for one draw of the plugin's shader: the cbuffer, and the plugin's data and the heights where
@@ -1955,7 +1984,7 @@ bool record_shader(Shared& s) {
     transition(list, s.colour, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
 
     const float width = static_cast<float>(colour_desc.Width), height = static_cast<float>(colour_desc.Height);
-    fill_slice(s, a, slice, s.data_uploaded[at], s.heights_uploaded[at], camera, projector->focal, width, height, have_last);
+    fill_slice(s, a, slice, s.data_uploaded[at], s.heights_uploaded[at], camera.camera, camera.focal, width, height, have_last);
     const auto upload = s.upload->GetGPUVirtualAddress() + at * upload_slice;
     ID3D12DescriptorHeap* heaps[] = {s.views.Get()};
     list->SetDescriptorHeaps(1, heaps);
@@ -2364,7 +2393,7 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
     const bool have_last = s.last_drawn_frame + 1 == s.frame;
     const std::size_t part = s.allocators.size() + slot; // the upload buffer's parts after the allocators'
     std::uint8_t* const slice = s.upload_cpu + part * upload_slice;
-    fill_slice(s, a, slice, s.inside_data_uploaded[slot], s.inside_heights_uploaded[slot], camera, projector->focal, width, height, have_last);
+    fill_slice(s, a, slice, s.inside_data_uploaded[slot], s.inside_heights_uploaded[slot], camera.camera, camera.focal, width, height, have_last);
     // Views: the picture's copy, our copies of the depth and the stencil, and the body's coordinates, in this draw's own four
     // after the allocators'.
     const UINT view_step = s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);

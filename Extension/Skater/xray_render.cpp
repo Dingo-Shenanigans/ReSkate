@@ -275,6 +275,19 @@ void follow_render(bool wanted) noexcept {
     s.indices_until.store(GetTickCount64() + lease_ms, std::memory_order_release);
 }
 
+bool latest_main_view(std::array<float, 16>& camera, float& vertical_fov, float& near_plane, float& far_plane,
+                      std::uint64_t& age_ms) noexcept {
+    auto& s = state();
+    std::lock_guard guard(s.lock);
+    const auto now = GetTickCount64();
+    if (!s.camera_at || now - s.camera_at > fresh_ms) return false;
+    age_ms = now - s.camera_at;
+    camera = s.camera;
+    vertical_fov = s.vertical_fov;
+    near_plane = s.near_plane, far_plane = s.far_plane;
+    return true;
+}
+
 void hide_skater(bool hidden) noexcept { state().hiding.store(hidden, std::memory_order_release); }
 bool latest_picture(Picture& picture) noexcept {
     auto& s = state();

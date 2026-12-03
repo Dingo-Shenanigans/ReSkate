@@ -26,6 +26,10 @@ struct Picture {
 };
 // Render thread: the latest picture's, while the renderer draws the local skater.
 bool latest_picture(Picture& picture) noexcept;
+// Render thread: the main view the renderer last drew with (its camera, planes and field of view), whether
+// or not the skater was in it, and how many milliseconds ago it was seen.
+bool latest_main_view(std::array<float, 16>& camera, float& vertical_fov, float& near_plane, float& far_plane,
+                      std::uint64_t& age_ms) noexcept;
 // Client tick: while true (and followed, follow_render), the local skater's draw packets go out
 // not visible, so this screen does not draw it; while hidden there is no picture.
 void hide_skater(bool hidden) noexcept;

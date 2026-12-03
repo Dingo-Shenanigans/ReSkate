@@ -91,4 +91,11 @@ bool latest(Pose& pose) {
     pose.mesh = std::move(mesh);
     return true;
 }
+
+bool latest_view(View& view) {
+    auto& s = state();
+    if (!s.ready.load(std::memory_order_acquire)) return false;
+    s.drawn_at.store(GetTickCount64(), std::memory_order_release); // (still followed while only the view is asked for)
+    return latest_main_view(view.camera, view.vertical_fov, view.near_plane, view.far_plane, view.age_ms);
+}
 }
