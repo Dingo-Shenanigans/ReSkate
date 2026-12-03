@@ -93,7 +93,7 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS)
         add_test(NAME https_download_timeout COMMAND dingosdk_https_download_timeout_tests
             "${CMAKE_CURRENT_BINARY_DIR}/https-download-fixtures")
         add_executable(dingosdk_map_download_timeout_tests Extension/Assets/Test/map_download_timeout_tests.cpp
-            Engine/Vfs/thunderstore_package.cpp)
+            Engine/Vfs/thunderstore_package.cpp Extension/Plugins/plugin_server_scope.cpp)
         target_include_directories(dingosdk_map_download_timeout_tests PRIVATE "${PROJECT_SOURCE_DIR}")
         target_link_libraries(dingosdk_map_download_timeout_tests PRIVATE dingosdk_json)
         add_test(NAME map_download_timeout COMMAND dingosdk_map_download_timeout_tests
@@ -279,6 +279,9 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS AND WIN32)
     add_executable(dingosdk_loading_screen_tests Extension/World/Test/loading_screen_tests.cpp)
     target_include_directories(dingosdk_loading_screen_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME loading_screen_selection COMMAND dingosdk_loading_screen_tests)
+    add_executable(dingosdk_time_of_day_lighting_tests Extension/World/Test/time_of_day_lighting_tests.cpp)
+    target_include_directories(dingosdk_time_of_day_lighting_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME time_of_day_lighting COMMAND dingosdk_time_of_day_lighting_tests)
     add_test(NAME native_menu_browser COMMAND dingosdk_native_menu_view_tests)
     add_executable(dingosdk_native_tools_view_tests Extension/UI/NativeMenu/Test/native_tools_view_tests.cpp)
     target_include_directories(dingosdk_native_tools_view_tests PRIVATE "${PROJECT_SOURCE_DIR}")
@@ -511,6 +514,10 @@ endif()
 option(DINGOSDK_BUILD_PLUGIN_TESTS "Build plugin host regression tests" OFF)
 if(DINGOSDK_BUILD_PLUGIN_TESTS)
     enable_testing()
+    if(WIN32)
+        add_executable(dingosdk_stream_wave_tests Extension/Plugins/Test/stream_wave_tests.cpp Extension/Plugins/plugin_stream_wave.cpp)
+        add_test(NAME stream_wave COMMAND dingosdk_stream_wave_tests)
+    endif()
     # The owned-body contracts behind reskate.world.physics (Engine/Game/World): definitions, the
     # command mailbox, ray batches and their budget, hit identity, measured contact and shape
     # categories, over constructed values and fake memory.
@@ -524,7 +531,8 @@ if(DINGOSDK_BUILD_PLUGIN_TESTS)
     # run without Windows.
     add_executable(dingosdk_plugin_tests Extension/Plugins/Test/plugin_tests.cpp)
     target_include_directories(dingosdk_plugin_tests PRIVATE "${PROJECT_SOURCE_DIR}")
-    target_link_libraries(dingosdk_plugin_tests PRIVATE dingosdk_plugins)
+    # (miniz: the tests pack the zips they hand the unpacker.)
+    target_link_libraries(dingosdk_plugin_tests PRIVATE dingosdk_plugins dingosdk_miniz)
     if(NOT WIN32)
         # The Linux plugins library leaves out finding plugins among the mods; the tests need it.
         target_sources(dingosdk_plugin_tests PRIVATE Extension/Plugins/plugin_discovery.cpp Engine/Vfs/mod_list.cpp)

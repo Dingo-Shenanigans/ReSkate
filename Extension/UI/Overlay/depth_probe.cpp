@@ -1,6 +1,7 @@
 #include "overlay_internal.h"
 #include "Engine/Core/Log/logging.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -19,6 +20,11 @@
 // later the copies are read back and written to Captures\depth as 16-bit PGM pictures (near
 // and far stretched to black and white), with a log of what each was.
 //
+// Where the depth buffer has a stencil plane, it is copied too and written as stencil-*.pgm pictures, with how many
+// pixels hold each value: whether the game marks the skater and the board in it, so that a world shader could
+// leave them out exactly (2026-11-30). Only from a barrier of the whole resource: one of the depth plane alone
+// leaves the stencil plane in a state the probe does not know.
+//
 // It sees the barriers through the depth tap's ResourceBarrier hook (depth_tap.cpp).
 namespace dingosdk::overlay {
 namespace {
@@ -27,6 +33,8 @@ using detail::depth_capable;
 struct Snapshot {
     Microsoft::WRL::ComPtr<ID3D12Resource> readback;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+    Microsoft::WRL::ComPtr<ID3D12Resource> stencil; // the stencil plane's copy, where there is one
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT stencil_layout{};
     D3D12_RESOURCE_DESC desc{};
     D3D12_RESOURCE_STATES after{};
     std::uintptr_t resource{};
@@ -45,6 +53,8 @@ struct Probe {
     // screen-sized depth plane: making them in the hook, on the game's list's device, failed.
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> spare;
     UINT64 spare_size{};
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> stencil_spare; // one byte a pixel
+    UINT64 stencil_spare_size{};
     unsigned barriers{}, depth_barriers{}, skipped_small{}, skipped_type{};
     std::vector<std::string> notes; // each depth barrier, and why one was not copied (the first few)
     std::vector<std::string> seen; // each depth resource's description, once
@@ -77,6 +87,68 @@ double depth_at(const std::uint8_t* row, std::uint32_t x, DXGI_FORMAT format, st
         float v;
         std::memcpy(&v, row + std::size_t{x} * 4, 4);
         return v;
+    }
+}
+
+// Depth formats with a stencil plane (plane 1, one byte a pixel).
+bool has_stencil(DXGI_FORMAT format) {
+    return format == DXGI_FORMAT_R32G8X24_TYPELESS || format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT || format == DXGI_FORMAT_R24G8_TYPELESS ||
+           format == DXGI_FORMAT_D24_UNORM_S8_UINT;
+}
+
+// A stencil copy: how many pixels hold each value, and pictures of it: each value its own grey (in order of value), and
+// each bit that is set somewhere but not everywhere white where set; said in the log under the depth's own line.
+void write_stencil(std::ofstream& log, const std::filesystem::path& folder, std::size_t i, const Snapshot& snap) {
+    const auto w = static_cast<std::uint32_t>(snap.desc.Width), h = snap.desc.Height;
+    void* mapped{};
+    const D3D12_RANGE range{0, static_cast<SIZE_T>(snap.stencil_layout.Offset + std::uint64_t{snap.stencil_layout.Footprint.RowPitch} * h)};
+    if (FAILED(snap.stencil->Map(0, &range, &mapped)) || !mapped) {
+        log << std::format("   stencil: could not be read back.\n");
+        return;
+    }
+    const auto* base = static_cast<const std::uint8_t*>(mapped) + snap.stencil_layout.Offset;
+    std::vector<std::uint8_t> values(std::size_t{w} * h);
+    std::array<std::uint64_t, 256> counts{};
+    for (std::uint32_t y = 0; y < h; ++y)
+        for (std::uint32_t x = 0; x < w; ++x) {
+            const auto v = base[std::size_t{y} * snap.stencil_layout.Footprint.RowPitch + x];
+            values[std::size_t{y} * w + x] = v;
+            ++counts[v];
+        }
+    const D3D12_RANGE nothing{};
+    snap.stencil->Unmap(0, &nothing);
+    // Each value's grey, spread over the values present.
+    std::array<std::uint8_t, 256> grey{};
+    unsigned present = 0;
+    for (const auto c : counts) present += c ? 1 : 0;
+    unsigned k = 0;
+    std::string listed;
+    for (unsigned v = 0; v < 256; ++v) {
+        if (!counts[v]) continue;
+        grey[v] = static_cast<std::uint8_t>(present > 1 ? k * 255 / (present - 1) : 255);
+        listed += std::format(" {:#04x}={} (grey {})", v, counts[v], grey[v]);
+        ++k;
+    }
+    const auto write_picture = [&](const std::string& name, auto shade) {
+        std::ofstream picture(folder / name, std::ios::binary | std::ios::trunc);
+        picture << "P5\n" << w << " " << h << "\n255\n";
+        std::vector<std::uint8_t> row(w);
+        for (std::uint32_t y = 0; y < h; ++y) {
+            for (std::uint32_t x = 0; x < w; ++x) row[x] = shade(values[std::size_t{y} * w + x]);
+            picture.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size()));
+        }
+    };
+    const auto name = std::format("stencil-{:02}-frame{}-{}x{}.pgm", i, snap.frame, w, h);
+    write_picture(name, [&](std::uint8_t v) { return grey[v]; });
+    log << std::format("   stencil {}: {} value(s):{}\n", name, present, listed);
+    for (unsigned bit = 0; bit < 8; ++bit) {
+        std::uint64_t set = 0;
+        for (unsigned v = 0; v < 256; ++v)
+            if (v & (1u << bit)) set += counts[v];
+        if (set == 0 || set == std::uint64_t{w} * h) continue;
+        const auto bit_name = std::format("stencil-{:02}-bit{}.pgm", i, bit);
+        write_picture(bit_name, [&](std::uint8_t v) { return static_cast<std::uint8_t>((v & (1u << bit)) ? 255 : 0); });
+        log << std::format("   bit {} ({:#04x}) set on {} pixel(s): {}\n", bit, 1u << bit, set, bit_name);
     }
 }
 
@@ -146,11 +218,13 @@ void write_snapshots(detail::State& s) {
             }
             picture.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size()));
         }
+        if (snap.stencil) write_stencil(log, p.folder, i, snap);
     }
     log << std::format("{} picture(s).\n", snapshots.size());
     {
         std::lock_guard lock(p.mutex);
         p.spare.clear();
+        p.stencil_spare.clear();
     }
     logging::printf(logging::Level::info, logging::Channel::graphics, "Depth probe: %zu depth picture(s) and depth-probe.txt written.",
                     snapshots.size());
@@ -252,6 +326,47 @@ void depth_probe_barrier(ID3D12GraphicsCommandList* list, UINT count, const D3D1
                 from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                 from.SubresourceIndex = 0;
                 list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+                // The stencil plane (plane 1) as well, while the whole resource is a copy source.
+                if (has_stencil(desc.Format)) {
+                    if (b.Transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
+                        note("stencil not copied: the barrier is the depth plane's alone");
+                    } else if (p.stencil_spare.empty()) {
+                        note("stencil not copied: no readback buffer left");
+                    } else {
+                        const UINT plane = std::max<UINT>(desc.MipLevels, 1) * std::max<UINT>(desc.DepthOrArraySize, 1);
+                        UINT stencil_rows{};
+                        UINT64 stencil_row_bytes{}, stencil_total{};
+                        device->GetCopyableFootprints(&desc, plane, 1, 0, &snap.stencil_layout, &stencil_rows, &stencil_row_bytes, &stencil_total);
+                        // Turned down as the depth plane is (above): one byte a pixel, rows 256-byte aligned.
+                        if (stencil_total == 0 || stencil_total == ~UINT64{0}) {
+                            snap.stencil_layout = {};
+                            snap.stencil_layout.Footprint.Format = DXGI_FORMAT_R8_TYPELESS;
+                            snap.stencil_layout.Footprint.Width = static_cast<UINT>(desc.Width);
+                            snap.stencil_layout.Footprint.Height = desc.Height;
+                            snap.stencil_layout.Footprint.Depth = 1;
+                            snap.stencil_layout.Footprint.RowPitch = (static_cast<UINT>(desc.Width) + 255) / 256 * 256;
+                            stencil_total = std::uint64_t{snap.stencil_layout.Footprint.RowPitch} * desc.Height;
+                        }
+                        snap.stencil_layout.Offset = 0;
+                        if (stencil_total > p.stencil_spare_size) {
+                            note(std::format("stencil not copied: bigger than its readback buffers ({} bytes)", stencil_total).c_str());
+                        } else {
+                            snap.stencil = std::move(p.stencil_spare.back());
+                            p.stencil_spare.pop_back();
+                            D3D12_TEXTURE_COPY_LOCATION stencil_to{}, stencil_from{};
+                            stencil_to.pResource = snap.stencil.Get();
+                            stencil_to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                            stencil_to.PlacedFootprint = snap.stencil_layout;
+                            stencil_from.pResource = b.Transition.pResource;
+                            stencil_from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                            stencil_from.SubresourceIndex = plane;
+                            list->CopyTextureRegion(&stencil_to, 0, 0, 0, &stencil_from, nullptr);
+                            note(std::format("stencil copied (plane subresource {}, footprint format {})", plane,
+                                             static_cast<unsigned>(snap.stencil_layout.Footprint.Format))
+                                     .c_str());
+                        }
+                    }
+                }
                 original(list, 1, &ours[1]);
                 snap.desc = desc;
                 snap.after = b.Transition.StateAfter;
@@ -307,6 +422,17 @@ void depth_probe_present(State& s, std::uint32_t width, std::uint32_t height) {
             logging::printf(logging::Level::warning, logging::Channel::graphics, "Depth probe: no readback buffer could be made (0x%08lx).",
                             static_cast<unsigned long>(made));
             return;
+        }
+        // And as many for the stencil planes, a byte a pixel (none: the depth is still probed).
+        p.stencil_spare.clear();
+        p.stencil_spare_size = ((std::uint64_t{width} + 255) / 256 * 256) * height + 65536;
+        bytes.Width = p.stencil_spare_size;
+        for (int i = 0; i < 8; ++i) {
+            Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+            if (FAILED(s.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bytes, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                         IID_PPV_ARGS(&buffer))))
+                break;
+            p.stencil_spare.push_back(std::move(buffer));
         }
         p.armed.store(3); // this frame's recording onwards, two whole frames
         return;

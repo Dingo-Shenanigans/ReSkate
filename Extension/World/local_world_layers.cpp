@@ -2,6 +2,7 @@
 #include "Extension/Profile/runtime_internal.h"
 #include "local_park_rotation.h"
 #include "local_world_layers.h"
+#include "time_of_day_lighting.h"
 #include "Engine/Game/Build/20260929/world_layers.h"
 
 namespace dingosdk::profile_runtime {
@@ -47,8 +48,11 @@ void capture_seasonal_node(std::uintptr_t entity) {
             logging::log(logging::Level::debug, logging::Channel::subworld,
                 "Subworld reference created: {} (instance {}).", bundle, row.identity.generation);
             SeasonalState state;
-            if (seasonal_state(row.identity, state))
-                row.progress.observe(state.requested, state.loaded, GetTickCount64(), bundle, row.identity.generation, &emit_subworld);
+            // A time layer changing: the new time's light is worked out (time_of_day_lighting.h).
+            if (seasonal_state(row.identity, state) &&
+                row.progress.observe(state.requested, state.loaded, GetTickCount64(), bundle, row.identity.generation, &emit_subworld) &&
+                time_of_day_lighting::is_time_layer(bundle))
+                time_of_day_lighting::time_layer_changed(GetTickCount64());
         } else if (++r.streaming_capacity_drops == 1) {
             logging::write(logging::Level::warning, logging::Channel::subworld,
                 "Subworld observation capacity reached (512 references); some streaming states will be omitted.");
@@ -203,8 +207,11 @@ void update_world_layers(std::uintptr_t manager, std::uint64_t now) {
             auto& [entity, row] = *next++;
             r.streaming_cursor = entity;
             SeasonalState state;
-            if (seasonal_state(row.identity, state))
-                row.progress.observe(state.requested, state.loaded, now, row.bundle, row.identity.generation, &emit_subworld);
+            // A time layer changing: the new time's light is worked out (time_of_day_lighting.h).
+            if (seasonal_state(row.identity, state) &&
+                row.progress.observe(state.requested, state.loaded, now, row.bundle, row.identity.generation, &emit_subworld) &&
+                time_of_day_lighting::is_time_layer(row.bundle))
+                time_of_day_lighting::time_layer_changed(now);
         }
     }
     std::uintptr_t event_context{}, context{};
@@ -284,9 +291,17 @@ void update_world_layers(std::uintptr_t manager, std::uint64_t now) {
     // A disabled container takes precedence over enabled children. Otherwise
     // a later row could silently turn it back on or leave the plan oscillating.
     std::vector<bool> disabled(targets.size());
-    // A layer ReSkate keeps off (world_layers.h) is "off" whatever the player or a host chose.
-    const auto choice_of = [&](unsigned i) -> std::string_view {
-        return world_layer_kept_off(world_layers()[i].key) ? std::string_view("off") : std::string_view(r.model.choices[i]);
+    // A layer ReSkate keeps off (world_layers.h) is "off" whatever the player or a host chose,
+    // except that on a custom map "on" is honoured; anything else there is still "off".
+    // A custom map may say what a layer is while the player's choice for it is "default"
+    // (its manifest row's worldLayers): a map made of a seasonal layer's content has it on.
+    const auto choice_of = [&](unsigned i) -> std::string {
+        const auto& key = world_layers()[i].key;
+        std::string choice = r.model.choices[i];
+        if (choice == "default")
+            if (auto declared = world_layer_map_default(key); !declared.empty()) choice = std::move(declared);
+        if (!world_layer_kept_off(key)) return choice;
+        return !world_layer_withheld(key) && choice == "on" ? "on" : "off";
     };
     for (unsigned i = 0; i < world_layers().size(); ++i)
         if (world_layers()[i].map == map && choice_of(i) == "off") {
