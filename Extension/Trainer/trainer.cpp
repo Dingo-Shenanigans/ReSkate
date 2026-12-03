@@ -1414,9 +1414,12 @@ std::string remove_preset(std::string_view name, bool matching = false) {
         }
     if (removed.empty()) return "error: no preset is called \"" + std::string(name) + "\".";
     std::erase(s.active, removed);
-    // Presets that are still on may share values with the one switched off: set theirs again.
+    // Presets that are still on may share values with the one switched off: set theirs again. One that can no longer be (one
+    // of the player's own whose values have all been frozen since) is off: it sets nothing, and shown ON it would not be
+    // what is in force.
     const auto still_on = s.active;
-    for (const auto &other : still_on) (void)apply_preset(other);
+    for (const auto &other : still_on)
+        if (apply_preset(other).starts_with("error:")) std::erase(s.active, other);
     changed();
     return std::format("{} off: {} values put back.", removed, count);
 }
@@ -1453,7 +1456,15 @@ std::string apply_preset(std::string_view name) {
             for (const auto &[key, value] : values) {
                 if (set_setup_key(key, value)) ++count;
                 else if (auto *e = find_entry(key); e && !is_locked(*e)) { set_entry(*e, value); ++count; }
+                else if (e) ++locked;
             }
+            // One of the player's own that sets nothing (every value of it frozen, or not in this game) is not applied:
+            // it is not put on, and the preset they had stays on (run's "apply"). It said "0 values set" and was put on
+            // beside the one it took the place of (the review, 2026-12-03).
+            if (count == 0)
+                return std::format("error: none of {}'s values could be set ({}).", user_name,
+                                   locked ? std::format("{} frozen: unlock them in Tune to let presets change them", locked)
+                                          : std::string("none of them is in this game"));
             applied = user_name;
             break;
         }
@@ -1476,10 +1487,15 @@ std::string apply_preset(std::string_view name) {
             break;
         }
     if (applied.empty()) return "error: no preset is called \"" + std::string(name) + "\".";
-    if (std::ranges::find(s.active, applied) == s.active.end()) s.active.push_back(applied);
+    // The ones on are kept in the order they were last applied, and set again in that order when one goes off
+    // (remove_preset): so the one applied last is set last and its values hold where they share any. Kept where it was
+    // first put on, one applied again could show ON while one put on after it held a value they share (the review,
+    // 2026-12-03).
+    std::erase(s.active, applied);
+    s.active.push_back(applied);
     changed();
     return std::format("{}: {} values set{}.", applied, count,
-                       locked ? std::format("; {} locked values left alone (untick their boxes in Tune to let presets change them)", locked) : "");
+                       locked ? std::format("; {} locked values left alone (unlock them in Tune to let presets change them)", locked) : "");
 }
 
 // ---- maps ------------------------------------------------------------------------------
@@ -3393,7 +3409,26 @@ std::string run(std::string_view verb, const std::vector<std::string> &a) {
         if (action == "apply") {
             std::string why;
             if (!editable(&why)) return "error: " + why;
-            return apply_preset(name);
+            // One of the player's own presets at a time: loading one turns off any other of theirs that is on, so MY PRESETS
+            // shows only the one loaded as on. Before, the one loaded before stayed ON beside it. Built-in presets stay on
+            // with it, as their values say. The new one first, and the others off only once it has been applied: one that
+            // cannot be leaves the player's current preset on. Turning one off sets those still on again, the new one
+            // among them, so its values end on top where they share any.
+            const auto own = [&](std::string_view preset) {
+                return std::ranges::any_of(s.user, [&](const auto &user) { return ascii_lower(user.first) == ascii_lower(preset); });
+            };
+            const auto on_before = s.active;
+            auto result = apply_preset(name);
+            if (result.starts_with("error:") || !own(name)) return result;
+            // And says which it turned off, so the one the player had does not go without a word.
+            std::string turned_off;
+            for (const auto &other : on_before) {
+                if (!own(other) || ascii_lower(other) == ascii_lower(name)) continue;
+                if (remove_preset(other).starts_with("error:")) continue;
+                turned_off += (turned_off.empty() ? "" : ", ") + other;
+            }
+            if (!turned_off.empty()) result += std::format(" {} off.", turned_off);
+            return result;
         }
         if (action == "save") {
             if (name.size() > max_preset_name) return "error: that name is too long.";
