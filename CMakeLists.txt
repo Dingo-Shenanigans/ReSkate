@@ -282,6 +282,9 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS AND WIN32)
     add_executable(dingosdk_time_of_day_lighting_tests Extension/World/Test/time_of_day_lighting_tests.cpp)
     target_include_directories(dingosdk_time_of_day_lighting_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME time_of_day_lighting COMMAND dingosdk_time_of_day_lighting_tests)
+    add_executable(dingosdk_texture_load_watch_tests Extension/World/Test/texture_load_watch_tests.cpp)
+    target_include_directories(dingosdk_texture_load_watch_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME texture_load_watch COMMAND dingosdk_texture_load_watch_tests)
     add_test(NAME native_menu_browser COMMAND dingosdk_native_menu_view_tests)
     add_executable(dingosdk_native_tools_view_tests Extension/UI/NativeMenu/Test/native_tools_view_tests.cpp)
     target_include_directories(dingosdk_native_tools_view_tests PRIVATE "${PROJECT_SOURCE_DIR}")
@@ -339,6 +342,10 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS AND WIN32)
     add_test(NAME simulation_time COMMAND dingosdk_simulation_time_tests)
     add_executable(dingosdk_held_input_tests Extension/UI/Overlay/Test/held_input_tests.cpp)
     add_test(NAME overlay_held_input COMMAND dingosdk_held_input_tests)
+    # The slots of a world shader's draws inside the game's command lists (inside_slots.h): held until the GPU is done.
+    add_executable(dingosdk_inside_slots_tests Extension/UI/Overlay/Test/inside_slots_tests.cpp)
+    target_include_directories(dingosdk_inside_slots_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME world_shader_inside_slots COMMAND dingosdk_inside_slots_tests)
     add_executable(dingosdk_ea_service_block_tests Extension/Boot/Test/ea_service_block_tests.cpp)
     target_include_directories(dingosdk_ea_service_block_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME ea_service_block COMMAND dingosdk_ea_service_block_tests)
@@ -453,7 +460,7 @@ if(DINGOSDK_BUILD_XRAY_TESTS)
     target_link_libraries(dingosdk_xray_skeleton_tests PRIVATE dingosdk_game_archives dingosdk_logging)
     add_test(NAME xray_skeleton COMMAND dingosdk_xray_skeleton_tests "${DINGOSDK_TEST_GAME_ROOT}")
 endif()
-option(DINGOSDK_BUILD_HOOKS_TESTS "Build the hook service's patch helper tests" OFF)
+option(DINGOSDK_BUILD_HOOKS_TESTS "Build the hook service's tests" OFF)
 if(DINGOSDK_BUILD_HOOKS_TESTS AND WIN32)
     enable_testing()
     # Table and import slots swapped and put back, and jumps, bytes and breakpoints written into an
@@ -462,6 +469,56 @@ if(DINGOSDK_BUILD_HOOKS_TESTS AND WIN32)
     target_include_directories(dingosdk_hooks_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(dingosdk_hooks_tests PRIVATE dingosdk_hooks)
     add_test(NAME hooks_patches COMMAND dingosdk_hooks_tests)
+    # A hook attached and detached while other threads of the process are ending (hooks.h).
+    add_executable(dingosdk_hook_threads_tests Engine/Core/Hooks/Test/exiting_threads_tests.cpp)
+    target_include_directories(dingosdk_hook_threads_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(dingosdk_hook_threads_tests PRIVATE dingosdk_hooks)
+    target_compile_options(dingosdk_hook_threads_tests PRIVATE /W4 /WX)
+    add_test(NAME hooks_exiting_threads COMMAND dingosdk_hook_threads_tests)
+    # It starts about a million threads, so it runs alone. How long it takes grows with how busy
+    # the CPUs are: about 30 s on an idle PC with 8 CPUs, about a minute beside 16 busy loops and
+    # up to two and a half beside 32.
+    set_tests_properties(hooks_exiting_threads PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
+endif()
+option(DINGOSDK_BUILD_LOCAL_SETTINGS_TESTS "Build isolated native settings boot regression tests" OFF)
+if(DINGOSDK_BUILD_LOCAL_SETTINGS_TESTS)
+    enable_testing()
+    add_executable(dingosdk_local_settings_guard_tests Engine/Game/Profile/Test/local_settings_guard_tests.cpp)
+    target_compile_features(dingosdk_local_settings_guard_tests PRIVATE cxx_std_20)
+    target_include_directories(dingosdk_local_settings_guard_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME local_settings_guard COMMAND dingosdk_local_settings_guard_tests)
+    add_executable(dingosdk_local_settings_policy_tests Engine/Game/Profile/Test/local_settings_policy_tests.cpp)
+    target_compile_features(dingosdk_local_settings_policy_tests PRIVATE cxx_std_20)
+    target_include_directories(dingosdk_local_settings_policy_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME local_settings_policy COMMAND dingosdk_local_settings_policy_tests)
+    if(WIN32)
+        add_executable(dingosdk_local_settings_path_tests Extension/Boot/Test/local_settings_path_tests.cpp)
+        target_compile_features(dingosdk_local_settings_path_tests PRIVATE cxx_std_20)
+        target_include_directories(dingosdk_local_settings_path_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+        target_link_libraries(dingosdk_local_settings_path_tests PRIVATE shell32 ole32 uuid)
+        add_test(NAME local_settings_path COMMAND dingosdk_local_settings_path_tests "${CMAKE_CURRENT_BINARY_DIR}/local-settings-path-fixture")
+        add_test(NAME local_settings_path_junction COMMAND dingosdk_local_settings_path_tests "${CMAKE_CURRENT_BINARY_DIR}/local-settings-junction-fixture" --junction)
+        set_tests_properties(local_settings_path_junction PROPERTIES SKIP_RETURN_CODE 77)
+        # Include the actual Boot adapter once; the other object supplies only
+        # constructed isolation leaves and fatal unused dependencies. A selected
+        # startup stops at a deliberately refused image probe, before native I/O.
+        add_executable(dingosdk_local_settings_selection_tests
+            Extension/Boot/Test/local_settings_selection_tests.cpp
+            Extension/Boot/Test/local_settings_selection_stubs.cpp)
+        target_compile_features(dingosdk_local_settings_selection_tests PRIVATE cxx_std_20)
+        target_include_directories(dingosdk_local_settings_selection_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+        target_compile_options(dingosdk_local_settings_selection_tests PRIVATE /W4 /WX /Gy /Gw)
+        target_link_options(dingosdk_local_settings_selection_tests PRIVATE /OPT:REF /INCREMENTAL:NO)
+        target_link_libraries(dingosdk_local_settings_selection_tests PRIVATE shell32 ole32 uuid)
+        foreach(mode connected_startup steam_offline_startup connected_current steam_offline_current
+                global_missing_connected global_missing_steam_offline
+                global_inactive_connected global_inactive_steam_offline invalid_optin absent_optin
+                invalid_root missing_root redirect_unready redirect_mismatch root_drift global_drift optin_drift active_drift)
+            add_test(NAME local_settings_selection_${mode} COMMAND dingosdk_local_settings_selection_tests ${mode}
+                "${CMAKE_CURRENT_BINARY_DIR}/local-settings-selection-fixture")
+            set_tests_properties(local_settings_selection_${mode} PROPERTIES TIMEOUT 15)
+        endforeach()
+    endif()
 endif()
 option(DINGOSDK_BUILD_CAPTURE_TESTS "Build screen capture regression tests" OFF)
 if(DINGOSDK_BUILD_CAPTURE_TESTS AND TARGET dingosdk_capture)
@@ -479,6 +536,10 @@ if(DINGOSDK_BUILD_PLUGIN_TESTS)
         add_executable(dingosdk_stream_wave_tests Extension/Plugins/Test/stream_wave_tests.cpp Extension/Plugins/plugin_stream_wave.cpp)
         add_test(NAME stream_wave COMMAND dingosdk_stream_wave_tests)
     endif()
+    add_executable(dingosdk_native_menu_observation_tests
+        Extension/Input/Test/native_menu_observation_tests.cpp Extension/Input/native_menu_observation.cpp)
+    target_include_directories(dingosdk_native_menu_observation_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME native_menu_observation COMMAND dingosdk_native_menu_observation_tests)
     # The owned-body contracts behind reskate.world.physics (Engine/Game/World): definitions, the
     # command mailbox, ray batches and their budget, hit identity, measured contact and shape
     # categories, over constructed values and fake memory.
@@ -513,6 +574,18 @@ if(DINGOSDK_BUILD_PLUGIN_TESTS)
     add_test(NAME viewmodel COMMAND dingosdk_viewmodel_tests "${PROJECT_SOURCE_DIR}/contrib/plugins/fps/viewmodel/pistol.rsvm")
 endif()
 if(DINGOSDK_BUILD_PLUGIN_TESTS AND WIN32)
+    add_executable(dingosdk_pad_hide_menu_tests Extension/Skater/Test/pad_hide_menu_tests.cpp
+        Extension/Skater/pad_hide.cpp Extension/Input/native_menu_observation.cpp)
+    target_include_directories(dingosdk_pad_hide_menu_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME pad_hide_menu COMMAND dingosdk_pad_hide_menu_tests)
+    add_executable(dingosdk_menu_gating_source_tests
+        Extension/Input/Test/menu_gating_source_tests.cpp Extension/Input/native_menu_observation.cpp)
+    target_include_directories(dingosdk_menu_gating_source_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_include_directories(dingosdk_menu_gating_source_tests SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/External/imgui")
+    target_link_libraries(dingosdk_menu_gating_source_tests PRIVATE dxguid dingosdk_imgui)
+    target_compile_options(dingosdk_menu_gating_source_tests PRIVATE /Gy /Gw)
+    target_link_options(dingosdk_menu_gating_source_tests PRIVATE /OPT:REF /INCREMENTAL:NO)
+    add_test(NAME menu_gating_source COMMAND dingosdk_menu_gating_source_tests)
     # The owned-body service itself (Extension/World/owned_bodies.cpp), over a constructed local
     # client, physics world and TLS: ray batches, measured contact, presets, categories,
     # preparation and re-activating a parked body. The test includes owned_bodies.cpp once and defines the hook, No Bail, session

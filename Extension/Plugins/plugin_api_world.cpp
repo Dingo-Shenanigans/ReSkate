@@ -4072,10 +4072,11 @@ struct WorldApi {
         shader.kind = file.kind;
         return result(L, game_of(plugin).screen_shader(plugin.id(), std::move(shader)));
     }
-    // world.shader(file, {values = {...}, heights = bool}): the plugin's own pixel shader in the game's lit picture of
-    // the world, before its UI (Extension/UI/Overlay/world_shader.h says what it is given), on until nil. One plugin's at
-    // a time. `heights`: the ground heights round the camera are measured for it (t3). True, or false and why it is not
-    // drawn; a file that is not a shader at all, or options that are not as said, are an error.
+    // world.shader(file, {values = {...}, heights = bool, body = bool}): the plugin's own pixel shader in the game's lit
+    // picture of the world, before its UI (Extension/UI/Overlay/world_shader.h says what it is given), on until nil. One
+    // plugin's at a time. `heights`: the ground heights round the camera are measured for it (t3). `body`: the local
+    // skater's body coordinates are drawn for it (t5; needs "skater.read"). True, or false and why it is not drawn; a file
+    // that is not a shader at all, or options that are not as said, are an error.
     static int world_shader_set(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "world.shader", "reskate.world.shader");
@@ -4115,11 +4116,18 @@ struct WorldApi {
             lua_pop(L, 1);
             if (shader.export_frame && !shader.shown) luaL_error(L, "a world shader's export_frame needs shown = true");
             // depth = false: the shader reads no depth (t1 may be empty), so it is drawn on frames whose depth is not found
-            // too (scrubbing the replay editor, the game draws a smaller one for a while). heights need the depth.
+            // too (scrubbing the replay editor, the game draws a smaller one for a while). heights and body need the depth.
             lua_getfield(L, 2, "depth");
             if (!lua_isnil(L, -1) && lua_type(L, -1) != LUA_TBOOLEAN) luaL_error(L, "a world shader's depth is true or false");
             shader.depth = lua_isnil(L, -1) || lua_toboolean(L, -1) != 0;
             lua_pop(L, 1);
+            // `body`: where each pixel of the local skater is on their body (t5). It shows the skater's pose, so it needs
+            // "skater.read" too.
+            lua_getfield(L, 2, "body");
+            if (!lua_isnil(L, -1) && lua_type(L, -1) != LUA_TBOOLEAN) luaL_error(L, "a world shader's body is true or false");
+            shader.body = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
+            if (shader.body) need(L, plugin, "skater.read", "reskate.world.shader's body");
         }
         const auto& file = shader_file(L, plugin, path, "world shader");
         shader.bytes = file.bytes;
@@ -4142,7 +4150,7 @@ struct WorldApi {
         return result(L, game_of(plugin).world_shader_data(plugin.id(), std::move(bytes)));
     }
     // world.shader_image(slot, file | nil): one of the plugin's pictures for its world shader, `slot` 0 to 3 (its
-    // reskate_image0 to reskate_image3, t5 to t8): a PNG, JPEG or BMP file of its package, at most 4096 pixels a side and
+    // reskate_image0 to reskate_image3, t7 to t10): a PNG, JPEG or BMP file of its package, at most 4096 pixels a side and
     // 16 MB; kept until replaced, nil clears it. The same file again is kept as it is, so it may be called every tick. Or
     // "data:<path>", a picture of its data folder or of a folder beside the game its manifest names (a player's own,
     // "data:<folder>:<path>"; the files permission, a file call): read again at each call, so called when it changes. The

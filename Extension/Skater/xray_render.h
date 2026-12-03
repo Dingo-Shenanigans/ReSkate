@@ -11,9 +11,9 @@
 namespace dingosdk::xray {
 // Requires the validated build: verifies the layout and prepares both hooks, which patches nothing.
 bool start_render(std::uintptr_t image_base) noexcept;
-// Client tick: both hooks on while a plugin keeps the x-ray ready, off otherwise, so the renderer
-// never calls them for nothing. False when they could not be changed (logged; both stay as they were).
-bool hook_render(bool on) noexcept;
+// Client tick: enable both hooks on first use. Once installed they pass calls straight through
+// whenever no local render objects are followed.
+bool enable_render_hooks() noexcept;
 // Client tick: while `wanted` (a plugin draws the x-ray), which render objects are the local skater's
 // (no_bail.h no_bail_skater), riding and walking; otherwise both hooks pass every call straight on.
 void follow_render(bool wanted) noexcept;
@@ -22,6 +22,7 @@ struct Picture {
     std::vector<game::LinearTransform> skin; // each render bone's skinning matrix: from model space into the world
     std::array<float, 16> camera{};          // the camera's world matrix: right, up, back, position rows
     float vertical_fov{};                    // degrees
+    float near_plane{}, far_plane{};         // the view's near and far planes' distances (metres)
 };
 // Render thread: the latest picture's, while the renderer draws the local skater.
 bool latest_picture(Picture& picture) noexcept;

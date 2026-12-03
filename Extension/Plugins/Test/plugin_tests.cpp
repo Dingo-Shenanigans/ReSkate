@@ -678,6 +678,9 @@ struct FakeGame final : Game {
                         (h.buttons ? std::format(" buttons {:04x}", h.buttons) : std::string{}));
         return {};
     }
+    void game_buttons(std::string_view plugin, std::uint16_t hidden, std::uint16_t held, bool paused) override {
+        calls.push_back(std::format("game_buttons {} {:04x} {:04x} {}", plugin, hidden, held, paused));
+    }
     std::string cruise(std::string_view plugin, float speed, bool may_slow) override {
         calls.push_back(std::format("cruise {} {:.1f} {}", plugin, speed, may_slow));
         return {};
@@ -809,6 +812,7 @@ struct FakeGame final : Game {
                                     s->heights, s->values[0], s->values[47],
                                     std::string(s->mips ? " mips" : "") + (s->shown ? " shown" : "") + (s->export_frame ? " frame" : "") +
                                         (s->depth ? "" : " nodepth")));
+        if (s->body) calls.push_back(std::format("world body {} {}", plugin, s->file));
         return {};
     }
     std::string world_shader_image(std::string_view plugin, int slot, std::string_view name, std::shared_ptr<const std::string> bytes) override {
@@ -7623,6 +7627,7 @@ void plugins_run_a_world_shader() {
         assert(not pcall(reskate.world.shader, "shaders/tint.dxil", {depth = "no"}), "depth is true or false")
         assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {shown = "yes"}), "shown is true or false")
         assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {mips = 1}), "mips is true or false")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {body = true}), "the body needs skater.read")
         assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {values = {"a"}}), "values are numbers")
         assert(not pcall(reskate.world.shader, "shaders/vertex.dxil"), "a pixel shader")
         assert(not pcall(reskate.world.shader_anchor, "here"), "an anchor is a position")
@@ -7672,6 +7677,17 @@ void plugins_run_a_world_shader() {
     check(environment.logged("[sneaky] world false false false false false false"), "world.shader is needed\n" + environment.all());
     check(!game.called("world sneaky") && !game.called("world data sneaky") && !game.called("world anchor sneaky") && !game.called("world image sneaky"),
           "Nothing of a plugin without it reaches the game");
+    check(!game.called("world body world"), "The body is not asked for by a plugin without skater.read");
+    // With "skater.read" too, the body coordinates are asked for.
+    host.apply({package("bodied", {{manifest_file, manifest(R"("world.shader", "skater.read")")}, {"shaders/tint.hlsl", files.at("shaders/tint.hlsl")},
+                                   {"plugin/main.lua", R"(
+        assert(reskate.world.shader("shaders/tint.hlsl", {body = true}))
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {body = "yes"}), "body is true or false")
+        reskate.log("bodied")
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[bodied] bodied") && game.called("world body bodied shaders/tint.hlsl"),
+          "A plugin with skater.read asks for the body\n" + environment.all());
 }
 
 void plugins_reach_cruise_and_read_the_mouse() {
@@ -7702,6 +7718,9 @@ void plugins_reach_cruise_and_read_the_mouse() {
         -- Buttons kept from the game by name; Start never is.
         assert(reskate.input.hide({buttons = {"y", "b"}}))
         assert(not pcall(reskate.input.hide, {buttons = {"start"}}), "Start always reaches the game")
+        -- Raw button masks are accepted here; the native gate must remove Start from both masks.
+        reskate.input.game_buttons(0xffff, 0xffff, false)
+        reskate.input.game_buttons(0, 0, false)
         assert(not pcall(reskate.input.hide, {buttons = "y"}), "buttons is a list")
         assert(reskate.input.hide({right_stick = true, right_stick_click = true}))
         -- Keys kept from the game: the mouse's buttons are keys too, Escape never is.
@@ -7741,6 +7760,8 @@ void plugins_reach_cruise_and_read_the_mouse() {
     check(game.called("velocity filmer 1.0 5.0 -2.0") && game.called("velocity filmer 0.0 3.0 0.0 add"), "A velocity set, and one added");
     check(game.called("hide filmer false false false stick true false true"), "The right stick and its click kept from the game");
     check(game.called("hide filmer false false false buttons a000"), "Y and B kept from the game");
+    check(game.called("game_buttons filmer ffff ffff false") && game.called("game_buttons filmer 0000 0000 false"),
+          "A plugin can request raw Start masks, which the native input gate must remove");
     check(game.called("look filmer 0.80 110 0.35 truetruetruefalsefalsetruefalsefalsefalsefalsetrue 2.0 [#REC|0:00:02||4:05 PM|OCT.20 2026]") &&
               game.called("slap filmer") && game.called("look filmer none"),
           "A camcorder look on the screen, its text in capitals, a slap, and off\n" + environment.all());

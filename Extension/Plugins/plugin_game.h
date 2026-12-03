@@ -1381,14 +1381,15 @@ public:
     };
     virtual std::string screen_shader(std::string_view /*plugin*/, std::optional<ScreenShader>) { return unavailable; }
     // The plugin's own pixel shader in the game's lit picture of the world, before its UI (reskate.world.shader;
-    // Extension/UI/Overlay/world_shader.h): as ScreenShader, and whether the ground heights are measured for it. On until
-    // none. Empty, or why it is not drawn.
+    // Extension/UI/Overlay/world_shader.h): as ScreenShader, whether the ground heights are measured for it, and whether
+    // the local skater's body coordinates are drawn for it. On until none. Empty, or why it is not drawn.
     struct WorldShader {
         std::string file;
         std::shared_ptr<const std::string> bytes;
         screen_shader::Kind kind{};
         std::array<float, screen_shader::value_count> values{};
         bool heights{};
+        bool body{};
         bool mips{};  // the picture's copy (t0) with its mips
         bool shown{}; // and as the screen shows it, through the display mapping
         bool export_frame{}; // in a replay export, drawn into the video's own frames (with shown)
@@ -1398,7 +1399,7 @@ public:
     // Its data (float4s, at most 64 KB; none: none), where its near distance is measured (for 300 ms), and its average
     // time a frame on the GPU (milliseconds), once known.
     virtual std::string world_shader_data(std::string_view /*plugin*/, std::shared_ptr<const std::string>) { return unavailable; }
-    // One of its pictures (slot 0 to 3, its shader's t5 to t8): a picture file's bytes and its name, or none to clear it.
+    // One of its pictures (slot 0 to 3, its shader's t7 to t10): a picture file's bytes and its name, or none to clear it.
     virtual std::string world_shader_image(std::string_view /*plugin*/, int /*slot*/, std::string_view /*name*/, std::shared_ptr<const std::string>) { return unavailable; }
     virtual void world_shader_anchor(std::string_view /*plugin*/, std::optional<Vec3>) {}
     virtual std::optional<double> world_shader_cost(std::string_view /*plugin*/) { return std::nullopt; }

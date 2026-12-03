@@ -43,9 +43,19 @@
 //   t3  the ground heights round the camera (when asked for: reskate_clock.w is 1): heights_layout says how;
 //   t4  the world's stencil, copied with the depth (R8_UINT, as the game left it; 0 where none was read): the game
 //       marks every skater and every board with bit 5 (reskate_stencil_skater), so a shader can leave them out;
-//   t5 to t8  the plugin's pictures (set_image): 8 bits a channel as the file has them (its colours not made linear),
+//   t5  the local skater's body coordinates (when asked for: `body`): where each pixel of them is on their body, in its
+//       rest pose (xyz, metres, the skeleton's own space), and w which part of it, 1 + Engine/Game/Skater/skater_body.h's
+//       Bone (2 the head, 4 and 8 the hands), 0 off the skater.
+//   t6  with the body: the camera's ray through that pixel in the rest pose, for each metre along the view (xyz), and how
+//       far along the view the grown skeleton is there (w). The skeleton is grown over the bones, so it is not on the
+//       cloth: where the cloth itself is at rest is reskate_body.xyz + xyz * (reskate_view.x / depth - w), its depth read from
+//       t1 (as near as the skinning of the nearest bones turns a few centimetres); The skater's skeleton (the x-ray's,
+//       Extension/Skater/xray.h) posed by the skinning and seen by the camera the game drew that very picture with, grown
+//       by body_reach over its surface to take in the clothes, and drawn front-most first: so a mark kept by it stays on
+//       the body as the skater and the camera move, which a place found from the depth and the camera cannot;
+//   t7 to t10  the plugin's pictures (set_image): 8 bits a channel as the file has them (its colours not made linear),
 //       alpha not multiplied in; 0 for a slot with none, and while a picture is still on its way to the GPU;
-//   t9, t10  the game's display mapping, measured (display_mapping_table.h), which the prelude's reskate_shown and
+//   t11, t12  the game's display mapping, measured (display_mapping_table.h), which the prelude's reskate_shown and
 //       reskate_unshown read: the picture the shader draws into is shown through it, so a shader that grades colour as
 //       the screen shows it reads the picture through reskate_shown and writes its result through reskate_unshown;
 //   s0  linear filtering (mips too), clamped; s1 the nearest pixel, clamped.
@@ -63,7 +73,8 @@ inline constexpr unsigned world_budget_frames = 120;
 inline constexpr double world_frame_most_ms = 100.0; // a long frame: left out of the average, and counted
 inline constexpr unsigned world_long_frames = 3;     // long frames in one stretch of world_budget_frames that turn it off
 inline constexpr std::size_t most_data_bytes = screen_shader::world_data_most_bytes; // the plugin's data: 4096 float4s
-inline constexpr std::size_t image_count = screen_shader::world_image_count;           // the plugin's pictures (t5 to t8)
+inline constexpr float body_reach = 0.08f; // metres the skeleton is grown by over its surface for t5 (bone to cloth)
+inline constexpr std::size_t image_count = screen_shader::world_image_count;           // the plugin's pictures (t7 to t10)
 inline constexpr std::size_t most_image_bytes = screen_shader::world_image_most_bytes; // a picture's file
 inline constexpr unsigned most_image_side = screen_shader::world_image_most_side;      // and its width and height
 
@@ -87,6 +98,9 @@ cbuffer ReSkateWorld : register(b0) {
                                  // a second; this frame's own; 1 once measured; the open sky's (taken once, then eased over
                                  // about 30 s, kept while none is in view, taken afresh as the world's depth is made anew),
                                  // 0 until seen
+    float4 reskate_view;         // with the body (t5): the game's own view the skater was drawn with, read from it: its near
+                                 // plane's distance (the depth is near / distance along the view, exactly), its far plane's,
+                                 // its vertical field of view (radians), 1 then; 0 without
     float4 reskate_display;      // 1 while the screen is SDR (0 in HDR: reskate_shown is then what an exported video shows,
                                  // not the screen); 1 once the display mapping's tables are on the GPU (until then
                                  // reskate_shown and reskate_unshown use a curve a channel, close for greys); the picture's
@@ -97,20 +111,24 @@ Texture2D<float> reskate_depth : register(t1);
 StructuredBuffer<float4> reskate_data : register(t2);
 StructuredBuffer<float4> reskate_heights : register(t3);
 Texture2D<uint> reskate_stencil : register(t4);
+Texture2D<float4> reskate_body : register(t5);
+Texture2D<float4> reskate_body_ray : register(t6);
+// reskate_body's w: 1 + the part of the body (Engine/Game/Skater/skater_body.h), 0 off the skater.
+static const float reskate_body_head = 2, reskate_body_left_hand = 4, reskate_body_right_hand = 8;
 // The game's mark in the stencil on every skater and every board: the player's, other players', one dropped on the
 // ground, and those played back in the replay editor.
 static const uint reskate_stencil_skater = 0x20;
-Texture2D<float4> reskate_image0 : register(t5);
-Texture2D<float4> reskate_image1 : register(t6);
-Texture2D<float4> reskate_image2 : register(t7);
-Texture2D<float4> reskate_image3 : register(t8);
-Texture3D<float4> reskate_shown_table : register(t9);
-Texture3D<float4> reskate_unshown_table : register(t10);
+Texture2D<float4> reskate_image0 : register(t7);
+Texture2D<float4> reskate_image1 : register(t8);
+Texture2D<float4> reskate_image2 : register(t9);
+Texture2D<float4> reskate_image3 : register(t10);
+Texture3D<float4> reskate_shown_table : register(t11);
+Texture3D<float4> reskate_unshown_table : register(t12);
 SamplerState reskate_linear : register(s0);
 SamplerState reskate_point : register(s1);
 )hlsl";
 inline constexpr const char* display_functions = R"hlsl(
-// The game's display mapping (t9, t10): what the screen shows of a value of the world's picture (linear light, 1 its
+// The game's display mapping (t11, t12): what the screen shows of a value of the world's picture (linear light, 1 its
 // white), and the picture's value that shows a colour, or the nearest colour it can show. The mapping is not one curve a
 // channel: it lifts a bright, saturated colour's other channels toward white. A curve a channel gives where the tables
 // leave off: past 128 the last of them, under 1/64 a channel's own part going on down as the curve's does.
@@ -230,17 +248,19 @@ inline constexpr std::size_t value_count = screen_shader::value_count;
 
 // Client thread. The plugin's shader, on until clear(owner) (or the plugin goes): `name` its file, `bytes` its content
 // as check_file found it to be `kind`, `values` its numbers, `heights` whether the ground heights are measured for it,
-// `mips` whether the picture's copy (t0) has its mips, `shown` whether that copy is the picture as the screen shows it
-// (its brightness, reskate_light, is then measured in that light too).
+// `body` whether the local skater's body coordinates are drawn for it (t5), `mips` whether the picture's copy (t0) has its
+// mips, `shown` whether that copy is the picture as the screen shows it (its brightness, reskate_light, is then measured in
+// that light too), `frame` whether it is drawn into a replay export's own video frames (with `shown`), `depth` whether it
+// reads the world's depth (with `heights` or `body` it does).
 // Empty, or why it is not drawn (another plugin's is on; it did not compile, the driver refused it, or it took too long
 // on the GPU, which keeps the same file off for the rest of the run).
 std::string set(std::string_view owner, std::string_view name, std::shared_ptr<const std::string> bytes, Kind kind,
-                const std::array<float, value_count>& values, bool heights, bool mips = false, bool shown = false, bool frame = false,
-                bool depth = true) noexcept;
+                const std::array<float, value_count>& values, bool heights, bool body = false, bool mips = false, bool shown = false,
+                bool frame = false, bool depth = true) noexcept;
 void clear(std::string_view owner = {}) noexcept;
 // The owner's data (t2): float4s, at most most_data_bytes; kept until replaced. Empty, or why not.
 std::string set_data(std::string_view owner, std::shared_ptr<const std::string> bytes) noexcept;
-// The owner's picture `slot` (0 to 3: t5 to t8) from a picture file's bytes (a PNG, JPEG or BMP, as Windows reads them),
+// The owner's picture `slot` (0 to 3: t7 to t10) from a picture file's bytes (a PNG, JPEG or BMP, as Windows reads them),
 // at most most_image_side pixels a side; kept until replaced, none without bytes. The same file again is kept as it is.
 // Decoded on a thread of its own, then put on the GPU: the shader reads 0 there until it is. Empty, or why not (a
 // picture that could not be read is said in the log, and refused when it is asked for again).
