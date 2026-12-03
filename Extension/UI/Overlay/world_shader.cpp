@@ -176,9 +176,12 @@ void refuse(Program& program, std::string_view name, std::string why) {
 }
 std::atomic<bool> wanted{};
 std::atomic<bool> body_wanted{}; // the plugin's shader asked for the body's coordinates (t5)
-// A draw inside a game's list not yet submitted after this many frames never will be (the game reset that list): its slot
-// is free again.
-constexpr std::uint64_t inside_abandoned_frames = 16;
+// A draw inside a game's list (draw_inside) holds its slot from being recorded until its list is submitted and the GPU is
+// past it, or until the game resets that list without submitting it (hooked_reset): inside_fence is inside_recorded_mark
+// from its recording, inside_submitted_mark from its batch going to the queue until that batch's fence is known, then that
+// fence. A timeout (16 frames, at first) could let a slot go that a later submission still needed (the review, 2026-12-03).
+constexpr UINT64 inside_recorded_mark = ~UINT64{0}, inside_submitted_mark = ~UINT64{0} - 1;
+std::atomic<unsigned> inside_unsubmitted{}; // slots recorded and not yet submitted: the Reset hook looks only while any are
 std::atomic<bool> allowed{};     // the world has been in play for a moment (allow)
 // The calls followed on the game's lists while a world shader is on (each list's, counted in as it is next reset):
 // what the following costs the game's recording threads, which the GPU's budget does not see. Said with the cost.
@@ -302,7 +305,9 @@ struct Shared {
     std::array<bool, measure_slots> measure_fresh{};
     // A draw inside a game's list: the fence value once its list has run (set when the list is submitted, ~0 before).
     std::array<UINT64, inside_ring> inside_fence{};
-    std::array<std::uint64_t, inside_ring> inside_recorded{}; // the frame each draw inside was recorded in
+    std::array<ID3D12GraphicsCommandList*, inside_ring> inside_list{}; // the game's list each draw inside was recorded into
+    std::array<bool, inside_ring> inside_timer_waiting{};          // its timestamps (after the allocators' and the body pass's)
+    std::array<std::uint64_t, inside_ring> inside_timer_key{};
     std::size_t inside_last_slot{};
     // The picture's brightness (reskate_light): the last measured, and eased over about half a second, and when.
     float light_raw{}, light{};
@@ -410,11 +415,43 @@ Shared& shared() { static auto* value = new Shared; return *value; }
 // the game submits later, so what is replaced while one is waiting to be submitted waits for that (~0) until it has been.
 bool inside_pending(const Shared& s) {
     for (std::size_t k = 0; k < inside_ring; ++k)
-        if (s.inside_fence[k] == ~UINT64{0} && s.frame - s.inside_recorded[k] <= inside_abandoned_frames) return true;
+        if (s.inside_fence[k] == inside_recorded_mark || s.inside_fence[k] == inside_submitted_mark) return true;
     return false;
+}
+void count_unsubmitted(const Shared& s) {
+    unsigned n = 0;
+    for (std::size_t k = 0; k < inside_ring; ++k) n += s.inside_fence[k] == inside_recorded_mark ? 1u : 0u;
+    inside_unsubmitted.store(n, std::memory_order_relaxed);
 }
 void retire(Shared& s, ComPtr<ID3D12Pageable> pageable) {
     if (pageable) s.retiring.push_back({inside_pending(s) ? ~UINT64{0} : s.fence_value, std::move(pageable)});
+}
+// One frame's time on the GPU of the shader `key` (with the body pass's), drawn on our list (record_shader) or inside a
+// game's (draw_inside), against the budget: over world_budget_ms on average over world_budget_frames frames, or
+// world_long_frames frames over world_frame_most_ms in one stretch, and it is refused. Under asked()'s lock.
+void count_gpu_time(Shared& s, Asked& a, std::uint64_t key, double ms) {
+    const auto program = a.programs.find(key);
+    if (program == a.programs.end()) return;
+    s.gpu_ms_total += ms, s.gpu_ms_most = std::max(s.gpu_ms_most, ms), ++s.gpu_samples;
+    if (key != s.budget_key) s.budget_key = key, s.budget_ms = 0, s.budget_frames = 0, s.budget_long = 0;
+    const std::string name = key == a.key ? a.name : std::string("(an earlier one)");
+    if (ms > world_frame_most_ms) {
+        // Not at the first: the time is the GPU's from the list's start to its end, and one frame of it can be long for a
+        // reason that is not the shader's (the game's window left and come back to, another program on the GPU). A long
+        // frame is left out of the average, and counted.
+        if (++s.budget_long >= world_long_frames)
+            refuse(*program->second, name, std::format("{} frames of it in {} took over {:.0f} ms on the GPU (the last {:.1f})", world_long_frames,
+                                                       world_budget_frames, world_frame_most_ms, ms));
+        return;
+    }
+    s.budget_ms += ms;
+    if (++s.budget_frames >= world_budget_frames) {
+        const double average = s.budget_ms / s.budget_frames;
+        s.budget_ms = 0, s.budget_frames = 0, s.budget_long = 0;
+        if (key == a.key) a.cost_ms = average;
+        if (average > world_budget_ms)
+            refuse(*program->second, name, std::format("it took {:.2f} ms a frame on the GPU (at most {:.1f})", average, world_budget_ms));
+    }
 }
 // Once no draw inside is waiting to be submitted, what waited for one waits for the fence's value now (past those lists).
 void settle_retiring(Shared& s) {
@@ -569,7 +606,11 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             const auto found = s.notes.find(static_cast<ID3D12GraphicsCommandList*>(lists[i]));
             if (found == s.notes.end()) continue;
             const auto& n = found->second;
-            if (n.drawn_inside) inside_submitted[n.inside_slot] = any_inside = true;
+            if (n.drawn_inside) {
+                inside_submitted[n.inside_slot] = any_inside = true;
+                // (submitted from now: a Reset of the list after this is not its being thrown away)
+                if (s.inside_fence[n.inside_slot] == inside_recorded_mark) s.inside_fence[n.inside_slot] = inside_submitted_mark;
+            }
             if (n.depth_state_known) {
                 s.depth_state_known = true;
                 s.depth_state = n.depth_state;
@@ -609,17 +650,17 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             }
             s.notes.erase(found);
         }
+        count_unsubmitted(s);
         lock.unlock();
         original(queue, count, lists);
         if (any_inside) {
             // When the GPU is past this batch, the measurements drawn inside its lists can be read.
             std::lock_guard again(s.mutex);
-            if (s.fence) {
-                queue->Signal(s.fence.Get(), ++s.fence_value);
-                for (std::size_t k = 0; k < inside_ring; ++k)
-                    if (inside_submitted[k]) s.inside_fence[k] = s.fence_value;
-                settle_retiring(s);
-            }
+            if (s.fence) queue->Signal(s.fence.Get(), ++s.fence_value);
+            for (std::size_t k = 0; k < inside_ring; ++k)
+                if (inside_submitted[k] && s.inside_fence[k] == inside_submitted_mark) s.inside_fence[k] = s.fence ? s.fence_value : 0;
+            count_unsubmitted(s);
+            settle_retiring(s);
         }
         if (depth_finished) {
             std::lock_guard again(s.mutex);
@@ -968,12 +1009,13 @@ bool build_list(Shared& s) {
     if (!s.timer_heap && s.queue && SUCCEEDED(s.queue->GetTimestampFrequency(&s.timer_frequency)) && s.timer_frequency) {
         D3D12_QUERY_HEAP_DESC queries{};
         queries.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-        queries.Count = static_cast<UINT>(allocator_count * 4); // the shader's two a list, then the body pass's two
+        queries.Count = static_cast<UINT>(allocator_count * 4 + inside_ring * 2); // the shader's two a list, the body pass's two, then
+                                                                                   // each draw inside a game's list's two
         D3D12_HEAP_PROPERTIES readback{};
         readback.Type = D3D12_HEAP_TYPE_READBACK;
         D3D12_RESOURCE_DESC bytes{};
         bytes.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        bytes.Width = allocator_count * 4 * sizeof(std::uint64_t);
+        bytes.Width = (allocator_count * 4 + inside_ring * 2) * sizeof(std::uint64_t);
         bytes.Height = 1, bytes.DepthOrArraySize = 1, bytes.MipLevels = 1, bytes.SampleDesc.Count = 1;
         bytes.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         void* read{};
@@ -1817,32 +1859,8 @@ bool record_shader(Shared& s) {
     // And how long its shader took on the GPU, against the budget.
     if (s.timer_waiting[at] && s.timer_cpu && s.timer_frequency) {
         const auto start = s.timer_cpu[at * 2], end = s.timer_cpu[at * 2 + 1];
-        const auto key = s.timer_key[at];
-        const auto program = a.programs.find(key);
-        if (end > start && program != a.programs.end()) {
-            // With the body pass's last time (its own list, earlier in the frame): its cost is the shader's too.
-            const double ms = static_cast<double>(end - start) * 1000.0 / static_cast<double>(s.timer_frequency) + s.body_ms;
-            s.gpu_ms_total += ms, s.gpu_ms_most = std::max(s.gpu_ms_most, ms), ++s.gpu_samples;
-            if (key != s.budget_key) s.budget_key = key, s.budget_ms = 0, s.budget_frames = 0, s.budget_long = 0;
-            const std::string name = key == a.key ? a.name : std::string("(an earlier one)");
-            if (ms > world_frame_most_ms) {
-                // Not at the first: the time is the GPU's from the list's start to its end, and one frame of it can be
-                // long for a reason that is not the shader's (the game's window left and come back to, another program
-                // on the GPU). A long frame is left out of the average, and counted.
-                if (++s.budget_long >= world_long_frames)
-                    refuse(*program->second, name, std::format("{} frames of it in {} took over {:.0f} ms on the GPU (the last {:.1f})", world_long_frames,
-                                                               world_budget_frames, world_frame_most_ms, ms));
-            } else {
-                s.budget_ms += ms;
-                if (++s.budget_frames >= world_budget_frames) {
-                    const double average = s.budget_ms / s.budget_frames;
-                    s.budget_ms = 0, s.budget_frames = 0, s.budget_long = 0;
-                    if (key == a.key) a.cost_ms = average;
-                    if (average > world_budget_ms)
-                        refuse(*program->second, name, std::format("it took {:.2f} ms a frame on the GPU (at most {:.1f})", average, world_budget_ms));
-                }
-            }
-        }
+        // With the body pass's last time (its own list, earlier in the frame): its cost is the shader's too.
+        if (end > start) count_gpu_time(s, a, s.timer_key[at], static_cast<double>(end - start) * 1000.0 / static_cast<double>(s.timer_frequency) + s.body_ms);
     }
     s.timer_waiting[at] = false;
     // The plugin's shader, ready.
@@ -2075,7 +2093,27 @@ std::atomic<ConstantsFn> original_constants{}, original_compute_constants{};
 std::atomic<AddressFn> original_cbv{}, original_srv{}, original_uav{}, original_compute_cbv{}, original_compute_srv{}, original_compute_uav{};
 std::atomic<TargetsFn> original_targets{};
 
+// A game's list reset that holds a draw inside not yet submitted: the game threw it away, and the draw never runs. Its slot is
+// free, and what waited for it to be submitted goes by the fence (draw_inside, inside_fence). Not our own list: it is reset
+// under the lock.
+void inside_list_reset(ID3D12GraphicsCommandList* list) {
+    auto& s = shared();
+    std::lock_guard lock(s.mutex);
+    bool freed = false;
+    for (std::size_t k = 0; k < inside_ring; ++k) {
+        if (s.inside_fence[k] != inside_recorded_mark || s.inside_list[k] != list) continue;
+        s.inside_fence[k] = 0;
+        s.inside_list[k] = nullptr;
+        s.measure_waiting[s.allocators.size() + k] = false; // (it never ran: nothing measured, nothing timed)
+        s.inside_timer_waiting[k] = false;
+        freed = true;
+    }
+    if (!freed) return;
+    count_unsubmitted(s);
+    settle_retiring(s);
+}
 HRESULT STDMETHODCALLTYPE hooked_reset(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator* allocator, ID3D12PipelineState* pipeline) {
+    if (inside_unsubmitted.load(std::memory_order_relaxed) > 0 && list != our_list.load(std::memory_order_relaxed)) inside_list_reset(list);
     const HRESULT result = original_reset.load()(list, allocator, pipeline);
     if (following()) {
         auto& st = state_of(list);
@@ -2276,17 +2314,19 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
     const std::size_t slot = s.inside_next;
     {
         const UINT64 slot_fence = s.inside_fence[slot];
-        const bool abandoned = slot_fence == ~UINT64{0} && s.frame - s.inside_recorded[slot] > inside_abandoned_frames;
-        const bool free = slot_fence == 0 || abandoned || (slot_fence != ~UINT64{0} && s.fence && s.fence->GetCompletedValue() >= slot_fence);
+        const bool free = slot_fence == 0 || (slot_fence < inside_submitted_mark && s.fence && s.fence->GetCompletedValue() >= slot_fence);
         if (!free) {
             s.why = "the draws inside the game's lists are all still in use";
             return false;
         }
-        if (abandoned) {
-            s.inside_fence[slot] = 0;
-            s.measure_waiting[s.allocators.size() + slot] = false; // (its list never ran: nothing measured)
-        }
     }
+    // Its last draw's time on the GPU (its list has run): the shader's, with the body pass's, against the budget.
+    if (s.inside_timer_waiting[slot] && s.timer_cpu && s.timer_frequency && s.inside_fence[slot] != 0) {
+        const std::size_t base = allocator_count * 4 + slot * 2;
+        const auto start = s.timer_cpu[base], end = s.timer_cpu[base + 1];
+        if (end > start) count_gpu_time(s, a, s.inside_timer_key[slot], static_cast<double>(end - start) * 1000.0 / static_cast<double>(s.timer_frequency) + s.body_ms);
+    }
+    s.inside_timer_waiting[slot] = false;
     s.inside_next = (slot + 1) % inside_ring;
     // This slot's last measurements, once the game's list they were in has run (its fence); until then none taken here.
     // Only the picture's brightness: the near distance is not taken from a draw inside a game's list, whose depth copy can
@@ -2294,15 +2334,10 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
     // skater went, 2026-11-16). Drawn inside on every frame, the light was never measured at all.
     const std::size_t measured_at = s.allocators.size() + slot;
     bool measure_here = s.measure && s.measure_pipeline && s.measure_cpu && s.fence;
+    // (The slot is free by now: its list has run, past its fence, or was thrown away, which left nothing waiting.)
     if (s.measure_waiting[measured_at]) {
-        if (s.inside_fence[slot] != ~UINT64{0} && s.fence && s.fence->GetCompletedValue() >= s.inside_fence[slot]) {
-            const std::uint8_t* const rows = s.measure_cpu + measured_at * measure_slice;
-            take_light(s, rows);
-            s.measure_waiting[measured_at] = false;
-        } else {
-            measure_here = false;
-            if (s.inside_fence[slot] == ~UINT64{0}) s.measure_waiting[measured_at] = false; // its list was never submitted
-        }
+        if (s.inside_fence[slot] != 0) take_light(s, s.measure_cpu + measured_at * measure_slice);
+        s.measure_waiting[measured_at] = false;
     }
     const auto camera = picture_camera(s, *projector);
     const bool have_last = s.last_drawn_frame + 1 == s.frame;
@@ -2374,16 +2409,28 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
     list->RSSetScissorRects(1, &scissor);
     list->OMSetRenderTargets(1, &target, FALSE, nullptr);
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    // Timed on the game's list itself, as record_shader's draw is on ours: its slot's two timestamps, read back once the list
+    // has run (above), against the budget with the body pass's (the review, 2026-12-03).
+    const UINT timed = static_cast<UINT>(allocator_count * 4 + slot * 2);
+    if (s.timer_heap) list->EndQuery(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, timed);
     list->DrawInstanced(3, 1, 0, 0);
+    if (s.timer_heap) {
+        list->EndQuery(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, timed + 1);
+        list->ResolveQueryData(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, timed, 2, s.timer_readback.Get(), UINT64{timed} * sizeof(std::uint64_t));
+        s.inside_timer_waiting[slot] = true;
+        s.inside_timer_key[slot] = a.key;
+    }
     if (measure_here) {
         record_measure(s, list, measured_at, move);
         s.measure_waiting[measured_at] = true;
         s.measure_anchored[measured_at] = false; // (its near distance's points are not read)
         s.measure_fresh[measured_at] = false;
     }
-    // In use from now until its list is submitted and the GPU is past it (its fence, set as the batch goes).
-    s.inside_fence[slot] = ~UINT64{0};
-    s.inside_recorded[slot] = s.frame;
+    // In use from now until its list is submitted and the GPU is past it (its fence, set as the batch goes), or the game
+    // throws the list away (hooked_reset).
+    s.inside_fence[slot] = inside_recorded_mark;
+    s.inside_list[slot] = list;
+    count_unsubmitted(s);
     s.inside_last_slot = slot;
     move(picture, D3D12_RESOURCE_STATE_RENDER_TARGET, before);
     move(s.picture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -2989,7 +3036,10 @@ void release() noexcept {
         s.timer_waiting = {};
         s.body_timer_waiting = {};
         s.body_ms = 0;
-        s.inside_recorded = {};
+        s.inside_list = {};
+        s.inside_timer_waiting = {};
+        s.inside_timer_key = {};
+        inside_unsubmitted.store(0);
         s.relearning = false;
         s.cameras_known = 0;
         s.nears.clear();
