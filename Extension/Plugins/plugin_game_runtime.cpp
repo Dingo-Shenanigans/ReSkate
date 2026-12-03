@@ -1536,15 +1536,20 @@ public:
         }
         const auto now = GetTickCount64();
         if (!presents_input_scene(plugin, now)) return "only while the plugin's camera or full-screen scene is shown";
-        if (capturer_ != plugin && capturing()) return "another plugin owns the gameplay input";
+        if (capturer_ != plugin && capture_held(now)) return "another plugin owns the gameplay input";
         capturer_ = plugin;
         capture_until_ = now + 250;
         return {};
     }
+    // Who holds the gameplay input, also while an open game menu has it back for now: another plugin
+    // cannot take it over in the menu.
+    bool capture_held(std::uint64_t now) const noexcept {
+        return !capturer_.empty() && now < capture_until_ && presents_input_scene(capturer_, now);
+    }
+    // Whether the gameplay input is kept from the game: not while a game menu is known to be open.
     bool capturing() const noexcept {
         const auto now = GetTickCount64();
-        return !native_menu_observation::known_open(now) && !capturer_.empty() && now < capture_until_ &&
-            presents_input_scene(capturer_, now);
+        return !native_menu_observation::known_open(now) && capture_held(now);
     }
     // ---- skater.animation ---------------------------------------------------------------------------
     // The game's own clips, read in the background from the first ask.
