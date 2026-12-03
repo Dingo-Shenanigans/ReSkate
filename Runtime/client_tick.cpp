@@ -1495,7 +1495,7 @@ void update_model(std::uintptr_t client, TickState& frame) {
                 (sublevel_active && client_sublevel_present));
             const bool settled = r.transition_seen && (state == 13 || state == 21) && content_confirmed;
             const bool timed_out = now - r.request_started >= 90000 && (state == 13 || state == 21) && local;
-            const bool cancelled = state == 2 || state == 24 || state == 25;
+            const bool cancelled = state == 2 || state == 24 || state == 25 || dingosdk::texture_handle_limit::giving_up_load();
             if (settled || timed_out || cancelled) {
                 const bool destination_matched = settled && equals(description.level, r.last_request) &&
                     (r.last_lm_level.empty() || equals(description.lm_level, r.last_lm_level));
@@ -1688,7 +1688,7 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
             if (const auto need = dingosdk::multiplayer::take_map_need()) dingosdk::map_download::offer(*need);
             dingosdk::map_download::tick();
             dingosdk::map_icons::tick();
-    dingosdk::texture_handle_limit::tick();
+    dingosdk::texture_handle_limit::tick(client);
     dingosdk::report_native_render_resources();
     // (Whether a menu of the game's is up, the music screen among them: a playlist changed then
     // is the player's own choice, and one changed in play is a speaker's music being grabbed.)

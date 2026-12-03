@@ -479,10 +479,11 @@ void set_menu_map_install_times(const std::vector<MenuMapInstalled>& times) noex
 // holds the game's input while it is up: whether it is, moving the pick, voting for the pick
 // (the popup then closes), and closing it without a vote. Any thread.
 // A message the player has to see and say OK to, in the middle of the screen (message_card.cpp):
-// that they were kicked or banned from a server, and why. One at a time: a new one takes the
-// place of one still up. For the runtime, which reads the controller and holds the game's input
-// while it is up, as for the vote below: whether it is, and closing it. Any thread.
-void show_message(std::string title, std::string text) noexcept;
+// that they were kicked or banned from a server, and why. `label` says what it is about, above the
+// title. One at a time: a new one takes the place of one still up. For the runtime, which reads the
+// controller and holds the game's input while it is up, as for the vote below: whether it is, and
+// closing it. Any thread.
+void show_message(std::string title, std::string text, std::string label = "MULTIPLAYER") noexcept;
 bool message_asking() noexcept;
 void message_dismiss() noexcept;
 // A question with two answers, in the message's look (message_card.cpp), held and answered by the

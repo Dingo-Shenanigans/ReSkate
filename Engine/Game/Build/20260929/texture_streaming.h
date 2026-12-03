@@ -65,8 +65,24 @@ inline constexpr std::uint32_t stock_count = 0x5000;
 inline constexpr std::uint32_t raised_count = 0xfffc;
 inline constexpr std::uint32_t slot_size = 0x58;
 inline constexpr std::uint32_t taken_from_bottom = 0x1e0498, taken_from_top = 0x1e049c;
+// How many batches of textures the manager has taken and not finished: FUN_143e72660 counts one in
+// (lock inc at 0x3e72a9a) as it registers it; the lock dec at 0x3e6ec63 and the four after it count
+// it out.
+inline constexpr std::uint32_t batches_in_flight = 0x220;
 // Where the next search for a free slot from the bottom starts (the allocators below).
 inline constexpr std::uint32_t bottom_hint = 0x1e04a0;
+// The lock (a CRITICAL_SECTION) the manager holds while it hands out slots (FUN_143e72660) and takes
+// them back (FUN_143e76f40, which clears a slot's texture at +0x10 and lowers the hint). A slot taken
+// back below the bottom's count stays a gap the search reuses; the count itself never comes down.
+inline constexpr std::uint32_t slots_lock = 0x380;
+// A slot: its own spin lock in its first byte, its texture at +0x10, and in its flags at +0xf
+// `slot_pending` while its handle is in the manager's set of handles to look at (+0x244530, a sorted
+// u16 list: FUN_143e72660 adds a slot it hands out, 0x3e73383; FUN_143e6d890 goes through the set
+// under the lock, reading each slot's texture with no check, then empties it, 0x3e6db2d). Taking a slot
+// back (FUN_143e76f40) leaves the flag and the set as they are: a slot emptied while still in the set
+// crashes that pass unless the slot is handed out again first (Skate.exe+0x3e677a2, 2026-12-02).
+inline constexpr std::uint32_t slot_texture = 0x10, slot_flags = 0xf;
+inline constexpr std::uint8_t slot_pending = 0x2;
 
 inline constexpr std::uint32_t stock_size = 0x24e780;
 inline constexpr std::uint32_t stock_slots = 0x28498, stock_floats = 0x1e0500;
@@ -172,16 +188,68 @@ inline constexpr Wide wide_sites[]{
 
 // When the slots from the bottom and the top meet, FUN_143e72660 writes its message and takes a
 // slot past the table (above). Instead its per-texture loop goes on to the next texture
-// (`next_texture`, where the game itself goes for a texture it is done with, from 0x3e72f64):
-// the texture keeps "no handle", as every texture has before it is given one, and is drawn with
-// the mips its bundle holds. Nothing jumps into the two instructions the jump covers. Seen in game
-// (2026-11-19, the table full during the first map load): no freeze, the game stays responsive and
-// closes cleanly, but that load waits on the textures left without a slot and does not finish.
-//   xor r9d, r9d / lea rdx, [rbp + 0x110]   (the message's start)  ->  jmp next_texture
-inline constexpr std::uint32_t full_check = 0x3e72c3c;
-inline constexpr std::array<std::uint8_t, 10> full_check_bytes{0x45, 0x33, 0xc9, 0x48, 0x8d, 0x95, 0x10, 0x01, 0x00, 0x00};
+// (`next_texture`, where the game itself goes for a texture it is done with, from 0x3e72f64): the
+// texture keeps "no handle", as every texture has before it is given one. The check is the one at
+// `full_check`, for both ends (r14 = &taken_from_bottom, rbx = &taken_from_top, r8b = which end the
+// texture wants: 1 the bottom, streamed; 0 the top, on demand), and a stub makes it with a number of
+// slots held back: the table counts as full that many slots early. A slot freed below the count is
+// looked for first (from `bottom_hint` up to the count, 0x3e72bf0), so the check is only reached when
+// none is free and the count would grow.
+//   mov eax, [rbx] / cmp [r14], eax / jb slot_taken  ->  jmp stub
+// Only the jae at 0x3e72be9 jumps to these bytes, and to their start.
+//
+// What a texture left without a slot does, seen in game (2026-12-02): it never gets a GPU texture (the
+// slot is what holds one), so it can neither load nor be drawn.
+// - The table full during the first map load (the splash screen's level at boot): the load never
+//   finishes. Not because of the texture batches: a skipped texture is never counted into its batch
+//   (the counts at +0x20/+0x24 of the batch are only made for textures given a slot), every batch
+//   completes and `batches_in_flight` is 0. What waits is a texture request list beside the manager
+//   (FUN_1443101a0, from 0x4310000): it asks the manager for each texture's mips (FUN_143e6e810) and
+//   how they are coming (FUN_143e6c630), and a texture with no handle answers "not the manager's
+//   yet" (4, 3) for good, so the UI's bundle load never ends and the loading screen never lets the
+//   client past Starting level load. Answering those as finished lets the load end, and the game
+//   then crashes on the first such texture it draws (Skate.exe+0x3f09966, reading +0x29 of a null).
+// - The table full during a later map load: the load finishes and the game crashes in the graphics
+//   driver (a null read) as the level is first drawn, 0.4 s after it went active.
+// So a load that loses a texture is given up before its level is drawn, and the client goes back to
+// the menu (Extension/World/texture_handle_limit.cpp). The world the client leaves keeps that map,
+// and with it its slots, until a new world starts; Starting server starts it only once the loading
+// screen it chose has loaded, which needs slots too. The slots held back are what it gets.
+inline constexpr std::uint32_t full_check = 0x3e72c31;
+inline constexpr std::array<std::uint8_t, 11> full_check_bytes{0x8b, 0x03, 0x41, 0x39, 0x06, 0x0f, 0x82, 0xc3, 0x00, 0x00, 0x00};
+inline constexpr std::uint32_t slot_taken = 0x3e72cff; // test r8b, r8b / je (which end)
+inline constexpr std::array<std::uint8_t, 5> slot_taken_bytes{0x45, 0x84, 0xc0, 0x74, 0x0c};
 inline constexpr std::uint32_t next_texture = 0x3e73507; // mov esi, [rsp + 0x48] (the loop's index)
 inline constexpr std::array<std::uint8_t, 4> next_texture_bytes{0x8b, 0x74, 0x24, 0x48};
+
+// The texture request list that waits for good on a texture with no handle (above): it asks the
+// manager for a texture's mips (`request`, FUN_143e6e810) and how they are coming (`status`,
+// FUN_143e6c630), keeping the texture until the answer is final. A texture with no handle answers
+// `request` 4 and `status` 3, "not the manager's yet", which one still on its way to a slot gives too,
+// so the list keeps it and asks again. While a given-up load is left, a stub at each answer gives the
+// one the game gives for a texture with nothing more to stream instead: `request` 0 (asked), then
+// `status` 2 (nothing more will come), so the list lets the texture go and what waited on the list can
+// end; the client is leaving, so nothing draws those textures. At any other time the answers are the
+// game's own.
+//   request_no_handle: mov eax, 4  ->  jmp stub   (FUN_143e6e810)
+//   status_no_handle:  mov eax, 3  ->  jmp stub   (FUN_143e6c630)
+// Each function up to and including that instruction, and the instruction after it, which the stub
+// goes back to. Nothing else jumps into either, and nothing else calls them but the list
+// (0x4310288, 0x431f288; 0x4310458).
+inline constexpr std::uint32_t request = 0x3e6e810, request_no_handle = 0x3e6e83f, request_back = 0x3e6e844;
+inline constexpr std::array<std::uint8_t, 0x34> request_prefix{
+    0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xec,0x20,0x48,
+    0x8b,0x02,0x48,0x8b,0xd9,0x48,0x8b,0xca,0x41,0x0f,0xb6,0xf0,0x48,0x8b,0xfa,0xff,
+    0x90,0xd0,0x00,0x00,0x00,0xb9,0xff,0xff,0x00,0x00,0x66,0x3b,0xc1,0x75,0x15,0xb8,
+    0x04,0x00,0x00,0x00};
+inline constexpr std::uint32_t status = 0x3e6c630, status_no_handle = 0x3e6c65f, status_back = 0x3e6c664;
+inline constexpr std::array<std::uint8_t, 0x34> status_prefix{
+    0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xec,0x20,0x48,
+    0x8b,0x02,0x48,0x8b,0xf1,0x48,0x8b,0xca,0x41,0x0f,0xb6,0xd8,0x48,0x8b,0xfa,0xff,
+    0x90,0xd0,0x00,0x00,0x00,0xb9,0xff,0xff,0x00,0x00,0x66,0x3b,0xc1,0x75,0x15,0xb8,
+    0x03,0x00,0x00,0x00};
+inline constexpr std::array<std::uint8_t, 5> no_handle_back_bytes{0x48, 0x8b, 0x5c, 0x24, 0x30}; // mov rbx, [rsp + 0x30]
+inline constexpr std::uint8_t request_asked = 0, status_nothing_more = 2;
 
 // FUN_143e68ca0 makes a texture at run time (through the renderer's slot 0xe0) and gives it a slot
 // from the bottom without looking at the top at all: when the two meet it hands out a slot an
