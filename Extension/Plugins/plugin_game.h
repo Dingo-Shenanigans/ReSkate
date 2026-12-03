@@ -912,9 +912,12 @@ public:
     };
     virtual std::vector<ReplayKey> replay_keys() { return {}; }
     // A copy of every camera keyframe, kept by ReSkate for the plugin (it gets only the copy's number; 0: none), and that
-    // copy put back (`put`: how many; else why none could be).
+    // copy put back (`put`: how many; else why not, and `unfinished` when part of it went back and calling again with the
+    // copy finishes it).
     virtual std::uint64_t replay_copy_keys(std::string_view /*plugin*/) { return 0; }
-    virtual std::string replay_put_keys(std::string_view /*plugin*/, std::uint64_t /*copy*/, std::size_t& /*put*/) { return unavailable; }
+    virtual std::string replay_put_keys(std::string_view /*plugin*/, std::uint64_t /*copy*/, std::size_t& /*put*/, bool& /*unfinished*/) {
+        return unavailable;
+    }
     struct ReplaySkater {
         Vec3 body{}, upper{}, board{};
     };

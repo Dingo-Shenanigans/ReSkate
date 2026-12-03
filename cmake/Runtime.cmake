@@ -188,6 +188,7 @@ add_library(dingosdk_runtime SHARED
     Extension/ReplayKeyframes/replay_clock.cpp
     Extension/ReplayKeyframes/replay_curve.cpp
     Extension/ReplayKeyframes/replay_editor.cpp
+    Extension/ReplayKeyframes/replay_restore.cpp
     Extension/ReplayKeyframes/replay_keyframes.cpp
     Extension/ReplayKeyframes/replay_keyframes_commands.cpp
     Extension/ReplayKeyframes/replay_settings.cpp

@@ -1686,8 +1686,14 @@ struct FakeGame final : Game {
         calls.push_back(std::format("replay copy {}", plugin));
         return replay_now ? 7 : 0;
     }
-    std::string replay_put_keys(std::string_view plugin, std::uint64_t copy, std::size_t& put) override {
+    std::string replay_put_keys(std::string_view plugin, std::uint64_t copy, std::size_t& put, bool& unfinished) override {
         calls.push_back(std::format("replay put {} {}", plugin, copy));
+        if (copy == 9) {
+            // A copy that went back in part: calling again with it finishes it.
+            put = 1;
+            unfinished = true;
+            return "1 of its 2 key(s) could not be written (1 went back; calling put_keys again with this copy finishes it)";
+        }
         if (copy != 7) return "no such copy of this plugin's";
         put = 2;
         return {};
@@ -2218,6 +2224,10 @@ void effects_require_resident_roots() {
     try { (void)parse_manifest(manifest(R"("world.physics.reuse")")); }
     catch (const std::exception&) { denied = true; }
     check(denied, "Body reuse does not come without the world physics permission");
+    denied = false;
+    try { (void)parse_manifest(manifest(R"("replay.write")")); }
+    catch (const std::exception&) { denied = true; }
+    check(denied, "Putting keyframes back does not come without the replay permission");
 }
 
 void expired_effects_return_their_quota() {
@@ -2628,6 +2638,14 @@ void plugin_approval_follows_the_plugins_own_files() {
     check(write_prompt.find("controller input while you play") != std::string::npos &&
           write_prompt.find("bind keys") == std::string::npos,
           "Write-only input permission does not claim controller-reading or bind access");
+    const auto replay_prompt = approval_prompt(permission_groups(parse_manifest(manifest(R"("replay")"))));
+    const auto restore_groups = permission_groups(parse_manifest(manifest(R"("replay", "replay.write")")));
+    const auto restore_prompt = approval_prompt(restore_groups);
+    check(replay_prompt.find("Read the replay editor") != std::string::npos && replay_prompt.find("restore") == std::string::npos,
+          "Reading the replay editor does not claim to change its keyframes");
+    check(restore_prompt.find("Read the replay editor and restore keyframes") != std::string::npos && restore_groups.size() == 1 &&
+              restore_groups.front().risk == Risk::amber,
+          "Putting camera keyframes back is asked for on the card, and not lightly");
     const auto none = permission_groups(parse_manifest(manifest()));
     check(none.size() == 1 && none.front().category == "BASIC" && none.front().risk == Risk::grey &&
               none.front().phrases.front().starts_with("No special permissions"),
@@ -2664,6 +2682,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         if (name == "events.physics.geometry") requested = R"("events.physics", "events.physics.geometry")";
         if (name == "world.physics.reuse") requested = R"("world.physics", "world.physics.reuse")";
         if (name == "effects.game") requested = R"("effects", "effects.game")";
+        if (name == "replay.write") requested = R"("replay", "replay.write")";
         const auto requested_prompt = approval_prompt(permission_groups(parse_manifest(manifest(requested))));
         check(requested_prompt.find("\n- ") != std::string::npos && requested_prompt.find("No special permissions") == std::string::npos,
               "A request for " + std::string(name) + " has a capability summary");
@@ -7771,7 +7790,8 @@ void plugins_offset_the_camera() {
 }
 
 // reskate.replay: the replay editor's time, timeline and chunks, its camera keys (read, copied by number and put back), and
-// the replay's skater; nil and empty outside the editor; refused without "replay".
+// the replay's skater; nil and empty outside the editor; refused without "replay"; put_keys refused without "replay.write"
+// as well, and a copy that went back in part says so, and that calling again finishes it.
 void plugins_read_the_replay_editor() {
     TestEnvironment environment;
     auto& game = environment.fake;
@@ -7783,7 +7803,7 @@ void plugins_read_the_replay_editor() {
     state.exporting = true, state.frame = 30, state.fps = 60;
     game.replay_now = state;
     Host host(environment, Side::client);
-    host.apply({package("cam", {{manifest_file, manifest(R"("replay")")}, {"plugin/main.lua", R"(
+    host.apply({package("cam", {{manifest_file, manifest(R"("replay", "replay.write")")}, {"plugin/main.lua", R"(
         local s = reskate.replay.state()
         assert(s and s.time == 12.5 and s.playhead == 10 and s.from == 2 and s.to == 40, "its times")
         assert(s.exporting and s.frame == 30 and s.fps == 60 and not s.ui_hidden and not s.keys_playing, "the export")
@@ -7797,11 +7817,17 @@ void plugins_read_the_replay_editor() {
         assert(reskate.replay.put_keys(copy) == 2, "put back")
         local none, why = reskate.replay.put_keys(8)
         assert(none == nil and why, "another's copy is not put back")
+        assert(select("#", reskate.replay.put_keys(8)) == 2, "a refusal is nil and why")
+        local part, said, unfinished = reskate.replay.put_keys(9)
+        assert(part == nil and string.find(said, "calling put_keys again", 1, true) and unfinished == true, "a copy that went back in part")
         assert(not pcall(reskate.replay.put_keys, 0), "a copy's number is 1 on")
         assert(not pcall(reskate.replay.put_keys, 1.5), "and whole")
         local skater = reskate.replay.skater()
         assert(skater and skater.body.y == 2 and skater.board.y == 0.5, "the skater")
         reskate.log("replayed")
+    )"}}), package("reader", {{manifest_file, manifest(R"("replay")")}, {"plugin/main.lua", R"(
+        assert(reskate.replay.copy_keys() == 7, "a copy needs only replay")
+        reskate.log("put " .. tostring(pcall(reskate.replay.put_keys, 7)))
     )"}}), package("nosy", {{manifest_file, manifest()}, {"plugin/main.lua", R"(
         reskate.log("replay " .. tostring(pcall(reskate.replay.state)) .. " " .. tostring(pcall(reskate.replay.keys)) .. " " ..
             tostring(pcall(reskate.replay.copy_keys)) .. " " .. tostring(pcall(reskate.replay.put_keys, 7)) .. " " .. tostring(pcall(reskate.replay.skater)))
@@ -7811,6 +7837,9 @@ void plugins_read_the_replay_editor() {
     check(game.called("replay copy cam") && game.called("replay put cam 7") && game.called("replay put cam 8"), "Copies are the plugin's own");
     check(environment.logged("[nosy] replay false false false false false") && !game.called("replay copy nosy") && !game.called("replay put nosy"),
           "reskate.replay needs the replay permission\n" + environment.all());
+    check(environment.logged("[reader] put false") && game.called("replay copy reader") && !game.called("replay put reader"),
+          "Putting keys back needs replay.write: replay alone reads and copies\n" + environment.all());
+    check(game.called("replay put cam 9"), "The call with a copy that went back in part reached the game");
     // Outside the editor: nil and empty.
     game.replay_now.reset();
     host.apply({package("later", {{manifest_file, manifest(R"("replay")")}, {"plugin/main.lua", R"(

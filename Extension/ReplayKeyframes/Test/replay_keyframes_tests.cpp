@@ -4,8 +4,13 @@
 // (The game's spline is copied here term for term, so these run without it.)
 #include "Extension/ReplayKeyframes/replay_clock.h"
 #include "Extension/ReplayKeyframes/replay_curve.h"
+#include "Extension/ReplayKeyframes/replay_restore.h"
 #include "Extension/ReplayKeyframes/replay_settings.h"
+#include <algorithm>
 #include <cmath>
+#include <map>
+#include <set>
+#include <string>
 #include <cstring>
 #include <initializer_list>
 #include <iostream>
@@ -252,6 +257,78 @@ void the_clock_follows_the_replays_chunks() {
     check(next_streak(3, 5.0, 4.0) == 0 && next_streak(3, 1.0, 2.0) == 0, "a jump back, or of over half a second, starts again");
 }
 
+// Keyframes put back (replay_restore.h): only into sessions with no keys; a key that could not be written, or a session
+// that could not be rebuilt, is said, and calling again with the copy finishes it (each of the session's keys written
+// again, none made twice, the finished sessions left alone); a session the copy began that the player has keyed since is
+// left as it is; keys off the footage are not put.
+void a_restore_is_finished_by_calling_again() {
+    // The copy: three keys in session 1, one in session 2, and one in session 3 past the footage (100 s).
+    const std::vector<RestoreKey> copy{{1, 1.0}, {1, 2.0}, {1, 3.0}, {2, 5.0}, {3, 200.0}};
+    struct Fake {
+        std::map<int, std::vector<double>> keys; // each session's keys' times
+        std::set<std::size_t> failing;           // the copy's keys whose write fails
+        std::set<int> unbuilt;                   // the sessions whose rebuild fails
+        std::vector<int> rebuilt;
+        unsigned made{}; // keys made by the add
+    } fake;
+    fake.keys[4] = {9.0}; // the player's own
+    RestoreGame game;
+    game.placeable = [](double time) { return time >= 0 && time <= 100; };
+    game.put = [&](std::size_t i) {
+        // As the game's add: a key made where its session has none at its time (one whose write then fails is there too).
+        auto& session_keys = fake.keys[copy[i].session];
+        if (std::none_of(session_keys.begin(), session_keys.end(), [&](double t) { return std::abs(t - copy[i].time) < same_key_time; })) {
+            session_keys.push_back(copy[i].time);
+            ++fake.made;
+        }
+        return !fake.failing.contains(i);
+    };
+    game.rebuild = [&](int session) {
+        fake.rebuilt.push_back(session);
+        return !fake.unbuilt.contains(session);
+    };
+    std::set<int> begun;
+    const auto put_back = [&] { return restore(copy, std::map<int, std::vector<double>>(fake.keys), begun, game); };
+
+    // The second key cannot be written: the others go back, and it is said.
+    fake.failing = {1};
+    auto r = put_back();
+    check(r.put == 3 && r.unfinished && r.why.find("1 of its 4 key(s) could not be written") != std::string::npos, "A key not written is said");
+    check(begun == std::set<int>{1} && fake.rebuilt == std::vector<int>{1, 2}, "its session is left begun, and each one written into is rebuilt");
+    check(!fake.keys.contains(3) && fake.keys[4] == std::vector<double>{9.0}, "Nothing off the footage, nothing into the player's session");
+    // Called again: the begun session (each of its keys the copy's) is finished; the finished one is not touched.
+    fake.failing.clear();
+    fake.rebuilt.clear();
+    r = put_back();
+    check(r.put == 3 && r.why.empty() && !r.unfinished && begun.empty(), "Calling again finishes it");
+    check(fake.made == 4 && fake.keys[1].size() == 3 && fake.rebuilt == std::vector<int>{1}, "with no key made twice, and only that session rebuilt");
+    r = put_back();
+    check(r.put == 0 && !r.unfinished && r.why == "none of its keys are on footage the replay still has, in sessions with no keys",
+          "A copy put back goes in no more");
+
+    // A session that cannot be rebuilt: said, and finished the same way.
+    fake.keys = {};
+    fake.unbuilt = {2};
+    r = put_back();
+    check(r.put == 4 && r.unfinished && r.why.find("1 session(s) could not be rebuilt") != std::string::npos && begun == std::set<int>{2},
+          "A session not rebuilt is said, and left begun");
+    fake.unbuilt.clear();
+    r = put_back();
+    check(r.put == 1 && !r.unfinished && r.why.empty() && begun.empty(), "and calling again rebuilds it");
+
+    // A session the copy began that the player has keyed since: left as it is, and said.
+    fake.keys = {};
+    fake.failing = {0};
+    r = put_back();
+    check(r.unfinished && begun == std::set<int>{1}, "(begun again)");
+    fake.failing.clear();
+    fake.keys[1].push_back(2.5);
+    const auto before = fake.keys[1];
+    r = put_back();
+    check(r.put == 0 && !r.unfinished && r.why == "the sessions it began putting back have keys of their own now" && fake.keys[1] == before,
+          "A session the player has keyed since is left as it is");
+}
+
 int main() {
     try {
         blends_run_from_the_games_tangent_to_the_smooth_one();
@@ -260,6 +337,7 @@ int main() {
         a_framing_segment_plays_as_meant();
         settings_are_kept_as_left();
         the_clock_follows_the_replays_chunks();
+        a_restore_is_finished_by_calling_again();
         std::cout << "replay keyframes tests passed\n";
         return 0;
     } catch (const std::exception& error) {

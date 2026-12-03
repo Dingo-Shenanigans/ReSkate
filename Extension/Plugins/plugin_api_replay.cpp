@@ -4,7 +4,7 @@
 // reskate.replay (permission "replay"): the replay editor as a camera tool sees it. Its time (the moment the picture
 // shows, on the replay's clock: the playhead, and while a video is exported the frame being filmed, slow motion and all),
 // its timeline and trim, the camera's keyframes (read, and copied to be put back on a later visit), and where the replay
-// has the skater. Read only, but for put_keys, which makes keys through the game's own add into sessions with none.
+// has the skater. Read only, but for put_keys, which makes keys through the game's own add and needs "replay.write" too.
 namespace dingosdk::plugins {
 namespace {
 void push_number(lua_State* L, const char* name, double value) {
@@ -91,16 +91,25 @@ int replay_copy_keys(lua_State* L) {
     lua_pushnumber(L, static_cast<double>(copy));
     return 1;
 }
-// replay.put_keys(copy): that copy put back, as the editor had it: each key made by the game's own add, then given its kept
-// value, only into sessions with no keys of their own and only those on footage the replay still has, within what the
-// editor shows. How many went back, or nil and why none could.
+// replay.put_keys(copy) (permission "replay.write"): that copy put back, as the editor had it: each key made by the game's
+// own add, then given its kept value and read back, only into sessions with no keys of their own and only those on footage
+// the replay still has, within what the editor shows; each session written into rebuilt. How many went back; or nil and
+// why not, and true when part of it went back: calling again with the same copy finishes that (Extension/ReplayKeyframes/
+// replay_restore.h).
 int replay_put_keys(lua_State* L) {
-    auto& plugin = permitted(L, "replay", "reskate.replay.put_keys");
+    auto& plugin = permitted(L, "replay.write", "reskate.replay.put_keys");
     const double wanted = luaL_checknumber(L, 1);
     if (!(wanted >= 1 && wanted < 9007199254740992.0) || wanted != static_cast<double>(static_cast<std::uint64_t>(wanted)))
         luaL_argerror(L, 1, "a copy's number, as replay.copy_keys gave it");
     std::size_t put{};
-    if (const auto why = game_of(plugin).replay_put_keys(plugin.id(), static_cast<std::uint64_t>(wanted), put); !why.empty()) return failed(L, why);
+    bool unfinished{};
+    if (const auto why = game_of(plugin).replay_put_keys(plugin.id(), static_cast<std::uint64_t>(wanted), put, unfinished); !why.empty()) {
+        if (!unfinished) return failed(L, why);
+        lua_pushnil(L);
+        lua_pushlstring(L, why.data(), why.size());
+        lua_pushboolean(L, 1);
+        return 3;
+    }
     lua_pushnumber(L, static_cast<double>(put));
     return 1;
 }

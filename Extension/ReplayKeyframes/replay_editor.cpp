@@ -1,5 +1,6 @@
 #include "replay_editor.h"
 #include "replay_keyframes.h"
+#include "replay_restore.h"
 #include "Engine/Core/Hooks/hooks.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/memory.h"
@@ -106,6 +107,7 @@ struct Reader {
             std::array<std::uint8_t, kf::value_bytes> value{};
         };
         std::vector<Kept> keys;
+        std::set<int> begun; // the sessions a put_keys of it began and did not finish (replay_restore.h)
     };
     std::map<std::string, std::deque<Copy>, std::less<>> copies;
     std::uint64_t next_copy{1};
@@ -440,11 +442,21 @@ std::uint64_t copy_keys(Address base, std::string_view owner) noexcept {
     }
 }
 
-std::variant<std::size_t, std::string> put_keys(Address base, std::string_view owner, std::uint64_t id) noexcept {
+PutResult put_keys(Address base, std::string_view owner, std::uint64_t id) noexcept {
+    std::set<int> begun;
+    bool loaded = false;
+    // What the copy began and did not finish, kept with it for the next call (unless it has gone meanwhile: 8 are kept).
+    const auto keep_begun = [&] {
+        auto& r = reader();
+        std::lock_guard lock(r.mutex);
+        if (const auto found = r.copies.find(owner); found != r.copies.end())
+            for (auto& copy : found->second)
+                if (copy.id == id) copy.begun = begun;
+    };
     try {
-        if (!base || !multiplayer::replay_editor_open(base)) return std::string("not in the replay editor");
+        if (!base || !multiplayer::replay_editor_open(base)) return {0, "not in the replay editor"};
         const auto manager = keyframe_manager(base);
-        if (!manager) return std::string("this game build's keyframes are not the ones known");
+        if (!manager) return {0, "this game build's keyframes are not the ones known"};
         std::vector<Reader::Copy::Kept> kept;
         {
             auto& r = reader();
@@ -452,16 +464,21 @@ std::variant<std::size_t, std::string> put_keys(Address base, std::string_view o
             const auto found = r.copies.find(owner);
             if (found != r.copies.end())
                 for (const auto& copy : found->second)
-                    if (copy.id == id) kept = copy.keys;
+                    if (copy.id == id) {
+                        kept = copy.keys;
+                        begun = copy.begun;
+                    }
         }
-        if (kept.empty()) return std::string("no such copy of this plugin's");
-        // Only into sessions with no keys of their own.
-        std::set<std::int32_t> keyed;
-        if (!walk_keys(manager, [&](std::int32_t session, Address) {
-                keyed.insert(session);
+        if (kept.empty()) return {0, "no such copy of this plugin's"};
+        // The times of the keys each session has now (a session with none is not among them).
+        std::map<int, std::vector<double>> present;
+        if (!walk_keys(manager, [&](std::int32_t session, Address at) {
+                double time{};
+                if (!memory::peek(at + kf::framing_key_time, time) || !std::isfinite(time)) return false;
+                present[session].push_back(time);
                 return true;
             }))
-            return std::string("the editor's keyframes are not up yet");
+            return {0, "the editor's keyframes are not up yet"};
         // What the editor shows: the replay's footage, within what a key can be put at now (its trim).
         double from{}, to{}, first{}, last{};
         const auto replay = editor_replay(base);
@@ -469,17 +486,21 @@ std::variant<std::size_t, std::string> put_keys(Address base, std::string_view o
         if (!replay || !memory::peek(replay + activity::replay_from, from) || !memory::peek(replay + activity::replay_to, to) ||
             !call_key_time(at_time, manager, -1.0e7, first) || !call_key_time(at_time, manager, 1.0e7, last) || !std::isfinite(first) ||
             !std::isfinite(last) || last - first < 0.25)
-            return std::string("the editor's range is not up yet");
+            return {0, "the editor's range is not up yet"};
         from = std::max(from, first);
         to = std::min(to, last);
         const auto add = base + kf::add_framing_key.rva, rebuild = base + kf::session_rebuild.rva;
-        std::set<std::int32_t> sessions;
-        std::size_t put{};
-        for (const auto& key : kept) {
-            if (keyed.contains(key.session)) continue;
+        std::vector<replay_keyframes::RestoreKey> keys;
+        keys.reserve(kept.size());
+        for (const auto& key : kept) keys.push_back({key.session, key.time});
+        replay_keyframes::RestoreGame game;
+        game.placeable = [&](double time) {
             double lands{};
-            if (key.time < from - 1e-3 || key.time > to + 1e-3 || !call_key_time(at_time, manager, key.time, lands) || std::abs(lands - key.time) > 1.0 / 40.0)
-                continue;
+            return time >= from - 1e-3 && time <= to + 1e-3 && call_key_time(at_time, manager, time, lands) &&
+                   std::abs(lands - time) <= replay_keyframes::same_key_time;
+        };
+        game.put = [&](std::size_t i) {
+            const auto& key = kept[i];
             std::int32_t camera{};
             float fov{}, speed{};
             std::memcpy(&camera, key.value.data() + kf::value_camera, sizeof(camera));
@@ -488,20 +509,31 @@ std::variant<std::size_t, std::string> put_keys(Address base, std::string_view o
             if (camera < 0 || camera > 16) camera = 0;
             if (!std::isfinite(fov) || fov < 1 || fov > 179) fov = 65;
             if (!std::isfinite(speed) || speed <= 0 || speed > 100) speed = 1;
-            const auto node = call_add(add, manager, key.session, key.time, camera, fov, speed) ? key_node(manager, key.session, key.time) : 0;
+            // The session's key at its time if an earlier call made it (the add makes none where there is one), else the
+            // game's own add makes it; then its kept value, read back the same.
+            auto node = key_node(manager, key.session, key.time);
+            if (!node && call_add(add, manager, key.session, key.time, camera, fov, speed)) node = key_node(manager, key.session, key.time);
             double node_time{};
-            if (!node || !memory::peek(node + kf::framing_key_time, node_time)) continue;
+            if (!node || !memory::peek(node + kf::framing_key_time, node_time)) return false;
             auto value = key.value;
             std::memcpy(value.data() + kf::value_time, &node_time, sizeof(node_time));
-            if (!poke_bytes(node + kf::framing_key_value, value.data(), value.size())) continue;
-            sessions.insert(key.session);
-            ++put;
-        }
-        for (const auto session : sessions) (void)call_rebuild(rebuild, manager, session);
-        if (!put) return std::string("none of its keys are on footage the replay still has, in sessions with no keys");
-        return put;
+            std::array<std::uint8_t, kf::value_bytes> written{};
+            return poke_bytes(node + kf::framing_key_value, value.data(), value.size()) &&
+                   memory::peek_bytes(node + kf::framing_key_value, written.data(), written.size()) && written == value;
+        };
+        game.rebuild = [&](int session) { return call_rebuild(rebuild, manager, session); };
+        loaded = true;
+        const auto done = replay_keyframes::restore(keys, present, begun, game);
+        keep_begun();
+        return {done.put, done.why, done.unfinished};
     } catch (...) {
-        return std::string("they could not be put back");
+        // What it began is kept all the same, for the next call to finish.
+        if (loaded) {
+            try {
+                keep_begun();
+            } catch (...) {}
+        }
+        return {0, "they could not be put back", loaded && !begun.empty()};
     }
 }
 

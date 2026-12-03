@@ -2461,11 +2461,11 @@ public:
         return out;
     }
     std::uint64_t replay_copy_keys(std::string_view plugin) override { return replay_editor::copy_keys(base_, plugin); }
-    std::string replay_put_keys(std::string_view plugin, std::uint64_t copy, std::size_t& put) override {
+    std::string replay_put_keys(std::string_view plugin, std::uint64_t copy, std::size_t& put, bool& unfinished) override {
         const auto done = replay_editor::put_keys(base_, plugin, copy);
-        if (const auto* why = std::get_if<std::string>(&done)) return *why;
-        put = std::get<std::size_t>(done);
-        return {};
+        put = done.put;
+        unfinished = done.unfinished;
+        return done.why;
     }
     std::string world_light(std::string_view plugin, std::string_view name, std::optional<WorldLight> light) override {
         if (!light) return plugin_lights::set(base_, plugin, name, std::nullopt);
