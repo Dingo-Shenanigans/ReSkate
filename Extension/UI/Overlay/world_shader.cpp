@@ -217,6 +217,7 @@ struct Notes {
     unsigned finished_count{};
     bool drawn_inside{}; // the plugin's shader was drawn on this list itself (draw_inside)
     std::size_t inside_slot{}; // and in which of the draws inside (inside_ring)
+    std::uint64_t inside_recording{}; // and which recording into it (InsideSlots: the slot may hold another's later)
     const char* inside_why{}; // why it was not, where it was looked at
 };
 struct Shared {
@@ -498,8 +499,11 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
         // RGBA8 UI layer read, the screen back to PRESENT, all in one batch of one list).
         // A list of the batch the shader was drawn on itself (draw_inside): this frame has it.
         for (UINT i = 0; i < count && !s.drawn; ++i) {
-            const auto found = s.notes.find(static_cast<ID3D12GraphicsCommandList*>(lists[i]));
-            if (found == s.notes.end() || !found->second.drawn_inside) continue;
+            auto* const list = static_cast<ID3D12GraphicsCommandList*>(lists[i]);
+            const auto found = s.notes.find(list);
+            if (found == s.notes.end() || !found->second.drawn_inside ||
+                !s.inside.holds(found->second.inside_slot, list, found->second.inside_recording))
+                continue;
             s.drawn = true;
             s.tried = true;
             s.why = nullptr;
@@ -591,15 +595,18 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
         }
         bool depth_finished = false;
         std::array<bool, inside_ring> inside_submitted{}; // the draws inside this batch's lists (their fence, below)
+        std::array<std::uint64_t, inside_ring> inside_recordings{}; // and which recording each was
         bool any_inside = false;
         for (UINT i = 0; i < count; ++i) {
             const auto found = s.notes.find(static_cast<ID3D12GraphicsCommandList*>(lists[i]));
             if (found == s.notes.end()) continue;
             const auto& n = found->second;
-            if (n.drawn_inside) {
+            // (submitted from now: a Reset of the list after this is not its being thrown away). Only if the slot still holds the
+            // recording the note was kept for: a note left from one the game threw away must not mark another list's draw in
+            // that slot as submitted, nor give it this batch's fence (the review, 2026-12-03).
+            if (n.drawn_inside && s.inside.submitting(n.inside_slot, found->first, n.inside_recording)) {
                 inside_submitted[n.inside_slot] = any_inside = true;
-                // (submitted from now: a Reset of the list after this is not its being thrown away)
-                s.inside.submitting(n.inside_slot);
+                inside_recordings[n.inside_slot] = n.inside_recording;
             }
             if (n.depth_state_known) {
                 s.depth_state_known = true;
@@ -648,7 +655,7 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             std::lock_guard again(s.mutex);
             if (s.fence) queue->Signal(s.fence.Get(), ++s.fence_value);
             for (std::size_t k = 0; k < inside_ring; ++k)
-                if (inside_submitted[k]) s.inside.fenced(k, s.fence ? s.fence_value : 0);
+                if (inside_submitted[k]) (void)s.inside.fenced(k, inside_recordings[k], s.fence ? s.fence_value : 0);
             count_unsubmitted(s);
             settle_retiring(s);
         }
@@ -2092,10 +2099,16 @@ detail::InsideSlots<inside_ring>::Reset inside_list_resetting(ID3D12GraphicsComm
     std::lock_guard lock(s.mutex);
     return s.inside.resetting(list);
 }
-void inside_list_reset(const detail::InsideSlots<inside_ring>::Reset& reset, bool succeeded) {
+void inside_list_reset(ID3D12GraphicsCommandList* list, const detail::InsideSlots<inside_ring>::Reset& reset, bool succeeded) {
     auto& s = shared();
     std::lock_guard lock(s.mutex);
     const auto freed = s.inside.reset_done(reset, succeeded);
+    // The list's note of that recording goes with it (kept, it was taken for the list's next recording's at its submission);
+    // one of a newer recording, or with the Reset failed, stays.
+    if (const auto note = s.notes.find(list);
+        note != s.notes.end() && note->second.drawn_inside &&
+        detail::InsideSlots<inside_ring>::thrown(reset, freed, note->second.inside_slot, note->second.inside_recording))
+        s.notes.erase(note);
     bool any = false;
     for (std::size_t k = 0; k < inside_ring; ++k) {
         if (!freed[k]) continue;
@@ -2111,7 +2124,7 @@ HRESULT STDMETHODCALLTYPE hooked_reset(ID3D12GraphicsCommandList* list, ID3D12Co
     detail::InsideSlots<inside_ring>::Reset thrown{};
     if (inside_unsubmitted.load(std::memory_order_relaxed) > 0 && list != our_list.load(std::memory_order_relaxed)) thrown = inside_list_resetting(list);
     const HRESULT result = original_reset.load()(list, allocator, pipeline);
-    if (thrown.any) inside_list_reset(thrown, SUCCEEDED(result));
+    if (thrown.any) inside_list_reset(list, thrown, SUCCEEDED(result));
     if (following()) {
         auto& st = state_of(list);
         followed_calls.fetch_add(st.calls, std::memory_order_relaxed);
@@ -3140,6 +3153,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
                                 if (draw_inside(s, list, resource, b.Transition.StateBefore, original)) {
                                     n.drawn_inside = true;
                                     n.inside_slot = s.inside_last_slot;
+                                    n.inside_recording = s.inside.recording[s.inside_last_slot];
                                     s.inside_frame = s.frame;
                                 } else {
                                     n.inside_why = "its state on that list not all known, or not ready";

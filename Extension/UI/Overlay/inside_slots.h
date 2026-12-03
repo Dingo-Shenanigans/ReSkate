@@ -25,14 +25,21 @@ template <std::size_t N> struct InsideSlots {
         list[k] = into;
         recording[k] = ++recordings;
     }
-    // Its batch is going to the queue: from now a Reset of its list is the game's own after submitting, not its throwing
-    // the recording away.
-    void submitting(std::size_t k) {
-        if (fence[k] == recorded) fence[k] = submitted;
+    // Whether slot k still holds recording `which` into `of` (what a list's note says was drawn in it): once that recording
+    // was thrown away, the slot may hold another's.
+    bool holds(std::size_t k, const void* of, std::uint64_t which) const { return k < N && which != 0 && list[k] == of && recording[k] == which; }
+    // The note's recording's batch is going to the queue: from now a Reset of its list is the game's own after submitting,
+    // not its throwing the recording away. Only if the slot still holds that recording (a stale note marks nothing).
+    bool submitting(std::size_t k, const void* of, std::uint64_t which) {
+        if (!holds(k, of, which) || fence[k] != recorded) return false;
+        fence[k] = submitted;
+        return true;
     }
-    // That batch's fence is known (0 without a fence: then nothing waits for it).
-    void fenced(std::size_t k, std::uint64_t value) {
-        if (fence[k] == submitted) fence[k] = value;
+    // That batch's fence is known (0 without a fence: then nothing waits for it); again only for that very recording.
+    bool fenced(std::size_t k, std::uint64_t which, std::uint64_t value) {
+        if (k >= N || which == 0 || recording[k] != which || fence[k] != submitted) return false;
+        fence[k] = value;
+        return true;
     }
     // Any recorded or submitted without its fence yet: what is replaced meanwhile waits for it.
     bool pending() const {
@@ -55,6 +62,11 @@ template <std::size_t N> struct InsideSlots {
         for (std::size_t k = 0; k < N; ++k)
             if (fence[k] == recorded && list[k] == of) reset.recordings[k] = recording[k], reset.any = true;
         return reset;
+    }
+    // A list's note of a draw in slot `k` of recording `which` is of a recording this Reset threw away (`freed`, as
+    // reset_done gave): the note goes with it. A note of a newer recording, or with the Reset failed, stays.
+    static bool thrown(const Reset& reset, const std::array<bool, N>& freed, std::size_t k, std::uint64_t which) {
+        return k < N && freed[k] && which != 0 && reset.recordings[k] == which;
     }
     // After it: only if it succeeded, those very recordings are gone and their slots free. Which slots were freed.
     std::array<bool, N> reset_done(const Reset& reset, bool succeeded) {

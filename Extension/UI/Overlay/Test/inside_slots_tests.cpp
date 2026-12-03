@@ -26,8 +26,8 @@ int main() {
         const auto freed = slots.reset_done(reset, false);
         expect(!freed[0], "a failed Reset frees nothing");
         expect(!slots.free(0, 1000) && slots.pending() && slots.unsubmitted() == 1, "the slot stays held, waiting to be submitted");
-        slots.submitting(0);
-        slots.fenced(0, 7);
+        expect(slots.submitting(0, &list_a, slots.recording[0]), "the recording is still its own: submitted");
+        expect(slots.fenced(0, slots.recording[0], 7), "and fenced");
         expect(!slots.free(0, 6) && slots.free(0, 7), "submitted after all, it is free once the GPU is past its fence");
     }
     {
@@ -42,12 +42,12 @@ int main() {
         // Submitted work is not the game's to throw away: a Reset after submitting leaves it fenced.
         Slots slots;
         slots.record(2, &list_a);
-        slots.submitting(2);
+        expect(slots.submitting(2, &list_a, slots.recording[2]), "submitted");
         const auto reset = slots.resetting(&list_a);
         expect(!reset.any, "a Reset after submitting throws away nothing of ours");
         (void)slots.reset_done(reset, true);
         expect(!slots.free(2, 1000) && slots.pending(), "still held until its fence is known");
-        slots.fenced(2, 12);
+        expect(slots.fenced(2, slots.recording[2], 12), "fenced");
         expect(!slots.free(2, 11) && slots.free(2, 12), "and until the GPU is past it");
     }
     {
@@ -60,6 +60,35 @@ int main() {
         const auto freed = slots.reset_done(reset, true);
         expect(!freed[0] && !freed[1], "a newer recording, and another list's, are kept");
         expect(slots.unsubmitted() == 2, "both still wait to be submitted");
+    }
+    {
+        // A stale note: list A's recording in slot 0 is thrown away (its note goes with it), slot 0 is reused by list B, and
+        // then a note still kept for A's old recording comes to be submitted. It marks nothing of B's.
+        Slots slots;
+        slots.record(0, &list_a);
+        const auto a_recording = slots.recording[0];
+        const auto reset = slots.resetting(&list_a);
+        const auto freed = slots.reset_done(reset, true);
+        expect(Slots::thrown(reset, freed, 0, a_recording), "the discarded recording's note is cleared");
+        slots.record(0, &list_b);
+        const auto b_recording = slots.recording[0];
+        expect(!Slots::thrown(reset, freed, 0, b_recording), "a note of the newer recording is not");
+        expect(!slots.holds(0, &list_a, a_recording) && slots.holds(0, &list_b, b_recording), "the slot is B's now");
+        expect(!slots.submitting(0, &list_a, a_recording), "the stale note does not mark B's draw as submitted");
+        expect(!slots.fenced(0, a_recording, 3), "nor give it A's fence");
+        expect(slots.fence[0] == Slots::recorded && slots.unsubmitted() == 1, "B's draw still waits to be submitted");
+        expect(slots.submitting(0, &list_b, b_recording) && slots.fenced(0, b_recording, 9), "B's own note submits and fences it");
+        expect(!slots.free(0, 8) && slots.free(0, 9), "free once the GPU is past B's fence");
+    }
+    {
+        // A failed Reset keeps the note: it is not thrown away.
+        Slots slots;
+        slots.record(3, &list_a);
+        const auto which = slots.recording[3];
+        const auto reset = slots.resetting(&list_a);
+        const auto freed = slots.reset_done(reset, false);
+        expect(!Slots::thrown(reset, freed, 3, which), "the note stays when the Reset failed");
+        expect(slots.submitting(3, &list_a, which), "and its recording can still be submitted");
     }
     if (failures == 0) std::printf("inside slots: all passed\n");
     return failures == 0 ? 0 : 1;
