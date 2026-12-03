@@ -1,25 +1,43 @@
 #include "texture_handle_limit.h"
 #include "Engine/Core/Hooks/hooks.h"
+#include "Engine/Core/Hooks/patches.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/memory.h"
 #include "Engine/Game/Build/addresses.h"
+#include "Engine/Game/Build/supported_build.h"
+#include "Engine/Game/Build/20260929/engine.h"
+#include "Engine/Game/Build/20260929/level_loading.h"
 #include "Engine/Game/Build/20260929/texture_streaming.h"
+#include "Engine/Game/World/client_state.h"
 #include "Extension/UI/Overlay/overlay.h"
 #include <Windows.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <span>
 #include <string>
 
 namespace dingosdk::texture_handle_limit {
 namespace {
 namespace ts = addr::texture_streaming;
+namespace ll = addr::level_loading;
 using Constructor = void* (*)(void* manager, void* arena);
 Constructor original{};
 std::uintptr_t image{};
-std::atomic<bool> installed{}, raised{};
+std::atomic<bool> installed{}, raised{}, soft_full{};
 std::atomic<unsigned> lists_moved{};
+constexpr std::size_t stub_page_bytes = 0x1000;
+#if defined(DINGOSDK_DEV_TOOLS)
+std::atomic<bool> high_test{};
+// Where the test switch starts the slots from the bottom: past bit 15, so every streamed texture
+// gets a handle the game's stock checks would have called invalid.
+constexpr std::uint32_t high_test_start = 0x8000;
+// The slot it starts from this run: the file may name another (high_test_slot).
+std::atomic<std::uint32_t> high_start{high_test_start};
+#endif
 
 std::uint32_t stock_value(const ts::Site& site) noexcept {
     std::uint32_t value{};
@@ -60,9 +78,44 @@ __declspec(noinline) void say_made(bool moved) noexcept {
                 std::size(ts::lists) - lists_moved.load(), std::size(ts::lists), ts::stock_count);
     } catch (...) {}
 }
+#if defined(DINGOSDK_DEV_TOOLS)
+// texture_limit_high_test.txt (development builds): nothing has a slot yet, so the bottom's count
+// and its search start can begin at 0x8000. Every streamed texture then gets a handle past bit 15 (the top's already
+// do), which shows at once whether a check of the game's still reads bit 15 as "no handle": that
+// texture would stay blurry. The slots below stay empty for the session.
+bool start_high(std::uintptr_t manager) noexcept {
+    __try {
+        auto* bottom = reinterpret_cast<std::uint32_t*>(manager + ts::taken_from_bottom);
+        auto* hint = reinterpret_cast<std::uint32_t*>(manager + ts::bottom_hint);
+        if (*bottom != 0 || *hint != 0) return false;
+        *bottom = high_start.load();
+        *hint = high_start.load();
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+__declspec(noinline) void say_high(bool started) noexcept {
+    try {
+        if (started)
+            logging::log(logging::Level::warning, logging::Channel::runtime,
+                "Texture streaming: texture_limit_high_test.txt is there; streamed textures take slots from {} up (a test of "
+                "16-bit handles: the {} below stay empty).", high_start.load(), high_start.load());
+        else
+            logging::log(logging::Level::warning, logging::Channel::runtime,
+                "Texture streaming: texture_limit_high_test.txt is there, but the manager had handed out slots already; no test.");
+    } catch (...) {}
+}
+#endif
 void* made(void* manager, void* arena) {
     auto* result = original(manager, arena);
-    if (raised.load() && result) say_made(move_lists(reinterpret_cast<std::uintptr_t>(result)));
+    if (raised.load() && result) {
+        const auto at = reinterpret_cast<std::uintptr_t>(result);
+        say_made(move_lists(at));
+#if defined(DINGOSDK_DEV_TOOLS)
+        if (high_test.load()) say_high(start_high(at));
+#endif
+    }
     return result;
 }
 
@@ -118,17 +171,329 @@ bool hook(std::uintptr_t base, const game::build::Fingerprint& print, void* repl
     return true;
 }
 
-// "texture_limit_stock.txt" beside the game: the limit is left as the game has it (to compare).
-bool stock_asked() noexcept {
+// A file of this name beside the game.
+std::wstring game_file(const wchar_t* name) {
     wchar_t path[MAX_PATH]{};
     const auto size = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    if (!size || size >= MAX_PATH) return false;
+    if (!size || size >= MAX_PATH) return {};
     std::wstring file(path, size);
     const auto slash = file.find_last_of(L"/\\");
-    if (slash == std::wstring::npos) return false;
+    if (slash == std::wstring::npos) return {};
     file.resize(slash + 1);
-    file += L"texture_limit_stock.txt";
-    return GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES;
+    return file + name;
+}
+bool beside_game(const wchar_t* name) noexcept {
+    try {
+        const auto file = game_file(name);
+        return !file.empty() && GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES;
+    } catch (...) { return false; }
+}
+#if defined(DINGOSDK_DEV_TOOLS)
+// texture_limit_high_test.txt may hold the slot to start from (decimal, or hex with 0x): 49152, say,
+// runs the bottom into the top's slots, to see what a full table does. Empty or not a slot: 0x8000.
+std::uint32_t high_test_slot() noexcept {
+    try {
+        const auto file = game_file(L"texture_limit_high_test.txt");
+        const auto handle = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) return high_test_start;
+        char text[32]{};
+        DWORD read{};
+        const bool ok = ReadFile(handle, text, sizeof(text) - 1, &read, nullptr);
+        CloseHandle(handle);
+        if (!ok || !read) return high_test_start;
+        char* end{};
+        const auto value = std::strtoul(text, &end, 0);
+        return end != text && value > 0 && value < ts::raised_count - 1 ? static_cast<std::uint32_t>(value) : high_test_start;
+    } catch (...) { return high_test_start; }
+}
+#endif
+// "texture_limit_stock.txt" beside the game: the limit is left as the game has it (to compare).
+bool stock_asked() noexcept { return beside_game(L"texture_limit_stock.txt"); }
+
+// The wide handle rows (texture_streaming.h): each written over its stock bytes, all or none. They
+// go in before the count is raised and change nothing below 0x8000, where bit 15 is only ever set
+// in 0xffff: the masks keep the same index and the checks give the same answer.
+bool wide_sites_match(std::uintptr_t base) noexcept {
+    for (const auto& site : ts::wide_sites) {
+        std::array<std::uint8_t, 8> now{};
+        if (site.size > now.size() || !memory::peek_bytes(base + site.rva, now.data(), site.size) ||
+            std::memcmp(now.data(), site.stock, site.size) != 0)
+            return false;
+    }
+    return true;
+}
+bool write_wide_sites(std::uintptr_t base) noexcept {
+    std::size_t written{};
+    for (const auto& site : ts::wide_sites) {
+        if (patch_code("texture streaming: 16-bit handle", base + site.rva, std::span(site.stock, site.size),
+                std::span(site.wide, site.size)) != HookOk)
+            break;
+        ++written;
+    }
+    if (written == std::size(ts::wide_sites)) return true;
+    // A refused or failed write: the ones before it go back, and the one that failed too (a failed
+    // write may have written some of it).
+    for (std::size_t i = 0; i <= written && i < std::size(ts::wide_sites); ++i) {
+        const auto& site = ts::wide_sites[i];
+        (void)patch_code_restore(base + site.rva, std::span(site.stock, site.size));
+    }
+    return false;
+}
+
+bool rel32(std::uintptr_t next_instruction, std::uintptr_t target, std::int32_t& displacement) noexcept {
+    const auto delta = static_cast<std::int64_t>(target) - static_cast<std::int64_t>(next_instruction);
+    if (delta < std::numeric_limits<std::int32_t>::min() || delta > std::numeric_limits<std::int32_t>::max()) return false;
+    displacement = static_cast<std::int32_t>(delta);
+    return true;
+}
+
+// The stubs share a page near the image, made executable before any jump goes in; their data is on
+// the page behind it, which stays writable: the textures the batch loop left without a slot (streamed
+// and on-demand ones apart), those the run-time allocator refused, the final answers given to the
+// request list, the slots held back, and whether a given-up load is being left.
+constexpr std::size_t runtime_stub_at = 0, full_stub_at = 0x40, request_stub_at = 0x80, status_stub_at = 0xc0;
+constexpr std::size_t skipped_streamed_at = stub_page_bytes, skipped_on_demand_at = stub_page_bytes + 4,
+                      refused_at = stub_page_bytes + 8, held_back_at = stub_page_bytes + 12, finished_at = stub_page_bytes + 16,
+                      leaving_at = stub_page_bytes + 20;
+// Slots the table counts as full without, for the one load that needs them to free the rest: the menu
+// a given-up load goes back to (texture_streaming.h, full_check). Its loading screen needs a few, and
+// the world that kept the given-up map only lets that map go once the screen is up.
+constexpr std::uint32_t kept_back = 2048;
+std::uint8_t* stubs{};
+void hold_back(std::uint32_t slots) noexcept {
+    if (stubs) *reinterpret_cast<volatile std::uint32_t*>(stubs + held_back_at) = slots;
+}
+// While a given-up load is left, the texture request list's answers about a texture with no handle
+// are final ones (texture_streaming.h, request_no_handle).
+bool answers_written{};
+void leaving(bool on) noexcept {
+    if (stubs) *reinterpret_cast<volatile std::uint8_t*>(stubs + leaving_at) = on ? 1 : 0;
+}
+std::uint32_t counter(std::size_t at) noexcept {
+    return stubs ? *reinterpret_cast<const volatile std::uint32_t*>(stubs + at) : 0;
+}
+// lock inc dword ptr [rip + counter], written at `at` in the page: seven bytes.
+bool count_at(std::size_t at, std::size_t counter_at) noexcept {
+    const auto page = reinterpret_cast<std::uintptr_t>(stubs);
+    std::int32_t displacement{};
+    if (!rel32(page + at + 7, page + counter_at, displacement)) return false;
+    const std::uint8_t head[3]{0xf0, 0xff, 0x05};
+    std::memcpy(stubs + at, head, 3);
+    std::memcpy(stubs + at + 3, &displacement, 4);
+    return true;
+}
+// jmp rel32 at `at` in the page: five bytes.
+bool jump_at(std::size_t at, std::uintptr_t target) noexcept {
+    std::int32_t displacement{};
+    if (!rel32(reinterpret_cast<std::uintptr_t>(stubs) + at + 5, target, displacement)) return false;
+    stubs[at] = 0xe9;
+    std::memcpy(stubs + at + 1, &displacement, 4);
+    return true;
+}
+
+// The full check with the slots held back (texture_streaming.h, full_check); when the table counts
+// as full, the batch's loop goes on to its next texture instead of taking a slot past the table, and
+// the stub counts it:
+//    0: mov eax, [rbx] / 2: sub eax, [rip + held_back] / 8: jb full / 10: cmp [r14], eax / 13: jb slot_taken /
+//   19 full: test r8b, r8b / 22: jz on_demand / 24: lock inc [skipped_streamed] / 31: jmp next_texture /
+//   36 on_demand: lock inc [skipped_on_demand] / 43: jmp next_texture
+bool write_full_stub(std::uintptr_t base) noexcept {
+    std::array<std::uint8_t, ts::next_texture_bytes.size()> next{};
+    std::array<std::uint8_t, ts::slot_taken_bytes.size()> taken{};
+    if (!memory::peek(base + ts::next_texture, next) || next != ts::next_texture_bytes || !memory::peek(base + ts::slot_taken, taken) ||
+        taken != ts::slot_taken_bytes)
+        return false;
+    const auto page = reinterpret_cast<std::uintptr_t>(stubs);
+    auto* const code = stubs + full_stub_at;
+    std::int32_t to_held{}, to_taken{};
+    if (!rel32(page + full_stub_at + 8, page + held_back_at, to_held) || !rel32(page + full_stub_at + 19, base + ts::slot_taken, to_taken))
+        return false;
+    const std::uint8_t head[19]{0x8b, 0x03, 0x2b, 0x05, 0, 0, 0, 0, 0x72, 19 - 10, 0x41, 0x39, 0x06, 0x0f, 0x82, 0, 0, 0, 0};
+    std::memcpy(code, head, sizeof(head));
+    std::memcpy(code + 4, &to_held, 4);
+    std::memcpy(code + 15, &to_taken, 4);
+    const std::uint8_t kind[5]{0x45, 0x84, 0xc0, 0x74, 36 - 24};
+    std::memcpy(code + 19, kind, sizeof(kind));
+    return count_at(full_stub_at + 24, skipped_streamed_at) && jump_at(full_stub_at + 31, base + ts::next_texture) &&
+           count_at(full_stub_at + 36, skipped_on_demand_at) && jump_at(full_stub_at + 43, base + ts::next_texture);
+}
+// The run-time allocator looks at the top first (texture_streaming.h, runtime_take):
+//   cmp r8d, [rsi + taken_from_top] / jae refused / lea eax, [r8 + 1] / mov edx, r8d / jmp resume /
+//   refused: lock inc [refused] / jmp leave
+bool write_runtime_stub(std::uintptr_t base) noexcept {
+    std::array<std::uint8_t, ts::runtime_resume_bytes.size()> resume{};
+    std::array<std::uint8_t, ts::runtime_leave_bytes.size()> leave{};
+    if (!memory::peek(base + ts::runtime_resume, resume) || resume != ts::runtime_resume_bytes ||
+        !memory::peek(base + ts::runtime_leave, leave) || leave != ts::runtime_leave_bytes)
+        return false;
+    const std::uint8_t check[20]{0x44, 0x3b, 0x86, 0, 0, 0, 0, 0x0f, 0x83, 12, 0, 0, 0, 0x41, 0x8d, 0x40, 0x01, 0x41, 0x8b, 0xd0};
+    std::memcpy(stubs + runtime_stub_at, check, sizeof(check));
+    std::memcpy(stubs + runtime_stub_at + 3, &ts::taken_from_top, 4);
+    return jump_at(runtime_stub_at + 20, base + ts::runtime_resume) && count_at(runtime_stub_at + 25, refused_at) &&
+           jump_at(runtime_stub_at + 32, base + ts::runtime_leave);
+}
+// One answer of the request list's (texture_streaming.h, request_no_handle):
+//    0: cmp byte [rip + leaving], 0 / 7: je stock / 9: lock inc [finished] / 16: mov eax, answer / 21: jmp back /
+//   26 stock: mov eax, stock / 31: jmp back
+bool write_answer_stub(std::size_t at, std::uint8_t stock, std::uint8_t answer, std::uintptr_t back) noexcept {
+    const auto page = reinterpret_cast<std::uintptr_t>(stubs);
+    auto* const code = stubs + at;
+    std::int32_t to_leaving{};
+    if (!rel32(page + at + 7, page + leaving_at, to_leaving)) return false;
+    code[0] = 0x80;
+    code[1] = 0x3d;
+    std::memcpy(code + 2, &to_leaving, 4);
+    code[6] = 0;
+    code[7] = 0x74;
+    code[8] = 26 - 9;
+    const std::uint8_t final_answer[5]{0xb8, answer, 0, 0, 0}, stock_answer[5]{0xb8, stock, 0, 0, 0};
+    std::memcpy(code + 16, final_answer, 5);
+    std::memcpy(code + 26, stock_answer, 5);
+    return count_at(at + 9, finished_at) && jump_at(at + 21, back) && jump_at(at + 31, back);
+}
+bool answer_sites_match(std::uintptr_t base) noexcept {
+    std::array<std::uint8_t, ts::request_prefix.size()> request{};
+    std::array<std::uint8_t, ts::status_prefix.size()> status{};
+    std::array<std::uint8_t, ts::no_handle_back_bytes.size()> request_back{}, status_back{};
+    return ts::request_no_handle + 5 == ts::request_back && ts::status_no_handle + 5 == ts::status_back &&
+           ts::request_no_handle - ts::request + 5 == ts::request_prefix.size() && ts::status_no_handle - ts::status + 5 == ts::status_prefix.size() &&
+           memory::peek(base + ts::request, request) && request == ts::request_prefix && memory::peek(base + ts::status, status) &&
+           status == ts::status_prefix && memory::peek(base + ts::request_back, request_back) && request_back == ts::no_handle_back_bytes &&
+           memory::peek(base + ts::status_back, status_back) && status_back == ts::no_handle_back_bytes;
+}
+bool make_stubs(std::uintptr_t base) noexcept {
+    stubs = static_cast<std::uint8_t*>(memory::allocate_near_image(base, supported_build::game_image_size, 2 * stub_page_bytes));
+    if (!stubs) return false;
+    std::memset(stubs, 0xcc, stub_page_bytes);
+    DWORD previous{};
+    answers_written = answer_sites_match(base) &&
+                      write_answer_stub(request_stub_at, 4, ts::request_asked, base + ts::request_back) &&
+                      write_answer_stub(status_stub_at, 3, ts::status_nothing_more, base + ts::status_back);
+    if (write_full_stub(base) && write_runtime_stub(base) && VirtualProtect(stubs, stub_page_bytes, PAGE_EXECUTE_READ, &previous) &&
+        FlushInstructionCache(GetCurrentProcess(), stubs, stub_page_bytes)) {
+        hold_back(kept_back);
+        return true;
+    }
+    VirtualFree(stubs, 0, MEM_RELEASE);
+    stubs = nullptr;
+    return false;
+}
+// One jump into a stub, its bytes checked first; a failed write is put back.
+bool jump_to_stub(const char* name, std::uintptr_t at, std::span<const std::uint8_t> bytes, std::size_t stub) noexcept {
+    const auto status = patch_code_jump(name, at, bytes, reinterpret_cast<std::uintptr_t>(stubs) + stub);
+    if (status == HookOk) return true;
+    if (status != HookBytesDiffer && status != HookOutOfReach) (void)patch_code_restore(at, bytes);
+    return false;
+}
+// At the limit a texture goes without a slot instead of the game freezing. Both allocators or
+// neither: one left as it was still freezes the game.
+bool guard_full_table(std::uintptr_t base) noexcept {
+    if (!make_stubs(base)) return false;
+    if (!jump_to_stub("texture streaming: full table", base + ts::full_check, ts::full_check_bytes, full_stub_at)) return false;
+    if (jump_to_stub("texture streaming: run-time slot", base + ts::runtime_take, ts::runtime_take_bytes, runtime_stub_at)) return true;
+    (void)patch_code_restore(base + ts::full_check, ts::full_check_bytes);
+    return false;
+}
+
+// The request list's two answers about a texture with no handle go through their stubs: both or
+// neither.
+bool answer_while_leaving(std::uintptr_t base) noexcept {
+    if (!stubs || !answers_written) return false;
+    const auto request_site = std::span(ts::request_prefix).last<5>(), status_site = std::span(ts::status_prefix).last<5>();
+    if (!jump_to_stub("texture streaming: request without a slot", base + ts::request_no_handle, request_site, request_stub_at))
+        return false;
+    if (jump_to_stub("texture streaming: status without a slot", base + ts::status_no_handle, status_site, status_stub_at)) return true;
+    (void)patch_code_restore(base + ts::request_no_handle, request_site);
+    return false;
+}
+
+// The game's own way out of a level (level_loading.h, connection_disconnect_contract), checked here,
+// before anything hooks it; null when it differs.
+using Disconnect = void (*)(std::uintptr_t connection, std::uint32_t reason);
+using Request = void (*)(std::uintptr_t client, std::uint32_t next);
+Disconnect disconnect{};
+Request request_state{};
+void find_disconnect(std::uintptr_t base) noexcept {
+    std::array<unsigned char, 32> head{};
+    if (memory::peek(base + ll::connection_disconnect_contract.rva, head) && head == ll::connection_disconnect_contract.bytes)
+        disconnect = reinterpret_cast<Disconnect>(base + ll::connection_disconnect_contract.rva);
+    if (memory::peek(base + ll::level_request_contract.rva, head) && head == ll::level_request_contract.bytes)
+        request_state = reinterpret_cast<Request>(base + ll::level_request_contract.rva);
+    if (!disconnect || !request_state) disconnect = nullptr, request_state = nullptr; // both or neither
+}
+// The title screen's timer (level_loading.h, startup_timer_owner), checked here: where the pointer to
+// its owner is, or 0 when the code differs.
+std::uintptr_t startup_timer_owner{};
+void find_startup_timer(std::uintptr_t base) noexcept {
+    std::array<std::uint8_t, ll::startup_timer_owner_use_bytes.size()> owner_use{};
+    std::array<std::uint8_t, ll::startup_timer_use_bytes.size()> use{};
+    std::array<std::uint8_t, ll::startup_timer_update_bytes.size()> update{};
+    std::array<std::uint8_t, ll::startup_timer_handler_bytes.size()> handler{};
+    if (memory::peek(base + ll::startup_timer_owner_use, owner_use) && owner_use == ll::startup_timer_owner_use_bytes &&
+        memory::peek(base + ll::startup_timer_use, use) && use == ll::startup_timer_use_bytes &&
+        memory::peek(base + ll::startup_timer_update, update) && update == ll::startup_timer_update_bytes &&
+        memory::peek(base + ll::startup_timer_handler, handler) && handler == ll::startup_timer_handler_bytes)
+        startup_timer_owner = base + ll::startup_timer_owner;
+}
+// The client's own way on from Startup (level_loading.h, startup_reload_check), checked here.
+bool reload_check_known{};
+void find_startup_reload(std::uintptr_t base) noexcept {
+    std::array<std::uint8_t, ll::startup_reload_check_bytes.size()> check{};
+    reload_check_known = memory::peek(base + ll::startup_reload_check, check) && check == ll::startup_reload_check_bytes;
+}
+// Leaving a given-up load: the client does not ask for its kept level at Startup, so the menu comes
+// through the title screen's timer, held until the given-up map has stopped loading.
+void no_reload_on_startup(std::uintptr_t client) noexcept {
+    if (!reload_check_known || !client) return;
+    __try {
+        *reinterpret_cast<volatile std::uint8_t*>(client + ll::client_reload_on_startup) = 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+// The timer and its state, or 0.
+std::uintptr_t startup_timer(std::uint32_t& state) noexcept {
+    std::uintptr_t owner{}, timer{};
+    if (!startup_timer_owner || !memory::peek(startup_timer_owner, owner) || !owner || !memory::peek(owner + ll::startup_timer, timer) ||
+        !timer || !memory::peek(timer + ll::startup_timer_state, state))
+        return 0;
+    return timer;
+}
+bool set_startup_timer(std::uintptr_t timer, std::uint32_t state, float left) noexcept {
+    __try {
+        *reinterpret_cast<volatile float*>(timer + ll::startup_timer_left) = left;
+        *reinterpret_cast<volatile std::uint32_t*>(timer + ll::startup_timer_state) = state;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+// Leaving a given-up load, and on every update until the menu is asked for (MenuWait::holding): a
+// level waiting in the timer would be asked for the moment the client is in Startup, so the timer
+// counts instead, and its count is put back to the game's own 30 s each time, so it never runs out by
+// itself. The menu comes when end_startup_wait ends the count.
+constexpr float startup_wait_s = 30.0f;
+// The timer's state as it was: ~0u when it is not there.
+std::uint32_t hold_startup_wait() noexcept {
+    std::uint32_t state{~0u};
+    if (const auto timer = startup_timer(state); timer && (state == ll::startup_timer_waiting || state == ll::startup_timer_counting))
+        (void)set_startup_timer(timer, ll::startup_timer_counting, startup_wait_s);
+    return state;
+}
+// The count ends: the game asks for the menu's level on its next update. True when it did.
+bool end_startup_wait() noexcept {
+    std::uint32_t state{};
+    const auto timer = startup_timer(state);
+    return timer && (state == ll::startup_timer_counting || state == ll::startup_timer_idle) &&
+           set_startup_timer(timer, ll::startup_timer_counting, 0.0f);
+}
+// The client's connection to the world it plays: 0 when there is none.
+std::uintptr_t client_connection(std::uintptr_t client) noexcept {
+    std::uintptr_t context{}, connection{};
+    std::uint32_t offset{};
+    if (!client || !image || !memory::peek(client + ll::client_context, context) || !context ||
+        !memory::peek(image + addr::engine::context_client_connection_offset, offset) || offset >= 0x1000000 ||
+        !memory::peek(context + offset, connection))
+        return 0;
+    return connection;
 }
 
 void say(logging::Level level, const char* text) noexcept {
@@ -173,9 +538,18 @@ bool install(std::uintptr_t base) noexcept {
         first = std::min(first, base + rewrite.rva);
         last = std::max(last, base + rewrite.rva + now.size());
     }
+    if (!wide_sites_match(base)) {
+        say(logging::Level::warning, "this build's handle checks differ; the game keeps its own limit of streamed textures.");
+        return false;
+    }
     std::uintptr_t manager{};
     if (!memory::peek(base + ts::manager, manager) || manager) {
         say(logging::Level::warning, "the game had made its manager already; it keeps its own limit of streamed textures.");
+        return false;
+    }
+    // A handle's index takes all 16 bits before there are more slots than 15 bits hold.
+    if (!write_wide_sites(base)) {
+        say(logging::Level::warning, "the handle checks could not be written; the game keeps its own limit of streamed textures.");
         return false;
     }
     const auto target = reinterpret_cast<void*>(base + ts::constructor.rva);
@@ -206,6 +580,25 @@ bool install(std::uintptr_t base) noexcept {
                          hook(base, ts::sort_wanted, reinterpret_cast<void*>(&sorted), reinterpret_cast<void**>(&original_sort));
     if (!guarded)
         say(logging::Level::error, "the limit was raised but a function with room for 20480 on its stack could not be hooked; past 20480 the game may crash.");
+    find_disconnect(base);
+    find_startup_timer(base);
+    find_startup_reload(base);
+    const bool guarded_full = guard_full_table(base);
+    // The way back to the menu needs the game's way out of a level and the request list's answers.
+    if (!guarded_full || !answer_while_leaving(base)) disconnect = nullptr, request_state = nullptr;
+    soft_full.store(guarded_full);
+    if (guarded_full)
+        say(logging::Level::info, disconnect ? "when every slot is taken, a new texture goes without one instead of the game freezing, "
+                                               "and a map load that needs one is stopped before it is drawn and the player goes back to the "
+                                               "menu."
+                                             : "when every slot is taken, a new texture goes without one instead of the game freezing; this "
+                                               "build's way out of a level differs, so a map load that needs one is stopped where it is.");
+    else
+        say(logging::Level::warning, "the full-table guards could not be written; at the limit the game still freezes.");
+#if defined(DINGOSDK_DEV_TOOLS)
+    high_test.store(beside_game(L"texture_limit_high_test.txt"));
+    if (high_test.load()) high_start.store(high_test_slot());
+#endif
     if (hook_enable(target) != HookOk)
         say(logging::Level::error, "the limit was raised but the constructor's hook did not start; the manager's lists keep 20480 entries.");
     return true;
@@ -214,6 +607,9 @@ bool install(std::uintptr_t base) noexcept {
 Use use() noexcept {
     Use result;
     result.limit = raised.load() ? ts::raised_count : ts::stock_count;
+    result.soft_full = soft_full.load();
+    result.skipped = std::uint64_t{counter(skipped_streamed_at)} + counter(skipped_on_demand_at);
+    result.held_back = counter(held_back_at);
     std::uintptr_t manager{};
     std::uint32_t bottom{}, top{};
     if (!image || !memory::peek(image + ts::manager, manager) || !manager || !memory::peek(manager + ts::taken_from_bottom, bottom) ||
@@ -224,13 +620,288 @@ Use use() noexcept {
     return result;
 }
 
-void tick() noexcept {
+namespace {
+// Freed slots at the end of the bottom's run go back to it, under the manager's own lock
+// (texture_streaming.h, slots_lock): the count of slots taken from the bottom only ever grows, so the
+// slots held back above it would otherwise be used up for good by the first load that is let into them.
+// A free slot has no texture, nobody holding its own lock, and is not waiting in the manager's set
+// (texture_streaming.h, slot_pending): one that is stays below the count, where it is handed out again.
+void return_trailing_slots() noexcept {
+    std::uintptr_t manager{};
+    if (!image || !memory::peek(image + ts::manager, manager) || !manager) return;
+    std::uint32_t floor{};
+#if defined(DINGOSDK_DEV_TOOLS)
+    if (high_test.load()) floor = high_start.load(); // (the test's empty slots below stay below)
+#endif
+    auto* const lock = reinterpret_cast<CRITICAL_SECTION*>(manager + ts::slots_lock);
+    EnterCriticalSection(lock);
+    auto& bottom = *reinterpret_cast<std::uint32_t*>(manager + ts::taken_from_bottom);
+    auto& hint = *reinterpret_cast<std::uint32_t*>(manager + ts::bottom_hint);
+    auto count = bottom;
+    if (count <= ts::raised_count) {
+        while (count > floor) {
+            const auto slot = manager + ts::raised_slots + std::uintptr_t{count - 1} * ts::slot_size;
+            if (*reinterpret_cast<const volatile std::uint8_t*>(slot) || *reinterpret_cast<const volatile std::uintptr_t*>(slot + ts::slot_texture) ||
+                (*reinterpret_cast<const volatile std::uint8_t*>(slot + ts::slot_flags) & ts::slot_pending))
+                break;
+            --count;
+        }
+        bottom = count;
+        if (hint > count) hint = count;
+    }
+    LeaveCriticalSection(lock);
+}
+}
+
+namespace {
+// The load being watched, and what is said once the player is back at the menu.
+LoadWatch watch;
+bool returning{}, left_level{}, told_at_menu{};
+// A level has been up since the game started: before that the load is the menu's own (at boot), and
+// there is nothing to go back to (seen in game, 2026-12-02: leaving it, the menu's next load waited
+// for good).
+bool level_was_up{};
+bool told_cannot_leave{}; // (said once for a load)
+std::atomic<bool> giving_up{};
+std::uint64_t told_lost{};
+// The menu's load ends the world that holds the given-up map. Seen in game (2026-12-02): that world
+// goes on loading the map for a second or two after a give-up, and its loads wait on the texture
+// request list. When the menu followed within a second, the game crashed (a worker of the game's on a
+// lock already freed, Skate.exe+0x417a08e; a texture's slot emptied while still in the manager's set,
+// Skate.exe+0x3e677a2) or the menu's load waited for good on the world, in about one return of five.
+// So the client leaves the load at once, and the title screen's timer is held (hold_startup_wait,
+// no_reload_on_startup) until the map is quiet (MenuWait); the answers stay final until the menu's
+// load begins. With that, 29 returns in a row came back to the menu, each about 4 s after the give-up.
+// A map that never goes quiet keeps the menu from loading for good, and the player is told to close
+// the game.
+MenuWait menu_wait;
+std::uint64_t given_up_at{};
+constexpr const char* stopped_title = "This map needs too many textures";
+constexpr const char* card_label = "TEXTURES";
+
+constexpr const char* cannot_leave =
+    "It needs more textures than the game can hold, so it cannot load, and the game cannot go back to the menu from here. Close "
+    "the game, turn off some mods and start it again.";
+
+// The game's own way out: the connection closes as when its world stops answering, and the client goes
+// to Lost connection, which a client only reaches by itself from a level that is up: there it unloads
+// the level, its textures with it, and starts again from the menu.
+void leave_now(std::uintptr_t client) noexcept {
+    no_reload_on_startup(client);
+    [[maybe_unused]] const auto timer = hold_startup_wait();
+#if defined(DINGOSDK_DEV_TOOLS)
+    try {
+        logging::log(logging::Level::info, logging::Channel::runtime, "Texture streaming (dev): leaving the load; the title screen's timer was {}.",
+            timer == ~0u ? std::string("not found") : std::to_string(timer));
+    } catch (...) {}
+#endif
+    if (const auto connection = client_connection(client)) disconnect(connection, ll::reason_timed_out);
+    request_state(client, ll::lost_connection);
+}
+void give_up(std::uintptr_t client, unsigned state, std::uint64_t lost) noexcept {
+    // The menu's own load, on the way back from one given up, is the way back itself, so it goes on.
+    // Its textures without a slot keep the game's own answers ("not the manager's yet"), so nothing
+    // draws one; seen in game, the menu comes up all the same (2026-12-02), and if it does not, the
+    // player is told (say_stuck).
+    if (returning) {
+        try {
+            logging::log(logging::Level::warning, logging::Channel::runtime,
+                "Texture streaming: {} texture(s) went without a slot while the menu loaded again after a load was given up ({}); it "
+                "goes on.", lost, client_state_name(state));
+        } catch (...) {}
+        return;
+    }
+    const auto connection = client_connection(client);
+    const bool leave = disconnect && request_state && connection && level_was_up;
+    told_cannot_leave = false;
+    try {
+        logging::log(logging::Level::error, logging::Channel::runtime,
+            "Texture streaming: {} texture(s) went without a slot while loading ({}); such a texture has nothing to draw with, so the "
+            "load is given up{}.",
+            lost, client_state_name(state),
+            leave           ? " and the game goes back to the menu"
+            : level_was_up  ? ", but the game's way out of a level is not there"
+                            : "; it is the menu's own load, so there is nothing to go back to");
+        if (leave) {
+            overlay::notify(overlay::NoticeLevel::warning, stopped_title,
+                "It needs more textures than the game can hold, so it cannot load. Going back to the menu: turn off some mods to "
+                "play it.");
+            returning = true;
+            left_level = told_at_menu = false;
+            told_lost = lost;
+        } else {
+            told_cannot_leave = true;
+            overlay::notify(overlay::NoticeLevel::error, stopped_title, cannot_leave);
+            overlay::show_message(stopped_title, cannot_leave, card_label);
+        }
+    } catch (...) {}
+    // While it leaves, nothing waits for good on the lost textures (texture_streaming.h, request_no_handle).
+    if (leave) {
+        giving_up.store(true);
+        leaving(true);
+        given_up_at = GetTickCount64();
+        menu_wait.leave(given_up_at, std::uint64_t{counter(skipped_streamed_at)} + counter(skipped_on_demand_at), counter(finished_at));
+        leave_now(client);
+    }
+}
+// A given-up load still loading well after (LoadWatch::stuck_ms), a given-up map that never goes quiet
+// (MenuWait::settle_max_ms) or a menu not up long after it was asked for (MenuWait::menu_up_max_ms):
+// the game cannot go back, and the player is told to close it. Until the menu is asked for, the title
+// screen's timer stays held (MenuWait::holding), so the menu never loads over the map.
+void say_stuck(unsigned state, std::uint64_t seconds) noexcept {
+    returning = false;
+    giving_up.store(false);
+    leaving(false);
+    hold_back(kept_back);
+    try {
+        logging::log(logging::Level::error, logging::Channel::runtime,
+            "Texture streaming: the client is in {} {} s after the load was given up, not back at the menu; it cannot go back to it.",
+            client_state_name(state), seconds);
+        if (!told_cannot_leave) {
+            told_cannot_leave = true;
+            overlay::notify(overlay::NoticeLevel::error, stopped_title, cannot_leave);
+            overlay::show_message(stopped_title, cannot_leave, card_label);
+        }
+    } catch (...) {}
+}
+#if defined(DINGOSDK_DEV_TOOLS)
+// Development builds: while textures go without a slot during a load, how many, and what the load is
+// still doing.
+void say_waiting(unsigned state, std::uint64_t now, std::uint64_t skipped) noexcept {
+    static std::uint64_t next{}, entered{};
+    static unsigned last{~0u};
+    if (state != last) {
+        last = state;
+        entered = now;
+    }
+    const auto lost = watch.lost(skipped);
+    if (!lost || now < next) return;
+    next = now + 5000;
+    std::uintptr_t manager{};
+    std::uint32_t batches{};
+    const bool read = image && memory::peek(image + ts::manager, manager) && manager && memory::peek(manager + ts::batches_in_flight, batches);
+    try {
+        logging::log(logging::Level::warning, logging::Channel::runtime,
+            "Texture streaming (dev): {} streamed and {} on-demand texture(s) went without a slot, {} of them during this load, {} "
+            "refused at run time, {} final answer(s) given; the manager has {} batch(es) in flight; the client has been in {} for {} s.",
+            counter(skipped_streamed_at), counter(skipped_on_demand_at), lost, counter(refused_at), counter(finished_at),
+            read ? std::to_string(batches) : std::string("?"), client_state_name(state), (now - entered) / 1000);
+    } catch (...) {}
+}
+#endif
+}
+
+bool giving_up_load() noexcept { return giving_up.load(); }
+
+void tick(std::uintptr_t client) noexcept {
+    std::uint32_t client_state{};
+    if (client && soft_full.load() && memory::peek(client + ll::client_state, client_state)) {
+        const auto now = GetTickCount64();
+        const auto skipped = std::uint64_t{counter(skipped_streamed_at)} + counter(skipped_on_demand_at);
+        if (client_state == LoadWatch::active) level_was_up = true;
+        switch (watch.step(now, client_state, skipped)) {
+        case LoadWatch::Step::give_up: give_up(client, client_state, watch.lost(skipped)); break;
+        case LoadWatch::Step::stuck: say_stuck(client_state, LoadWatch::stuck_ms / 1000); break;
+        case LoadWatch::Step::nothing: break;
+        }
+        // The title screen's timer never runs out by itself while the given-up map may still be loading.
+        if (menu_wait.holding()) (void)hold_startup_wait();
+#if defined(DINGOSDK_DEV_TOOLS)
+        say_waiting(client_state, now, skipped);
+#endif
+        // Going back (`returning` from the give-up until the menu's level is up). Once the level is left
+        // the client is in Startup, where the title screen's timer is ended when the given-up map is
+        // quiet, and the menu's level loads (level_loading.h, startup_timer_owner). When the menu's load
+        // begins, the request list's answers are the game's again and the slots held back are free for
+        // it: the world that kept the given-up map lets the map go only once that load's screen is up.
+        // With the menu's level up the player is told, where it stays until answered, and the slots are
+        // held back again.
+        if (returning) {
+            if (!LoadWatch::loading(client_state) && !LoadWatch::at_menu(client_state)) left_level = true;
+            std::uintptr_t manager{};
+            std::uint32_t batches{~0u};
+            if (image && memory::peek(image + ts::manager, manager) && manager) (void)memory::peek(manager + ts::batches_in_flight, batches);
+            const bool title_screen = client_state == LoadWatch::startup, menu_up = left_level && client_state == LoadWatch::active;
+#if defined(DINGOSDK_DEV_TOOLS)
+            if (title_screen && !menu_wait.asked) {
+                static std::uint64_t seen_for{};
+                std::uint32_t timer_state{~0u};
+                (void)startup_timer(timer_state);
+                if (seen_for != given_up_at) {
+                    seen_for = given_up_at;
+                    try {
+                        logging::log(logging::Level::info, logging::Channel::runtime,
+                            "Texture streaming (dev): at the title screen {} ms after leaving; its timer is {}; quiet {}.",
+                            now - menu_wait.left_at, timer_state, menu_wait.settled(now));
+                    } catch (...) {}
+                }
+            }
+#endif
+            switch (menu_wait.step(now, skipped, counter(finished_at), batches, title_screen, menu_up)) {
+            case MenuWait::Step::menu:
+                if (end_startup_wait()) {
+                    try {
+                        logging::log(logging::Level::info, logging::Channel::runtime,
+                            "Texture streaming: the map stopped loading {} ms after the load was given up; the menu loads now.",
+                            now - given_up_at);
+                    } catch (...) {}
+                }
+                break;
+            case MenuWait::Step::stuck:
+                if (!menu_wait.asked) {
+                    try {
+                        logging::log(logging::Level::error, logging::Channel::runtime,
+                            "Texture streaming: the given-up map was still loading {} s after the client left it ({}); the menu is not "
+                            "loaded over it.",
+                            MenuWait::settle_max_ms / 1000,
+                            batches == ~0u ? std::string("its batches in flight could not be read") :
+                                             std::to_string(batches) + " batch(es) of textures in flight");
+                    } catch (...) {}
+                }
+                say_stuck(client_state, (now - given_up_at) / 1000);
+                break;
+            case MenuWait::Step::wait: break;
+            }
+        }
+        if (returning) {
+            if (left_level && !told_at_menu && client_state == LoadWatch::active) {
+                told_at_menu = true;
+                giving_up.store(false);
+                const auto state = use();
+                try {
+                    logging::log(logging::Level::info, logging::Channel::runtime,
+                        "Texture streaming: back at the menu after the load was given up; {} of {} streamed textures in use.", state.taken,
+                        state.limit);
+                    overlay::show_message(stopped_title,
+                        "The map needed more textures than the game can hold (" + std::to_string(state.limit) + "), so it was stopped: " +
+                            std::to_string(told_lost) + " of them had no room. Turn off some mods and try again.",
+                        card_label);
+                } catch (...) {}
+            }
+            if (left_level && LoadWatch::loading(client_state)) {
+                leaving(false);
+                if (counter(held_back_at)) {
+                    hold_back(0);
+                    try {
+                        logging::log(logging::Level::info, logging::Channel::runtime,
+                            "Texture streaming: the {} slots held back are free for the menu's load ({} of {} in use).", kept_back,
+                            use().taken, use().limit);
+                    } catch (...) {}
+                }
+            }
+            if (left_level && client_state == LoadWatch::active) {
+                returning = false;
+                hold_back(kept_back);
+            }
+        }
+    }
     static ULONGLONG next{};
     static bool warned{}, full{};
     static std::uint32_t most{};
     const auto now = GetTickCount64();
     if (now < next) return;
     next = now + 2000;
+    if (soft_full.load()) return_trailing_slots();
     const auto state = use();
     if (!state.known) return;
     const auto percent = static_cast<unsigned>(std::uint64_t{state.taken} * 100 / state.limit);
@@ -241,19 +912,34 @@ void tick() noexcept {
             logging::log(logging::Level::info, logging::Channel::runtime, "Texture streaming: {} of {} streamed textures in use ({}%).",
                 state.taken, state.limit, percent);
         }
-        if (state.taken >= state.limit && !full) {
+        if (state.taken + state.held_back >= state.limit && !full) {
             full = true;
-            logging::log(logging::Level::error, logging::Channel::runtime,
-                "Texture streaming: all {} streamed textures are in use; the game hangs when it needs one more.", state.limit);
-            overlay::notify(overlay::NoticeLevel::error, "Too many textures loaded",
-                "The game is out of room for textures and may freeze. Uninstall some mods to play safely.");
+            if (state.soft_full) {
+                logging::log(logging::Level::error, logging::Channel::runtime,
+                    "Texture streaming: {} of {} streamed textures are in use ({} held back for going back to the menu); until some are "
+                    "freed a new texture goes without a slot, and a map load that loses one is stopped for the menu.", state.taken,
+                    state.limit, state.held_back);
+                if (!returning && !told_cannot_leave) // (a load given up says what happens itself)
+                    overlay::notify(overlay::NoticeLevel::error, "Too many textures loaded",
+                        "The game is out of room for textures, so new ones cannot load. A map that cannot finish loading is stopped and "
+                        "you go back to the menu. Turn off some mods.");
+            } else {
+                logging::log(logging::Level::error, logging::Channel::runtime,
+                    "Texture streaming: all {} streamed textures are in use; the game hangs when it needs one more.", state.limit);
+                overlay::notify(overlay::NoticeLevel::error, "Too many textures loaded",
+                    "The game is out of room for textures and may freeze. Uninstall some mods to play safely.");
+            }
         } else if (percent >= 90 && !warned) {
             warned = true;
-            logging::log(logging::Level::warning, logging::Channel::runtime,
-                "Texture streaming: {} of {} streamed textures in use ({}%); the game hangs at the limit.", state.taken, state.limit, percent);
+            logging::log(logging::Level::warning, logging::Channel::runtime, "Texture streaming: {} of {} streamed textures in use ({}%); {}",
+                state.taken, state.limit, percent,
+                state.soft_full ? "past the limit a map that needs more is stopped before it is drawn and the game goes back to the menu."
+                                : "the game hangs at the limit.");
             overlay::notify(overlay::NoticeLevel::warning, "Close to the texture limit",
                 std::to_string(state.taken) + " of " + std::to_string(state.limit) +
-                    " textures are loaded, and the game freezes at the limit. Do not install any more mods, or uninstall some.");
+                    (state.soft_full ? " textures are loaded. Past the limit a map that needs more is stopped and you go back to the menu. "
+                                       "Do not install any more mods, or turn some off."
+                                     : " textures are loaded, and the game freezes at the limit. Do not install any more mods, or uninstall some."));
         } else if (percent < 80) {
             warned = full = false; // told again the next time it comes close
         }

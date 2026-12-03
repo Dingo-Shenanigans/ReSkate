@@ -14,10 +14,70 @@ inline constexpr Fingerprint level_transition_caller_contract{0x2e773ce, {
 inline constexpr Fingerprint level_request_contract{0x2e722b0, {
     0x89,0x54,0x24,0x10,0x48,0x83,0xec,0x28,0x4c,0x8b,0xc1,0x48,0x81,0xc1,0xe0,0x00,
     0x00,0x00,0x83,0x79,0x40,0x00,0x74,0x11,0x49,0x8b,0x80,0xe8,0x00,0x00,0x00,0x39}};
+// The client: its state (client_state.h) at +0xc4, its context at +8; the context's connection to the
+// world it plays is at the offset kept at engine::context_client_connection_offset.
+inline constexpr std::uint32_t client_state = 0xc4, client_context = 0x8;
+// Lost connection (client_state.h): its handler (client vtable +0xa0) waits until the loading screen is
+// free, unloads, and goes to Startup, from where the menu's level loads again.
+inline constexpr std::uint32_t lost_connection = 2;
 // Native connection closes independently of the ReSkate Steam session.
+// void(connection, reason): records the reason (a djb2-xor hash of its name) unless one is there, and
+// moves a connected connection (state 2 or 3, at +0x120) to 4, closing; the client then leaves its
+// level for the menu. A world in the same process gives its client up this way with
+// SecureReason_TimedOut when nothing comes for some seconds (a stall of the game itself), which takes
+// the player back to the splash screen's menu (2026-11-23). That only happens from a level that is up:
+// a client still loading stays where it is (2026-12-02), and is sent to Lost connection itself
+// (level_request_contract, the request for a next state).
+inline constexpr std::uint32_t reason_timed_out = 0xb59c9896;
 inline constexpr Fingerprint connection_disconnect_contract{0x2e9f090, {
     0x81,0xfa,0xcd,0xbe,0x2c,0x10,0x74,0x12,0x81,0xb9,0x24,0x01,0x00,0x00,0xcd,0xbe,
     0x2c,0x10,0x75,0x06,0x89,0x91,0x24,0x01,0x00,0x00,0x8b,0x81,0x20,0x01,0x00,0x00}};
+// Startup (client_state.h), where Lost connection leaves the client, is the title screen. Going on to
+// the menu's level is a timer's of the front end. When the client reaches Startup the timer's message
+// handler (FUN_14059a2e0, message 0xb0195556) looks at its state: idle (0), it counts down a wait from
+// a settings object, 30 s; a level waiting in it (1, as after the load that follows boot), it asks for
+// that level at once; counting (2), it does nothing. Its update (FUN_1405a0a70) asks for the menu's
+// level when the count runs out. A load given up later sat the player in front of that load's own
+// loading screen for the 30 s (2026-12-02). The settings object is made again for each level, so its
+// wait cannot be set ahead; the timer's own count can.
+// The timer: at +`startup_timer` of the object the global at `startup_timer_owner` points to; its
+// state at +`startup_timer_state` and the seconds left, a float, at +`startup_timer_left`. Each from
+// the code that uses it:
+//   startup_timer_owner_use (the game's update): mov rcx, [rip + owner] / test / je / ... / call FUN_1405b5d70
+//   startup_timer_use (FUN_1405b5d70): mov rcx, [rsi + 0x78] / test / je / vmovaps / call FUN_1405a0a70
+//   startup_timer_update (FUN_1405a0a70): cmp dword [rcx + 8], 2 / ... / vmovss xmm0, [rcx + 0x40] / ...
+//   startup_timer_handler (FUN_14059a2e0): ... / cmp eax, 0xb0195556 / ... / mov ecx, [rcx + 8] / test /
+//     je (count down) / cmp ecx, 1 / jne (nothing)
+inline constexpr std::uint32_t startup_timer_owner = 0x71efd10, startup_timer = 0x78, startup_timer_state = 0x8,
+                               startup_timer_left = 0x40;
+inline constexpr std::uint32_t startup_timer_idle = 0, startup_timer_waiting = 1, startup_timer_counting = 2;
+inline constexpr std::uint32_t startup_timer_owner_use = 0x94ec1e, startup_timer_use = 0x5b5ee8, startup_timer_update = 0x5a0a85,
+                               startup_timer_handler = 0x59a2e0;
+inline constexpr std::array<std::uint8_t, 0x22> startup_timer_owner_use_bytes{
+    0x48,0x8b,0x0d,0xeb,0x10,0x8a,0x06,0x48,0x85,0xc9,0x74,0x16,0xc5,0xf8,0x57,0xc0,0xc4,0xe1,0xfb,0x2a,
+    0x07,0xc5,0xfb,0x59,0xce,0xc5,0xf3,0x5a,0xc9,0xe8,0x30,0x71,0xc6,0xff};
+inline constexpr std::array<std::uint8_t, 0x12> startup_timer_use_bytes{
+    0x48,0x8b,0x4e,0x78,0x48,0x85,0xc9,0x74,0x09,0xc5,0xf8,0x28,0xce,0xe8,0x76,0xab,0xfe,0xff};
+inline constexpr std::array<std::uint8_t, 0x2d> startup_timer_update_bytes{
+    0x83,0x79,0x08,0x02,0x48,0x8b,0xd9,0x0f,0x85,0xd8,0x00,0x00,0x00,0xc5,0xfa,0x10,0x41,0x40,0xc5,0xfa,
+    0x5c,0xc9,0xc5,0xf8,0x29,0x74,0x24,0x60,0xc5,0xc8,0x57,0xf6,0xc5,0xf8,0x2f,0xf1,0xc5,0xfa,0x11,0x49,
+    0x40,0x0f,0x82,0xb0,0x00};
+inline constexpr std::array<std::uint8_t, 0x3a> startup_timer_handler_bytes{
+    0x48,0x89,0x5c,0x24,0x18,0x57,0x48,0x83,0xec,0x20,0x8b,0x42,0x0c,0x48,0x8b,0xf9,0x3d,0xb4,0x37,0x00,
+    0xa5,0x0f,0x84,0xdb,0x00,0x00,0x00,0x3d,0x56,0x55,0x19,0xb0,0x0f,0x85,0xe1,0x00,0x00,0x00,0x8b,0x49,
+    0x08,0x85,0xc9,0x0f,0x84,0x84,0x00,0x00,0x00,0x83,0xf9,0x01,0x0f,0x85,0xcd,0x00,0x00,0x00};
+// The other way on from Startup: the client's state callback (level_transition_contract), on reaching
+// Startup, asks at once for the level it keeps when its byte at +`client_reload_on_startup` is set
+// (unless a setting at +0x169 says not to): a "load level" message (0xa23a0e7c, 0x4551edba) that the
+// front end passes on, so the timer above never counts. The client's message handler (FUN_142e6de70)
+// sets the byte when a load comes to it as a message; this is the only place that reads it. A load
+// given up right after boot went that way, to the menu within half a second, before the world that kept
+// the given-up map had stopped loading it (2026-12-02).
+//   startup_reload_check: cmp byte [rax + 0x169], 0 / jne / cmp byte [rsi + 0x409], 0 / je   (rsi = the client)
+inline constexpr std::uint32_t client_reload_on_startup = 0x409, startup_reload_check = 0x2e6c129;
+inline constexpr std::array<std::uint8_t, 0x1a> startup_reload_check_bytes{
+    0x80,0xb8,0x69,0x01,0x00,0x00,0x00,0x0f,0x85,0x24,0x03,0x00,0x00,0x80,0xbe,0x09,0x04,0x00,0x00,0x00,
+    0x0f,0x84,0x17,0x03,0x00,0x00};
 // RimeLoadScreen::selectInfo(this, boot): called before the next description is
 // delivered during local root reloads. Return an authored RimeLoadScreenInfo.
 inline constexpr Fingerprint loading_screen_select_contract{0x43d3d00, {
