@@ -3393,7 +3393,20 @@ std::string run(std::string_view verb, const std::vector<std::string> &a) {
         if (action == "apply") {
             std::string why;
             if (!editable(&why)) return "error: " + why;
-            return apply_preset(name);
+            // One of the player's own presets at a time: loading one turns off any other of theirs that is on, so MY PRESETS
+            // shows only the one loaded as on. Before, the one loaded before stayed ON beside it. Built-in presets stay on
+            // with it, as their values say. The new one first, and the others off only once it has been applied: one that
+            // cannot be leaves the player's current preset on. Turning one off sets those still on again, the new one
+            // among them, so its values end on top where they share any.
+            const auto own = [&](std::string_view preset) {
+                return std::ranges::any_of(s.user, [&](const auto &user) { return ascii_lower(user.first) == ascii_lower(preset); });
+            };
+            const auto on_before = s.active;
+            auto result = apply_preset(name);
+            if (result.starts_with("error:") || !own(name)) return result;
+            for (const auto &other : on_before)
+                if (own(other) && ascii_lower(other) != ascii_lower(name)) (void)remove_preset(other);
+            return result;
         }
         if (action == "save") {
             if (name.size() > max_preset_name) return "error: that name is too long.";
