@@ -1,4 +1,5 @@
 #include "plugin_sound.h"
+#include "plugin_music.h"
 #include "Extension/Multiplayer/Remote/native_skater.h"
 #include "Extension/Multiplayer/Voice/native_voice.h"
 #include "Extension/Skater/client_source_spawn.h"
@@ -28,6 +29,7 @@ constexpr float longest_frame = 0.1f, tail_seconds = 0.4f;
 
 struct Playing {
     Voice voice;
+    MusicSource music; // Release the source before its mapped samples.
     double cursor{};
     // Seconds of the sound the game holds beyond what it has played, as far as can be told: what
     // was made, less the time gone by. Each frame makes it up to the lead again, however long the
@@ -38,6 +40,7 @@ struct Playing {
     float gain{};      // the gain its last samples were made at: the next ramp from it
     float tail{};
     bool ended{};
+    bool started{};    // its first samples have been made
     audio::MotorSynth synth{static_cast<int>(native_voice_rate)};
 };
 struct Player {
@@ -67,6 +70,22 @@ std::uint64_t start(Voice voice) {
     if (mine >= most_each || p.voices.size() >= most_all) return 0;
     const auto id = p.next_id++;
     Playing playing;
+    if (voice.stream) {
+        unsigned total = 0, owned = 0;
+        for (const auto& [key, active] : p.voices) {
+            if (!active.voice.stream) continue;
+            ++total;
+            if (active.voice.owner == voice.owner) ++owned;
+        }
+        if (owned >= 2 || total >= 8) return 0;
+        playing.music = play_pcm(std::as_bytes(voice.stream->pcm), voice.stream->channels, voice.stream->rate,
+                                 voice.loop, voice.music_loop, voice.volume, voice.pitch);
+        if (!playing.music) return 0;
+    } else if (voice.clear && voice.wave) {
+        const auto samples = std::span(voice.wave->samples).subspan(voice.sample_range.first, voice.sample_range.frames);
+        playing.music = play_pcm(std::as_bytes(samples), 1, plugins::wave_rate, voice.loop, {}, voice.volume, voice.pitch);
+        if (!playing.music) return 0;
+    }
     playing.voice = std::move(voice);
     p.voices.emplace(id, std::move(playing));
     return id;
@@ -78,11 +97,23 @@ Voice* find(std::uint64_t id, std::string_view owner) {
 }
 void stop(std::uint64_t id, std::string_view owner) {
     auto& p = player();
-    if (const auto found = p.voices.find(id); found != p.voices.end() && found->second.voice.owner == owner) found->second.ended = true;
+    if (const auto found = p.voices.find(id); found != p.voices.end() && found->second.voice.owner == owner) {
+        if (found->second.music) p.voices.erase(found);
+        else found->second.ended = true;
+    }
 }
 void stop_all(std::string_view owner) {
-    for (auto& [id, playing] : player().voices)
-        if (playing.voice.owner == owner) playing.ended = true;
+    auto& voices = player().voices;
+    for (auto it = voices.begin(); it != voices.end();) {
+        if (it->second.voice.owner == owner) {
+            if (it->second.music) {
+                it = voices.erase(it);
+                continue;
+            }
+            it->second.ended = true;
+        }
+        ++it;
+    }
 }
 
 void tick(std::uintptr_t base, std::uintptr_t client, bool ready) noexcept {
@@ -119,6 +150,18 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool ready) noexcept {
         for (auto it = p.voices.begin(); it != p.voices.end();) {
             auto& [id, playing] = *it;
             auto& v = playing.voice;
+            if (playing.music) {
+                XAUDIO2_VOICE_STATE state{};
+                playing.music->GetState(&state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+                if (!state.BuffersQueued) {
+                    it = p.voices.erase(it);
+                    continue;
+                }
+                playing.music->SetVolume(v.volume);
+                playing.music->SetFrequencyRatio(v.pitch);
+                ++it;
+                continue;
+            }
             const auto at = v.listener ? ear : v.position ? *v.position : skater ? *skater : ear;
             const float d = distance(ear, at), range = std::max(v.range, 1.0f);
             const float fall = std::clamp(1.0f - d / range, 0.0f, 1.0f);
@@ -138,7 +181,17 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool ready) noexcept {
                 ++it;
                 continue;
             }
-            playing.ahead -= passed;
+            // A sound's first frame: none of it has played, so no time has gone by for it, and a
+            // recording starts at its own volume. (It was treated as run dry and faded in: the
+            // frame's length was skipped from its start and the rest came up from silence over the
+            // first block, which took the crack off every gunshot: its first 17 ms at 60 frames a
+            // second. The engine sound still comes up from silence: it has no start to keep.)
+            if (!playing.started) {
+                playing.started = true;
+                if (v.wave) playing.gain = gain;
+            } else {
+                playing.ahead -= passed;
+            }
             const double step_rate = v.wave ? std::clamp(static_cast<double>(v.pitch), 0.25, 4.0) * native_voice_rate : 0.0;
             if (silent) {
                 // Nothing is held for it: it goes on in time, unheard, and starts with a lead again.

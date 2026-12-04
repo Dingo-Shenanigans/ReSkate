@@ -14,6 +14,7 @@
 #include "Engine/Vfs/thunderstore_package.h"
 #include "Engine/Vfs/initfs.h"
 #include "Engine/Core/Log/logging.h"
+#include "Engine/Core/Platform/user_data_paths.h"
 #include "Engine/Game/Multiplayer/session_tools.h"
 #include "Extension/Multiplayer/Session/session.h"
 #include "Extension/UI/NativeMenu/ui_sound.h"
@@ -210,6 +211,8 @@ public:
     }
     std::vector<plugin_ui::Action> take_actions() override { return server_ ? std::vector<plugin_ui::Action>{} : plugin_ui::take_actions(); }
     bool http_request(HttpRequest request) override { return http::start(std::move(request)); }
+    std::optional<HttpProgress> http_progress(std::string_view plugin, std::uint64_t id) override { return http::progress(plugin, id); }
+    void http_cancel(std::string_view plugin, std::uint64_t id) override { http::cancel(plugin, id); }
     Game& game() override { return real_game(base, storage_); }
     std::vector<HttpResponse> take_http_responses() override { return http::take(); }
 
@@ -543,13 +546,13 @@ void watch() {
     }
 }
 
+// Plugins' own storage, under a separate user-data root in a launch with --dev-data-root, where a
+// root that cannot be used stops plugins with its reason: the folder beside the game is not
+// separate. Otherwise empty, as before, when LocalAppData cannot be found, and storage then goes
+// beside the game.
 std::filesystem::path local_storage() {
-    PWSTR raw{};
-    std::filesystem::path result;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw)) && raw)
-        result = std::filesystem::path(raw) / L"ReSkate" / L"Plugins";
-    CoTaskMemFree(raw);
-    return result;
+    if (user_data::development_requested()) return user_data::known_folder_root() / L"Plugins";
+    try { return user_data::known_folder_root() / L"Plugins"; } catch (...) { return {}; }
 }
 }
 

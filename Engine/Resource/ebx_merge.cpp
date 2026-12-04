@@ -1,5 +1,6 @@
 #include "ebx_merge.h"
 
+#include "ebx_boxed.h"
 #include "ebx_carry.h"
 #include "ebx_writer.h"
 
@@ -9,9 +10,11 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -92,10 +95,12 @@ std::string type_or_none(const Document& document, std::int32_t descriptor) {
         ? document.types[static_cast<std::size_t>(descriptor)].name : std::string{};
 }
 
-// The type a type reference or box names: its code counts in the EFIX type list.
-Guid fixup_guid(const Document& document, std::uint32_t encoded) {
+// The type a type reference or a box names: its code counts in the EFIX type list, which each
+// document numbers on its own, so the type is that row's guid. Nothing for a row out of range.
+std::optional<Guid> fixup_guid(const Document& document, std::uint32_t encoded) {
     const auto index = encoded >> 2;
-    return index < document.fixupTypeGuids.size() ? document.fixupTypeGuids[index] : Guid{};
+    if (index >= document.fixupTypeGuids.size()) return std::nullopt;
+    return document.fixupTypeGuids[index];
 }
 
 constexpr auto unmatched = static_cast<std::size_t>(-1);
@@ -133,81 +138,128 @@ bool same(double left, double right) { return std::bit_cast<std::uint64_t>(left)
 bool same(const ResourceReference& left, const ResourceReference& right) { return left.id == right.id; }
 template <typename Type> bool same(const Type& left, const Type& right) { return left == right; }
 
+// Which of the base's entries each entry of one of the result's lists is (-1 for one an edit
+// put in), for every list inside the document an edit has resized so far, by its path: the
+// instance, the fields down to the list and the base's place of each list entry on the way.
+// Paths in the base's terms stay the same however the edits move the result's entries about.
+using Origins = std::map<std::string, std::vector<std::ptrdiff_t>, std::less<>>;
+// The references the edits so far put into each such list, by path.
+using Inserted = std::map<std::string, std::set<std::pair<PointerKind, std::int32_t>>, std::less<>>;
+
+// One step from a list of the base to the same list in an edit.
+struct Step {
+    enum class Kind { keep, remove, insert } kind{};
+    std::size_t base{};   // keep, remove: the base's entry
+    std::size_t edit{};   // keep, insert: the edit's entry
+    std::size_t gap{};    // insert: the base entry it goes in front of (the base's length for the end)
+};
+
 // Finds what one edit changed in place. The base and the edit are walked side
 // by side, along with the result: it began as a copy of the base, so it has the
 // same shape, and may already hold what an earlier edit changed. Nothing is
 // written until the whole edit has been seen, so an edit either has all its
 // values taken or none of them.
-// A list entry in the result, by its list and place: an entry an edit took whole is kept apart from
-// the changes later edits made to the base's entry there.
-using EntryPlace = std::pair<const Value::Array*, std::size_t>;
-
-bool same_value(const Value& left, const Value& right);
-
 class InPlace final {
 public:
-    InPlace(const Document& base, const Document& edit, const std::vector<std::size_t>& match,
-            const std::set<EntryPlace>* taken = nullptr)
-        : base_(base), edit_(edit), match_(match), taken_(taken) {}
+    InPlace(const Document& base, const Document& edit, Document& result, const std::vector<std::size_t>& match,
+            Origins& origins)
+        : base_(base), edit_(edit), result_(result), match_(match), origins_(origins) {}
+
+    // The instance whose fields come next.
+    void at(std::size_t instance) { path_ = "#" + std::to_string(instance); }
 
     void fields(const Object& base, const Object& edit, Object& result, bool root) {
         if (base.fields.size() != edit.fields.size() || base.fields.size() != result.fields.size()) { uncarried = true; return; }
         for (std::size_t index = 0; index < base.fields.size(); ++index) {
             if (base.fields[index].name != edit.fields[index].name) { uncarried = true; return; }
+            const auto length = path_.size();
+            path_ += '/';
+            path_ += base.fields[index].name;
             value(base.fields[index].value, edit.fields[index].value, result.fields[index].value, root);
+            path_.resize(length);
         }
     }
 
-    void apply() {
-        for (const auto& [to, from] : changes_) to->data = from->data;
+    // Writes what the edit changed. `carrier` brings the entries it put into lists across.
+    void apply(detail::Carrier& carrier, Inserted& inserted, std::size_t& repeated) {
+        // Before any list is rebuilt, while every box is still where the walk found it.
         for (auto* box : touched_) box->rewritten = true;
+        for (const auto& [to, from] : changes_) to->data = from->data;
+        for (const auto& [to, from] : shadow_) to->data = from->data;
+        for (const auto& patch : patches_) {
+            if (patch.text) write_boxed_text(result_, patch.offset, *patch.text);
+            else write_boxed_bytes(result_, patch.offset, patch.bytes);
+        }
+        // Inner lists were recorded before the lists that hold them, so each is still
+        // where it was found when it is rebuilt.
+        for (auto& change : lists_) {
+            auto& old = std::get<Value::Array>(change.list->data);
+            std::ranges::stable_sort(change.inserts, {}, &std::pair<std::size_t, const Value*>::first);
+            const std::set<std::size_t> removed(change.removed.begin(), change.removed.end());
+            auto& earlier = inserted[change.path];
+            std::set<std::pair<PointerKind, std::int32_t>> mine;
+            Value::Array next;
+            std::vector<std::ptrdiff_t> origin;
+            std::size_t pending{};
+            // The entries this edit put in front of base entry `gap` and those before it.
+            const auto place = [&](std::size_t gap) {
+                for (; pending < change.inserts.size() && change.inserts[pending].first <= gap; ++pending) {
+                    auto carried = carrier.value(*change.inserts[pending].second);
+                    // Two edits that put the same reference in one list mean it once.
+                    if (const auto* reference = std::get_if<PointerReference>(&carried.data);
+                        reference && reference->kind != PointerKind::null) {
+                        const std::pair key{reference->kind, reference->index};
+                        if (earlier.contains(key)) { ++repeated; continue; }
+                        mine.insert(key);
+                    }
+                    next.push_back(std::move(carried));
+                    origin.push_back(-1);
+                }
+            };
+            for (std::size_t index = 0; index < old.size(); ++index) {
+                const auto from = change.origin[index];
+                if (from >= 0) {
+                    place(static_cast<std::size_t>(from));
+                    if (removed.contains(static_cast<std::size_t>(from))) continue;
+                }
+                next.push_back(std::move(old[index]));
+                origin.push_back(from);
+            }
+            place(static_cast<std::size_t>(-1));
+            old = std::move(next);
+            origins_[change.path] = std::move(origin);
+            earlier.merge(mine);
+        }
     }
 
     // Takes in what was found in another instance of the same edit, so that the edit's changes
     // are still applied, or kept out, together.
     void absorb(InPlace&& other) {
         changes_.insert(changes_.end(), other.changes_.begin(), other.changes_.end());
+        shadow_.insert(shadow_.end(), other.shadow_.begin(), other.shadow_.end());
+        patches_.insert(patches_.end(), std::make_move_iterator(other.patches_.begin()), std::make_move_iterator(other.patches_.end()));
+        lists_.insert(lists_.end(), std::make_move_iterator(other.lists_.begin()), std::make_move_iterator(other.lists_.end()));
         for (auto* box : other.touched_)
             if (std::ranges::find(touched_, box) == touched_.end()) touched_.push_back(box);
-        appends.insert(appends.end(), other.appends.begin(), other.appends.end());
-        wholes.insert(wholes.end(), other.wholes.begin(), other.wholes.end());
         values += other.values;
         contested += other.contested;
+        entries += other.entries;
         uncarried |= other.uncarried;
         unread |= other.unread;
     }
 
     // Whether the walk saw any change at all.
-    [[nodiscard]] bool changed() const noexcept { return values || uncarried || unread || !appends.empty() || !wholes.empty(); }
-
-    // Entries an edit appended to a list below the root's own: carried once the edit's other
-    // changes are known to come across, because they may point into the edit's own document.
-    struct Append {
-        Value::Array* target{};
-        const Value::Array* source{};
-        std::size_t from{};
-        BoxedReference* box{};   // the innermost box around the list, if any: written afresh
-    };
-    std::vector<Append> appends;
-
-    // Entries of lists below the root's own that the edit changed in a way that cannot be combined
-    // value by value, while the result still had the base's entry there: taken as the edit has them,
-    // once its other changes are known to come across.
-    struct Whole {
-        Value::Array* list{};
-        std::size_t index{};
-        const Value* source{};
-    };
-    std::vector<Whole> wholes;
+    [[nodiscard]] bool changed() const noexcept { return values || entries || uncarried || unread; }
 
     std::size_t values{};     // values the edit changed from the base
     std::size_t contested{};  // of those, ones the result already had changed to something else
+    std::size_t entries{};    // list entries the edit put in or took out, inside the document
     bool uncarried{};         // a change was seen that cannot be taken
     bool unread{};            // somewhere a change could not be looked for
 
 private:
-    std::vector<BoxedReference*> boxes_;    // the result's boxes the walk is inside, innermost last
-    std::vector<BoxedReference*> touched_;  // the result's boxes a change was taken into
+    enum class Side { edit, result };
+
     template <typename Type> bool plain(const Value& base, const Value& edit, Value& result) {
         const auto* before = std::get_if<Type>(&base.data);
         if (!before) return false;
@@ -243,77 +295,392 @@ private:
         }
         if (const auto* before = std::get_if<Value::Array>(&base.data)) {
             const auto& after = std::get<Value::Array>(edit.data);
-            auto& mine = std::get<Value::Array>(result.data);
-            // A list grows at its end, wherever it is, and what was appended comes across on its
-            // own (an authored recipe's equips, for one, are a list inside a struct on the root).
-            // A list that shrank has entries no longer told apart by place.
-            if (after.size() < before->size()) { uncarried = true; return; }
-            if (mine.size() < before->size()) { uncarried = true; return; }
-            for (std::size_t index = 0; index < before->size(); ++index) {
-                if (!rootList) {
-                    if (taken_ && taken_->contains({&mine, index})) {
-                        // An earlier edit's own entry stands here now: a change this edit made to the
-                        // base's entry has no place in it.
-                        InPlace probe(base_, edit_, match_);
-                        probe.value((*before)[index], after[index], const_cast<Value&>((*before)[index]), false);
-                        if (probe.changed()) uncarried = true;
-                        continue;
-                    }
-                    // An entry of a list below the root's own that the edit changed in a way that
-                    // cannot be combined value by value (a reference pointed elsewhere, its own list
-                    // shortened) comes across whole when the result still has the base's entry there:
-                    // no edit before this one changed it, and one after it that does is kept out.
-                    // A mod that moves buttons from one of the skater page's tile lists to the other
-                    // changes entries that way, and another mod adding a button at the end of the same
-                    // list leaves the entries it moved alone.
-                    InPlace entry(base_, edit_, match_, taken_);
-                    entry.boxes_ = boxes_;
-                    entry.value((*before)[index], after[index], mine[index], false);
-                    if (entry.uncarried && !entry.unread && same_value((*before)[index], mine[index])) {
-                        wholes.push_back({&mine, index, &after[index]});
-                        ++values;
-                        touch();
-                        continue;
-                    }
-                    absorb(std::move(entry));
-                    continue;
-                }
-                value((*before)[index], after[index], mine[index], false);
+            if (!rootList) {
+                list(*before, after, result);
+                return;
             }
-            if (!rootList && after.size() > before->size()) {
-                appends.push_back({&mine, &after, before->size(), boxes_.empty() ? nullptr : boxes_.back()});
-                touch();
+            // A list on the root grows at its end, and what was appended comes
+            // across on its own (merge_documents). One that shrank is not taken.
+            auto& mine = std::get<Value::Array>(result.data);
+            if (after.size() < before->size() || mine.size() < before->size()) { uncarried = true; return; }
+            for (std::size_t index = 0; index < before->size(); ++index) {
+                const auto length = path_.size();
+                path_ += '[' + std::to_string(index) + ']';
+                value((*before)[index], after[index], mine[index], false);
+                path_.resize(length);
             }
             return;
         }
         if (const auto* before = std::get_if<TypeReference>(&base.data)) {
-            const auto& after = std::get<TypeReference>(edit.data);
-            if (before->primitive != after.primitive) uncarried = true;
-            else if (before->primitive) uncarried |= before->primitiveType != after.primitiveType;
-            else uncarried |= fixup_guid(base_, before->encoded) != fixup_guid(edit_, after.encoded);
+            uncarried |= !same_type(*before, std::get<TypeReference>(edit.data), edit_);
             return;
         }
-        if (const auto* before = std::get_if<BoxedReference>(&base.data)) {
-            const auto& after = std::get<BoxedReference>(edit.data);
-            auto& mine = std::get<BoxedReference>(result.data);
-            if ((before->encodedType == 0) != (after.encodedType == 0)) { uncarried = true; return; }
-            if (before->encodedType == 0) return;
-            // A box whose content could not be read on every side: a change inside it is not seen.
-            if (!before->content || !after.content || !mine.content) { unread = true; return; }
-            const auto& was = *before->content;
-            const auto& now = *after.content;
-            if (was.kind != now.kind || was.type != now.type || was.primitiveType != now.primitiveType) { uncarried = true; return; }
-            // A change inside comes across like any other, and the box is then written afresh.
-            boxes_.push_back(&mine);
-            value(was.value, now.value, mine.content->value, false);
-            boxes_.pop_back();
+        if (const auto* before = std::get_if<BoxedReference>(&base.data))
+            boxed(*before, std::get<BoxedReference>(edit.data), std::get<BoxedReference>(result.data));
+    }
+
+    bool same_type(const TypeReference& before, const TypeReference& after, const Document& other) const {
+        if (before.primitive != after.primitive) return false;
+        if (before.primitive) return before.primitiveType == after.primitiveType;
+        if (before.encoded == 0 || after.encoded == 0) return before.encoded == after.encoded;
+        const auto from = fixup_guid(base_, before.encoded), to = fixup_guid(other, after.encoded);
+        if (from && to) return *from == *to;
+        return type_or_none(base_, before.descriptor) == type_or_none(other, after.descriptor);
+    }
+
+    // A boxed value is read field by field from the bytes each document holds, and a change to
+    // one of its numbers or texts is written over the result's bytes (ebx_boxed.h). Its shape
+    // has to stay as the base has it: what it holds is laid out where the document was written.
+    // A box whose shape an edit did change (a list inside it grew, as a mod adding a tab to a
+    // customization page does), or whose bytes cannot be read leaf by leaf, is followed through
+    // what the reader made of it instead, and is then written afresh.
+    void boxed(const BoxedReference& before, const BoxedReference& after, BoxedReference& current) {
+        if ((before.encodedType == 0) != (after.encodedType == 0)) { uncarried = true; return; }
+        if (before.encodedType == 0) return;
+        // An earlier edit had this box written afresh, so its bytes no longer say what it holds;
+        // and a box inside one being followed through its content is followed the same way.
+        if (current.rewritten || !boxes_.empty()) { inside(before, after, current); return; }
+        const auto was = read_boxed(base_, before), now = read_boxed(edit_, after), mine = read_boxed(result_, current);
+        const bool readable = was && now && mine && mine->size() == was->size();
+        const auto alike = [&] {
+            if (now->size() != was->size()) return false;
+            for (std::size_t index = 0; index < was->size(); ++index) {
+                const auto& from = (*was)[index];
+                const auto& to = (*now)[index];
+                if (from.kind != to.kind || (*mine)[index].kind != from.kind) return false;
+                if ((from.kind == BoxedLeaf::Kind::shape || from.kind == BoxedLeaf::Kind::type) && from.text != to.text) return false;
+            }
+            return true;
+        };
+        if (!readable || !alike()) {
+            if (before.content && after.content && current.content) inside(before, after, current);
+            else (readable ? uncarried : unread) = true;
+            return;
         }
+        // The content read with the box is kept as its bytes are changed, so an edit after this one
+        // that has to follow it through its content still sees this one's change.
+        if (before.content && after.content && current.content)
+            follow(before.content->value, after.content->value, current.content->value);
+        for (std::size_t index = 0; index < was->size(); ++index) {
+            const auto& from = (*was)[index];
+            const auto& to = (*now)[index];
+            const auto& held = (*mine)[index];
+            if (from.kind != to.kind || held.kind != from.kind) { uncarried = true; return; }
+            switch (from.kind) {
+            case BoxedLeaf::Kind::shape:
+            case BoxedLeaf::Kind::type:
+                if (from.text != to.text) { uncarried = true; return; }
+                break;
+            case BoxedLeaf::Kind::pointer:
+                reference(from.pointer, to.pointer);
+                break;
+            case BoxedLeaf::Kind::bytes:
+                if (from.bytes == to.bytes) break;
+                ++values;
+                if (held.bytes == to.bytes) break;
+                if (held.bytes != from.bytes) ++contested;
+                patches_.push_back({held.offset, to.bytes, std::nullopt});
+                break;
+            case BoxedLeaf::Kind::text:
+                if (from.text == to.text) break;
+                ++values;
+                if (held.text == to.text) break;
+                if (held.text != from.text) ++contested;
+                patches_.push_back({held.offset, {}, to.text});
+                break;
+            }
+        }
+    }
+
+    // A box followed through what the reader made of it (BoxedReference::content): what it holds
+    // is walked like any other value, so a list inside it is lined up as one outside a box is and a
+    // reference inside it still has to lead to the same place. A box a change is taken into is
+    // written afresh (apply).
+    void inside(const BoxedReference& before, const BoxedReference& after, BoxedReference& current) {
+        if (!before.content || !after.content || !current.content) { unread = true; return; }
+        const auto& was = *before.content;
+        const auto& now = *after.content;
+        const auto& mine = *current.content;
+        if (was.kind != now.kind || was.type != now.type || was.primitiveType != now.primitiveType) { uncarried = true; return; }
+        if (mine.kind != was.kind || mine.type != was.type || mine.primitiveType != was.primitiveType) { unread = true; return; }
+        const auto length = path_.size();
+        path_ += "/box";
+        boxes_.push_back(&current);
+        value(was.value, now.value, current.content->value, false);
+        boxes_.pop_back();
+        path_.resize(length);
+    }
+
+    // The same change made to the box's content as its bytes get (boxed): every number or text the
+    // edit changed, place by place. The leaves lined up, so the content has one shape on every side.
+    void follow(const Value& was, const Value& now, Value& mine) {
+        if (was.data.index() != now.data.index() || was.data.index() != mine.data.index()) return;
+        if (const auto* before = std::get_if<std::shared_ptr<Object>>(&was.data)) {
+            const auto& after = std::get<std::shared_ptr<Object>>(now.data);
+            auto& held = std::get<std::shared_ptr<Object>>(mine.data);
+            if (!*before || !after || !held || (*before)->fields.size() != after->fields.size() ||
+                held->fields.size() != after->fields.size())
+                return;
+            for (std::size_t index = 0; index < after->fields.size(); ++index)
+                follow((*before)->fields[index].value, after->fields[index].value, held->fields[index].value);
+            return;
+        }
+        if (const auto* before = std::get_if<Value::Array>(&was.data)) {
+            const auto& after = std::get<Value::Array>(now.data);
+            auto& held = std::get<Value::Array>(mine.data);
+            if (before->size() != after.size() || held.size() != after.size()) return;
+            for (std::size_t index = 0; index < after.size(); ++index) follow((*before)[index], after[index], held[index]);
+            return;
+        }
+        if (const auto* before = std::get_if<BoxedReference>(&was.data)) {
+            const auto& after = std::get<BoxedReference>(now.data);
+            auto& held = std::get<BoxedReference>(mine.data);
+            if (before->content && after.content && held.content)
+                follow(before->content->value, after.content->value, held.content->value);
+            return;
+        }
+        if (std::holds_alternative<PointerReference>(was.data) || std::holds_alternative<TypeReference>(was.data)) return;
+        const bool differs = std::visit([&](const auto& held) {
+            using Held = std::decay_t<decltype(held)>;
+            if constexpr (std::is_same_v<Held, std::monostate>) return false;
+            else if constexpr (std::is_same_v<Held, double> || std::is_same_v<Held, ResourceReference>) return !same(held, std::get<Held>(now.data));
+            else if constexpr (std::is_same_v<Held, bool> || std::is_same_v<Held, std::int64_t> ||
+                               std::is_same_v<Held, std::uint64_t> || std::is_same_v<Held, std::string> ||
+                               std::is_same_v<Held, Guid> || std::is_same_v<Held, Sha1>)
+                return held != std::get<Held>(now.data);
+            else return false;
+        }, was.data);
+        if (differs) shadow_.emplace_back(&mine, &now);
     }
 
     // A change taken inside a boxed value: every box around it is written afresh.
     void touch() {
         for (auto* box : boxes_)
             if (std::ranges::find(touched_, box) == touched_.end()) touched_.push_back(box);
+    }
+
+    // A list inside the document that an edit resized: its entries are lined up against the
+    // base's, so what the edit put in and took out is known by place, as Studio's array editing
+    // does, and an entry both have is compared as any other value. Entries go into the result's
+    // list where they stand among the base's entries; an earlier edit may already have moved
+    // those, which `origins_` keeps track of.
+    void list(const Value::Array& before, const Value::Array& after, Value& result) {
+        auto& mine = std::get<Value::Array>(result.data);
+        std::vector<std::ptrdiff_t> origin;
+        if (const auto found = origins_.find(path_); found != origins_.end()) {
+            origin = found->second;
+        } else {
+            origin.resize(before.size());
+            for (std::size_t index = 0; index < origin.size(); ++index) origin[index] = static_cast<std::ptrdiff_t>(index);
+        }
+        if (origin.size() != mine.size()) { unread = true; return; }
+        std::vector<std::ptrdiff_t> where(before.size(), -1);
+        for (std::size_t index = 0; index < origin.size(); ++index)
+            if (origin[index] >= 0 && static_cast<std::size_t>(origin[index]) < before.size())
+                where[static_cast<std::size_t>(origin[index])] = static_cast<std::ptrdiff_t>(index);
+
+        // A list of the same length is lined up too: one entry taken from the front and one put
+        // at the end is that, and not every entry changed. One with more than a few hundred
+        // entries changed is compared place by place, as before: that is one comparison for
+        // each entry, where lining it up would be one for each pair.
+        std::vector<Step> steps;
+        const auto limit = after.size() == before.size() ? std::size_t{1} << 16 : std::size_t{1} << 22;
+        if (auto aligned = align(before, after, limit)) {
+            steps = std::move(*aligned);
+        } else if (after.size() == before.size()) {
+            for (std::size_t index = 0; index < before.size(); ++index) steps.push_back({Step::Kind::keep, index, index, 0});
+        } else {
+            uncarried = true;
+            return;
+        }
+        ListChange change{&result, path_, origin, {}, {}};
+        for (const auto& step : steps) {
+            switch (step.kind) {
+            case Step::Kind::keep: {
+                const auto at = where[step.base];
+                if (at < 0) {
+                    // An earlier edit took the entry out; this edit's change to it is lost.
+                    if (!equal(before[step.base], after[step.edit], Side::edit)) { ++values; ++contested; }
+                    break;
+                }
+                const auto length = path_.size();
+                path_ += '[' + std::to_string(step.base) + ']';
+                value(before[step.base], after[step.edit], mine[static_cast<std::size_t>(at)], false);
+                path_.resize(length);
+                break;
+            }
+            case Step::Kind::remove: {
+                ++entries;
+                const auto at = where[step.base];
+                if (at < 0) break;   // an earlier edit took it out as well
+                if (!equal(before[step.base], mine[static_cast<std::size_t>(at)], Side::result)) ++contested;
+                change.removed.push_back(step.base);
+                break;
+            }
+            case Step::Kind::insert:
+                ++entries;
+                change.inserts.emplace_back(step.gap, &after[step.edit]);
+                break;
+            }
+        }
+        if (!change.removed.empty() || !change.inserts.empty()) {
+            lists_.push_back(std::move(change));
+            touch();
+        }
+    }
+
+    // Lines a list of the edit up against the base's: the entries both have in common, by
+    // their longest common run (after the ones at either end that agree), and between two of
+    // those the base's entries taken out and the edit's put in. As many of each between the
+    // same two common entries is the same entries changed, and those are compared in place.
+    std::optional<std::vector<Step>> align(const Value::Array& before, const Value::Array& after, std::size_t limit) const {
+        const auto n = before.size(), m = after.size();
+        std::size_t head{}, tail{};
+        while (head < n && head < m && equal(before[head], after[head], Side::edit)) ++head;
+        while (tail < n - head && tail < m - head && equal(before[n - 1 - tail], after[m - 1 - tail], Side::edit)) ++tail;
+        const auto rows = n - head - tail, columns = m - head - tail;
+        // Past `limit` comparisons the list is not lined up.
+        if (rows && columns && rows > limit / columns) return std::nullopt;
+        const auto width = columns + 1;
+        std::vector<std::uint32_t> common((rows + 1) * width);
+        std::vector<bool> alike(rows * columns);
+        for (auto row = rows; row-- > 0;)
+            for (auto column = columns; column-- > 0;) {
+                const bool same_ = equal(before[head + row], after[head + column], Side::edit);
+                alike[row * columns + column] = same_;
+                common[row * width + column] = same_ ? common[(row + 1) * width + column + 1] + 1
+                                                     : std::max(common[(row + 1) * width + column], common[row * width + column + 1]);
+            }
+        std::vector<Step> raw;
+        for (std::size_t index = 0; index < head; ++index) raw.push_back({Step::Kind::keep, index, index, 0});
+        for (std::size_t row = 0, column = 0; row < rows || column < columns;) {
+            if (row < rows && column < columns && alike[row * columns + column]) {
+                raw.push_back({Step::Kind::keep, head + row, head + column, 0});
+                ++row, ++column;
+            } else if (column < columns && (row == rows || common[row * width + column + 1] >= common[(row + 1) * width + column])) {
+                raw.push_back({Step::Kind::insert, 0, head + column, head + row});
+                ++column;
+            } else {
+                raw.push_back({Step::Kind::remove, head + row, 0, 0});
+                ++row;
+            }
+        }
+        for (std::size_t index = 0; index < tail; ++index) raw.push_back({Step::Kind::keep, n - tail + index, m - tail + index, 0});
+
+        std::vector<Step> steps;
+        for (std::size_t index = 0; index < raw.size();) {
+            if (raw[index].kind == Step::Kind::keep) { steps.push_back(raw[index++]); continue; }
+            std::vector<Step> taken, put;
+            for (; index < raw.size() && raw[index].kind != Step::Kind::keep; ++index)
+                (raw[index].kind == Step::Kind::remove ? taken : put).push_back(raw[index]);
+            if (taken.size() == put.size()) {
+                for (std::size_t pair = 0; pair < taken.size(); ++pair) {
+                    // An entry changed in a way that cannot be combined value by value (a reference
+                    // pointed elsewhere) is the base's entry taken out and the edit's put in instead:
+                    // a mod that moves buttons from one of the skater page's tile lists to the other
+                    // changes entries that way.
+                    if (combinable(before[taken[pair].base], after[put[pair].edit])) {
+                        steps.push_back({Step::Kind::keep, taken[pair].base, put[pair].edit, 0});
+                    } else {
+                        steps.push_back(taken[pair]);
+                        steps.push_back(put[pair]);
+                    }
+                }
+            } else {
+                steps.insert(steps.end(), taken.begin(), taken.end());
+                steps.insert(steps.end(), put.begin(), put.end());
+            }
+        }
+        return steps;
+    }
+
+    // Whether an entry of the edit can be compared in place with the base's entry it stands for:
+    // looked at as a change to a copy of the base's entry, which is never applied.
+    bool combinable(const Value& before, const Value& after) const {
+        Origins scratch;
+        InPlace probe(base_, edit_, result_, match_, scratch);
+        auto stand = detail::clone_value(before);
+        probe.value(before, after, stand, false);
+        return !probe.uncarried;
+    }
+
+    // Whether a value of the base and one of the edit (or of the result) are the same value:
+    // references by what they lead to, since each document numbers its instances and imports.
+    bool equal(const Value& left, const Value& right, Side side) const {
+        const auto& other = side == Side::edit ? edit_ : static_cast<const Document&>(result_);
+        if (left.data.index() != right.data.index()) return false;
+        if (std::holds_alternative<std::monostate>(left.data)) return true;
+        if (const auto* value = std::get_if<double>(&left.data)) return same(*value, std::get<double>(right.data));
+        if (const auto* value = std::get_if<ResourceReference>(&left.data)) return same(*value, std::get<ResourceReference>(right.data));
+        if (const auto* value = std::get_if<PointerReference>(&left.data))
+            return same_target(*value, std::get<PointerReference>(right.data), side);
+        if (const auto* value = std::get_if<std::shared_ptr<Object>>(&left.data)) {
+            const auto& with = std::get<std::shared_ptr<Object>>(right.data);
+            if (!*value || !with) return !*value && !with;
+            if ((*value)->fields.size() != with->fields.size()) return false;
+            for (std::size_t index = 0; index < with->fields.size(); ++index)
+                if ((*value)->fields[index].name != with->fields[index].name ||
+                    !equal((*value)->fields[index].value, with->fields[index].value, side))
+                    return false;
+            return true;
+        }
+        if (const auto* value = std::get_if<Value::Array>(&left.data)) {
+            const auto& with = std::get<Value::Array>(right.data);
+            if (value->size() != with.size()) return false;
+            for (std::size_t index = 0; index < with.size(); ++index)
+                if (!equal((*value)[index], with[index], side)) return false;
+            return true;
+        }
+        if (const auto* value = std::get_if<TypeReference>(&left.data)) return same_type(*value, std::get<TypeReference>(right.data), other);
+        if (const auto* value = std::get_if<BoxedReference>(&left.data)) {
+            const auto& with = std::get<BoxedReference>(right.data);
+            if (value->encodedType == 0 || with.encodedType == 0) return value->encodedType == with.encodedType;
+            if (!with.rewritten) {
+                const auto was = read_boxed(base_, *value), now = read_boxed(other, with);
+                if (was && now) {
+                    if (was->size() != now->size()) return false;
+                    for (std::size_t index = 0; index < was->size(); ++index) {
+                        const auto& from = (*was)[index];
+                        const auto& to = (*now)[index];
+                        if (from.kind != to.kind || from.text != to.text || from.bytes != to.bytes ||
+                            (from.kind == BoxedLeaf::Kind::pointer && !same_target(from.pointer, to.pointer, side)))
+                            return false;
+                    }
+                    return true;
+                }
+            }
+            // A box written afresh no longer reads from its bytes, and one the leaves do not cover
+            // only through its type: compared by what the reader made of it.
+            if (!value->content || !with.content) return false;
+            const auto& from = *value->content;
+            const auto& to = *with.content;
+            return from.kind == to.kind && from.type == to.type && from.primitiveType == to.primitiveType &&
+                   equal(from.value, to.value, side);
+        }
+        return std::visit([&](const auto& held) {
+            using Held = std::decay_t<decltype(held)>;
+            if constexpr (std::is_same_v<Held, bool> || std::is_same_v<Held, std::int64_t> ||
+                          std::is_same_v<Held, std::uint64_t> || std::is_same_v<Held, std::string> ||
+                          std::is_same_v<Held, Guid> || std::is_same_v<Held, Sha1>)
+                return held == std::get<Held>(right.data);
+            else
+                return false;
+        }, left.data);
+    }
+
+    bool same_target(const PointerReference& left, const PointerReference& right, Side side) const {
+        if (left.kind != right.kind) return false;
+        if (left.kind == PointerKind::null) return true;
+        if (left.index < 0 || right.index < 0) return left.index == right.index;
+        const auto from = static_cast<std::size_t>(left.index), to = static_cast<std::size_t>(right.index);
+        if (left.kind == PointerKind::external) {
+            const auto& imports = side == Side::edit ? edit_.imports : result_.imports;
+            return from < base_.imports.size() && to < imports.size() &&
+                   base_.imports[from].fileGuid == imports[to].fileGuid &&
+                   base_.imports[from].classGuid == imports[to].classGuid;
+        }
+        if (side == Side::result) return from == to;
+        return from < match_.size() && match_[from] == to;
     }
 
     // A reference still has to lead to the same place; one pointed elsewhere
@@ -335,47 +702,50 @@ private:
         else uncarried |= match_[from] != to;
     }
 
+    struct Patch {
+        std::uint32_t offset{};
+        std::vector<std::byte> bytes;
+        std::optional<std::string> text;
+    };
+    struct ListChange {
+        Value* list{};
+        std::string path;
+        std::vector<std::ptrdiff_t> origin;   // as the list was when the edit was looked at
+        std::vector<std::size_t> removed;     // base entries
+        std::vector<std::pair<std::size_t, const Value*>> inserts;   // (gap, the edit's entry)
+    };
+
     const Document& base_;
     const Document& edit_;
+    Document& result_;
     const std::vector<std::size_t>& match_;
-    const std::set<EntryPlace>* taken_;
+    Origins& origins_;
+    std::string path_;
     std::vector<std::pair<Value*, const Value*>> changes_;
+    std::vector<std::pair<Value*, const Value*>> shadow_;   // a box's content kept as its bytes change
+    std::vector<Patch> patches_;
+    std::vector<ListChange> lists_;
+    std::vector<BoxedReference*> boxes_;     // the result's boxes the walk is inside, innermost last
+    std::vector<BoxedReference*> touched_;   // the result's boxes a change was taken into
 };
 
-// Whether two values of one document say the same: used to list an entry two edits both append once.
-bool same_value(const Value& left, const Value& right) {
-    if (left.data.index() != right.data.index()) return false;
-    if (const auto* x = std::get_if<std::shared_ptr<Object>>(&left.data)) {
-        const auto& y = std::get<std::shared_ptr<Object>>(right.data);
-        if (!*x || !y) return !*x && !y;
-        if ((*x)->fields.size() != y->fields.size()) return false;
-        for (std::size_t index = 0; index < y->fields.size(); ++index)
-            if (!same_value((*x)->fields[index].value, y->fields[index].value)) return false;
-        return true;
+// Whether a value holds a text, a reference, a type, a list or a box: what carry_boxed does not
+// carry, because the bytes are then not the whole of it.
+bool more_than_bytes(const Value& value) {
+    if (const auto* nested = std::get_if<std::shared_ptr<Object>>(&value.data)) {
+        if (*nested)
+            for (const auto& field : (*nested)->fields)
+                if (more_than_bytes(field.value)) return true;
+        return false;
     }
-    if (const auto* x = std::get_if<Value::Array>(&left.data)) {
-        const auto& y = std::get<Value::Array>(right.data);
-        return x->size() == y.size() && std::ranges::equal(*x, y, same_value);
-    }
-    if (const auto* x = std::get_if<BoxedReference>(&left.data)) {
-        const auto& y = std::get<BoxedReference>(right.data);
-        if (!x->content || !y.content) return x->encodedType == y.encodedType && x->dataOffset == y.dataOffset;
-        return x->encodedType == y.encodedType && same_value(x->content->value, y.content->value);
-    }
-    if (const auto* x = std::get_if<PointerReference>(&left.data)) {
-        const auto& y = std::get<PointerReference>(right.data);
-        return x->kind == y.kind && x->index == y.index;
-    }
-    if (const auto* x = std::get_if<TypeReference>(&left.data)) return x->encoded == std::get<TypeReference>(right.data).encoded;
-    if (const auto* x = std::get_if<double>(&left.data)) return same(*x, std::get<double>(right.data));
-    if (const auto* x = std::get_if<ResourceReference>(&left.data)) return same(*x, std::get<ResourceReference>(right.data));
-    if (const auto* x = std::get_if<bool>(&left.data)) return *x == std::get<bool>(right.data);
-    if (const auto* x = std::get_if<std::int64_t>(&left.data)) return *x == std::get<std::int64_t>(right.data);
-    if (const auto* x = std::get_if<std::uint64_t>(&left.data)) return *x == std::get<std::uint64_t>(right.data);
-    if (const auto* x = std::get_if<std::string>(&left.data)) return *x == std::get<std::string>(right.data);
-    if (const auto* x = std::get_if<Guid>(&left.data)) return *x == std::get<Guid>(right.data);
-    if (const auto* x = std::get_if<Sha1>(&left.data)) return *x == std::get<Sha1>(right.data);
-    return true;
+    return std::holds_alternative<std::string>(value.data) || std::holds_alternative<PointerReference>(value.data) ||
+           std::holds_alternative<TypeReference>(value.data) || std::holds_alternative<BoxedReference>(value.data) ||
+           std::holds_alternative<Value::Array>(value.data);
+}
+
+bool points_at_something(const BoxedValue& content) {
+    return content.kind != BoxedValue::Kind::primitive && content.kind != BoxedValue::Kind::structure
+        ? true : more_than_bytes(content.value);
 }
 
 template <typename Visit> void each_pointer(Value& value, const Visit& visit) {
@@ -454,34 +824,38 @@ std::size_t Carrier::instance(std::size_t index) {
     return at;
 }
 
-std::int32_t Carrier::import(std::int32_t index) {
-    if (index < 0 || static_cast<std::size_t>(index) >= from_.imports.size())
-        throw std::runtime_error("EBX import pointer is out of range");
-    const auto& reference = from_.imports[static_cast<std::size_t>(index)];
-    for (std::size_t at = 0; at < to_.imports.size(); ++at)
-        if (to_.imports[at].fileGuid == reference.fileGuid &&
-            to_.imports[at].classGuid == reference.classGuid)
-            return static_cast<std::int32_t>(at);
-    to_.imports.push_back(reference);
-    return static_cast<std::int32_t>(to_.imports.size() - 1);
+std::optional<std::uint16_t> Carrier::type_row(std::uint16_t row) {
+    if (row >= from_.fixupTypeGuids.size()) return std::nullopt;
+    const auto& guid = from_.fixupTypeGuids[row];
+    const auto signedRow = row < from_.fixupTypeSignatures.size();
+    for (std::size_t at = 0; at < to_.fixupTypeGuids.size() && at <= 0xFFFF; ++at) {
+        if (to_.fixupTypeGuids[at] != guid) continue;
+        const auto signedAt = at < to_.fixupTypeSignatures.size();
+        if (signedRow && signedAt && to_.fixupTypeSignatures[at] != from_.fixupTypeSignatures[row]) continue;
+        return static_cast<std::uint16_t>(at);
+    }
+    // A type the base describes but lists no row for gets one.
+    for (std::size_t index = 0; index < from_.types.size(); ++index)
+        if (from_.types[index].guid == guid && (!signedRow || from_.types[index].signature == from_.fixupTypeSignatures[row])) {
+            const auto found = typeByName_.find(from_.types[index].name);
+            if (found == typeByName_.end()) return std::nullopt;
+            return ensure_fixup_type(to_, found->second);
+        }
+    return std::nullopt;
 }
 
 std::uint32_t Carrier::fixup_slot(const std::uint32_t index) {
-    if (index >= from_.fixupTypeGuids.size()) throw std::runtime_error("EBX type slot is out of range");
+    if (index >= from_.fixupTypeGuids.size() || index > 0xFFFF) throw std::runtime_error("EBX type slot is out of range");
+    if (const auto row = type_row(static_cast<std::uint16_t>(index))) return *row;
     const auto& guid = from_.fixupTypeGuids[index];
     // The EFIX list holds the types the document describes first, each with its signature, then
     // the ones it only names (a UI type defined in another asset, a list type, a class), which
-    // have none. A described type must already be among the target's, as an instance's type must
-    // (Carrier::type); a named one is found by guid or added at the very end, which moves no slot.
-    if (index < from_.fixupTypeSignatures.size()) {
-        const auto signature = from_.fixupTypeSignatures[index];
-        const auto described = std::min(to_.fixupTypeGuids.size(), to_.fixupTypeSignatures.size());
-        for (std::size_t at = 0; at < described; ++at)
-            if (to_.fixupTypeGuids[at] == guid && to_.fixupTypeSignatures[at] == signature) return static_cast<std::uint32_t>(at);
+    // have none. A described type must be one the target describes too, as an instance's type
+    // must (Carrier::type); a named one `to` does not list yet goes at the very end, which moves
+    // no other row.
+    if (index < from_.fixupTypeSignatures.size())
         throw std::runtime_error("EBX merge needs a type the base does not describe: " + guid.string());
-    }
-    for (auto at = to_.fixupTypeSignatures.size(); at < to_.fixupTypeGuids.size(); ++at)
-        if (to_.fixupTypeGuids[at] == guid) return static_cast<std::uint32_t>(at);
+    if (to_.fixupTypeGuids.size() >= 0xFFFF) throw std::overflow_error("EBX type slot overflow");
     to_.fixupTypeGuids.push_back(guid);
     return static_cast<std::uint32_t>(to_.fixupTypeGuids.size() - 1);
 }
@@ -491,6 +865,11 @@ BoxedReference Carrier::boxed(const BoxedReference& source) {
     if (source.encodedType == 0) return result;
     if (!source.content) throw std::runtime_error("EBX merge cannot carry a boxed value it could not read");
     const auto& from = *source.content;
+    // The game matches a record to its field by the hash of its place, which this document's
+    // reflection has to list (as carry_boxed checks).
+    if (to_.hashedReflectionNames &&
+        std::ranges::none_of(to_.reflectionGroups, [&](const ReflectionGroup& group) { return group.hash == from.record.hash; }))
+        throw std::runtime_error("EBX merge cannot carry a boxed value to a place the document does not describe");
     auto content = std::make_shared<BoxedValue>();
     content->kind = from.kind;
     content->primitiveType = from.primitiveType;
@@ -498,7 +877,7 @@ BoxedReference Carrier::boxed(const BoxedReference& source) {
     content->signature = from.signature;
     content->record = from.record;
     content->listRecord = from.listRecord;
-    // EBXX entries name their type's EFIX slot: the writer takes a described type's from the
+    // EBXX entries name their type's EFIX row: the writer takes a described type's from the
     // target; another's (a list of references, a class only named) is mapped here.
     if (content->record.classRef != 0xFFFF && content->record.classRef < from_.fixupTypeGuids.size())
         content->record.classRef = static_cast<std::uint16_t>(fixup_slot(content->record.classRef));
@@ -512,6 +891,18 @@ BoxedReference Carrier::boxed(const BoxedReference& source) {
     result.content = std::move(content);
     result.rewritten = true;
     return result;
+}
+
+std::int32_t Carrier::import(std::int32_t index) {
+    if (index < 0 || static_cast<std::size_t>(index) >= from_.imports.size())
+        throw std::runtime_error("EBX import pointer is out of range");
+    const auto& reference = from_.imports[static_cast<std::size_t>(index)];
+    for (std::size_t at = 0; at < to_.imports.size(); ++at)
+        if (to_.imports[at].fileGuid == reference.fileGuid &&
+            to_.imports[at].classGuid == reference.classGuid)
+            return static_cast<std::int32_t>(at);
+    to_.imports.push_back(reference);
+    return static_cast<std::int32_t>(to_.imports.size() - 1);
 }
 
 std::shared_ptr<Object> Carrier::object(const Object& source) {
@@ -546,7 +937,7 @@ Value Carrier::value(const Value& source) {
         return result;
     }
     if (const auto* reference = std::get_if<TypeReference>(&source.data)) {
-        // A type reference counts in the EFIX type list, as a box's type does: the slot is found
+        // A type reference counts in the EFIX type list, as a box's type does: the row is found
         // again by guid, so a type defined in another asset (a UI type) comes across as well.
         auto copy = *reference;
         if (!reference->primitive && reference->encoded != 0) {
@@ -558,7 +949,11 @@ Value Carrier::value(const Value& source) {
         return result;
     }
     if (const auto* box = std::get_if<BoxedReference>(&source.data)) {
-        result.data = boxed(*box);
+        // A box that holds only numbers is carried as its bytes. One that points at something (a
+        // text, an object, a list, another box), as the boxes a mod adds a customization tab with
+        // do, is rebuilt from what was read of it and written afresh.
+        if (box->encodedType != 0 && box->content && points_at_something(*box->content)) result.data = boxed(*box);
+        else result.data = carry_boxed(from_, *box, to_, [this](std::uint16_t row) { return type_row(row); });
         return result;
     }
     result = source;
@@ -652,6 +1047,7 @@ void sort_instances(Document& document) {
             if (*nested) for (auto& field : (*nested)->fields) self(self, field.value);
             return;
         }
+        // A box written afresh lays its references down from what was read of it.
         if (auto* box = std::get_if<BoxedReference>(&value.data)) {
             if (box->content) self(self, box->content->value);
             return;
@@ -681,10 +1077,10 @@ Document merge_documents(const Document& base, const std::span<const Document* c
             baseLengths.emplace(field.name, array->size());
 
     MergeSummary totals;
+    Origins origins;
+    Inserted inserted;
     // The references the edits so far appended to each root array.
     std::map<std::string, std::set<std::pair<PointerKind, std::int32_t>>, std::less<>> appended;
-    // The list entries an edit so far took whole, where they are in the result.
-    std::set<EntryPlace> taken;
 
     // Where each edit's instances are among the base's, worked out up front: whether an edit's
     // reshaped instance can be taken whole depends on whether any other edit changed it too.
@@ -698,8 +1094,11 @@ Document merge_documents(const Document& base, const std::span<const Document* c
         const auto& theirs = edits[edit]->instances[match[at]];
         if (!theirs.object || !base.instances[at].object) return true;
         // Only compared, never applied, so the base can stand in for the result.
-        InPlace probe(base, *edits[edit], match);
-        probe.fields(*base.instances[at].object, *theirs.object, const_cast<Object&>(*base.instances[at].object), at == 0);
+        Origins scratch;
+        auto& stand = const_cast<Document&>(base);
+        InPlace probe(base, *edits[edit], stand, match, scratch);
+        probe.at(at);
+        probe.fields(*base.instances[at].object, *theirs.object, *stand.instances[at].object, at == 0);
         return probe.changed();
     };
     const auto changed_by_another = [&](std::size_t self, std::size_t at) {
@@ -718,9 +1117,9 @@ Document merge_documents(const Document& base, const std::span<const Document* c
         // the base's, in the base's order: carried ones are added behind them,
         // and nothing is sorted until every edit is in.
         const auto& match = matches[index];
-        InPlace changes(base, *edit, match, &taken);
+        InPlace changes(base, *edit, result, match, origins);
         // An instance this edit changed in a way that cannot be combined (a reference pointed
-        // elsewhere, a list resized) is taken as the edit has it, when no other edit changed it at
+        // elsewhere, a field added) is taken as the edit has it when no other edit changed it at
         // all: then nothing of anyone's is lost by doing so. That holds for an internal one as for
         // an exported one: it only gets here when it lined up with the base's (match_instances),
         // which is also all its values are merged on. The root is never taken whole, since the
@@ -738,7 +1137,8 @@ Document merge_documents(const Document& base, const std::span<const Document* c
                 changes.unread |= before.object || after.object;
                 continue;
             }
-            InPlace one(base, *edit, match, &taken);
+            InPlace one(base, *edit, result, match, origins);
+            one.at(at);
             one.fields(*before.object, *after.object, *result.instances[at].object, at == 0);
             if (one.uncarried) {
                 // An instance an earlier edit took whole no longer has the base's shape in the
@@ -751,51 +1151,23 @@ Document merge_documents(const Document& base, const std::span<const Document* c
             }
             changes.absorb(std::move(one));
         }
+        detail::Carrier mapper(*edit, result);
+        // What an entry the edit put into a list points at among the base's own internal
+        // instances is that instance in the result, not a copy of it.
+        for (std::size_t at = 0; at < match.size(); ++at)
+            if (match[at] != unmatched && !base.instances[at].exported) mapper.alias(match[at], at);
         if (changes.uncarried) {
             totals.uncarried.push_back(index);
             whole.clear();
         } else {
-            changes.apply();
+            changes.apply(mapper, inserted, totals.repeated);
             totals.values += changes.values;
             totals.contested += changes.contested;
+            totals.entries += changes.entries;
         }
         if (changes.unread) totals.unread.push_back(index);
 
-        // List entries taken whole, before anything grows a list they sit in. What they point at is
-        // found again in the result like an instance taken whole's.
-        if (!changes.uncarried && !changes.wholes.empty()) {
-            detail::Carrier entries(*edit, result);
-            for (std::size_t at = 0; at < match.size(); ++at)
-                if (match[at] != unmatched) entries.alias(match[at], at);
-            for (const auto& entry : changes.wholes) {
-                (*entry.list)[entry.index] = entries.value(*entry.source);
-                taken.insert({entry.list, entry.index});
-            }
-            totals.entries += changes.wholes.size();
-            totals.instances += entries.instances;
-            totals.renumbered += entries.renumbered;
-        }
-
-        detail::Carrier mapper(*edit, result);
         std::map<std::string, std::set<std::pair<PointerKind, std::int32_t>>, std::less<>> mine;
-
-        // Entries the edit appended to lists below the root's own, when its changes came across.
-        // The same entry appended by two edits is listed once.
-        if (!changes.uncarried) {
-            for (const auto& append : changes.appends) {
-                const auto had = append.target->size();
-                for (auto at = append.from; at < append.source->size(); ++at) {
-                    auto carried = mapper.value((*append.source)[at]);
-                    if (std::ranges::any_of(*append.target, [&](const Value& existing) { return same_value(existing, carried); })) {
-                        ++totals.repeated;
-                        continue;
-                    }
-                    append.target->push_back(std::move(carried));
-                    ++totals.arrayEntries;
-                }
-                if (append.target->size() != had && append.box) append.box->rewritten = true;
-            }
-        }
 
         // Whatever an edit appended to one of the root's arrays comes across,
         // pulling in the instances those entries point at.
@@ -862,8 +1234,7 @@ Document merge_documents(const Document& base, const std::span<const Document* c
             for (std::size_t at = 0; at < match.size(); ++at)
                 if (match[at] != unmatched) taker.alias(match[at], at);
             for (const auto at : whole) {
-                auto& target = result.instances[at];
-                target.object = taker.object(*edit->instances[match[at]].object);
+                result.instances[at].object = taker.object(*edit->instances[match[at]].object);
                 ++totals.taken;
             }
             totals.instances += taker.instances;

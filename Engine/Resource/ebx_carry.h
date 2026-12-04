@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace dingosdk::frostbite::ebx::detail {
@@ -29,8 +30,11 @@ public:
     // A reference into another partition is an import: the same (file, class)
     // pair the target already lists is reused, anything new is added.
     std::int32_t import(std::int32_t index);
-    // A type the source's EFIX list names, as the target's EFIX slot for it (added when missing):
-    // boxed values and type references count in that list, and each document numbers its own.
+    // The row of `to`'s fix-up type list that names the type `from`'s row names: the row `to`
+    // already has, or a new one for a type `to` describes. Nothing for a type it does not.
+    std::optional<std::uint16_t> type_row(std::uint16_t row);
+    // The same for any row: a type `to` only names (a UI type defined in another asset, a list
+    // type) is found by guid or added at the very end of the list, which moves no other row.
     std::uint32_t fixup_slot(std::uint32_t index);
     [[nodiscard]] std::shared_ptr<Object> object(const Object& source);
     [[nodiscard]] Value value(const Value& source);

@@ -1,4 +1,6 @@
 #include "Engine/Core/Log/logging.h"
+#include "Engine/Game/Input/plugin_input_policy.h"
+#include "Extension/Input/native_menu_observation.h"
 #include "overlay_internal.h"
 #include "input_capture.h"
 #include "held_input.h"
@@ -45,10 +47,28 @@ bool challenge_panel_owns_input() noexcept {
 // window's messages.
 std::array<std::atomic<std::uint64_t>, 4> hidden_keys{};
 bool key_hidden(unsigned key) noexcept {
-    return key < 256 && !overlay_input_access && (hidden_keys[key / 64].load(std::memory_order_relaxed) >> (key % 64) & 1) != 0;
+    return key != VK_ESCAPE && key < 256 && !overlay_input_access &&
+        (hidden_keys[key / 64].load(std::memory_order_relaxed) >> (key % 64) & 1) != 0 &&
+        !native_menu_observation::known_open(GetTickCount64());
 }
 namespace {
-bool hidden_press(const RAWKEYBOARD& keyboard) noexcept { return !(keyboard.Flags & RI_KEY_BREAK) && key_hidden(keyboard.VKey); }
+// A raw keyboard packet the game is not to have: a hidden key's press, and its release too when the
+// game never had the press. (Only presses were kept back, and every release went through: Skate
+// takes any key going up for the player being on the keyboard, and left its controller way of
+// taking input each time a hidden key was let go, seen 2026-11-16: a plugin handing those keys to
+// the game as a controller had the game going back and forth between the two many times a second.)
+bool hidden_press(const RAWKEYBOARD& keyboard) noexcept {
+    static std::array<std::atomic<bool>, 256> game_has{};
+    const unsigned key = keyboard.VKey;
+    if (key >= game_has.size()) return false;
+    if (!(keyboard.Flags & RI_KEY_BREAK)) {
+        if (key_hidden(key)) return true;
+        game_has[key].store(true, std::memory_order_relaxed);
+        return false;
+    }
+    const bool had = game_has[key].exchange(false, std::memory_order_relaxed);
+    return key_hidden(key) && !had;
+}
 // The presses of hidden buttons taken out of a raw mouse packet; its movement, wheel and releases stay.
 void hide_mouse_presses(RAWMOUSE& mouse) noexcept {
     static constexpr std::array<unsigned, 5> keys{VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2};
@@ -56,6 +76,21 @@ void hide_mouse_presses(RAWMOUSE& mouse) noexcept {
                                                    RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_5_DOWN};
     for (std::size_t i = 0; i < keys.size(); ++i)
         if ((mouse.usButtonFlags & downs[i]) && key_hidden(keys[i])) mouse.usButtonFlags = static_cast<USHORT>(mouse.usButtonFlags & ~downs[i]);
+}
+// While a plugin holds the pointer for a view of its own (read_mouse_look's hold), the game is not
+// told that the mouse moved: Skate takes any mouse movement for the player being on mouse and
+// keyboard, lets the raw mouse go and shows its pointer, and takes the next controller input for the
+// player being back on the controller (seen 2026-11-16: with a plugin walking the skater by a
+// stand-in controller and the mouse turning its view, the game went from one to the other many
+// times a second, and the view stuck and jumped with it). The movement is taken out of the packet;
+// true when nothing is left in it for the game (no button either), so that it is not handed over.
+bool held_mouse_packet(RAWMOUSE& mouse) noexcept {
+    const auto now = GetTickCount64();
+    if (overlay_input_access || now >= state().pointer_held_until.load(std::memory_order_relaxed) ||
+        native_menu_observation::known_open(now)) return false;
+    mouse.lLastX = 0;
+    mouse.lLastY = 0;
+    return mouse.usButtonFlags == 0;
 }
 // The DirectInput keyboard's scan code (DIK_) of a hidden key.
 bool scan_hidden(DWORD scan) noexcept {
@@ -73,15 +108,37 @@ void note_prompt_read(std::atomic<unsigned>& count) {
 PromptReads take_prompt_reads() noexcept {
     return {prompt_xinput.exchange(0), 0, prompt_direct.exchange(0), prompt_hid.exchange(0), prompt_raw.exchange(0)};
 }
+// The two reasons the game's polled input is taken from it. ReSkate's own: one of its menus has the
+// cursor, a prompt is up, or a countdown holds the input. Gameplay's: the free camera has the pad, or a
+// plugin paused the input or holds buttons down. The first is as it always was. The second stops while
+// a game menu is known to be open, and never takes the game's menu controls.
+bool trusted_polled_capture() {
+    return owns_menu_cursor(state()) || state().prompt_input_active.load(std::memory_order_relaxed) ||
+        game::owned_menu_countdown_capture(throwdowns::kit::match().input_lock, challenge_panel_owns_input());
+}
+// The game's menu controls (the pad's Start, the keyboard's Escape) reach the game while only gameplay
+// input is kept from it. They do not while one of ReSkate's own menus holds the input, or while the
+// challenge panel keeps them for itself.
+bool menu_controls_pass() { return !trusted_polled_capture() && !suppress_challenge_menu(); }
+bool gameplay_capture() noexcept {
+    const auto now = GetTickCount64();
+    return state().freecam_controller_active.load(std::memory_order_relaxed) ||
+        now < mode_input_paused_until.load(std::memory_order_relaxed) ||
+        (mode_hidden_buttons.load(std::memory_order_relaxed) & mode_held_buttons.load(std::memory_order_relaxed));
+}
+std::uint16_t gameplay_hidden_buttons() noexcept {
+    const auto hidden = mode_hidden_buttons.load(std::memory_order_relaxed);
+    return hidden && !native_menu_observation::known_open(GetTickCount64()) ? hidden : 0;
+}
 bool block_polled_input() {
     const auto error = GetLastError();
-    const bool capture = !overlay_input_access && (owns_menu_cursor(state()) || state().freecam_controller_active.load(std::memory_order_relaxed) ||
-                                                    state().prompt_input_active.load(std::memory_order_relaxed) ||
-        game::owned_menu_countdown_capture(throwdowns::kit::match().input_lock,challenge_panel_owns_input()) ||
-        GetTickCount64() < mode_input_paused_until.load(std::memory_order_relaxed) ||
-        (mode_hidden_buttons.load(std::memory_order_relaxed) & mode_held_buttons.load(std::memory_order_relaxed)));
+    const bool capture = !overlay_input_access && (trusted_polled_capture() ||
+        (gameplay_capture() && !native_menu_observation::known_open(GetTickCount64())));
     SetLastError(error);
     return capture;
+}
+bool block_polled_key(unsigned key) {
+    return block_polled_input() && (key != VK_ESCAPE || !menu_controls_pass());
 }
 
 void note_input_record(const RAWINPUT& record) noexcept;
@@ -95,7 +152,7 @@ struct InputCaptureHooks {
     std::map<OVERLAPPED*, HidRead> hid_reads;
     Hook register_raw;
     Hook async_key, key, keyboard, raw_data, raw_buffer, capture, release_capture, cursor, show_cursor, physical_cursor, cursor_position;
-    std::array<Hook, 5> xinput_state, xinput_extended, xinput_keystroke;
+    std::array<Hook, 5> xinput_state, xinput_extended, xinput_keystroke, xinput_capabilities;
     // Hooks other programs put in front of those, hooked in turn (keep_xinput_capture_first).
     static constexpr std::size_t front_slots = 8;
     std::array<Hook, front_slots> xinput_front;
@@ -106,7 +163,7 @@ struct InputCaptureHooks {
     // describe callable addresses, not the CreateDevice interface index.
     static constexpr std::size_t device_slots = 8;
     std::array<Hook, device_slots> device_state, device_data, device_format;
-    struct Format { DWORD size{}; std::vector<DIOBJECTDATAFORMAT> objects; };
+    struct Format { DWORD size{}; bool keyboard{}; std::vector<DIOBJECTDATAFORMAT> objects; };
     std::mutex formats_mutex;
     std::map<void*, Format> formats;
 };
@@ -141,7 +198,8 @@ void neutral_hid(const InputCaptureHooks::HidRead& read, DWORD size) {
     // here, and placed a session marker whenever a menu took the input. (Nothing is asked of
     // the game's handle for this: 2.0.4 did, as the pad was first read.)
     const bool bluetooth = playstation_bluetooth(size);
-    if (!parse_playstation_report(read.kind, bluetooth, bytes, size)) return;
+    const auto physical = parse_playstation_report(read.kind, bluetooth, bytes, size);
+    if (!physical) return;
     // (Which layout a DualSense's report 0x01 has is told as the parser tells it, by what is in the
     // report: playstation_report.h dualsense_usb_layout.)
     const bool sense_full = read.kind == PlayStationPad::dualsense &&
@@ -161,6 +219,9 @@ void neutral_hid(const InputCaptureHooks::HidRead& read, DWORD size) {
         data[4] = 8; data[5] = 0; data[6] &= 0xfc; // retain DS4 sequence bits
         data[7] = data[8] = 0;
     }
+    // Options, the report's Start, stays as the pad has it (the bit the branch above clears for the
+    // challenge panel).
+    if (capture && menu_controls_pass() && (physical->buttons & input::menu_button)) data[sense_full ? 8 : 5] |= 0x20;
     refresh_playstation_bluetooth_crc(bytes, size);
     static std::atomic<bool> reported{};
     if (capture && !reported.exchange(true)) logging::printf(logging::Level::info, logging::Channel::input,
@@ -172,6 +233,7 @@ void dark_pop_hide_hat(std::uint8_t& byte) noexcept;
 // Dark Pop: the hat nibble of a PlayStation report the game read, hidden the same way as the XInput D-pad.
 void hide_hid_dpad(const InputCaptureHooks::HidRead& read, DWORD size) {
     if (overlay_input_access || !read.buffer || size > read.capacity || read.kind == PlayStationPad::none) return;
+    if (native_menu_observation::known_open(GetTickCount64())) return; // the game's menu has the D-pad
     auto* bytes = static_cast<std::uint8_t*>(read.buffer);
     const bool bluetooth = playstation_bluetooth(size);
     if (!parse_playstation_report(read.kind, bluetooth, bytes, size)) return;
@@ -190,8 +252,10 @@ void hide_hid_dpad(const InputCaptureHooks::HidRead& read, DWORD size) {
 // DualShock 4 or DualSense read natively still reached the game with them (D-pad right opened Quick
 // Drop while the Filmer had it).
 void hide_hid_buttons(const InputCaptureHooks::HidRead& read, DWORD size) {
-    const auto hidden = mode_hidden_buttons.load(std::memory_order_relaxed);
+    const auto hidden = gameplay_hidden_buttons();
     if (!hidden || overlay_input_access || !read.buffer || size > read.capacity || read.kind == PlayStationPad::none) return;
+    // A playing script's presses (the room walk's) pass, as they do on XInput, where the scripted pad is answered first.
+    if (stand_in_connected()) return;
     (void)hide_playstation_buttons(read.kind, playstation_bluetooth(size), static_cast<std::uint8_t*>(read.buffer), size, hidden);
 }
 // The gamepad filter (DingoSDKOverlaySetGamepadFilter) on the game's own native PlayStation
@@ -205,6 +269,7 @@ bool output_allowed() noexcept {
     DWORD process{};
     const auto window = GetForegroundWindow();
     return window && GetWindowThreadProcessId(window, &process) && process == GetCurrentProcessId() &&
+        !native_menu_observation::known_open(GetTickCount64()) &&
         !block_polled_input() && !owns_menu_cursor(state()) && multiplayer::native_throwdown_gameplay_input_allowed();
 }
 void replace_pad(unsigned controller, dingosdk::overlay::GamepadValues& pad) noexcept {
@@ -212,7 +277,7 @@ void replace_pad(unsigned controller, dingosdk::overlay::GamepadValues& pad) noe
     const auto saved_error = GetLastError();
     const auto output = input::pad_outputs().read(controller, GetTickCount64(), output_allowed());
     SetLastError(saved_error);
-    if (output) pad = {output->buttons, output->left_trigger, output->right_trigger,
+    if (output) pad = {input::preserve_menu_button(pad.buttons, output->buttons), output->left_trigger, output->right_trigger,
         output->left_x, output->left_y, output->right_x, output->right_y};
 }
 void filter_hid(const InputCaptureHooks::HidRead& read, DWORD size) noexcept {
@@ -227,7 +292,8 @@ void filter_hid(const InputCaptureHooks::HidRead& read, DWORD size) noexcept {
     auto pad = before;
     replace_pad(input::PadOutputs::playstation, pad);
     if (filter) filter(hid_filter_slot, pad);
-    const PlayStationGamepad replacement{pad.buttons, pad.left_trigger, pad.right_trigger, pad.left_x, pad.left_y, pad.right_x, pad.right_y};
+    const PlayStationGamepad replacement{input::preserve_menu_button(before.buttons, pad.buttons),
+        pad.left_trigger, pad.right_trigger, pad.left_x, pad.left_y, pad.right_x, pad.right_y};
     if (replace_playstation_report(read.kind, bluetooth, bytes, size, replacement)) refresh_playstation_bluetooth_crc(bytes, size);
 }
 // A finished native PlayStation read of the game's: neutral while a menu holds the input, else
@@ -245,6 +311,21 @@ void handle_hid(const InputCaptureHooks::HidRead& read, DWORD size) noexcept {
                 if (!reported.exchange(true)) logging::write(logging::Level::info, logging::Channel::input,
                     "Menu preview stick hold reached a native PlayStation HID read.");
             }
+        }
+    }
+    // A scripted press (the character room's walk: RB from page to page) reaches a PlayStation pad the game reads itself too,
+    // as it reaches XInput, ahead of any hold: such a player's game never polls XInput, so the walk's presses went nowhere and
+    // the room did not open.
+    WORD scripted{};
+    if (!overlay_input_access && read.buffer && size <= read.capacity && scripted_buttons(scripted)) {
+        auto* bytes = static_cast<std::uint8_t*>(read.buffer);
+        const bool bluetooth = playstation_bluetooth(size);
+        if (auto pad = parse_playstation_report(read.kind, bluetooth, bytes, size)) {
+            pad->buttons = scripted;
+            if (replace_playstation_report(read.kind, bluetooth, bytes, size, *pad)) refresh_playstation_bluetooth_crc(bytes, size);
+            static std::atomic<bool> reported{};
+            if (!reported.exchange(true)) logging::write(logging::Level::info, logging::Channel::input,
+                "A scripted pad press reached a native PlayStation HID read.");
         }
     }
 }
@@ -408,7 +489,7 @@ void filter_pad(bool outer, DWORD user, XINPUT_STATE* output) noexcept {
     dingosdk::overlay::GamepadValues pad{g.wButtons, g.bLeftTrigger, g.bRightTrigger, g.sThumbLX, g.sThumbLY, g.sThumbRX, g.sThumbRY};
     replace_pad(static_cast<unsigned>(user), pad);
     if (filter) filter(static_cast<unsigned>(user), pad);
-    g.wButtons = pad.buttons;
+    g.wButtons = input::preserve_menu_button(g.wButtons, pad.buttons);
     g.bLeftTrigger = pad.left_trigger;
     g.bRightTrigger = pad.right_trigger;
     g.sThumbLX = pad.left_x;
@@ -443,7 +524,9 @@ DWORD WINAPI captured_front(DWORD user, XINPUT_STATE* output) {
     if (outer && output && scripted_pad(user, *output)) return ERROR_SUCCESS;
     if (result == ERROR_SUCCESS && output && capture) {
         (void)input::pad_outputs().read(0, GetTickCount64(), false);
+        const auto start = menu_controls_pass() ? static_cast<WORD>(output->Gamepad.wButtons & input::menu_button) : WORD{};
         output->Gamepad = {};
+        output->Gamepad.wButtons = start;
         output->dwPacketNumber ^= 0x80000000u;
     } else if (result == ERROR_SUCCESS && output) {
         if (outer) game_pad_read(user, output);
@@ -454,7 +537,7 @@ DWORD WINAPI captured_front(DWORD user, XINPUT_STATE* output) {
         // The buttons a plugin keeps from the game, here too: with Steam's overlay answering the game first
         // (Steam Input, for an Xbox pad or a PlayStation pad through it), its read goes on to XInput's own
         // entry point inside OverlayInputAccess, where captured_xinput leaves them, so they reached the game.
-        const auto hidden = outer ? mode_hidden_buttons.load(std::memory_order_relaxed) : std::uint16_t{};
+        const auto hidden = outer ? gameplay_hidden_buttons() : std::uint16_t{};
         if (hidden && (output->Gamepad.wButtons & hidden)) {
             output->Gamepad.wButtons = static_cast<WORD>(output->Gamepad.wButtons & ~hidden);
             output->dwPacketNumber ^= 0x40000000u;
@@ -489,15 +572,19 @@ void keep_xinput_capture_first() {
 }
 SHORT WINAPI captured_async_key(int key) {
     const auto value = original<SHORT(WINAPI*)(int)>(input_hooks().async_key)(key);
-    return block_polled_input() || challenge_menu_key(key) || key_hidden(static_cast<unsigned>(key)) ? 0 : value;
+    return block_polled_key(static_cast<unsigned>(key)) || challenge_menu_key(key) || key_hidden(static_cast<unsigned>(key)) ? 0 : value;
 }
 SHORT WINAPI captured_key(int key) {
     const auto value = original<SHORT(WINAPI*)(int)>(input_hooks().key)(key);
-    return block_polled_input() || challenge_menu_key(key) || key_hidden(static_cast<unsigned>(key)) ? 0 : value;
+    return block_polled_key(static_cast<unsigned>(key)) || challenge_menu_key(key) || key_hidden(static_cast<unsigned>(key)) ? 0 : value;
 }
 BOOL WINAPI captured_keyboard(PBYTE keys) {
     const auto result = original<BOOL(WINAPI*)(PBYTE)>(input_hooks().keyboard)(keys);
-    if (result && keys && block_polled_input()) std::memset(keys, 0, 256);
+    if (result && keys && block_polled_input()) {
+        const auto escape = keys[VK_ESCAPE];
+        std::memset(keys, 0, 256);
+        if (menu_controls_pass()) keys[VK_ESCAPE] = escape;
+    }
     else if(result && keys && challenge_menu_key(VK_ESCAPE))keys[VK_ESCAPE]=0;
     if (result && keys)
         for (unsigned key = 0; key < 256; ++key)
@@ -520,10 +607,19 @@ UINT WINAPI captured_raw_data(HRAWINPUT input, UINT command, LPVOID data, PUINT 
         const bool keyboard =
             raw->header.dwType == RIM_TYPEKEYBOARD && result >= offsetof(RAWINPUT, data) + sizeof(RAWKEYBOARD);
         if (mouse) hide_mouse_presses(raw->data.mouse);
-        if(keyboard && (challenge_menu_key(raw->data.keyboard.VKey) || hidden_press(raw->data.keyboard))) {
+        // (A hidden key, and the held pointer's movement: the read fails, as for a packet that is gone.
+        // Handed over as an empty keyboard packet, as it was, it still told Skate the keyboard was in use.)
+        // (Asked once a packet: hidden_press keeps count of which presses the game has had.)
+        const bool hidden_key = keyboard && hidden_press(raw->data.keyboard);
+        if (!block_polled_input() && ((hidden_key && !challenge_menu_key(raw->data.keyboard.VKey)) ||
+                                      (mouse && held_mouse_packet(raw->data.mouse)))) {
+            std::memset(data, 0, result);
+            return UINT(-1);
+        }
+        if(keyboard && (challenge_menu_key(raw->data.keyboard.VKey) || hidden_key)) {
             raw->data.keyboard={};raw->data.keyboard.VKey=255;
             raw->data.keyboard.Flags=RI_KEY_BREAK;raw->data.keyboard.Message=WM_KEYUP;
-        } else if (!block_polled_input()) {
+        } else if (!block_polled_input() || (keyboard && raw->data.keyboard.VKey == VK_ESCAPE && menu_controls_pass())) {
             if ((mouse || keyboard) && !overlay_input_access) held_input().seen(*raw);
         } else if ((mouse || keyboard) && held_input().release_only(*raw)) {
             // A key or button the game holds still comes up; presses stay blocked.
@@ -667,22 +763,39 @@ UINT WINAPI captured_raw_buffer(PRAWINPUT data, PUINT size, UINT header_size) {
             const bool keyboard =
                 record->header.dwType == RIM_TYPEKEYBOARD && bytes >= offsetof(RAWINPUT, data) + sizeof(RAWKEYBOARD);
             if (mouse) hide_mouse_presses(record->data.mouse);
-            if(keyboard && (challenge_menu_key(record->data.keyboard.VKey) || hidden_press(record->data.keyboard))) {
+            // (A hidden key, and the held pointer's movement, are taken out of the buffer: see held_mouse_packet.)
+            // (Asked once a packet: hidden_press keeps count of which presses the game has had.)
+            const bool hidden_key = keyboard && hidden_press(record->data.keyboard);
+            const bool withheld = !capture && ((hidden_key && !challenge_menu_key(record->data.keyboard.VKey)) ||
+                                               (mouse && held_mouse_packet(record->data.mouse)));
+            if(!withheld && keyboard && (challenge_menu_key(record->data.keyboard.VKey) || hidden_key)) {
                 record->data.keyboard={};record->data.keyboard.VKey=255;
                 record->data.keyboard.Flags=RI_KEY_BREAK;record->data.keyboard.Message=WM_KEYUP;
             }
             if (!capture) {
-                if ((mouse || keyboard) && !overlay_input_access) held_input().seen(*record);
-            } else if ((mouse || keyboard) && held_input().release_only(*record)) {
-                // Kept records move forward over the dropped ones, in the same layout.
-                if (write != reinterpret_cast<std::uintptr_t>(record))
-                    std::memmove(reinterpret_cast<void*>(write), record, bytes);
-                write = align(write + bytes);
-                ++kept;
+                if (!withheld) {
+                    if ((mouse || keyboard) && !overlay_input_access) held_input().seen(*record);
+                    if (write != reinterpret_cast<std::uintptr_t>(record))
+                        std::memmove(reinterpret_cast<void*>(write), record, bytes);
+                    write = align(write + bytes);
+                    ++kept;
+                }
+            } else {
+                // Escape stays the game's while only gameplay input is kept from it, and a key or
+                // button the game holds still comes up.
+                const bool escape = keyboard && record->data.keyboard.VKey == VK_ESCAPE && menu_controls_pass();
+                if (escape && !overlay_input_access) held_input().seen(*record);
+                if (escape || ((mouse || keyboard) && held_input().release_only(*record))) {
+                    // Kept records move forward over the dropped ones, in the same layout.
+                    if (write != reinterpret_cast<std::uintptr_t>(record))
+                        std::memmove(reinterpret_cast<void*>(write), record, bytes);
+                    write = align(write + bytes);
+                    ++kept;
+                }
             }
             record = reinterpret_cast<RAWINPUT*>(next);
         }
-        if (capture) return kept;
+        return kept; // (what is left: all of it, when nothing was withheld)
     }
     return capture ? 0 : result;
 }
@@ -896,6 +1009,8 @@ void lean_grind_stick(XINPUT_GAMEPAD& pad) noexcept {
 // another program's XInput hook (Steam's overlay) answers the game first.
 void game_pad_read(DWORD user, XINPUT_STATE* output) noexcept {
     filter_pad(true, user, output);
+    // Dark Pop and the grind sticks are for riding: a game menu that is open has the pad as it is.
+    if (native_menu_observation::known_open(GetTickCount64())) return;
     if (dark_pop_hiding((output->Gamepad.wButtons & dark_pop_xinput_dpad) != 0)) {
         output->Gamepad.wButtons = static_cast<WORD>(output->Gamepad.wButtons & ~dark_pop_xinput_dpad);
         dark_pop_hide().hidden.fetch_add(1, std::memory_order_relaxed);
@@ -910,7 +1025,7 @@ DWORD WINAPI captured_xinput(DWORD user, XINPUT_STATE* output) {
     const bool capture = block_polled_input();
     note_prompt_read(prompt_xinput);
     const auto hidden = overlay_input_access ? std::uint16_t{} : static_cast<std::uint16_t>(
-        mode_hidden_buttons.load(std::memory_order_relaxed) |
+        gameplay_hidden_buttons() |
         (suppress_challenge_menu()?XINPUT_GAMEPAD_START:0));
     DWORD result;
     { // XInput exports can forward through another hooked XInput export.
@@ -922,7 +1037,9 @@ DWORD WINAPI captured_xinput(DWORD user, XINPUT_STATE* output) {
     if (game_poll && output && scripted_pad(user, *output)) return ERROR_SUCCESS;
     if (result == ERROR_SUCCESS && output && capture) {
         (void)input::pad_outputs().read(0, GetTickCount64(), false);
+        const auto start = menu_controls_pass() ? static_cast<WORD>(output->Gamepad.wButtons & input::menu_button) : WORD{};
         output->Gamepad = {};
+        output->Gamepad.wButtons = start;
         // The game must notice a neutral state even if the physical packet did
         // not change between opening the menu and its next controller poll.
         output->dwPacketNumber ^= 0x80000000u;
@@ -936,17 +1053,35 @@ DWORD WINAPI captured_xinput(DWORD user, XINPUT_STATE* output) {
     return result;
 }
 template<std::size_t I>
+DWORD WINAPI captured_capabilities(DWORD user, DWORD flags, XINPUT_CAPABILITIES* output) {
+    const auto result = original<DWORD(WINAPI*)(DWORD, DWORD, XINPUT_CAPABILITIES*)>(input_hooks().xinput_capabilities[I])(user, flags, output);
+    // The stand-in pad is connected while a script plays (the character room's walk): a game that has no controller reads
+    // only pads it has seen arrive (scripted_pad.h, wake_controller_reads).
+    if (result != ERROR_SUCCESS && user == 0 && output && stand_in_connected()) {
+        *output = {};
+        output->Type = XINPUT_DEVTYPE_GAMEPAD;
+        output->SubType = XINPUT_DEVSUBTYPE_GAMEPAD;
+        output->Gamepad.wButtons = 0xF3FF;
+        output->Gamepad.bLeftTrigger = output->Gamepad.bRightTrigger = 0xFF;
+        output->Gamepad.sThumbLX = output->Gamepad.sThumbLY = output->Gamepad.sThumbRX = output->Gamepad.sThumbRY = static_cast<SHORT>(0xFFC0);
+        output->Vibration.wLeftMotorSpeed = output->Vibration.wRightMotorSpeed = 0xFF;
+        return ERROR_SUCCESS;
+    }
+    return result;
+}
+template<std::size_t I>
 DWORD WINAPI captured_keystroke(DWORD user, DWORD reserved, PXINPUT_KEYSTROKE output) {
     const auto result = original<DWORD(WINAPI*)(DWORD, DWORD, PXINPUT_KEYSTROKE)>(
         input_hooks().xinput_keystroke[I])(user, reserved, output);
-    if (result == ERROR_SUCCESS && output && block_polled_input()) { *output = {}; return ERROR_EMPTY; }
+    if (result == ERROR_SUCCESS && output && block_polled_input() &&
+        (output->VirtualKey != VK_PAD_START || !menu_controls_pass())) { *output = {}; return ERROR_EMPTY; }
     if(result==ERROR_SUCCESS && output && suppress_challenge_menu() && output->VirtualKey==VK_PAD_START) {
         *output={};return ERROR_EMPTY;
     }
     // The buttons a plugin keeps from the game: their presses and releases are not the game's either (a
     // menu of the game's that reads keystrokes, not the pad's state, still opened on them).
     if (result == ERROR_SUCCESS && output && !overlay_input_access) {
-        if (const auto hidden = mode_hidden_buttons.load(std::memory_order_relaxed)) {
+        if (const auto hidden = gameplay_hidden_buttons()) {
             WORD bit = 0;
             switch (output->VirtualKey) {
             case VK_PAD_A: bit = XINPUT_GAMEPAD_A; break;
@@ -970,6 +1105,7 @@ DWORD WINAPI captured_keystroke(DWORD user, DWORD reserved, PXINPUT_KEYSTROKE ou
     }
     // VK_PAD_DPAD_DOWN 0x5811, LEFT 0x5812, RIGHT 0x5813 (UP 0x5810 stays), while Dark Pop hides the D-pad.
     if (result == ERROR_SUCCESS && output && !overlay_input_access && output->VirtualKey >= 0x5811 && output->VirtualKey <= 0x5813 &&
+        !native_menu_observation::known_open(GetTickCount64()) &&
         dark_pop_hiding((output->Flags & XINPUT_KEYSTROKE_KEYUP) == 0)) { *output = {}; return ERROR_EMPTY; }
     return result;
 }
@@ -984,6 +1120,10 @@ HRESULT STDMETHODCALLTYPE captured_device_format(void* device, const DIDATAFORMA
         InputCaptureHooks::Format copy;
         copy.size = format->dwDataSize;
         for (DWORD i = 0; i < format->dwNumObjs; ++i) copy.objects.push_back(format->rgodf[i]);
+        copy.keyboard = copy.size == 256 && copy.objects.size() == 256 &&
+            std::all_of(copy.objects.begin(), copy.objects.end(), [](const auto& object) {
+                return object.dwOfs < 256 && (object.dwType & DIDFT_BUTTON) != 0;
+            });
         std::lock_guard lock(input_hooks().formats_mutex);
         input_hooks().formats[device] = std::move(copy);
     }
@@ -995,9 +1135,14 @@ HRESULT STDMETHODCALLTYPE captured_device_state(void* device, DWORD size, LPVOID
         input_hooks().device_state[I])(device, size, data);
     note_prompt_read(prompt_direct);
     if (SUCCEEDED(result) && data && block_polled_input()) {
-        std::memset(data, 0, size);
         std::lock_guard lock(input_hooks().formats_mutex);
         const auto found = input_hooks().formats.find(device);
+        // A keyboard's Escape stays the game's while only gameplay input is kept from it. Only a
+        // keyboard's layout is known here: any other device's state is emptied whole.
+        const bool keyboard = found != input_hooks().formats.end() && found->second.keyboard && size == 256;
+        const std::uint8_t escape = keyboard && menu_controls_pass() ? static_cast<std::uint8_t*>(data)[DIK_ESCAPE] : 0;
+        std::memset(data, 0, size);
+        if (keyboard) static_cast<std::uint8_t*>(data)[DIK_ESCAPE] = escape;
         if (found != input_hooks().formats.end() && found->second.size == size) {
             for (const auto& object : found->second.objects) {
                 if (object.dwOfs > size || size - object.dwOfs < 4) continue;
@@ -1038,7 +1183,20 @@ HRESULT STDMETHODCALLTYPE captured_device_data(void* device, DWORD size, LPDIDEV
     const bool capture = block_polled_input();
     const auto result = original<HRESULT(STDMETHODCALLTYPE*)(void*, DWORD, LPDIDEVICEOBJECTDATA, LPDWORD, DWORD)>(
         input_hooks().device_data[I])(device, size, data, count, capture ? flags & ~DIGDD_PEEK : flags);
-    if (SUCCEEDED(result) && capture && count) *count = 0;
+    if (SUCCEEDED(result) && capture && count) {
+        // A keyboard's Escape events stay the game's while only gameplay input is kept from it.
+        bool keyboard{};
+        if (data && size == sizeof(DIDEVICEOBJECTDATA) && menu_controls_pass()) {
+            std::lock_guard lock(input_hooks().formats_mutex);
+            const auto found = input_hooks().formats.find(device);
+            keyboard = found != input_hooks().formats.end() && found->second.keyboard;
+        }
+        DWORD kept{};
+        if (keyboard)
+            for (DWORD i = 0; i < *count; ++i)
+                if (data[i].dwOfs == DIK_ESCAPE) data[kept++] = data[i];
+        *count = kept;
+    }
     else if (SUCCEEDED(result) && data && count && size == sizeof(DIDEVICEOBJECTDATA)) {
         std::lock_guard lock(input_hooks().formats_mutex);
         const auto format = input_hooks().formats.find(device);
@@ -1244,6 +1402,8 @@ bool install_input_capture() {
         reinterpret_cast<void*>(captured_xinput<2, true>), reinterpret_cast<void*>(captured_xinput<3, true>), reinterpret_cast<void*>(captured_xinput<4, true>)};
     const std::array<void*, 5> strokes{reinterpret_cast<void*>(captured_keystroke<0>), reinterpret_cast<void*>(captured_keystroke<1>),
         reinterpret_cast<void*>(captured_keystroke<2>), reinterpret_cast<void*>(captured_keystroke<3>), reinterpret_cast<void*>(captured_keystroke<4>)};
+    const std::array<void*, 5> capabilities{reinterpret_cast<void*>(captured_capabilities<0>), reinterpret_cast<void*>(captured_capabilities<1>),
+        reinterpret_cast<void*>(captured_capabilities<2>), reinterpret_cast<void*>(captured_capabilities<3>), reinterpret_cast<void*>(captured_capabilities<4>)};
     const std::array names{L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll", L"xinput1_2.dll", L"xinput1_1.dll"};
     std::vector<void*> seen;
     for (std::size_t i = 0; i < names.size(); ++i) {
@@ -1258,6 +1418,11 @@ bool install_input_capture() {
         if (!hook_export(h.xinput_state[i], "XInputGetState", states[i]) ||
             !hook_export(h.xinput_extended[i], MAKEINTRESOURCEA(100), extended[i]) ||
             !hook_export(h.xinput_keystroke[i], "XInputGetKeystroke", strokes[i])) return false;
+        // Answers as XInput does, except for the stand-in pad while a script plays (captured_capabilities). Not needed for
+        // the rest of the capture, so one that cannot be hooked is said and passed over.
+        if (!hook_export(h.xinput_capabilities[i], "XInputGetCapabilities", capabilities[i]))
+            dingosdk::logging::printf(dingosdk::logging::Level::warning, dingosdk::logging::Channel::input,
+                "XInputGetCapabilities is not hooked (module %zu): the character room's walk may not reach a game with no controller.", i);
     }
     const auto direct = LoadLibraryExW(L"dinput8.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (direct) {
@@ -1279,7 +1444,13 @@ namespace dingosdk::overlay {
 // every caller uses this one.)
 void set_plugin_dialog_active(bool active) noexcept { detail::state().plugin_dialog_visible.store(active); }
 bool interface_open() noexcept { return detail::interactive_visible(detail::state()); }
-void hide_game_buttons(std::uint16_t buttons) noexcept { detail::mode_hidden_buttons.store(buttons, std::memory_order_relaxed); }
+bool text_entry_open() noexcept {
+    const auto& s = detail::state();
+    return s.chat_visible.load() || s.console_visible.load() || s.hub_typing.load() || s.item_search_visible.load();
+}
+void hide_game_buttons(std::uint16_t buttons) noexcept {
+    detail::mode_hidden_buttons.store(static_cast<std::uint16_t>(buttons & ~input::menu_button), std::memory_order_relaxed);
+}
 void capture_challenge_menu_input(bool active,bool native_panel,bool opening_key_down) noexcept {
     detail::challenge_menu_release.store(game::owned_menu_release_latch(
         detail::challenge_menu_release.load(std::memory_order_relaxed),active,opening_key_down),std::memory_order_relaxed);
@@ -1291,11 +1462,23 @@ void hide_game_keys(std::span<const std::uint8_t> keys) noexcept {
     for (const auto key : keys) bits[key / 64] |= std::uint64_t{1} << (key % 64);
     for (std::size_t i = 0; i < bits.size(); ++i) detail::hidden_keys[i].store(bits[i], std::memory_order_relaxed);
 }
-void hold_game_buttons(std::uint16_t held) noexcept { detail::mode_held_buttons.store(held, std::memory_order_relaxed); }
+void hold_game_buttons(std::uint16_t held) noexcept {
+    detail::mode_held_buttons.store(static_cast<std::uint16_t>(held & ~input::menu_button), std::memory_order_relaxed);
+}
 void pause_game_input(bool paused) noexcept {
     detail::mode_input_paused_until.store(paused ? GetTickCount64() + 500 : 0, std::memory_order_relaxed);
 }
-bool key_down(int virtual_key) noexcept { detail::OverlayInputAccess access; return (GetAsyncKeyState(virtual_key) & 0x8000) != 0; }
+// (A mouse button: Windows' own state of it stops while Skate takes the mouse raw, its controller
+// mode, so the buttons the raw packets last said are down count too, while those are coming.)
+bool key_down(int virtual_key) noexcept {
+    detail::OverlayInputAccess access;
+    if ((GetAsyncKeyState(virtual_key) & 0x8000) != 0) return true;
+    const unsigned bit = virtual_key == VK_LBUTTON ? 1u : virtual_key == VK_RBUTTON ? 2u : virtual_key == VK_MBUTTON ? 4u : 0u;
+    if (!bit) return false;
+    const auto& s = detail::state();
+    const auto time = s.raw_mouse_time.load();
+    return time && GetTickCount64() < time + 10000 && (s.raw_mouse_buttons.load() & bit) != 0;
+}
 int take_mouse_wheel() noexcept { return detail::mode_mouse_wheel.exchange(0, std::memory_order_relaxed); }
 }
 

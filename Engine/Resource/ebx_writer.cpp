@@ -880,13 +880,32 @@ private:
             if (const auto key = type_key(code)) listedBefore.insert(*key);
             else listedCodes.insert(code);
         }
-        const auto listed = [&](const std::uint32_t code) {
+        const auto by_type = [&](const std::uint32_t code) {
             if (const auto key = type_key(code)) return heldBefore.contains(*key) ? listedBefore.contains(*key) : carries_type_info(code);
             return heldCodes.contains(code) && listedCodes.contains(code);
         };
+        // A box the file had is found again by the value it refers to: a merge adds boxes and moves
+        // instances about, so the place of a slot among the others says nothing. Such a box is listed
+        // exactly when the file listed it; the type rule decides only for a box new to the file (one
+        // carried in from another document) or one written afresh from its content.
+        const auto target_of = [&](const std::uint32_t slot) -> std::optional<std::int64_t> {
+            if (static_cast<std::size_t>(slot) + 16 > document_.payload.size()) return std::nullopt;
+            std::int64_t displacement{};
+            std::memcpy(&displacement, document_.payload.data() + slot + 8, sizeof(displacement));
+            return static_cast<std::int64_t>(slot) + 8 + displacement;
+        };
+        std::set<std::int64_t> hadValues, listedValues;
+        for (const auto old : document_.boxedValueSlots)
+            if (const auto target = target_of(old)) hadValues.insert(*target);
+        for (const auto old : document_.boxedReferenceOffsets)
+            if (const auto target = target_of(old)) listedValues.insert(*target);
+        const auto listed = [&](const BoxedReference& box) {
+            if (!(box.rewritten && box.content) && hadValues.contains(box.dataOffset)) return listedValues.contains(box.dataOffset);
+            return by_type(box.encodedType);
+        };
         std::vector<std::uint32_t> trailing;
         for (const auto& pending : boxesPending_)
-            if (listed(pending.value.encodedType)) trailing.push_back(pending.slot);
+            if (listed(pending.value)) trailing.push_back(pending.slot);
         // Old bytes still in use: the records of boxes written as they were, and whatever their
         // pointers lead to. A box written afresh leaves its old record behind unused; its entries go.
         std::map<std::uint32_t, std::size_t> recordSize;

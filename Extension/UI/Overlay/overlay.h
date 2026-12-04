@@ -31,6 +31,9 @@ struct DialogSpec;
 namespace dingosdk::overlay {
 // The overlay's menu, console or a dialog has the input (input_capture.cpp).
 bool interface_open() noexcept;
+// Chat, the console, a search box or a box of the Online page is being typed in: the keys held are
+// letters of that text, not anything a plugin should act on.
+bool text_entry_open() noexcept;
 // A plugin dialog (reskate.ui.dialog) is open: the overlay keeps the input while it is.
 void set_plugin_dialog_active(bool active) noexcept;
 // Game input a plugin's game layer holds (input_capture.cpp): pad buttons kept from the game, held
@@ -50,7 +53,10 @@ int take_mouse_wheel() noexcept;
 struct MouseLook {
     long x = 0, y = 0, wheel = 0;
 };
-bool read_mouse_look(MouseLook& look) noexcept;
+// `hold`: the pointer is put back at the middle of the game's window after the read, so that it
+// cannot leave the window (a click then lands on the game, not on what is beside it), and where no
+// raw movement has come the pointer's own movement from there is the look.
+bool read_mouse_look(MouseLook& look, bool hold = false) noexcept;
 // The mouse while a plugin's screen is open (plugin_overlay.cpp): where it is in the window's pixels,
 // its buttons, the wheel's notches since the last read, and whether it is over the screen's panel.
 // False while no plugin screen is open.
@@ -473,10 +479,11 @@ void set_menu_map_install_times(const std::vector<MenuMapInstalled>& times) noex
 // holds the game's input while it is up: whether it is, moving the pick, voting for the pick
 // (the popup then closes), and closing it without a vote. Any thread.
 // A message the player has to see and say OK to, in the middle of the screen (message_card.cpp):
-// that they were kicked or banned from a server, and why. One at a time: a new one takes the
-// place of one still up. For the runtime, which reads the controller and holds the game's input
-// while it is up, as for the vote below: whether it is, and closing it. Any thread.
-void show_message(std::string title, std::string text) noexcept;
+// that they were kicked or banned from a server, and why. `label` says what it is about, above the
+// title. One at a time: a new one takes the place of one still up. For the runtime, which reads the
+// controller and holds the game's input while it is up, as for the vote below: whether it is, and
+// closing it. Any thread.
+void show_message(std::string title, std::string text, std::string label = "MULTIPLAYER") noexcept;
 bool message_asking() noexcept;
 void message_dismiss() noexcept;
 // A question with two answers, in the message's look (message_card.cpp), held and answered by the
@@ -759,6 +766,8 @@ struct Gamepad {
     unsigned buttons = 0;
 };
 Gamepad read_gamepad(int controller = -1);
+int first_xinput_slot() noexcept;
+bool set_controller_rumble(int slot, float low, float high) noexcept;
 // The ReSkate menu's page reads the controller itself (recording a controller bind): the pad and the
 // arrow keys then go to it, not to ImGui's navigation.
 inline std::atomic<bool>& menu_page_owns_pad() {

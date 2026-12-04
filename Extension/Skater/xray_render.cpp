@@ -28,7 +28,7 @@ constexpr float camera_reach = 10.0f;    // metres from the client's camera: the
 
 struct State {
     std::atomic<bool> ready{}; // the hooks prepared
-    bool hooked{};             // and enabled (hook_render): client thread only
+    bool hooked{};             // enabled on first use, on the client thread
     std::uintptr_t base{};
     DrawPacket draw_original{};
     RenderView view_original{};
@@ -40,6 +40,7 @@ struct State {
     std::uint64_t skin_at{};
     std::array<float, 16> camera{};
     float vertical_fov{};
+    float near_plane{}, far_plane{};
     std::uint64_t camera_at{};
 };
 State& state() { static auto* value = new State; return *value; }
@@ -129,6 +130,7 @@ void observe_packet(std::uintptr_t object, std::uintptr_t packet) {
 void draw_packet_hook(std::uintptr_t object, std::uintptr_t packet) {
     auto& s = state();
     s.draw_original(object, packet);
+    if (!s.indices_until.load(std::memory_order_acquire)) return;
     LastError error;
     try {
         // Hidden on this screen (reskate.skater.hide): the packet goes out not visible.
@@ -154,6 +156,10 @@ void observe_view(std::uintptr_t view) {
     float radians{};
     std::memcpy(camera.data(), data.data() + build::view_camera_offset, sizeof(camera));
     std::memcpy(&radians, data.data() + build::view_fov_offset, sizeof(radians));
+    float near_plane{}, far_plane{};
+    std::memcpy(&near_plane, data.data() + build::view_near_offset, sizeof(near_plane));
+    std::memcpy(&far_plane, data.data() + build::view_far_offset, sizeof(far_plane));
+    if (!(near_plane > 0.001f && near_plane < 10.0f && far_plane > near_plane)) near_plane = far_plane = 0; // (not known)
     for (std::size_t row = 0; row < 4; ++row) {
         for (std::size_t axis = 0; axis < 3; ++axis)
             if (!std::isfinite(camera[row * 4 + axis]) || std::abs(camera[row * 4 + axis]) > 1e7f) return;
@@ -177,11 +183,13 @@ void observe_view(std::uintptr_t view) {
     std::lock_guard guard(s.lock);
     s.camera = camera;
     s.vertical_fov = fov;
+    s.near_plane = near_plane, s.far_plane = far_plane;
     s.camera_at = GetTickCount64();
 }
 void render_view_hook(std::uintptr_t blackboard, std::uintptr_t current, std::uintptr_t previous, std::uint8_t jitter) {
     auto& s = state();
     s.view_original(blackboard, current, previous, jitter);
+    if (!s.indices_until.load(std::memory_order_acquire)) return;
     LastError error;
     try {
         observe_view(current);
@@ -220,7 +228,7 @@ bool start_render(std::uintptr_t base) noexcept {
         }
     }
     if (status == HookOk) {
-        // Both relays are published before either target is enabled (hook_render).
+        // Both relays are published before either target is enabled.
         s.draw_original = reinterpret_cast<DrawPacket>(originals[0]);
         s.view_original = reinterpret_cast<RenderView>(originals[1]);
         s.ready.store(true, std::memory_order_release);
@@ -232,28 +240,25 @@ bool start_render(std::uintptr_t base) noexcept {
     return false;
 }
 
-bool hook_render(bool on) noexcept {
+bool enable_render_hooks() noexcept {
     auto& s = state();
-    if (!s.ready.load(std::memory_order_acquire)) return !on; // nothing to hook
-    if (s.hooked == on) return true;
+    if (s.hooked) return true;
+    if (!s.ready.load(std::memory_order_acquire)) return false;
     const auto targets = render_targets(s.base);
     auto status = HookOk;
-    std::size_t changed{};
-    for (; changed < targets.size(); ++changed) {
-        status = on ? hook_enable(targets[changed]) : hook_disable(targets[changed]);
+    std::size_t enabled{};
+    for (; enabled < targets.size(); ++enabled) {
+        status = hook_enable(targets[enabled]);
         if (status != HookOk) break;
     }
     if (status == HookOk) {
-        s.hooked = on;
+        s.hooked = true;
+        logging::write(logging::Level::info, logging::Channel::graphics, "X-ray: renderer hooks enabled for this session.");
         return true;
     }
-    logging::log(logging::Level::warning, logging::Channel::graphics, "The skater x-ray could not {} its renderer hooks (status {}).",
-        on ? "enable" : "disable", static_cast<LONG>(status));
-    // Both or neither.
-    while (changed) {
-        const auto target = targets[--changed];
-        (void)(on ? hook_disable(target) : hook_enable(target));
-    }
+    logging::log(logging::Level::warning, logging::Channel::graphics, "The skater x-ray could not enable its renderer hooks (status {}).",
+        static_cast<LONG>(status));
+    while (enabled) (void)hook_disable(targets[--enabled]);
     return false;
 }
 
@@ -283,6 +288,7 @@ bool latest_picture(Picture& picture) noexcept {
     }
     picture.camera = s.camera;
     picture.vertical_fov = s.vertical_fov;
+    picture.near_plane = s.near_plane, picture.far_plane = s.far_plane;
     return true;
 }
 }

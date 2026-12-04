@@ -9,14 +9,15 @@
 
 // A message the player has to see and say OK to, in the middle of the screen: that they were
 // kicked or banned from a server, and why (Runtime/client_tick.cpp shows it when a session
-// ends that way). In the look of the map download's card and the vote for the next map
+// ends that way), or that a map was stopped for needing more textures than the game can hold
+// (Extension/World/texture_handle_limit.cpp). In the look of the map download's card and the vote for the next map
 // (map_download_card.cpp), and answered as they are: A or B on a controller, Enter or Esc, or
 // a click on OK. The overlay has the pointer while it is up, and the runtime holds the game's
 // input, so the button that answers is not also a press in the game.
 namespace dingosdk::overlay {
 namespace {
 std::mutex mutex;
-std::string title_text, body_text; // under the mutex
+std::string title_text, body_text, label_text; // under the mutex
 std::atomic<bool> up{};
 // The question (ask_question): what it says and its answers, under the mutex; whether it is up and
 // which answer is picked.
@@ -38,11 +39,12 @@ struct Review {
 Review review;
 }
 
-void show_message(std::string title, std::string text) noexcept {
+void show_message(std::string title, std::string text, std::string label) noexcept {
     try {
         std::lock_guard lock(mutex);
         title_text = std::move(title);
         body_text = std::move(text);
+        label_text = std::move(label);
         up.store(true);
     } catch (...) {}
 }
@@ -410,11 +412,12 @@ void draw_message() {
         }
         return;
     }
-    std::string title, text;
+    std::string title, text, label;
     {
         std::lock_guard lock(mutex);
         title = title_text;
         text = body_text;
+        label = label_text;
     }
     auto& s = state();
     auto* bold = s.menu.bold ? s.menu.bold : ImGui::GetFont();
@@ -444,7 +447,7 @@ void draw_message() {
     draw->AddRectFilled(min, ImVec2(min.x + 10 * u, max.y), skate_theme::danger);
     const float left = min.x + inset;
     float y = min.y + inset;
-    draw->AddText(bold, label_size, ImVec2(left, y), skate_theme::danger, "MULTIPLAYER");
+    draw->AddText(bold, label_size, ImVec2(left, y), skate_theme::danger, label.c_str());
     y += label_size + 20 * u;
     draw->AddText(heading, title_size, ImVec2(left, y), theme::paper, title.c_str());
     y += title_size + 34 * u;
