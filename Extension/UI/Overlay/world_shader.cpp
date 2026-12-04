@@ -273,6 +273,9 @@ struct Shared {
     // allocator's part of a buffer of its vertices.
     ComPtr<ID3D12Resource> body_target, body_ray, body_depth, body_indices, body_vertices;
     std::array<float, 4> view{}; // reskate_view: the game's near and far planes, its vertical field of view, 1 once known
+    // The renderer's view our depth copy was drawn with, taken as it was copied (picture_camera.h): both draws find the
+    // picture with it, and reskate_view is its planes. Not known: the guess, and reskate_view not known.
+    detail::DepthView depth_view{};
     ComPtr<ID3D12DescriptorHeap> body_depth_view;
     ComPtr<ID3D12RootSignature> body_root;
     ComPtr<ID3D12PipelineState> body_pipeline;
@@ -1247,7 +1250,7 @@ bool upload_buffer(Shared& s, UINT64 bytes, ComPtr<ID3D12Resource>& buffer, std:
 // along its normal so the bones take in the body and the clothes over them, drawn into the body's target with where each
 // is in the rest pose; the front-most where they overlap (an arm before the chest). Nothing to draw (no picture of the
 // skater, not asked for): the target cleared once.
-void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT64 width, UINT height) {
+void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT64 width, UINT height, const detail::DepthView& seen) {
     // Only for a shader that is on and ready: cleared, its plugin gone, or refused (it did not compile, the driver turned it
     // down, it went over the GPU's budget), the pass stops and it releases its x-ray request (review, 2026-12-02);
     // while it compiles, nothing is drawn yet.
@@ -1267,18 +1270,10 @@ void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT6
     bool drawing = ready && body_wanted.load() && xray::latest(pose);
     const auto* mesh = drawing ? pose.mesh.get() : nullptr;
     const std::size_t count = mesh ? mesh->vertices.size() : 0;
-    drawing = drawing && count > 0 && pose.positions.size() == count && pose.normals.size() == count && mesh->triangles.size() >= 3 &&
-              pose.vertical_fov > 1 && pose.vertical_fov < 175 && pose.skin.size() >= mesh->bone_count;
-    s.view = drawing && pose.near_plane > 0 ? std::array<float, 4>{pose.near_plane, pose.far_plane, pose.vertical_fov * 3.14159265f / 180.0f, 1.0f}
-                                          : std::array<float, 4>{};
-    // With the skater out of the picture (the camera turned away from them) there is no pose, but the view is still the
-    // game's: reskate_view from it alone, so a shader keeps the game's near plane instead of falling back to its own
-    // measured near distance on those frames.
-    if (!drawing && ready && body_wanted.load()) {
-        xray::View view;
-        if (xray::latest_view(view) && view.near_plane > 0 && view.vertical_fov > 1 && view.vertical_fov < 175)
-            s.view = {view.near_plane, view.far_plane, view.vertical_fov * 3.14159265f / 180.0f, 1.0f};
-    }
+    // Drawn with the view this depth copy was drawn with (`seen`), as the shader finds the world with it: the pose's own
+    // camera can be up to 250 ms old (the x-ray's freshness), older than this depth. None known: not drawn.
+    drawing = drawing && seen.camera_known && count > 0 && pose.positions.size() == count && pose.normals.size() == count &&
+              mesh->triangles.size() >= 3 && pose.skin.size() >= mesh->bone_count;
     if (drawing && s.body_mesh != mesh) {
         // The skeleton's triangles (once a mesh), and room for its vertices in each allocator's part.
         retire(s, s.body_indices);
@@ -1300,9 +1295,9 @@ void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT6
         s.body_mesh = mesh;
     }
     if (drawing) {
-        const auto& m = pose.camera;
-        const std::array<float, 3> right{m[0], m[1], m[2]}, up{m[4], m[5], m[6]}, back{m[8], m[9], m[10]}, origin{m[12], m[13], m[14]};
-        const float focal = static_cast<float>(height) / (2.0f * std::tan(pose.vertical_fov * 3.14159265f / 360.0f));
+        const auto& m = seen.picture.camera; // right, up, back, eye: three a row
+        const std::array<float, 3> right{m[0], m[1], m[2]}, up{m[3], m[4], m[5]}, back{m[6], m[7], m[8]}, origin{m[9], m[10], m[11]};
+        const float focal = seen.picture.focal;
         const float half_w = static_cast<float>(width) * 0.5f, half_h = static_cast<float>(height) * 0.5f;
         auto* out = reinterpret_cast<float*>(s.body_vertices_cpu + s.body_slice * at);
         for (std::size_t i = 0; i < count; ++i) {
@@ -1547,7 +1542,15 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original) {
     s.body_timer_waiting[at] = false;
     const bool timing = s.timer_heap && body_wanted.load();
     if (timing) list->EndQuery(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, static_cast<UINT>(allocator_count * 2 + at * 2));
-    draw_body(s, list, at, d.Width, d.Height);
+    // The renderer's view as this depth is copied: the depth's own (picture_camera.h), kept with the copy once it is made.
+    detail::DepthView seen;
+    if (body_wanted.load()) {
+        xray::View latest;
+        if (xray::latest_view(latest))
+            seen = detail::view_for_depth(detail::RenderedView{latest.camera, latest.vertical_fov, latest.near_plane, latest.far_plane, latest.age_ms},
+                                          s.frame_ms, static_cast<float>(d.Height));
+    }
+    draw_body(s, list, at, d.Width, d.Height, seen);
     if (timing) {
         list->EndQuery(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, static_cast<UINT>(allocator_count * 2 + at * 2 + 1));
         list->ResolveQueryData(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, static_cast<UINT>(allocator_count * 2 + at * 2), 2, s.timer_readback.Get(),
@@ -1559,6 +1562,8 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original) {
     queue->Signal(s.fence.Get(), ++s.fence_value);
     s.allocator_fence[at] = s.fence_value;
     s.depth_copied_frame = s.frame;
+    s.depth_view = seen;
+    s.view = seen.planes;
     ++s.depth_copies;
     s.body_timer_waiting[at] = timing;
     return true;
@@ -1723,16 +1728,6 @@ detail::PictureCamera picture_camera(Shared& s, const plugin_camera::Projector& 
         if (ms <= 250.0) s.frame_ms = s.frame_ms > 0 ? s.frame_ms + (std::max(ms, 1.0) - s.frame_ms) * 0.1 : std::max(ms, 1.0);
     }
     s.camera_seconds = now_seconds;
-    // The camera the renderer really drew this picture with, and its zoom, where the x-ray follows it (a shader with the
-    // body): the guess below is off when the frame rate is not the one it was tried at, and world-fixed things then swam
-    // as the camera turned. Trails, which must lie within a few centimetres of the ground found, faded out while the camera
-    // panned and came back once it stopped (2026-12-03).
-    if (body_wanted.load()) {
-        xray::View view;
-        if (xray::latest_view(view))
-            if (const auto rendered = detail::rendered_picture_camera({view.camera, view.vertical_fov, view.age_ms}, s.frame_ms, projector.height))
-                return *rendered;
-    }
     const float back = std::min(camera_delay, static_cast<float>(s.cameras_known - 1));
     const auto delay = static_cast<std::size_t>(back);
     const std::size_t older = std::min(delay + 1, s.cameras_known - 1);
@@ -1746,7 +1741,12 @@ detail::PictureCamera picture_camera(Shared& s, const plugin_camera::Projector& 
         const float length = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
         if (length > 1e-6f) v[0] /= length, v[1] /= length, v[2] /= length;
     }
-    return guessed;
+    // The camera the renderer really drew the depth copy with, and its zoom, kept with that copy (snapshot_depth), where the
+    // x-ray follows the main view (a shader with the body): the guess above is off when the frame rate is not the one it was
+    // tried at, and world-fixed things then swam as the camera turned. Trails, which must lie within a few centimetres of the
+    // ground found, faded out while the camera panned and came back once it stopped (2026-12-03). Not the view at the draw:
+    // that can be newer than the depth copy read (the review, 2026-12-04).
+    return body_wanted.load() ? detail::camera_for_picture(s.depth_view, guessed) : guessed;
 }
 
 // A part of an upload buffer for one draw of the plugin's shader: the cbuffer, and the plugin's data and the heights where
@@ -2943,6 +2943,8 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
                 s.main_missed = 0;
                 s.colour = nullptr;
                 s.depth_copied_frame = ~std::uint64_t{0};
+                s.depth_view = {};
+                s.view = {};
             }
             if (s.fence) {
                 const UINT64 done = s.fence->GetCompletedValue();
@@ -3099,6 +3101,8 @@ void release() noexcept {
         s.focal_changed_frame = 0;
         s.measured_frames = 0;
         s.depth_copied_frame = ~std::uint64_t{0};
+        s.depth_view = {};
+        s.view = {};
         s.chosen_format = DXGI_FORMAT_UNKNOWN;
         s.last_drawn_frame = ~std::uint64_t{0};
         s.views.Reset();

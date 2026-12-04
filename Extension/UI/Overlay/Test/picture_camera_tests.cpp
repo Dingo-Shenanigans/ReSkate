@@ -63,6 +63,48 @@ int main() {
         expect(!rendered_picture_camera(broken, 16.7, 1080.0f), "an eye that is not a number");
         expect(!rendered_picture_camera(view_at(10), 16.7, 0.0f), "a picture with no height");
     }
+    {
+        // An older depth copy: the shader reads the depth copied with view A (this frame's was not copied), while the x-ray
+        // has seen a newer view B since. Both draws find the picture with A, the view that depth was drawn with, and its
+        // focal length; B is never asked for at the draw.
+        auto a = view_at(5, 60.0f);
+        a.near_plane = 0.06f, a.far_plane = 8800.0f;
+        const auto kept = view_for_depth(a, 16.7, 1080.0f);
+        auto b = view_at(0, 40.0f); // panned since, and zoomed in
+        b.camera[12] = 11.0f;
+        b.near_plane = 0.06f, b.far_plane = 8800.0f;
+        (void)b;
+        PictureCamera guessed;
+        guessed.camera = {1, 0, 0, 0, 1, 0, 0, 0, 1, 99, 99, 99};
+        guessed.focal = 1.0f;
+        const auto used = camera_for_picture(kept, guessed);
+        expect(kept.camera_known, "the view seen as the depth was copied is kept with it");
+        expect(close_to(used.camera[9], 10.0f), "the picture is found from A's eye, not B's");
+        expect(close_to(used.focal, 540.0f / std::tan(3.14159265f / 6.0f)), "and with A's focal length, not B's zoom");
+        expect(close_to(kept.planes[0], 0.06f) && close_to(kept.planes[1], 8800.0f) && kept.planes[3] == 1.0f,
+               "reskate_view gives A's planes, marked known");
+    }
+    {
+        // A stale view with the skater off screen: no picture of them, and the x-ray's last view is 200 ms old at 60 frames a
+        // second (fresh enough for the x-ray, which keeps one 250 ms, but not this depth's). The picture is found with the
+        // guess, and reskate_view is marked not known rather than giving that old view's planes.
+        auto old = view_at(200, 60.0f);
+        old.near_plane = 0.06f, old.far_plane = 8800.0f;
+        const auto kept = view_for_depth(old, 16.7, 1080.0f);
+        PictureCamera guessed;
+        guessed.camera = {1, 0, 0, 0, 1, 0, 0, 0, 1, 99, 99, 99};
+        guessed.focal = 900.0f;
+        const auto used = camera_for_picture(kept, guessed);
+        expect(!kept.camera_known, "a view too old for this depth is not kept as its view");
+        expect(close_to(used.camera[9], 99.0f) && close_to(used.focal, 900.0f), "the picture falls back to the guess, with its own focal length");
+        expect(kept.planes == std::array<float, 4>{}, "reskate_view is all 0: not known");
+        expect(!view_for_depth(std::nullopt, 16.7, 1080.0f).camera_known, "no view seen at all: not known either");
+    }
+    {
+        // A view recent enough whose planes are not known: its camera is used, reskate_view still says not known.
+        const auto kept = view_for_depth(view_at(5), 16.7, 1080.0f);
+        expect(kept.camera_known && kept.planes == std::array<float, 4>{}, "planes not known: the camera only");
+    }
     if (failures) {
         std::printf("%d failure(s)\n", failures);
         return 1;
