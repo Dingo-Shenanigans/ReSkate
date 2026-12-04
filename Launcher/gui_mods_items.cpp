@@ -1,5 +1,5 @@
 #include "gui_internal.h"
-#include "gui_renderer.h"
+#include "thumbnail_atlases.h"
 
 #include "Engine/Vfs/mod_catalog.h"
 #include "Engine/Vfs/mod_items.h"
@@ -21,6 +21,7 @@ namespace {
 
 constexpr std::uint32_t thumbnail_side = 96;   // pixels; the tiles draw them at up to this size
 constexpr int atlas_columns = 10, atlas_cells = atlas_columns * atlas_columns;
+constexpr UINT atlas_width = thumbnail_side * atlas_columns;
 constexpr std::size_t most_atlases = 8;        // 800 thumbnails; an item past that shows its name only
 
 std::string folded_text(std::string_view text) {
@@ -72,6 +73,7 @@ void release_atlases(ModItemsView& view) {
     for (const auto id : view.atlases)
         if (id) view.retired.emplace_back(id, ImGui::GetFrameCount());
     view.atlases.clear();
+    view.pending_atlases.clear();
 }
 void free_retired(ModItemsView& view) {
     std::erase_if(view.retired, [](const std::pair<ImTextureID, int>& entry) {
@@ -183,9 +185,10 @@ void read_items_left_out(ModsPanel& panel) {
     for (const auto& [mod, keys] : mods::items_left_out()) panel.items_off[mod] = keys.size();
 }
 
-void pump_mod_items(ModsPanel& panel) {
+namespace {
+
+void read_mod_items_result(ModsPanel& panel) {
     auto& view = panel.items;
-    free_retired(view);
     mods::ModItems items;
     {
         std::lock_guard lock(view.mutex);
@@ -203,8 +206,8 @@ void pump_mod_items(ModsPanel& panel) {
     view.categories.clear();
     release_atlases(view);
     // The thumbnails, a hundred to a texture: the launcher has few texture slots, a pack many items.
-    std::vector<std::vector<unsigned char>> pixels;
-    const auto side = thumbnail_side, width = side * atlas_columns;
+    auto& pixels = view.pending_atlases;
+    constexpr auto side = thumbnail_side, width = atlas_width;
     int cells = 0;
     for (auto& item : items.items) {
         ModItemsView::Item entry;
@@ -253,11 +256,18 @@ void pump_mod_items(ModsPanel& panel) {
         return a.category != b.category ? a.category < b.category : folded_text(a.title) < folded_text(b.title);
     });
     std::sort(view.categories.begin(), view.categories.end());
-    if (g_renderer)
-        for (const auto& atlas : pixels) view.atlases.push_back(g_renderer->upload_texture(atlas, width, width));
     // A choice made for a mod that turns out to add nothing is still shown, to be taken back.
     if (!view.problem.empty())
         logging::log(logging::Level::warning, logging::Channel::launcher, "{}: its items could not all be read: {}", view.mod, view.problem);
+}
+
+} // namespace
+
+void pump_mod_items(ModsPanel& panel) {
+    auto& view = panel.items;
+    free_retired(view);
+    read_mod_items_result(panel);
+    if (g_renderer) upload_thumbnail_atlases(*g_renderer, atlas_width, view.pending_atlases, view.atlases);
 }
 
 bool mod_items_known(const ModsPanel& panel, const mods::Mod& mod) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "background.h"
 #include "gamepad_input.h"
 #include "game_settings.h"
 #include "launch.h"
@@ -210,6 +211,8 @@ struct Settings {
     int height{1080};
     bool loose_files{true};
     bool gpu_diagnostics{};
+    BackgroundMode background_mode{BackgroundMode::legacy};
+    BackgroundImages background_images;
     bool discord_status{true};
     bool offline{};
     // The map the game starts in, by its level asset (start_maps.h); empty: San Vansterdam.
@@ -495,6 +498,11 @@ struct Ui {
     std::optional<bool> plugin_developer;
     int binding{};              // 1 = menu key, 2 = console key, while waiting for a press
     std::string key_error;
+    struct BackgroundRequest { BackgroundMode mode; fs::path image; };
+    bool browse_backgrounds{};
+    std::optional<BackgroundRequest> background_request;
+    bool background_loading{};
+    std::string background_error;
     bool mods{};
     bool sign_in{};
     bool sign_in_validate{};
@@ -573,6 +581,7 @@ struct Icons {
     std::condition_variable wake;
     std::deque<std::string> queue;
     std::vector<Decoded> done;
+    std::deque<Decoded> pending; // decoded icons waiting for a GPU slot, UI thread
     bool stop{};
 
     ~Icons() {
@@ -674,6 +683,7 @@ struct ModItemsView {
     std::set<std::string> off;        // left out; may hold keys the mod no longer has
     std::string problem, error;       // why not all could be read; why the choice could not be saved
     std::vector<ImTextureID> atlases; // the thumbnails, a hundred to a texture
+    std::deque<std::vector<unsigned char>> pending_atlases;
     // Atlases no longer shown, and the frame each was last in a draw list: freed in a later frame.
     std::vector<std::pair<ImTextureID, int>> retired;
 
@@ -861,6 +871,7 @@ void downloads_bar(const Fonts& fonts, ModsPanel& panel, ImVec2 position, float 
 // The Windows file (or folder) picker; empty when cancelled. A file picker shows
 // `filter_pattern` ("*.zip") under `filter_name`.
 fs::path pick_path(HWND owner, bool folder, const wchar_t* title, const wchar_t* filter_name, const wchar_t* filter_pattern);
+std::vector<fs::path> pick_files(HWND owner, const wchar_t* title, const wchar_t* filter_name, const wchar_t* filter_pattern);
 
 // ---------------------------------------------------------------- Profiles (gui_mods_profiles.cpp)
 

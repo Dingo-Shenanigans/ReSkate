@@ -16,7 +16,9 @@
 #include <backends/imgui_impl_win32.h>
 
 #include <functional>
+#include <future>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <utility>
 
@@ -26,6 +28,67 @@ namespace dingosdk::launcher_gui {
 namespace detail {
 
 namespace {
+
+struct BackgroundPixels {
+    std::vector<unsigned char> pixels;
+    UINT width{}, height{};
+};
+
+struct PendingBackground {
+    BackgroundMode mode;
+    fs::path image;
+    bool save{};
+    std::future<BackgroundPixels> decoded;
+    BackgroundPixels pixels;
+};
+
+struct BackgroundDecoder {
+    std::jthread worker;
+
+    ~BackgroundDecoder() {
+        if (worker.joinable()) {
+            worker.request_stop();
+            // A custom image can be on a share. Cancel any synchronous read before joining.
+            CancelSynchronousIo(worker.native_handle());
+        }
+    }
+};
+
+std::future<BackgroundPixels> decode_background(BackgroundDecoder& decoder, BackgroundMode mode, const fs::path& image,
+    const std::vector<fs::path>& saved, ImVec2 cover) {
+    struct Photo { const wchar_t* resource; fs::path file; };
+    std::vector<Photo> photos;
+    if (mode == BackgroundMode::shuffle) {
+        for (const auto& file : saved) photos.push_back({nullptr, file});
+        static std::mt19937 random(std::random_device{}());
+        std::ranges::shuffle(photos, random);
+        photos.push_back({background_option(BackgroundMode::original).resource, {}});
+    } else {
+        photos.push_back({background_option(mode).resource, image});
+    }
+    std::promise<BackgroundPixels> result;
+    auto future = result.get_future();
+    decoder.worker = std::jthread([photos = std::move(photos), cover, result = std::move(result)](std::stop_token stop) mutable {
+        BackgroundPixels decoded;
+        if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
+            for (const auto& photo : photos) {
+                if (stop.stop_requested()) break;
+                try {
+                    const auto bytes = photo.resource ? resource_bytes(photo.resource) : background_file_bytes(photo.file);
+                    if (!stop.stop_requested() && !bytes.empty() &&
+                        decode_image(bytes, cover, decoded.pixels, decoded.width, decoded.height, 4096))
+                        break;
+                } catch (...) {
+                    // Shuffle can try another file if this one was moved or cannot be decoded.
+                }
+                decoded.pixels.clear();
+            }
+            CoUninitialize();
+        }
+        result.set_value(std::move(decoded));
+    });
+    return future;
+}
 
 // Keeps a panel or page in front, but not over its own open combo or popup, and
 // not while the focus is already inside it: focusing the window again every
@@ -523,17 +586,6 @@ int run(const launcher_app::Session& session, const std::vector<std::wstring>& a
             "skate. need. The log names the card it tried to use.");
     }
     g_renderer = &renderer;
-    {
-        const auto bytes = background_bytes(session.self.parent_path());
-        std::vector<unsigned char> pixels;
-        UINT image_width{}, image_height{};
-        if (!bytes.empty() && decode_image(bytes, ImVec2(static_cast<float>(width) * 1.1f, static_cast<float>(height) * 1.1f),
-                pixels, image_width, image_height)) {
-            g_background.id = renderer.upload_texture(pixels, image_width, image_height);
-            g_background.width = static_cast<float>(image_width);
-            g_background.height = static_cast<float>(image_height);
-        }
-    }
     for (auto [name, icon] : {std::pair{L"LAUNCHER_ICON_MODS", &g_icon_mods},
                               std::pair{L"LAUNCHER_ICON_SETTINGS", &g_icon_settings},
                               std::pair{L"LAUNCHER_ICON_THUNDERSTORE", &g_icon_thunderstore}}) {
@@ -555,9 +607,84 @@ int run(const launcher_app::Session& session, const std::vector<std::wstring>& a
         // On the heap: crash dumps hold thread stacks, and both keep the Steam password while it is typed.
         const auto launcher_storage = std::make_unique<Launcher>(session, arguments);
         auto& launcher = *launcher_storage;
-        launcher.check();
         const auto ui_storage = std::make_unique<Ui>();
         auto& ui = *ui_storage;
+        auto& settings = launcher.settings();
+        if (settings.background_mode == BackgroundMode::legacy) {
+            settings.background_mode = BackgroundMode::shuffle;
+            for (const auto* name : {L"ReSkateLauncher.background.jpg", L"ReSkateLauncher.background.png"}) {
+                const auto path = session.self.parent_path() / name;
+                std::error_code error;
+                if (!fs::is_regular_file(path, error)) continue;
+                settings.background_mode = BackgroundMode::custom;
+                settings.background_images.restore_selection(path);
+                break;
+            }
+        }
+        std::optional<PendingBackground> background;
+        BackgroundDecoder decoder;
+        const ImVec2 cover(static_cast<float>(width) * 1.1f, static_cast<float>(height) * 1.1f);
+        const auto begin_background = [&](BackgroundMode mode, const fs::path& image, bool save) {
+            try {
+                background.emplace(PendingBackground{
+                    mode, image, save, decode_background(decoder, mode, image, settings.background_images.saved, cover), {}});
+                ui.background_loading = true;
+            } catch (const std::exception&) {
+                ui.background_error = "Couldn't start loading the background.";
+            }
+        };
+        begin_background(settings.background_mode, settings.background_images.selected, false);
+        const auto update_background = [&] {
+            if (background) {
+                auto& pending = *background;
+                if (pending.decoded.valid()) {
+                    if (pending.decoded.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+                    pending.pixels = pending.decoded.get();
+                }
+                const bool decode_failed = pending.pixels.pixels.empty();
+                const auto uploaded = decode_failed ? std::optional<ImTextureID>{ImTextureID{}} :
+                    renderer.try_upload_texture(pending.pixels.pixels, pending.pixels.width, pending.pixels.height);
+                if (!uploaded) return;
+                auto completed = std::move(*background);
+                background.reset();
+                ui.background_loading = false;
+                if (*uploaded) {
+                    renderer.release_texture(g_background.id);
+                    g_background = {*uploaded, static_cast<float>(completed.pixels.width), static_cast<float>(completed.pixels.height)};
+                    if (completed.save) {
+                        settings.background_mode = completed.mode;
+                        if (completed.mode == BackgroundMode::custom)
+                            settings.background_images.restore_selection(completed.image);
+                        ui.background_error.clear();
+                        launcher.save();
+                    }
+                } else if (!completed.save && completed.mode == BackgroundMode::custom && decode_failed) {
+                    ui.background_error = "Couldn't load " + path_utf8(completed.image.filename()) + ". Using the original background.";
+                    settings.background_mode = BackgroundMode::original;
+                    settings.background_images.restore_selection({});
+                    launcher.save();
+                    begin_background(BackgroundMode::original, {}, false);
+                } else {
+                    if (ui.background_error.empty()) ui.background_error = "Couldn't load that background. Choose another image.";
+                    if (!g_background.id && completed.mode != BackgroundMode::original)
+                        begin_background(BackgroundMode::original, {}, false);
+                }
+            }
+            if (background) return;
+            if (std::exchange(ui.browse_backgrounds, false)) {
+                const auto images = pick_files(window, L"Add launcher backgrounds", L"JPEG and PNG images", L"*.jpg;*.jpeg;*.png");
+                bool changed = false;
+                for (const auto& file : images) changed = settings.background_images.add(file) || changed;
+                if (changed) launcher.save();
+                if (!images.empty())
+                    ui.background_request = Ui::BackgroundRequest{BackgroundMode::custom, images.front()};
+            }
+            if (!ui.background_request) return;
+            const auto request = std::exchange(ui.background_request, std::nullopt);
+            ui.background_error.clear();
+            begin_background(request->mode, request->image, true);
+        };
+        launcher.check();
         ModsPanel mods_panel;
         // The Steam Deck's right trackpad reaches the launcher as the right stick
         // (Steam sets SteamDeck=1 for what it starts there), which wants a
@@ -571,17 +698,23 @@ int run(const launcher_app::Session& session, const std::vector<std::wstring>& a
         bool drew{};
         UINT drawn_width = static_cast<UINT>(width), drawn_height = static_cast<UINT>(height);
         const auto paint = [&] {
+            if (!running) return;
             RECT client{};
             GetClientRect(window, &client);
             const auto client_width = static_cast<UINT>(client.right - client.left);
             const auto client_height = static_cast<UINT>(client.bottom - client.top);
             if (!client_width || !client_height) return;
+            g_painting = true;
             if (client_width != drawn_width || client_height != drawn_height) {
-                renderer.resize(client_width, client_height);
+                if (!renderer.resize(client_width, client_height)) {
+                    g_painting = false;
+                    running = false;
+                    result = 1;
+                    return;
+                }
                 drawn_width = client_width;
                 drawn_height = client_height;
             }
-            g_painting = true;
             ImGui_ImplDX12_NewFrame();
             ImGui_ImplWin32_NewFrame();
             // A pad pressed while another window has the focus is not meant for us;
@@ -596,8 +729,13 @@ int run(const launcher_app::Session& session, const std::vector<std::wstring>& a
             if (GImGui->NavCursorVisible && GImGui->NavHighlightItemUnderNav && !pad_feed.pointing())
                 ImGui::SetMouseCursor(ImGuiMouseCursor_None);
             ImGui::Render();
-            renderer.render();
+            const bool rendered = renderer.render();
             g_painting = false;
+            if (!rendered) {
+                running = false;
+                result = 1;
+                return;
+            }
             if (!drew) {
                 drew = true;
                 logging::write(logging::Level::info, logging::Channel::launcher, "Launcher drew its first frame.");
@@ -645,6 +783,8 @@ int run(const launcher_app::Session& session, const std::vector<std::wstring>& a
                 }
             }
             if (hidden || IsIconic(window)) { Sleep(hidden ? 100 : 50); continue; }
+            // Finish pending photo changes between ImGui frames, including the file picker.
+            update_background();
             paint();
         }
         g_paint = nullptr;
@@ -655,12 +795,16 @@ int run(const launcher_app::Session& session, const std::vector<std::wstring>& a
         // Closing the window with Settings still open must not lose changes.
         try { launcher.save(); } catch (...) {}
     }
+    g_background = {};
     g_renderer = nullptr;
     renderer.shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
     DestroyWindow(window);
     if (com) CoUninitialize();
+    if (result)
+        MessageBoxW(nullptr, L"The launcher's graphics device stopped responding. Restart the launcher. The log contains the graphics error.",
+            L"ReSkate launcher graphics error", MB_OK | MB_ICONERROR);
     return result;
 }
 

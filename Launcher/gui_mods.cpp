@@ -1906,24 +1906,52 @@ void mod_overview(const Fonts& fonts, ModsPanel& panel, const thunderstore::Inst
 
 } // namespace
 
-fs::path pick_path(HWND owner, bool folder, const wchar_t* title, const wchar_t* filter_name, const wchar_t* filter_pattern) {
+namespace {
+
+ComPtr<IFileOpenDialog> file_picker(FILEOPENDIALOGOPTIONS flags, const wchar_t* title, const wchar_t* filter_name, const wchar_t* filter_pattern) {
     ComPtr<IFileOpenDialog> dialog;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return {};
     FILEOPENDIALOGOPTIONS options{};
-    dialog->GetOptions(&options);
-    dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | (folder ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST));
-    if (!folder && filter_name && filter_pattern) {
-        const COMDLG_FILTERSPEC filter[]{{filter_name, filter_pattern}};
-        dialog->SetFileTypes(1, filter);
-    }
+    if (FAILED(dialog->GetOptions(&options)) ||
+        FAILED(dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | flags))) return {};
     dialog->SetTitle(title);
-    if (FAILED(dialog->Show(owner))) return {};
+    if (filter_name && filter_pattern) {
+        const COMDLG_FILTERSPEC filter{filter_name, filter_pattern};
+        dialog->SetFileTypes(1, &filter);
+    }
+    return dialog;
+}
+
+fs::path picked_path(IShellItem* item) {
+    PWSTR chosen{};
+    if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &chosen))) return {};
+    const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> path(chosen, CoTaskMemFree);
+    return fs::path(path.get());
+}
+
+}
+
+fs::path pick_path(HWND owner, bool folder, const wchar_t* title, const wchar_t* filter_name, const wchar_t* filter_pattern) {
+    const auto dialog = file_picker(folder ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST, title, filter_name, filter_pattern);
     ComPtr<IShellItem> item;
-    PWSTR path{};
-    if (FAILED(dialog->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) return {};
-    fs::path result(path);
-    CoTaskMemFree(path);
-    return result;
+    if (!dialog || FAILED(dialog->Show(owner)) || FAILED(dialog->GetResult(&item))) return {};
+    return picked_path(item.Get());
+}
+
+std::vector<fs::path> pick_files(HWND owner, const wchar_t* title, const wchar_t* filter_name, const wchar_t* filter_pattern) {
+    const auto dialog = file_picker(FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT, title, filter_name, filter_pattern);
+    ComPtr<IShellItemArray> items;
+    DWORD count{};
+    if (!dialog || FAILED(dialog->Show(owner)) || FAILED(dialog->GetResults(&items)) || FAILED(items->GetCount(&count)))
+        return {};
+    std::vector<fs::path> paths;
+    for (DWORD i = 0; i < count; ++i) {
+        ComPtr<IShellItem> item;
+        if (FAILED(items->GetItemAt(i, &item))) continue;
+        auto path = picked_path(item.Get());
+        if (!path.empty()) paths.push_back(std::move(path));
+    }
+    return paths;
 }
 
 void wait_for_conflict_check(const ModsPanel& panel) {
@@ -2187,8 +2215,8 @@ void mods_window(Launcher& launcher, const Fonts& fonts, ImVec2 size, Ui& ui, Mo
     // the whole window. It sits at (0, 0), so window and screen space agree.
     const auto frame = begin_page("##mods_panel", size);
     // Both lists draw mod icons, so both need finished ones uploaded.
-    pump_icons(panel);
     pump_mod_items(panel);
+    pump_icons(panel);
     pump_vram_scan(panel);
     auto* draw = ImGui::GetWindowDrawList();
     const bool installing = panel.installing;

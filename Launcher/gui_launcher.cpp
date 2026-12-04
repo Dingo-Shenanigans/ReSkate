@@ -1,5 +1,6 @@
 #include "gui_internal.h"
 #include "Engine/Core/Platform/user_data_paths.h"
+#include "Engine/Core/Platform/path_text.h"
 
 #include "depot_output.h"
 #include "mod_manager.h"
@@ -100,6 +101,12 @@ Settings load_settings(const fs::path& path) {
         settings.installed_categories_only = categories("installed_categories_only");
         settings.installed_categories_hidden = categories("installed_categories_hidden");
         settings.shader_cache_mods = json.value("shader_cache_mods", std::string());
+        settings.background_mode = parse_background(json.value("launcher_background", std::string()));
+        if (const auto images = json.find("launcher_background_images"); images != json.end() && images->is_array())
+            for (const auto& item : *images)
+                if (item.is_string()) settings.background_images.add(launcher_text::wide(item.get<std::string>()));
+        if (const auto image = json.find("launcher_background_image"); image != json.end() && image->is_string())
+            settings.background_images.restore_selection(launcher_text::wide(image->get<std::string>()));
     } catch (const std::exception& exception) {
         logging::log(logging::Level::warning, logging::Channel::launcher, "Ignoring launcher settings: {}", exception.what());
     }
@@ -113,6 +120,14 @@ void save_settings(const fs::path& path, const Settings& settings) {
     json["height"] = settings.height;
     json["loose_files"] = settings.loose_files;
     json["gpu_diagnostics"] = settings.gpu_diagnostics;
+    if (settings.background_mode != BackgroundMode::legacy)
+        json["launcher_background"] = background_option(settings.background_mode).key;
+    if (!settings.background_images.selected.empty())
+        json["launcher_background_image"] = path_utf8(settings.background_images.selected);
+    if (!settings.background_images.saved.empty()) {
+        auto& images = json["launcher_background_images"] = Json::array();
+        for (const auto& image : settings.background_images.saved) images.push_back(path_utf8(image));
+    }
     json["discord_status"] = settings.discord_status;
     json["offline"] = settings.offline;
     json["start_map"] = settings.start_map;
