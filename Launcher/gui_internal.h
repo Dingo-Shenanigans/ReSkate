@@ -682,6 +682,7 @@ struct ModItemsView {
     std::set<std::string> off;        // left out; may hold keys the mod no longer has
     std::string problem, error;       // why not all could be read; why the choice could not be saved
     std::vector<ImTextureID> atlases; // the thumbnails, a hundred to a texture
+    std::deque<std::vector<unsigned char>> pending_atlases;
     // Atlases no longer shown, and the frame each was last in a draw list: freed in a later frame.
     std::vector<std::pair<ImTextureID, int>> retired;
 

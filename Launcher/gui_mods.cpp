@@ -2150,8 +2150,8 @@ void mods_window(Launcher& launcher, const Fonts& fonts, ImVec2 size, Ui& ui, Mo
     // the whole window. It sits at (0, 0), so window and screen space agree.
     const auto frame = begin_page("##mods_panel", size);
     // Both lists draw mod icons, so both need finished ones uploaded.
-    pump_icons(panel);
     pump_mod_items(panel);
+    pump_icons(panel);
     pump_vram_scan(panel);
     auto* draw = ImGui::GetWindowDrawList();
     const bool installing = panel.installing;

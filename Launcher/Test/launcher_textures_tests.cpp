@@ -1,4 +1,4 @@
-#include "Launcher/gui_renderer.h"
+#include "Launcher/thumbnail_atlases.h"
 
 #include <backends/imgui_impl_dx12.h>
 
@@ -9,6 +9,7 @@
 namespace {
 using dingosdk::launcher_gui::detail::ComPtr;
 using dingosdk::launcher_gui::detail::Renderer;
+using dingosdk::launcher_gui::detail::upload_thumbnail_atlases;
 using dingosdk::launcher_gui::detail::wait_for_gpu_fence;
 
 void expect(bool condition, const char* message) {
@@ -82,8 +83,22 @@ void full_texture_heap_can_retry(Renderer& renderer) {
     ImGui::Render();
     expect(renderer.render(), "submit the last frame that used the evicted icon");
     expect(renderer.resize(400, 280), "drain the frame before retrying the icon");
-    const auto retried = renderer.try_upload_texture(icon, 1, 1);
-    expect(retried && *retried == evicted, "the same icon can upload once the evicted slot is free");
+    std::deque<std::vector<unsigned char>> pending{icon, icon};
+    std::vector<ImTextureID> atlases;
+    upload_thumbnail_atlases(renderer, 1, pending, atlases);
+    expect(atlases.size() == 1 && atlases[0] == evicted && pending.size() == 1,
+        "upload one thumbnail atlas and keep the next atlas pending when icons fill the remaining slots");
+    const auto next_slot = loaded[loaded.size() - 2];
+    begin_frame(next_slot);
+    renderer.release_texture(next_slot);
+    upload_thumbnail_atlases(renderer, 1, pending, atlases);
+    expect(atlases.size() == 1 && pending.size() == 1, "the pending atlas keeps its index while retirement is in flight");
+    ImGui::Render();
+    expect(renderer.render(), "submit the frame that used the second evicted icon");
+    expect(renderer.resize(400, 280), "drain the frame before retrying the atlas");
+    upload_thumbnail_atlases(renderer, 1, pending, atlases);
+    expect(atlases.size() == 2 && atlases[1] == next_slot && pending.empty(),
+        "retrying the thumbnail uploads keeps both atlases in order");
     const auto invalid = renderer.try_upload_texture({}, 1, 1);
     expect(invalid && !*invalid, "invalid pixel data is a failed upload even when all slots are busy");
 }
