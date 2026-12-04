@@ -26,6 +26,17 @@ struct Picture {
 };
 // Render thread: the latest picture's, while the renderer draws the local skater.
 bool latest_picture(Picture& picture) noexcept;
+// A main view the renderer set up: its camera, field of view and planes.
+struct MainView {
+    std::array<float, 16> camera{}; // world matrix: right, up, back, position rows
+    float vertical_fov{};           // degrees
+    float near_plane{}, far_plane{}; // metres; 0 when not known
+};
+// Any thread: the frame number of the main view the renderer set up last (0: none since the hooks went on). Every
+// main view the renderer sets up gets the next number, sound or not, so a frame whose view was not kept has none.
+std::uint64_t main_view_frame() noexcept;
+// That frame's main view, if it was sound and this client's camera, and is still kept (the last 16).
+bool main_view_of(std::uint64_t frame, MainView& view) noexcept;
 // Client tick: while true (and followed, follow_render), the local skater's draw packets go out
 // not visible, so this screen does not draw it; while hidden there is no picture.
 void hide_skater(bool hidden) noexcept;
