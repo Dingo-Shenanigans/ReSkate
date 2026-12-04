@@ -1,3 +1,7 @@
+#include "Extension/Input/native_input_source.h"
+#include "Extension/Input/native_input_capture.h"
+#include "Extension/Input/input_publication.h"
+#include "Extension/Input/pad_output_publication.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Game/Input/plugin_input_policy.h"
 #include "Extension/Input/native_menu_observation.h"
@@ -26,12 +30,13 @@ namespace dingosdk::overlay::detail {
 // Window messages do not cover the game's independently polled input devices.
 // Only the overlay's own Win32 backend and binding reader may bypass these gates.
 thread_local HRAWINPUT noted_raw_input = nullptr;
-std::atomic<ULONGLONG> mode_input_paused_until{};
-std::atomic<std::uint16_t> mode_hidden_buttons{}, mode_held_buttons{};
+native_input_source::PublishedAtomic<ULONGLONG> mode_input_paused_until{};
+native_input_source::PublishedAtomic<std::uint16_t> mode_hidden_buttons{}, mode_held_buttons{};
 std::atomic<int> mode_mouse_wheel{};
-std::atomic<bool> challenge_menu_capture{};
-std::atomic<bool> challenge_native_panel{};
-std::atomic<bool> challenge_menu_release{};
+native_input_source::PublishedAtomic<bool> challenge_menu_capture{};
+native_input_source::PublishedAtomic<bool> challenge_native_panel{};
+native_input_source::PublishedAtomic<bool> challenge_menu_release{};
+native_input_source::PublishedAtomic<bool> countdown_capture{};
 bool suppress_challenge_menu() noexcept {
     return !overlay_input_access && (challenge_menu_capture.load(std::memory_order_relaxed) || challenge_menu_release.load(std::memory_order_relaxed));
 }
@@ -113,12 +118,19 @@ PromptReads take_prompt_reads() noexcept {
 // plugin paused the input or holds buttons down. The first is as it always was. The second stops while
 // a game menu is known to be open, and never takes the game's menu controls.
 bool trusted_polled_capture() {
+    countdown_capture.store(game::owned_menu_countdown_capture(
+        throwdowns::kit::match().input_lock, challenge_panel_owns_input()), std::memory_order_relaxed);
     return owns_menu_cursor(state()) || state().prompt_input_active.load(std::memory_order_relaxed) ||
-        game::owned_menu_countdown_capture(throwdowns::kit::match().input_lock, challenge_panel_owns_input());
+        countdown_capture.load(std::memory_order_relaxed);
 }
 // The game's menu controls (the pad's Start, the keyboard's Escape) reach the game while only gameplay
 // input is kept from it. They do not while one of ReSkate's own menus holds the input, or while the
 // challenge panel keeps them for itself.
+bool trusted_capture_flags() noexcept {
+    const auto& s = state();
+    return (s.input_attached.load() && !s.stop.load() && !s.failed.load() && interactive_visible(s)) ||
+        s.prompt_input_active.load() || countdown_capture.load();
+}
 bool menu_controls_pass() { return !trusted_polled_capture() && !suppress_challenge_menu(); }
 bool gameplay_capture() noexcept {
     const auto now = GetTickCount64();
@@ -182,8 +194,8 @@ BOOLEAN __stdcall captured_hid_attributes(HANDLE file, PHIDD_ATTRIBUTES attribut
     SetLastError(error);
     return result;
 }
-std::atomic<dingosdk::overlay::GamepadFilter>& gamepad_filter() {
-    static std::atomic<dingosdk::overlay::GamepadFilter> value{};
+native_input_source::PublishedAtomic<dingosdk::overlay::GamepadFilter>& gamepad_filter() {
+    static native_input_source::PublishedAtomic<dingosdk::overlay::GamepadFilter> value{};
     return value;
 }
 void neutral_hid(const InputCaptureHooks::HidRead& read, DWORD size) {
@@ -275,7 +287,7 @@ bool output_allowed() noexcept {
 void replace_pad(unsigned controller, dingosdk::overlay::GamepadValues& pad) noexcept {
     if (overlay_input_access) return;
     const auto saved_error = GetLastError();
-    const auto output = input::pad_outputs().read(controller, GetTickCount64(), output_allowed());
+    const auto output = native_input_source::read_pad_output(controller, GetTickCount64(), output_allowed());
     SetLastError(saved_error);
     if (output) pad = {input::preserve_menu_button(pad.buttons, output->buttons), output->left_trigger, output->right_trigger,
         output->left_x, output->left_y, output->right_x, output->right_y};
@@ -299,7 +311,7 @@ void filter_hid(const InputCaptureHooks::HidRead& read, DWORD size) noexcept {
 // A finished native PlayStation read of the game's: neutral while a menu holds the input, else
 // through the gamepad filter.
 void handle_hid(const InputCaptureHooks::HidRead& read, DWORD size) noexcept {
-    if (block_polled_input()) { (void)input::pad_outputs().read(4, GetTickCount64(), false); neutral_hid(read, size); }
+    if (block_polled_input()) { (void)native_input_source::read_pad_output(4, GetTickCount64(), false); neutral_hid(read, size); }
     else {
         filter_hid(read, size);
         int stick{};
@@ -498,7 +510,7 @@ void filter_pad(bool outer, DWORD user, XINPUT_STATE* output) noexcept {
     g.sThumbRY = pad.right_y;
     // Synthetic changes must be noticed even when the physical packet stays unchanged.
     // Keep physical packet numbers when no replacement is active.
-    if (input::pad_outputs().read(static_cast<unsigned>(user), GetTickCount64(), true))
+    if (native_input_source::read_pad_output(static_cast<unsigned>(user), GetTickCount64(), true))
         output->dwPacketNumber = static_cast<DWORD>(GetTickCount64());
 }
 // Another program's hook on XInput that was put in front of the capture's own after it was
@@ -508,22 +520,56 @@ void filter_pad(bool outer, DWORD user, XINPUT_STATE* output) noexcept {
 // then, so the capture is in front of it again.
 void game_pad_read(DWORD user, XINPUT_STATE* output) noexcept;
 void note_xinput(DWORD user, const XINPUT_STATE& state) noexcept;
+namespace {
+input_lease::Pad passive_pad(const XINPUT_GAMEPAD& pad) noexcept {
+    return {pad.wButtons, pad.bLeftTrigger, pad.bRightTrigger,
+        pad.sThumbLX, pad.sThumbLY, pad.sThumbRX, pad.sThumbRY};
+}
+bool capture_publish(void* destination, std::uint32_t packet, const input_lease::Pad& pad) noexcept {
+    if (!destination) return false;
+    const XINPUT_STATE value{packet, {pad.buttons, pad.left_trigger, pad.right_trigger,
+        pad.left_x, pad.left_y, pad.right_x, pad.right_y}};
+    __try { *static_cast<XINPUT_STATE*>(destination) = value; return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+#if defined(DINGOSDK_INPUT_SOURCE_TEST)
+std::atomic<unsigned> passive_copy_calls{};
+#endif
+bool passive_copy(const XINPUT_STATE* source, XINPUT_STATE& target) noexcept {
+#if defined(DINGOSDK_INPUT_SOURCE_TEST)
+    passive_copy_calls.fetch_add(1, std::memory_order_relaxed);
+#endif
+    if (!source) return false;
+    __try { target = *source; return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+}
 template<std::size_t I>
 DWORD WINAPI captured_front(DWORD user, XINPUT_STATE* output) {
     const bool capture = block_polled_input();
-    const bool menu=suppress_challenge_menu();
+    const bool menu = suppress_challenge_menu();
     const bool outer = overlay_input_access == 0;
+    const auto entry_error = GetLastError();
+    native_input_source::Poll passive_poll;
+    native_input_source::begin(outer, user, passive_poll);
     note_prompt_read(prompt_xinput);
     DWORD result;
     { // It may go on to XInput's own entry point, which is hooked as well.
         OverlayInputAccess access;
+        SetLastError(entry_error);
         result = original<DWORD(WINAPI*)(DWORD, XINPUT_STATE*)>(input_hooks().xinput_front[I])(user, output);
     }
+    const auto original_error = GetLastError();
+    XINPUT_STATE raw{};
+    const bool raw_known = passive_poll.observed() && result == ERROR_SUCCESS && passive_copy(output, raw);
+    const auto staged_revision = passive_poll.observed() ? native_input_source::publication_revision() : 0;
+    bool sdk_written{};
+    const auto returned_result = [&]() -> DWORD {
     if (result == ERROR_SUCCESS && output) note_xinput(user, *output);
     // Only the game gets a scripted pad (the character room's walk): ReSkate's own reads get the real one.
-    if (outer && output && scripted_pad(user, *output)) return ERROR_SUCCESS;
+    if (outer && output && scripted_pad(user, *output, &sdk_written)) return ERROR_SUCCESS;
     if (result == ERROR_SUCCESS && output && capture) {
-        (void)input::pad_outputs().read(0, GetTickCount64(), false);
+        (void)native_input_source::read_pad_output(0, GetTickCount64(), false);
         const auto start = menu_controls_pass() ? static_cast<WORD>(output->Gamepad.wButtons & input::menu_button) : WORD{};
         output->Gamepad = {};
         output->Gamepad.wButtons = start;
@@ -544,6 +590,14 @@ DWORD WINAPI captured_front(DWORD user, XINPUT_STATE* output) {
         }
     }
     return result;
+    }();
+    XINPUT_STATE returned{};
+    const bool returned_known = passive_poll.observed() && returned_result == ERROR_SUCCESS && passive_copy(output, returned);
+    const auto published_result = native_input_source::finish_capture(passive_poll, result, raw_known,
+        raw.dwPacketNumber, passive_pad(raw.Gamepad), returned_result, returned_known,
+        returned.dwPacketNumber, passive_pad(returned.Gamepad), staged_revision, output, &capture_publish, sdk_written);
+    SetLastError(original_error);
+    return published_result;
 }
 void keep_xinput_capture_first() {
     auto& h = input_hooks();
@@ -917,8 +971,8 @@ BOOL WINAPI captured_cursor_position(LPPOINT output) {
 // the landing stays hidden until it is really let go, so its release is never a tap. On the ground the D-pad is the
 // game's. ReSkate's own readers (overlay_input_access), which Dark Pop reads through, always get the real pad.
 struct DarkPopHide {
-    std::atomic<std::uint64_t> until{};   // GetTickCount64 the air lease runs to; 0 = no lease
-    std::atomic<bool> latched{};          // a hidden press is still held past the lease
+    native_input_source::PublishedAtomic<std::uint64_t> until{};   // GetTickCount64 the air lease runs to; 0 = no lease
+    native_input_source::PublishedAtomic<bool> latched{};          // a hidden press is still held past the lease
     std::atomic<std::uint64_t> hidden{};  // game polls changed so far (for the log)
 };
 DarkPopHide& dark_pop_hide() { static auto* value = new DarkPopHide; return *value; }
@@ -954,8 +1008,8 @@ std::atomic<std::uint64_t>& grind_stick_mirrored() { static std::atomic<std::uin
 // from the left stick) and whose up and down is the player's own, times `y_scale`, plus `y_add`. For 150 ms after the
 // player's right stick jumps (the flick of a pop) the game sees the stick as it is. `sent_*` is what the game last saw.
 struct GrindStickTurn {
-    std::atomic<bool> on{};
-    std::atomic<std::uint64_t> until{};
+    native_input_source::PublishedAtomic<bool> on{};
+    native_input_source::PublishedAtomic<std::uint64_t> until{};
     std::atomic<float> x{}, y_add{}, y_scale{1.0f};
     std::atomic<float> sent_x{}, sent_y{}, raw_y{};
     std::atomic<int> last_ry{0};
@@ -987,8 +1041,8 @@ bool turn_grind_stick(XINPUT_GAMEPAD& pad) noexcept {
 // as the player's own left stick is at rest (a stick the player moves is theirs). `raw_*` is the player's own stick as
 // the last poll had it, for the trainer's own reads of the left stick.
 struct GrindStickLean {
-    std::atomic<bool> on{};
-    std::atomic<std::uint64_t> until{};
+    native_input_source::PublishedAtomic<bool> on{};
+    native_input_source::PublishedAtomic<std::uint64_t> until{};
     std::atomic<float> x{}, y{}, raw_x{}, raw_y{};
     std::atomic<std::uint64_t> given{0};
 };
@@ -1018,25 +1072,48 @@ void game_pad_read(DWORD user, XINPUT_STATE* output) noexcept {
     (void)turn_grind_stick(output->Gamepad);
     lean_grind_stick(output->Gamepad);
 }
+bool passive_source_available() noexcept {
+    const auto& s = state();
+    const auto now = GetTickCount64();
+    return s.started.load() && s.input_attached.load() && !s.stop.load() && !s.failed.load() &&
+        s.window.load() && !s.selected_window_destroyed.load() && !overlay_input_access &&
+        !mode_hidden_buttons.load() && !mode_held_buttons.load() &&
+        now >= mode_input_paused_until.load() && !suppress_challenge_menu() &&
+        !block_polled_input() && !overlay::interface_open() && !gamepad_filter().load() &&
+        now >= dark_pop_hide().until.load() && !dark_pop_hide().latched.load() &&
+        !(grind_stick_turn().on.load() && now < grind_stick_turn().until.load()) &&
+        !(grind_stick_lean().on.load() && now < grind_stick_lean().until.load()) &&
+        !scripted_pad_active() && !input::pad_outputs().active(now);
+}
 template<std::size_t I, bool Extended = false>
 DWORD WINAPI captured_xinput(DWORD user, XINPUT_STATE* output) {
     const auto& hook = Extended ? input_hooks().xinput_extended[I] : input_hooks().xinput_state[I];
     const bool game_poll = !overlay_input_access;
     const bool capture = block_polled_input();
-    note_prompt_read(prompt_xinput);
     const auto hidden = overlay_input_access ? std::uint16_t{} : static_cast<std::uint16_t>(
         gameplay_hidden_buttons() |
         (suppress_challenge_menu()?XINPUT_GAMEPAD_START:0));
+    const auto entry_error = GetLastError();
+    native_input_source::Poll passive_poll;
+    native_input_source::begin(game_poll, user, passive_poll);
+    note_prompt_read(prompt_xinput);
     DWORD result;
     { // XInput exports can forward through another hooked XInput export.
         OverlayInputAccess access;
+        SetLastError(entry_error);
         result = original<DWORD(WINAPI*)(DWORD, XINPUT_STATE*)>(hook)(user, output);
     }
+    const auto original_error = GetLastError();
+    XINPUT_STATE raw{};
+    const bool raw_known = passive_poll.observed() && result == ERROR_SUCCESS && passive_copy(output, raw);
+    const auto staged_revision = passive_poll.observed() ? native_input_source::publication_revision() : 0;
+    bool sdk_written{};
+    const auto returned_result = [&]() -> DWORD {
     if (result == ERROR_SUCCESS && output) note_xinput(user, *output);
     // Only the game gets a scripted pad (the character room's walk): ReSkate's own reads get the real one.
-    if (game_poll && output && scripted_pad(user, *output)) return ERROR_SUCCESS;
+    if (game_poll && output && scripted_pad(user, *output, &sdk_written)) return ERROR_SUCCESS;
     if (result == ERROR_SUCCESS && output && capture) {
-        (void)input::pad_outputs().read(0, GetTickCount64(), false);
+        (void)native_input_source::read_pad_output(0, GetTickCount64(), false);
         const auto start = menu_controls_pass() ? static_cast<WORD>(output->Gamepad.wButtons & input::menu_button) : WORD{};
         output->Gamepad = {};
         output->Gamepad.wButtons = start;
@@ -1051,6 +1128,14 @@ DWORD WINAPI captured_xinput(DWORD user, XINPUT_STATE* output) {
         }
     }
     return result;
+    }();
+    XINPUT_STATE returned{};
+    const bool returned_known = passive_poll.observed() && returned_result == ERROR_SUCCESS && passive_copy(output, returned);
+    const auto published_result = native_input_source::finish_capture(passive_poll, result, raw_known,
+        raw.dwPacketNumber, passive_pad(raw.Gamepad), returned_result, returned_known,
+        returned.dwPacketNumber, passive_pad(returned.Gamepad), staged_revision, output, &capture_publish, sdk_written);
+    SetLastError(original_error);
+    return published_result;
 }
 template<std::size_t I>
 DWORD WINAPI captured_capabilities(DWORD user, DWORD flags, XINPUT_CAPABILITIES* output) {
@@ -1496,7 +1581,8 @@ extern "C" void DingoSDKOverlaySetGrindStickTurn(bool on, float x, float y_add, 
     turn.x.store(x, std::memory_order_relaxed);
     turn.y_add.store(y_add, std::memory_order_relaxed);
     turn.y_scale.store(y_scale, std::memory_order_relaxed);
-    turn.until.store(GetTickCount64() + dingosdk::overlay::detail::stick_lease, std::memory_order_relaxed);
+    // The trainer also refreshes disabled helpers. Idle deadlines must not revoke an input lease.
+    turn.until.store(on ? GetTickCount64() + dingosdk::overlay::detail::stick_lease : 0, std::memory_order_relaxed);
     turn.on.store(on, std::memory_order_relaxed);
 }
 // What the game's last poll saw of the right stick (x, y) and the player's own right stick up / down.
@@ -1511,7 +1597,7 @@ extern "C" void DingoSDKOverlaySetGrindStickLean(bool on, float x, float y) noex
     auto& lean = dingosdk::overlay::detail::grind_stick_lean();
     lean.x.store(x == x ? x : 0.0f, std::memory_order_relaxed);
     lean.y.store(y == y ? y : 0.0f, std::memory_order_relaxed);
-    lean.until.store(GetTickCount64() + dingosdk::overlay::detail::stick_lease, std::memory_order_relaxed);
+    lean.until.store(on ? GetTickCount64() + dingosdk::overlay::detail::stick_lease : 0, std::memory_order_relaxed);
     lean.on.store(on, std::memory_order_relaxed);
 }
 // The player's own left stick as the game's last poll had it, while the lean is on (false: it is off, read the controller).
