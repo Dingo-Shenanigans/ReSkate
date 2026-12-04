@@ -44,7 +44,8 @@ int videos_folder(lua_State* L) {
     return 1;
 }
 // videos.pick_folder([title]): Windows' folder picker opens over the game; the folder the player picks becomes this
-// plugin's (videos.folder() says it once picked). true, or false and why it did not open.
+// plugin's (videos.folder() says it once picked). One at a time, and not again until 5 seconds after the plugin's last
+// one closed. true, or false and why it did not open.
 int videos_pick_folder(lua_State* L) {
     auto& plugin = permitted(L, "videos", "reskate.videos.pick_folder");
     const std::string title = lua_isnoneornil(L, 1) ? std::string() : checked_text(L, 1, 120, "a picker's title");
@@ -60,7 +61,8 @@ int videos_forget_folder(lua_State* L) {
     game_of(plugin).forget_video_folder(plugin.id());
     return 0;
 }
-// videos.open_folder(): File Explorer opens on the plugin's folder (the game's Videos folder while it has none).
+// videos.open_folder(): File Explorer opens on the plugin's folder (the game's Videos folder while it has none), at most
+// once every 5 seconds. true, or false and why it did not open.
 int videos_open_folder(lua_State* L) {
     auto& plugin = permitted(L, "videos", "reskate.videos.open_folder");
     const auto why = game_of(plugin).open_video_folder(plugin.id());

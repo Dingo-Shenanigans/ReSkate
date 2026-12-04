@@ -84,7 +84,15 @@ struct State {
     std::set<std::string, std::less<>> moving; // the game's videos being moved, by name
     std::vector<Video> listed;
     std::chrono::steady_clock::time_point listed_at{};
+    std::map<std::string, WindowPace, std::less<>> paces; // each plugin's windows over the game
 };
+double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+// Under the lock.
+WindowPace& pace_of(State& s, std::string_view plugin) {
+    auto found = s.paces.find(plugin);
+    if (found == s.paces.end()) found = s.paces.emplace(std::string(plugin), WindowPace{}).first;
+    return found->second;
+}
 State& state() {
     static auto* s = new State; // (never destroyed: threads of its own may still finish after the game closes)
     return *s;
@@ -124,6 +132,16 @@ void save(const State& s) {
     }
 }
 std::atomic<bool> picking{};
+// A plugin's folder picker closed (or could not open): another may open, and that plugin's next waits from now.
+void picker_closed(std::string_view plugin) noexcept {
+    try {
+        auto& s = state();
+        std::lock_guard lock(s.mutex);
+        pace_of(s, plugin).closed(now_ms());
+    } catch (...) {
+    }
+    picking.store(false);
+}
 }
 
 std::vector<Video> list() {
@@ -164,16 +182,24 @@ std::string folder(std::string_view plugin) {
 
 std::string pick_folder(std::string_view plugin, std::string_view title) {
     if (picking.exchange(true)) return "a folder picker is open already";
-    std::wstring caption;
-    {
-        const auto wide = from_utf8(title.empty() ? std::string_view("Where your videos go") : title).wstring();
-        caption = wide.substr(0, 120);
-    }
-    const auto start_in = [&] {
-        const auto chosen = folder(plugin);
-        return chosen.empty() ? game_folder() : from_utf8(chosen);
-    }();
     try {
+        {
+            auto& s = state();
+            std::lock_guard lock(s.mutex);
+            if (auto why = pace_of(s, plugin).picker(now_ms()); !why.empty()) {
+                picking.store(false);
+                return why;
+            }
+        }
+        std::wstring caption;
+        {
+            const auto wide = from_utf8(title.empty() ? std::string_view("Where your videos go") : title).wstring();
+            caption = wide.substr(0, 120);
+        }
+        const auto start_in = [&] {
+            const auto chosen = folder(plugin);
+            return chosen.empty() ? game_folder() : from_utf8(chosen);
+        }();
         std::thread([owner = std::string(plugin), caption, start_in] {
             // (Nothing may leave a thread of its own: the game would close.)
             try {
@@ -215,10 +241,10 @@ std::string pick_folder(std::string_view plugin, std::string_view title) {
                 }
             } catch (...) {
             }
-            picking.store(false);
+            picker_closed(owner);
         }).detach();
     } catch (...) {
-        picking.store(false);
+        picker_closed(plugin);
         return "the folder picker could not open";
     }
     return {};
@@ -235,6 +261,11 @@ std::string open_folder(std::string_view plugin) {
     const auto chosen = folder(plugin);
     const auto path = chosen.empty() ? game_folder() : from_utf8(chosen);
     if (path.empty()) return "there is no folder to open";
+    {
+        auto& s = state();
+        std::lock_guard lock(s.mutex);
+        if (auto why = pace_of(s, plugin).explorer(now_ms()); !why.empty()) return why;
+    }
     try {
         std::thread([path] {
             try {

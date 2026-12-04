@@ -25,6 +25,7 @@
 #include "Extension/UI/Overlay/glyph_pages.h"
 #include "Extension/Customization/board_material.h"
 #include "Extension/Localization/text_overrides.h"
+#include "Extension/Rendering/export_videos.h" // (its windows' pace, pure)
 #include "miniz.h" // the tests pack the zips they hand the unpacker
 #include <algorithm>
 #include <chrono>
@@ -7988,6 +7989,23 @@ void plugins_move_exported_videos() {
     check(environment.logged("[nosy] videos false false") && !game.called("pick nosy"), "reskate.videos needs its permission");
 }
 
+// The windows reskate.videos opens over the game, paced (Extension/Rendering/export_videos.h WindowPace): File Explorer
+// once every 5 seconds, and the folder picker one at a time and not again until 5 seconds after it closed, however long
+// it was open.
+void a_plugins_windows_are_paced() {
+    namespace export_videos = dingosdk::export_videos;
+    export_videos::WindowPace pace;
+    check(pace.explorer(1000).empty(), "File Explorer opens");
+    check(pace.explorer(5999) == "File Explorer opens once every 5 seconds", "and not again within 5 seconds");
+    check(pace.explorer(6000).empty() && !pace.explorer(6000).empty(), "but 5 seconds on, once");
+    check(pace.picker(1000).empty(), "The folder picker opens");
+    check(pace.picker(2000) == "a folder picker is open already" && !pace.picker(90000).empty(), "and not again while it is open");
+    pace.closed(90000);
+    check(pace.picker(94999) == "the folder picker opens again 5 seconds after it closed", "nor within 5 seconds of its closing, open a minute and more");
+    check(pace.picker(95000).empty(), "then it opens again");
+    check(!pace.picker(95001).empty(), "one at a time");
+}
+
 void plugins_draw_the_games_faces_and_prompts() {
     TestEnvironment environment;
     auto& game = environment.fake;
@@ -10881,6 +10899,7 @@ int main() {
         run(plugins_make_lights);
         run(plugins_shape_the_picture);
         run(plugins_move_exported_videos);
+        run(a_plugins_windows_are_paced);
         run(plugins_draw_the_games_faces_and_prompts);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
