@@ -523,6 +523,18 @@ private:
     std::vector<PictureGoing> pictures_;
     double picture_second_{};
     int picture_starts_{};
+    // reskate.picture.pixels: its package's pictures as decoded, by their names, each with its file's size and time when
+    // it was read (read again once either changes), picture::most_kept_pixels bytes of them at most; and how many
+    // pictures it read and decoded this second.
+    struct KeptPixels {
+        std::uintmax_t size{};
+        std::filesystem::file_time_type written{};
+        std::shared_ptr<const picture::Pixels> pixels;
+    };
+    std::map<std::string, KeptPixels, std::less<>> kept_pixels_;
+    std::size_t kept_pixel_bytes_{};
+    double pixels_second_{};
+    int pixel_reads_{};
     // The fonts its texts named, each by its path in the package: where it is on disk.
     std::map<std::string, std::filesystem::path, std::less<>> picture_fonts_;
     // reskate.files.unzip: the zips being unpacked, each with the job the game fills in and the

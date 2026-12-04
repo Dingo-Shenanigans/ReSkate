@@ -1520,8 +1520,10 @@ struct FakeGame final : Game {
         }
         return metrics;
     }
-    // A picture's pixels: two, opaque red and clear, for any picture there is.
+    // A picture's pixels: two, opaque red and clear, for any picture there is (each read counted).
+    std::vector<std::string> pixel_reads;
     std::optional<picture::Pixels> picture_pixels(std::string_view plugin, const picture::File& file) override {
+        pixel_reads.push_back(std::format("{} {}", plugin, file.name));
         if (!picture_size(plugin, file)) return std::nullopt;
         return picture::Pixels{2, 1, {255, 0, 0, 255, 0, 0, 0, 0}};
     }
@@ -8006,6 +8008,49 @@ void a_plugins_windows_are_paced() {
     check(!pace.picker(95001).empty(), "one at a time");
 }
 
+// reskate.picture.pixels: a package's picture is read and decoded once while its file stays the same, and read again
+// once it changes; a "data:" one at each call; and at most 4 pictures are read a second (nil and why past that).
+void picture_pixels_are_kept_and_paced() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    game.files["reader/shots/a.jpg"] = "a photo";
+    Host host(environment, Side::client);
+    host.apply({package("reader", {{manifest_file, manifest(R"("files", "console")")}, {"art/a.png", "a"}, {"art/b.png", "b"}, {"art/c.png", "c"},
+                                   {"plugin/main.lua", R"(
+        local P = reskate.picture
+        for i = 1, 30 do
+            local w, h, px = P.pixels("art/a.png")
+            assert(w == 2 and h == 1 and buffer.len(px) == 8 and buffer.readu8(px, 0) == 255, "the same pixels each time")
+        end
+        assert(P.pixels("art/b.png") == 2 and P.pixels("data:shots/a.jpg") == 2 and P.pixels("art/c.png") == 2, "four read")
+        local none, why = P.pixels("data:shots/a.jpg")
+        assert(none == nil and why == "more than 4 pictures read in a second", tostring(why))
+        assert(P.pixels("art/a.png") == 2 and P.pixels("art/b.png") == 2, "kept ones are no reads")
+        reskate.console.command("read", "x", function(args)
+            local w, h = P.pixels(args[1])
+            reskate.log("read " .. args[1] .. " " .. (if w then "width " .. tostring(w) else tostring(h)))
+        end)
+        reskate.log("kept")
+    )"}})});
+    running(host, "reader", environment);
+    check(environment.logged("[reader] kept"), "picture.pixels keeps a package's pictures and reads 4 a second\n" + environment.all());
+    const auto reads = [&](std::string_view name) { return std::ranges::count(game.pixel_reads, std::format("reader {}", name)); };
+    check(game.pixel_reads.size() == 4 && reads("art/a.png") == 1 && reads("art/b.png") == 1 && reads("data:shots/a.jpg") == 1,
+          std::format("Each picture read once, the fifth refused ({} reads)", game.pixel_reads.size()));
+    // A second on: a changed file is read again, an unchanged one is not.
+    environment.now += 1000;
+    {
+        std::ofstream changed(scratch / "mods" / "reader" / "art" / "a.png", std::ios::binary | std::ios::trunc);
+        changed << "a, changed";
+    }
+    host.run_console("read art/a.png");
+    host.run_console("read art/c.png");
+    ticks(host, environment, 1);
+    check(environment.logged("[reader] read art/a.png width 2") && environment.logged("[reader] read art/c.png width 2") && reads("art/a.png") == 2 &&
+              reads("art/c.png") == 1,
+          "A changed picture is read again, an unchanged one is not\n" + environment.all());
+}
+
 // A world shader's new pictures, capped (Extension/UI/Overlay/screen_shader_file.h WorldImageStarts): 4 start in a second
 // at most, and 4 are decoded at once at most; a decoded one makes room.
 void world_shader_pictures_are_capped() {
@@ -10917,6 +10962,7 @@ int main() {
         run(plugins_move_exported_videos);
         run(a_plugins_windows_are_paced);
         run(world_shader_pictures_are_capped);
+        run(picture_pixels_are_kept_and_paced);
         run(plugins_draw_the_games_faces_and_prompts);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
