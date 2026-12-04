@@ -4,11 +4,19 @@
 // copies together over the game's: what each added, and what each changed in place. The cases:
 //   * values two edits changed in place both arrive, and one both changed is the later edit's;
 //   * an edit that also changed something that cannot be taken (a reference pointed elsewhere, a
-//     list on the root that shrank) has none of its values taken, and the summary names it;
+//     list on the root that shrank) has none of its values taken, and the summary names it, unless
+//     that change is in an instance no other edit changed (exported, or internal and lined up with
+//     the game's): then the instance is taken whole, and what it points at that the edit added
+//     is the same instance the rest of the edit's changes brought across;
 //   * a list deeper in the document that edits resized has each edit's entries put in and taken
 //     out where they stand among the base's, and what entries both have is compared as values;
+//     an entry pointed elsewhere is the game's taken out and the edit's put in, and where an
+//     edit put in more entries than it took out, a game entry it changed in place is still that;
 //   * the numbers and texts inside a boxed value are read field by field, and the ones two
 //     edits changed both arrive; an instance carried from an edit brings its boxed value;
+//   * a boxed value the reader read through its type merges like any other value when the leaves
+//     cannot be lined up: a change inside it comes across, a list inside it is lined up, an added
+//     instance brings a box that points at something, and a box changed so is written afresh;
 //   * an exported instance is found by its guid wherever the edit keeps it, and internal
 //     instances that do not line up are reported as not looked at;
 //   * a reference two edits both append is listed once, and one edit's own repeat is left alone;
@@ -190,6 +198,112 @@ void a_change_that_cannot_be_taken(int kind) {
     expect(named(merged) == named(base), label + ": the game's list is as it was");
 }
 
+// A change that cannot be combined, made to an exported instance no other edit changed, is taken
+// with the whole instance: nothing of another edit's is lost by it. When another edit changed that
+// instance too, the edit's changes are all kept out, as above.
+void an_instance_only_one_edit_reshaped(bool alsoChangedElsewhere) {
+    const std::string label = alsoChangedElsewhere ? "reshaped and contested" : "reshaped alone";
+    const auto base = game();
+    auto reshaped = copy(base), plain = copy(base);
+    field(reshaped, 0, "Volume") = number(9);
+    // The game's entry now points at an instance the edit added, not at the game's detail.
+    const auto added = guid(0xD0);
+    reshaped.instances.push_back(instance(detail_type, object(detail_type, {{"Depth", number(6)}}), &added));
+    field(reshaped, 1, "Detail") = inside(static_cast<std::int32_t>(reshaped.instances.size() - 1));
+    field(plain, 0, "Title") = text("plain");
+    if (alsoChangedElsewhere) field(plain, 1, "Cost") = number(11);
+    ebx::MergeSummary summary;
+    auto merged = merge(base, {&reshaped, &plain}, summary);
+    const auto entry = find(merged, entry_guid);
+    expect(read<std::string>(merged, 0, "Title") == "plain", label + ": the other edit's value is in");
+    if (!alsoChangedElsewhere) {
+        const auto detail = read<ebx::PointerReference>(merged, entry, "Detail");
+        expect(detail.kind == ebx::PointerKind::internal && static_cast<std::size_t>(detail.index) == find(merged, added),
+               label + ": the entry is the edit's, pointing at the instance it added");
+        expect(read<std::int64_t>(merged, find(merged, added), "Depth") == 6, label + ": the added instance came across");
+        expect(read<std::int64_t>(merged, 0, "Volume") == 9, label + ": the edit's other values are taken");
+        expect(summary.taken == 1 && summary.exact() && summary.changed(), label + ": one instance taken whole, nothing left out");
+    } else {
+        expect(read<std::int64_t>(merged, 0, "Volume") == 5 && read<std::int64_t>(merged, entry, "Cost") == 11,
+               label + ": none of the reshaping edit's values are taken, the other edit's are");
+        const auto detail = read<ebx::PointerReference>(merged, entry, "Detail");
+        expect(detail.kind == ebx::PointerKind::internal && !merged.instances.at(static_cast<std::size_t>(detail.index)).exported,
+               label + ": the entry still points at the game's detail");
+        expect(summary.taken == 0 && summary.uncarried == std::vector<std::size_t>{0}, label + ": the summary names the edit");
+    }
+}
+
+// The same for an internal instance, found by its place among the internal ones: a prefab's entities
+// carry no guid, and a mod that points one of them at its own script reshapes it that way.
+void an_internal_instance_only_one_edit_reshaped(bool alsoChangedElsewhere) {
+    const std::string label = alsoChangedElsewhere ? "internal reshaped and contested" : "internal reshaped alone";
+    auto base = game();
+    base.instances[2].object->fields.push_back({1, "Script", outside(0)});
+    auto reshaped = copy(base), plain = copy(base);
+    field(reshaped, 2, "Script") = outside(1);
+    field(reshaped, 2, "Depth") = number(8);
+    field(plain, 0, "Title") = text("plain");
+    if (alsoChangedElsewhere) field(plain, 2, "Depth") = number(4);
+    ebx::MergeSummary summary;
+    auto merged = merge(base, {&reshaped, &plain}, summary);
+    expect(read<std::string>(merged, 0, "Title") == "plain", label + ": the other edit's value is in");
+    const auto script = read<ebx::PointerReference>(merged, 2, "Script");
+    const auto& named = merged.imports.at(static_cast<std::size_t>(script.index)).fileGuid;
+    if (!alsoChangedElsewhere) {
+        expect(named == guid(0x11) && read<std::int64_t>(merged, 2, "Depth") == 8, label + ": the instance is the edit's");
+        expect(summary.taken == 1 && summary.exact(), label + ": one instance taken whole, nothing left out");
+    } else {
+        expect(named == guid(0x10) && read<std::int64_t>(merged, 2, "Depth") == 4,
+               label + ": none of the reshaping edit's changes are taken, the other edit's are");
+        expect(summary.taken == 0 && summary.uncarried == std::vector<std::size_t>{0}, label + ": the summary names the edit");
+    }
+}
+
+// The instance an earlier edit took whole no longer looks like the base's in the result. A later
+// edit that left it alone still has its own changes taken.
+void a_later_edit_beside_an_instance_taken_whole() {
+    const auto base = game();
+    auto reshaped = copy(base), later = copy(base);
+    field(reshaped, 1, "Detail") = value_of(ebx::PointerReference{});
+    field(*reshaped.instances[1].object, "Cost") = number(12);
+    reshaped.instances[1].object->fields.push_back({2, "Extra", number(1)});   // a field the base's lacks
+    field(later, 0, "Volume") = number(7);
+    ebx::MergeSummary summary;
+    auto merged = merge(base, {&reshaped, &later}, summary);
+    const auto entry = find(merged, entry_guid);
+    expect(read<std::int64_t>(merged, entry, "Cost") == 12 && read<std::int64_t>(merged, 0, "Volume") == 7,
+           "beside a taken instance: both edits' changes are in");
+    expect(summary.taken == 1 && summary.exact(), "beside a taken instance: nothing left out");
+}
+
+// One internal instance an edit added, listed on the root and pointed at by an instance the edit
+// reshaped: the list entry carries it, the instance taken whole finds that copy, and the result
+// has it once, as the edit did.
+void an_added_instance_shared_with_an_instance_taken_whole() {
+    auto base = game();
+    base.instances.pop_back();   // no internal instances in the game's
+    field(base, 1, "Detail") = value_of(ebx::PointerReference{});
+    auto reshaped = copy(base), plain = copy(base);
+    reshaped.instances.push_back(instance(detail_type, object(detail_type, {{"Depth", number(6)}})));
+    const auto added = static_cast<std::int32_t>(reshaped.instances.size() - 1);
+    items(reshaped).push_back(inside(added));
+    field(reshaped, 1, "Detail") = inside(added);
+    field(plain, 0, "Title") = text("plain");
+    ebx::MergeSummary summary;
+    auto merged = merge(base, {&reshaped, &plain}, summary);
+    std::size_t internal{};
+    for (const auto& record : merged.instances) internal += !record.exported && &record != &merged.instances.front();
+    const auto listed = std::get<ebx::PointerReference>(items(merged).back().data);
+    const auto detail = read<ebx::PointerReference>(merged, find(merged, entry_guid), "Detail");
+    expect(internal == 1, "shared added instance: one copy in the result (" + std::to_string(internal) + ")");
+    expect(listed.kind == ebx::PointerKind::internal && detail.kind == ebx::PointerKind::internal && listed.index == detail.index,
+           "shared added instance: the list entry and the reshaped instance point at the same one");
+    expect(read<std::int64_t>(merged, static_cast<std::size_t>(detail.index), "Depth") == 6, "shared added instance: it is the edit's");
+    expect(read<std::string>(merged, 0, "Title") == "plain", "shared added instance: the other edit's value is in");
+    expect(summary.taken == 1 && summary.instances == 1 && summary.arrayEntries == 1,
+           "shared added instance: one instance taken whole, one carried, one entry (" + std::to_string(summary.instances) + " carried)");
+}
+
 // An edit that added an exported instance has moved the game's along; they are still found.
 void instances_found_by_guid() {
     const auto base = game();
@@ -322,6 +436,122 @@ void entries_put_in_point_at_the_games_instances() {
            std::get<ebx::PointerReference>(links[2].data).kind == ebx::PointerKind::external,
            "links: the internal instance once, then the other edit's reference (" + std::to_string(links.size()) + " entries)");
     expect(summary.repeated == 1 && summary.exact(), "links: the repeat is counted");
+}
+
+// An entry of an inner list that one edit pointed elsewhere is the game's entry taken out and the
+// edit's put in, beside what another edit appended to the same list, in either order: a mod that
+// moves buttons between the skater page's tile lists does that. When the other edit pointed the
+// same entry elsewhere too, each edit's own entry is in, the earlier edit's first.
+void an_entry_pointed_elsewhere(bool reversed, bool contested) {
+    const std::string label = std::string("entry pointed elsewhere") + (reversed ? ", other order" : "") + (contested ? ", by both" : "");
+    auto base = game();
+    base.instances[1].object->fields.push_back({2, "Links", list({outside(0), outside(1)})});
+    auto links = [](ebx::Document& document) -> ebx::Value::Array& {
+        return std::get<ebx::Value::Array>(field(document, find(document, entry_guid), "Links").data);
+    };
+    auto moved = copy(base), grown = copy(base);
+    moved.imports.push_back({guid(0x30), guid(0xC0)});
+    links(moved)[0] = outside(2);
+    field(moved, 0, "Volume") = number(9);
+    grown.imports.push_back({guid(0x31), guid(0xC0)});
+    links(grown).push_back(outside(2));
+    if (contested) {
+        grown.imports.push_back({guid(0x32), guid(0xC0)});
+        links(grown)[0] = outside(3);
+    }
+    ebx::MergeSummary summary;
+    auto merged = reversed ? merge(base, {&grown, &moved}, summary) : merge(base, {&moved, &grown}, summary);
+    std::vector<Guid> got;
+    for (const auto& link : links(merged))
+        got.push_back(merged.imports.at(static_cast<std::size_t>(std::get<ebx::PointerReference>(link.data).index)).fileGuid);
+    std::vector<Guid> expected{guid(0x30), guid(0x11), guid(0x31)};
+    if (contested) expected = reversed ? std::vector<Guid>{guid(0x32), guid(0x30), guid(0x11), guid(0x31)}
+                                       : std::vector<Guid>{guid(0x30), guid(0x32), guid(0x11), guid(0x31)};
+    expect(got == expected, label + ": each edit's entries are in where they stand (" + std::to_string(got.size()) + " entries)");
+    expect(read<std::int64_t>(merged, 0, "Volume") == 9 && summary.taken == 0 && summary.exact() &&
+           summary.entries == (contested ? 5u : 3u),
+           label + ": the moving edit's other value is in and nothing is left out (" + std::to_string(summary.entries) + " entries)");
+}
+
+// A list of rows, each a structure with a place and a tile. An edit moves the first row and
+// points the second at another tile: the first is the game's row changed in place, the second the
+// game's taken out and the edit's put in. The one put in stays second, where the edit has it, and
+// does not go in front of the first (the fields of a skater page row a mod changed came out
+// swapped so, and the game drew the page wrong). Another edit beside it changes nothing of this.
+void a_changed_entry_before_one_pointed_elsewhere(bool reversed) {
+    const std::string label = std::string("changed entry before one pointed elsewhere") + (reversed ? ", other order" : "");
+    auto row = [](std::int64_t y, ebx::Value tile) { return value_of(object(detail_type, {{"Y", number(y)}, {"Tile", std::move(tile)}})); };
+    auto base = game();
+    base.instances[1].object->fields.push_back({2, "Rows", list({row(396, outside(0)), row(500, outside(1))})});
+    auto rows = [](ebx::Document& document) -> ebx::Value::Array& {
+        return std::get<ebx::Value::Array>(field(document, find(document, entry_guid), "Rows").data);
+    };
+    auto y = [](ebx::Value& entry) { return std::get<std::int64_t>(field(*std::get<std::shared_ptr<ebx::Object>>(entry.data), "Y").data); };
+    auto tile = [](ebx::Document& document, ebx::Value& entry) {
+        const auto& to = std::get<ebx::PointerReference>(field(*std::get<std::shared_ptr<ebx::Object>>(entry.data), "Tile").data);
+        return document.imports.at(static_cast<std::size_t>(to.index)).fileGuid;
+    };
+
+    auto moved = copy(base), other = copy(base);
+    moved.imports.push_back({guid(0x30), guid(0xC0)});
+    field(*std::get<std::shared_ptr<ebx::Object>>(rows(moved)[0].data), "Y") = number(200);
+    field(*std::get<std::shared_ptr<ebx::Object>>(rows(moved)[1].data), "Tile") = outside(2);
+    field(other, 0, "Volume") = number(9);
+
+    ebx::MergeSummary summary;
+    auto merged = reversed ? merge(base, {&other, &moved}, summary) : merge(base, {&moved, &other}, summary);
+    auto& got = rows(merged);
+    expect(got.size() == 2, label + ": two rows (" + std::to_string(got.size()) + ")");
+    if (got.size() == 2) {
+        expect(y(got[0]) == 200 && tile(merged, got[0]) == guid(0x10), label + ": the row changed in place is still first");
+        expect(y(got[1]) == 500 && tile(merged, got[1]) == guid(0x30), label + ": the row pointed elsewhere is second");
+    }
+    expect(read<std::int64_t>(merged, 0, "Volume") == 9 && summary.exact(), label + ": the other edit's value is in, nothing left out");
+}
+
+// A list of rows, each a structure with its own place and list of tiles. One edit takes a tile out
+// of the first row (a mod that moves the tattoos tile to the skater page's other tile list does);
+// another moves that row up and puts a row of its own right after it, so one of the game's rows
+// stands where two of its own do. The second edit's first row is the game's row changed in place,
+// not a new one: the first edit's change inside it is kept, in either order, so the tile is not
+// shown twice. A row put in beside rows that are all the game's is still just put in.
+void a_row_changed_beside_one_put_in(bool reversed) {
+    const std::string label = std::string("row changed beside one put in") + (reversed ? ", other order" : "");
+    auto row = [](std::int64_t y, ebx::Value::Array tiles) {
+        return value_of(object(detail_type, {{"Y", number(y)}, {"Tiles", list(std::move(tiles))}}));
+    };
+    auto base = game();
+    base.instances[1].object->fields.push_back(
+        {2, "Rows", list({row(396, {outside(0), outside(1)}), row(500, {outside(1)}), row(600, {outside(0)})})});
+    auto rows = [](ebx::Document& document) -> ebx::Value::Array& {
+        return std::get<ebx::Value::Array>(field(document, find(document, entry_guid), "Rows").data);
+    };
+    auto tiles = [](ebx::Value& entry) -> ebx::Value::Array& {
+        return std::get<ebx::Value::Array>(field(*std::get<std::shared_ptr<ebx::Object>>(entry.data), "Tiles").data);
+    };
+    auto y = [](ebx::Value& entry) { return std::get<std::int64_t>(field(*std::get<std::shared_ptr<ebx::Object>>(entry.data), "Y").data); };
+
+    auto moved = copy(base), shop = copy(base);
+    tiles(rows(moved)[0]).erase(tiles(rows(moved)[0]).begin());   // the first tile goes elsewhere
+    field(*std::get<std::shared_ptr<ebx::Object>>(rows(shop)[0].data), "Y") = number(200);
+    rows(shop).insert(rows(shop).begin() + 1, row(300, {outside(1)}));
+
+    ebx::MergeSummary summary;
+    auto merged = reversed ? merge(base, {&shop, &moved}, summary) : merge(base, {&moved, &shop}, summary);
+    auto& got = rows(merged);
+    expect(got.size() == 4, label + ": the game's three rows and the one put in (" + std::to_string(got.size()) + ")");
+    if (got.size() == 4) {
+        expect(y(got[0]) == 200 && tiles(got[0]).size() == 1, label + ": the first row moved up, without the tile taken out (" +
+                                                                  std::to_string(tiles(got[0]).size()) + " tiles)");
+        expect(y(got[1]) == 300 && y(got[2]) == 500 && y(got[3]) == 600, label + ": the row put in follows the first");
+    }
+    expect(summary.exact() && summary.contested == 0, label + ": nothing left out or disagreed (" +
+                                                          std::to_string(summary.contested) + " contested)");
+
+    // On its own, the edit that moves the row and puts one in comes out as it has it.
+    auto alone = merge(base, {&shop}, summary);
+    expect(rows(alone).size() == 4 && y(rows(alone)[0]) == 200 && tiles(rows(alone)[0]).size() == 2 && y(rows(alone)[1]) == 300,
+           label + ": one edit alone is as it has it");
 }
 
 // A document with boxed values, as the reader leaves one: the values' bytes in the payload, each
@@ -478,18 +708,231 @@ void boxed_value_carried_with_its_instance() {
     expect(boxed_text(merged, "Label") == "red" && boxed_float(merged, "Gain", 1) == 1.0f,
            "carried: the game's own boxed values still read, the text after the strings moved");
 }
+
+// Boxed values as the reader also reads them, through their type (BoxedReference::content): a UI
+// panel boxed on the root, with a list, a number and a reference in it. Its type is one the document
+// only names in its EFIX list (no signature), as a UI type defined in another asset is. The panel's
+// bytes are not in the document here, so the leaves cannot be read and only the content is merged.
+// Row 0 is never a box's type: a box whose code is 0 is an empty one.
+const Guid panel_type = guid(0xB0);
+
+ebx::Value panel_box_value(std::shared_ptr<ebx::Object> content, std::uint32_t row) {
+    auto boxed = std::make_shared<ebx::BoxedValue>();
+    boxed->kind = ebx::BoxedValue::Kind::structure;
+    boxed->type = panel_type;
+    boxed->descriptor = detail_type;
+    boxed->value = value_of(std::move(content));
+    ebx::BoxedReference reference;
+    reference.encodedType = row << 2;
+    reference.dataOffset = 0;
+    reference.content = std::move(boxed);
+    return value_of(std::move(reference));
+}
+std::shared_ptr<ebx::Object> panel(ebx::Value::Array rows, double scale, std::int32_t link) {
+    return object(detail_type, {{"Rows", list(std::move(rows))}, {"Scale", real(scale)}, {"Link", outside(link)}});
+}
+// Its EFIX list: the entry type it describes (with a signature), then two it only names.
+ebx::Document panel_game() {
+    auto document = game();
+    document.types[entry_type].guid = guid(0xE1);
+    document.types[entry_type].signature = 7;
+    document.fixupTypeGuids = {guid(0xE1), guid(0xAF), panel_type};
+    document.fixupTypeSignatures = {7};
+    auto& root = *document.instances[0].object;
+    root.fields.push_back({root.fields.size(), "Panel", panel_box_value(panel({number(1), number(2)}, 1.0, 0), 2)});
+    return document;
+}
+ebx::BoxedReference& panel_box(ebx::Document& document, std::size_t at = 0, std::string_view name = "Panel") {
+    return std::get<ebx::BoxedReference>(field(document, at, name).data);
+}
+ebx::Object& panel_of(ebx::Document& document, std::size_t at = 0, std::string_view name = "Panel") {
+    return *std::get<std::shared_ptr<ebx::Object>>(panel_box(document, at, name).content->value.data);
+}
+ebx::Value::Array& rows_of(ebx::Object& content) { return std::get<ebx::Value::Array>(field(content, "Rows").data); }
+std::vector<std::int64_t> rows(ebx::Object& content) {
+    std::vector<std::int64_t> result;
+    for (const auto& row : rows_of(content)) result.push_back(std::get<std::int64_t>(row.data));
+    return result;
+}
+
+// A value changed inside a box comes across like any other, a list inside one is lined up with what
+// each edit put in, and the box is then written afresh.
+void panel_values_change_and_grow() {
+    const auto base = panel_game();
+    auto first = copy(base), second = copy(base), third = copy(base);
+    field(panel_of(first), "Scale") = real(2.0);
+    rows_of(panel_of(second)).push_back(number(3));
+    rows_of(panel_of(third)).push_back(number(4));
+    rows_of(panel_of(third)).push_back(number(5));
+    ebx::MergeSummary summary;
+    auto merged = merge(base, {&first, &second, &third}, summary);
+    expect(std::get<double>(field(panel_of(merged), "Scale").data) == 2.0, "panel: a value changed inside a box is taken");
+    expect((rows(panel_of(merged)) == std::vector<std::int64_t>{1, 2, 3, 4, 5}), "panel: rows put into a list inside a box come across");
+    expect(panel_box(merged).rewritten, "panel: the changed box is written afresh");
+    expect(summary.values == 1 && summary.entries == 3 && summary.exact(),
+           "panel: one value and three entries taken (" + std::to_string(summary.entries) + " entries)");
+    auto game_copy = copy(base);
+    expect(rows(panel_of(game_copy)).size() == 2 && !panel_box(game_copy).rewritten, "panel: the game's copy is untouched");
+    auto quiet = copy(base);
+    auto unchanged = merge(base, {&quiet}, summary);
+    expect(!panel_box(unchanged).rewritten, "panel: a box nobody changed keeps its bytes");
+}
+
+// An instance an edit added comes across with a box that points at something: the box's type found
+// again by guid in the result's EFIX list, and what the box points at numbered as the result numbers it.
+void panel_carried_with_its_instance() {
+    const auto base = panel_game();
+    auto edit = copy(base);
+    edit.fixupTypeGuids = {guid(0xE1), guid(0xAF), guid(0xB1), panel_type};   // the edit numbers the panel type 3
+    edit.imports.push_back({guid(0x30), guid(0xC0)});
+    const auto added = guid(0x40);
+    auto content = object(entry_type, {{"Cost", number(1)}, {"Detail", value_of(ebx::PointerReference{})},
+                                        {"Look", panel_box_value(panel({number(5)}, 3.0, 2), 3)}});
+    edit.instances.push_back(instance(entry_type, std::move(content), &added));
+    ebx::MergeSummary summary;
+    auto merged = merge(base, {&edit}, summary);
+    const auto at = find(merged, added);
+    auto& carried = panel_box(merged, at, "Look");
+    expect(summary.instances == 1 && summary.uncarried.empty(), "panel carried: the added instance came across");
+    expect(carried.rewritten && carried.encodedType == (2U << 2), "panel carried: its box names the result's row for the panel type (code " +
+           std::to_string(carried.encodedType) + (carried.rewritten ? ", rewritten)" : ")"));
+    expect((rows(panel_of(merged, at, "Look")) == std::vector<std::int64_t>{5}), "panel carried: the box's content came across");
+    const auto link = std::get<ebx::PointerReference>(field(panel_of(merged, at, "Look"), "Link").data);
+    expect(link.kind == ebx::PointerKind::external && merged.imports.at(static_cast<std::size_t>(link.index)).fileGuid == guid(0x30),
+           "panel carried: what the box points at is numbered as the result numbers it");
+    expect(merged.fixupTypeGuids.size() == 3 && panel_box(merged).encodedType == (2U << 2),
+           "panel carried: the game's own box still names the panel type");
+
+    // A carried instance of a type the base does not describe would move the named types: refused.
+    auto undescribed = panel_game();
+    undescribed.fixupTypeGuids = {guid(0xAF), panel_type};
+    undescribed.fixupTypeSignatures.clear();
+    panel_box(undescribed).encodedType = 1U << 2;
+    auto adds = copy(undescribed);
+    adds.instances.push_back(instance(entry_type, object(entry_type, {{"Cost", number(1)}}), &added));
+    bool refused = false;
+    try {
+        static_cast<void>(merge(undescribed, {&adds}, summary));
+    } catch (const std::exception&) {
+        refused = true;
+    }
+    expect(refused, "panel carried: a type that would move the named ones is refused");
+}
+
+// A reference pointed elsewhere inside a box cannot be taken, as outside one; a box read neither
+// leaf by leaf nor through its type is only reported as not looked at.
+void panel_changes_that_cannot_be_taken() {
+    const auto base = panel_game();
+    auto edit = copy(base);
+    field(panel_of(edit), "Link") = outside(1);
+    field(panel_of(edit), "Scale") = real(9.0);
+    ebx::MergeSummary summary;
+    auto merged = merge(base, {&edit}, summary);
+    expect(std::get<double>(field(panel_of(merged), "Scale").data) == 1.0 && summary.uncarried == std::vector<std::size_t>{0},
+           "panel: a retargeted reference inside a box keeps all the edit's values out");
+
+    auto unread = game();
+    ebx::BoxedReference bytes;
+    bytes.encodedType = 4;
+    bytes.dataOffset = 16;
+    unread.instances[0].object->fields.push_back({unread.instances[0].object->fields.size(), "Raw", value_of(bytes)});
+    auto other = copy(unread);
+    std::get<ebx::BoxedReference>(field(other, 0, "Raw").data).dataOffset = 32;
+    static_cast<void>(merge(unread, {&other}, summary));
+    expect(summary.unread == std::vector<std::size_t>{0} && summary.uncarried.empty(), "panel: a box read as neither is not looked at");
+}
 } // namespace
 
+// A recipe template (its slots on the root) or a recipe (its equips inside CompiledRecipe), with
+// `count` slots numbered from 1.
+ebx::Document outfit(bool templateAsset, std::size_t count) {
+    constexpr std::int32_t root_type = 0, slot_type = 1, recipe_type = 2;
+    ebx::Document document;
+    document.fileGuid = guid(3);
+    document.rootType = templateAsset ? "CharacterRecipeTemplateAsset" : "AuthoredCharacterRecipeAsset";
+    document.types.resize(3);
+    document.types[root_type].name = document.rootType;
+    document.types[slot_type].name = templateAsset ? "CharacterRecipeTemplateSlotInfo" : "CharacterRecipeOwnableEquip";
+    document.types[recipe_type].name = "CharacterRecipe";
+    ebx::Value::Array slots;
+    for (std::size_t slot = 1; slot <= count; ++slot)
+        slots.push_back(value_of(object(slot_type, {{"SlotHash", number(static_cast<std::int64_t>(slot))}})));
+    const auto root = templateAsset ? object(root_type, {{"Slots", list(std::move(slots))}})
+                                    : object(root_type, {{"CompiledRecipe", value_of(object(recipe_type, {{"Equips", list(std::move(slots))}}))}});
+    const auto rootGuid = guid(0xB0);
+    document.instances.push_back(instance(root_type, root, &rootGuid));
+    return document;
+}
+// Slots `from`..`to` appended to an outfit, as a mod that adds slots does.
+ebx::Document with_slots(bool templateAsset, std::size_t from, std::size_t to) {
+    auto document = outfit(templateAsset, to);
+    auto& slots = std::get<ebx::Value::Array>(templateAsset
+        ? field(document, 0, "Slots").data
+        : field(*std::get<std::shared_ptr<ebx::Object>>(field(document, 0, "CompiledRecipe").data), "Equips").data);
+    slots.erase(slots.begin() + 45, slots.begin() + static_cast<std::ptrdiff_t>(from - 1));
+    return document;
+}
+std::size_t slot_count(const ebx::Document& document) {
+    auto& root = *document.instances.front().object;
+    if (const auto* slots = root.find("Slots")) return std::get<ebx::Value::Array>(slots->value.data).size();
+    const auto& recipe = *std::get<std::shared_ptr<ebx::Object>>(root.find("CompiledRecipe")->value.data);
+    return std::get<ebx::Value::Array>(recipe.find("Equips")->value.data).size();
+}
+
+// Two mods' slots that together go past the 64 an outfit has are not combined: a skater whose
+// template had 74 slots (45 of the game's, 19 and 10 from two mods) was not drawn. Each mod
+// alone, at the limit or under it, and two that stay under it still combine.
+void outfit_slots_past_the_limit() {
+    for (const bool templateAsset : {true, false}) {
+        const std::string kind = templateAsset ? "template" : "recipe";
+        const auto base = outfit(templateAsset, 45);
+        const auto nineteen = with_slots(templateAsset, 101, 119);   // 64
+        const auto ten = with_slots(templateAsset, 201, 210);        // 55
+        const auto seven = with_slots(templateAsset, 301, 307);      // 52
+        ebx::MergeSummary summary;
+        expect(slot_count(merge(base, {&nineteen}, summary)) == 64, kind + ": one mod at the limit is taken");
+        expect(slot_count(merge(base, {&ten, &seven}, summary)) == 62, kind + ": two mods under the limit combine");
+        for (const auto& pair : {std::pair{&nineteen, &ten}, std::pair{&ten, &nineteen}, std::pair{&nineteen, &seven}}) {
+            bool refused{};
+            try {
+                (void)merge(base, {pair.first, pair.second}, summary);
+            } catch (const std::exception& error) {
+                refused = std::string(error.what()).find("at most 64") != std::string::npos;
+            }
+            expect(refused, kind + ": two mods' slots past 64 are refused");
+        }
+        // An outfit a mod already took past the limit is that mod's doing, not the merge's.
+        const auto past = outfit(templateAsset, 70);
+        expect(slot_count(merge(base, {&past}, summary)) == 70, kind + ": one mod's own outfit past the limit is left as it is");
+    }
+}
+
 int main() try {
+    outfit_slots_past_the_limit();
     values_from_every_edit();
     one_value_from_two_edits(false);
     one_value_from_two_edits(true);
     for (int kind = 0; kind < 3; ++kind) a_change_that_cannot_be_taken(kind);
+    an_instance_only_one_edit_reshaped(false);
+    an_instance_only_one_edit_reshaped(true);
+    an_internal_instance_only_one_edit_reshaped(false);
+    an_internal_instance_only_one_edit_reshaped(true);
+    a_later_edit_beside_an_instance_taken_whole();
+    an_added_instance_shared_with_an_instance_taken_whole();
     nested_lists_resized_by_two_edits();
     entries_put_in_point_at_the_games_instances();
+    for (const bool reversed : {false, true})
+        for (const bool contested : {false, true}) an_entry_pointed_elsewhere(reversed, contested);
+    a_changed_entry_before_one_pointed_elsewhere(false);
+    a_changed_entry_before_one_pointed_elsewhere(true);
+    a_row_changed_beside_one_put_in(false);
+    a_row_changed_beside_one_put_in(true);
     boxed_values_changed_by_two_edits();
     boxed_value_of_another_shape();
     boxed_value_carried_with_its_instance();
+    panel_values_change_and_grow();
+    panel_carried_with_its_instance();
+    panel_changes_that_cannot_be_taken();
     instances_found_by_guid();
     internal_instances_that_do_not_line_up();
     appended_references();

@@ -33,8 +33,13 @@ public:
     // The row of `to`'s fix-up type list that names the type `from`'s row names: the row `to`
     // already has, or a new one for a type `to` describes. Nothing for a type it does not.
     std::optional<std::uint16_t> type_row(std::uint16_t row);
+    // The same for any row: a type `to` only names (a UI type defined in another asset, a list
+    // type) is found by guid or added at the very end of the list, which moves no other row.
+    std::uint32_t fixup_slot(std::uint32_t index);
     [[nodiscard]] std::shared_ptr<Object> object(const Object& source);
     [[nodiscard]] Value value(const Value& source);
+    // A box whose content was read, rebuilt in the target's numbering and marked to be written afresh.
+    [[nodiscard]] BoxedReference boxed(const BoxedReference& source);
 
     std::size_t instances{};
     std::size_t renumbered{};

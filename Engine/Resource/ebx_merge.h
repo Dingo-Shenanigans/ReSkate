@@ -24,8 +24,9 @@ struct MergeSummary {
     std::size_t contested{};   // of those, values an earlier edit had changed to something else
                                // (or an entry an earlier edit took out of its list)
     std::size_t entries{};     // entries an edit put into or took out of a list inside the document
+    std::size_t taken{};       // instances only one edit changed, in a way that cannot be combined, taken whole from it
     // Edits (indices into `edits`) with a change that did not come across: a reference
-    // pointed somewhere else, a list on the root that shrank, the shape of a boxed value
+    // pointed somewhere else, a list on the root that shrank, the kind of a boxed value
     // changed, an instance gone.
     std::vector<std::size_t> uncarried;
     // Edits whose in-place changes could not all be looked for, because their internal
@@ -33,7 +34,7 @@ struct MergeSummary {
     std::vector<std::size_t> unread;
 
     // Something an edit changed in what was already there was taken.
-    [[nodiscard]] bool changed() const noexcept { return values || entries; }
+    [[nodiscard]] bool changed() const noexcept { return values || entries || taken; }
 
     // Every edit's in-place changes are in the result, as far as anyone can tell.
     [[nodiscard]] bool exact() const noexcept { return uncarried.empty() && unread.empty(); }
@@ -50,10 +51,15 @@ using CarryImport = std::function<bool(const ImportReference&)>;
 // listed once), the plain values it changed in place (a number, a string, a
 // guid, and those inside a boxed value), and the entries it put into or took out
 // of a list deeper in the document, found by lining the edit's list up against
-// the base's. Two edits to one value cannot both be honoured, so edits are applied
-// in the order given and the last one wins. A change of any other shape (a
-// reference pointed elsewhere, a boxed value of another shape) stays as the base
-// had it, and the summary names the edit it was in.
+// the base's. A boxed value is merged through what the reader made of it when its
+// shape changed, so a list inside one is lined up too, and a box that points at
+// something comes across with an instance an edit added. Two edits to one value
+// cannot both be honoured, so edits are applied in the order given and the last one
+// wins. An entry of an inner list changed in any other way (a reference pointed
+// elsewhere) is the base's entry taken out and the edit's put in. Any other change of
+// that kind is taken with its whole instance when no other edit changed that
+// instance (the root excepted); otherwise it stays as the base had it, and the
+// summary names the edit it was in.
 [[nodiscard]] Document merge_documents(const Document& base,
                                        std::span<const Document* const> edits,
                                        MergeSummary* summary = nullptr,
