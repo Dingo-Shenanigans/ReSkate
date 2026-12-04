@@ -37,9 +37,13 @@ void launcher_background_preference() {
     BackgroundImages library;
     library.restore_selection(L"C:/photos/old.jpg");
     expect(library.saved.size() == 1 && library.selected == library.saved[0], "migrate a previously saved custom photo");
-    expect(library.add(L"C:/photos/new.png") && !library.add(L"C:/photos/./new.png"), "save multiple backgrounds without duplicates");
+    expect(library.add(L"C:/photos/new.png") && !library.add(L"C:/photos/./new.png") && !library.add(L"c:/Photos/NEW.png"),
+        "ignore duplicate paths with different spelling or capitalisation");
+    library.restore_selection(L"c:/PHOTOS/new.png");
+    expect(library.saved.size() == 2 && library.selected == library.saved[1], "use the saved spelling when choosing a photo");
+    library.restore_selection({});
+    expect(library.selected.empty() && library.saved.size() == 2, "fallback can clear the selection while keeping saved photos");
     library.restore_selection(L"C:/photos/new.png");
-    expect(library.saved.size() == 2 && library.selected == library.saved[1], "choosing a photo keeps the other images");
     expect(!library.remove(L"C:/photos/old.jpg") && library.saved.size() == 1 && !library.selected.empty(),
         "removing another photo leaves the current choice");
     expect(library.remove(L"C:/photos/new.png") && library.saved.empty() && library.selected.empty(),

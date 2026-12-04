@@ -1,10 +1,12 @@
 #pragma once
 
+#include <Windows.h>
+
 #include <algorithm>
 #include <array>
 #include <filesystem>
-#include <vector>
 #include <string_view>
+#include <vector>
 
 namespace dingosdk::launcher_gui::detail {
 enum class BackgroundMode { legacy, shuffle, original, custom };
@@ -28,21 +30,35 @@ struct BackgroundImages {
 
     bool add(const std::filesystem::path& path) {
         auto normalized = path.lexically_normal();
-        if (normalized.empty() || std::ranges::find(saved, normalized) != saved.end()) return false;
+        if (normalized.empty() || find(normalized) != saved.end()) return false;
         saved.push_back(std::move(normalized));
         return true;
     }
 
     void restore_selection(const std::filesystem::path& path) {
-        selected = path.lexically_normal();
-        add(selected);
+        const auto normalized = path.lexically_normal();
+        if (const auto existing = find(normalized); existing != saved.end()) {
+            selected = *existing;
+        } else {
+            if (!normalized.empty()) saved.push_back(normalized);
+            selected = normalized;
+        }
     }
 
     bool remove(const std::filesystem::path& path) {
-        const bool was_selected = selected == path;
+        const auto existing = find(path.lexically_normal());
+        if (existing == saved.end()) return false;
+        const bool was_selected = selected == *existing;
         if (was_selected) selected.clear();
-        std::erase(saved, path);
+        saved.erase(existing);
         return was_selected;
+    }
+
+private:
+    std::vector<std::filesystem::path>::iterator find(const std::filesystem::path& path) {
+        return std::ranges::find_if(saved, [&](const auto& item) {
+            return CompareStringOrdinal(item.c_str(), -1, path.c_str(), -1, TRUE) == CSTR_EQUAL;
+        });
     }
 };
 

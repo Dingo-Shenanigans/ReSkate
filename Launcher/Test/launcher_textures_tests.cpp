@@ -4,9 +4,12 @@
 
 #include <iostream>
 #include <stdexcept>
+#include <thread>
 
 namespace {
+using dingosdk::launcher_gui::detail::ComPtr;
 using dingosdk::launcher_gui::detail::Renderer;
+using dingosdk::launcher_gui::detail::wait_for_gpu_fence;
 
 void expect(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -54,6 +57,56 @@ void texture_survives_frame(Renderer& renderer) {
         expect(renderer.render(), "submit another swap");
         current = next;
     }
+    renderer.release_texture(current);
+    begin_frame(current);
+    ImGui::Render();
+    expect(renderer.render(), "submit the last swap before testing a full texture heap");
+    expect(renderer.resize(400, 280), "drain the last swap");
+}
+
+void full_texture_heap_can_retry(Renderer& renderer) {
+    const std::vector<unsigned char> icon(4, 255);
+    std::vector<ImTextureID> loaded;
+    for (;;) {
+        const auto slot = renderer.try_upload_texture(icon, 1, 1);
+        if (!slot) break;
+        expect(*slot != 0, "valid icons must upload until the heap is full");
+        loaded.push_back(*slot);
+        expect(loaded.size() <= 160, "texture heap cannot exceed its descriptor count");
+    }
+    expect(loaded.size() == 160, "fill all the texture slots before retrying");
+    const auto evicted = loaded.back();
+    begin_frame(evicted);
+    renderer.release_texture(evicted);
+    expect(!renderer.try_upload_texture(icon, 1, 1), "retirement in the current frame is a retryable full heap");
+    ImGui::Render();
+    expect(renderer.render(), "submit the last frame that used the evicted icon");
+    expect(renderer.resize(400, 280), "drain the frame before retrying the icon");
+    const auto retried = renderer.try_upload_texture(icon, 1, 1);
+    expect(retried && *retried == evicted, "the same icon can upload once the evicted slot is free");
+    const auto invalid = renderer.try_upload_texture({}, 1, 1);
+    expect(invalid && !*invalid, "invalid pixel data is a failed upload even when all slots are busy");
+}
+
+void slow_fence_can_finish() {
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter> warp;
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12Fence> fence;
+    expect(SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))) &&
+           SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) &&
+           SUCCEEDED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))) &&
+           SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))),
+           "create an independent software GPU fence");
+    const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    expect(event != nullptr, "create software fence event");
+    std::jthread signal([&] {
+        Sleep(100);
+        fence->Signal(1);
+    });
+    const auto waited = wait_for_gpu_fence(*device.Get(), *fence.Get(), event, 1, 10);
+    CloseHandle(event);
+    expect(SUCCEEDED(waited) && fence->GetCompletedValue() == 1, "a healthy fence can complete after the timeout check");
 }
 }
 
@@ -80,7 +133,9 @@ int main() {
     } else {
         try {
             texture_survives_frame(renderer);
-            std::cout << "Launcher software-rendered texture swap passed\n";
+            full_texture_heap_can_retry(renderer);
+            slow_fence_can_finish();
+            std::cout << "Launcher software-rendered texture, slot retry, and slow fence checks passed\n";
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
             result = 1;

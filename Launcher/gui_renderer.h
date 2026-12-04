@@ -11,6 +11,7 @@
 
 #include <array>
 #include <filesystem>
+#include <optional>
 #include <vector>
 
 // The launcher window's Direct3D 12 renderer and its image decoding.
@@ -29,6 +30,8 @@ public:
     // Queues the RGBA upload on the drawing queue. A draw using the returned ID runs after the upload.
     // Slot 0 is the font. Returns an empty ID if there is no free slot.
     ImTextureID upload_texture(const std::vector<unsigned char>& pixels, UINT width, UINT height);
+    // An empty optional means the slots are busy. An empty ID means the upload failed.
+    std::optional<ImTextureID> try_upload_texture(const std::vector<unsigned char>& pixels, UINT width, UINT height);
     // Retires a texture after the frame being assembled and all earlier GPU work.
     void release_texture(ImTextureID id);
     void shutdown();
@@ -43,14 +46,19 @@ private:
         ComPtr<ID3D12Resource> resource;
         TextureRetirement retirement;
     };
+    struct UploadCommands {
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> list;
+    };
     struct TextureUpload {
         ComPtr<ID3D12Resource> pixels, texture;
-        ComPtr<ID3D12CommandAllocator> allocator;
-        ComPtr<ID3D12GraphicsCommandList> commands;
+        UploadCommands commands;
         UINT64 fence{};
     };
     std::array<Texture, max_textures> textures_{}; // index + 1 = SRV slot
     std::vector<TextureUpload> uploads_;
+    std::array<UploadCommands, 8> free_uploads_;
+    std::size_t free_upload_count_{};
     ComPtr<ID3D12DescriptorHeap> rtv_heap_, srv_heap_;
     ComPtr<ID3D12CommandQueue> queue_;
     ComPtr<ID3D12GraphicsCommandList> list_;
@@ -69,6 +77,9 @@ private:
     bool fail(HRESULT failure, const char* operation);
     void reap_textures();
 };
+
+// A timeout is used to check for device removal and log slow work while waiting for completion.
+HRESULT wait_for_gpu_fence(ID3D12Device& device, ID3D12Fence& fence, HANDLE event, UINT64 value, DWORD poll_ms = 4000);
 
 // Decodes a JPEG/PNG with WIC, scaled down to cover `cover` pixels at most.
 bool decode_image(const std::vector<unsigned char>& bytes, ImVec2 cover, std::vector<unsigned char>& pixels,

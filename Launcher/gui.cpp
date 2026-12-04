@@ -39,9 +39,22 @@ struct PendingBackground {
     fs::path image;
     bool save{};
     std::future<BackgroundPixels> decoded;
+    BackgroundPixels pixels;
 };
 
-std::future<BackgroundPixels> decode_background(BackgroundMode mode, const fs::path& image,
+struct BackgroundDecoder {
+    std::jthread worker;
+
+    ~BackgroundDecoder() {
+        if (worker.joinable()) {
+            worker.request_stop();
+            // A custom image can be on a share. Cancel any synchronous read before joining.
+            CancelSynchronousIo(worker.native_handle());
+        }
+    }
+};
+
+std::future<BackgroundPixels> decode_background(BackgroundDecoder& decoder, BackgroundMode mode, const fs::path& image,
     const std::vector<fs::path>& saved, ImVec2 cover) {
     struct Photo { const wchar_t* resource; fs::path file; };
     std::vector<Photo> photos;
@@ -53,16 +66,17 @@ std::future<BackgroundPixels> decode_background(BackgroundMode mode, const fs::p
     } else {
         photos.push_back({background_option(mode).resource, image});
     }
-    // The worker owns its inputs and result. Closing the launcher does not wait on an image file.
     std::promise<BackgroundPixels> result;
     auto future = result.get_future();
-    std::thread([photos = std::move(photos), cover, result = std::move(result)]() mutable {
+    decoder.worker = std::jthread([photos = std::move(photos), cover, result = std::move(result)](std::stop_token stop) mutable {
         BackgroundPixels decoded;
         if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
             for (const auto& photo : photos) {
+                if (stop.stop_requested()) break;
                 try {
                     const auto bytes = photo.resource ? resource_bytes(photo.resource) : background_file_bytes(photo.file);
-                    if (!bytes.empty() && decode_image(bytes, cover, decoded.pixels, decoded.width, decoded.height, 4096))
+                    if (!stop.stop_requested() && !bytes.empty() &&
+                        decode_image(bytes, cover, decoded.pixels, decoded.width, decoded.height, 4096))
                         break;
                 } catch (...) {
                     // Shuffle can try another file if this one was moved or cannot be decoded.
@@ -72,7 +86,7 @@ std::future<BackgroundPixels> decode_background(BackgroundMode mode, const fs::p
             CoUninitialize();
         }
         result.set_value(std::move(decoded));
-    }).detach();
+    });
     return future;
 }
 
@@ -608,10 +622,12 @@ int run(const launcher_app::Session& session, const std::vector<std::wstring>& a
             }
         }
         std::optional<PendingBackground> background;
+        BackgroundDecoder decoder;
         const ImVec2 cover(static_cast<float>(width) * 1.1f, static_cast<float>(height) * 1.1f);
         const auto begin_background = [&](BackgroundMode mode, const fs::path& image, bool save) {
             try {
-                background.emplace(PendingBackground{mode, image, save, decode_background(mode, image, settings.background_images.saved, cover)});
+                background.emplace(PendingBackground{
+                    mode, image, save, decode_background(decoder, mode, image, settings.background_images.saved, cover), {}});
                 ui.background_loading = true;
             } catch (const std::exception&) {
                 ui.background_error = "Couldn't start loading the background.";
@@ -619,16 +635,22 @@ int run(const launcher_app::Session& session, const std::vector<std::wstring>& a
         };
         begin_background(settings.background_mode, settings.background_images.selected, false);
         const auto update_background = [&] {
-            if (background && background->decoded.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            if (background) {
+                auto& pending = *background;
+                if (pending.decoded.valid()) {
+                    if (pending.decoded.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+                    pending.pixels = pending.decoded.get();
+                }
+                const bool decode_failed = pending.pixels.pixels.empty();
+                const auto uploaded = decode_failed ? std::optional<ImTextureID>{ImTextureID{}} :
+                    renderer.try_upload_texture(pending.pixels.pixels, pending.pixels.width, pending.pixels.height);
+                if (!uploaded) return;
                 auto completed = std::move(*background);
                 background.reset();
                 ui.background_loading = false;
-                auto decoded = completed.decoded.get();
-                const auto id = decoded.pixels.empty() ? ImTextureID{} :
-                    renderer.upload_texture(decoded.pixels, decoded.width, decoded.height);
-                if (id) {
+                if (*uploaded) {
                     renderer.release_texture(g_background.id);
-                    g_background = {id, static_cast<float>(decoded.width), static_cast<float>(decoded.height)};
+                    g_background = {*uploaded, static_cast<float>(completed.pixels.width), static_cast<float>(completed.pixels.height)};
                     if (completed.save) {
                         settings.background_mode = completed.mode;
                         if (completed.mode == BackgroundMode::custom)
@@ -636,8 +658,14 @@ int run(const launcher_app::Session& session, const std::vector<std::wstring>& a
                         ui.background_error.clear();
                         launcher.save();
                     }
+                } else if (!completed.save && completed.mode == BackgroundMode::custom && decode_failed) {
+                    ui.background_error = "Couldn't load " + path_utf8(completed.image.filename()) + ". Using the original background.";
+                    settings.background_mode = BackgroundMode::original;
+                    settings.background_images.restore_selection({});
+                    launcher.save();
+                    begin_background(BackgroundMode::original, {}, false);
                 } else {
-                    ui.background_error = "Couldn't load that background. Choose another image.";
+                    if (ui.background_error.empty()) ui.background_error = "Couldn't load that background. Choose another image.";
                     if (!g_background.id && completed.mode != BackgroundMode::original)
                         begin_background(BackgroundMode::original, {}, false);
                 }

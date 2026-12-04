@@ -502,15 +502,21 @@ void pump_icons(ModsPanel& panel) {
         std::lock_guard lock(icons.mutex);
         done.swap(icons.done);
     }
-    if (!g_renderer) return;
-    for (auto& decoded : done) {
+    for (auto& decoded : done) icons.pending.push_back(std::move(decoded));
+    if (!g_renderer || icons.pending.empty()) return;
+
+    auto loaded = static_cast<std::size_t>(std::ranges::count_if(icons.entries, [](const auto& entry) { return entry.second.id != 0; }));
+    while (!icons.pending.empty()) {
+        auto& decoded = icons.pending.front();
         auto& entry = icons.entries[decoded.url];
-        entry.queued = false;
-        if (decoded.pixels.empty()) { entry.failed = true; continue; }
-        // Make room by dropping the icons drawn longest ago.
-        std::size_t loaded = 0;
-        for (const auto& [url, other] : icons.entries) loaded += other.id ? 1 : 0;
-        while (loaded >= max_icons) {
+        if (decoded.pixels.empty()) {
+            entry.queued = false;
+            entry.failed = true;
+            icons.pending.pop_front();
+            continue;
+        }
+        // Reach the cap by retiring one old icon. Its slot stays busy until its last frame finishes.
+        if (loaded >= max_icons) {
             auto oldest = icons.entries.end();
             for (auto it = icons.entries.begin(); it != icons.entries.end(); ++it)
                 if (it->second.id && (oldest == icons.entries.end() || it->second.used < oldest->second.used)) oldest = it;
@@ -519,8 +525,13 @@ void pump_icons(ModsPanel& panel) {
             oldest->second.id = {};
             --loaded;
         }
-        entry.id = g_renderer->upload_texture(decoded.pixels, decoded.width, decoded.height);
-        if (!entry.id) entry.failed = true;
+        const auto upload = g_renderer->try_upload_texture(decoded.pixels, decoded.width, decoded.height);
+        if (!upload) break; // Keep the decoded pixels and the queued flag until the GPU frees a slot.
+        entry.id = *upload;
+        entry.queued = false;
+        entry.failed = !entry.id;
+        if (entry.id) ++loaded;
+        icons.pending.pop_front();
     }
 }
 

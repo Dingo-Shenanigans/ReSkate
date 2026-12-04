@@ -580,6 +580,7 @@ struct Icons {
     std::condition_variable wake;
     std::deque<std::string> queue;
     std::vector<Decoded> done;
+    std::deque<Decoded> pending; // decoded icons waiting for a GPU slot, UI thread
     bool stop{};
 
     ~Icons() {
