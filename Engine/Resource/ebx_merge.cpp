@@ -37,6 +37,40 @@ std::uint32_t object_id(const Guid& guid) {
            (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(guid.bytes[3])) << 24U);
 }
 
+// An outfit has at most 64 slots (multiplayer::max_cosmetic_slots: the loader reads no more of
+// a skater's outfit). The game's own recipe templates stay well under it (the skater's has 45),
+// a bigger outfit is refused when it is sent to other players, and a skater whose template two
+// mods took past it is not drawn at all (one mod's 19 slots beside another's 10 make 74). A mod
+// on its own may sit right at the limit, so two mods' slots that only together go past it are
+// not combined: the merge refuses, and the mods conflict.
+constexpr std::size_t max_outfit_slots = 64;
+
+// How many slots a recipe template has, or a recipe lists; nothing for any other asset.
+std::optional<std::size_t> outfit_slots(const Document& document) {
+    const auto* root = document.root();
+    if (!root || !root->object) return std::nullopt;
+    const FieldValue* slots{};
+    if (document.rootType.ends_with("RecipeTemplateAsset")) {
+        slots = root->object->find("Slots");
+    } else if (const auto* compiled = root->object->find("CompiledRecipe")) {
+        if (const auto* recipe = std::get_if<std::shared_ptr<Object>>(&compiled->value.data); recipe && *recipe)
+            slots = (*recipe)->find("Equips");
+    }
+    const auto* list = slots ? std::get_if<Value::Array>(&slots->value.data) : nullptr;
+    if (!list) return std::nullopt;
+    return list->size();
+}
+
+void refuse_outfit_past_limit(const Document& merged, const Document& base, std::span<const Document* const> edits) {
+    const auto slots = outfit_slots(merged);
+    if (!slots || *slots <= max_outfit_slots) return;
+    std::size_t most = outfit_slots(base).value_or(0);
+    for (const auto* edit : edits) most = (std::max)(most, outfit_slots(*edit).value_or(0));
+    if (*slots <= most) return;
+    throw std::runtime_error("the combined outfit would have " + std::to_string(*slots) + " slots, and an outfit has at most " +
+                             std::to_string(max_outfit_slots));
+}
+
 bool renumber(Object& object, const Guid& guid, const Document& source) {
     for (auto& field : object.fields) {
         if (field.name != "Flags") continue;
@@ -1241,6 +1275,7 @@ Document merge_documents(const Document& base, const std::span<const Document* c
             totals.renumbered += taker.renumbered;
         }
     }
+    refuse_outfit_past_limit(result, base, edits);
     detail::sort_instances(result);
     if (summary) *summary = totals;
     return result;

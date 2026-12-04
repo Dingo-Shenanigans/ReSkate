@@ -732,7 +732,72 @@ void panel_changes_that_cannot_be_taken() {
 }
 } // namespace
 
+// A recipe template (its slots on the root) or a recipe (its equips inside CompiledRecipe), with
+// `count` slots numbered from 1.
+ebx::Document outfit(bool templateAsset, std::size_t count) {
+    constexpr std::int32_t root_type = 0, slot_type = 1, recipe_type = 2;
+    ebx::Document document;
+    document.fileGuid = guid(3);
+    document.rootType = templateAsset ? "CharacterRecipeTemplateAsset" : "AuthoredCharacterRecipeAsset";
+    document.types.resize(3);
+    document.types[root_type].name = document.rootType;
+    document.types[slot_type].name = templateAsset ? "CharacterRecipeTemplateSlotInfo" : "CharacterRecipeOwnableEquip";
+    document.types[recipe_type].name = "CharacterRecipe";
+    ebx::Value::Array slots;
+    for (std::size_t slot = 1; slot <= count; ++slot)
+        slots.push_back(value_of(object(slot_type, {{"SlotHash", number(static_cast<std::int64_t>(slot))}})));
+    const auto root = templateAsset ? object(root_type, {{"Slots", list(std::move(slots))}})
+                                    : object(root_type, {{"CompiledRecipe", value_of(object(recipe_type, {{"Equips", list(std::move(slots))}}))}});
+    const auto rootGuid = guid(0xB0);
+    document.instances.push_back(instance(root_type, root, &rootGuid));
+    return document;
+}
+// Slots `from`..`to` appended to an outfit, as a mod that adds slots does.
+ebx::Document with_slots(bool templateAsset, std::size_t from, std::size_t to) {
+    auto document = outfit(templateAsset, to);
+    auto& slots = std::get<ebx::Value::Array>(templateAsset
+        ? field(document, 0, "Slots").data
+        : field(*std::get<std::shared_ptr<ebx::Object>>(field(document, 0, "CompiledRecipe").data), "Equips").data);
+    slots.erase(slots.begin() + 45, slots.begin() + static_cast<std::ptrdiff_t>(from - 1));
+    return document;
+}
+std::size_t slot_count(const ebx::Document& document) {
+    auto& root = *document.instances.front().object;
+    if (const auto* slots = root.find("Slots")) return std::get<ebx::Value::Array>(slots->value.data).size();
+    const auto& recipe = *std::get<std::shared_ptr<ebx::Object>>(root.find("CompiledRecipe")->value.data);
+    return std::get<ebx::Value::Array>(recipe.find("Equips")->value.data).size();
+}
+
+// Two mods' slots that together go past the 64 an outfit has are not combined: a skater whose
+// template had 74 slots (45 of the game's, 19 and 10 from two mods) was not drawn. Each mod
+// alone, at the limit or under it, and two that stay under it still combine.
+void outfit_slots_past_the_limit() {
+    for (const bool templateAsset : {true, false}) {
+        const std::string kind = templateAsset ? "template" : "recipe";
+        const auto base = outfit(templateAsset, 45);
+        const auto nineteen = with_slots(templateAsset, 101, 119);   // 64
+        const auto ten = with_slots(templateAsset, 201, 210);        // 55
+        const auto seven = with_slots(templateAsset, 301, 307);      // 52
+        ebx::MergeSummary summary;
+        expect(slot_count(merge(base, {&nineteen}, summary)) == 64, kind + ": one mod at the limit is taken");
+        expect(slot_count(merge(base, {&ten, &seven}, summary)) == 62, kind + ": two mods under the limit combine");
+        for (const auto& pair : {std::pair{&nineteen, &ten}, std::pair{&ten, &nineteen}, std::pair{&nineteen, &seven}}) {
+            bool refused{};
+            try {
+                (void)merge(base, {pair.first, pair.second}, summary);
+            } catch (const std::exception& error) {
+                refused = std::string(error.what()).find("at most 64") != std::string::npos;
+            }
+            expect(refused, kind + ": two mods' slots past 64 are refused");
+        }
+        // An outfit a mod already took past the limit is that mod's doing, not the merge's.
+        const auto past = outfit(templateAsset, 70);
+        expect(slot_count(merge(base, {&past}, summary)) == 70, kind + ": one mod's own outfit past the limit is left as it is");
+    }
+}
+
 int main() try {
+    outfit_slots_past_the_limit();
     values_from_every_edit();
     one_value_from_two_edits(false);
     one_value_from_two_edits(true);
