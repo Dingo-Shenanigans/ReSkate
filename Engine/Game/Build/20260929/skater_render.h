@@ -63,14 +63,17 @@ inline constexpr Fingerprint second_lookup_contract{0x4ee23c0, {
 // The camera of each rendered view: 0x3f8b2b0(blackboard, current view, previous view, jitter)
 // copies the 320-byte view (0x143f7e700) for the shaders. In it the camera's world matrix at
 // +0x40 (rows right, up, back, position; their fourth lanes not the matrix's) and the vertical
-// field of view in radians at +0x104. The main picture's view has kind 0 (uint32), 0x38 bytes
-// before it.
+// field of view in radians at +0x104, its near plane's distance at +0x114 and its far plane's at
+// +0x118 (0.06 and 8800.06 in every reading of a session's log, the field of view changing with the
+// camera, 2026-12-01). The main picture's view has kind 0 (uint32), 0x38 bytes before it.
 inline constexpr Fingerprint render_view_contract{0x3f8b2b0, {
     0x48,0x8b,0xc4,0x53,0x56,0x57,0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x81,0xec,0x88,
     0x0c,0x00,0x00,0xc5,0xf8,0x29,0x70,0xb8,0xc5,0xf8,0x29,0x78,0xa8,0xc5,0x78,0x29}};
 inline constexpr std::size_t view_size = 0x140;
 inline constexpr std::uintptr_t view_camera_offset = 0x40;  // float[16]
 inline constexpr std::uintptr_t view_fov_offset = 0x104;    // float, radians
+inline constexpr std::uintptr_t view_near_offset = 0x114;   // float, metres
+inline constexpr std::uintptr_t view_far_offset = 0x118;    // float, metres
 inline constexpr std::uintptr_t view_kind_back = 0x38;      // uint32, before the view
 inline constexpr std::uint32_t main_view_kind = 0;
 

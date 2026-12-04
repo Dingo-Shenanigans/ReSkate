@@ -1303,14 +1303,15 @@ public:
     };
     virtual std::string screen_shader(std::string_view /*plugin*/, std::optional<ScreenShader>) { return unavailable; }
     // The plugin's own pixel shader in the game's lit picture of the world, before its UI (reskate.world.shader;
-    // Extension/UI/Overlay/world_shader.h): as ScreenShader, and whether the ground heights are measured for it. On until
-    // none. Empty, or why it is not drawn.
+    // Extension/UI/Overlay/world_shader.h): as ScreenShader, whether the ground heights are measured for it, and whether
+    // the local skater's body coordinates are drawn for it. On until none. Empty, or why it is not drawn.
     struct WorldShader {
         std::string file;
         std::shared_ptr<const std::string> bytes;
         screen_shader::Kind kind{};
         std::array<float, screen_shader::value_count> values{};
         bool heights{};
+        bool body{};
     };
     virtual std::string world_shader(std::string_view /*plugin*/, std::optional<WorldShader>) { return unavailable; }
     // Its data (float4s, at most 64 KB; none: none), where its near distance is measured (for 300 ms), and its average
