@@ -1257,23 +1257,17 @@ Document merge_documents(const Document& base, const std::span<const Document* c
             static_cast<void>(mapper.instance(
                 static_cast<std::size_t>(&instance - edit->instances.data())));
         }
+        // The instances taken whole. What they point at in the edit is found again in the
+        // result: the base's instances where they line up (internal ones by place, exported ones
+        // by guid), and what the edit added, carried above or here. The same carrier, so an
+        // internal instance the edit added once is one instance in the result, however many of
+        // the edit's instances point at it.
+        for (const auto at : whole) {
+            result.instances[at].object = mapper.object(*edit->instances[match[at]].object);
+            ++totals.taken;
+        }
         totals.instances += mapper.instances;
         totals.renumbered += mapper.renumbered;
-
-        // The instances taken whole. What they point at in the edit is found again in the
-        // result: the base's instances where they line up (internal ones by place), and what
-        // the edit added by guid, carried above or here.
-        if (!whole.empty()) {
-            detail::Carrier taker(*edit, result);
-            for (std::size_t at = 0; at < match.size(); ++at)
-                if (match[at] != unmatched) taker.alias(match[at], at);
-            for (const auto at : whole) {
-                result.instances[at].object = taker.object(*edit->instances[match[at]].object);
-                ++totals.taken;
-            }
-            totals.instances += taker.instances;
-            totals.renumbered += taker.renumbered;
-        }
     }
     refuse_outfit_past_limit(result, base, edits);
     detail::sort_instances(result);

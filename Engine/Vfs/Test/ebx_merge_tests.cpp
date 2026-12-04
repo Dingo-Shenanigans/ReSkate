@@ -6,7 +6,8 @@
 //   * an edit that also changed something that cannot be taken (a reference pointed elsewhere, a
 //     list on the root that shrank) has none of its values taken, and the summary names it, unless
 //     that change is in an instance no other edit changed (exported, or internal and lined up with
-//     the game's): then the instance is taken whole;
+//     the game's): then the instance is taken whole, and what it points at that the edit added
+//     is the same instance the rest of the edit's changes brought across;
 //   * a list deeper in the document that edits resized has each edit's entries put in and taken
 //     out where they stand among the base's, and what entries both have is compared as values;
 //     an entry pointed elsewhere is the game's taken out and the edit's put in;
@@ -272,6 +273,34 @@ void a_later_edit_beside_an_instance_taken_whole() {
     expect(read<std::int64_t>(merged, entry, "Cost") == 12 && read<std::int64_t>(merged, 0, "Volume") == 7,
            "beside a taken instance: both edits' changes are in");
     expect(summary.taken == 1 && summary.exact(), "beside a taken instance: nothing left out");
+}
+
+// One internal instance an edit added, listed on the root and pointed at by an instance the edit
+// reshaped: the list entry carries it, the instance taken whole finds that copy, and the result
+// has it once, as the edit did.
+void an_added_instance_shared_with_an_instance_taken_whole() {
+    auto base = game();
+    base.instances.pop_back();   // no internal instances in the game's
+    field(base, 1, "Detail") = value_of(ebx::PointerReference{});
+    auto reshaped = copy(base), plain = copy(base);
+    reshaped.instances.push_back(instance(detail_type, object(detail_type, {{"Depth", number(6)}})));
+    const auto added = static_cast<std::int32_t>(reshaped.instances.size() - 1);
+    items(reshaped).push_back(inside(added));
+    field(reshaped, 1, "Detail") = inside(added);
+    field(plain, 0, "Title") = text("plain");
+    ebx::MergeSummary summary;
+    auto merged = merge(base, {&reshaped, &plain}, summary);
+    std::size_t internal{};
+    for (const auto& record : merged.instances) internal += !record.exported && &record != &merged.instances.front();
+    const auto listed = std::get<ebx::PointerReference>(items(merged).back().data);
+    const auto detail = read<ebx::PointerReference>(merged, find(merged, entry_guid), "Detail");
+    expect(internal == 1, "shared added instance: one copy in the result (" + std::to_string(internal) + ")");
+    expect(listed.kind == ebx::PointerKind::internal && detail.kind == ebx::PointerKind::internal && listed.index == detail.index,
+           "shared added instance: the list entry and the reshaped instance point at the same one");
+    expect(read<std::int64_t>(merged, static_cast<std::size_t>(detail.index), "Depth") == 6, "shared added instance: it is the edit's");
+    expect(read<std::string>(merged, 0, "Title") == "plain", "shared added instance: the other edit's value is in");
+    expect(summary.taken == 1 && summary.instances == 1 && summary.arrayEntries == 1,
+           "shared added instance: one instance taken whole, one carried, one entry (" + std::to_string(summary.instances) + " carried)");
 }
 
 // An edit that added an exported instance has moved the game's along; they are still found.
@@ -807,6 +836,7 @@ int main() try {
     an_internal_instance_only_one_edit_reshaped(false);
     an_internal_instance_only_one_edit_reshaped(true);
     a_later_edit_beside_an_instance_taken_whole();
+    an_added_instance_shared_with_an_instance_taken_whole();
     nested_lists_resized_by_two_edits();
     entries_put_in_point_at_the_games_instances();
     for (const bool reversed : {false, true})
