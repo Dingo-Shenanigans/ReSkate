@@ -25,6 +25,8 @@
 #include "Extension/UI/Overlay/glyph_pages.h"
 #include "Extension/Customization/board_material.h"
 #include "Extension/Localization/text_overrides.h"
+#include "Extension/Rendering/export_videos.h" // (its windows' pace, pure)
+#include "Extension/Rendering/picture_shape.h" // (the windows it shapes, pure)
 #include "miniz.h" // the tests pack the zips they hand the unpacker
 #include <algorithm>
 #include <chrono>
@@ -808,9 +810,15 @@ struct FakeGame final : Game {
             calls.push_back(std::format("world {} none", plugin));
             return {};
         }
-        calls.push_back(std::format("world {} {} {} {} {} {:.2f} {:.2f}", plugin, s->file, static_cast<int>(s->kind), s->bytes ? s->bytes->size() : 0,
-                                    s->heights, s->values[0], s->values[47]));
+        calls.push_back(std::format("world {} {} {} {} {} {:.2f} {:.2f}{}", plugin, s->file, static_cast<int>(s->kind), s->bytes ? s->bytes->size() : 0,
+                                    s->heights, s->values[0], s->values[47],
+                                    std::string(s->mips ? " mips" : "") + (s->shown ? " shown" : "") + (s->export_frame ? " frame" : "") +
+                                        (s->depth ? "" : " nodepth")));
         if (s->body) calls.push_back(std::format("world body {} {}", plugin, s->file));
+        return {};
+    }
+    std::string world_shader_image(std::string_view plugin, int slot, std::string_view name, std::shared_ptr<const std::string> bytes) override {
+        calls.push_back(bytes ? std::format("world image {} {} {} {}", plugin, slot, name, bytes->size()) : std::format("world image {} {} none", plugin, slot));
         return {};
     }
     std::string world_shader_data(std::string_view plugin, std::shared_ptr<const std::string> bytes) override {
@@ -1513,6 +1521,13 @@ struct FakeGame final : Game {
         }
         return metrics;
     }
+    // A picture's pixels: two, opaque red and clear, for any picture there is (each read counted).
+    std::vector<std::string> pixel_reads;
+    std::optional<picture::Pixels> picture_pixels(std::string_view plugin, const picture::File& file) override {
+        pixel_reads.push_back(std::format("{} {}", plugin, file.name));
+        if (!picture_size(plugin, file)) return std::nullopt;
+        return picture::Pixels{2, 1, {255, 0, 0, 255, 0, 0, 0, 0}};
+    }
     std::optional<std::pair<std::uint32_t, std::uint32_t>> picture_size(std::string_view plugin, const picture::File& file) override {
         if (!file.data.empty()) {
             if (!files.contains(std::string(plugin) + "/" + file.data)) return std::nullopt;
@@ -1608,6 +1623,104 @@ struct FakeGame final : Game {
         return {};
     }
     void release_camera(std::string_view plugin) override { calls.push_back("camera release " + std::string(plugin)); }
+    std::vector<std::array<float, 16>> light_transforms; // every light made or moved, as it came
+    std::string world_light(std::string_view plugin, std::string_view name, std::optional<WorldLight> light) override {
+        if (!light) {
+            calls.push_back(std::format("light {} {} none", plugin, name));
+            return {};
+        }
+        light_transforms.push_back(light->transform);
+        calls.push_back(std::format("light {} {} at {:.1f} {:.1f} {:.1f} back {:.2f} {:.2f} {:.2f} lumens {:.0f} range {:.1f} beam {:.0f} core {:.0f} colour {:.2f} {:.2f} {:.2f}{}",
+                                    plugin, name, light->transform[12], light->transform[13], light->transform[14], light->transform[8], light->transform[9],
+                                    light->transform[10], light->lumens, light->range, light->beam, light->core, light->colour[0], light->colour[1],
+                                    light->colour[2], light->shadows ? " shadows" : ""));
+        return {};
+    }
+    std::string screen_shape(std::string_view plugin, std::optional<float> aspect) override {
+        calls.push_back(aspect ? std::format("shape {} {:.4f}", plugin, *aspect) : std::format("shape {} none", plugin));
+        return {};
+    }
+    std::optional<GraphicsMemory> graphics_memory() override { return GraphicsMemory{12ull << 30, 5ull << 30, 20ull << 30}; }
+    std::vector<ExportedVideo> videos;
+    std::map<std::string, std::string, std::less<>> video_folders;
+    std::map<std::string, std::vector<VideoMove>, std::less<>> video_moves_made;
+    std::vector<ExportedVideo> exported_videos() override { return videos; }
+    std::string video_folder(std::string_view plugin) override {
+        const auto found = video_folders.find(plugin);
+        return found == video_folders.end() ? std::string() : found->second;
+    }
+    std::string pick_video_folder(std::string_view plugin, std::string_view title) override {
+        calls.push_back(std::format("pick {} {}", plugin, title));
+        video_folders[std::string(plugin)] = "C:\\Users\\Someone\\Videos\\Clips\\";
+        return {};
+    }
+    void forget_video_folder(std::string_view plugin) override {
+        calls.push_back(std::format("forget {}", plugin));
+        video_folders.erase(std::string(plugin));
+    }
+    std::string open_video_folder(std::string_view plugin) override {
+        calls.push_back(std::format("open {}", plugin));
+        return {};
+    }
+    std::string move_video(std::string_view plugin, std::string_view name) override {
+        if (video_folder(plugin).empty()) return "the player has picked no folder for its videos";
+        calls.push_back(std::format("move {} {}", plugin, name));
+        video_moves_made[std::string(plugin)].push_back({std::string(name), std::string(name), {}});
+        return {};
+    }
+    std::vector<VideoMove> video_moves(std::string_view plugin) override {
+        const auto found = video_moves_made.find(plugin);
+        if (found == video_moves_made.end()) return {};
+        auto moves = std::move(found->second);
+        video_moves_made.erase(found);
+        return moves;
+    }
+    std::filesystem::path face_folder;
+    std::filesystem::path game_face_file(std::size_t face) override {
+        if (face_folder.empty() || face >= plugin_ui::game_faces.size()) return {};
+        return face_folder / (std::string(plugin_ui::game_faces[face]) + ".ttf");
+    }
+    std::map<std::string, std::array<int, 2>, std::less<>> image_sizes;
+    std::optional<std::array<int, 2>> game_image_size(std::string_view name) override {
+        const auto found = image_sizes.find(name);
+        if (found == image_sizes.end()) return std::nullopt;
+        return found->second;
+    }
+    std::optional<ReplayState> replay_now;
+    std::optional<ReplayState> replay_state() override { return replay_now; }
+    std::vector<ReplayKey> replay_keys() override {
+        if (!replay_now) return {};
+        return {{0, 1.5, 1, 65.0f, 0.25f}, {0, 3.0, 0, 70.0f, 1.0f}};
+    }
+    std::uint64_t replay_copy_keys(std::string_view plugin) override {
+        calls.push_back(std::format("replay copy {}", plugin));
+        return replay_now ? 7 : 0;
+    }
+    std::string replay_put_keys(std::string_view plugin, std::uint64_t copy, std::size_t& put, bool& unfinished) override {
+        calls.push_back(std::format("replay put {} {}", plugin, copy));
+        if (copy == 9) {
+            // A copy that went back in part: calling again with it finishes it.
+            put = 1;
+            unfinished = true;
+            return "1 of its 2 key(s) could not be written (1 went back; calling put_keys again with this copy finishes it)";
+        }
+        if (copy != 7) return "no such copy of this plugin's";
+        put = 2;
+        return {};
+    }
+    std::optional<ReplaySkater> replay_skater() override {
+        if (!replay_now) return std::nullopt;
+        return ReplaySkater{{1, 2, 3}, {1, 3, 3}, {1, 0.5f, 3}};
+    }
+    std::string camera_offset(std::string_view plugin, std::optional<CameraOffset> offset) override {
+        if (!offset) {
+            calls.push_back(std::format("camera offset {} none", plugin));
+            return {};
+        }
+        calls.push_back(std::format("camera offset {} turn {:.1f} {:.1f} {:.1f} move {:.2f} {:.2f} {:.2f} fov {:.0f} zoom {:.2f}", plugin, offset->turn[0],
+                                    offset->turn[1], offset->turn[2], offset->move[0], offset->move[1], offset->move[2], offset->fov, offset->zoom));
+        return {};
+    }
     std::string freeze(std::string_view plugin, bool on) override {
         calls.push_back(std::format("freeze {} {}", plugin, on ? "on" : "off"));
         return {};
@@ -2121,6 +2234,10 @@ void effects_require_resident_roots() {
     try { (void)parse_manifest(manifest(R"("world.physics.reuse")")); }
     catch (const std::exception&) { denied = true; }
     check(denied, "Body reuse does not come without the world physics permission");
+    denied = false;
+    try { (void)parse_manifest(manifest(R"("replay.write")")); }
+    catch (const std::exception&) { denied = true; }
+    check(denied, "Putting keyframes back does not come without the replay permission");
 }
 
 void expired_effects_return_their_quota() {
@@ -2531,6 +2648,14 @@ void plugin_approval_follows_the_plugins_own_files() {
     check(write_prompt.find("controller input while you play") != std::string::npos &&
           write_prompt.find("bind keys") == std::string::npos,
           "Write-only input permission does not claim controller-reading or bind access");
+    const auto replay_prompt = approval_prompt(permission_groups(parse_manifest(manifest(R"("replay")"))));
+    const auto restore_groups = permission_groups(parse_manifest(manifest(R"("replay", "replay.write")")));
+    const auto restore_prompt = approval_prompt(restore_groups);
+    check(replay_prompt.find("Read the replay editor") != std::string::npos && replay_prompt.find("restore") == std::string::npos,
+          "Reading the replay editor does not claim to change its keyframes");
+    check(restore_prompt.find("Read the replay editor and restore keyframes") != std::string::npos && restore_groups.size() == 1 &&
+              restore_groups.front().risk == Risk::amber,
+          "Putting camera keyframes back is asked for on the card, and not lightly");
     const auto none = permission_groups(parse_manifest(manifest()));
     check(none.size() == 1 && none.front().category == "BASIC" && none.front().risk == Risk::grey &&
               none.front().phrases.front().starts_with("No special permissions"),
@@ -2567,6 +2692,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         if (name == "events.physics.geometry") requested = R"("events.physics", "events.physics.geometry")";
         if (name == "world.physics.reuse") requested = R"("world.physics", "world.physics.reuse")";
         if (name == "effects.game") requested = R"("effects", "effects.game")";
+        if (name == "replay.write") requested = R"("replay", "replay.write")";
         const auto requested_prompt = approval_prompt(permission_groups(parse_manifest(manifest(requested))));
         check(requested_prompt.find("\n- ") != std::string::npos && requested_prompt.find("No special permissions") == std::string::npos,
               "A request for " + std::string(name) + " has a capability summary");
@@ -2587,7 +2713,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         for (const auto name : known_permissions()) all += (all.empty() ? "\"" : ", \"") + std::string(name) + "\"";
         const auto everything = permission_groups(parse_manifest(manifest(all)));
         const auto prompt = approval_prompt(everything);
-        check(prompt.size() < 3000, "Summaries for every capability stay concise enough for the question");
+        check(prompt.size() < 3100, "Summaries for every capability stay concise enough for the question");
         for (const auto& group : everything)
             check(approval_prompt(std::vector<PermissionGroup>{group}).find("\n- ") != std::string::npos,
                   "The question summarizes requested capabilities for " + group.category);
@@ -2610,7 +2736,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         maximal_manifest += ", " + domains + "}";
         const auto maximal_groups = permission_groups(parse_manifest(maximal_manifest));
         const auto maximal_prompt = approval_prompt(maximal_groups);
-        check(maximal_prompt.size() < 3000, "Maximum domain names do not expand the concise prompt");
+        check(maximal_prompt.size() < 3100, "Maximum domain names do not expand the concise prompt");
         const auto maximal_web = std::find_if(maximal_groups.begin(), maximal_groups.end(), [](const auto& group) { return group.category == "WEB"; });
         const auto first_host = std::string(62, 'a') + "0." + std::string(63, 'b') + "." + std::string(63, 'c') + "." + std::string(61, 'd');
         check(maximal_web != maximal_groups.end() &&
@@ -5722,6 +5848,13 @@ void plugins_compose_pictures_from_steps() {
         assert(w == 64 and h == 32, "a data folder picture's size")
         local nothing, reason = P.size("art/none.png")
         assert(nothing == nil and reason:find("PNG"), tostring(reason))
+        local pw, ph, px = P.pixels("art/paper.png")
+        assert(pw == 2 and ph == 1 and buffer.len(px) == 8 and buffer.readu8(px, 0) == 255 and buffer.readu8(px, 3) == 255 and
+            buffer.readu8(px, 7) == 0, "a picture's pixels, red, green, blue and alpha")
+        assert(P.pixels("data:shots/a.jpg") == 2, "a data folder picture's too")
+        local no_pixels, no_why = P.pixels("art/none.png")
+        assert(no_pixels == nil and no_why:find("PNG"), tostring(no_why))
+        assert(not pcall(P.pixels, "notes.txt") and not pcall(P.pixels, "data:../other/a.png"), "pixels of a picture of its own")
         assert(not pcall(P.size, "notes.txt") and not pcall(P.size, "data:../other/a.png"), "a picture of its own")
 
         reskate.console.command("paint", "x", function(args)
@@ -7463,16 +7596,17 @@ void plugins_run_a_screen_shader() {
 }
 
 // reskate.world.shader: the plugin's file checked as a screen shader's is, its values and heights, its data as a buffer
-// of float4s, its anchor and its cost; refused without "world.shader" ("screen.shader" is not enough).
+// of float4s, its pictures by slot, its anchor and its cost; refused without "world.shader" ("screen.shader" is not enough).
 void plugins_run_a_world_shader() {
     TestEnvironment environment;
     auto& game = environment.fake;
     Host host(environment, Side::client);
     const std::map<std::string, std::string> files{
-        {manifest_file, manifest(R"("world.shader")")},
+        {manifest_file, manifest(R"("world.shader", "files")")},
         {"shaders/tint.hlsl", "float4 main(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return reskate_picture.Sample(reskate_point, uv); }"},
         {"shaders/tint.dxil", shader_container("DXIL", 0x00000060)},
         {"shaders/vertex.dxil", shader_container("DXIL", 0x00010060)},
+        {"images/hood.png", std::string("\x89PNG\r\n\x1a\n", 8) + std::string(40, 'x')},
         {"plugin/main.lua", R"(
         local values = {}
         for i = 1, 48 do values[i] = i / 2 end
@@ -7490,10 +7624,30 @@ void plugins_run_a_world_shader() {
         assert(not pcall(reskate.world.shader_data, buffer.create(65536 + 16)), "at most 64 KB")
         assert(not pcall(reskate.world.shader_data, "not a buffer"), "a buffer")
         assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {heights = "yes"}), "heights is true or false")
+        assert(reskate.world.shader("shaders/tint.dxil", {mips = true}))
+        assert(reskate.world.shader("shaders/tint.dxil", {mips = true, shown = true}))
+        assert(reskate.world.shader("shaders/tint.dxil", {mips = true, shown = true, export_frame = true}))
+        assert(not pcall(reskate.world.shader, "shaders/tint.dxil", {export_frame = true}), "export_frame needs shown")
+        assert(not pcall(reskate.world.shader, "shaders/tint.dxil", {shown = true, export_frame = 1}), "export_frame is true or false")
+        assert(reskate.world.shader("shaders/tint.dxil", {mips = true, shown = true, export_frame = true, depth = false}))
+        assert(not pcall(reskate.world.shader, "shaders/tint.dxil", {depth = "no"}), "depth is true or false")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {shown = "yes"}), "shown is true or false")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {mips = 1}), "mips is true or false")
         assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {body = true}), "the body needs skater.read")
         assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {values = {"a"}}), "values are numbers")
         assert(not pcall(reskate.world.shader, "shaders/vertex.dxil"), "a pixel shader")
         assert(not pcall(reskate.world.shader_anchor, "here"), "an anchor is a position")
+        assert(reskate.world.shader_image(0, "images/hood.png"))
+        assert(reskate.world.shader_image(3, nil))
+        assert(not pcall(reskate.world.shader_image, 4, "images/hood.png"), "pictures 0 to 3")
+        assert(not pcall(reskate.world.shader_image, -1, nil), "pictures 0 to 3")
+        assert(not pcall(reskate.world.shader_image, 1, "images/missing.png"), "a file in the package")
+        assert(not pcall(reskate.world.shader_image, 1, "../outside.png"), "inside the package")
+        assert(reskate.files.write("overlays/hood.png", "PNG bytes"))
+        assert(reskate.world.shader_image(2, "data:overlays/hood.png"), "a picture of the data folder")
+        local none, none_why = reskate.world.shader_image(2, "data:overlays/missing.png")
+        assert(not none and none_why:find("cannot be read"), tostring(none_why))
+        assert(not pcall(reskate.world.shader_image, 2, "data:../outside.png"), "inside the data folder")
         assert(reskate.world.shader(nil))
         reskate.log("snowed")
     )"}};
@@ -7505,18 +7659,29 @@ void plugins_run_a_world_shader() {
           "HLSL reaches the game with its values and the heights asked for\n" + environment.all());
     check(game.called(std::format("world world shaders/tint.dxil 2 {} false 0.00 0.00", files.at("shaders/tint.dxil").size())),
           "DXIL reaches the game as DXIL, with no heights unless asked\n" + environment.all());
+    check(game.called(std::format("world world shaders/tint.dxil 2 {} false 0.00 0.00 mips", files.at("shaders/tint.dxil").size())),
+          "The picture's mips are asked for when the plugin wants them\n" + environment.all());
+    check(game.called(std::format("world world shaders/tint.dxil 2 {} false 0.00 0.00 mips shown", files.at("shaders/tint.dxil").size())),
+          "and the picture as shown\n" + environment.all());
+    check(game.called(std::format("world world shaders/tint.dxil 2 {} false 0.00 0.00 mips shown frame", files.at("shaders/tint.dxil").size())),
+          "export_frame reaches the game");
+    check(game.called(std::format("world world shaders/tint.dxil 2 {} false 0.00 0.00 mips shown frame nodepth", files.at("shaders/tint.dxil").size())),
+          "and depth = false");
     check(game.called("world data world 32 1.50") && game.called("world data world none"), "Its data as float4s, and none");
     check(game.called("world anchor world 1.0 2.0 3.0") && game.called("world anchor world none"), "Its anchor, and none");
+    check(game.called(std::format("world image world 0 images/hood.png {}", files.at("images/hood.png").size())) && game.called("world image world 3 none"),
+          "Its pictures by slot, and none" + environment.all());
+    check(!game.called("world image world 4") && !game.called("world image world 1"), "Pictures not right never reach the game");
     check(game.called("world world none"), "nil ends it");
     check(!game.called("world data world 20") && !game.called("shaders/vertex.dxil"), "Data and files that are not right never reach the game");
     host.apply({package("sneaky", {{manifest_file, manifest(R"("screen.shader")")}, {"shaders/tint.hlsl", files.at("shaders/tint.hlsl")}, {"plugin/main.lua", R"(
         reskate.log("world " .. tostring(pcall(reskate.world.shader, "shaders/tint.hlsl")) .. " " .. tostring(pcall(reskate.world.shader_data, nil)) .. " " ..
             tostring(pcall(reskate.world.shader_anchor, nil)) .. " " .. tostring(pcall(reskate.world.shader_cost)) .. " " ..
-            tostring(pcall(reskate.world.shader_clock)))
+            tostring(pcall(reskate.world.shader_clock)) .. " " .. tostring(pcall(reskate.world.shader_image, 0, nil)))
     )"}})});
     ticks(host, environment, 1);
-    check(environment.logged("[sneaky] world false false false false false"), "world.shader is needed\n" + environment.all());
-    check(!game.called("world sneaky") && !game.called("world data sneaky") && !game.called("world anchor sneaky"),
+    check(environment.logged("[sneaky] world false false false false false false"), "world.shader is needed\n" + environment.all());
+    check(!game.called("world sneaky") && !game.called("world data sneaky") && !game.called("world anchor sneaky") && !game.called("world image sneaky"),
           "Nothing of a plugin without it reaches the game");
     check(!game.called("world body world"), "The body is not asked for by a plugin without skater.read");
     // With "skater.read" too, the body coordinates are asked for.
@@ -7623,6 +7788,352 @@ void plugins_reach_cruise_and_read_the_mouse() {
 // What the Filmer's port needs besides: something carried (seen by the others only), a pose only you
 // see, a step in the camera height cycle and its event, the nametags held off, the board hidden from
 // everyone, and a camcorder in the hand wear slot.
+// reskate.camera.offset: the picture's camera turned, moved and zoomed (degrees, metres), its field of view of the plugin's
+// own; numbers out of range refused before they reach the game; nil ends it; refused without "camera".
+void plugins_offset_the_camera() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    host.apply({package("handheld", {{manifest_file, manifest(R"("camera")")}, {"plugin/main.lua", R"(
+        assert(reskate.camera.offset({turn = vector.create(1.5, -2, 0.25), move = vector.create(0.1, 0, -0.05), fov = 75, zoom = 1.1}))
+        assert(reskate.camera.offset({zoom = 0.9}))
+        assert(reskate.camera.offset(nil))
+        assert(not pcall(reskate.camera.offset, {turn = vector.create(200, 0, 0)}), "turns are -180 to 180")
+        assert(not pcall(reskate.camera.offset, {move = vector.create(0, 0, 60)}), "moves are -50 to 50")
+        assert(not pcall(reskate.camera.offset, {turn = 5}), "a turn is a vector")
+        assert(not pcall(reskate.camera.offset, {fov = 5}), "fov is 10 to 170")
+        assert(not pcall(reskate.camera.offset, {zoom = 0}), "zoom is 0.1 to 10")
+        reskate.log("offset")
+    )"}}), package("nosy", {{manifest_file, manifest()}, {"plugin/main.lua", R"(
+        reskate.log("offset " .. tostring(pcall(reskate.camera.offset, {zoom = 2})))
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[handheld] offset"), "camera.offset's calls work\n" + environment.all());
+    check(game.called("camera offset handheld turn 1.5 -2.0 0.2 move 0.10 0.00 -0.05 fov 75 zoom 1.10") &&
+              game.called("camera offset handheld turn 0.0 0.0 0.0 move 0.00 0.00 0.00 fov 0 zoom 0.90") && game.called("camera offset handheld none"),
+          "The offset reaches the game as given, and nil ends it\n" + environment.all());
+    check(!game.called("camera offset handheld turn 200") && !game.called("fov 5 "), "Numbers out of range never reach the game");
+    check(environment.logged("[nosy] offset false") && !game.called("camera offset nosy"), "camera.offset needs the camera permission");
+}
+
+// reskate.replay: the replay editor's time, timeline and chunks, its camera keys (read, copied by number and put back), and
+// the replay's skater; nil and empty outside the editor; refused without "replay"; put_keys refused without "replay.write"
+// as well, and a copy that went back in part says so, and that calling again finishes it.
+void plugins_read_the_replay_editor() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Game::ReplayState state;
+    state.time = 12.5, state.playhead = 10, state.from = 2, state.to = 40;
+    state.timeline = true, state.start = 5, state.length = 20, state.at = 0.25f, state.trim_from = 0.25f, state.trim_to = 0.75f;
+    state.shown_from = 0.25f, state.shown_to = 0.75f;
+    state.chunks = {{2, 30, 0, 0.5f}, {31, 40, 0.5f, 1}};
+    state.exporting = true, state.frame = 30, state.fps = 60;
+    game.replay_now = state;
+    Host host(environment, Side::client);
+    host.apply({package("cam", {{manifest_file, manifest(R"("replay", "replay.write")")}, {"plugin/main.lua", R"(
+        local s = reskate.replay.state()
+        assert(s and s.time == 12.5 and s.playhead == 10 and s.from == 2 and s.to == 40, "its times")
+        assert(s.exporting and s.frame == 30 and s.fps == 60 and not s.ui_hidden and not s.keys_playing, "the export")
+        assert(s.timeline and s.timeline.start == 5 and s.timeline.length == 20 and s.timeline.at == 0.25, "the timeline")
+        assert(s.timeline.trim_from == 0.25 and s.timeline.trim_to == 0.75 and s.timeline.shown_from == 0.25, "the trim")
+        assert(#s.chunks == 2 and s.chunks[1].clock_to == 30 and s.chunks[2].from == 0.5, "the chunks")
+        local keys = reskate.replay.keys()
+        assert(#keys == 2 and keys[1].camera == "free" and keys[2].camera == "orbit" and keys[1].speed == 0.25 and keys[2].fov == 70, "the keys")
+        local copy = reskate.replay.copy_keys()
+        assert(copy == 7, "a copy's number")
+        assert(reskate.replay.put_keys(copy) == 2, "put back")
+        local none, why = reskate.replay.put_keys(8)
+        assert(none == nil and why, "another's copy is not put back")
+        assert(select("#", reskate.replay.put_keys(8)) == 2, "a refusal is nil and why")
+        local part, said, unfinished = reskate.replay.put_keys(9)
+        assert(part == nil and string.find(said, "calling put_keys again", 1, true) and unfinished == true, "a copy that went back in part")
+        assert(not pcall(reskate.replay.put_keys, 0), "a copy's number is 1 on")
+        assert(not pcall(reskate.replay.put_keys, 1.5), "and whole")
+        local skater = reskate.replay.skater()
+        assert(skater and skater.body.y == 2 and skater.board.y == 0.5, "the skater")
+        reskate.log("replayed")
+    )"}}), package("reader", {{manifest_file, manifest(R"("replay")")}, {"plugin/main.lua", R"(
+        assert(reskate.replay.copy_keys() == 7, "a copy needs only replay")
+        reskate.log("put " .. tostring(pcall(reskate.replay.put_keys, 7)))
+    )"}}), package("nosy", {{manifest_file, manifest()}, {"plugin/main.lua", R"(
+        reskate.log("replay " .. tostring(pcall(reskate.replay.state)) .. " " .. tostring(pcall(reskate.replay.keys)) .. " " ..
+            tostring(pcall(reskate.replay.copy_keys)) .. " " .. tostring(pcall(reskate.replay.put_keys, 7)) .. " " .. tostring(pcall(reskate.replay.skater)))
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[cam] replayed"), "reskate.replay reads the editor\n" + environment.all());
+    check(game.called("replay copy cam") && game.called("replay put cam 7") && game.called("replay put cam 8"), "Copies are the plugin's own");
+    check(environment.logged("[nosy] replay false false false false false") && !game.called("replay copy nosy") && !game.called("replay put nosy"),
+          "reskate.replay needs the replay permission\n" + environment.all());
+    check(environment.logged("[reader] put false") && game.called("replay copy reader") && !game.called("replay put reader"),
+          "Putting keys back needs replay.write: replay alone reads and copies\n" + environment.all());
+    check(game.called("replay put cam 9"), "The call with a copy that went back in part reached the game");
+    // Outside the editor: nil and empty.
+    game.replay_now.reset();
+    host.apply({package("later", {{manifest_file, manifest(R"("replay")")}, {"plugin/main.lua", R"(
+        assert(reskate.replay.state() == nil and #reskate.replay.keys() == 0 and reskate.replay.skater() == nil)
+        local copy, why = reskate.replay.copy_keys()
+        assert(copy == nil and why)
+        reskate.log("outside")
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[later] outside"), "Outside the replay editor there is nothing to read\n" + environment.all());
+}
+
+// reskate.world.light: a spot light of the plugin's own, shining from its position along its direction (the transform's
+// back is the other way), its brightness, reach, beam and colour as given or as they come; numbers out of range refused;
+// nil takes it away; refused without "world.lights".
+void plugins_make_lights() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    host.apply({package("lamp", {{manifest_file, manifest(R"("world.lights")")}, {"plugin/main.lua", R"(
+        assert(reskate.world.light("camera", {position = vector.create(1, 2, 3), direction = vector.create(0, 0, 2), lumens = 24000, range = 15,
+            beam = 60, core = 20, colour = vector.create(1, 0.9, 0.75), shadows = false}))
+        assert(reskate.world.light("lamp", {position = vector.create(0, 5, 0), direction = vector.create(0, -1, 0)}))
+        assert(reskate.world.light("camera", nil))
+        -- Along z, with an up along it too or of no length: a light all the same (any roll).
+        assert(reskate.world.light("along z", {position = vector.create(0, 1, 0), direction = vector.create(0, 0, 1), up = vector.create(0, 0, 1)}))
+        assert(reskate.world.light("against z", {position = vector.create(0, 1, 0), direction = vector.create(0, 0, -3), up = vector.create(0, 0, 0)}))
+        assert(not pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0)}), "a direction")
+        assert(not pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0), direction = vector.create(0, 0, 0)}), "of some length")
+        assert(not pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0), beam = 200}), "beam 1 to 179")
+        assert(not pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0), beam = 30, core = 40}), "core within the beam")
+        assert(not pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0), colour = vector.create(-1, 0, 0)}), "colour 0 to 10")
+        assert(not pcall(reskate.world.light, "", nil), "a name")
+        reskate.log("lit")
+    )"}}), package("nosy", {{manifest_file, manifest(R"("world.sets")")}, {"plugin/main.lua", R"(
+        reskate.log("light " .. tostring(pcall(reskate.world.light, "a", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0)})))
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[lamp] lit"), "world.light's calls work\n" + environment.all());
+    check(game.called("light lamp camera at 1.0 2.0 3.0 back 0.00 0.00 -1.00 lumens 24000 range 15.0 beam 60 core 20 colour 1.00 0.90 0.75") &&
+              !game.called("colour 1.00 0.90 0.75 shadows"),
+          "A light as given: shining along its direction, its numbers, no shadows\n" + environment.all());
+    check(game.called("light lamp lamp at 0.0 5.0 0.0 back 0.00 1.00 0.00 lumens 12000 range 10.0 beam 70 core 35 colour 1.00 1.00 1.00 shadows"),
+          "and as it comes: straight down, white, with shadows\n" + environment.all());
+    check(game.called("light lamp camera none"), "nil takes it away");
+    check(game.called("light lamp along z at 0.0 1.0 0.0 back 0.00 0.00 -1.00") && game.called("light lamp against z at 0.0 1.0 0.0 back 0.00 0.00 1.00"),
+          "A light along z, its up along it or of no length, shines along its direction\n" + environment.all());
+    check(game.light_transforms.size() == 4, "Four lights reached the game");
+    for (const auto& t : game.light_transforms) {
+        // Rows right, up and back: finite, each of length 1 and square to the others.
+        bool square = std::all_of(t.begin(), t.end(), [](float v) { return std::isfinite(v); });
+        for (std::size_t a = 0; a < 3; ++a)
+            for (std::size_t b = 0; b < 3; ++b) {
+                const float dot = t[a * 4] * t[b * 4] + t[a * 4 + 1] * t[b * 4 + 1] + t[a * 4 + 2] * t[b * 4 + 2];
+                square = square && std::abs(dot - (a == b ? 1.0f : 0.0f)) < 1e-4f;
+            }
+        check(square, std::format("A light's transform is finite and its rows square ({} {} {} / {} {} {} / {} {} {})", t[0], t[1], t[2], t[4], t[5], t[6],
+                                  t[8], t[9], t[10]));
+    }
+    check(environment.logged("[nosy] light false") && !game.called("light nosy"), "world.light needs world.lights");
+}
+
+// reskate.screen.shape: the picture's shape as width over height, nil to give it back; out of range refused; refused
+// without "screen.shape". reskate.screen.memory: the card's budget, use and the PC's commit room, in MB (settings.read).
+void plugins_shape_the_picture() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    host.apply({package("camcorder", {{manifest_file, manifest(R"("screen.shape", "settings.read")")}, {"plugin/main.lua", R"(
+        assert(reskate.screen.shape(4 / 3))
+        assert(reskate.screen.shape(nil))
+        assert(not pcall(reskate.screen.shape, 5), "4 at most")
+        assert(not pcall(reskate.screen.shape, 0.1), "0.25 at least")
+        local m = reskate.screen.memory()
+        assert(m and m.budget == 12288 and m.used == 5120 and m.commit_free == 20480, "its memory in MB")
+        reskate.log("shaped")
+    )"}}), package("nosy", {{manifest_file, manifest()}, {"plugin/main.lua", R"(
+        reskate.log("shape " .. tostring(pcall(reskate.screen.shape, 1.5)) .. " " .. tostring(pcall(reskate.screen.memory)))
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[camcorder] shaped"), "screen.shape and screen.memory work\n" + environment.all());
+    check(game.called("shape camcorder 1.3333") && game.called("shape camcorder none") && !game.called("shape camcorder 5"),
+          "The shape reaches the game, and nil gives it back");
+    check(environment.logged("[nosy] shape false false") && !game.called("shape nosy"), "screen.shape needs its permission, screen.memory settings.read");
+}
+
+void plugins_move_exported_videos() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    game.videos = {{"replay 2.mp4", 1000, 2.0e9, false}, {"replay 1.mp4", 2000, 1.9e9, true}};
+    game.video_folders["rooted"] = "E:\\";
+    Host host(environment, Side::client);
+    host.apply({package("editor", {{manifest_file, manifest(R"("videos")")}, {"plugin/main.lua", R"(
+        local list = reskate.videos.list()
+        assert(#list == 2 and list[1].name == "replay 2.mp4" and not list[1].ready and list[2].ready and list[2].bytes == 2000 and
+            list[1].written == 2e9, "the game's videos, newest first")
+        assert(reskate.videos.folder() == nil, "no folder until the player picks one")
+        local ok, why = reskate.videos.move("replay 1.mp4")
+        assert(not ok and why:find("picked"), tostring(why))
+        assert(reskate.videos.pick_folder("Where your videos go"))
+        assert(reskate.videos.folder() == "Clips", "the folder picked, by its name alone: " .. tostring(reskate.videos.folder()))
+        assert(reskate.videos.move("replay 1.mp4"))
+        local moves = reskate.videos.moved()
+        assert(#moves == 1 and moves[1].name == "replay 1.mp4" and moves[1].to == "replay 1.mp4" and moves[1].why == nil, "how it ended")
+        assert(#reskate.videos.moved() == 0, "said once")
+        assert(not pcall(reskate.videos.move, string.rep("x", 300)), "a name is a file's")
+        assert(reskate.videos.open_folder())
+        reskate.videos.forget_folder()
+        assert(reskate.videos.folder() == nil, "forgotten")
+        reskate.log("moved")
+    )"}}), package("rooted", {{manifest_file, manifest(R"("videos")")}, {"plugin/main.lua", R"(
+        reskate.log("folder " .. tostring(reskate.videos.folder()))
+    )"}}), package("nosy", {{manifest_file, manifest()}, {"plugin/main.lua", R"(
+        reskate.log("videos " .. tostring(pcall(reskate.videos.list)) .. " " .. tostring(pcall(reskate.videos.pick_folder)))
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[editor] moved"), "reskate.videos lists, moves into the picked folder and says how it went\n" + environment.all());
+    check(environment.logged("[rooted] folder E:"), "A drive's root is told as its drive\n" + environment.all());
+    check(environment.all().find("Someone") == std::string::npos, "No plugin is told the folder's path");
+    check(game.called("pick editor Where your videos go") && game.called("move editor replay 1.mp4") && game.called("open editor") &&
+              game.called("forget editor"),
+          "Each reaches the game");
+    check(environment.logged("[nosy] videos false false") && !game.called("pick nosy"), "reskate.videos needs its permission");
+}
+
+// The windows reskate.videos opens over the game, paced (Extension/Rendering/export_videos.h WindowPace): File Explorer
+// once every 5 seconds, and the folder picker one at a time and not again until 5 seconds after it closed, however long
+// it was open.
+void a_plugins_windows_are_paced() {
+    namespace export_videos = dingosdk::export_videos;
+    export_videos::WindowPace pace;
+    check(pace.explorer(1000).empty(), "File Explorer opens");
+    check(pace.explorer(5999) == "File Explorer opens once every 5 seconds", "and not again within 5 seconds");
+    check(pace.explorer(6000).empty() && !pace.explorer(6000).empty(), "but 5 seconds on, once");
+    check(pace.picker(1000).empty(), "The folder picker opens");
+    check(pace.picker(2000) == "a folder picker is open already" && !pace.picker(90000).empty(), "and not again while it is open");
+    pace.closed(90000);
+    check(pace.picker(94999) == "the folder picker opens again 5 seconds after it closed", "nor within 5 seconds of its closing, open a minute and more");
+    check(pace.picker(95000).empty(), "then it opens again");
+    check(!pace.picker(95001).empty(), "one at a time");
+}
+
+// screen.shape is put only on the game full screen (Extension/Rendering/picture_shape.h not_borderless): its window with no
+// title bar and no sizing border, never on a window with either.
+void the_picture_is_shaped_only_full_screen() {
+    namespace picture_shape = dingosdk::picture_shape;
+    // WS_POPUP | WS_VISIBLE; WS_CAPTION, WS_BORDER (a thin line, half of WS_CAPTION), WS_THICKFRAME; WS_OVERLAPPEDWINDOW | WS_VISIBLE.
+    constexpr std::uint32_t popup = 0x90000000u, caption = 0x00c00000u, border = 0x00800000u, sizing = 0x00040000u, windowed = 0x10cf0000u;
+    check(picture_shape::not_borderless(popup).empty(), "The game full screen is shaped");
+    check(picture_shape::not_borderless(popup | border).empty(), "as is a window with a thin border alone");
+    check(picture_shape::not_borderless(windowed) == "it needs the game full screen, and it is in a window", "A window is not");
+    check(!picture_shape::not_borderless(popup | caption).empty() && !picture_shape::not_borderless(popup | sizing).empty(),
+          "nor one with a title bar, or a sizing border");
+}
+
+// reskate.picture.pixels: a package's picture is read and decoded once while its file stays the same, and read again
+// once it changes; a "data:" one at each call; and at most 4 pictures are read a second (nil and why past that).
+void picture_pixels_are_kept_and_paced() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    game.files["reader/shots/a.jpg"] = "a photo";
+    Host host(environment, Side::client);
+    host.apply({package("reader", {{manifest_file, manifest(R"("files", "console")")}, {"art/a.png", "a"}, {"art/b.png", "b"}, {"art/c.png", "c"},
+                                   {"plugin/main.lua", R"(
+        local P = reskate.picture
+        for i = 1, 30 do
+            local w, h, px = P.pixels("art/a.png")
+            assert(w == 2 and h == 1 and buffer.len(px) == 8 and buffer.readu8(px, 0) == 255, "the same pixels each time")
+        end
+        assert(P.pixels("art/b.png") == 2 and P.pixels("data:shots/a.jpg") == 2 and P.pixels("art/c.png") == 2, "four read")
+        local none, why = P.pixels("data:shots/a.jpg")
+        assert(none == nil and why == "more than 4 pictures read in a second", tostring(why))
+        assert(P.pixels("art/a.png") == 2 and P.pixels("art/b.png") == 2, "kept ones are no reads")
+        reskate.console.command("read", "x", function(args)
+            local w, h = P.pixels(args[1])
+            reskate.log("read " .. args[1] .. " " .. (if w then "width " .. tostring(w) else tostring(h)))
+        end)
+        reskate.log("kept")
+    )"}})});
+    running(host, "reader", environment);
+    check(environment.logged("[reader] kept"), "picture.pixels keeps a package's pictures and reads 4 a second\n" + environment.all());
+    const auto reads = [&](std::string_view name) { return std::ranges::count(game.pixel_reads, std::format("reader {}", name)); };
+    check(game.pixel_reads.size() == 4 && reads("art/a.png") == 1 && reads("art/b.png") == 1 && reads("data:shots/a.jpg") == 1,
+          std::format("Each picture read once, the fifth refused ({} reads)", game.pixel_reads.size()));
+    // A second on: a changed file is read again, an unchanged one is not.
+    environment.now += 1000;
+    {
+        std::ofstream changed(scratch / "mods" / "reader" / "art" / "a.png", std::ios::binary | std::ios::trunc);
+        changed << "a, changed";
+    }
+    host.run_console("read art/a.png");
+    host.run_console("read art/c.png");
+    ticks(host, environment, 1);
+    check(environment.logged("[reader] read art/a.png width 2") && environment.logged("[reader] read art/c.png width 2") && reads("art/a.png") == 2 &&
+              reads("art/c.png") == 1,
+          "A changed picture is read again, an unchanged one is not\n" + environment.all());
+}
+
+// A world shader's new pictures, capped (Extension/UI/Overlay/screen_shader_file.h WorldImageStarts): 4 start in a second
+// at most, and 4 are decoded at once at most; a decoded one makes room.
+void world_shader_pictures_are_capped() {
+    namespace screen_shader = dingosdk::screen_shader;
+    screen_shader::WorldImageStarts starts;
+    for (int i = 0; i < 4; ++i) check(starts.start(1000 + i).empty(), "Four new pictures start");
+    check(starts.start(1100) == "4 pictures are being decoded already", "a fifth waits while four are being decoded");
+    starts.decoded();
+    check(starts.start(1200) == "more than 4 new pictures in a second", "and while four started in the second");
+    check(starts.start(2000).empty(), "a second on, it starts");
+    check(starts.start(2100) == "4 pictures are being decoded already", "four being decoded again");
+    for (int i = 0; i < 4; ++i) starts.decoded();
+    check(starts.start(2200).empty() && starts.start(2300).empty() && starts.start(2400).empty(), "decoded, they make room");
+    check(starts.start(2500) == "more than 4 new pictures in a second", "four in this second already");
+}
+
+void plugins_draw_the_games_faces_and_prompts() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    const auto folder = std::filesystem::temp_directory_path() / "reskate-plugin-tests-faces";
+    std::error_code error;
+    std::filesystem::remove_all(folder, error);
+    std::filesystem::create_directories(folder);
+    std::ofstream(folder / "game_label.ttf") << "a face"; // the value face not read from the game yet
+    game.face_folder = folder;
+    game.image_sizes["xbox_a"] = {72, 72};
+    plugin_ui::detail::FontMetrics body;
+    body.size = 20;
+    body.advance.fill(10);
+    body.box.fill({1, 4, 9, 16});
+    plugin_ui::set_font(0, body);
+    plugin_ui::set_font(1, body);
+    plugin_ui::set_display(1920, 1080);
+    Host host(environment, Side::client);
+    host.apply({package("panel", {{manifest_file, manifest(R"("overlay")")}, {"plugin/main.lua", R"(
+        reskate.on("draw", function(d)
+            d:text(vector.create(10, 10, 0), "LENS", {font = "game_label", size = 26})
+            d:text(vector.create(10, 40, 0), "1.00x", {font = "game_value", size = 26})
+            local w, h = d:game_image_size("xbox_a")
+            assert(w == 72 and h == 72, "a picture's size as it is kept")
+            assert(d:game_image_size("ps_cross") == nil, "nil while it is not read")
+            assert(not pcall(d.game_image_size, d, "xbox_z"), "only the game's pictures")
+            d:game_image("key", vector.create(0, 0, 0), vector.create(120, 40, 0), {fit = "panel", edge = 20})
+            d:game_image("replay_camera", vector.create(0, 0, 0), vector.create(40, 40, 0))
+            reskate.log("drew")
+        end)
+    )"}})});
+    ticks(host, environment, 3);
+    check(environment.logged("[panel] drew"), "A plugin draws in the game's faces and its prompts\n" + environment.all());
+    using Kind = plugin_ui::Shape::Kind;
+    check(environment.layers.size() == 1, "It has a layer\n" + environment.all());
+    {
+        const auto& layer = environment.layers[0];
+        check(layer.fonts && layer.fonts->size() == 3 && (*layer.fonts)[0].ends_with("game_label.ttf") && (*layer.fonts)[2].ends_with("game_title.ttf"),
+              "The layer names the files the game's faces are kept in");
+        check(layer.shapes.size() == 4 && layer.shapes[0].style.font == plugin_ui::own_fonts, "A text in one of the game's faces is drawn in it");
+        check(layer.shapes[1].style.font == 1, "One not read from the game yet is drawn in body");
+        check(layer.shapes[2].kind == Kind::game_image && layer.shapes[2].text == "key" && layer.shapes[2].fit == 2 &&
+                  layer.shapes[3].text == "replay_camera",
+              "The prompts and icons are game pictures");
+    }
+    std::ofstream(folder / "game_value.ttf") << "a face";
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    ticks(host, environment, 2);
+    check(environment.layers.size() == 1 && environment.layers[0].shapes.size() == 4 && environment.layers[0].shapes[1].style.font == plugin_ui::own_fonts + 1,
+          "and drawn in its face once it is there\n" + environment.all());
+    std::filesystem::remove_all(folder, error);
+}
+
 void plugins_carry_and_take_a_step_in_the_camera_cycle() {
     TestEnvironment environment;
     auto& game = environment.fake;
@@ -10458,6 +10969,16 @@ int main() {
         run(plugins_prepare_only_their_own_package_models);
         run(plugins_seek_only_their_own_animations);
         run(plugins_carry_and_take_a_step_in_the_camera_cycle);
+        run(plugins_offset_the_camera);
+        run(plugins_read_the_replay_editor);
+        run(plugins_make_lights);
+        run(plugins_shape_the_picture);
+        run(plugins_move_exported_videos);
+        run(a_plugins_windows_are_paced);
+        run(world_shader_pictures_are_capped);
+        run(picture_pixels_are_kept_and_paced);
+        run(the_picture_is_shaped_only_full_screen);
+        run(plugins_draw_the_games_faces_and_prompts);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);
