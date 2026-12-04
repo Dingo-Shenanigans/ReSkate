@@ -463,6 +463,11 @@ void page_game(Launcher& launcher, Ui& ui, bool& open) {
     begin_group("PLAY");
     row_switch("Offline mode", "Play without Steam; multiplayer is hidden.", settings.offline,
                "Play without Steam as Unknown Player; multiplayer is hidden. Used automatically whenever Steam isn't running.");
+    const bool was_dx11 = settings.run_dx11;
+    row_switch("Run in DX11", "Experimental. Requests DirectX 11 on the next launch.",
+               settings.run_dx11, "Using DirectX 11 can help some lower-end systems when the game supports it. "
+               "ReSkate's DX12 rendering effects may be unavailable if the game switches to DX11.");
+    if (settings.run_dx11 != was_dx11) launcher.save();
     {
         const auto* chosen = settings.start_map.empty() ? nullptr
             : launcher_start_maps::find_start_map(start_map_list(launcher.session(), ui), settings.start_map);

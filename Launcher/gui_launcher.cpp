@@ -54,6 +54,7 @@ Settings load_settings(const fs::path& path) {
         settings.gpu_diagnostics = json.value("gpu_diagnostics", settings.gpu_diagnostics);
         settings.discord_status = json.value("discord_status", settings.discord_status);
         settings.offline = json.value("offline", settings.offline);
+        settings.run_dx11 = json.value("run_dx11", settings.run_dx11);
         settings.start_map = json.value("start_map", std::string());
         if (const int pool = json.value("map_mesh_pool_mb", 0);
             std::ranges::find(map_mesh_pools, pool) != map_mesh_pools.end())
@@ -115,6 +116,7 @@ void save_settings(const fs::path& path, const Settings& settings) {
     json["gpu_diagnostics"] = settings.gpu_diagnostics;
     json["discord_status"] = settings.discord_status;
     json["offline"] = settings.offline;
+    json["run_dx11"] = settings.run_dx11;
     json["start_map"] = settings.start_map;
     json["map_mesh_pool_mb"] = settings.map_mesh_pool_mb;
     json["menu_key"] = settings.menu_key;
@@ -166,6 +168,7 @@ launcher::LaunchOptions launch_options(const Settings& settings) {
             LocalFree(split);
         }
     }
+    if (settings.run_dx11) launcher::request_dx11(arguments);
     return launcher::parse_launch_options(arguments);
 }
 

@@ -177,6 +177,13 @@ std::wstring take_map_option(std::vector<std::wstring>& arguments) {
     return map;
 }
 
+void request_dx11(std::vector<std::wstring>& arguments) {
+    std::erase_if(arguments, [](const std::wstring& argument) {
+        return _wcsicmp(argument.c_str(), L"-dx11") == 0 || _wcsicmp(argument.c_str(), L"-dx12") == 0;
+    });
+    arguments.emplace_back(L"-dx11");
+}
+
 LaunchOptions parse_launch_options(const std::vector<std::wstring>& arguments) {
     LaunchOptions options;
     bool log_level_explicit = false;

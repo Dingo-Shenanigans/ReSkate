@@ -62,6 +62,8 @@ struct LaunchOptions {
 // Arguments exclude argv[0]. Saved game display settings apply by default.
 // --windowed or an explicit width/height requests the windowed override.
 LaunchOptions parse_launch_options(const std::vector<std::wstring>& arguments);
+// Adds the launcher's DX11 preference once, overriding an explicit DX12 argument.
+void request_dx11(std::vector<std::wstring>& arguments);
 // Takes "-map <name>" (--map, -map=<name>) out of `arguments` and returns the name it gave,
 // checked as parse_launch_options checks it; empty when there is none. For a launch whose
 // other options come from somewhere else (the launcher's saved settings).

@@ -211,6 +211,7 @@ struct Settings {
     bool gpu_diagnostics{};
     bool discord_status{true};
     bool offline{};
+    bool run_dx11{};
     // The map the game starts in, by its level asset (start_maps.h); empty: San Vansterdam.
     std::string start_map;
     // The mesh streaming pool for custom maps, in MB (map_mesh_pools); 0: the runtime sizes it
