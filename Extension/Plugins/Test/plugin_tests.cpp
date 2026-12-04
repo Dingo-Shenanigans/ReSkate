@@ -1647,7 +1647,7 @@ struct FakeGame final : Game {
     }
     std::string pick_video_folder(std::string_view plugin, std::string_view title) override {
         calls.push_back(std::format("pick {} {}", plugin, title));
-        video_folders[std::string(plugin)] = "D:\\Clips";
+        video_folders[std::string(plugin)] = "C:\\Users\\Someone\\Videos\\Clips\\";
         return {};
     }
     void forget_video_folder(std::string_view plugin) override {
@@ -7953,6 +7953,7 @@ void plugins_move_exported_videos() {
     TestEnvironment environment;
     auto& game = environment.fake;
     game.videos = {{"replay 2.mp4", 1000, 2.0e9, false}, {"replay 1.mp4", 2000, 1.9e9, true}};
+    game.video_folders["rooted"] = "E:\\";
     Host host(environment, Side::client);
     host.apply({package("editor", {{manifest_file, manifest(R"("videos")")}, {"plugin/main.lua", R"(
         local list = reskate.videos.list()
@@ -7962,7 +7963,7 @@ void plugins_move_exported_videos() {
         local ok, why = reskate.videos.move("replay 1.mp4")
         assert(not ok and why:find("picked"), tostring(why))
         assert(reskate.videos.pick_folder("Where your videos go"))
-        assert(reskate.videos.folder() == "D:\\Clips", "the folder picked")
+        assert(reskate.videos.folder() == "Clips", "the folder picked, by its name alone: " .. tostring(reskate.videos.folder()))
         assert(reskate.videos.move("replay 1.mp4"))
         local moves = reskate.videos.moved()
         assert(#moves == 1 and moves[1].name == "replay 1.mp4" and moves[1].to == "replay 1.mp4" and moves[1].why == nil, "how it ended")
@@ -7972,11 +7973,15 @@ void plugins_move_exported_videos() {
         reskate.videos.forget_folder()
         assert(reskate.videos.folder() == nil, "forgotten")
         reskate.log("moved")
+    )"}}), package("rooted", {{manifest_file, manifest(R"("videos")")}, {"plugin/main.lua", R"(
+        reskate.log("folder " .. tostring(reskate.videos.folder()))
     )"}}), package("nosy", {{manifest_file, manifest()}, {"plugin/main.lua", R"(
         reskate.log("videos " .. tostring(pcall(reskate.videos.list)) .. " " .. tostring(pcall(reskate.videos.pick_folder)))
     )"}})});
     ticks(host, environment, 1);
     check(environment.logged("[editor] moved"), "reskate.videos lists, moves into the picked folder and says how it went\n" + environment.all());
+    check(environment.logged("[rooted] folder E:"), "A drive's root is told as its drive\n" + environment.all());
+    check(environment.all().find("Someone") == std::string::npos, "No plugin is told the folder's path");
     check(game.called("pick editor Where your videos go") && game.called("move editor replay 1.mp4") && game.called("open editor") &&
               game.called("forget editor"),
           "Each reaches the game");

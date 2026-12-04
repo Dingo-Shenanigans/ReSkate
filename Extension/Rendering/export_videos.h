@@ -7,7 +7,8 @@
 // The videos the game exports from its replay editor (MP4 or WebM, in its own Videos folder under the local app data
 // ReSkate gives it), listed for plugins and moved for them into a folder the player picks with Windows' folder picker,
 // which ReSkate keeps for each plugin (plugin_video_folders.json beside the plugin approvals). A plugin names a video
-// by its file's name alone: it never has a path, and never reads or writes a file of the player's. (reskate.videos)
+// by its file's name alone: it never has a path (of its folder it is told the name alone), and never reads or writes a
+// file of the player's. (reskate.videos)
 namespace dingosdk::export_videos {
 struct Video {
     std::string name; // UTF-8
@@ -17,7 +18,8 @@ struct Video {
 };
 // The game's videos, newest first (looked at again at most twice a second).
 std::vector<Video> list();
-// The folder the player picked for the plugin's videos ("" none), as text to show.
+// The folder the player picked for the plugin's videos ("" none): its path, ReSkate's own (reskate.videos.folder hands
+// the plugin its name alone).
 std::string folder(std::string_view plugin);
 // Windows' folder picker over the game, on a thread of its own: the folder picked becomes the plugin's. "" when it
 // opened, else why not.

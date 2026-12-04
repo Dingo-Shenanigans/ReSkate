@@ -278,10 +278,8 @@ std::string move(std::string_view plugin, std::string_view name) {
                 } else {
                     result.why = std::format("Windows could not move it (error {})", GetLastError());
                 }
-            } catch (const std::exception& error) {
-                result.why = error.what();
             } catch (...) {
-                result.why = "it could not be moved";
+                result.why = "it could not be moved"; // (not the error's own text: a file system error's names the paths)
             }
             try {
                 auto& s = state();
