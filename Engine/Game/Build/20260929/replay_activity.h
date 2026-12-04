@@ -16,4 +16,6 @@ inline constexpr std::uintptr_t playing = 0x7726468, playhead = 0x718ffd0;
 // each, the clock from and to as doubles, then the share of the whole timeline they fill as floats; Skate.exe 0x610090
 // maps the timeline to the clock through them).
 inline constexpr std::uintptr_t replay_from = 0x70, replay_to = 0x78, chunks_begin = 0xa0, chunks_end = 0xa8, chunk_size = 0x18;
+// A chunk's fields: the clock from and to (doubles), the timeline's share from and to (floats).
+inline constexpr std::uintptr_t chunk_clock_from = 0, chunk_clock_to = 8, chunk_share_from = 0x10, chunk_share_to = 0x14;
 }

@@ -186,7 +186,7 @@ void sample_timeline(Address base, Reader& r) {
     r.next_read = now + 100;
     try {
         const auto ui = peek_pointer(base + addr::engine::ui_manager);
-        const auto manager = ui ? peek_pointer(ui + 0x140) : 0;
+        const auto manager = ui ? peek_pointer(ui + addr::engine::ui_model_registry) : 0;
         if (!manager || !game::native_data().models.value) {
             r.timeline_read = false;
             return;
@@ -206,7 +206,8 @@ std::vector<Chunk> read_chunks(Address replay) {
     if (!first || last <= first || (last - first) % activity::chunk_size || (last - first) / activity::chunk_size > 256) return chunks;
     for (auto at = first; at < last; at += activity::chunk_size) {
         Chunk c;
-        if (!memory::peek(at, c.clock_from) || !memory::peek(at + 8, c.clock_to) || !memory::peek(at + 0x10, c.from) || !memory::peek(at + 0x14, c.to) ||
+        if (!memory::peek(at + activity::chunk_clock_from, c.clock_from) || !memory::peek(at + activity::chunk_clock_to, c.clock_to) ||
+            !memory::peek(at + activity::chunk_share_from, c.from) || !memory::peek(at + activity::chunk_share_to, c.to) ||
             !std::isfinite(c.clock_from) || !std::isfinite(c.clock_to) || !std::isfinite(c.from) || !std::isfinite(c.to) || c.clock_to < c.clock_from ||
             c.to < c.from)
             return {};
@@ -236,23 +237,23 @@ bool keyframes_known(Address base) {
                        "Replay editor: the game's keyframe functions are not the ones known; plugins cannot copy and put back camera keyframes.");
     return ok;
 }
-// The next node of an EASTL map (right at +0, left at +8, parent at +16), as the game steps through one.
+// The next node of an EASTL map (kf::map_right, map_left, map_parent), as the game steps through one.
 Address map_next(Address node) {
-    if (const auto right = peek_pointer(node)) {
+    if (const auto right = peek_pointer(node + kf::map_right)) {
         node = right;
         for (int guard = 0; guard < 64; ++guard) {
-            const auto left = peek_pointer(node + 8);
+            const auto left = peek_pointer(node + kf::map_left);
             if (!left) break;
             node = left;
         }
         return node;
     }
-    auto parent = peek_pointer(node + 16);
-    for (int guard = 0; parent && node == peek_pointer(parent) && guard < 64; ++guard) {
+    auto parent = peek_pointer(node + kf::map_parent);
+    for (int guard = 0; parent && node == peek_pointer(parent + kf::map_right) && guard < 64; ++guard) {
         node = parent;
-        parent = peek_pointer(parent + 16);
+        parent = peek_pointer(parent + kf::map_parent);
     }
-    if (peek_pointer(node) != parent) node = parent;
+    if (peek_pointer(node + kf::map_right) != parent) node = parent;
     return node;
 }
 // Every framing key of every session, as the manager has them now: visit(session, node of the key). False when it has no
@@ -263,12 +264,12 @@ bool walk_keys(Address manager, Visit visit) {
     std::uint64_t sessions{};
     if (!memory::peek(anchor + kf::map_size_after_anchor, sessions) || !sessions || sessions > 64) return false;
     int n = 0;
-    for (auto node = peek_pointer(anchor + 8); node && node != anchor && n < 64; node = map_next(node), ++n) {
+    for (auto node = peek_pointer(anchor + kf::map_left); node && node != anchor && n < 64; node = map_next(node), ++n) {
         std::int32_t session{};
         if (!memory::peek(node + kf::session_id, session)) return false;
         const auto keys = node + kf::session_framing_keys;
         int k = 0;
-        for (auto at = peek_pointer(keys + 8); at && at != keys && k < 512; at = map_next(at), ++k)
+        for (auto at = peek_pointer(keys + kf::map_left); at && at != keys && k < 512; at = map_next(at), ++k)
             if (!visit(session, at)) return false;
         if (k >= 512) return false;
     }

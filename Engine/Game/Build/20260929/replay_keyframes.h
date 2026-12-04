@@ -45,6 +45,9 @@ inline constexpr double tiny_gap = 1.0 / 65536.0;
 // The manager singleton.
 inline constexpr std::uintptr_t manager = 0x71f2130;
 inline constexpr std::size_t manager_sessions = 0x10; // EASTL map<int, Session>: anchor; root at +0x20
+// The EASTL maps here (the manager's sessions, a session's framing keys): a node's right child at +0, its left at +8 and its
+// parent at +0x10; an anchor's left is its map's first node.
+inline constexpr std::size_t map_right = 0, map_left = 8, map_parent = 0x10;
 
 // A key's node in a session's framing map: time at + 0x20, value at + 0x30.
 inline constexpr std::size_t framing_key_time = 0x20;

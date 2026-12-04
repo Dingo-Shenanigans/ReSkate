@@ -20,28 +20,8 @@ struct alignas(16) Info {
     std::array<unsigned char, lights::info_size> bytes{};
     template <class T> void put(std::size_t at, T value) { std::memcpy(bytes.data() + at, &value, sizeof(T)); }
 };
-// The renderer's description of a light to make (built in the game by 0x4c71f40, then shown and given no parent).
-struct alignas(16) Create {
-    const char* name{};
-    std::uint8_t kind{};
-    std::array<std::uint8_t, 7> pad0{};
-    std::array<float, 16> transform{};
-    std::uint8_t shown{};   // +0x50: 1, or the light is hidden
-    std::uint8_t flag{};    // +0x51: world_light
-    std::array<std::uint8_t, 2> pad1{};
-    std::uint32_t parent{}; // +0x54: the spatial node it follows (none)
-    std::uint8_t pad2{};
-    std::array<std::uint8_t, 7> pad3{};
-    void* extra{};          // +0x60: 12 bytes the game fills with nothing on this build
-    void* info{};           // +0x68
-};
-static_assert(sizeof(Create) == 0x70 && offsetof(Create, transform) == 0x10 && offsetof(Create, shown) == 0x50 && offsetof(Create, parent) == 0x54 &&
-              offsetof(Create, extra) == 0x60 && offsetof(Create, info) == 0x68);
-struct alignas(16) Extra {
-    std::array<std::uint8_t, 16> bytes{};
-};
 using InitFn = void(__fastcall*)(void* info);
-using CreateFn = std::uint32_t(__fastcall*)(void* renderer, Create* description);
+using CreateFn = std::uint32_t(__fastcall*)(void* renderer, lights::Description* description);
 using TransformFn = void(__fastcall*)(void* renderer, std::uint32_t id, const float* transform);
 using UpdateFn = void(__fastcall*)(void* renderer, std::uint32_t id, void* info);
 using DestroyFn = void(__fastcall*)(void* renderer, std::uint32_t id);
@@ -80,7 +60,7 @@ void call_release(std::uintptr_t base, Info* info) noexcept {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
-std::uint32_t call_create(std::uintptr_t base, std::uintptr_t renderer, Create* description) noexcept {
+std::uint32_t call_create(std::uintptr_t base, std::uintptr_t renderer, lights::Description* description) noexcept {
     __try {
         return reinterpret_cast<CreateFn>(base + lights::fn_create)(reinterpret_cast<void*>(renderer), description);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -192,7 +172,7 @@ std::string set(std::uintptr_t base, std::string_view owner, std::string_view na
             if (s.made.size() >= most_lights) return std::format("plugins have at most {} lights together", most_lights);
             if (s.failures >= 8) return "the game's renderer would not make lights";
             Info info;
-            Extra extra;
+            lights::Extra extra;
             if (!call_init(base, &info)) {
                 ++s.failures;
                 return "the light's description would not start";
@@ -201,7 +181,7 @@ std::string set(std::uintptr_t base, std::string_view owner, std::string_view na
             info.put(lights::info_marks_b, lights::made_marks_b);
             info.put(lights::info_marks_c, lights::made_marks_c);
             fill(info, *light);
-            Create description;
+            lights::Description description;
             description.name = "ReSkate plugin light";
             description.kind = lights::kind_pbr_spot;
             description.transform = light->transform;

@@ -1,6 +1,7 @@
 #pragma once
 #include "Engine/Game/Build/fingerprint.h"
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 // The light renderer (Extension/World/light_table_guard.cpp). Each kind of light has a table of 64
@@ -51,6 +52,27 @@ inline constexpr std::array<unsigned char, 19> info_init_prefix{0x48,0x89,0x5c,0
                                                                 0x00,0x80,0x3f};
 inline constexpr std::array<unsigned char, 12> update_prefix{0x81,0xe2,0xff,0xff,0xff,0x1f,0x48,0x81,0xc1,0x90,0x0f,0x00};
 inline constexpr std::uint8_t kind_pbr_spot = 3;
+// slot_create's description of a light to make (as the game builds one in 0x4c71f40, then shown and given no parent).
+struct alignas(16) Description {
+    const char* name{};
+    std::uint8_t kind{};
+    std::array<std::uint8_t, 7> pad0{};
+    std::array<float, 16> transform{};
+    std::uint8_t shown{};   // +0x50: 1, or the light is hidden
+    std::uint8_t flag{};    // +0x51: world_light
+    std::array<std::uint8_t, 2> pad1{};
+    std::uint32_t parent{}; // +0x54: the spatial node it follows (none)
+    std::uint8_t pad2{};
+    std::array<std::uint8_t, 7> pad3{};
+    void* extra{};          // +0x60: an Extra, which the game fills with nothing on this build
+    void* info{};           // +0x68: the info (info_size bytes)
+};
+static_assert(sizeof(Description) == 0x70 && offsetof(Description, transform) == 0x10 && offsetof(Description, shown) == 0x50 &&
+              offsetof(Description, parent) == 0x54 && offsetof(Description, extra) == 0x60 && offsetof(Description, info) == 0x68);
+// The 12 bytes a description's extra points at (made 16).
+struct alignas(16) Extra {
+    std::array<std::uint8_t, 16> bytes{};
+};
 // The description's +0x51, which its spatial node is made with: 2 for a light placed in the world itself under no parent
 // (as the game's own world lights are made: watched 2026-11-19), its transform the world's. 0 (an entity's light under its
 // bus's node) is in no world without a parent: never drawn.
