@@ -576,7 +576,7 @@ if(DINGOSDK_BUILD_PLUGIN_TESTS)
         Extension/Input/native_input_source.cpp Extension/Input/native_menu_observation.cpp)
     target_include_directories(dingosdk_input_lease_source_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     target_compile_definitions(dingosdk_input_lease_source_tests PRIVATE DINGOSDK_INPUT_SOURCE_TEST)
-    foreach(mode admission raw cleanup publication environment lifetime overlap capacity policy idle_poll threaded_poll)
+    foreach(mode admission raw cleanup publication environment lifetime overlap delayed_sample capacity policy idle_poll threaded_poll)
         add_test(NAME input_lease_source_${mode}
             COMMAND dingosdk_input_lease_source_tests ${mode})
         if(mode STREQUAL "threaded_poll")

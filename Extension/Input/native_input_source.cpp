@@ -611,8 +611,14 @@ std::uint32_t finalize(std::uint64_t ticket, std::uint32_t fallback_user,
         const bool eligible = equal && current.ready && current.focused && current.gameplay &&
             current.menu_closed && current.interference_clear &&
             sampled.facts.now_ms - copied.started_ms <= lease::maximum_age_ms;
+        // A report is as old as the poll that read it: the stamp taken before the
+        // original call. Stamping it here, after the original and its filters,
+        // let a slow call pass for fresh input: one read 131 ms ago was shown as
+        // 50 ms old and renewed its lease. Admission, reads, renewals, a lease's
+        // expiry for a stale sample (not its 250 ms deadline) and a capture's
+        // request, renewal and plan all measure their 100 ms from this.
         source.observation = {copied.user, raw_packet, source.epoch, copied.ordinal,
-            current.now_ms, s.context, raw, connected, eligible};
+            copied.started_ms, s.context, raw, connected, eligible};
         s.leases.observe(copied.handle, source.observation, current);
     }
     capture_sync(current);

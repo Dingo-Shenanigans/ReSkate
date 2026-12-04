@@ -214,6 +214,64 @@ void overlap() {
     check(!source::lease_read(1, handle, sample, reason), "admission remains a warming boundary");
     close(handle);
 }
+// A sample is as old as the poll that read it. A hook or filter that holds the
+// original call must not make its input look newer to reads, renewals or admission.
+void delayed_sample() {
+    setup(); const auto handle = request(); lease::Reason reason; lease::Snapshot sample;
+    source::Poll slow; source::begin(true, 0, slow);
+    const auto polled = facts.now_ms;
+    facts.now_ms += 81; // the original call and its filters take 81 ms: late, but inside the limit
+    source::finish(slow, 0, true, 8, {}, 0, true, 8, {});
+    check(source::lease_read(1, handle, sample, reason), "a delayed sample inside the limit is issued");
+    check(sample.observed_ms == polled && state(handle).observed_ms == polled,
+        "a delayed sample carries the time of the poll that read it, not of its late finish");
+    facts.now_ms = polled + lease::maximum_age_ms;
+    check(source::lease_read(1, handle, sample, reason), "it is still read 100 ms after that poll");
+    facts.now_ms = polled + lease::maximum_age_ms + 1;
+    check(!source::lease_read(1, handle, sample, reason) && reason == lease::Reason::source_stale,
+        "and no longer 101 ms after it, 20 ms after its finish");
+    const auto ended = state(handle);
+    check(ended.status == lease::Status::expired && ended.reason == lease::Reason::source_stale,
+        "the lease has expired by the age of its last sample");
+    facts.now_ms = polled + 131; // 131 ms after the poll, 50 ms after its finish
+    check(!source::lease_renew(1, handle, sample, reason) && reason == lease::Reason::source_stale,
+        "a sample 131 ms after its poll cannot renew the lease");
+    // Admission measures the same way. The ended lease is acknowledged only at
+    // the end: until then its reservation keeps polls registered, so the late
+    // poll below is observed and is the sample the two requests are judged by.
+    facts.now_ms += lease::maximum_age_ms; test_tick(1, 2, true, {true, false});
+    lease::Handle next, refused;
+    check(!source::lease_request(1, 0, refused, reason) && reason == lease::Reason::source_stale,
+        "the old sample cannot admit a new lease");
+    source::Poll late; source::begin(true, 0, late);
+    check(late.observed(), "the late poll is a registered one");
+    const auto second = facts.now_ms;
+    facts.now_ms += 81;
+    source::finish(late, 0, true, 9, {}, 0, true, 9, {});
+    facts.now_ms = second + lease::maximum_age_ms; test_tick(1, 2, true, {true, false});
+    check(source::lease_request(1, 0, next, reason) && reason == lease::Reason::none,
+        "a delayed sample admits a lease up to 100 ms after its poll");
+    close(next);
+    facts.now_ms = second + 131; test_tick(1, 2, true, {true, false});
+    check(!source::lease_request(1, 0, refused, reason) && reason == lease::Reason::source_stale,
+        "and not 131 ms after its poll, 50 ms after its finish");
+    // A renewal judges the snapshot it is given by that snapshot's own poll,
+    // also while a newer sample keeps the lease itself alive.
+    report(); const auto live = request();
+    source::Poll stalled; source::begin(true, 0, stalled);
+    const auto third = facts.now_ms;
+    facts.now_ms += 81;
+    source::finish(stalled, 0, true, 11, {}, 0, true, 11, {});
+    check(source::lease_read(1, live, sample, reason) && sample.observed_ms == third,
+        "another delayed sample is issued with its poll's time");
+    report(0, 12); // a prompt newer report, which the plugin does not read
+    facts.now_ms = third + 131;
+    check(!source::lease_renew(1, live, sample, reason) && reason == lease::Reason::source_stale &&
+        state(live).status == lease::Status::active,
+        "a snapshot 131 ms after its poll cannot renew a lease that a newer sample keeps alive");
+    close(live);
+    close(handle);
+}
 void capacity() {
     setup(); std::array<lease::Handle, lease::retained_capacity> handles{}; lease::Reason reason;
     for (auto& handle : handles) {
@@ -384,6 +442,7 @@ int main(int argc, char** argv) {
     else if (mode == "environment") environment();
     else if (mode == "lifetime") lifetime();
     else if (mode == "overlap") overlap();
+    else if (mode == "delayed_sample") delayed_sample();
     else if (mode == "capacity") capacity();
     else if (mode == "policy") policy();
     else if (mode == "idle_poll") idle_poll();
