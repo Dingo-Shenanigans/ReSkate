@@ -296,10 +296,10 @@ public:
         std::vector<std::uint32_t> textures;   // textures whose header is changed so they stream
         std::vector<Mesh> meshes;              // a map's meshes (where each lies in the mod, and its bytes)
     };
-    // What `file` holds of the mods in `fingerprints` (folder name: mod_fingerprint) whose files are
+    // What `file` holds of the mods in `fingerprints` (Mod::name: mod_fingerprint) whose files are
     // unchanged. Never throws: a missing or unreadable file holds nothing.
     ScanCache(fs::path file, std::map<std::string, std::string, std::less<>> fingerprints) noexcept;
-    // By mod folder name and "superbundle|bundle" (lower case).
+    // By mod name (Mod::name, a variant's <Owner>#<variant>) and "superbundle|bundle" (lower case).
     [[nodiscard]] std::optional<Bundle> find(const std::string& mod, const std::string& key) const;
     void keep(const std::string& mod, const std::string& key, Bundle bundle);
     // Whether every bundle of the mod's superbundle TOC (lower case) has been read: each then has
@@ -362,7 +362,7 @@ struct GridPlan {
     std::string bundle;                         // lower-case bundle name
     std::string asset;                          // the live grid's asset name
     std::vector<std::byte> payload;             // the combined grid; empty when no mod adds surfaces
-    std::map<std::string, std::vector<Remap>> remaps;  // by mod folder name
+    std::map<std::string, std::vector<Remap>> remaps;  // by mod name (Mod::name)
 
     [[nodiscard]] bool rewrites(const std::string& mod) const;
     // How a physics resource of `mod` has to be renumbered; null when it keeps its slots.

@@ -531,12 +531,10 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
         auto region = fb::read_bundle_region(bundle.region);
         const auto provider = providers.find(key);
         const auto shared = provider != providers.end() && provider->second > 1;
-        // The folder's name, which the material grid and the scan cache know a mod by.
-        const auto modName = isBase ? std::string("base") : path_utf8(root.filename());
-        // The catalog's (catalog_name): problems and conflicts are filed under it, and the asset
-        // overrides name the mod that changed or added an asset by it (AssetOverride::mod,
-        // AssetAddition::mod), so this copy's own are told apart from other mods' by it too.
-        const auto reported = isBase ? std::string("base") : catalog_name(root);
+        // The catalog's name for this copy's mod (catalog_name), which everything the merge keeps
+        // or reports of a mod goes by: problems and conflicts, the asset overrides (AssetOverride::mod,
+        // AssetAddition::mod), the material grid's renumbering and the scan cache.
+        const auto modName = isBase ? std::string("base") : catalog_name(root);
         // The bundle holding the live material grid is rebuilt to carry the
         // combined one, and a mod whose surfaces moved has its collision
         // renumbered; both need the asset list even where one mod ships it.
@@ -583,7 +581,7 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                 }
             }
             if (missing || overrun) {
-                auto& fault = archiveFaults[reported];
+                auto& fault = archiveFaults[modName];
                 ++fault.bundles;
                 fault.missing += missing;
                 fault.overrun += overrun;
@@ -708,7 +706,7 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                     if (named == changes.end()) continue;
                     const auto change = named->second.find(asset.sha1);
                     const auto at = (casBacked ? 1 : 0) + first + index;
-                    if (change == named->second.end() || change->second.mod == reported || at >= region.files.size())
+                    if (change == named->second.end() || change->second.mod == modName || at >= region.files.size())
                         continue;
                     const auto& resource = change->second.resource;
                     if (asset.kind == fb::AssetKind::resource &&
@@ -854,7 +852,7 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
             const auto here = ascii_lower(relative);
             if (const auto found = overrides.added.find(key); found != overrides.added.end())
                 for (const auto& addition : found->second) {
-                    if (addition.mod == reported || addition.asset.kind == fb::AssetKind::chunk ||
+                    if (addition.mod == modName || addition.asset.kind == fb::AssetKind::chunk ||
                         addition.toc == here) continue;
                     take.push_back(&addition);
                     taking.insert(&addition);
@@ -1006,18 +1004,18 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                 report.notes.push_back(modName + ": " + bundle.name +
                     ": left out of the merge, so this mod's additions to it are missing; "
                     "rebuild the mod with a current Studio");
-                report.problems[reported].push_back(bundle.name + ": left out of the merge because " +
+                report.problems[modName].push_back(bundle.name + ": left out of the merge because " +
                     manifestFailure + "; this mod's additions to that bundle are missing");
                 return;
             }
             if (fresh || !isBase) {
                 // One unreadable copy replacing another: the earlier mod's
                 // additions go with it.
-                if (state.opaque && !state.opaqueBy.empty() && state.opaqueBy != reported)
-                    report.problems[state.opaqueBy].push_back(bundle.name + ": replaced by " + reported +
+                if (state.opaque && !state.opaqueBy.empty() && state.opaqueBy != modName)
+                    report.problems[state.opaqueBy].push_back(bundle.name + ": replaced by " + modName +
                         "'s copy because " + state.opaqueWhy + "; this mod's additions to that bundle are missing");
                 state.opaque = true;
-                state.opaqueBy = isBase ? std::string{} : reported;
+                state.opaqueBy = isBase ? std::string{} : modName;
                 state.opaqueWhy = manifestFailure;
                 state.files = std::move(region.files);
                 state.assets.clear();
@@ -1038,8 +1036,8 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
         if (state.opaque) {
             // A named copy is more useful than an opaque one, so it takes over.
             if (isBase) return;
-            if (!state.opaqueBy.empty() && state.opaqueBy != reported)
-                report.problems[state.opaqueBy].push_back(bundle.name + ": replaced by " + reported +
+            if (!state.opaqueBy.empty() && state.opaqueBy != modName)
+                report.problems[state.opaqueBy].push_back(bundle.name + ": replaced by " + modName +
                     "'s readable copy because " + state.opaqueWhy +
                     "; this mod's additions to that bundle are missing");
             state.opaque = false;
@@ -1077,7 +1075,7 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
             }
         }
         const std::size_t firstFile = casBacked ? 1 : 0;
-        const auto* owner = isBase ? nullptr : &*owners.insert(reported).first;
+        const auto* owner = isBase ? nullptr : &*owners.insert(modName).first;
         // By the mod whose added assets this copy's replace: how many, and one of them.
         std::map<std::string, std::pair<std::size_t, std::string>> replaced;
         // This mod's own version of one of the game's Lua scripts: a mod lower in the load order whose
@@ -1091,8 +1089,8 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
             if (!known.shipped || known.baseSha == asset.asset.sha1) return;
             auto& earlier = known.ownChange;
             for (const auto& [sha1, lost] : earlier)
-                if (sha1 != asset.asset.sha1) conflict(report, reported, lost, asset.asset.name);
-            earlier.emplace_back(asset.asset.sha1, reported);
+                if (sha1 != asset.asset.sha1) conflict(report, modName, lost, asset.asset.name);
+            earlier.emplace_back(asset.asset.sha1, modName);
         };
         // Of a mod contributing beside a variant, only the assets admitted for this bundle.
         const auto projection = contributor ? contributor->variant_projection.find(key) : decltype(contributor->variant_projection.end()){};
@@ -1181,8 +1179,8 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
         }
         for (const auto& [other, clash] : replaced)
             report.notes.push_back(other + ": " + bundle.name + ": " + std::to_string(clash.first) +
-                " added asset(s) share a name with ones " + reported + " adds, e.g. " + clash.second +
-                "; the merged bundle keeps " + reported + "'s");
+                " added asset(s) share a name with ones " + modName + " adds, e.g. " + clash.second +
+                "; the merged bundle keeps " + modName + "'s");
     };
 
     if (base) for (const auto& bundle : base->bundles) absorb(bundle, nullptr, true, baseRoot, nullptr, nullptr);
@@ -1224,7 +1222,7 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                     mods.push_back(&contribution);
                 }
                 if (mods.size() < 2) return false;
-                const auto mod_of = [](const Contribution* copy) { return path_utf8(copy->root->filename()); };
+                const auto mod_of = [&](const Contribution* copy) { return catalog_name(*copy->root); };
                 try {
                     std::optional<fb::ebx::Document> game;
                     if (baseCopy) game = fb::ebx::read_document(read(*baseCopy));
@@ -1349,7 +1347,7 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                             if (!count++) example = clash.path + " and " + clash.holder;
                         }
                         for (const auto& [index, clash] : shadowed)
-                            report.notes.push_back(path_utf8(edits[index]->root->filename()) + ": " +
+                            report.notes.push_back(catalog_name(*edits[index]->root) + ": " +
                                 std::to_string(clash.first) + " preset(s) share a short name with another mod's, e.g. " +
                                 clash.second + "; they are registered by their full path only");
                     } else if (depot) {
@@ -1476,13 +1474,13 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                             // Whose programs the bundle keeps, and whose it could not take: a material
                             // left out is drawn by nothing, and this is the one line that says why
                             // (a plugin's wall that never showed, 2026-11-16).
-                            std::string whose = retained->base ? "the game's own" : path_utf8(retained->root->filename()) + "'s";
+                            std::string whose = retained->base ? "the game's own" : catalog_name(*retained->root) + "'s";
                             std::string others;
                             if (entry.asset.resourceType == fb::shader::programLookupType)
                                 for (std::size_t i = 0; i < edits.size(); ++i)
                                     if (edits[i] != retained && !fb::shader::same_program_graph({editBytes[i], edits[i]->resourceMeta}, baseTable) &&
                                         !fb::shader::same_program_graph({editBytes[i], edits[i]->resourceMeta}, stockTable))
-                                        others += (others.empty() ? "" : ", ") + path_utf8(edits[i]->root->filename());
+                                        others += (others.empty() ? "" : ", ") + catalog_name(*edits[i]->root);
                             report.notes.push_back(entry.asset.name + ": " + std::to_string(table.outside) +
                                 " material row(s) left out: their graph or indices do not match the retained "
                                 "bundle shader database (it keeps " + whose + " shader programs" +

@@ -352,6 +352,17 @@ struct Fixture {
         catalog.mods.push_back(std::move(mod));
     }
 
+    // The mod added last becomes a variant of `owner`, as the catalog lists one: its folder moves to
+    // Mods/<owner>/variants/<variant>, named for the variant alone, and it is called <owner>#<variant>.
+    void make_variant(const std::string& owner, const std::string& variant) {
+        auto& mod = catalog.mods.back();
+        const auto folder = catalog.root / owner / "variants" / variant;
+        fs::create_directories(folder.parent_path());
+        fs::rename(mod.directory, folder);
+        mod.directory = folder;
+        mod.name = owner + "#" + variant;
+    }
+
     // How many files the merged copy of a bundle in `toc` lists, or -1 when the merge left none.
     int merged_files(const std::string& relative, const std::string& name = bundle_name) const {
         const auto toc = catalog.root / mods::generated_folder / "Win32" / fs::path(relative);
@@ -896,12 +907,7 @@ void a_variant_is_reported_by_its_catalog_name(bool variant_first, bool encodes)
     fixture.game(characters_toc, {}, {}, {{table, base.bytes, 0, base.meta}});
     const auto variant = [&] {
         fixture.add("red", false, characters_toc, {characters_superbundle}, {}, {{table, unreadable.bytes, 2, unreadable.meta}});
-        auto& mod = fixture.catalog.mods.back();
-        const auto folder = fixture.catalog.root / "owner" / "variants" / "red";
-        fs::create_directories(folder.parent_path());
-        fs::rename(mod.directory, folder);
-        mod.directory = folder;
-        mod.name = "owner#red";
+        fixture.make_variant("owner", "red");
     };
     if (variant_first) variant();
     fixture.add("decks", false, characters_toc, {characters_superbundle}, {}, {{table, adds.bytes, 1, adds.meta}});
@@ -920,6 +926,43 @@ void a_variant_is_reported_by_its_catalog_name(bool variant_first, bool encodes)
                (encodes ? report.conflicts.empty() : !report.conflicts.empty()),
            label + (encodes ? ": no mod is blamed for the variant's table\n"
                             : ": the copies left uncombined are named by their catalog names\n") + describe(report));
+}
+
+// What reading a mod's bundles found is kept by the mod's catalog name (ScanCache), as its
+// fingerprint is: a variant whose folder has another mod's name (owner#red, in
+// Mods/owner/variants/red, beside Mods/red) has an entry of its own. Under the folder's name the
+// two shared one, under Mods/red's fingerprint: the variant could be given what was found in
+// Mods/red's copy of a bundle, and was not read again when its own files changed. Here only the
+// variant's copy lists a size its payload does not have; the repair is the variant's alone, in
+// the first merge and in the next, which goes by what the first found.
+void a_variant_beside_a_mod_of_its_folder_name_has_its_own_scan() {
+    Fixture fixture("variant-scan");
+    auto assets = game_copy();
+    const auto listed = assets[1].payload.size();
+    assets[1].payload = ebx_document(guid(2), {guid(20), guid(21)});
+    const auto decoded = assets[1].payload.size();
+    fixture.add("red", true, map_toc, {map_superbundle}, game_copy());
+    fixture.add("staging", true, map_toc, {map_superbundle}, assets, {}, bundle_name, {},
+                [&](fb::BinaryBundle& manifest) { manifest.ebx[1].originalSize = listed; });
+    fixture.make_variant("owner", "red");
+    const std::string repaired = std::string(": ") + bundle_name + ": 1 asset(s) listed another size than their payload "
+        "decodes to; the merged copy lists the payload's, e.g. test/other (" + std::to_string(listed) + " bytes listed, " +
+        std::to_string(decoded) + " decoded)";
+    const auto patch = fixture.catalog.root / mods::generated_folder;
+    for (const std::string pass : {"first merge", "merge from what the first found"}) {
+        if (pass != "first merge") fs::remove(patch / mods::detail::stamp_file);
+        const auto report = mods::merge_mods(fixture.catalog);
+        expect(report.issue.empty() && report.built && !report.reused,
+               "variant scan, " + pass + ": the merge builds the patch\n" + describe(report));
+        expect(noted(report, "owner#red" + repaired) && !noted(report, "red" + repaired),
+               "variant scan, " + pass + ": the variant's copy is repaired, under its name, and Mods/red's is not\n" +
+               describe(report));
+        if (pass != "first merge") continue;
+        const auto bytes = read(fixture.catalog.root / mods::detail::scan_cache_file);
+        const std::string scan(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        expect(scan.find("\nmod\towner#red\t") != std::string::npos && scan.find("\nmod\tred\t") != std::string::npos,
+               "variant scan: the variant and Mods/red each have their own entry\n" + scan);
+    }
 }
 
 // The game keeps the bundle in a level's TOC too, its chunks listed in an order of their own and
@@ -1431,6 +1474,7 @@ int main(int argc, char** argv) try {
     carried_chunk_keeps_the_records_in_step();
     a_variant_is_reported_by_its_catalog_name(true, argc > 1 && *argv[1]);
     a_variant_is_reported_by_its_catalog_name(false, argc > 1 && *argv[1]);
+    a_variant_beside_a_mod_of_its_folder_name_has_its_own_scan();
     streamed_world_texture_chunk_gets_its_logical_offset();
     if (failures) {
         std::cerr << failures << " failure(s)\n";

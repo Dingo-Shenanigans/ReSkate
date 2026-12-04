@@ -34,7 +34,7 @@ std::vector<MergeReport::LoadScreen> read_load_screens(const std::vector<const M
                                                        const fs::path& gameRoot, MergeReport& report) {
     std::vector<MergeReport::LoadScreen> result;
     for (const auto* mod : mods) {
-        const auto modName = path_utf8(mod->directory.filename());
+        const auto& modName = mod->name;
         for (const auto& relative : modFiles.at(mod).tocs) {
             if (ascii_lower(relative) != configurationToc) continue;
             try {

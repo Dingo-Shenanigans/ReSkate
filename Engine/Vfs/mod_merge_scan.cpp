@@ -121,7 +121,7 @@ void scan_mods(const std::vector<std::pair<const Mod*, std::string>>& tocs, cons
     try {
         std::vector<std::unique_ptr<Task>> tasks;
         for (const auto& [mod, relative] : tocs) {
-            auto name = path_utf8(mod->directory.filename());
+            auto name = mod->name;
             if (scans.covers(name, ascii_lower(relative))) continue;
             std::error_code error;
             const auto bytes = fs::file_size(long_path(mod->directory / fs::path(relative)), error);
