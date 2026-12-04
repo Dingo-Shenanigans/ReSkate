@@ -139,6 +139,11 @@ void fill(Info& info, const Light& w) {
 bool same_colour(const std::array<float, 3>& a, const std::array<float, 3>& b) {
     return std::abs(a[0] - b[0]) < 1e-4f && std::abs(a[1] - b[1]) < 1e-4f && std::abs(a[2] - b[2]) < 1e-4f;
 }
+// Every number of the light finite (nothing else is handed to the renderer).
+bool finite(const Light& w) {
+    const auto all = [](const auto& values) { return std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); }); };
+    return all(w.transform) && all(w.colour) && std::isfinite(w.lumens) && std::isfinite(w.range) && std::isfinite(w.beam) && std::isfinite(w.core);
+}
 // Takes a light away, from the renderer it was made in (one made since never had it). Under the mutex.
 void destroy(std::uintptr_t base, const Made& m) noexcept {
     if (const auto renderer = renderer_now(base); renderer && renderer == m.renderer) (void)call_destroy(base, renderer, m.id);
@@ -158,6 +163,7 @@ std::string set(std::uintptr_t base, std::string_view owner, std::string_view na
             }
             return {};
         }
+        if (!finite(*light)) return "a light's numbers are finite";
         if (!base || !check(s, base)) return "this game build's light renderer is not the one known";
         const auto renderer = renderer_now(base);
         if (!renderer) return "the game has no light renderer now (no level)";

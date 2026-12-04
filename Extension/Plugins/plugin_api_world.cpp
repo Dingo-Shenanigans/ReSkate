@@ -387,16 +387,23 @@ struct WorldApi {
         const float lb = length(back);
         if (!(lb > 1e-4f)) luaL_error(L, "a light's direction has no length");
         for (auto& v : back) v /= lb;
-        auto right = cross(up_hint, back);
-        float lr = length(right);
-        if (!(lr > 1e-4f)) {
-            right = cross(Vec3{0, 0, 1}, back); // straight up or down: any roll
+        // Its right, square to its back and to `up`. An `up` along the direction (or of no length) gives way to the world's
+        // z, and that to its x when the light shines along z (any roll then): of two square axes one is always at least 45
+        // degrees off the direction, so the last always makes one.
+        Vec3 right{};
+        float lr = 0;
+        for (const Vec3& hint : {up_hint, Vec3{0, 0, 1}, Vec3{1, 0, 0}}) {
+            right = cross(hint, back);
             lr = length(right);
+            if (lr > 1e-4f * length(hint)) break;
         }
         for (auto& v : right) v /= lr;
         const auto up = cross(back, right);
         Game::WorldLight light;
         light.transform = {right[0], right[1], right[2], 0, up[0], up[1], up[2], 0, back[0], back[1], back[2], 0, position[0], position[1], position[2], 1};
+        // (Nothing but finite numbers reaches the game's renderer.)
+        for (const float v : light.transform)
+            if (!std::isfinite(v)) luaL_error(L, "a light's position and direction make no transform");
         light.lumens = static_cast<float>(number_option(L, 2, "lumens", 12000, 0, 25000000, "lumens is 0 to 25,000,000"));
         light.range = static_cast<float>(number_option(L, 2, "range", 10, 0.5, 200, "range is 0.5 to 200 metres"));
         light.beam = static_cast<float>(number_option(L, 2, "beam", 70, 1, 179, "beam is 1 to 179 degrees"));
