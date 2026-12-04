@@ -82,15 +82,35 @@ int flip_state(lua_State* L) {
     if (state->underflip_window.has_value()) field_bool(L, "underflip_window", *state->underflip_window);
     return 1;
 }
+// animation_values(): the values the rider's animation graph lists. animation_values(names): the ones named, wherever
+// the game keeps them (a list of 1 to 64 full names): a value the graph does not list has no `output`.
 int animation_values(lua_State* L) {
     auto& p = permitted(L, "skater.read", "reskate.skater.animation_values");
-    const auto values = game_of(p).animation_values();
+    std::vector<Game::AnimationValue> values;
+    if (lua_isnoneornil(L, 1)) {
+        values = game_of(p).animation_values();
+    } else {
+        luaL_checktype(L, 1, LUA_TTABLE);
+        const auto count = lua_objlen(L, 1);
+        if (count < 1 || count > 64) luaL_argerror(L, 1, "a list of 1 to 64 names");
+        std::vector<std::string> names;
+        for (int i = 1; i <= count; ++i) {
+            lua_rawgeti(L, 1, i);
+            std::size_t length{};
+            const auto* text = lua_type(L, -1) == LUA_TSTRING ? lua_tolstring(L, -1, &length) : nullptr;
+            if (!text || !length || length > 120 || std::string_view(text, length).find('\0') != std::string_view::npos)
+                luaL_argerror(L, 1, "each name is a string of 1 to 120 characters");
+            names.emplace_back(text, length);
+            lua_pop(L, 1);
+        }
+        values = game_of(p).animation_values(names, p.level());
+    }
     lua_createtable(L, 0, static_cast<int>(values.size()));
     for (const auto& value : values) {
         lua_createtable(L, 0, 2);
         if (value.boolean) lua_pushboolean(L, value.value != 0); else lua_pushnumber(L, value.value);
         lua_setfield(L, -2, "value");
-        field_bool(L, "output", value.output);
+        if (value.listed) field_bool(L, "output", value.output);
         lua_setfield(L, -2, value.name.c_str());
     }
     return 1;
@@ -215,7 +235,9 @@ int pad_bits(lua_State* L) {
     return 1;
 }
 int key_code(lua_State* L, int index) {
-    if (lua_isnumber(L, index)) {
+    // (A number, not a string that reads as one: "1" is the 1 key. lua_isnumber takes such a string for
+    // a number, and "1" and "2" were read as key codes 1 and 2, the left and right mouse buttons.)
+    if (lua_type(L, index) == LUA_TNUMBER) {
         const int vk = static_cast<int>(lua_tonumber(L, index));
         if (vk < 1 || vk > 254) luaL_argerror(L, index, "a virtual key from 1 to 254");
         return vk;
@@ -242,7 +264,18 @@ int wheel(lua_State* L) {
 // front or a menu is open.
 int mouse(lua_State* L) {
     auto& plugin = permitted(L, "input", "reskate.input.mouse");
-    const auto motion = game_of(plugin).mouse_motion(plugin.id());
+    // options = {hold = true}: the pointer is kept in the window while the plugin reads the mouse.
+    bool hold = false;
+    if (!lua_isnoneornil(L, 1)) {
+        luaL_checktype(L, 1, LUA_TTABLE);
+        lua_getfield(L, 1, "hold");
+        if (!lua_isnil(L, -1)) {
+            luaL_checktype(L, -1, LUA_TBOOLEAN);
+            hold = lua_toboolean(L, -1) != 0;
+        }
+        lua_pop(L, 1);
+    }
+    const auto motion = game_of(plugin).mouse_motion(plugin.id(), hold);
     if (!motion) {
         lua_pushnil(L);
         return 1;
@@ -269,7 +302,8 @@ int game_buttons(lua_State* L) {
     return 0;
 }
 // input.game_keys(keys): the keys (names, as key() takes them, or virtual keys) whose presses the game
-// does not see until the next call; nil or {} gives them back. Not Escape, nor the mouse's buttons.
+// does not see until the next call; nil or {} gives them back. The mouse's buttons are keys here
+// ("LeftMouse", ...). Not Escape: a player can always get to the game's menu.
 int game_keys(lua_State* L) {
     auto& plugin = permitted(L, "input", "reskate.input.game_keys");
     std::vector<std::uint8_t> keys;
@@ -281,8 +315,7 @@ int game_keys(lua_State* L) {
             lua_rawgeti(L, 1, i);
             const int vk = key_code(L, lua_gettop(L));
             lua_pop(L, 1);
-            if (vk == 27 || (vk >= 1 && vk <= 6 && vk != 3)) // Escape; the mouse buttons (3 is Cancel)
-                luaL_argerror(L, 1, "Escape and the mouse's buttons always reach the game");
+            if (vk == 27) luaL_argerror(L, 1, "Escape always reaches the game");
             keys.push_back(static_cast<std::uint8_t>(vk));
         }
     }

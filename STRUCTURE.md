@@ -99,9 +99,9 @@ fixup repair), mesh sets, skeletons, textures, material grids, shader lookup.
 ### `Engine/Vfs/`
 The virtual file system and modding pipeline:
 - `initfs`, `game_archives`, `game_bundles`, `game_textures`, `native_db` — reading the game's data.
-- `mod_list`, `mod_catalog`, `mod_item_sources`, `mod_conflicts`, `mod_scoring` — the `Mods/` folder and `mods.json`.
+- `mod_list`, `mod_catalog`, `mod_item_sources`, `mod_items`, `mod_conflicts`, `mod_scoring` — the `Mods/` folder and `mods.json`, the items a mod adds and the ones a player leaves out of it.
 - `variant_additions_*` — explicit variant cooperation, native admission and private-asset projection planning.
-- `mod_merge*` — merging mods into the game's data (overrides, combine, grid, textures, loading screens, CAS store, scan cache, build stamp).
+- `mod_merge*` — merging mods into the game's data (overrides, combine, grid, textures, loading screens, layout, CAS store, the scan of each mod and its cache, the items left out of a mod, build stamp).
 - `content_cache*`, `content_catalogs` — the merged-content cache and its install.
 - `thunderstore_package`, `https_download` — Thunderstore packages.
 - `mod_music`, `item_thumbnails`, `world_layer_scan`, `builtin_packs`.
@@ -134,6 +134,7 @@ commands and a `Test/` folder.
 | `Assets/` | live mods (apply without restart), loose files, mod layers, multiplayer map download, map icons |
 | `Console/` | built-in console commands, perf commands, memory ledger |
 | `Customization/` | cosmetics catalog, item browser, local customization, player card |
+| `Input/` | whether a game menu is open, published once a tick for the input hooks (`native_menu_observation`): what plugins hide from the game is given back while one is; the selected controller source for plugin leases and capture |
 | `Multiplayer/` | Steam lobbies, sessions, parties, voice and text chat (see below) |
 | `Localization/` | the game's text as plugins change it (`reskate.strings`): the string-override store |
 | `Music/` | local music, playlists and artwork, external players: Spotify, YouTube Music, Plex |
@@ -151,7 +152,7 @@ commands and a `Test/` folder.
 | `Trainer/` | trick trainer: waypoints, jumps, landings, presets |
 | `Travel/` | location travel |
 | `UI/` | the in-game UI (see below) |
-| `World/` | level loading, loading screens, time/atmosphere, population, park rotation, world layers, engine guards, native bodies plugins own |
+| `World/` | level loading, loading screens, time/atmosphere (and `time_of_day_lighting`: the shadow and sky caches held off after a change of time), population, park rotation, world layers, engine guards, native bodies plugins own |
 | `AnimationStudio/` | animation core |
 
 ### `Extension/Multiplayer/`
@@ -184,6 +185,15 @@ The Luau plugin host. A plugin is a folder in `Mods/` with a `reskate-plugin.jso
 - `plugin_api*.cpp` — the `reskate.*` API (game, world, physics, UI, more); `plugin_game*`, `plugin_camera`, `plugin_joystick`.
 - `Test/` — the host tests, and in `Test/fixtures/` the plugins they load.
 - `plugin_ui`, `plugin_sound`, `plugin_wave`, `plugin_http`, `plugin_session_feed`, `plugin_wire` — pages, audio, HTTP, multiplayer messages.
+- `plugin_picture`, `plugin_api_picture` — [`reskate.picture`](https://docs.reskate.dev/plugins/api/picture): a picture composed
+  from drawing steps and written as a PNG, drawn off the client thread (WIC for pictures, DirectWrite for fonts; Windows only).
+- `plugin_zip_file` — a zip that is a file of a plugin's data folder ([`reskate.zip.list`, `reskate.files.unzip`](https://docs.reskate.dev/plugins/api/files)):
+  listed from its directory alone, and unpacked off the client thread, each file streamed to disk and checked against its CRC.
+- `plugin_font`, `plugin_font_directwrite` — [a plugin's own fonts](https://docs.reskate.dev/plugins/api/overlay#your-own-fonts) (its
+  manifest's `fonts`), read by DirectWrite alone (Windows only): the loader `reskate.picture`'s texts share, a font's metrics for
+  `d:measure`, and its glyphs as coverage for the texts drawn in it. `Extension/UI/Overlay/plugin_fonts` keeps those glyphs on
+  pages (`glyph_pages.h`: their sizes, places and budget) that go to the GPU as plugins' pictures do, and draws the text.
+- `plugin_server_scope` — the plugins a dedicated server brought here, which run only on servers that require them.
 - `plugin_commands` — the `plugin` console command.
 - `plugin_effects`, `plugin_api_effects` — the permission, asset declarations and Lua calls for
   [plugin particles and decals](https://docs.reskate.dev/plugins/api/effects). `Extension/Rendering/plugin_effects`

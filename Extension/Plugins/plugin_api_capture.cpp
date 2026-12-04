@@ -63,7 +63,7 @@ struct CaptureApi {
             request.most = static_cast<std::uint32_t>(number_option(L, 1, "frames", 2400, 1, 20000));
             request.seconds = number_option(L, 1, "seconds", 60, 1, 120);
         }
-        if (!within(plugin.services_.now_ms(), plugin.control_second_, plugin.controls_, 4)) return result(L, "asked more than 4 times in a second");
+        if (!within(plugin.services_.now_ms(), plugin.control_second_, plugin.controls_, Plugin::control_budget)) return result(L, "asked more than 20 times in a second");
         return result(L, game_of(plugin).capture_start(plugin.id(), request));
     }
     static int stop(lua_State* L) {
@@ -174,7 +174,8 @@ struct CaptureApi {
             lua_pop(L, 1);
         }
         lua_pop(L, 1);
-        if (!within(plugin.services_.now_ms(), plugin.files_second_, plugin.file_calls_, 64)) return result(L, "more than 64 file calls in a second");
+        if (!within(plugin.services_.now_ms(), plugin.files_second_, plugin.file_calls_, plugin.limits_.file_calls_per_second))
+            return result(L, "more than " + std::to_string(plugin.limits_.file_calls_per_second) + " file calls in a second");
         return result(L, game_of(plugin).capture_save(plugin.id(), request));
     }
 
@@ -229,6 +230,15 @@ struct CaptureApi {
         auto& plugin = plugin_of(L);
         need(L, plugin, "menu", "reskate.menu.state");
         push_menu_state(L, game_of(plugin).menu_state());
+        return 1;
+    }
+    // menu.replay_time(): where the replay editor's playhead is, in seconds from the start of the clip; nil when the editor is not
+    // open (or the game's value cannot be read). menu.state() says whether it is open.
+    static int menu_replay_time(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "menu", "reskate.menu.replay_time");
+        if (const auto time = game_of(plugin).replay_time()) lua_pushnumber(L, *time);
+        else lua_pushnil(L);
         return 1;
     }
     static int menu_grid(lua_State* L) {
@@ -347,7 +357,7 @@ struct CaptureApi {
                 if (items.back().empty()) luaL_argerror(L, 1, "an item's name is empty");
             }
         }
-        if (!within(plugin.services_.now_ms(), plugin.control_second_, plugin.controls_, 4)) return result(L, "asked more than 4 times in a second");
+        if (!within(plugin.services_.now_ms(), plugin.control_second_, plugin.controls_, Plugin::control_budget)) return result(L, "asked more than 20 times in a second");
         return result(L, game_of(plugin).outfit_on_top(plugin.id(), std::move(items)));
     }
     static int on_top_state(lua_State* L) {
@@ -373,7 +383,7 @@ struct CaptureApi {
         add_functions(L, "capture", {{"start", start}, {"stop", stop}, {"discard", discard}, {"state", state}, {"compare", compare},
                                      {"kept", kept}, {"save", save}});
         add_functions(L, "room", {{"turn", room_turn}, {"pose", room_pose}});
-        add_functions(L, "menu", {{"game", menu_game}, {"state", menu_state}, {"grid", menu_grid}, {"grid_show", grid_show},
+        add_functions(L, "menu", {{"game", menu_game}, {"state", menu_state}, {"replay_time", menu_replay_time}, {"grid", menu_grid}, {"grid_show", grid_show},
                                   {"grid_mark", grid_mark}, {"favorites", menu_favorites}});
         add_functions(L, "outfit", {{"worn", outfit_worn}, {"board", outfit_board}, {"title", outfit_title}, {"on_top", on_top}, {"on_top_state", on_top_state}});
         add_functions(L, "files", {{"reveal", files_reveal}});

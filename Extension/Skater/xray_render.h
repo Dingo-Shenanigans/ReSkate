@@ -11,9 +11,9 @@
 namespace dingosdk::xray {
 // Requires the validated build: verifies the layout and prepares both hooks, which patches nothing.
 bool start_render(std::uintptr_t image_base) noexcept;
-// Client tick: both hooks on while a plugin keeps the x-ray ready, off otherwise, so the renderer
-// never calls them for nothing. False when they could not be changed (logged; both stay as they were).
-bool hook_render(bool on) noexcept;
+// Client tick: enable both hooks on first use. Once installed they pass calls straight through
+// whenever no local render objects are followed.
+bool enable_render_hooks() noexcept;
 // Client tick: while `wanted` (a plugin draws the x-ray), which render objects are the local skater's
 // (no_bail.h no_bail_skater), riding and walking; otherwise both hooks pass every call straight on.
 void follow_render(bool wanted) noexcept;
@@ -22,9 +22,21 @@ struct Picture {
     std::vector<game::LinearTransform> skin; // each render bone's skinning matrix: from model space into the world
     std::array<float, 16> camera{};          // the camera's world matrix: right, up, back, position rows
     float vertical_fov{};                    // degrees
+    float near_plane{}, far_plane{};         // the view's near and far planes' distances (metres)
 };
 // Render thread: the latest picture's, while the renderer draws the local skater.
 bool latest_picture(Picture& picture) noexcept;
+// A main view the renderer set up: its camera, field of view and planes.
+struct MainView {
+    std::array<float, 16> camera{}; // world matrix: right, up, back, position rows
+    float vertical_fov{};           // degrees
+    float near_plane{}, far_plane{}; // metres; 0 when not known
+};
+// Any thread: the frame number of the main view the renderer set up last (0: none since the hooks went on). Every
+// main view the renderer sets up gets the next number, sound or not, so a frame whose view was not kept has none.
+std::uint64_t main_view_frame() noexcept;
+// That frame's main view, if it was sound and this client's camera, and is still kept (the last 16).
+bool main_view_of(std::uint64_t frame, MainView& view) noexcept;
 // Client tick: while true (and followed, follow_render), the local skater's draw packets go out
 // not visible, so this screen does not draw it; while hidden there is no picture.
 void hide_skater(bool hidden) noexcept;

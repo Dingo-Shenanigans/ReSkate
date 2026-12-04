@@ -1,4 +1,5 @@
 #include "trainer.h"
+#include "Engine/Core/Platform/user_data_paths.h"
 #include "trainer_classes.h"
 #include "trainer_gamestate.h"
 #include "trainer_jump.h"
@@ -159,6 +160,18 @@ struct State {
         std::uint64_t until{};
     };
     std::map<std::string, PluginFlip, std::less<>> plugin_flips;
+    // A plugin's preset (plugin_preset), held while the plugin wants it: everything else is off and the
+    // player's own changes wait in `before`, put back when it lets go. Nothing of it is saved.
+    struct PluginPreset {
+        std::string owner, name;
+        std::map<std::string, double, std::less<>> values;
+        std::uintptr_t asset{}; // the level's copy it was applied to (another level's copy: applied again)
+        struct Before {
+            std::vector<std::string> active;
+            std::map<std::string, double, std::less<>> entries, setups;
+        } before;
+    };
+    std::optional<PluginPreset> plugin_preset;
     UserPresets user;                                                                   // presets
     std::vector<std::string> active;                                                    // presets applied since Stock
     std::map<std::string, MapData, std::less<>> maps;
@@ -384,12 +397,8 @@ void say(logging::Level level, const std::string &text) { logging::write(level, 
 
 // ---- storage ---------------------------------------------------------------------------
 std::filesystem::path data_directory() {
-    PWSTR raw{};
-    std::filesystem::path result;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw)) && raw)
-        result = std::filesystem::path(raw) / L"ReSkate" / L"trainer";
-    if (raw) CoTaskMemFree(raw);
-    return result;
+    // Empty, as when the folder lookup failed, if the user-data folder cannot be used.
+    try { return user_data::known_folder_root() / L"trainer"; } catch (...) { return {}; }
 }
 std::filesystem::path game_directory() {
     std::vector<wchar_t> exe(32768);
@@ -975,6 +984,7 @@ void adopt(const tuning::Values &live) {
     changed(false);
 }
 std::string apply_preset(std::string_view name);
+void hold_plugin_preset();
 bool editable(std::string *why = nullptr) {
     // A guest's physics are the host's while the session enforces them: the tuning
     // (physics_tuning::enforce), and what the host shares beyond it (sync_session). Writing
@@ -1087,8 +1097,10 @@ void hold(std::uint64_t now) {
         s.ready = true;
         s.status = "Ready.";
     }
+    // A plugin's preset holds on another level's copy too (adopt put the player's own values back).
+    if (s.plugin_preset && s.plugin_preset->asset != s.asset && editable()) hold_plugin_preset();
     if (!editable()) return;
-    if (s.profile_due) {
+    if (s.profile_due && !s.plugin_preset) {
         s.profile_due = false;
         if (const auto found = s.maps.find(s.map); found != s.maps.end() && !found->second.preset.empty())
             say(logging::Level::info, "Trainer: this map's preset - " + apply_preset(found->second.preset));
@@ -1402,9 +1414,12 @@ std::string remove_preset(std::string_view name, bool matching = false) {
         }
     if (removed.empty()) return "error: no preset is called \"" + std::string(name) + "\".";
     std::erase(s.active, removed);
-    // Presets that are still on may share values with the one switched off: set theirs again.
+    // Presets that are still on may share values with the one switched off: set theirs again. One that can no longer be (one
+    // of the player's own whose values have all been frozen since) is off: it sets nothing, and shown ON it would not be
+    // what is in force.
     const auto still_on = s.active;
-    for (const auto &other : still_on) (void)apply_preset(other);
+    for (const auto &other : still_on)
+        if (apply_preset(other).starts_with("error:")) std::erase(s.active, other);
     changed();
     return std::format("{} off: {} values put back.", removed, count);
 }
@@ -1441,7 +1456,15 @@ std::string apply_preset(std::string_view name) {
             for (const auto &[key, value] : values) {
                 if (set_setup_key(key, value)) ++count;
                 else if (auto *e = find_entry(key); e && !is_locked(*e)) { set_entry(*e, value); ++count; }
+                else if (e) ++locked;
             }
+            // One of the player's own that sets nothing (every value of it frozen, or not in this game) is not applied:
+            // it is not put on, and the preset they had stays on (run's "apply"). It said "0 values set" and was put on
+            // beside the one it took the place of (the review, 2026-12-03).
+            if (count == 0)
+                return std::format("error: none of {}'s values could be set ({}).", user_name,
+                                   locked ? std::format("{} frozen: unlock them in Tune to let presets change them", locked)
+                                          : std::string("none of them is in this game"));
             applied = user_name;
             break;
         }
@@ -1464,10 +1487,15 @@ std::string apply_preset(std::string_view name) {
             break;
         }
     if (applied.empty()) return "error: no preset is called \"" + std::string(name) + "\".";
-    if (std::ranges::find(s.active, applied) == s.active.end()) s.active.push_back(applied);
+    // The ones on are kept in the order they were last applied, and set again in that order when one goes off
+    // (remove_preset): so the one applied last is set last and its values hold where they share any. Kept where it was
+    // first put on, one applied again could show ON while one put on after it held a value they share (the review,
+    // 2026-12-03).
+    std::erase(s.active, applied);
+    s.active.push_back(applied);
     changed();
     return std::format("{}: {} values set{}.", applied, count,
-                       locked ? std::format("; {} locked values left alone (untick their boxes in Tune to let presets change them)", locked) : "");
+                       locked ? std::format("; {} locked values left alone (unlock them in Tune to let presets change them)", locked) : "");
 }
 
 // ---- maps ------------------------------------------------------------------------------
@@ -2495,6 +2523,11 @@ void build_view() {
     next->status = s.status;
     next->last = s.last;
     next->editable = editable(&next->blocked);
+    if (next->editable && s.plugin_preset) {
+        next->editable = false;
+        next->blocked = s.plugin_preset->owner + " holds the trainer's " + s.plugin_preset->name +
+                        " preset while it is on; your own presets and changes come back when it lets go.";
+    }
     next->session_enforced = s.enforced;
     next->session_stock = s.competition;
     next->boosts_blocked = !s.enforced && multiplayer_session_active() && !session_boosts_allowed();
@@ -2550,6 +2583,9 @@ void build_view() {
         }
     }
     for (const auto &[name, values] : s.user) next->presets.push_back({name, std::format("{} values", values.size()), false, is_active(name)});
+    if (s.plugin_preset)
+        next->presets.push_back({s.plugin_preset->name, "Held by " + s.plugin_preset->owner + " while it is on; your presets are off until it lets go.",
+                                 false, true});
     next->slot = s.slot;
     next->auto_return = s.auto_return;
     next->hippy_height = s.hippy_height;
@@ -3041,7 +3077,8 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool playing, const std::s
 #endif
         publish(s.telemetry);
         if (s.view_due) build_view();
-        if (s.save_due && now >= s.next_save) save_store();
+        // Not while a plugin's preset holds: the player's own setup stays on disk as it was.
+        if (s.save_due && now >= s.next_save && !s.plugin_preset) save_store();
     } catch (...) {}
 }
 
@@ -3372,7 +3409,26 @@ std::string run(std::string_view verb, const std::vector<std::string> &a) {
         if (action == "apply") {
             std::string why;
             if (!editable(&why)) return "error: " + why;
-            return apply_preset(name);
+            // One of the player's own presets at a time: loading one turns off any other of theirs that is on, so MY PRESETS
+            // shows only the one loaded as on. Before, the one loaded before stayed ON beside it. Built-in presets stay on
+            // with it, as their values say. The new one first, and the others off only once it has been applied: one that
+            // cannot be leaves the player's current preset on. Turning one off sets those still on again, the new one
+            // among them, so its values end on top where they share any.
+            const auto own = [&](std::string_view preset) {
+                return std::ranges::any_of(s.user, [&](const auto &user) { return ascii_lower(user.first) == ascii_lower(preset); });
+            };
+            const auto on_before = s.active;
+            auto result = apply_preset(name);
+            if (result.starts_with("error:") || !own(name)) return result;
+            // And says which it turned off, so the one the player had does not go without a word.
+            std::string turned_off;
+            for (const auto &other : on_before) {
+                if (!own(other) || ascii_lower(other) == ascii_lower(name)) continue;
+                if (remove_preset(other).starts_with("error:")) continue;
+                turned_off += (turned_off.empty() ? "" : ", ") + other;
+            }
+            if (!turned_off.empty()) result += std::format(" {} off.", turned_off);
+            return result;
         }
         if (action == "save") {
             if (name.size() > max_preset_name) return "error: that name is too long.";
@@ -3852,8 +3908,69 @@ std::string plugin_flip_speed(std::string_view owner, float factor, unsigned hol
     s.plugin_flips.insert_or_assign(std::string(owner), State::PluginFlip{std::clamp(factor, flip_low, 10.0f), now + hold_ms});
     return {};
 }
+namespace {
+// The plugin's preset in force: everything else off (values the player locked, and other plugins'
+// values, stay), then its values. Nothing is remembered as the player's own.
+void hold_plugin_preset() {
+    auto &s = state();
+    if (!s.plugin_preset || !s.ready) return;
+    auto &held = *s.plugin_preset;
+    for (auto &e : s.entries)
+        if (e.touched && !is_locked(e) && !s.plugin_tunes.contains(e.key)) set_entry(e, e.stock, false);
+    (void)reset_setups();
+    for (const auto &[key, value] : held.values) {
+        if (set_setup_key(key, value)) continue;
+        if (auto *e = find_entry(key); e && !is_locked(*e) && !s.plugin_tunes.contains(e->key)) set_entry(*e, value, false);
+    }
+    s.active = {held.name};
+    held.asset = s.asset;
+    changed(false);
+}
+// The player's own back as they were before the plugin's preset.
+void let_go_plugin_preset() {
+    auto &s = state();
+    if (!s.plugin_preset) return;
+    const auto before = std::move(s.plugin_preset->before);
+    s.plugin_preset.reset();
+    for (auto &e : s.entries)
+        if (e.touched && !is_locked(e) && !s.plugin_tunes.contains(e.key)) set_entry(e, e.stock, false);
+    (void)reset_setups();
+    for (const auto &[key, value] : before.setups) (void)set_setup_key(key, value);
+    for (const auto &[key, value] : before.entries)
+        if (auto *e = find_entry(key); e && !is_locked(*e) && !s.plugin_tunes.contains(e->key)) set_entry(*e, value, false);
+    s.active = before.active;
+    changed(); // saved again from here on
+}
+} // namespace
+std::string plugin_preset(std::string_view owner, std::string_view name, std::optional<std::map<std::string, double, std::less<>>> values) {
+    auto &s = state();
+    if (s.plugin_preset && s.plugin_preset->owner != owner) return s.plugin_preset->owner + " holds the trainer's " + s.plugin_preset->name + " preset";
+    if (!values) {
+        let_go_plugin_preset();
+        return {};
+    }
+    if (s.plugin_preset && s.plugin_preset->name == name && s.plugin_preset->values == *values) return {};
+    if (!s.ready) return "the game's physics tuning is not read yet";
+    std::string why;
+    if (!editable(&why)) return why;
+    if (!s.plugin_preset) {
+        State::PluginPreset held;
+        held.before.active = s.active;
+        for (const auto &e : s.entries)
+            if (e.touched && !s.plugin_tunes.contains(e.key)) held.before.entries[e.key] = e.value;
+        for (const auto &one : setups())
+            if (off_stock(one)) held.before.setups[one.key] = one.get();
+        s.plugin_preset = std::move(held);
+    }
+    s.plugin_preset->owner = std::string(owner);
+    s.plugin_preset->name = std::string(name);
+    s.plugin_preset->values = std::move(*values);
+    hold_plugin_preset();
+    return {};
+}
 void release_plugin_tunes(std::string_view owner) {
     auto &s = state();
+    if (s.plugin_preset && s.plugin_preset->owner == owner) let_go_plugin_preset();
     if (const auto found = s.plugin_flips.find(owner); found != s.plugin_flips.end()) s.plugin_flips.erase(found);
     std::vector<std::string> mine;
     for (const auto &[key, tune] : s.plugin_tunes)
@@ -3874,6 +3991,18 @@ bool stage_import(std::string_view text) noexcept {
     }
 }
 std::string command(std::string_view verb, const std::vector<std::string> &arguments) {
+    // A plugin's preset holds: what would change the values or the presets in force waits for it to let go.
+    if (const auto &held = state().plugin_preset) {
+        static constexpr std::string_view changing[]{"set", "dial", "feel", "freeze", "grind", "option", "profile", "reset", "revert",
+                                                     "setup", "transition", "classes"};
+        const auto first = arguments.empty() ? std::string{} : ascii_lower(arguments[0]);
+        if (std::ranges::find(changing, verb) != std::end(changing) || (verb == "preset" && (first == "apply" || first == "remove"))) {
+            auto &s = state();
+            s.last = "error: " + held->owner + " holds the trainer's " + held->name + " preset while it is on.";
+            s.view_due = true;
+            return s.last;
+        }
+    }
     auto result = run(verb, arguments);
     // The menu shows the last answer, except for the ones a dragged slider sends every frame.
     if (verb != "set" || result.starts_with("error")) {

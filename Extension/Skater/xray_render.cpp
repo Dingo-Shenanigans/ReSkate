@@ -7,6 +7,7 @@
 #include "Engine/Game/Rendering/draw_packet.h"
 #include "Engine/Game/UI/game_view.h"
 #include "Extension/Skater/no_bail.h"
+#include "Extension/Skater/view_frames.h"
 #include <Windows.h>
 #include <atomic>
 #include <bit>
@@ -28,7 +29,7 @@ constexpr float camera_reach = 10.0f;    // metres from the client's camera: the
 
 struct State {
     std::atomic<bool> ready{}; // the hooks prepared
-    bool hooked{};             // and enabled (hook_render): client thread only
+    bool hooked{};             // enabled on first use, on the client thread
     std::uintptr_t base{};
     DrawPacket draw_original{};
     RenderView view_original{};
@@ -40,7 +41,10 @@ struct State {
     std::uint64_t skin_at{};
     std::array<float, 16> camera{};
     float vertical_fov{};
+    float near_plane{}, far_plane{};
     std::uint64_t camera_at{};
+    std::atomic<std::uint64_t> view_frame{};      // the last main view's frame number (observe_view)
+    detail::ViewFrames<MainView, 16> frames;       // the sound ones by frame, under `lock`
 };
 State& state() { static auto* value = new State; return *value; }
 
@@ -129,6 +133,7 @@ void observe_packet(std::uintptr_t object, std::uintptr_t packet) {
 void draw_packet_hook(std::uintptr_t object, std::uintptr_t packet) {
     auto& s = state();
     s.draw_original(object, packet);
+    if (!s.indices_until.load(std::memory_order_acquire)) return;
     LastError error;
     try {
         // Hidden on this screen (reskate.skater.hide): the packet goes out not visible.
@@ -141,19 +146,24 @@ void draw_packet_hook(std::uintptr_t object, std::uintptr_t packet) {
     } catch (...) { /* A lost picture is never worth the renderer. */ }
 }
 
-// The camera of the main picture: a sound world matrix, close to the client's own camera.
+// The camera of the main picture: a sound world matrix, close to the client's own camera. Every main view gets the next
+// frame number first, whether or not it is kept, so a world shader's depth can be matched to its own frame's view
+// (view_frames.h) and a frame whose view was not sound has none instead of the one before.
 void observe_view(std::uintptr_t view) {
     auto& s = state();
-    if (GetTickCount64() > s.indices_until.load(std::memory_order_acquire)) return;
     std::uint32_t kind{};
+    if (!memory::peek(view - build::view_kind_back, kind) || kind != build::main_view_kind) return;
+    const std::uint64_t frame = s.view_frame.fetch_add(1, std::memory_order_acq_rel) + 1;
     std::array<std::byte, build::view_size> data{};
-    if (!memory::peek(view - build::view_kind_back, kind) || kind != build::main_view_kind ||
-        !memory::peek_bytes(view, data.data(), data.size()))
-        return;
+    if (!memory::peek_bytes(view, data.data(), data.size())) return;
     std::array<float, 16> camera{};
     float radians{};
     std::memcpy(camera.data(), data.data() + build::view_camera_offset, sizeof(camera));
     std::memcpy(&radians, data.data() + build::view_fov_offset, sizeof(radians));
+    float near_plane{}, far_plane{};
+    std::memcpy(&near_plane, data.data() + build::view_near_offset, sizeof(near_plane));
+    std::memcpy(&far_plane, data.data() + build::view_far_offset, sizeof(far_plane));
+    if (!(near_plane > 0.001f && near_plane < 10.0f && far_plane > near_plane)) near_plane = far_plane = 0; // (not known)
     for (std::size_t row = 0; row < 4; ++row) {
         for (std::size_t axis = 0; axis < 3; ++axis)
             if (!std::isfinite(camera[row * 4 + axis]) || std::abs(camera[row * 4 + axis]) > 1e7f) return;
@@ -175,13 +185,20 @@ void observe_view(std::uintptr_t view) {
     }
     if (!(distance <= camera_reach * camera_reach)) return;
     std::lock_guard guard(s.lock);
+    s.frames.keep(frame, MainView{camera, fov, near_plane, far_plane});
+    // The x-ray's picture (the skeleton posed by it) only while a plugin follows the skater, as before.
+    if (GetTickCount64() > s.indices_until.load(std::memory_order_acquire)) return;
     s.camera = camera;
     s.vertical_fov = fov;
+    s.near_plane = near_plane, s.far_plane = far_plane;
     s.camera_at = GetTickCount64();
 }
 void render_view_hook(std::uintptr_t blackboard, std::uintptr_t current, std::uintptr_t previous, std::uint8_t jitter) {
     auto& s = state();
     s.view_original(blackboard, current, previous, jitter);
+    // Every main view is numbered while the hooks are on, followed or not (observe_view): a gap in the numbering would let
+    // a depth be matched to an older frame's view. (A read of the view's kind, and of the view itself when it is the main
+    // one: once a frame.)
     LastError error;
     try {
         observe_view(current);
@@ -220,7 +237,7 @@ bool start_render(std::uintptr_t base) noexcept {
         }
     }
     if (status == HookOk) {
-        // Both relays are published before either target is enabled (hook_render).
+        // Both relays are published before either target is enabled.
         s.draw_original = reinterpret_cast<DrawPacket>(originals[0]);
         s.view_original = reinterpret_cast<RenderView>(originals[1]);
         s.ready.store(true, std::memory_order_release);
@@ -232,28 +249,25 @@ bool start_render(std::uintptr_t base) noexcept {
     return false;
 }
 
-bool hook_render(bool on) noexcept {
+bool enable_render_hooks() noexcept {
     auto& s = state();
-    if (!s.ready.load(std::memory_order_acquire)) return !on; // nothing to hook
-    if (s.hooked == on) return true;
+    if (s.hooked) return true;
+    if (!s.ready.load(std::memory_order_acquire)) return false;
     const auto targets = render_targets(s.base);
     auto status = HookOk;
-    std::size_t changed{};
-    for (; changed < targets.size(); ++changed) {
-        status = on ? hook_enable(targets[changed]) : hook_disable(targets[changed]);
+    std::size_t enabled{};
+    for (; enabled < targets.size(); ++enabled) {
+        status = hook_enable(targets[enabled]);
         if (status != HookOk) break;
     }
     if (status == HookOk) {
-        s.hooked = on;
+        s.hooked = true;
+        logging::write(logging::Level::info, logging::Channel::graphics, "X-ray: renderer hooks enabled for this session.");
         return true;
     }
-    logging::log(logging::Level::warning, logging::Channel::graphics, "The skater x-ray could not {} its renderer hooks (status {}).",
-        on ? "enable" : "disable", static_cast<LONG>(status));
-    // Both or neither.
-    while (changed) {
-        const auto target = targets[--changed];
-        (void)(on ? hook_disable(target) : hook_enable(target));
-    }
+    logging::log(logging::Level::warning, logging::Channel::graphics, "The skater x-ray could not enable its renderer hooks (status {}).",
+        static_cast<LONG>(status));
+    while (enabled) (void)hook_disable(targets[--enabled]);
     return false;
 }
 
@@ -270,6 +284,16 @@ void follow_render(bool wanted) noexcept {
     s.indices_until.store(GetTickCount64() + lease_ms, std::memory_order_release);
 }
 
+std::uint64_t main_view_frame() noexcept { return state().view_frame.load(std::memory_order_acquire); }
+bool main_view_of(std::uint64_t frame, MainView& view) noexcept {
+    auto& s = state();
+    std::lock_guard guard(s.lock);
+    const auto kept = s.frames.of(frame);
+    if (!kept) return false;
+    view = *kept;
+    return true;
+}
+
 void hide_skater(bool hidden) noexcept { state().hiding.store(hidden, std::memory_order_release); }
 bool latest_picture(Picture& picture) noexcept {
     auto& s = state();
@@ -283,6 +307,7 @@ bool latest_picture(Picture& picture) noexcept {
     }
     picture.camera = s.camera;
     picture.vertical_fov = s.vertical_fov;
+    picture.near_plane = s.near_plane, picture.far_plane = s.far_plane;
     return true;
 }
 }

@@ -7,7 +7,10 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
+#include <string_view>
+#include <unordered_map>
 #ifdef _WIN32
 #include <Windows.h>
 #endif
@@ -22,7 +25,7 @@ std::string archive_file(std::uint16_t archive) {
 }
 
 Layout read_layout(const fs::path& path) {
-    std::ifstream input(path, std::ios::binary);
+    std::ifstream input(long_path(path), std::ios::binary);
     Layout layout{{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()}, {}};
     if (layout.buffer.size() <= native_db::envelope_size ||
         std::memcmp(layout.buffer.data(), native_db::magic, sizeof(native_db::magic)))
@@ -41,25 +44,58 @@ std::vector<std::uint32_t> GameArchives::chunks_in(const std::string& directory)
 
 #ifdef _WIN32
 struct GameArchives::Open {
-    std::mutex mutex;
-    std::map<std::wstring, HANDLE> files;
+    // An open archive is found by what a read is given: the layer's folder, the install chunk
+    // and the archive's index. Its path is only put together to open it: made for every read,
+    // and looked up one thread at a time, it was a third of what reading a mod's small
+    // documents took (550,000 reads in a merge of 26 mods; 2026-11-14).
+    struct Place {
+        std::wstring root;
+        std::uint32_t chunk{};
+        std::uint16_t archive{};
+    };
+    struct PlaceRef {
+        std::wstring_view root;
+        std::uint32_t chunk{};
+        std::uint16_t archive{};
+        PlaceRef(std::wstring_view root, std::uint32_t chunk, std::uint16_t archive) : root(root), chunk(chunk), archive(archive) {}
+        PlaceRef(const Place& place) : root(place.root), chunk(place.chunk), archive(place.archive) {}
+    };
+    struct PlaceHash {
+        using is_transparent = void;
+        std::size_t operator()(const PlaceRef& place) const noexcept {
+            return std::hash<std::wstring_view>{}(place.root) ^
+                   (static_cast<std::size_t>(place.chunk) * 0x9E3779B97F4A7C15ULL + place.archive);
+        }
+    };
+    struct PlaceEqual {
+        using is_transparent = void;
+        bool operator()(const PlaceRef& left, const PlaceRef& right) const noexcept {
+            return left.chunk == right.chunk && left.archive == right.archive && left.root == right.root;
+        }
+    };
+    // Reads look an archive up together; opening or closing one is done alone.
+    std::shared_mutex mutex;
+    std::map<std::wstring, HANDLE> files;   // by path: what is open, and what forget() closes
+    std::unordered_map<Place, HANDLE, PlaceHash, PlaceEqual> places;
     ~Open() {
         for (const auto& [path, file] : files) CloseHandle(file);
     }
 };
 void GameArchives::forget(const fs::path& file) const {
     if (!open_) return;
-    std::lock_guard lock(open_->mutex);
+    std::unique_lock lock(open_->mutex);
     if (const auto found = open_->files.find(file.wstring()); found != open_->files.end()) {
+        std::erase_if(open_->places, [&](const auto& place) { return place.second == found->second; });
         CloseHandle(found->second);
         open_->files.erase(found);
     }
 }
 void GameArchives::close_all() const {
     if (!open_) return;
-    std::lock_guard lock(open_->mutex);
+    std::unique_lock lock(open_->mutex);
     for (const auto& [path, file] : open_->files) CloseHandle(file);
     open_->files.clear();
+    open_->places.clear();
 }
 #else
 struct GameArchives::Open {};
@@ -72,7 +108,8 @@ void GameArchives::keep_open() { if (!open_) open_ = std::make_shared<Open>(); }
 GameArchives::GameArchives(fs::path root, const native_db::Node& layout) : root_(std::move(root)) {
     std::map<std::set<std::uint16_t>, std::vector<std::string>> byArchives;
     std::error_code error;
-    const auto win32 = root_ / "Win32";
+    // Gone through in its long form, so a folder past 260 characters is listed too.
+    const auto win32 = long_path(root_ / "Win32", true);
     for (fs::recursive_directory_iterator it(win32, error), end; it != end && !error; it.increment(error)) {
         if (!it->is_regular_file(error) || error) { error.clear(); continue; }
         if (ascii_lower(path_utf8(it->path().extension())) != ".cas") continue;
@@ -136,18 +173,25 @@ fb::BinaryBundle GameArchives::read_manifest(const fs::path& root, const fb::Cas
 
 std::vector<std::byte> GameArchives::read(const fs::path& root, const fb::CasIdentifier& location,
                                           std::uint32_t offset, std::uint32_t size) const {
-    const auto path = root / "Win32" / fs::path(directory(location.installChunk)) /
-        fs::path(archive_file(location.archive));
+    const auto archive_path = [&] {
+        return root / "Win32" / fs::path(directory(location.installChunk)) / fs::path(archive_file(location.archive));
+    };
 #ifdef _WIN32
     if (open_) {
         HANDLE file{};
         {
-            std::lock_guard lock(open_->mutex);
+            std::shared_lock lock(open_->mutex);
+            const auto found = open_->places.find(Open::PlaceRef{root.native(), location.installChunk, location.archive});
+            if (found != open_->places.end()) file = found->second;
+        }
+        const auto path = file ? fs::path() : archive_path();
+        if (!file) {
+            std::unique_lock lock(open_->mutex);
             auto& held = open_->files[path.wstring()];
             if (!held) {
                 // Shared in full: the game, a mod manager or this merge may hold, link or
                 // append to the same file meanwhile.
-                held = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                held = CreateFileW(long_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
                 if (held == INVALID_HANDLE_VALUE) {
                     open_->files.erase(path.wstring());
@@ -155,22 +199,23 @@ std::vector<std::byte> GameArchives::read(const fs::path& root, const fb::CasIde
                 }
             }
             file = held;
+            open_->places.insert_or_assign(Open::Place{root.native(), location.installChunk, location.archive}, file);
         }
         std::vector<std::byte> bytes(size);
         // Read at the offset itself, not at a file position threads would share.
         for (std::uint32_t done = 0; done < size;) {
             OVERLAPPED at{};
             at.Offset = offset + done; // an archive's payloads are addressed in 32 bits
-            if (at.Offset < offset) throw std::runtime_error("Cannot read " + path_utf8(path));
             DWORD read{};
-            if (!ReadFile(file, bytes.data() + done, size - done, &read, &at) || !read)
-                throw std::runtime_error("Cannot read " + path_utf8(path));
+            if (at.Offset < offset || !ReadFile(file, bytes.data() + done, size - done, &read, &at) || !read)
+                throw std::runtime_error("Cannot read " + path_utf8(archive_path()));
             done += read;
         }
         return bytes;
     }
 #endif
-    std::ifstream input(path, std::ios::binary);
+    const auto path = archive_path();
+    std::ifstream input(long_path(path), std::ios::binary);
     if (!input) throw std::runtime_error("Cannot open " + path_utf8(path));
     input.seekg(static_cast<std::streamoff>(offset));
     std::vector<std::byte> bytes(size);
@@ -192,7 +237,7 @@ std::optional<std::uint64_t> GameArchives::archive_size(const fs::path& root, co
     const auto known = sizes_.find(path.wstring());
     if (known != sizes_.end()) return known->second;
     std::error_code error;
-    const auto size = fs::file_size(path, error);
+    const auto size = fs::file_size(long_path(path), error);
     const auto result = error ? std::optional<std::uint64_t>{} : std::optional<std::uint64_t>{size};
     sizes_.emplace(path.wstring(), result);
     return result;

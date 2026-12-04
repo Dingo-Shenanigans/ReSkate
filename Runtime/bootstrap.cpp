@@ -9,6 +9,7 @@
 #include "Extension/Boot/ea_app_block.h"
 #include "Extension/Boot/ea_service_block.h"
 #include "Extension/Boot/descriptor_heap_size.h"
+#include "Extension/Rendering/frame_generation_retain.h"
 #include "Extension/Boot/game_fatal_dump.h"
 #include "Extension/Boot/eadp_errors_arena.h"
 #include "Extension/Assets/native_patch_support.h"
@@ -23,6 +24,7 @@
 #include "Extension/World/world_pool_usage.h"
 #include "Extension/World/physics_world_size.h"
 #include "Extension/World/spatial_cull_ids.h"
+#include <algorithm>
 #include <format>
 #include <string>
 
@@ -50,6 +52,27 @@ bool initialize_bootstrap(std::uintptr_t base, std::string& failure) {
         return false;
     }
     logging::write(logging::Level::info, Channel::hooks, "Microsoft Detours hook service ready.");
+    // The service waits for a thread that is ending and starts its transaction over without a
+    // word (hooks.cpp, exiting_wait_ms). Said here, so a log shows when an install met one and
+    // what the wait cost. A transaction that failed all the same is a warning: its caller says
+    // which hook it was. A thread id of the transaction's snapshot that had passed to another
+    // process's thread (hooks.cpp, collect()) is no ending thread and cost no wait: its own line.
+    hook_observe_retries([](const HookRetries& met, HookStatus result) {
+        if (met.reused_ids)
+            logging::write(logging::Level::info, logging::Channel::hooks, std::format(
+                "A hook transaction passed over {} thread id(s) that, since its snapshot, had gone to a thread of another process it may not open.",
+                met.reused_ids));
+        if (!met.tries && !met.waited_us) return;
+        const auto cost = std::format("started over {} time(s), waited {:.3f} ms in all, {:.3f} ms at the longest",
+            met.tries, static_cast<double>(met.waited_us) / 1000.0, static_cast<double>(met.longest_wait_us) / 1000.0);
+        if (result == HookOk)
+            logging::write(logging::Level::info, logging::Channel::hooks, std::format(
+                "A hook transaction waited for a thread that was ending (last: thread {}): {}.", met.thread_id, cost));
+        else
+            logging::write(logging::Level::warning, logging::Channel::hooks, std::format(
+                "A hook transaction failed after it met a thread that refused suspension (last: thread {}): {}; {}.",
+                met.thread_id, cost, hook_status_string(result)));
+    });
     // The memory ledger, when RESKATE_MEMORY_TRACE asks for it: here, while the game is still
     // suspended and before the pools below are enlarged, so it sees who makes all of them.
     console::start_memory_trace_from_environment();
@@ -85,6 +108,18 @@ bool initialize_bootstrap(std::uintptr_t base, std::string& failure) {
     // the densest levels outgrow them.)
     error.clear(); ready = start_descriptor_heap_size(base, error);
     (void)stage(Channel::graphics, "Descriptor heaps: 1,000,000, with 524,288 a frame", ready, error);
+    // (Not needed for the game to run: a mismatch leaves frame generation remaking its resources at
+    // each of the game's one-frame offs, the stalls it had before.)
+    error.clear(); ready = start_frame_generation_retain(base, error);
+    (void)stage(Channel::graphics, "Frame generation keeps its resources through one-frame offs", ready, error);
+    {
+        const auto single_frame = std::min(frame_descriptor_cap, (heap_descriptor_total - persistent_descriptors) / frames_in_flight);
+        const auto line = single_heap_layout
+            ? std::format("Descriptor heaps: one heap of {}, with {} a frame", heap_descriptor_total, single_frame)
+            : std::format("Descriptor heaps: {} each, with {} a frame", persistent_descriptors + split_frame_descriptor_cap,
+                  split_frame_descriptor_cap);
+        (void)stage(Channel::graphics, line.c_str(), ready, error);
+    }
     error.clear(); ready = start_user_data_redirect(error);
     if (!stage(Channel::runtime, "Separate game user data", ready, error)) return false;
     error.clear(); ready = start_ea_app_block(error);

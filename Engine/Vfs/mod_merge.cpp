@@ -4,6 +4,7 @@
 #include "content_catalogs.h"
 #include "mod_item_sources.h"
 #include "mod_merge_internal.h"
+#include "mod_merge_verify.h"
 #include "mod_conflicts.h"
 #include "mod_store_copies.h"
 #include "native_db.h"
@@ -20,6 +21,7 @@
 #include <exception>
 #include <iterator>
 #include <limits>
+#include <cstdio>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -36,8 +38,8 @@ constexpr std::string_view launch_level_registry = "win32/globals.toc";
 // The root level: its sublevel manager lists every map, and it carries the
 // shader-state tables (material rows) and the material grid maps add to. The
 // renderer prepares the shader tables once, at launch, so the root must not
-// change under it while the game runs: every installed map's root edits go in
-// at launch, disabled ones included, and a live merge keeps them as they are.
+// change under it while the game runs: a live merge keeps the root edits of
+// every map the game has loaded as they are, also of one disabled since.
 constexpr std::string_view root_level = "win32/levels/game/dingolevel_root/dingolevel_root.toc";
 // Superbundles the game mounts once, at launch. The merged patch always carries
 // its own copy of each, even one no enabled mod changes, so a mod enabled or
@@ -107,21 +109,19 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
         std::vector<const Mod*> mods;
         for (const auto& mod : catalog.mods) if (mod.provides_layout) mods.push_back(&mod);
         // With no mod enabled the patch stays, holding the game's own copy of
-        // what it reads at launch (and any disabled mods' archives), so a mod
-        // enabled or added later loads without a restart.
+        // what it reads at launch, so a mod enabled or added later loads
+        // without a restart.
         std::map<const Mod*, RelativeFiles> modFiles;
         for (const auto* mod : mods) modFiles[mod] = scan(mod->directory);
 
         // What the store sells comes from the content cache, which the launcher installs.
         const bool storeKnown = content_cache::installed();
-        // Disabled mods count too: their archives and map registration are placed at launch.
-        auto fingerprint = merge_fingerprint(catalog, mods, modFiles, storeKnown);
-        for (const auto& mod : catalog.inactive)
-            fingerprint += " inactive " + mod.name + " " + mod_fingerprint(mod.directory);
+        // A disabled mod is no part of it: nothing of one is in the patch.
+        const auto fingerprint = merge_fingerprint(catalog, mods, modFiles, storeKnown);
         if (options.live) {
-            fs::remove(output / stamp_file, error);
+            fs::remove(long_path(output / stamp_file), error);
         } else if (auto previous = previous_merge(output, fingerprint);
-                   previous && (!storeKnown || fs::exists(output / item_sources_file, error))) {
+                   previous && (!storeKnown || fs::exists(long_path(output / item_sources_file), error))) {
             // (A patch from before items were traced to their mods is built again, once.)
             return std::move(*previous);
         }
@@ -175,7 +175,7 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
                 if (!source.keys.empty()) itemSources->push_back(std::move(source));
             }
         }
-        if (!options.live) fs::remove_all(output, error);
+        if (!options.live) fs::remove_all(long_path(output, true), error);
         lap("checking the mods");
 
         // Progress: each mod's archives, the material grid, a live merge's load
@@ -210,8 +210,7 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
         // would carry the old build's layout, and the game then waits on the
         // splash for bundles that layout places wrongly.
         auto parsedLayout = vfs::read_layout(catalog.data_root / L"Data" / L"layout.toc");
-        std::vector<const Mod*> layoutSources = mods;
-        if (layoutSources.empty() && !catalog.inactive.empty()) layoutSources.push_back(&catalog.inactive.front());
+        const std::vector<const Mod*>& layoutSources = mods;
         auto& layout = parsedLayout.root;
         const auto baseRoot = catalog.data_root / L"Data";
         const auto gameRoot = catalog.data_root;
@@ -247,15 +246,24 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
         };
 
         // Where every mod's archives go. The launch's merge places the archives
-        // of every installed mod, disabled ones too, and records it: a merge
-        // while the game runs must not move an archive the game may hold open,
-        // so it reuses that record, and a mod disabled at launch can then be
-        // enabled without a restart.
+        // of the enabled mods and records it: a merge while the game runs must
+        // not move an archive the game may hold open, so it reuses that record.
+        //
+        // A disabled mod is not there at all for the launch's merge: none of its
+        // archives are linked or declared, and a disabled map is in neither the
+        // level registry nor the root level (it was, to be ready to enable, and a
+        // map that was off still had its shader rows and surfaces in the game;
+        // 2026-11-14). Enabled while the game runs, it is placed as a mod
+        // installed since launch is. Only a merge while the game runs still
+        // places a disabled mod, and only one the game has loaded (it is in the
+        // record): its archives and its registration stay as the game holds them
+        // until the next launch.
         const auto placementsPath = output / placements_file;
         PlacementRecord record;
         if (options.live) record = read_placements(placementsPath);
         std::vector<const Mod*> placedMods = mods;
-        for (const auto& mod : catalog.inactive) placedMods.push_back(&mod);
+        if (options.live)
+            for (const auto& mod : catalog.inactive) placedMods.push_back(&mod);
         // A mod whose files changed since its archives were placed (updated, or removed and
         // installed again at another version, while the game runs) is forgotten here and so
         // placed again below, as one installed since launch is; the old archives stay where
@@ -273,16 +281,15 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
             }
         for (const auto* mod : placedMods) {
             const bool active = std::find(mods.begin(), mods.end(), mod) != mods.end();
-            if (options.live && !active && !record.mods.contains(mod->name)) continue; // installed since launch, still off
+            if (!active && !record.mods.contains(mod->name)) continue; // never loaded by the running game
             const auto files = active ? modFiles[mod] : scan(mod->directory);
-            if (!active) modFiles[mod] = files; // the material grid plan reads a disabled map's root edits too
+            if (!active) modFiles[mod] = files; // the material grid plan reads its root edits too
             if (active) advance("Linking " + mod->name);
             for (const auto& relative : files.tocs) {
                 // A map registers itself in globals (its level description and
                 // the root's on-demand entry), which the game reads only at
-                // launch. A disabled map's globals go in too, so enabling it
-                // later only needs what is read at each load; while its level
-                // and root TOCs are left out it cannot load.
+                // launch. One the game loaded and that was disabled since keeps
+                // that registration; with its level TOCs left out it cannot load.
                 if (!active && !(mod->provides_levels &&
                                  (ascii_lower(relative) == launch_level_registry || ascii_lower(relative) == root_level)))
                     continue;
@@ -308,13 +315,13 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
                     auto directory = ascii_lower(path.parent_path().generic_string());
                     if (directory.starts_with("win32/")) directory.erase(0, 6);
                     const auto target = inside(output, path.parent_path() / archive_file(manifestArchive));
-                    if (!fs::exists(target, error))
+                    if (!fs::exists(long_path(target), error))
                         throw std::runtime_error(mod->name + " needs a restart: the patch has no archive 1 in " + directory);
                     // Checked before anything is appended: past 4 GB the mod's
                     // payloads could not be addressed, and the next launch
                     // gives it an archive of its own anyway.
-                    const auto held = fs::file_size(target, error);
-                    const auto added = error ? std::uintmax_t{} : fs::file_size(mod->directory / path, error);
+                    const auto held = fs::file_size(long_path(target), error);
+                    const auto added = error ? std::uintmax_t{} : fs::file_size(long_path(mod->directory / path), error);
                     if (error || held + added > std::numeric_limits<std::uint32_t>::max())
                         throw std::runtime_error(mod->name + " needs a restart: the patch's archive 1 in " + directory +
                                                  " has no room left for it while the game runs");
@@ -370,16 +377,10 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
                     spot.offset = append_file(mod->directory / path, inside(output, path));
                 }
                 placements[mod].at.emplace(std::pair{directory, number}, spot);
-                // A disabled mod's archives are read by no TOC yet, so nothing
-                // else declares them; the engine only accepts archives
-                // declared at launch.
-                if (!active)
-                    for (const auto chunk : store.chunks_in(directory)) used.emplace(chunk, spot.archive);
                 if (spot.archive != number || spot.offset)
                     report.notes.push_back(mod->name + ": " + directory + "/cas_" +
                         std::to_string(number) + " placed as cas_" + std::to_string(spot.archive) +
-                        (spot.offset ? " at byte " + std::to_string(spot.offset) : std::string{}) +
-                        (active ? "" : " (disabled, ready to enable)"));
+                        (spot.offset ? " at byte " + std::to_string(spot.offset) : std::string{}));
                 ++report.archives;
             }
             placements[mod].fingerprint = mod_fingerprint(mod->directory);
@@ -396,8 +397,8 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
             for (const auto& [directory, declared] : declaredIn) {
                 if (!declared.contains(manifestArchive)) continue;
                 const auto path = inside(output, fs::path(L"Win32") / fs::path(directory) / archive_file(manifestArchive));
-                if (fs::exists(path, error)) continue;
-                fs::create_directories(path.parent_path(), error);
+                if (fs::exists(long_path(path), error)) continue;
+                fs::create_directories(long_path(path.parent_path()), error);
                 write_file(path, {});
             }
         lap("linking");
@@ -421,17 +422,18 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
         }
         std::vector<std::string> rootNames;
         for (const auto* mod : rootMods) rootNames.push_back(mod->name);
-        // Unchanged since the root was last written (only maps enabled or
-        // disabled that were installed at launch): the file stays, byte for byte.
+        // Unchanged since the root was last written (only maps the game has
+        // loaded enabled or disabled): the file stays, byte for byte.
         const bool keepRoot = options.live && rootNames == record.root && !rootNames.empty() &&
-                              fs::exists(output / fs::path(root_level), error);
+                              fs::exists(long_path(output / fs::path(root_level)), error);
         record.root = rootNames;
         // Without steps of their own, the material grid and the asset overrides showed
         // the last "Linking" for as long as they ran
         // (https://github.com/Dingo-Shenanigans/ReSkate/issues/138).
         advance("Planning the material grid");
         // rootMods belongs to providers; finish using it before erasing its node.
-        const auto grid = plan_material_grid(rootMods, modFiles, store, baseRoot, gameRoot, report);
+        const auto grid = plan_material_grid(rootMods, modFiles, store, baseRoot, gameRoot, report, readers - 1, options.live,
+                                             catalog.root / grid_cache_file);
         if (rootMods.empty()) {
             providers.erase(std::string(root_level));
             std::erase_if(superbundles, [](const std::string& relative) { return ascii_lower(relative) == root_level; });
@@ -450,9 +452,9 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
                 if (mod->name == name)
                     for (auto& chunk : chunks) store.shift(chunk.location, chunk.offset, &placements[mod]);
         lap("asset overrides");
-        // The count above missed the root level when only a disabled map brings it, and
-        // that is merged too: from here each superbundle is a step, then the layout.
-        progress.total = progress.done + superbundles.size() + 1;
+        // The count above missed the root level when only a map disabled since it was loaded
+        // brings it, and that is merged too: from here each superbundle is a step, then the layout.
+        progress.total = progress.done + superbundles.size() + 2;
 
         // Each superbundle is merged by itself: it reads the game's and the mods' files and
         // what was worked out above, and what it writes waits in its own copy of the store
@@ -465,6 +467,21 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
         for (const auto* mod : mods) fingerprints.emplace(mod->name, mod_fingerprint(mod->directory));
         for (const auto& mod : catalog.inactive) fingerprints.emplace(mod.name, mod_fingerprint(mod.directory));
         ScanCache scans(catalog.root / scan_cache_file, std::move(fingerprints));
+        // What it has nothing for is read first, on every thread: none of it waits on another
+        // mod, where a superbundle is merged by one thread from start to end. (The threads read
+        // one small payload at a time and hold next to nothing, so there may be more of them
+        // than of the superbundle jobs, which each hold a superbundle.)
+        {
+            std::vector<std::pair<const Mod*, std::string>> unread;
+            for (const auto& relative : superbundles) {
+                if (keepRoot && ascii_lower(relative) == root_level) continue;
+                for (const auto* mod : providers.at(ascii_lower(relative))) unread.emplace_back(mod, relative);
+            }
+            advance("Reading the mods");
+            scan_mods(unread, store, baseRoot, gameRoot, scans,
+                      (options.live ? readers : std::min<std::size_t>(cores, 16)) - 1, options.live);
+            lap("reading the mods");
+        }
         struct Job {
             std::string relative;
             std::optional<CasStore> store;   // waiting: what the merge wrote
@@ -517,6 +534,15 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
                 job.failure = std::current_exception();
             }
         };
+        // The order the threads take them in: the superbundles most mods ship first. Every map
+        // ships the root level, which makes it the longest to merge by far, and started in its
+        // turn it was still being merged when everything else had finished. (They are settled
+        // in their own order whichever is merged first.)
+        std::vector<std::size_t> startOrder(jobs.size());
+        for (std::size_t index = 0; index < startOrder.size(); ++index) startOrder[index] = index;
+        std::ranges::stable_sort(startOrder, [&](std::size_t left, std::size_t right) {
+            return providers.at(ascii_lower(jobs[left].relative)).size() > providers.at(ascii_lower(jobs[right].relative)).size();
+        });
         std::mutex jobsMutex;
         std::condition_variable jobDone;
         std::atomic<std::size_t> nextJob{0};
@@ -538,8 +564,9 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
                     // (Under the game's own threads, so a merge shows as a wait and not as stutter.)
                     if (options.live) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     for (;;) {
-                        const auto mine = nextJob.fetch_add(1);
-                        if (mine >= jobs.size() || stopJobs) return;
+                        const auto turn = nextJob.fetch_add(1);
+                        if (turn >= jobs.size() || stopJobs) return;
+                        const auto mine = startOrder[turn];
                         run(jobs[mine]);
                         {
                             std::lock_guard lock(jobsMutex);
@@ -549,6 +576,44 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
                     }
                 });
         } catch (const std::system_error&) {} // fewer threads, or none: this one does the rest
+        // Once a superbundle's bytes are placed, writing its TOC waits on nothing else. The ones
+        // placed while the next was still being merged are written together, on several
+        // threads: with a hundred maps, nearly all of them have been merged by the time the root
+        // level has, and writing and reading back their TOCs one after another was a quarter of
+        // the wait for the superbundles (2026-11-14).
+        std::vector<Job*> placed;
+        const auto publish = [&] {
+            std::mutex failureMutex;
+            std::exception_ptr failure;
+            for_each_index(placed.size(), wantedWorkers, options.live, [&](std::size_t at) {
+                try {
+                    auto& job = *placed[at];
+                    for (auto& [index, region] : job.held) {
+                        for (auto& file : region.files) job.store->settled(file.location, file.offset);
+                        job.merged.bundles[index].region = fb::write_bundle_region(region.files, region.inlineManifest);
+                    }
+                    for (auto& chunk : job.merged.chunks) job.store->settled(chunk.location, chunk.offset);
+                    auto bytes = fb::write_patch_toc(job.merged.bundles, job.merged.chunks, job.merged.flags);
+                    // Read the result back before publishing it: a TOC whose perfect
+                    // hash does not resolve would take the game down at load time.
+                    const auto check = fb::read_toc(bytes);
+                    fb::verify_toc(check);
+                    if (check.bundles.size() != job.merged.bundles.size() ||
+                        check.chunks.size() != job.merged.chunks.size())
+                        throw std::runtime_error("Merged TOC did not round-trip: " + job.relative);
+                    write_file(inside(output, fs::path(job.relative)), bytes);
+                    // Done with: a big merge would otherwise hold every superbundle's until the end.
+                    job.merged = {};
+                    job.held = {};
+                    job.store.reset();
+                } catch (...) {
+                    std::lock_guard lock(failureMutex);
+                    if (!failure) failure = std::current_exception();
+                }
+            });
+            placed.clear();
+            if (failure) std::rethrow_exception(failure);
+        };
         std::size_t settledJobs{};
         for (const auto& relative : superbundles) {
             if (keepRoot && ascii_lower(relative) == root_level) {
@@ -569,13 +634,9 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
                 jobDone.wait(lock, [&] { return job.done; });
             }
             if (job.failure) std::rethrow_exception(job.failure);
-            // What it wrote goes into the patch's archives now, and what points at it follows.
+            // What it wrote goes into the patch's archives now, and what points at it follows
+            // (publish).
             store.settle(*job.store);
-            for (auto& [index, region] : job.held) {
-                for (auto& file : region.files) job.store->settled(file.location, file.offset);
-                job.merged.bundles[index].region = fb::write_bundle_region(region.files, region.inlineManifest);
-            }
-            for (auto& chunk : job.merged.chunks) job.store->settled(chunk.location, chunk.offset);
             for (const auto& [installChunk, archive] : job.used)
                 used.emplace(installChunk, CasStore::placeholder(archive) ? manifestArchive : archive);
             report.mergedBundles += job.report.mergedBundles;
@@ -599,21 +660,16 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
                 for (auto& area : row.areas)
                     if (std::ranges::find(same->areas, area) == same->areas.end()) same->areas.push_back(std::move(area));
             }
-            auto bytes = fb::write_patch_toc(job.merged.bundles, job.merged.chunks, job.merged.flags);
-            // Read the result back before publishing it: a TOC whose perfect
-            // hash does not resolve would take the game down at load time.
-            const auto check = fb::read_toc(bytes);
-            fb::verify_toc(check);
-            if (check.bundles.size() != job.merged.bundles.size() ||
-                check.chunks.size() != job.merged.chunks.size())
-                throw std::runtime_error("Merged TOC did not round-trip: " + relative);
-            write_file(inside(output, fs::path(relative)), bytes);
             ++report.superbundles;
-            // Done with: a big merge would otherwise hold every superbundle's until the end.
-            job.merged = {};
-            job.held = {};
-            job.store.reset();
+            placed.push_back(&job);
+            // (The next one merged already is placed first, and written with this one.)
+            const bool nextMerged = !workers.empty() && settledJobs < jobs.size() && [&] {
+                std::lock_guard lock(jobsMutex);
+                return jobs[settledJobs].done;
+            }();
+            if (!nextMerged) publish();
         }
+        publish();
 
         // A live merge takes out the TOCs of superbundles no enabled mod ships
         // any more, so the next load reads the game's own copy instead.
@@ -623,159 +679,27 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
             if (options.live)
                 for (const auto& previous : record.tocs)
                     if (!written.contains(ascii_lower(previous)) && [&] {
-                            try { return fs::remove(inside(output, fs::path(previous)), error); } catch (const std::exception&) { return false; }
+                            try { return fs::remove(long_path(inside(output, fs::path(previous))), error); } catch (const std::exception&) { return false; }
                         }())
                         report.removed_tocs.push_back(previous);
             record.tocs = superbundles;
             write_placements(placementsPath, record);
             write_map_meshes(output / map_meshes_file, report.map_meshes);
         }
+        store.finish();
         scans.save();
         lap("superbundles");
 
         // The layout lists every superbundle the merged layer now provides.
         advance("Writing the layout");
-        auto* list = layout.field("superBundles");
-        if (!list || list->type != 1) throw std::runtime_error("layout.toc has no superBundles list");
-        std::set<std::string, std::less<>> known;
-        for (const auto& row : list->children) {
-            const auto* name = row.field("name");
-            if (name && name->type == 7) known.emplace(ascii_lower(name->text));
-        }
-        // A mod's own layout.toc. A damaged one is that mod's problem: the merge runs again without it.
-        const auto mod_layout = [&](const Mod& mod) -> std::optional<vfs::Layout> {
-            try {
-                return vfs::read_layout(mod.directory / L"layout.toc");
-            } catch (const std::exception& error) {
-                report.problems[mod.name].push_back(std::string("layout.toc could not be read: ") + error.what());
-                return std::nullopt;
-            }
-        };
-        for (const auto* mod : mods) {
-            const auto ownLayout = mod_layout(*mod);
-            if (!ownLayout) continue;
-            const auto& own = ownLayout->root;
-            const auto* ownManifest = own.field("installManifest");
-            const auto* ownChunks = ownManifest ? ownManifest->field("installChunks") : nullptr;
-            if (!ownChunks) continue;
-            for (const auto& chunk : ownChunks->children) {
-                const auto* chunkName = chunk.field("name");
-                const auto* held = chunk.field("superbundles");
-                if (!chunkName || !held) continue;
-                for (const auto& entry : held->children)
-                    if (entry.type == 7) report.superbundle_chunks.emplace_back(entry.text, chunkName->text);
-            }
-        }
-        for (const auto* mod : layoutSources) {
-            const auto otherLayout = mod_layout(*mod);
-            if (!otherLayout) continue;
-            const auto& other = otherLayout->root;
-            const auto* otherList = other.field("superBundles");
-            if (!otherList) continue;
-            for (const auto& row : otherList->children) {
-                const auto* name = row.field("name");
-                if (!name || name->type != 7 || !known.emplace(ascii_lower(name->text)).second) continue;
-                // The list is ordered by name and the engine searches it that
-                // way, so an entry appended at the end is never found.
-                const auto key = ascii_lower(name->text);
-                auto at = list->children.begin();
-                for (; at != list->children.end(); ++at) {
-                    const auto* existing = at->field("name");
-                    if (existing && existing->type == 7 && ascii_lower(existing->text) > key) break;
-                }
-                list->children.insert(at, native_db::make_named_record("name", name->text));
-                report.notes.push_back("Merged layout adds " + name->text + " from " + mod->name);
-            }
-
-            // The superbundle list is only half of it: each install chunk in the
-            // manifest names the superbundles it holds, and that is what tells
-            // the engine where a bundle's data lives. Without it the level is
-            // requested and then waits for content that is never located.
-            auto* chunks = layout.field("installManifest")
-                ? layout.field("installManifest")->field("installChunks") : nullptr;
-            const auto* otherManifest = other.field("installManifest");
-            const auto* otherChunks = otherManifest ? otherManifest->field("installChunks") : nullptr;
-            if (!chunks || !otherChunks) continue;
-            for (const auto& source : otherChunks->children) {
-                const auto* sourceName = source.field("name");
-                const auto* sourceList = source.field("superbundles");
-                if (!sourceName || !sourceList) continue;
-                Node* target{};
-                for (auto& candidate : chunks->children) {
-                    const auto* candidateName = candidate.field("name");
-                    if (candidateName && candidateName->text == sourceName->text) { target = &candidate; break; }
-                }
-                auto* targetList = target ? target->field("superbundles") : nullptr;
-                if (!targetList) continue;
-                for (const auto& entry : sourceList->children) {
-                    if (entry.type != 7) continue;
-                    const auto key = ascii_lower(entry.text);
-                    bool held{};
-                    for (const auto& existing : targetList->children)
-                        if (existing.type == 7 && ascii_lower(existing.text) == key) { held = true; break; }
-                    if (held) continue;
-                    auto position = targetList->children.begin();
-                    for (; position != targetList->children.end(); ++position)
-                        if (position->type == 7 && ascii_lower(position->text) > key) break;
-                    Node added;
-                    added.type = 7;
-                    added.text = entry.text;
-                    // A string node is written from its payload, terminator included.
-                    added.owned.assign(entry.text.begin(), entry.text.end());
-                    added.owned.push_back(0);
-                    targetList->children.insert(position, std::move(added));
-                    report.notes.push_back("Merged layout puts " + entry.text + " in " + sourceName->text);
-                }
-            }
-        }
-        // Declare the re-indexed archives, and only under the install chunks the
-        // merged patch really reads them from: a record for an install chunk
-        // that has no such file sends the engine looking for one that is absent.
-        const auto declare = [&](const char* field) {
-            auto* node = layout.field(field);
-            if (!node || node->type != 19) return;
-            const auto source = node->payload();
-            if (source.size() % 8) throw std::runtime_error(std::string(field) + " is not a record table");
-            std::vector<unsigned char> table(source.begin(), source.end());
-            std::size_t added{};
-            for (const auto& [installChunk, archive] : used) {
-                const std::array<unsigned char, 4> id{
-                    static_cast<unsigned char>(installChunk & 0xFF),
-                    static_cast<unsigned char>((installChunk >> 8) & 0xFF),
-                    static_cast<unsigned char>((installChunk >> 16) & 0xFF),
-                    static_cast<unsigned char>((installChunk >> 24) & 0xFF)};
-                // The table is grouped by install chunk and every group the game
-                // ships is ordered by archive index, so a new archive goes inside
-                // its own group and in that order, not after it and not last.
-                std::size_t insertAt{};
-                bool owns{}, already{}, placed{};
-                for (std::size_t at = 0; at + 8 <= table.size(); at += 8) {
-                    if (std::memcmp(table.data() + at + 2, id.data(), id.size())) continue;
-                    owns = true;
-                    const auto current = static_cast<std::uint16_t>(table[at] | (table[at + 1] << 8));
-                    if (current == archive) already = true;
-                    if (!placed && current > archive) { insertAt = at; placed = true; }
-                    if (!placed) insertAt = at + 8;
-                }
-                if (!owns || already) continue;
-                std::array<unsigned char, 8> record{};
-                record[0] = static_cast<unsigned char>(archive & 0xFF);
-                record[1] = static_cast<unsigned char>(archive >> 8);
-                std::memcpy(record.data() + 2, id.data(), id.size());
-                table.insert(table.begin() + static_cast<std::ptrdiff_t>(insertAt),
-                             record.begin(), record.end());
-                ++added;
-            }
-            if (!added) return;
-            report.notes.push_back(std::string(field) + ": declared " + std::to_string(added) +
-                " patch archive(s)");
-            node->owned = std::move(table);
-            node->bytes = {};
-        };
-        declare("layeredInstallChunkFiles");
-        declare("unlayeredInstallChunkFiles");
+        merge_layout(layout, mods, layoutSources, used, report);
 
         if (itemSources) {
+            // An item the player left out of a mod is not from it: the game does not have it.
+            for (auto& source : *itemSources)
+                if (const auto left = overrides.left_out_items.find(source.mod); left != overrides.left_out_items.end())
+                    std::erase_if(source.keys, [&](const std::string& key) { return left->second.contains(key); });
+            std::erase_if(*itemSources, [](const ItemSource& source) { return source.keys.empty(); });
             try {
                 write_item_sources(output / item_sources_file, *itemSources);
             } catch (const std::exception& failure) {
@@ -789,6 +713,46 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
             file.insert(file.end(), rebuilt.begin(), rebuilt.end());
             write_file(output / L"layout.toc",
                        std::span<const std::byte>(reinterpret_cast<const std::byte*>(file.data()), file.size()));
+
+            // The patch read back as the game reads it, against the rules a built mod is held
+            // to (mod_merge_verify.h): what is broken is named with the mod whose archive holds
+            // it, before the game meets it. Before the stamp, which keeps the notes.
+            advance("Checking the merged patch");
+            const auto checked = check_patch(gameRoot, output, superbundles, [&](const fb::BundleFileInfo& payload) -> std::string {
+                if (const auto* directory = store.find_directory(payload.location.installChunk))
+                    for (const auto& [mod, placement] : placements) {
+                        auto archive = payload.location.archive;
+                        auto offset = payload.offset;
+                        if (unshift(placement, *directory, archive, offset)) return mod->name;
+                    }
+                return "the merge";
+            });
+            // One line for each mod and kind of problem (its words without their numbers), with
+            // how many assets have it and the first of them.
+            struct Seen {
+                std::size_t count{};
+                const PatchCheck::Finding* first{};
+            };
+            std::map<std::pair<std::string, std::string>, Seen> kinds;
+            for (const auto& finding : checked.findings) {
+                std::string kind;
+                for (const auto character : finding.what)
+                    if (!(character >= '0' && character <= '9')) kind += character;
+                auto& seen = kinds[{finding.owner, kind}];
+                if (!seen.count++) seen.first = &finding;
+            }
+            for (const auto& [key, seen] : kinds)
+                report.notes.push_back(key.first + ": " + seen.first->bundle + ": " + seen.first->asset + ": " + seen.first->what +
+                                       (seen.count > 1 ? " (and " + std::to_string(seen.count - 1) + " more asset(s) like it)" : "") +
+                                       " (format check of the merged patch)");
+            char took[32]{};
+            std::snprintf(took, sizeof(took), "%.1f", checked.seconds);
+            report.notes.push_back("Format check of the merged patch: " + std::to_string(checked.documents) + " document(s), " +
+                                   std::to_string(checked.textures) + " texture(s), " + std::to_string(checked.meshes) + " mesh(es), " +
+                                   std::to_string(checked.sounds) + " sound(s) and " + std::to_string(checked.chunkLists) +
+                                   " chunk list(s) read back in " + took + " s, " + std::to_string(checked.findings.size()) +
+                                   " problem(s)");
+            lap("format check");
 
             // The patch is complete without its stamp; lacking one only means the
             // next launch builds it again.
@@ -818,11 +782,11 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
         report.issue = failure.what();
         // A live merge leaves the running patch alone: the game is reading it.
         std::error_code error;
-        if (!options.live) fs::remove_all(supplied.root / generated_folder, error);
+        if (!options.live) fs::remove_all(long_path(supplied.root / generated_folder, true), error);
     } catch (...) {
         report.issue = "The mod merge failed";
         std::error_code error;
-        if (!options.live) fs::remove_all(supplied.root / generated_folder, error);
+        if (!options.live) fs::remove_all(long_path(supplied.root / generated_folder, true), error);
     }
     return report;
 }
