@@ -37,10 +37,19 @@ struct MergedTable {
         std::string holder;  // the preset its leaf name finds instead
     };
     std::vector<Shadowed> shadowed;
+    // Edits left out whole: a copy that is not a table of this kind, or one that
+    // changes the base's bundle list or existing rows (anything beyond added
+    // presets). The other edits' presets are still added.
+    struct Refused {
+        std::size_t edit{};  // index into `edits`
+        std::string why;
+    };
+    std::vector<Refused> refused;
 };
 
-// Throws when a copy is not a table of this kind, or an edit changes the base's
-// bundle list or existing rows (anything beyond added presets).
+// Throws when the base is not a table of this kind, or when the presets the
+// edits add do not fit in one table. An edit that cannot be used is left out
+// (MergedTable::refused) rather than failing the others.
 [[nodiscard]] MergedTable merge(const Table& base, std::span<const Table> edits);
 
 } // namespace dingosdk::frostbite::bundle_ref
