@@ -513,6 +513,17 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
     for (const auto& [name, versions] : overrides.changed) changedNames.insert(name_hash(name));
     for (const auto& [name, versions] : overrides.scripts) scriptNames.insert(name_hash(name));
 
+    // The name the catalog knows the mod in the folder `root` by, which MergeReport::problems and
+    // ::conflicts are keyed by. A variant's folder (Mods/<Owner>/<variants folder>/<variant>) is
+    // named for the variant alone, and the catalog calls it <Owner>#<variant>: filed under its
+    // folder's name, a variant's problem was never found and the variant was not left out.
+    // `root` is a source's own (Contribution::root points at it, as absorb gets it).
+    const auto catalog_name = [&](const fs::path& root) {
+        for (const auto& source : sources)
+            if (&source.root == &root && source.mod) return source.mod->name;
+        return path_utf8(root.filename());
+    };
+
     // `tocChunks`: the chunks the copy's own TOC lists, which a texture streams its mips from.
     const auto absorb = [&](const fb::TocBundle& bundle, const ArchivePlacement* placement,
                             bool isBase, const fs::path& root, const std::set<fb::Guid>* tocChunks, const Mod* contributor) {
@@ -521,6 +532,8 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
         const auto provider = providers.find(key);
         const auto shared = provider != providers.end() && provider->second > 1;
         const auto modName = isBase ? std::string("base") : path_utf8(root.filename());
+        // Who a problem or a conflict of this copy's is reported against (catalog_name).
+        const auto reported = isBase ? std::string("base") : catalog_name(root);
         // The bundle holding the live material grid is rebuilt to carry the
         // combined one, and a mod whose surfaces moved has its collision
         // renumbered; both need the asset list even where one mod ships it.
@@ -567,7 +580,7 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                 }
             }
             if (missing || overrun) {
-                auto& fault = archiveFaults[modName];
+                auto& fault = archiveFaults[reported];
                 ++fault.bundles;
                 fault.missing += missing;
                 fault.overrun += overrun;
@@ -990,18 +1003,18 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                 report.notes.push_back(modName + ": " + bundle.name +
                     ": left out of the merge, so this mod's additions to it are missing; "
                     "rebuild the mod with a current Studio");
-                report.problems[modName].push_back(bundle.name + ": left out of the merge because " +
+                report.problems[reported].push_back(bundle.name + ": left out of the merge because " +
                     manifestFailure + "; this mod's additions to that bundle are missing");
                 return;
             }
             if (fresh || !isBase) {
                 // One unreadable copy replacing another: the earlier mod's
                 // additions go with it.
-                if (state.opaque && !state.opaqueBy.empty() && state.opaqueBy != modName)
-                    report.problems[state.opaqueBy].push_back(bundle.name + ": replaced by " + modName +
+                if (state.opaque && !state.opaqueBy.empty() && state.opaqueBy != reported)
+                    report.problems[state.opaqueBy].push_back(bundle.name + ": replaced by " + reported +
                         "'s copy because " + state.opaqueWhy + "; this mod's additions to that bundle are missing");
                 state.opaque = true;
-                state.opaqueBy = isBase ? std::string{} : modName;
+                state.opaqueBy = isBase ? std::string{} : reported;
                 state.opaqueWhy = manifestFailure;
                 state.files = std::move(region.files);
                 state.assets.clear();
@@ -1022,8 +1035,8 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
         if (state.opaque) {
             // A named copy is more useful than an opaque one, so it takes over.
             if (isBase) return;
-            if (!state.opaqueBy.empty() && state.opaqueBy != modName)
-                report.problems[state.opaqueBy].push_back(bundle.name + ": replaced by " + modName +
+            if (!state.opaqueBy.empty() && state.opaqueBy != reported)
+                report.problems[state.opaqueBy].push_back(bundle.name + ": replaced by " + reported +
                     "'s readable copy because " + state.opaqueWhy +
                     "; this mod's additions to that bundle are missing");
             state.opaque = false;
@@ -1061,7 +1074,7 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
             }
         }
         const std::size_t firstFile = casBacked ? 1 : 0;
-        const auto* owner = isBase ? nullptr : &*owners.insert(modName).first;
+        const auto* owner = isBase ? nullptr : &*owners.insert(reported).first;
         // By the mod whose added assets this copy's replace: how many, and one of them.
         std::map<std::string, std::pair<std::size_t, std::string>> replaced;
         // This mod's own version of one of the game's Lua scripts: a mod lower in the load order whose
@@ -1075,8 +1088,8 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
             if (!known.shipped || known.baseSha == asset.asset.sha1) return;
             auto& earlier = known.ownChange;
             for (const auto& [sha1, lost] : earlier)
-                if (sha1 != asset.asset.sha1) conflict(report, modName, lost, asset.asset.name);
-            earlier.emplace_back(asset.asset.sha1, modName);
+                if (sha1 != asset.asset.sha1) conflict(report, reported, lost, asset.asset.name);
+            earlier.emplace_back(asset.asset.sha1, reported);
         };
         // Of a mod contributing beside a variant, only the assets admitted for this bundle.
         const auto projection = contributor ? contributor->variant_projection.find(key) : decltype(contributor->variant_projection.end()){};
@@ -1165,8 +1178,8 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
         }
         for (const auto& [other, clash] : replaced)
             report.notes.push_back(other + ": " + bundle.name + ": " + std::to_string(clash.first) +
-                " added asset(s) share a name with ones " + modName + " adds, e.g. " + clash.second +
-                "; the merged bundle keeps " + modName + "'s");
+                " added asset(s) share a name with ones " + reported + " adds, e.g. " + clash.second +
+                "; the merged bundle keeps " + reported + "'s");
     };
 
     if (base) for (const auto& bundle : base->bundles) absorb(bundle, nullptr, true, baseRoot, nullptr, nullptr);
@@ -1315,7 +1328,7 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                         // A copy that could not be used leaves its mod's items without presets: that mod
                         // is left out (MergeReport::problems), not the others that changed the table.
                         for (const auto& refused : table.refused)
-                            report.problems[path_utf8(edits[refused.edit]->root->filename())].push_back(
+                            report.problems[catalog_name(*edits[refused.edit]->root)].push_back(
                                 entry.asset.name + ": this mod's copy cannot be used (" + refused.why + ")");
                         if (!table.added) continue;
                         rebuilt = table.resource;
@@ -1347,7 +1360,7 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                         what = std::to_string(table.added) + " material row(s) added, " + std::to_string(table.changed) +
                                " of the game's changed";
                         if (!table.clashes.empty()) what += ", " + std::to_string(table.clashes.size()) + " disagreed";
-                        const auto mod_name = [&](std::size_t index) { return path_utf8(edits[index]->root->filename()); };
+                        const auto mod_name = [&](std::size_t index) { return catalog_name(*edits[index]->root); };
                         // Whose materials draw with another mod's parameters: the key is one key to the game.
                         std::map<std::pair<std::size_t, std::size_t>, std::pair<std::size_t, std::uint64_t>> clashes;
                         for (const auto& clash : table.clashes) {
@@ -1529,7 +1542,7 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                         fb::ebx::MergeSummary summary;
                         auto combined = fb::ebx::merge_documents(baseDocument, pointers, &summary,
                                                                  itemList ? inBundle : notReplaced);
-                        const auto mod_of = [&](std::size_t edit) { return path_utf8(edits[edit]->root->filename()); };
+                        const auto mod_of = [&](std::size_t edit) { return catalog_name(*edits[edit]->root); };
                         if (summary.dropped.empty() && !summary.instances && !summary.arrayEntries) {
                             // One mod's copy with nothing to leave out stays as that mod wrote it.
                             if (edits.size() < 2) continue;
@@ -1622,7 +1635,7 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                     if (entry.mod && !content)
                         for (const auto& contribution : copies)
                             if (!contribution.base && contribution.sha1 != baseCopy->sha1 && contribution.sha1 != entry.asset.sha1)
-                                conflict(report, *entry.mod, path_utf8(contribution.root->filename()), entry.asset.name);
+                                conflict(report, *entry.mod, catalog_name(*contribution.root), entry.asset.name);
                 }
             }
 
