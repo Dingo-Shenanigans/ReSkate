@@ -26,6 +26,7 @@
 #include "Extension/Customization/board_material.h"
 #include "Extension/Localization/text_overrides.h"
 #include "Extension/Rendering/export_videos.h" // (its windows' pace, pure)
+#include "Extension/Rendering/picture_shape.h" // (the windows it shapes, pure)
 #include "miniz.h" // the tests pack the zips they hand the unpacker
 #include <algorithm>
 #include <chrono>
@@ -8008,6 +8009,19 @@ void a_plugins_windows_are_paced() {
     check(!pace.picker(95001).empty(), "one at a time");
 }
 
+// screen.shape is put only on the game full screen (Extension/Rendering/picture_shape.h not_borderless): its window with no
+// title bar and no sizing border, never on a window with either.
+void the_picture_is_shaped_only_full_screen() {
+    namespace picture_shape = dingosdk::picture_shape;
+    // WS_POPUP | WS_VISIBLE; WS_CAPTION, WS_BORDER (a thin line, half of WS_CAPTION), WS_THICKFRAME; WS_OVERLAPPEDWINDOW | WS_VISIBLE.
+    constexpr std::uint32_t popup = 0x90000000u, caption = 0x00c00000u, border = 0x00800000u, sizing = 0x00040000u, windowed = 0x10cf0000u;
+    check(picture_shape::not_borderless(popup).empty(), "The game full screen is shaped");
+    check(picture_shape::not_borderless(popup | border).empty(), "as is a window with a thin border alone");
+    check(picture_shape::not_borderless(windowed) == "it needs the game full screen, and it is in a window", "A window is not");
+    check(!picture_shape::not_borderless(popup | caption).empty() && !picture_shape::not_borderless(popup | sizing).empty(),
+          "nor one with a title bar, or a sizing border");
+}
+
 // reskate.picture.pixels: a package's picture is read and decoded once while its file stays the same, and read again
 // once it changes; a "data:" one at each call; and at most 4 pictures are read a second (nil and why past that).
 void picture_pixels_are_kept_and_paced() {
@@ -10963,6 +10977,7 @@ int main() {
         run(a_plugins_windows_are_paced);
         run(world_shader_pictures_are_capped);
         run(picture_pixels_are_kept_and_paced);
+        run(the_picture_is_shaped_only_full_screen);
         run(plugins_draw_the_games_faces_and_prompts);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);

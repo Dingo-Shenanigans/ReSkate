@@ -141,6 +141,12 @@ Size monitor_pixels(HWND game) noexcept {
     return pixels;
 }
 bool same(const RECT& a, const RECT& b) { return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom; }
+std::uint32_t style_of(HWND window) { return static_cast<std::uint32_t>(GetWindowLongPtrW(window, GWL_STYLE)); }
+// Why the game's window is not one a shape is put on now (empty: it is).
+std::string window_refused(HWND game) {
+    if (!game || !IsWindow(game)) return "the game has no window";
+    return not_borderless(style_of(game));
+}
 
 struct State {
     std::mutex mutex;
@@ -218,6 +224,9 @@ std::string set(std::string_view owner, std::optional<float> aspect) noexcept {
             return {};
         }
         if (!s.owner.empty() && s.owner != owner) return s.owner + " has the picture's shape";
+        // (A window not found yet is looked at once it is, before anything is changed: tick.)
+        if (const HWND game = static_cast<HWND>(game_window()); game && IsWindow(game))
+            if (auto why = window_refused(game); !why.empty()) return why;
         s.owner = std::string(owner);
         s.aspect = *aspect;
         return {};
@@ -241,7 +250,8 @@ void tick() noexcept {
         const HWND game = static_cast<HWND>(game_window());
         const HWND self = backdrop_window();
         const auto now = GetTickCount64();
-        if (!s.owner.empty() && game && IsWindow(game)) {
+        // Only the game full screen is shaped: windowed, a shape held is let go until it is full screen again.
+        if (!s.owner.empty() && window_refused(game).empty()) {
             const auto seen = monitor_seen(game);
             const auto window = fitted(s.aspect, seen);
             if (window.width <= 0) return;
@@ -277,7 +287,8 @@ void tick() noexcept {
         hold_render_size(s, std::nullopt);
         if (!s.shaped) return;
         s.shaped = false;
-        if (s.game && IsWindow(s.game))
+        // Where it was, unless the game has put it in a window of its own since (it places that itself).
+        if (s.game && IsWindow(s.game) && not_borderless(style_of(s.game)).empty())
             SetWindowPos(s.game, nullptr, s.original.left, s.original.top, s.original.right - s.original.left, s.original.bottom - s.original.top,
                          SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         if (self) PostMessageW(self, hide_message, 0, reinterpret_cast<LPARAM>(s.game));

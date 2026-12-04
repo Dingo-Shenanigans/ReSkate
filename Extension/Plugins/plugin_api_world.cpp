@@ -425,8 +425,9 @@ struct WorldApi {
     // screen.shape(aspect | nil): the game's picture in another shape, its width over its height (0.25 to 4: 4/3 is a
     // camcorder's 4:3), as big as fits in the middle of the monitor with black around it, and rendered in that shape (not
     // the screen's picture stretched or cut), at the monitor's own pixels. nil gives the screen's own shape back, as the
-    // plugin stopping does. It needs the game in borderless full screen (the game's default), and nothing changes while the
-    // replay editor exports a video. One plugin's at a time. True, or false and why not.
+    // plugin stopping does. It needs the game full screen, its window borderless: refused while the game is windowed, and a
+    // shape held is let go while it is (taken up again once it is full screen). Nothing changes while the replay editor
+    // exports a video. One plugin's at a time. True, or false and why not.
     static int screen_shape(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "screen.shape", "reskate.screen.shape");

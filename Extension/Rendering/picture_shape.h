@@ -11,11 +11,12 @@
 // monitor (the taskbar told the game is full screen, so it stays out of the way), and the render size is the window's in
 // the monitor's own pixels (with Windows' display scaling the game's threads see a scaled screen in scaled units: a 4:3
 // picture at 200% was rendered at half size and stretched). All of it is put back as it was once no plugin asks for a
-// shape. It needs the game in borderless full screen (the game's default). Nothing changes while a video is exported
+// shape. It needs the game full screen, its window borderless (not_borderless): windowed, a shape is refused, and one held
+// is let go while the game is windowed (taken up again once it is not). Nothing changes while a video is exported
 // (Extension/Rendering/replay_export.h): its frames' size must not change under it.
 namespace dingosdk::picture_shape {
 // Client thread: `owner`'s shape, width over height (0.25 to 4), or none (its own given back). One owner at a time: another's
-// is refused while one holds. Empty, or why not.
+// is refused while one holds, as is any while the game is windowed. Empty, or why not.
 std::string set(std::string_view owner, std::optional<float> aspect) noexcept;
 void clear(std::string_view owner) noexcept;
 // Client thread (the game's update thread, which the game's settings need), every tick: the window and the render size
@@ -38,4 +39,12 @@ Size fitted(float aspect, Size monitor) noexcept;
 // A window's size, as the game's threads see the screen (`seen`, in scaled units), in the monitor's own pixels: each side
 // by its own share, to even numbers, within the monitor. The same when the screen is not scaled.
 Size in_pixels(Size window, Size seen, Size pixels) noexcept;
+// Pure (tested). Why the game's window is not one a shape is put on (empty: it is): full screen, the game's window is
+// borderless, with no title bar and no sizing border (`style`, its GWL_STYLE); windowed, it has them. (The game's
+// RenderDevice.FullscreenModeEnable says nothing of it: it is on in the game's full screen, which is shaped like any.)
+inline std::string not_borderless(std::uint32_t style) {
+    constexpr std::uint32_t title_bar = 0x00c00000, sizing_border = 0x00040000; // WS_CAPTION, WS_THICKFRAME
+    if ((style & title_bar) == title_bar || (style & sizing_border)) return "it needs the game full screen, and it is in a window";
+    return {};
+}
 } // namespace dingosdk::picture_shape
