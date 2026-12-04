@@ -7,7 +7,6 @@
 #include "Engine/Game/Rendering/draw_packet.h"
 #include "Engine/Game/UI/game_view.h"
 #include "Extension/Skater/no_bail.h"
-#include "Extension/Skater/view_frames.h"
 #include <Windows.h>
 #include <atomic>
 #include <bit>
@@ -43,8 +42,6 @@ struct State {
     float vertical_fov{};
     float near_plane{}, far_plane{};
     std::uint64_t camera_at{};
-    std::atomic<std::uint64_t> view_frame{};      // the last main view's frame number (observe_view)
-    detail::ViewFrames<MainView, 16> frames;       // the sound ones by frame, under `lock`
 };
 State& state() { static auto* value = new State; return *value; }
 
@@ -146,16 +143,15 @@ void draw_packet_hook(std::uintptr_t object, std::uintptr_t packet) {
     } catch (...) { /* A lost picture is never worth the renderer. */ }
 }
 
-// The camera of the main picture: a sound world matrix, close to the client's own camera. Every main view gets the next
-// frame number first, whether or not it is kept, so a world shader's depth can be matched to its own frame's view
-// (view_frames.h) and a frame whose view was not sound has none instead of the one before.
+// The camera of the main picture: a sound world matrix, close to the client's own camera.
 void observe_view(std::uintptr_t view) {
     auto& s = state();
+    if (GetTickCount64() > s.indices_until.load(std::memory_order_acquire)) return;
     std::uint32_t kind{};
-    if (!memory::peek(view - build::view_kind_back, kind) || kind != build::main_view_kind) return;
-    const std::uint64_t frame = s.view_frame.fetch_add(1, std::memory_order_acq_rel) + 1;
     std::array<std::byte, build::view_size> data{};
-    if (!memory::peek_bytes(view, data.data(), data.size())) return;
+    if (!memory::peek(view - build::view_kind_back, kind) || kind != build::main_view_kind ||
+        !memory::peek_bytes(view, data.data(), data.size()))
+        return;
     std::array<float, 16> camera{};
     float radians{};
     std::memcpy(camera.data(), data.data() + build::view_camera_offset, sizeof(camera));
@@ -185,9 +181,6 @@ void observe_view(std::uintptr_t view) {
     }
     if (!(distance <= camera_reach * camera_reach)) return;
     std::lock_guard guard(s.lock);
-    s.frames.keep(frame, MainView{camera, fov, near_plane, far_plane});
-    // The x-ray's picture (the skeleton posed by it) only while a plugin follows the skater, as before.
-    if (GetTickCount64() > s.indices_until.load(std::memory_order_acquire)) return;
     s.camera = camera;
     s.vertical_fov = fov;
     s.near_plane = near_plane, s.far_plane = far_plane;
@@ -196,9 +189,7 @@ void observe_view(std::uintptr_t view) {
 void render_view_hook(std::uintptr_t blackboard, std::uintptr_t current, std::uintptr_t previous, std::uint8_t jitter) {
     auto& s = state();
     s.view_original(blackboard, current, previous, jitter);
-    // Every main view is numbered while the hooks are on, followed or not (observe_view): a gap in the numbering would let
-    // a depth be matched to an older frame's view. (A read of the view's kind, and of the view itself when it is the main
-    // one: once a frame.)
+    if (!s.indices_until.load(std::memory_order_acquire)) return;
     LastError error;
     try {
         observe_view(current);
@@ -282,16 +273,6 @@ void follow_render(bool wanted) noexcept {
     for (std::size_t mode = 0; mode < build::render_modes; ++mode)
         s.indices[mode].store(render_index(s.base, skater.entity, mode), std::memory_order_release);
     s.indices_until.store(GetTickCount64() + lease_ms, std::memory_order_release);
-}
-
-std::uint64_t main_view_frame() noexcept { return state().view_frame.load(std::memory_order_acquire); }
-bool main_view_of(std::uint64_t frame, MainView& view) noexcept {
-    auto& s = state();
-    std::lock_guard guard(s.lock);
-    const auto kept = s.frames.of(frame);
-    if (!kept) return false;
-    view = *kept;
-    return true;
 }
 
 void hide_skater(bool hidden) noexcept { state().hiding.store(hidden, std::memory_order_release); }

@@ -7,7 +7,6 @@
 #include "Extension/Plugins/plugin_camera.h"
 #include "Extension/Skater/xray.h"
 #include "inside_slots.h"
-#include "picture_camera.h"
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -199,7 +198,6 @@ struct Notes {
     D3D12_RESOURCE_STATES colour_state{};
     bool depth_state_known{};
     D3D12_RESOURCE_STATES depth_state{}; // the main depth's state when the list ends
-    std::uint64_t depth_frame{}; // the renderer's main view frame (xray::view_frame) as that barrier was recorded: the depth's
     bool stencil_state_known{};
     D3D12_RESOURCE_STATES stencil_state{}; // and its stencil plane's (the game moves the planes apart at times)
     bool unsafe{};         // a split or aliasing barrier on the colour or depth: no shader this frame
@@ -274,9 +272,6 @@ struct Shared {
     // allocator's part of a buffer of its vertices.
     ComPtr<ID3D12Resource> body_target, body_ray, body_depth, body_indices, body_vertices;
     std::array<float, 4> view{}; // reskate_view: the game's near and far planes, its vertical field of view, 1 once known
-    // The renderer's view our depth copy was drawn with, taken as it was copied (picture_camera.h): both draws find the
-    // picture with it, and reskate_view is its planes. Not known: the guess, and reskate_view not known.
-    detail::DepthView depth_view{};
     ComPtr<ID3D12DescriptorHeap> body_depth_view;
     ComPtr<ID3D12RootSignature> body_root;
     ComPtr<ID3D12PipelineState> body_pipeline;
@@ -485,7 +480,7 @@ DXGI_FORMAT hdr_view_format(DXGI_FORMAT f) {
 }
 
 bool record_shader(Shared& s);
-bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, std::uint64_t depth_frame);
+bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original);
 bool depth_shaped(const D3D12_RESOURCE_DESC& d, std::uint32_t width, std::uint32_t height);
 void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) {
     const auto original = original_execute.load();
@@ -631,7 +626,6 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             }
         }
         bool depth_finished = false;
-        std::uint64_t depth_frame = 0; // the frame of the view the depth was drawn with (the last list's to move it)
         for (UINT i = 0; i < count; ++i) {
             const auto found = s.notes.find(static_cast<ID3D12GraphicsCommandList*>(lists[i]));
             if (found == s.notes.end()) continue;
@@ -640,7 +634,6 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
                 s.depth_state_known = true;
                 s.depth_state = n.depth_state;
                 depth_finished = true; // copied once this batch has run, if it is readable now
-                depth_frame = n.depth_frame;
             }
             if (n.stencil_state_known) {
                 s.stencil_state_known = true;
@@ -680,7 +673,7 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
         if (depth_finished) {
             std::lock_guard again(s.mutex);
             if (s.queue == queue && active.load(std::memory_order_relaxed))
-                (void)snapshot_depth(s, queue, original, depth_frame);
+                (void)snapshot_depth(s, queue, original);
         }
     } catch (...) {
         if (!forwarded) original(queue, count, lists);
@@ -1252,7 +1245,7 @@ bool upload_buffer(Shared& s, UINT64 bytes, ComPtr<ID3D12Resource>& buffer, std:
 // along its normal so the bones take in the body and the clothes over them, drawn into the body's target with where each
 // is in the rest pose; the front-most where they overlap (an arm before the chest). Nothing to draw (no picture of the
 // skater, not asked for): the target cleared once.
-void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT64 width, UINT height, const detail::DepthView& seen) {
+void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT64 width, UINT height) {
     // Only for a shader that is on and ready: cleared, its plugin gone, or refused (it did not compile, the driver turned it
     // down, it went over the GPU's budget), the pass stops and it releases its x-ray request (review, 2026-12-02);
     // while it compiles, nothing is drawn yet.
@@ -1272,10 +1265,10 @@ void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT6
     bool drawing = ready && body_wanted.load() && xray::latest(pose);
     const auto* mesh = drawing ? pose.mesh.get() : nullptr;
     const std::size_t count = mesh ? mesh->vertices.size() : 0;
-    // Drawn with the view this depth copy was drawn with (`seen`), as the shader finds the world with it: the pose's own
-    // camera can be up to 250 ms old (the x-ray's freshness), older than this depth. None known: not drawn.
-    drawing = drawing && seen.camera_known && count > 0 && pose.positions.size() == count && pose.normals.size() == count &&
-              mesh->triangles.size() >= 3 && pose.skin.size() >= mesh->bone_count;
+    drawing = drawing && count > 0 && pose.positions.size() == count && pose.normals.size() == count && mesh->triangles.size() >= 3 &&
+              pose.vertical_fov > 1 && pose.vertical_fov < 175 && pose.skin.size() >= mesh->bone_count;
+    s.view = drawing && pose.near_plane > 0 ? std::array<float, 4>{pose.near_plane, pose.far_plane, pose.vertical_fov * 3.14159265f / 180.0f, 1.0f}
+                                          : std::array<float, 4>{};
     if (drawing && s.body_mesh != mesh) {
         // The skeleton's triangles (once a mesh), and room for its vertices in each allocator's part.
         retire(s, s.body_indices);
@@ -1297,9 +1290,9 @@ void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT6
         s.body_mesh = mesh;
     }
     if (drawing) {
-        const auto& m = seen.picture.camera; // right, up, back, eye: three a row
-        const std::array<float, 3> right{m[0], m[1], m[2]}, up{m[3], m[4], m[5]}, back{m[6], m[7], m[8]}, origin{m[9], m[10], m[11]};
-        const float focal = seen.picture.focal;
+        const auto& m = pose.camera;
+        const std::array<float, 3> right{m[0], m[1], m[2]}, up{m[4], m[5], m[6]}, back{m[8], m[9], m[10]}, origin{m[12], m[13], m[14]};
+        const float focal = static_cast<float>(height) / (2.0f * std::tan(pose.vertical_fov * 3.14159265f / 360.0f));
         const float half_w = static_cast<float>(width) * 0.5f, half_h = static_cast<float>(height) * 0.5f;
         auto* out = reinterpret_cast<float*>(s.body_vertices_cpu + s.body_slice * at);
         for (std::size_t i = 0; i < count; ++i) {
@@ -1396,7 +1389,7 @@ DXGI_FORMAT stencil_read_format(Shared& s, const D3D12_RESOURCE_DESC& d) {
 // draws it into our copy (read where it is, in the state the game left it; nothing of the game's is
 // moved or written). The cover reads the copy later in the frame. The copy taken last before the
 // cover is the one it reads.
-bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, std::uint64_t depth_frame) {
+bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original) {
     if (s.failed || !s.main_depth || !s.device || !s.depth_state_known || !(s.depth_state & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) ||
         (s.depth_state & (D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) || s.depth_elsewhere)
         return false;
@@ -1544,16 +1537,7 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, st
     s.body_timer_waiting[at] = false;
     const bool timing = s.timer_heap && body_wanted.load();
     if (timing) list->EndQuery(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, static_cast<UINT>(allocator_count * 2 + at * 2));
-    // The renderer's view of this depth's own frame (the frame number its list recorded with the barrier), kept with the
-    // copy once it is made (picture_camera.h). None kept for that frame: the guess, and reskate_view not known.
-    detail::DepthView seen;
-    if (body_wanted.load()) {
-        xray::View own;
-        if (xray::view_of_frame(depth_frame, own))
-            seen = detail::view_for_depth(detail::RenderedView{own.camera, own.vertical_fov, own.near_plane, own.far_plane},
-                                          static_cast<float>(d.Height));
-    }
-    draw_body(s, list, at, d.Width, d.Height, seen);
+    draw_body(s, list, at, d.Width, d.Height);
     if (timing) {
         list->EndQuery(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, static_cast<UINT>(allocator_count * 2 + at * 2 + 1));
         list->ResolveQueryData(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, static_cast<UINT>(allocator_count * 2 + at * 2), 2, s.timer_readback.Get(),
@@ -1565,8 +1549,6 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, st
     queue->Signal(s.fence.Get(), ++s.fence_value);
     s.allocator_fence[at] = s.fence_value;
     s.depth_copied_frame = s.frame;
-    s.depth_view = seen;
-    s.view = seen.planes;
     ++s.depth_copies;
     s.body_timer_waiting[at] = timing;
     return true;
@@ -1716,7 +1698,7 @@ void record_measure(Shared& s, ID3D12GraphicsCommandList* list, std::size_t slot
 // Records our list: the picture copied, then drawn back through the plugin's shader. Under the lock.
 // The camera the picture was drawn with (camera_delay), this frame's taken into the history first: between the two kept
 // either side of it, blended (its axes made unit again); the oldest kept, until there are enough.
-detail::PictureCamera picture_camera(Shared& s, const plugin_camera::Projector& projector) {
+std::array<float, camera_floats> picture_camera(Shared& s, const plugin_camera::Projector& projector) {
     {
         const auto& m = projector.m;
         for (std::size_t c = camera_history - 1; c > 0; --c) s.cameras[c] = s.cameras[c - 1];
@@ -1727,21 +1709,14 @@ detail::PictureCamera picture_camera(Shared& s, const plugin_camera::Projector& 
     const auto delay = static_cast<std::size_t>(back);
     const std::size_t older = std::min(delay + 1, s.cameras_known - 1);
     const float blend = back - static_cast<float>(delay);
-    detail::PictureCamera guessed;
-    guessed.focal = projector.focal;
-    auto& camera = guessed.camera;
+    std::array<float, camera_floats> camera{};
     for (std::size_t k = 0; k < camera_floats; ++k) camera[k] = s.cameras[delay][k] + (s.cameras[older][k] - s.cameras[delay][k]) * blend;
     for (std::size_t axis = 0; axis < 3; ++axis) {
         float* const v = camera.data() + axis * 3;
         const float length = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
         if (length > 1e-6f) v[0] /= length, v[1] /= length, v[2] /= length;
     }
-    // The camera the renderer really drew the depth copy with, and its zoom, kept with that copy (snapshot_depth), where the
-    // x-ray follows the main view (a shader with the body): the guess above is off when the frame rate is not the one it was
-    // tried at, and world-fixed things then swam as the camera turned. Trails, which must lie within a few centimetres of the
-    // ground found, faded out while the camera panned and came back once it stopped (2026-12-03). Not the view at the draw,
-    // nor the latest one as the depth is copied: either can be another frame's than the depth's (the review, 2026-12-04).
-    return body_wanted.load() ? detail::camera_for_picture(s.depth_view, guessed) : guessed;
+    return camera;
 }
 
 // A part of an upload buffer for one draw of the plugin's shader: the cbuffer, and the plugin's data and the heights where
@@ -1980,7 +1955,7 @@ bool record_shader(Shared& s) {
     transition(list, s.colour, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
 
     const float width = static_cast<float>(colour_desc.Width), height = static_cast<float>(colour_desc.Height);
-    fill_slice(s, a, slice, s.data_uploaded[at], s.heights_uploaded[at], camera.camera, camera.focal, width, height, have_last);
+    fill_slice(s, a, slice, s.data_uploaded[at], s.heights_uploaded[at], camera, projector->focal, width, height, have_last);
     const auto upload = s.upload->GetGPUVirtualAddress() + at * upload_slice;
     ID3D12DescriptorHeap* heaps[] = {s.views.Get()};
     list->SetDescriptorHeaps(1, heaps);
@@ -2389,7 +2364,7 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
     const bool have_last = s.last_drawn_frame + 1 == s.frame;
     const std::size_t part = s.allocators.size() + slot; // the upload buffer's parts after the allocators'
     std::uint8_t* const slice = s.upload_cpu + part * upload_slice;
-    fill_slice(s, a, slice, s.inside_data_uploaded[slot], s.inside_heights_uploaded[slot], camera.camera, camera.focal, width, height, have_last);
+    fill_slice(s, a, slice, s.inside_data_uploaded[slot], s.inside_heights_uploaded[slot], camera, projector->focal, width, height, have_last);
     // Views: the picture's copy, our copies of the depth and the stencil, and the body's coordinates, in this draw's own four
     // after the allocators'.
     const UINT view_step = s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -2938,8 +2913,6 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
                 s.main_missed = 0;
                 s.colour = nullptr;
                 s.depth_copied_frame = ~std::uint64_t{0};
-                s.depth_view = {};
-                s.view = {};
             }
             if (s.fence) {
                 const UINT64 done = s.fence->GetCompletedValue();
@@ -3096,8 +3069,6 @@ void release() noexcept {
         s.focal_changed_frame = 0;
         s.measured_frames = 0;
         s.depth_copied_frame = ~std::uint64_t{0};
-        s.depth_view = {};
-        s.view = {};
         s.chosen_format = DXGI_FORMAT_UNKNOWN;
         s.last_drawn_frame = ~std::uint64_t{0};
         s.views.Reset();
@@ -3288,7 +3259,6 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
             if (b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE) n.unsafe = true;
             n.depth_state_known = true;
             n.depth_state = b.Transition.StateAfter;
-            n.depth_frame = xray::view_frame();
             // The stencil plane (subresource 1: one mip, no array) where the barrier takes it.
             if (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || b.Transition.Subresource == 1) {
                 n.stencil_state_known = true;
@@ -3356,7 +3326,6 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
         auto& n = s.notes[list];
         n.depth_state_known = true;
         n.depth_state = b.Transition.StateAfter;
-        n.depth_frame = xray::view_frame();
         if (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
             n.stencil_state_known = true;
             n.stencil_state = b.Transition.StateAfter;
