@@ -531,8 +531,11 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
         auto region = fb::read_bundle_region(bundle.region);
         const auto provider = providers.find(key);
         const auto shared = provider != providers.end() && provider->second > 1;
+        // The folder's name, which the material grid and the scan cache know a mod by.
         const auto modName = isBase ? std::string("base") : path_utf8(root.filename());
-        // Who a problem or a conflict of this copy's is reported against (catalog_name).
+        // The catalog's (catalog_name): problems and conflicts are filed under it, and the asset
+        // overrides name the mod that changed or added an asset by it (AssetOverride::mod,
+        // AssetAddition::mod), so this copy's own are told apart from other mods' by it too.
         const auto reported = isBase ? std::string("base") : catalog_name(root);
         // The bundle holding the live material grid is rebuilt to carry the
         // combined one, and a mod whose surfaces moved has its collision
@@ -705,7 +708,7 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                     if (named == changes.end()) continue;
                     const auto change = named->second.find(asset.sha1);
                     const auto at = (casBacked ? 1 : 0) + first + index;
-                    if (change == named->second.end() || change->second.mod == modName || at >= region.files.size())
+                    if (change == named->second.end() || change->second.mod == reported || at >= region.files.size())
                         continue;
                     const auto& resource = change->second.resource;
                     if (asset.kind == fb::AssetKind::resource &&
@@ -851,7 +854,7 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
             const auto here = ascii_lower(relative);
             if (const auto found = overrides.added.find(key); found != overrides.added.end())
                 for (const auto& addition : found->second) {
-                    if (addition.mod == modName || addition.asset.kind == fb::AssetKind::chunk ||
+                    if (addition.mod == reported || addition.asset.kind == fb::AssetKind::chunk ||
                         addition.toc == here) continue;
                     take.push_back(&addition);
                     taking.insert(&addition);
