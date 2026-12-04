@@ -92,10 +92,16 @@ bool latest(Pose& pose) {
     return true;
 }
 
-bool latest_view(View& view) {
+std::uint64_t view_frame() noexcept {
+    return state().ready.load(std::memory_order_acquire) ? main_view_frame() : 0;
+}
+bool view_of_frame(std::uint64_t frame, View& view) {
     auto& s = state();
     if (!s.ready.load(std::memory_order_acquire)) return false;
     s.drawn_at.store(GetTickCount64(), std::memory_order_release); // (still followed while only the view is asked for)
-    return latest_main_view(view.camera, view.vertical_fov, view.near_plane, view.far_plane, view.age_ms);
+    MainView kept;
+    if (!main_view_of(frame, kept)) return false;
+    view = {kept.camera, kept.vertical_fov, kept.near_plane, kept.far_plane};
+    return true;
 }
 }

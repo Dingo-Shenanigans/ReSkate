@@ -199,6 +199,7 @@ struct Notes {
     D3D12_RESOURCE_STATES colour_state{};
     bool depth_state_known{};
     D3D12_RESOURCE_STATES depth_state{}; // the main depth's state when the list ends
+    std::uint64_t depth_frame{}; // the renderer's main view frame (xray::view_frame) as that barrier was recorded: the depth's
     bool stencil_state_known{};
     D3D12_RESOURCE_STATES stencil_state{}; // and its stencil plane's (the game moves the planes apart at times)
     bool unsafe{};         // a split or aliasing barrier on the colour or depth: no shader this frame
@@ -362,7 +363,6 @@ struct Shared {
     ComPtr<ID3D12Resource> upload; // a slice a command allocator (upload_slice bytes each)
     std::uint8_t* upload_cpu{};
     double last_seconds{};
-    double camera_seconds{}, frame_ms{}; // picture_camera: when it last ran, and the frame time eased
     ComPtr<ID3D12Fence> fence;
     UINT64 fence_value{};
     bool failed{}, said_drawn{}, said_late{}, said_depth{}, said_waiting{}, said_target{};
@@ -485,7 +485,7 @@ DXGI_FORMAT hdr_view_format(DXGI_FORMAT f) {
 }
 
 bool record_shader(Shared& s);
-bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original);
+bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, std::uint64_t depth_frame);
 bool depth_shaped(const D3D12_RESOURCE_DESC& d, std::uint32_t width, std::uint32_t height);
 void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) {
     const auto original = original_execute.load();
@@ -631,6 +631,7 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             }
         }
         bool depth_finished = false;
+        std::uint64_t depth_frame = 0; // the frame of the view the depth was drawn with (the last list's to move it)
         for (UINT i = 0; i < count; ++i) {
             const auto found = s.notes.find(static_cast<ID3D12GraphicsCommandList*>(lists[i]));
             if (found == s.notes.end()) continue;
@@ -639,6 +640,7 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
                 s.depth_state_known = true;
                 s.depth_state = n.depth_state;
                 depth_finished = true; // copied once this batch has run, if it is readable now
+                depth_frame = n.depth_frame;
             }
             if (n.stencil_state_known) {
                 s.stencil_state_known = true;
@@ -678,7 +680,7 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
         if (depth_finished) {
             std::lock_guard again(s.mutex);
             if (s.queue == queue && active.load(std::memory_order_relaxed))
-                (void)snapshot_depth(s, queue, original);
+                (void)snapshot_depth(s, queue, original, depth_frame);
         }
     } catch (...) {
         if (!forwarded) original(queue, count, lists);
@@ -1394,7 +1396,7 @@ DXGI_FORMAT stencil_read_format(Shared& s, const D3D12_RESOURCE_DESC& d) {
 // draws it into our copy (read where it is, in the state the game left it; nothing of the game's is
 // moved or written). The cover reads the copy later in the frame. The copy taken last before the
 // cover is the one it reads.
-bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original) {
+bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, std::uint64_t depth_frame) {
     if (s.failed || !s.main_depth || !s.device || !s.depth_state_known || !(s.depth_state & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) ||
         (s.depth_state & (D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) || s.depth_elsewhere)
         return false;
@@ -1542,13 +1544,14 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original) {
     s.body_timer_waiting[at] = false;
     const bool timing = s.timer_heap && body_wanted.load();
     if (timing) list->EndQuery(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, static_cast<UINT>(allocator_count * 2 + at * 2));
-    // The renderer's view as this depth is copied: the depth's own (picture_camera.h), kept with the copy once it is made.
+    // The renderer's view of this depth's own frame (the frame number its list recorded with the barrier), kept with the
+    // copy once it is made (picture_camera.h). None kept for that frame: the guess, and reskate_view not known.
     detail::DepthView seen;
     if (body_wanted.load()) {
-        xray::View latest;
-        if (xray::latest_view(latest))
-            seen = detail::view_for_depth(detail::RenderedView{latest.camera, latest.vertical_fov, latest.near_plane, latest.far_plane, latest.age_ms},
-                                          s.frame_ms, static_cast<float>(d.Height));
+        xray::View own;
+        if (xray::view_of_frame(depth_frame, own))
+            seen = detail::view_for_depth(detail::RenderedView{own.camera, own.vertical_fov, own.near_plane, own.far_plane},
+                                          static_cast<float>(d.Height));
     }
     draw_body(s, list, at, d.Width, d.Height, seen);
     if (timing) {
@@ -1720,14 +1723,6 @@ detail::PictureCamera picture_camera(Shared& s, const plugin_camera::Projector& 
         s.cameras[0] = {m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10], m[12], m[13], m[14]};
         s.cameras_known = std::min(s.cameras_known + 1, camera_history);
     }
-    // The frame time, eased, for how old the renderer's view may be (picture_camera.h). A gap over 250 ms is a pause (a
-    // menu, the shader resting, a hitch), not a frame: counted in, it loosened the limit for about 20 frames after it.
-    const double now_seconds = static_cast<double>(now_us()) / 1e6;
-    if (s.camera_seconds > 0) {
-        const double ms = (now_seconds - s.camera_seconds) * 1000.0;
-        if (ms <= 250.0) s.frame_ms = s.frame_ms > 0 ? s.frame_ms + (std::max(ms, 1.0) - s.frame_ms) * 0.1 : std::max(ms, 1.0);
-    }
-    s.camera_seconds = now_seconds;
     const float back = std::min(camera_delay, static_cast<float>(s.cameras_known - 1));
     const auto delay = static_cast<std::size_t>(back);
     const std::size_t older = std::min(delay + 1, s.cameras_known - 1);
@@ -1744,8 +1739,8 @@ detail::PictureCamera picture_camera(Shared& s, const plugin_camera::Projector& 
     // The camera the renderer really drew the depth copy with, and its zoom, kept with that copy (snapshot_depth), where the
     // x-ray follows the main view (a shader with the body): the guess above is off when the frame rate is not the one it was
     // tried at, and world-fixed things then swam as the camera turned. Trails, which must lie within a few centimetres of the
-    // ground found, faded out while the camera panned and came back once it stopped (2026-12-03). Not the view at the draw:
-    // that can be newer than the depth copy read (the review, 2026-12-04).
+    // ground found, faded out while the camera panned and came back once it stopped (2026-12-03). Not the view at the draw,
+    // nor the latest one as the depth is copied: either can be another frame's than the depth's (the review, 2026-12-04).
     return body_wanted.load() ? detail::camera_for_picture(s.depth_view, guessed) : guessed;
 }
 
@@ -3293,6 +3288,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
             if (b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE) n.unsafe = true;
             n.depth_state_known = true;
             n.depth_state = b.Transition.StateAfter;
+            n.depth_frame = xray::view_frame();
             // The stencil plane (subresource 1: one mip, no array) where the barrier takes it.
             if (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || b.Transition.Subresource == 1) {
                 n.stencil_state_known = true;
@@ -3360,6 +3356,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
         auto& n = s.notes[list];
         n.depth_state_known = true;
         n.depth_state = b.Transition.StateAfter;
+        n.depth_frame = xray::view_frame();
         if (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
             n.stencil_state_known = true;
             n.stencil_state = b.Transition.StateAfter;
