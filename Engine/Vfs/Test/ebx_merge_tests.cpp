@@ -10,7 +10,8 @@
 //     is the same instance the rest of the edit's changes brought across;
 //   * a list deeper in the document that edits resized has each edit's entries put in and taken
 //     out where they stand among the base's, and what entries both have is compared as values;
-//     an entry pointed elsewhere is the game's taken out and the edit's put in;
+//     an entry pointed elsewhere is the game's taken out and the edit's put in, and where an
+//     edit put in more entries than it took out, a game entry it changed in place is still that;
 //   * the numbers and texts inside a boxed value are read field by field, and the ones two
 //     edits changed both arrive; an instance carried from an edit brings its boxed value;
 //   * a boxed value the reader read through its type merges like any other value when the leaves
@@ -472,6 +473,87 @@ void an_entry_pointed_elsewhere(bool reversed, bool contested) {
            label + ": the moving edit's other value is in and nothing is left out (" + std::to_string(summary.entries) + " entries)");
 }
 
+// A list of rows, each a structure with a place and a tile. An edit moves the first row and
+// points the second at another tile: the first is the game's row changed in place, the second the
+// game's taken out and the edit's put in. The one put in stays second, where the edit has it, and
+// does not go in front of the first (the fields of a skater page row a mod changed came out
+// swapped so, and the game drew the page wrong). Another edit beside it changes nothing of this.
+void a_changed_entry_before_one_pointed_elsewhere(bool reversed) {
+    const std::string label = std::string("changed entry before one pointed elsewhere") + (reversed ? ", other order" : "");
+    auto row = [](std::int64_t y, ebx::Value tile) { return value_of(object(detail_type, {{"Y", number(y)}, {"Tile", std::move(tile)}})); };
+    auto base = game();
+    base.instances[1].object->fields.push_back({2, "Rows", list({row(396, outside(0)), row(500, outside(1))})});
+    auto rows = [](ebx::Document& document) -> ebx::Value::Array& {
+        return std::get<ebx::Value::Array>(field(document, find(document, entry_guid), "Rows").data);
+    };
+    auto y = [](ebx::Value& entry) { return std::get<std::int64_t>(field(*std::get<std::shared_ptr<ebx::Object>>(entry.data), "Y").data); };
+    auto tile = [](ebx::Document& document, ebx::Value& entry) {
+        const auto& to = std::get<ebx::PointerReference>(field(*std::get<std::shared_ptr<ebx::Object>>(entry.data), "Tile").data);
+        return document.imports.at(static_cast<std::size_t>(to.index)).fileGuid;
+    };
+
+    auto moved = copy(base), other = copy(base);
+    moved.imports.push_back({guid(0x30), guid(0xC0)});
+    field(*std::get<std::shared_ptr<ebx::Object>>(rows(moved)[0].data), "Y") = number(200);
+    field(*std::get<std::shared_ptr<ebx::Object>>(rows(moved)[1].data), "Tile") = outside(2);
+    field(other, 0, "Volume") = number(9);
+
+    ebx::MergeSummary summary;
+    auto merged = reversed ? merge(base, {&other, &moved}, summary) : merge(base, {&moved, &other}, summary);
+    auto& got = rows(merged);
+    expect(got.size() == 2, label + ": two rows (" + std::to_string(got.size()) + ")");
+    if (got.size() == 2) {
+        expect(y(got[0]) == 200 && tile(merged, got[0]) == guid(0x10), label + ": the row changed in place is still first");
+        expect(y(got[1]) == 500 && tile(merged, got[1]) == guid(0x30), label + ": the row pointed elsewhere is second");
+    }
+    expect(read<std::int64_t>(merged, 0, "Volume") == 9 && summary.exact(), label + ": the other edit's value is in, nothing left out");
+}
+
+// A list of rows, each a structure with its own place and list of tiles. One edit takes a tile out
+// of the first row (a mod that moves the tattoos tile to the skater page's other tile list does);
+// another moves that row up and puts a row of its own right after it, so one of the game's rows
+// stands where two of its own do. The second edit's first row is the game's row changed in place,
+// not a new one: the first edit's change inside it is kept, in either order, so the tile is not
+// shown twice. A row put in beside rows that are all the game's is still just put in.
+void a_row_changed_beside_one_put_in(bool reversed) {
+    const std::string label = std::string("row changed beside one put in") + (reversed ? ", other order" : "");
+    auto row = [](std::int64_t y, ebx::Value::Array tiles) {
+        return value_of(object(detail_type, {{"Y", number(y)}, {"Tiles", list(std::move(tiles))}}));
+    };
+    auto base = game();
+    base.instances[1].object->fields.push_back(
+        {2, "Rows", list({row(396, {outside(0), outside(1)}), row(500, {outside(1)}), row(600, {outside(0)})})});
+    auto rows = [](ebx::Document& document) -> ebx::Value::Array& {
+        return std::get<ebx::Value::Array>(field(document, find(document, entry_guid), "Rows").data);
+    };
+    auto tiles = [](ebx::Value& entry) -> ebx::Value::Array& {
+        return std::get<ebx::Value::Array>(field(*std::get<std::shared_ptr<ebx::Object>>(entry.data), "Tiles").data);
+    };
+    auto y = [](ebx::Value& entry) { return std::get<std::int64_t>(field(*std::get<std::shared_ptr<ebx::Object>>(entry.data), "Y").data); };
+
+    auto moved = copy(base), shop = copy(base);
+    tiles(rows(moved)[0]).erase(tiles(rows(moved)[0]).begin());   // the first tile goes elsewhere
+    field(*std::get<std::shared_ptr<ebx::Object>>(rows(shop)[0].data), "Y") = number(200);
+    rows(shop).insert(rows(shop).begin() + 1, row(300, {outside(1)}));
+
+    ebx::MergeSummary summary;
+    auto merged = reversed ? merge(base, {&shop, &moved}, summary) : merge(base, {&moved, &shop}, summary);
+    auto& got = rows(merged);
+    expect(got.size() == 4, label + ": the game's three rows and the one put in (" + std::to_string(got.size()) + ")");
+    if (got.size() == 4) {
+        expect(y(got[0]) == 200 && tiles(got[0]).size() == 1, label + ": the first row moved up, without the tile taken out (" +
+                                                                  std::to_string(tiles(got[0]).size()) + " tiles)");
+        expect(y(got[1]) == 300 && y(got[2]) == 500 && y(got[3]) == 600, label + ": the row put in follows the first");
+    }
+    expect(summary.exact() && summary.contested == 0, label + ": nothing left out or disagreed (" +
+                                                          std::to_string(summary.contested) + " contested)");
+
+    // On its own, the edit that moves the row and puts one in comes out as it has it.
+    auto alone = merge(base, {&shop}, summary);
+    expect(rows(alone).size() == 4 && y(rows(alone)[0]) == 200 && tiles(rows(alone)[0]).size() == 2 && y(rows(alone)[1]) == 300,
+           label + ": one edit alone is as it has it");
+}
+
 // A document with boxed values, as the reader leaves one: the values' bytes in the payload, each
 // record's own copy of them, and the fields' references to them. Three values: a float, a struct
 // of two floats and a text.
@@ -841,6 +923,10 @@ int main() try {
     entries_put_in_point_at_the_games_instances();
     for (const bool reversed : {false, true})
         for (const bool contested : {false, true}) an_entry_pointed_elsewhere(reversed, contested);
+    a_changed_entry_before_one_pointed_elsewhere(false);
+    a_changed_entry_before_one_pointed_elsewhere(true);
+    a_row_changed_beside_one_put_in(false);
+    a_row_changed_beside_one_put_in(true);
     boxed_values_changed_by_two_edits();
     boxed_value_of_another_shape();
     boxed_value_carried_with_its_instance();

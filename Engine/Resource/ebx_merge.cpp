@@ -612,31 +612,118 @@ private:
                     // An entry changed in a way that cannot be combined value by value (a reference
                     // pointed elsewhere) is the base's entry taken out and the edit's put in instead:
                     // a mod that moves buttons from one of the skater page's tile lists to the other
-                    // changes entries that way.
+                    // changes entries that way. The edit's entry goes where the base's one was, in
+                    // front of the base entry it replaces: lining the list up put every entry of the
+                    // run in front of the run, which would move it ahead of an entry before it that
+                    // was changed in place (the fields of a skater page row came out swapped so).
                     if (combinable(before[taken[pair].base], after[put[pair].edit])) {
                         steps.push_back({Step::Kind::keep, taken[pair].base, put[pair].edit, 0});
                     } else {
                         steps.push_back(taken[pair]);
-                        steps.push_back(put[pair]);
+                        steps.push_back({Step::Kind::insert, 0, put[pair].edit, taken[pair].base});
                     }
                 }
             } else {
-                steps.insert(steps.end(), taken.begin(), taken.end());
-                steps.insert(steps.end(), put.begin(), put.end());
+                pair_closest(before, after, taken, put, steps);
             }
         }
         return steps;
     }
 
-    // Whether an entry of the edit can be compared in place with the base's entry it stands for:
-    // looked at as a change to a copy of the base's entry, which is never applied.
-    bool combinable(const Value& before, const Value& after) const {
+    // Between two entries both lists have, an edit took out a different number of entries than it
+    // put in. Some of those may still be the base's entries changed in place: a mod that moves one
+    // of the skater page's tile rows and puts a row of its own beside it does that. Each of the
+    // base's entries there is lined up with the edit's entry it can be compared with in place that
+    // changes the least, in order, so that another edit's change inside that entry is not lost;
+    // the rest are taken out and put in. Only entries that hold more than one value are lined up
+    // so (a number or a reference is the same whether changed or replaced), a few at a time.
+    void pair_closest(const Value::Array& before, const Value::Array& after, const std::vector<Step>& taken,
+                      const std::vector<Step>& put, std::vector<Step>& steps) const {
+        const auto as_found = [&] {
+            steps.insert(steps.end(), taken.begin(), taken.end());
+            steps.insert(steps.end(), put.begin(), put.end());
+        };
+        constexpr std::size_t most_pairs = 64;
+        const auto rows = taken.size(), columns = put.size();
+        if (!rows || !columns || rows * columns > most_pairs) { as_found(); return; }
+        std::vector<std::optional<std::size_t>> cost(rows * columns);
+        bool any{};
+        for (std::size_t row = 0; row < rows; ++row)
+            for (std::size_t column = 0; column < columns; ++column) {
+                const auto& from = before[taken[row].base];
+                const auto& to = after[put[column].edit];
+                if (!compound(from) || !compound(to)) continue;
+                cost[row * columns + column] = changes(from, to);
+                any |= cost[row * columns + column].has_value();
+            }
+        if (!any) { as_found(); return; }
+
+        // From each place on: the most entries lined up, and the fewest changes for that many.
+        struct Best {
+            std::size_t pairs{};
+            std::size_t changes{};
+            bool operator==(const Best&) const = default;
+        };
+        const auto width = columns + 1;
+        std::vector<Best> best((rows + 1) * width);
+        const auto paired = [&](std::size_t row, std::size_t column) -> std::optional<Best> {
+            if (row >= rows || column >= columns || !cost[row * columns + column]) return std::nullopt;
+            const auto& next = best[(row + 1) * width + column + 1];
+            return Best{next.pairs + 1, next.changes + *cost[row * columns + column]};
+        };
+        const auto better = [](const Best& left, const Best& right) {
+            return left.pairs != right.pairs ? left.pairs > right.pairs : left.changes < right.changes;
+        };
+        for (auto row = rows + 1; row-- > 0;)
+            for (auto column = width; column-- > 0;) {
+                if (row == rows && column == columns) continue;
+                std::optional<Best> pick = paired(row, column);
+                if (column < columns && (!pick || better(best[row * width + column + 1], *pick))) pick = best[row * width + column + 1];
+                if (row < rows && (!pick || better(best[(row + 1) * width + column], *pick))) pick = best[(row + 1) * width + column];
+                best[row * width + column] = *pick;
+            }
+
+        // The same choices again, in order. An entry put in goes in front of the base entry that
+        // follows it here, or of the one after these when none does.
+        std::vector<Step> run;
+        for (std::size_t row = 0, column = 0; row < rows || column < columns;) {
+            const auto& here = best[row * width + column];
+            if (const auto pair = paired(row, column); pair && *pair == here) {
+                run.push_back({Step::Kind::keep, taken[row].base, put[column].edit, 0});
+                ++row, ++column;
+            } else if (column < columns && best[row * width + column + 1] == here) {
+                run.push_back(put[column++]);
+            } else {
+                run.push_back(taken[row++]);
+            }
+        }
+        auto next = taken.back().base + 1;
+        for (auto step = run.rbegin(); step != run.rend(); ++step) {
+            if (step->kind == Step::Kind::insert) step->gap = next;
+            else next = step->base;
+        }
+        steps.insert(steps.end(), run.begin(), run.end());
+    }
+
+    // Whether an entry holds more than one value: an object, a list or a box.
+    static bool compound(const Value& value) {
+        return std::holds_alternative<std::shared_ptr<Object>>(value.data) || std::holds_alternative<Value::Array>(value.data) ||
+               std::holds_alternative<BoxedReference>(value.data);
+    }
+
+    // How much an entry of the edit changes the base's entry it stands for, when the two can be
+    // compared in place: looked at as a change to a copy of the base's entry, which is never applied.
+    std::optional<std::size_t> changes(const Value& before, const Value& after) const {
         Origins scratch;
         InPlace probe(base_, edit_, result_, match_, scratch);
         auto stand = detail::clone_value(before);
         probe.value(before, after, stand, false);
-        return !probe.uncarried;
+        if (probe.uncarried) return std::nullopt;
+        return probe.values + probe.entries;
     }
+
+    // Whether an entry of the edit can be compared in place with the base's entry it stands for.
+    bool combinable(const Value& before, const Value& after) const { return changes(before, after).has_value(); }
 
     // Whether a value of the base and one of the edit (or of the result) are the same value:
     // references by what they lead to, since each document numbers its instances and imports.
