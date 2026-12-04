@@ -1,5 +1,6 @@
 #include "mod_manager.h"
 #include "text_encoding.h"
+#include "thunderstore.h"
 
 #include "Engine/Vfs/mod_list.h"
 #include "Engine/Core/Json/json.h"
@@ -716,6 +717,24 @@ std::string name_problem(const std::string& name) {
     return "the game does not take its name for a mod folder's";
 }
 
+// The version a mod's manifest.json gives (Thunderstore's version_number), or "" when it has none.
+std::string manifest_version(const fs::path& folder) {
+    const auto json = read_manifest(folder / mods::manifest_file);
+    if (!json) return {};
+    for (const auto* key : {"version_number", "version"})
+        if (json->contains(key) && json->at(key).is_string() && json->at(key).string().size() <= 32) return json->at(key).string();
+    return {};
+}
+
+// Whether the game finds anything to load at a listed folder's top (mods::describe_mod). One that
+// holds only a package's manifest.json and icon.png, with the mod a folder further in, is listed
+// and loads nothing.
+bool loads_something(const mods::Mod& mod) {
+    std::error_code error;
+    return mod.provides_layout || mod.provides_levels || mod.provides_objects || mod.provides_music ||
+           !mod.park_maps.empty() || fs::is_regular_file(mod.directory / mods::plugin_manifest_file, error);
+}
+
 // A folder the game passes by, looked into: where install() would find its mod, if it holds one.
 struct Look {
     SkippedFolder skipped;
@@ -740,6 +759,14 @@ std::optional<Look> look_into(const fs::path& mods, const std::string& folder) {
     skipped.name = mod_name(*root, folder, {});
     std::error_code error;
     skipped.copy = lower(skipped.name) != lower(folder) && fs::exists(mods / from_utf8(skipped.name), error);
+    if (skipped.copy) {
+        // The manifest.json that would go in with it: the package's at the top when it carries one there.
+        const auto top = mods / from_utf8(folder);
+        skipped.version = manifest_version(carried(*root, look.files, "manifest.json") ? top : top / from_utf8(root->folder));
+        skipped.installed_version = manifest_version(mods / from_utf8(skipped.name));
+        skipped.newer = !skipped.version.empty() && !skipped.installed_version.empty() &&
+                        thunderstore::compare_versions(skipped.version, skipped.installed_version) > 0;
+    }
     return look;
 }
 
@@ -767,23 +794,27 @@ void need_skipped_name(const std::string& folder) {
         fail("\"" + folder + "\" is not a folder of the Mods folder.");
 }
 
-bool listed(const mods::ModList& list, const std::string& folder) {
+// Whether the game lists `folder` and finds something at its top to load.
+bool loads(const mods::ModList& list, const std::string& folder) {
     return std::any_of(list.entries.begin(), list.entries.end(),
-        [&](const mods::ModEntry& entry) { return lower(entry.mod.name) == lower(folder); });
+        [&](const mods::ModEntry& entry) { return lower(entry.mod.name) == lower(folder) && loads_something(entry.mod); });
 }
 } // namespace
 
 std::vector<SkippedFolder> skipped_folders(const mods::ModList& list) noexcept {
     std::vector<SkippedFolder> result;
     try {
-        std::set<std::string> names;
-        for (const auto& entry : list.entries) names.insert(lower(entry.mod.name));
+        // A listed folder is looked into only when the game finds nothing at its top to load: a
+        // package unpacked whole, its manifest.json at the top and the mod a folder further in.
+        std::set<std::string> loading;
+        for (const auto& entry : list.entries)
+            if (loads_something(entry.mod)) loading.insert(lower(entry.mod.name));
         std::error_code error;
         for (fs::directory_iterator it(list.root, error), end; !error && it != end; it.increment(error)) {
             std::error_code entry;
             if (!it->is_directory(entry) || links_elsewhere(it->path())) continue;
             const auto folder = utf8(it->path().filename().wstring());
-            if (folder.empty() || folder.front() == '.' || names.contains(lower(folder))) continue;
+            if (folder.empty() || folder.front() == '.' || loading.contains(lower(folder))) continue;
             if (auto look = look_into(list.root, folder)) result.push_back(std::move(look->skipped));
         }
         std::sort(result.begin(), result.end(),
@@ -794,17 +825,14 @@ std::vector<SkippedFolder> skipped_folders(const mods::ModList& list) noexcept {
     return result;
 }
 
-std::string fix_skipped(const fs::path& mods, const std::string& folder) {
-    need_skipped_name(folder);
-    if (listed(mods::scan_mods(mods.parent_path()), folder)) fail(folder + " loads already.");
-    const auto look = look_into(mods, folder);
-    if (!look) fail(folder + " holds no mod for the game to load.");
-    const auto& skipped = look->skipped;
-    if (skipped.copy) throw AlreadyInstalled(skipped.name);
+namespace {
+// The moves of fix_skipped, once nothing is in the way at Mods/<name>.
+void move_mod(const fs::path& mods, const std::string& folder, const Look& look) {
+    const auto& skipped = look.skipped;
     const auto source = mods / from_utf8(folder), target = mods / from_utf8(skipped.name);
-    if (look->root.folder.empty()) {
+    if (look.root.folder.empty()) {
         move_folder(source, target);
-        return skipped.name;
+        return;
     }
     // The mod is further in. When it takes the name of the folder it is in, that folder steps aside
     // first, keeping what else it holds.
@@ -818,7 +846,7 @@ std::string fix_skipped(const fs::path& mods, const std::string& folder) {
         }
         move_folder(source, outer);
     }
-    auto inner = outer / from_utf8(look->root.folder.substr(0, look->root.folder.size() - 1));
+    auto inner = outer / from_utf8(look.root.folder.substr(0, look.root.folder.size() - 1));
     inner.make_preferred();
     try {
         move_folder(inner, target);
@@ -827,19 +855,48 @@ std::string fix_skipped(const fs::path& mods, const std::string& folder) {
         throw;
     }
     // Thunderstore's package files at the top go in with it, over the mod's own copies, as an install takes them.
-    for (const auto& file : look->files)
-        if (file.find('/') == std::string::npos && carried(look->root, look->files, file))
+    for (const auto& file : look.files)
+        if (file.find('/') == std::string::npos && carried(look.root, look.files, file))
             MoveFileExW((outer / from_utf8(file)).c_str(), (target / from_utf8(file)).c_str(),
                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     // Nothing but empty folders left behind goes; anything else stays where the player can find it.
     std::error_code error;
     if (!holds_anything(outer)) fs::remove_all(outer, error);
-    return skipped.name;
 }
+
+// fix_skipped, and replace_with_skipped when `replace`: then the installed copy goes to the
+// Recycle Bin first, and if the move fails after that, the message says where it is.
+std::string move_skipped(const fs::path& mods, const std::string& folder, bool replace) {
+    need_skipped_name(folder);
+    if (loads(mods::scan_mods(mods.parent_path()), folder)) fail(folder + " loads already.");
+    const auto look = look_into(mods, folder);
+    if (!look) fail(folder + " holds no mod for the game to load.");
+    const auto& name = look->skipped.name;
+    if (!replace) {
+        if (look->skipped.copy) throw AlreadyInstalled(name);
+        move_mod(mods, folder, *look);
+        return name;
+    }
+    const auto installed = mods / from_utf8(name);
+    if (!look->skipped.copy) fail("No other copy of " + name + " is in the Mods folder for " + folder + " to replace.");
+    if (links_elsewhere(installed)) fail(name + " in the Mods folder is a link: remove it yourself first.");
+    recycle(installed);
+    try {
+        move_mod(mods, folder, *look);
+    } catch (const std::exception& failure) {
+        fail(std::string(failure.what()) + " The other copy of " + name + " is in the Recycle Bin, where it can be restored.");
+    }
+    return name;
+}
+} // namespace
+
+std::string fix_skipped(const fs::path& mods, const std::string& folder) { return move_skipped(mods, folder, false); }
+
+std::string replace_with_skipped(const fs::path& mods, const std::string& folder) { return move_skipped(mods, folder, true); }
 
 void remove_skipped(const fs::path& mods, const std::string& folder) {
     need_skipped_name(folder);
-    if (listed(mods::scan_mods(mods.parent_path()), folder))
+    if (loads(mods::scan_mods(mods.parent_path()), folder))
         fail(folder + " is a mod the game loads: uninstall it from the list instead.");
     const auto target = mods / from_utf8(folder);
     std::error_code error;
