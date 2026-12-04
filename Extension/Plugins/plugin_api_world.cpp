@@ -4161,7 +4161,9 @@ struct WorldApi {
     // 16 MB; kept until replaced, nil clears it. The same file again is kept as it is, so it may be called every tick. Or
     // "data:<path>", a picture of its data folder or of a folder beside the game its manifest names (a player's own,
     // "data:<folder>:<path>"; the files permission, a file call): read again at each call, so called when it changes. The
-    // shader reads 0 there until the picture is decoded and on the GPU, a frame or two on. True, or false and why not.
+    // shader reads 0 there until the picture is decoded and on the GPU, a frame or two on. A new picture is decoded off the
+    // game's thread, at most 4 starting in a second and 4 being decoded at once: past that it is refused, and the slot
+    // keeps the one it has. True, or false and why not.
     static int world_shader_image(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "world.shader", "reskate.world.shader_image");

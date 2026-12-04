@@ -31,6 +31,32 @@ inline constexpr std::size_t world_data_most_bytes = 64u * 1024u;
 inline constexpr std::size_t world_image_count = 4;
 inline constexpr std::size_t world_image_most_bytes = 16u * 1024u * 1024u;
 inline constexpr unsigned world_image_most_side = 4096;
+// A new picture is decoded on a thread of its own (its file up to 16 MB, up to 64 MB decoded): at most world_image_starts
+// start in a second and at most world_images_decoding are being decoded at once (as reskate.picture.make's are capped);
+// past either a new one is refused, and its slot keeps the picture it has. Pure (tested): world_shader.cpp keeps one for
+// all (one world shader is on at a time), its times in milliseconds on one steady clock.
+inline constexpr int world_image_starts = 4;
+inline constexpr int world_images_decoding = 4;
+struct WorldImageStarts {
+    double second{}; // when the second being counted began
+    int started{};   // new pictures started in it
+    int decoding{};  // being decoded now
+    // Why a new picture does not start being decoded now (empty: it starts, and is counted until decoded()).
+    std::string start(double now) {
+        if (decoding >= world_images_decoding) return std::to_string(world_images_decoding) + " pictures are being decoded already";
+        if (now - second >= 1000) {
+            second = now;
+            started = 0;
+        }
+        if (started >= world_image_starts) return "more than " + std::to_string(world_image_starts) + " new pictures in a second";
+        ++started;
+        ++decoding;
+        return {};
+    }
+    void decoded() {
+        if (decoding > 0) --decoding;
+    }
+};
 
 // In front of a plugin's HLSL source. A compiled shader declares the same itself (the bindings are what count;
 // the names are the plugin's own).

@@ -168,6 +168,7 @@ struct Asked {
     std::uint64_t data_version{};
     std::array<std::shared_ptr<Image>, image_count> images{};
     std::uint64_t images_made{};
+    screen_shader::WorldImageStarts image_starts; // new pictures started and being decoded (any owner's)
     bool mips{};  // the picture's copy with its mips (set's `mips`)
     bool shown{}; // and as the screen shows it (set's `shown`)
     std::optional<std::array<float, 3>> anchor;
@@ -3384,6 +3385,28 @@ void clear(std::string_view owner) noexcept {
     a.cost_ms.reset();
     if (body_wanted.exchange(false)) xray::prepare("world shader", false);
 }
+namespace {
+// A picture's decoding ended, with its pixels or without: it counts no more against those being decoded, and it is
+// ready, or failed (said in the log). On the thread that decoded it.
+void picture_decoded(Image& image, bool decoded, overlay::detail::CardPixels& pixels) noexcept {
+    try {
+        auto& a = asked();
+        std::lock_guard lock(a.mutex);
+        a.image_starts.decoded();
+        if (decoded) {
+            image.rgba = std::move(pixels.rgba);
+            image.width = pixels.width;
+            image.height = pixels.height;
+            image.state = Image::State::ready;
+        } else {
+            image.state = Image::State::failed;
+            logging::write(logging::Level::warning, logging::Channel::graphics,
+                           std::format("World shader: the picture {} is not one of at most {} x {} pixels it can read.", image.name, most_image_side,
+                                       most_image_side));
+        }
+    } catch (...) {}
+}
+} // namespace
 std::string set_image(std::string_view owner, std::size_t slot, std::string_view name, std::shared_ptr<const std::string> bytes) noexcept {
     try {
         if (slot >= image_count) return "a world shader has pictures 0 to 3";
@@ -3402,6 +3425,8 @@ std::string set_image(std::string_view owner, std::size_t slot, std::string_view
                 if (kept->state == Image::State::failed) return "it is not a picture of at most 4096 x 4096 pixels (PNG, JPEG or BMP)";
                 return {}; // the same picture: kept as it is
             }
+            // A new one: within the caps on starting and decoding pictures, else refused (the slot keeps its own).
+            if (auto why = a.image_starts.start(static_cast<double>(GetTickCount64())); !why.empty()) return why;
             start = std::make_shared<Image>();
             start->name = std::string(name);
             start->key = key;
@@ -3409,26 +3434,22 @@ std::string set_image(std::string_view owner, std::size_t slot, std::string_view
             a.images[slot] = start;
         }
         // Decoded on a thread of its own: a big picture takes a while, and the plugin's call does not wait for it.
-        std::thread([start, bytes = std::move(bytes)] {
-            overlay::detail::CardPixels pixels;
-            bool decoded = false;
-            try {
-                decoded = overlay::detail::decode_picture_within(*bytes, pixels, most_image_side) && pixels.width && pixels.height;
-            } catch (...) {}
-            auto& a = asked();
+        try {
+            std::thread([start, bytes = std::move(bytes)] {
+                overlay::detail::CardPixels pixels;
+                bool decoded = false;
+                try {
+                    decoded = overlay::detail::decode_picture_within(*bytes, pixels, most_image_side) && pixels.width && pixels.height;
+                } catch (...) {}
+                picture_decoded(*start, decoded, pixels);
+            }).detach();
+        } catch (...) {
+            // No thread: the slot is let go (asked again, it starts anew), and the picture counts no more.
             std::lock_guard lock(a.mutex);
-            if (decoded) {
-                start->rgba = std::move(pixels.rgba);
-                start->width = pixels.width;
-                start->height = pixels.height;
-                start->state = Image::State::ready;
-            } else {
-                start->state = Image::State::failed;
-                logging::write(logging::Level::warning, logging::Channel::graphics,
-                               std::format("World shader: the picture {} is not one of at most {} x {} pixels it can read.", start->name,
-                                           most_image_side, most_image_side));
-            }
-        }).detach();
+            a.image_starts.decoded();
+            if (a.images[slot] == start) a.images[slot].reset();
+            return "it could not be taken";
+        }
         return {};
     } catch (...) {
         return "it could not be taken";

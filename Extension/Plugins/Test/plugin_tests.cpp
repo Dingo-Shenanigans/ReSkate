@@ -8006,6 +8006,22 @@ void a_plugins_windows_are_paced() {
     check(!pace.picker(95001).empty(), "one at a time");
 }
 
+// A world shader's new pictures, capped (Extension/UI/Overlay/screen_shader_file.h WorldImageStarts): 4 start in a second
+// at most, and 4 are decoded at once at most; a decoded one makes room.
+void world_shader_pictures_are_capped() {
+    namespace screen_shader = dingosdk::screen_shader;
+    screen_shader::WorldImageStarts starts;
+    for (int i = 0; i < 4; ++i) check(starts.start(1000 + i).empty(), "Four new pictures start");
+    check(starts.start(1100) == "4 pictures are being decoded already", "a fifth waits while four are being decoded");
+    starts.decoded();
+    check(starts.start(1200) == "more than 4 new pictures in a second", "and while four started in the second");
+    check(starts.start(2000).empty(), "a second on, it starts");
+    check(starts.start(2100) == "4 pictures are being decoded already", "four being decoded again");
+    for (int i = 0; i < 4; ++i) starts.decoded();
+    check(starts.start(2200).empty() && starts.start(2300).empty() && starts.start(2400).empty(), "decoded, they make room");
+    check(starts.start(2500) == "more than 4 new pictures in a second", "four in this second already");
+}
+
 void plugins_draw_the_games_faces_and_prompts() {
     TestEnvironment environment;
     auto& game = environment.fake;
@@ -10900,6 +10916,7 @@ int main() {
         run(plugins_shape_the_picture);
         run(plugins_move_exported_videos);
         run(a_plugins_windows_are_paced);
+        run(world_shader_pictures_are_capped);
         run(plugins_draw_the_games_faces_and_prompts);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
