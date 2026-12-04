@@ -4,34 +4,45 @@
 #include <format>
 
 namespace dingosdk::replay_keyframes {
-RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, std::vector<double>>& present, Begun& begun, const RestoreGame& game) {
+RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, std::vector<double>>& present, std::uint64_t editor,
+                      RestoreHistory& history, const RestoreGame& game) {
     RestoreResult result;
+    // What earlier calls left is of the editor session they were made in: in another, the editor's sessions are new, and it
+    // is forgotten.
+    if (history.editor != editor) {
+        history.begun.clear();
+        history.editor = editor;
+    }
+    auto& begun = history.begun;
     // The copy's keys by session, each session's in the copy's order.
     std::map<int, std::vector<std::size_t>> sessions;
     for (std::size_t i = 0; i < keys.size(); ++i) sessions[keys[i].session].push_back(i);
     static const std::vector<double> none;
-    std::size_t tried = 0, failed = 0, rebuilds_failed = 0, left = 0, finished = 0;
+    std::size_t tried = 0, failed = 0, rebuilds_failed = 0, left = 0, finished = 0, already = 0;
     for (const auto& [session, own] : sessions) {
         const auto found = present.find(session);
         const auto& now = found != present.end() ? found->second : none;
-        auto entry = begun.find(session);
-        if (now.empty()) {
-            // No keys at all: put back whole, as at first. (What an earlier call left was in a session that is gone: the
-            // editor's sessions are made anew on each visit.)
-            if (entry != begun.end()) begun.erase(entry);
-            entry = begun.end();
+        const auto entry = begun.find(session);
+        const bool began = entry != begun.end();
+        if (began && entry->second.done) {
+            ++already; // went back in this editor session: nothing more goes in (a key the player deleted since stays deleted)
+            continue;
+        }
+        if (!began) {
+            // One this copy did not begin: only with no keys at all, put back whole.
+            if (!now.empty()) continue;
         } else {
-            // A session with keys only when this copy began it, and only while each key it has is at one of the copy's times.
+            // One it began in this editor session and is not done with: while each key it has is at one of the copy's times,
+            // emptied by the player or not (what they deleted stays deleted: below).
             const bool all_ours = std::all_of(now.begin(), now.end(), [&](double at) {
                 return std::any_of(own.begin(), own.end(), [&](std::size_t i) { return std::abs(keys[i].time - at) < same_key_time; });
             });
-            if (entry == begun.end() || !all_ours) {
-                if (entry != begun.end()) ++left; // the player has keyed it since: left alone
+            if (!all_ours) {
+                ++left; // the player has keyed it since: left alone
                 continue;
             }
         }
-        const bool began = entry != begun.end();
-        std::map<std::size_t, LeftKey> was = began ? entry->second : std::map<std::size_t, LeftKey>{};
+        std::map<std::size_t, LeftKey> was = began ? entry->second.keys : std::map<std::size_t, LeftKey>{};
         // What an earlier call left open is written only while its time is as that call left it: a key changed, made or
         // deleted there since is the player's, never written (as is one that went back). All of them looked at before
         // anything is written: the game's add of a key changes its neighbours' bytes too (seen in game, 2026-12-03).
@@ -48,14 +59,14 @@ RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, s
         for (const auto i : own) {
             auto& key = was[i];
             if (key.was == LeftKey::Was::put) {
-                ++back;
+                if (game.stamp(i)) ++back; // (counted while it is there: one deleted since is not back)
                 continue;
             }
             if (key.was == LeftKey::Was::changed) continue;
             if (!game.placeable(keys[i].time)) continue;
-            // In `begun` before its first key is written: a write that fails may still have made the key.
+            // In the history before its first key is written: a write that fails may still have made the key.
             if (!wrote) {
-                begun[session] = was;
+                begun[session] = {false, was};
                 wrote = true;
             }
             ++tried;
@@ -67,7 +78,7 @@ RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, s
                 ++failed;
                 session_failed = true;
             }
-            begun[session][i] = key;
+            begun[session].keys[i] = key;
         }
         if (!wrote && !began) continue; // nothing of it can go back now: nothing written, nothing to build
         if (!game.rebuild(session)) {
@@ -76,15 +87,14 @@ RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, s
         }
         result.put += back;
         if (!session_failed) {
-            begun.erase(session);
+            begun[session] = {true, std::move(was)}; // done: kept, so that nothing goes into it again this editor session
             ++finished;
             continue;
         }
-        // Left begun: what it leaves open as it leaves it (after its rebuild), for the next call to tell the player's
-        // changes by.
+        // Not done: what it leaves open as it leaves it (after its rebuild), for the next call to tell the player's changes by.
         for (auto& [i, key] : was)
             if (key.was == LeftKey::Was::open) key.stamp = game.stamp(i);
-        begun[session] = std::move(was);
+        begun[session] = {false, std::move(was)};
     }
     const std::string changed = result.changed ? std::format(", {} changed in the editor since and left as they are", result.changed) : std::string();
     if (failed || rebuilds_failed) {
@@ -94,8 +104,9 @@ RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, s
         if (rebuilds_failed) what += std::format("{}{} session(s) could not be rebuilt", what.empty() ? "" : " and ", rebuilds_failed);
         result.why = std::format("{} ({} went back{}; calling put_keys again with this copy finishes it)", what, result.put, changed);
     } else if (!result.put && !finished) {
-        result.why = left ? "the sessions it began putting back have keys of their own now"
-                          : "none of its keys are on footage the replay still has, in sessions with no keys";
+        result.why = left      ? "the sessions it began putting back have keys of their own now"
+                     : already ? "it went back in this editor session already"
+                               : "none of its keys are on footage the replay still has, in sessions with no keys";
     }
     return result;
 }

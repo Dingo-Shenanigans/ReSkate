@@ -268,7 +268,8 @@ struct FakeKeys {
     std::set<int> unbuilt;                     // the sessions whose rebuild fails
     std::vector<int> rebuilt;
     unsigned made{}, written{}; // keys made by the add; values written
-    Begun begun;                // kept with the copy
+    RestoreHistory history;     // kept with the copy
+    std::uint64_t editor = 1;   // the editor session (each time the editor opens is a new one)
     // As the game's own add: a key made changes something of each other key of its session (counted here, and part of a
     // key's stamp), which no player did.
     bool adds_touch_others{};
@@ -314,11 +315,13 @@ struct FakeKeys {
         std::map<int, std::vector<double>> present;
         for (const auto& [session, session_keys] : keys)
             for (const auto& key : session_keys) present[session].push_back(key.first);
-        return restore(restore_copy, present, begun, game());
+        return restore(restore_copy, present, editor, history, game());
     }
+    // The sessions begun and not done (left for a retry to finish).
     bool began(std::set<int> sessions) const {
         std::set<int> now;
-        for (const auto& [session, left] : begun) now.insert(session);
+        for (const auto& [session, begun] : history.begun)
+            if (!begun.done) now.insert(session);
         return now == sessions;
     }
     int value(int session, double time) {
@@ -330,7 +333,8 @@ struct FakeKeys {
 // Keyframes put back: only into sessions with no keys; a key that could not be written, or a session that could not be
 // rebuilt, is said, and calling again with the copy finishes it (only the key left unwritten written, none made twice, the
 // finished sessions left alone); a session the copy began that the player has keyed since is left as it is; keys off the
-// footage are not put; a session emptied (the editor's next visit) is put back whole.
+// footage are not put; every key deleted in the same editor session stays deleted, and the next editor session (its
+// sessions new and empty) puts the copy back whole.
 void a_restore_is_finished_by_calling_again() {
     FakeKeys fake;
     fake.keys[4] = {{9.0, 7}}; // the player's own
@@ -350,10 +354,11 @@ void a_restore_is_finished_by_calling_again() {
           "writing only the key left unwritten, with no key made twice, and only that session rebuilt");
     check(fake.value(1, 1.0) == 100 && fake.value(1, 2.0) == 101 && fake.value(1, 3.0) == 102 && fake.value(2, 5.0) == 103, "(each as the copy has it)");
     r = fake.put_back();
-    check(r.put == 0 && !r.unfinished && r.why == "none of its keys are on footage the replay still has, in sessions with no keys",
-          "A copy put back goes in no more");
+    check(r.put == 0 && !r.unfinished && r.why == "it went back in this editor session already", "A copy put back goes in no more");
 
-    // A session that cannot be rebuilt: said, and finished the same way, without its key written again.
+    // A session that cannot be rebuilt (in the editor's next session): said, and finished the same way, without its key
+    // written again.
+    ++fake.editor;
     fake.keys = {};
     fake.unbuilt = {2};
     r = fake.put_back();
@@ -365,6 +370,7 @@ void a_restore_is_finished_by_calling_again() {
     check(r.put == 1 && !r.unfinished && r.why.empty() && fake.began({}) && fake.written == written, "and calling again rebuilds it");
 
     // A session the copy began that the player has keyed since: left as it is, and said.
+    ++fake.editor;
     fake.keys = {};
     fake.failing = {0};
     r = fake.put_back();
@@ -376,12 +382,19 @@ void a_restore_is_finished_by_calling_again() {
     check(r.put == 0 && !r.unfinished && r.why == "the sessions it began putting back have keys of their own now" && fake.keys[1] == before,
           "A session the player has keyed since is left as it is");
 
-    // The editor's next visit (every session new and empty): put back whole, what the earlier call left forgotten.
+    // Every key deleted in the same editor session: none comes back.
+    fake.keys = {};
+    r = fake.put_back();
+    check(r.put == 0 && !r.unfinished && fake.began({}) && fake.keys[1].empty() && fake.keys[2].empty(),
+          "Keys deleted in the same editor session stay deleted");
+
+    // The editor's next session (every session new and empty): put back whole, what the earlier calls left forgotten.
+    ++fake.editor;
     fake.keys = {};
     fake.rebuilt.clear();
     r = fake.put_back();
     check(r.put == 4 && !r.unfinished && r.why.empty() && fake.began({}) && fake.value(1, 1.0) == 100 && fake.value(1, 2.0) == 101,
-          "A session emptied is put back whole");
+          "The next editor session puts it back whole");
 }
 
 // A keyframe changed in the editor between two calls stays as the player has it (the review, 2026-12-03): the retry writes
@@ -430,9 +443,45 @@ void an_edit_between_calls_stays() {
         fake.unmade.clear();
         const auto made = fake.made;
         r = fake.put_back();
-        check(r.put == 2 && r.changed == 1 && !r.unfinished && r.why.empty() && fake.began({}), "The retry finishes it");
+        check(r.put == 1 && r.changed == 1 && !r.unfinished && r.why.empty() && fake.began({}), "The retry finishes it");
         check(!fake.keys[1].contains(1.0) && fake.value(1, 2.0) == 888 && fake.value(1, 3.0) == 102 && fake.made == made + 1,
               "making only the key still missing: one deleted or made by the player since is left as it is");
+    }
+}
+
+// A key that went back and was deleted before the retry stays deleted while the editor session lasts (the review,
+// 2026-12-04): what calls left is kept until the editor opens anew, for a session the player emptied and for one already
+// done; the next editor session puts the copy back whole.
+void a_deleted_key_stays_deleted() {
+    // The first call puts back only one key, and the player deletes it before the retry, the editor still open.
+    {
+        FakeKeys fake;
+        fake.unmade = {1, 2, 3};
+        auto r = fake.put_back();
+        check(r.unfinished && fake.keys[1].size() == 1 && fake.value(1, 1.0) == 100 && fake.keys[2].empty(), "(only one key went back)");
+        fake.keys[1].erase(1.0);
+        fake.unmade.clear();
+        r = fake.put_back();
+        check(!fake.keys[1].contains(1.0), "The retry does not bring back the only key that went back, deleted since");
+        check(r.put == 3 && !r.unfinished && fake.began({}) && fake.value(1, 2.0) == 101 && fake.value(1, 3.0) == 102 && fake.value(2, 5.0) == 103,
+              "and finishes the rest");
+        // The editor opened anew: its sessions are new, and the copy goes back whole.
+        ++fake.editor;
+        fake.keys = {};
+        r = fake.put_back();
+        check(r.put == 4 && !r.unfinished && fake.value(1, 1.0) == 100, "A new editor session puts it back whole");
+    }
+    // A session done in the first call (another left unfinished), its keys deleted before the retry: nothing goes back in.
+    {
+        FakeKeys fake;
+        fake.unmade = {3}; // session 2's key not made
+        auto r = fake.put_back();
+        check(r.unfinished && fake.keys[1].size() == 3, "(session 1 went back whole, session 2 did not)");
+        fake.keys[1].clear();
+        fake.unmade.clear();
+        r = fake.put_back();
+        check(fake.keys[1].empty() && fake.value(2, 5.0) == 103 && r.put == 1 && !r.unfinished && fake.began({}),
+              "A session done and emptied by the player stays empty, while the retry finishes the other");
     }
 }
 
@@ -464,6 +513,7 @@ int main() {
         a_restore_is_finished_by_calling_again();
         an_edit_between_calls_stays();
         a_retry_looks_before_it_writes();
+        a_deleted_key_stays_deleted();
         std::cout << "replay keyframes tests passed\n";
         return 0;
     } catch (const std::exception& error) {

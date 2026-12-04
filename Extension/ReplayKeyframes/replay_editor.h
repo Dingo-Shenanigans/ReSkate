@@ -35,6 +35,9 @@ struct State {
 };
 // Client thread: the editor's state, or nothing outside it.
 std::optional<State> state(std::uintptr_t base) noexcept;
+// Client thread, every tick: whether the replay editor is open now. Each time it opens is a new editor session (the game
+// makes the editor's keyframe sessions anew): what put_keys left for a retry lasts only the editor session it was made in.
+void watch(bool open) noexcept;
 
 // The camera's keyframes, every session's, as the editor has them now.
 struct Key {
@@ -54,7 +57,7 @@ std::uint64_t copy_keys(std::uintptr_t base, std::string_view owner) noexcept;
 // what the editor shows; each session written into rebuilt by the game. How many went back, or why not, and whether part
 // of it went back that calling again with the same copy finishes: nothing is taken back, and a call that finishes writes
 // only the keys the last one left unwritten, each only while it is still as that call left it (one the player has
-// changed since is left as it is).
+// changed or deleted since is left as it is), until the editor is opened anew.
 struct PutResult {
     std::size_t put{};
     std::string why; // empty: done

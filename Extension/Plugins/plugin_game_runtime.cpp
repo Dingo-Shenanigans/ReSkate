@@ -2524,6 +2524,7 @@ public:
         const bool replay = base && multiplayer::replay_editor_open(base);
         const bool in_menu = base && multiplayer::sample_game_ui_state(base).in_menu;
         world_shader::allow(base && ((ready && !in_menu) || replay), in_menu && !replay, replay);
+        replay_editor::watch(replay); // (each time the editor opens is a new editor session: put_keys's retries)
         view_offset::tick();
         plugin_lights::tick(base);
         picture_shape::tick();

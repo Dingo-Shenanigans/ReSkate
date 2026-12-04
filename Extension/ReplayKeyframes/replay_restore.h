@@ -13,7 +13,9 @@
 // removal of a key of the game's is known): a session the copy began is let in again, while every key it has is at one
 // of the copy's times, and the next call writes only what the last one left unwritten, and only while it is still as that
 // call left it. A key that went back is never written again, and one the player has changed, made or deleted since is
-// theirs: either way an edit made between two calls stays as it is.
+// theirs: either way an edit made between two calls stays as it is, a key deleted stays deleted. That retry history lasts
+// as long as the editor session it was made in: the next time the editor opens, its sessions are new and the copy goes
+// back whole.
 namespace dingosdk::replay_keyframes {
 struct RestoreKey {
     int session{};
@@ -28,9 +30,25 @@ struct LeftKey {
     } was{Was::open};
     std::optional<std::uint64_t> stamp; // open: the session's key at its time as the call left it (none: no key there)
 };
-// The sessions calls with a copy began and did not finish (kept with the copy), each with what was left of the copy's keys
-// there, by their place in the copy.
-using Begun = std::map<int, std::map<std::size_t, LeftKey>>;
+// A session calls with a copy have written into: whether it is done (every key of the copy's that could go back did, and it
+// was rebuilt: nothing more goes into it), and what was left of each of the copy's keys there, by its place in the copy.
+struct BegunSession {
+    bool done{};
+    std::map<std::size_t, LeftKey> keys;
+};
+using Begun = std::map<int, BegunSession>;
+// What calls with a copy left for the next (kept with the copy): the editor session they were made in (each time the
+// editor opens is a new one, counted from 1; 0 none yet), and the sessions they wrote into there, done or not.
+struct RestoreHistory {
+    std::uint64_t editor{};
+    Begun begun;
+};
+// Whether a call has left part of the copy for another to finish (a session it began and is not done with).
+inline bool unfinished(const RestoreHistory& history) {
+    for (const auto& [session, begun] : history.begun)
+        if (!begun.done) return true;
+    return false;
+}
 // The game, as a restore sees it.
 struct RestoreGame {
     // Whether a key can go back at this time now: on the footage the replay still has, within what the editor shows, and
@@ -54,13 +72,16 @@ struct RestoreResult {
 };
 // Two keys of a session this close are at the same time (the replay's frames are 1/60 s or more apart).
 inline constexpr double same_key_time = 1.0 / 40.0;
-// The copy's `keys` put back into each session with no keys of its own (`present`: the times of the keys each session has
-// now; one with none need not be there), and into each one an earlier call with this copy began and did not finish
-// (`begun`, kept with the copy) while every key it has is at the time of one of the copy's. A session is in `begun` from
-// just before this copy's first key is written into it until a call ends with nothing in it failed. In a session it began,
-// a call writes only the keys an earlier call left open, each only while the key at its time is still as that call left
-// it (the same stamp; a key put there or changed by the player since is theirs, and left as it is), and rebuilds it. One
-// the copy began that has a key of the player's own at another time now is left alone, as is any other session with keys;
-// one with no keys at all is put back whole, as at first (the editor's sessions are new and empty on each visit).
-RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, std::vector<double>>& present, Begun& begun, const RestoreGame& game);
+// The copy's `keys` put back, in the editor session `editor`, into each session with no keys of its own (`present`: the
+// times of the keys each session has now; one with none need not be there), and into each one an earlier call with this
+// copy began in this same editor session and is not done with (`history`, kept with the copy) while every key it has is at
+// the time of one of the copy's. A session is in the history from just before this copy's first key is written into it
+// until the editor session ends: done once a call ends with nothing in it failed, and not written into again. In a session
+// it began, a call writes only the keys an earlier call left open, each only while the key at its time is still as that
+// call left it (the same stamp; a key put there, changed or deleted by the player since is theirs, and left as it is, even
+// with the session emptied), and rebuilds it. One the copy began that has a key of the player's own at another time now is
+// left alone, as is any other session with keys. The history is of one editor session: in another, it is forgotten (the
+// editor makes its sessions anew each time it opens).
+RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, std::vector<double>>& present, std::uint64_t editor,
+                      RestoreHistory& history, const RestoreGame& game);
 } // namespace dingosdk::replay_keyframes

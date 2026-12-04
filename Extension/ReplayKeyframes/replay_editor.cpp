@@ -107,15 +107,26 @@ struct Reader {
             std::array<std::uint8_t, kf::value_bytes> value{};
         };
         std::vector<Kept> keys;
-        // The sessions a put_keys of it began and did not finish, and what it left of each key there (replay_restore.h).
-        replay_keyframes::Begun begun;
+        // The sessions a put_keys of it began and did not finish, what it left of each key there, and the editor session
+        // that was in (replay_restore.h).
+        replay_keyframes::RestoreHistory history;
     };
     std::map<std::string, std::deque<Copy>, std::less<>> copies;
     std::uint64_t next_copy{1};
+    // The editor's sessions: counted up each time it is seen to open (from 1; watch, and every call here that finds it open),
+    // and whether it was open when last seen.
+    std::uint64_t editor_session{};
+    bool editor_open{};
 };
 Reader& reader() {
     static auto* value = new Reader;
     return *value;
+}
+// The editor seen open or closed now; the editor session it is in (0 while it has not been seen open). Under r's lock.
+std::uint64_t note_editor(Reader& r, bool open) {
+    if (open && !r.editor_open) ++r.editor_session;
+    r.editor_open = open;
+    return r.editor_session;
 }
 
 // The replay editor's timeline: a root of schema 0xd71ee0a1 lists widgets (0x61742cb4), each holding (0x716496c8, then
@@ -311,11 +322,28 @@ bool call_rebuild(Address function, Address manager, std::int32_t session) noexc
     }
 }
 Address keyframe_manager(Address base) { return base && keyframes_known(base) ? peek_pointer(base + kf::manager) : 0; }
+// Whether the replay editor is open now, noted (note_editor): a call that finds it open counts its opening even before
+// the next tick's watch does.
+bool open_now(Address base) {
+    const bool open = base && multiplayer::replay_editor_open(base);
+    auto& r = reader();
+    std::lock_guard lock(r.mutex);
+    (void)note_editor(r, open);
+    return open;
+}
 } // namespace
+
+void watch(bool open) noexcept {
+    try {
+        auto& r = reader();
+        std::lock_guard lock(r.mutex);
+        (void)note_editor(r, open);
+    } catch (...) {}
+}
 
 std::optional<State> state(Address base) noexcept {
     try {
-        if (!base || !multiplayer::replay_editor_open(base)) return std::nullopt;
+        if (!open_now(base)) return std::nullopt;
         hook_player(base);
         auto& r = reader();
         std::lock_guard lock(r.mutex);
@@ -391,7 +419,7 @@ std::optional<State> state(Address base) noexcept {
 std::vector<Key> keys(Address base) noexcept {
     std::vector<Key> out;
     try {
-        if (!base || !multiplayer::replay_editor_open(base)) return out;
+        if (!open_now(base)) return out;
         const auto manager = keyframe_manager(base);
         if (!manager) return out;
         const bool ok = walk_keys(manager, [&](std::int32_t session, Address at) {
@@ -417,7 +445,7 @@ std::vector<Key> keys(Address base) noexcept {
 
 std::uint64_t copy_keys(Address base, std::string_view owner) noexcept {
     try {
-        if (!base || !multiplayer::replay_editor_open(base)) return 0;
+        if (!open_now(base)) return 0;
         const auto manager = keyframe_manager(base);
         if (!manager) return 0;
         Reader::Copy copy;
@@ -444,7 +472,8 @@ std::uint64_t copy_keys(Address base, std::string_view owner) noexcept {
 }
 
 PutResult put_keys(Address base, std::string_view owner, std::uint64_t id) noexcept {
-    replay_keyframes::Begun begun;
+    replay_keyframes::RestoreHistory history;
+    std::uint64_t editor{};
     bool loaded = false;
     // What the copy began and did not finish, kept with it for the next call (unless it has gone meanwhile: 8 are kept).
     const auto keep_begun = [&] {
@@ -452,22 +481,23 @@ PutResult put_keys(Address base, std::string_view owner, std::uint64_t id) noexc
         std::lock_guard lock(r.mutex);
         if (const auto found = r.copies.find(owner); found != r.copies.end())
             for (auto& copy : found->second)
-                if (copy.id == id) copy.begun = begun;
+                if (copy.id == id) copy.history = history;
     };
     try {
-        if (!base || !multiplayer::replay_editor_open(base)) return {0, "not in the replay editor"};
+        if (!open_now(base)) return {0, "not in the replay editor"};
         const auto manager = keyframe_manager(base);
         if (!manager) return {0, "this game build's keyframes are not the ones known"};
         std::vector<Reader::Copy::Kept> kept;
         {
             auto& r = reader();
             std::lock_guard lock(r.mutex);
+            editor = r.editor_session; // (open_now has counted this one)
             const auto found = r.copies.find(owner);
             if (found != r.copies.end())
                 for (const auto& copy : found->second)
                     if (copy.id == id) {
                         kept = copy.keys;
-                        begun = copy.begun;
+                        history = copy.history;
                     }
         }
         if (kept.empty()) return {0, "no such copy of this plugin's"};
@@ -542,7 +572,7 @@ PutResult put_keys(Address base, std::string_view owner, std::uint64_t id) noexc
             return hash;
         };
         loaded = true;
-        const auto done = replay_keyframes::restore(keys, present, begun, game);
+        const auto done = replay_keyframes::restore(keys, present, editor, history, game);
         keep_begun();
         return {done.put, done.why, done.unfinished};
     } catch (...) {
@@ -552,7 +582,7 @@ PutResult put_keys(Address base, std::string_view owner, std::uint64_t id) noexc
                 keep_begun();
             } catch (...) {}
         }
-        return {0, "they could not be put back", loaded && !begun.empty()};
+        return {0, "they could not be put back", loaded && replay_keyframes::unfinished(history)};
     }
 }
 
@@ -566,7 +596,7 @@ void forget(std::string_view owner) noexcept {
 
 std::optional<Skater> skater(Address base) noexcept {
     try {
-        if (!base || !multiplayer::replay_editor_open(base)) return std::nullopt;
+        if (!open_now(base)) return std::nullopt;
         const auto manager = keyframe_manager(base);
         if (!manager) return std::nullopt;
         std::array<float, 4> body{}, upper{}, board{};
