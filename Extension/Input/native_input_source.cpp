@@ -52,6 +52,13 @@ struct PacketState {
         active = false; seen = true; epoch = stream; publication = pub; capture_revision = revision;
         packet = original = candidate = raw_packet; raw = final = pad;
     }
+    void end_stream() noexcept {
+        // The stream these numbers translated is gone and its capture ended with
+        // it, so nothing is left to translate. The history stays: each report
+        // that passes through translate from here on records its own number,
+        // and a later capture on this user counts on from the last one recorded.
+        active = false; confirmed_known = false;
+    }
     std::uint32_t translate(std::uint64_t stream, std::uint64_t pub, std::uint64_t revision,
         std::uint32_t source_packet, std::uint32_t returned_packet,
         const lease::Pad& source, const lease::Pad& returned, bool activate) noexcept {
@@ -202,9 +209,22 @@ void capture_sync(const lease::Guard& guard) noexcept {
         else if (receipt.key.context_generation != guard.context_generation) s.capture.revoke(capture::Reason::context_changed);
         else if (guard.now_ms >= receipt.expires_ms) s.capture.revoke(capture::Reason::deadline);
     }
-    if (receipt.phase == capture::Phase::releasing && receipt.key.user < 4)
-        s.capture.sync(guard.now_ms, s.sources[receipt.key.user].connected &&
-            s.sources[receipt.key.user].epoch == receipt.key.source_epoch);
+    if (s.capture.reserved() && receipt.key.user < 4) {
+        auto& source = s.sources[receipt.key.user];
+        // A disconnect gives the user's source a new epoch, and so does the
+        // controller seen after it, so a stream that is gone never matches again.
+        const bool present = source.connected && source.epoch == receipt.key.source_epoch;
+        if (!present && !s.callbacks_unknown) {
+            // Every write and mask a capture owns needs that same match (finalize),
+            // so the capture can do nothing more for a stream that is gone: a
+            // report of it that an original was still reading passes as it was
+            // read. Keeping the capture reserved would refuse this controller,
+            // and every capture, for good: a controller that reconnects could
+            // never be leased again. Skipped while callback records are unknown,
+            // where the duty itself is unknown and stays retained.
+            if (s.capture.source_ended(receipt.key)) source.packets.end_stream();
+        } else if (receipt.phase == capture::Phase::releasing) s.capture.sync(guard.now_ms, present);
+    }
     // No timer, observed raw report, or VM close resolves an unrecorded callback.
     if (receipt.phase != capture::Phase::idle &&
         (receipt.generation == maximum || receipt.revision == maximum)) {
@@ -342,10 +362,13 @@ bool lease_request(std::uint64_t owner, std::uint32_t user,
     const auto current = guard(sampled);
     if (!owner) { reason = lease::Reason::invalid_owner; return false; }
     if (user > 3) { reason = lease::Reason::invalid_source; return false; }
-    for (const auto& entry : s.reservations) if (entry.callbacks) {
+    // An original still in flight and the cleanup a capture still owes reserve
+    // their own controller only. A lease observes and writes nothing, so one on
+    // another controller cannot reach the reports that cleanup still owes.
+    for (const auto& entry : s.reservations) if (entry.callbacks && entry.user == user) {
         reason = lease::Reason::busy; return false;
     }
-    if (capture_busy()) { reason = lease::Reason::busy; return false; }
+    if (s.capture.state().key.user == user && capture_busy()) { reason = lease::Reason::busy; return false; }
     Reservation* vacant{};
     for (auto& entry : s.reservations) if (!entry.owner) { vacant = &entry; break; }
     if (!vacant) { reason = lease::Reason::capacity; return false; }
@@ -504,8 +527,18 @@ bool capture_release(std::uint64_t owner, lease::Handle handle) noexcept {
     lease::Reason reason; if (!client(sampled, reason)) return false;
     auto& s = state(); const auto& receipt = s.capture.state();
     if (!owner || receipt.key.owner != owner || receipt.key.lease_sequence != handle.sequence) return false;
+    const auto before = receipt.revision;
     const bool result = s.capture.release(receipt.key);
-    if (result) { s.leases.invalidate(lease::Reason::cancelled); advance_revision(); }
+    if (result) {
+        // Only this capture's own lease ends with it. While its cleanup is still
+        // owed, the active lease may be another plugin's on another controller.
+        const bool own_lease = s.leases.active() == lease::Handle{receipt.key.lease_sequence};
+        if (own_lease) s.leases.invalidate(lease::Reason::cancelled);
+        // A release asked for again while one is open changes nothing. A new
+        // revision for it would discard the sample of every poll in flight,
+        // those of another plugin's lease on another controller included.
+        if (own_lease || receipt.revision != before) advance_revision();
+    }
     return result;
 }
 bool capture_acknowledge(std::uint64_t owner, lease::Handle handle) noexcept {
@@ -672,8 +705,11 @@ std::uint32_t finalize(std::uint64_t ticket, std::uint32_t fallback_user,
     if (!trusted_capture) final.buttons = input::preserve_menu_button(raw.buttons, final.buttons);
     const auto revision = s.revision.load(std::memory_order_relaxed);
     auto packet = returned_packet;
-    // A replacement stream is not ours to normalize. Its old capture retains
-    // unknown debt, rather than exporting held controls or synthetic numbering.
+    // A replacement stream is not ours to normalize. The capture that selected
+    // the old stream ended with it (capture_sync) or, while callback records
+    // are unknown, stays retained for the old stream only. Neither its held
+    // controls nor its synthetic numbering are carried over to the stream that
+    // follows, or to a late report of the old stream that was still being read.
     if (has_output && (exact_stream || !source.packets.active)) {
         // Inactive pass-through updates history only; it never owns a write.
         packet = plan.release ? raw_packet : source.packets.translate(source.epoch, revision,

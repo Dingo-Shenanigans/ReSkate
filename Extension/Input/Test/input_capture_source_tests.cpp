@@ -205,20 +205,26 @@ void interference() {
 void replacement() {
     const auto handle = start(); const auto identity = state(handle).key;
     check(source::capture_release(1, handle), "release before stream replacement");
+    const auto before = writes;
     (void)report({}, {}, 1167, false);
-    (void)report(); // reconnect creates another observed stream epoch
+    const auto ended = state(handle);
+    check(writes == before && ended.key == identity && ended.phase == capture::Phase::complete && !ended.debt &&
+        ended.quarantined && !ended.neutral_releases && ended.reason == capture::Reason::source_changed,
+        "a release ends when its stream is lost, with no write and no handback counted");
+    const auto replaced = report(); // reconnect creates another observed stream epoch
     auto receipt = state(handle);
-    check(receipt.key == identity && receipt.phase == capture::Phase::releasing && receipt.debt &&
-        receipt.quarantined && !receipt.neutral_releases,
-        "replacement stream neutral cannot prove release for old selected epoch");
+    check(replaced.packet == 7 && replaced.pad == lease::Pad{} && writes == before &&
+        receipt.generation == ended.generation && receipt.revision == ended.revision &&
+        receipt.publications == ended.publications && receipt.quarantined && !receipt.neutral_releases,
+        "the replacement's neutral report passes as it is and is not counted as the old stream's handback");
     facts.now_ms += capture::Capture::maximum_release_ms;
     receipt = state(handle);
-    check(receipt.phase == capture::Phase::releasing && receipt.quarantined && receipt.debt &&
-        !receipt.neutral_releases && !source::capture_acknowledge(1, handle),
-        "1s replacement boundary retains unknown old-stream duty and cannot authorize ACK");
+    check(receipt.phase == capture::Phase::complete && receipt.quarantined && !receipt.debt && !receipt.neutral_releases,
+        "an ended capture stays ended past the old 1s boundary, and no handback is invented later");
     lease::Reason reason; lease::Receipt passive;
-    check(source::lease_state(1, handle, passive, reason) && passive.capture_reserved && !passive.source_released &&
-        !source::lease_acknowledge(1, handle, reason), "replacement cannot bypass the retained capture through passive ACK");
+    check(source::lease_state(1, handle, passive, reason) && !passive.capture_reserved && passive.source_released,
+        "an ended capture no longer reserves the passive source");
+    close(handle);
 }
 void context_release() {
     const auto handle = start(); const auto identity = state(handle).key;
@@ -362,13 +368,15 @@ void transport() {
     const auto handle = start(); const auto before = writes;
     report({}, {}, 1167, false);
     auto receipt = state(handle);
-    check(receipt.phase == capture::Phase::releasing && receipt.debt && writes == before,
-        "failed original is not invented success or output");
+    check(receipt.phase == capture::Phase::complete && !receipt.debt && receipt.quarantined && !receipt.neutral_releases &&
+        receipt.reason == capture::Reason::source_changed && writes == before,
+        "failed original is not invented success or output, and ends the capture of the stream it lost");
     facts.now_ms += capture::Capture::maximum_release_ms;
     receipt = state(handle);
-    check(receipt.phase == capture::Phase::releasing && receipt.debt && receipt.quarantined &&
-        !receipt.neutral_releases && !source::capture_acknowledge(1, handle),
-        "lost-source 1s boundary retains unknown duty, never neutral consumption or ACK");
+    check(receipt.phase == capture::Phase::complete && !receipt.debt && receipt.quarantined &&
+        !receipt.neutral_releases && writes == before,
+        "an ended capture stays ended past the old 1s boundary, with never a neutral consumption");
+    close(handle);
 }
 void raw_final() {
     const auto handle = start(); lease::Pad authored{}; authored.buttons = 0x8000;
@@ -679,11 +687,207 @@ void replacement_no_write() {
     const auto handle = start(); check(source::capture_release(1, handle), "request old-stream release");
     (void)report({}, {}, 1167, false); const auto before = writes;
     lease::Pad press{}; press.buttons = 1;
-    for (unsigned i = 0; i != 3; ++i) (void)report(press, press);
+    for (unsigned i = 0; i != 3; ++i)
+        check(report(press, press).pad == press, "a replacement stream's report reaches the game as it is");
     facts.now_ms += capture::Capture::maximum_release_ms;
     const auto receipt = state(handle);
-    check(writes == before && receipt.phase == capture::Phase::releasing && receipt.debt && receipt.quarantined &&
-        !source::capture_acknowledge(1, handle), "replacement is neither normalized/suppressed nor old-stream handback proof");
+    check(writes == before && receipt.phase == capture::Phase::complete && !receipt.debt && receipt.quarantined &&
+        !receipt.neutral_releases && receipt.reason == capture::Reason::source_changed,
+        "replacement is neither normalized/suppressed nor old-stream handback proof");
+    close(handle);
+}
+// One finished original of another XInput user: a second controller.
+Buffer second_pad(lease::Pad raw = {}) {
+    source::Poll poll; source::begin(true, 1, poll);
+    return finish(poll, raw, raw);
+}
+// A controller that disconnects while it is captured. The stream the capture
+// selected ends there, so nothing of it is left to hand back, and the controller
+// that comes back is a new stream that can be leased and captured again.
+void reconnect() {
+    const auto handle = start(); const auto identity = state(handle).key;
+    lease::Pad held{}; held.buttons = 0x1000; held.left_x = 20000;
+    (void)report(held, held); // the player holds a control that the capture keeps from the game
+    const auto before = writes;
+    (void)report({}, {}, 1167, false); // the controller disconnects during the capture
+    auto receipt = state(handle);
+    check(writes == before && receipt.key == identity && receipt.phase == capture::Phase::complete &&
+        receipt.reason == capture::Reason::source_changed && !receipt.debt && receipt.quarantined &&
+        !receipt.neutral_releases && !receipt.polls_in_flight,
+        "a disconnect ends the capture of that stream, with no write and no invented handback");
+    lease::Reason reason; lease::Receipt passive;
+    check(source::lease_state(1, handle, passive, reason) && passive.status == lease::Status::revoked &&
+        !passive.capture_reserved && passive.source_released,
+        "the ended capture no longer reserves its lease's source");
+    test_tick(1, 2, true, {true, false}); (void)second_pad();
+    lease::Handle second;
+    check(source::lease_request(2, 1, second, reason) && reason == lease::Reason::none,
+        "a second controller is leased while the first is away and its plugin has acknowledged nothing");
+    check(source::lease_release(2, second, reason) && source::lease_acknowledge(2, second, reason),
+        "the second controller's lease ends on its own");
+    const auto back = report(held, held); // the controller comes back, the control still held
+    check(back.pad == held && back.packet == 7 && writes == before && state(handle).phase == capture::Phase::complete,
+        "the controller that comes back is a new stream: its report reaches the game as it is");
+    lease::Handle same;
+    check(request_after_idle(2, same, reason) && same.sequence > handle.sequence &&
+        state(handle).phase == capture::Phase::complete,
+        "another plugin leases the controller that came back before the first has acknowledged its ended capture");
+    check(source::lease_release(2, same, reason) && source::lease_acknowledge(2, same, reason),
+        "that lease ends on its own too");
+    close(handle);
+    const auto again = start(); // tick, poll, lease, sample, capture and its first neutral write
+    check(again.sequence > handle.sequence && state(again).key.source_epoch != identity.source_epoch,
+        "the same controller is leased and captured again after it reconnects, as a new stream");
+    close(again);
+}
+// The same when the plugin that held the capture is unloaded, in both orders:
+// nobody is left to acknowledge, so the ended capture is reclaimed by itself.
+void reconnect_unloaded() {
+    auto handle = start(); capture::Receipt gone; lease::Handle next; lease::Reason reason;
+    (void)report({}, {}, 1167, false); // the controller disconnects during the capture
+    source::lease_release_all(1);      // and then its plugin unloads
+    check(!source::capture_state(1, handle, gone), "unloading reclaims a capture whose stream is gone");
+    (void)report(); test_tick(1, 2, true, {true, false}); // the controller comes back
+    check(request_after_idle(2, next, reason) && next.sequence > handle.sequence,
+        "another plugin leases the controller after it reconnects");
+    source::lease_release_all(2);
+    handle = start(); lease::Pad held{}; held.buttons = 0x1000;
+    (void)report(held, held);
+    source::lease_release_all(1); // the plugin unloads first, with a control still held
+    (void)report(held, held);
+    const auto owed = state(handle);
+    check(owed.phase == capture::Phase::releasing && owed.debt && owed.orphaned,
+        "an unloaded plugin's cleanup stays owed while the held control's stream is there");
+    check(!source::lease_request(2, 0, next, reason) && reason == lease::Reason::busy,
+        "and that cleanup still reserves its own controller");
+    (void)report({}, {}, 1167, false); // the controller disconnects during that cleanup
+    check(!source::capture_state(1, handle, gone), "a disconnect ends and reclaims an unloaded plugin's cleanup");
+    (void)report(); test_tick(1, 2, true, {true, false});
+    check(request_after_idle(2, next, reason) && next.sequence > handle.sequence,
+        "the controller is leased again after that reconnect too");
+    source::lease_release_all(2);
+}
+// Cleanup a capture still owes on its own controller reserves that controller
+// only. A lease observes and writes nothing, so one on another controller cannot
+// reach the reports the cleanup still owes.
+void other_controller() {
+    const auto handle = start(); const auto identity = state(handle).key;
+    lease::Pad held{}; held.buttons = 0x1000; held.left_trigger = 255;
+    (void)report(held, held); // the capture records the physical hold
+    check(source::capture_release(1, handle), "release with a control still held");
+    (void)report(held, held);
+    check(state(handle).phase == capture::Phase::releasing && state(handle).debt,
+        "the held control keeps the cleanup owed on its own controller");
+    test_tick(1, 2, true, {true, false}); (void)second_pad();
+    lease::Handle second, refused; lease::Reason reason; lease::Snapshot snapshot;
+    source::Poll pending; source::begin(true, 0, pending); // an original of the first controller is in flight
+    check(!source::lease_request(2, 0, refused, reason) && reason == lease::Reason::busy,
+        "the cleanup still reserves its own controller");
+    check(source::lease_request(2, 1, second, reason) && reason == lease::Reason::none,
+        "the cleanup and its original in flight do not refuse a lease on another controller");
+    check(finish(pending, held, held).pad == lease::Pad{}, "the first controller's held control stays masked meanwhile");
+    const auto before = writes; const auto other = second_pad(held);
+    check(other.pad == held && writes == before && source::lease_read(2, second, snapshot, reason) &&
+        snapshot.user == 1 && snapshot.pad == held, "the second controller's lease reads its own untouched stream");
+    source::Poll across; source::begin(true, 1, across); // the second controller is being polled meanwhile
+    check(source::capture_release(1, handle), "the first plugin may ask for its release again");
+    lease::Pad moved{}; moved.left_x = 12000;
+    (void)finish(across, moved, moved, 0, true, true, 0, 8, 8);
+    check(source::lease_read(2, second, snapshot, reason) && snapshot.packet == 8 && snapshot.pad == moved,
+        "which neither ends another plugin's lease on another controller nor discards the sample it was reading");
+    capture::Reason capture_reason;
+    check(!source::capture_request(2, second, snapshot, capture_reason) && capture_reason == capture::Reason::busy,
+        "a second capture still waits for the first one's cleanup and acknowledgement");
+    (void)report(); // the first controller rests: its cleanup ends by its own handback
+    const auto receipt = state(handle);
+    check(receipt.key == identity && receipt.phase == capture::Phase::complete && !receipt.debt &&
+        receipt.neutral_releases == 1, "the cleanup still ends only by its own controller's handback");
+    check(source::lease_read(2, second, snapshot, reason), "and the second controller's lease outlives it");
+    check(source::lease_release(2, second, reason) && source::lease_acknowledge(2, second, reason),
+        "the second controller's lease ends on its own");
+    close(handle);
+}
+// The same when the first plugin's lease has run out and its capture has not
+// been told yet: the other controller is leased, and the first capture's
+// release, a real one this time, still ends only its own.
+void other_controller_expired() {
+    const auto handle = start(); const auto identity = state(handle).key;
+    lease::Pad held{}; held.buttons = 0x1000;
+    source::Poll last; source::begin(true, 0, last);
+    const auto polled = facts.now_ms;
+    (void)finish(last, held, held); // the first plugin's last sample; its capture keeps the hold from the game
+    facts.now_ms = polled + 60; test_tick(1, 2, true, {true, false}); (void)second_pad();
+    facts.now_ms = polled + lease::maximum_age_ms + 1; // and no poll of the first controller since
+    lease::Handle second; lease::Reason reason; lease::Snapshot snapshot;
+    // The request that finds the first plugin's lease too old ends that lease
+    // and answers with its reason; the same request asked again is admitted.
+    check(source::lease_request(2, 1, second, reason) || source::lease_request(2, 1, second, reason),
+        "another controller is leased once the first plugin's lease has run out");
+    check(source::capture_release(1, handle), "the first plugin then releases its capture");
+    const auto other = second_pad(held);
+    check(other.pad == held && source::lease_read(2, second, snapshot, reason) && snapshot.user == 1 &&
+        snapshot.pad == held, "which does not end the other plugin's lease");
+    check(report(held, held).pad == lease::Pad{}, "the first controller's held control stays masked");
+    auto receipt = state(handle);
+    check(receipt.key == identity && receipt.phase == capture::Phase::releasing && receipt.debt &&
+        receipt.reason == capture::Reason::cancelled,
+        "the first capture's cleanup, begun by that release, stays owed on its own controller");
+    (void)report(); receipt = state(handle);
+    check(receipt.phase == capture::Phase::complete && !receipt.debt && receipt.neutral_releases == 1,
+        "and ends by its own controller's handback");
+    check(source::lease_read(2, second, snapshot, reason), "the other plugin's lease outlives it");
+    check(source::lease_release(2, second, reason) && source::lease_acknowledge(2, second, reason),
+        "and ends on its own");
+    close(handle);
+}
+// An original that was still reading the captured stream when the controller
+// disconnected. The capture ends at the disconnect, the late report passes as it
+// was read, and the controller stays reserved until that original is back.
+void disconnect_in_flight() {
+    auto handle = start(); const auto identity = state(handle).key;
+    lease::Pad held{}; held.buttons = 0x1000;
+    (void)report(held, held);
+    source::Poll old; source::begin(true, 0, old); // an original of the captured stream is in flight
+    const auto before = writes;
+    (void)report({}, {}, 1167, false); // a newer poll sees the disconnect first
+    auto receipt = state(handle);
+    check(writes == before && receipt.key == identity && receipt.phase == capture::Phase::complete &&
+        receipt.reason == capture::Reason::source_changed && !receipt.debt && receipt.quarantined &&
+        receipt.polls_in_flight == 1, "the capture ends at the disconnect while an original of its stream is in flight");
+    check(!source::capture_acknowledge(1, handle), "it cannot be acknowledged before that original is back");
+    test_tick(1, 2, true, {true, false}); (void)second_pad();
+    lease::Handle next, refused; lease::Reason reason;
+    check(!source::lease_request(2, 0, refused, reason) && reason == lease::Reason::busy,
+        "the original in flight still reserves its own controller");
+    check(source::lease_request(2, 1, next, reason) && reason == lease::Reason::none,
+        "and no other controller");
+    check(source::lease_release(2, next, reason) && source::lease_acknowledge(2, next, reason),
+        "the other controller's lease ends on its own");
+    const auto late = finish(old, held, held);
+    receipt = state(handle);
+    check(late.pad == held && late.packet == 7 && writes == before && !receipt.polls_in_flight &&
+        receipt.phase == capture::Phase::complete && !receipt.neutral_releases,
+        "the old stream's late report passes as it was read: the ended capture writes and counts nothing");
+    (void)report(); // the controller comes back
+    check(request_after_idle(2, next, reason) && next.sequence > handle.sequence,
+        "the controller is leased once that original is back");
+    check(source::lease_release(2, next, reason) && source::lease_acknowledge(2, next, reason),
+        "that lease ends on its own too");
+    close(handle);
+    // With the plugin unloaded, its ended capture is reclaimed only then as well.
+    handle = start(); capture::Receipt gone;
+    source::Poll pending; source::begin(true, 0, pending);
+    (void)report({}, {}, 1167, false);
+    source::lease_release_all(1);
+    receipt = state(handle);
+    check(receipt.phase == capture::Phase::complete && receipt.orphaned && receipt.polls_in_flight == 1,
+        "an unloaded plugin's ended capture waits for its original in flight");
+    (void)finish(pending, held, held);
+    check(!source::capture_state(1, handle, gone), "and is reclaimed when that original is back");
+    (void)report(); test_tick(1, 2, true, {true, false});
+    check(request_after_idle(2, next, reason) && next.sequence > handle.sequence,
+        "the controller is then leased after it reconnects");
+    source::lease_release_all(2);
 }
 void menu_unknown_callbacks() {
     const auto handle = start();
@@ -755,6 +959,11 @@ int main(int argc, char** argv) {
     else if (mode == "handback_collision") handback_collision(); else if (mode == "handback_partial") handback_partial();
     else if (mode == "handback_race") handback_race(); else if (mode == "post_ack") post_ack();
     else if (mode == "replacement_no_write") replacement_no_write();
+    else if (mode == "reconnect") reconnect();
+    else if (mode == "reconnect_unloaded") reconnect_unloaded();
+    else if (mode == "other_controller") other_controller();
+    else if (mode == "other_controller_expired") other_controller_expired();
+    else if (mode == "disconnect_in_flight") disconnect_in_flight();
     else if (mode == "packet_only_failure") packet_only_failure();
     else if (mode == "handback_equal_pad") handback_equal_pad();
     else if (mode == "menu_admission") menu_admission();

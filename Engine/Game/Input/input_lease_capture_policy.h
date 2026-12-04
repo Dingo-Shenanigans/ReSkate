@@ -191,12 +191,38 @@ public:
     }
 
     // The original 1s boundary remains observable, but cannot discard output
-    // duty. Lost/replaced streams and residual tails stay reserved and unknown.
+    // duty. A residual tail on the selected stream stays reserved and unknown.
+    // The native service ends a capture whose stream is lost (source_ended) and
+    // comes here without one only while its callback records are unknown.
     void sync(std::uint64_t now_ms, bool source_present) noexcept {
         if (receipt_.phase == Phase::releasing) {
             if (!source_present) receipt_.quarantined = true;
             if (release_due(now_ms)) receipt_.quarantined = true;
         }
+    }
+
+    // The selected stream is gone: its controller was seen disconnected, and a
+    // controller seen later on the same XInput user is another stream. Every
+    // report this capture still owed was owed to the stream it selected, and
+    // the native service writes and masks that stream only, so no hand-back
+    // can be made any more. (Each original that was still reading the old
+    // stream may yet return one report of it. Such a report passes as it was
+    // read: this capture neither writes it nor counts it as a publication or
+    // a hand-back, and it stays in flight on the receipt until it is back.)
+    // The capture ends here without a hand-back (neutral_releases does not
+    // move) rather than reserve its controller for one that cannot come. Its
+    // reason becomes source_changed, in place of what had begun a release,
+    // and quarantined stays on its receipt to say a hand-back was owed and
+    // never seen. Only the native service calls this: it numbers the streams
+    // and sees one end.
+    bool source_ended(Key key) noexcept {
+        if (key != receipt_.key || !reserved()) return false;
+        receipt_.reason = Reason::source_changed;
+        receipt_.phase = Phase::complete;
+        receipt_.quarantined = receipt_.debt; receipt_.debt = false;
+        held_ = {}; pending_ = {}; release_started_ms_ = 0;
+        bump(receipt_.generation); bump(receipt_.revision);
+        return true;
     }
 
     Plan plan(Ticket ticket, const Input& in) noexcept {

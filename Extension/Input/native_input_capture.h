@@ -14,7 +14,10 @@ bool capture_release(std::uint64_t owner, input_lease::Handle) noexcept;
 bool capture_acknowledge(std::uint64_t owner, input_lease::Handle) noexcept;
 // Existing lease_release_all(owner) is the idempotent owner-close operation for
 // both passive and capture records. Unconfirmed debt and exact callbacks remain
-// retained; a closed owner cannot be adopted by a new VM.
+// retained; a closed owner cannot be adopted by a new VM. A capture whose stream
+// is gone (its controller disconnected) can hand nothing back: unless callback
+// records were lost it ends by itself, and a closed owner's is reclaimed once its
+// callbacks have drained, so the controller can be leased when it is back.
 
 // Internal trusted leaf supplied ONLY by the already-installed raw wrappers.
 // While holding the publication gate it writes one full packet+Pad value to its
