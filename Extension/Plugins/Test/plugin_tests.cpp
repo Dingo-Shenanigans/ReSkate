@@ -2707,7 +2707,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         for (const auto name : known_permissions()) all += (all.empty() ? "\"" : ", \"") + std::string(name) + "\"";
         const auto everything = permission_groups(parse_manifest(manifest(all)));
         const auto prompt = approval_prompt(everything);
-        check(prompt.size() < 3000, "Summaries for every capability stay concise enough for the question");
+        check(prompt.size() < 3100, "Summaries for every capability stay concise enough for the question");
         for (const auto& group : everything)
             check(approval_prompt(std::vector<PermissionGroup>{group}).find("\n- ") != std::string::npos,
                   "The question summarizes requested capabilities for " + group.category);
@@ -2730,7 +2730,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         maximal_manifest += ", " + domains + "}";
         const auto maximal_groups = permission_groups(parse_manifest(maximal_manifest));
         const auto maximal_prompt = approval_prompt(maximal_groups);
-        check(maximal_prompt.size() < 3000, "Maximum domain names do not expand the concise prompt");
+        check(maximal_prompt.size() < 3100, "Maximum domain names do not expand the concise prompt");
         const auto maximal_web = std::find_if(maximal_groups.begin(), maximal_groups.end(), [](const auto& group) { return group.category == "WEB"; });
         const auto first_host = std::string(62, 'a') + "0." + std::string(63, 'b') + "." + std::string(63, 'c') + "." + std::string(61, 'd');
         check(maximal_web != maximal_groups.end() &&
@@ -10741,6 +10741,8 @@ void thunderstore_says_which_packages_run_plugins() {
 #include "body_prepare_host_fixture.inc"
 #include "shape_categories_host_fixture.inc"
 #include "exclusion_facts_host_fixture.inc"
+#include "input_lease_host_fixture.inc"
+#include "input_lease_capture_host_fixture.inc"
 
 int main() {
     const auto run = [](void (*test)()) { test(); };
@@ -10772,6 +10774,8 @@ int main() {
         run(owned_body_batches_select_a_named_query_preset);
         run(shape_categories_host_fixture_v1);
         run(exclusion_facts_host_fixture_v1);
+        run(passive_input_lease_host_fixture_v1);
+        run(selected_stream_capture_host_fixture_v1);
         run(owned_body_batches_share_actual_and_logical_query_limits);
         run(effects_require_resident_roots);
         run(expired_effects_return_their_quota);

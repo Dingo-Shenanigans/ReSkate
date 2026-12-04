@@ -38,6 +38,10 @@ namespace {
 // spending another of the process's native allocations; it grants no slot choice, mask, force or
 // other owner's body. A manifest's "resident" list and "variants" are the merge's
 // (Engine/Vfs/mod_list.h ResidentAssets, Variants), not the plugin host's.
+// "input.lease" reserves one observed XInput source for bounded passive reads
+// and renewal. It neither captures/changes reports nor controls a native actor.
+// "input.capture", together with "input.lease", captures one selected stream
+// until its bounded neutral-release duty is resolved; it grants no actor control.
 // "objects.physics" lets the plugin claim its own local park placements (at most 32, offline only)
 // and make them fall, roll and be knocked over (reskate.objects.physics, velocity, pose, motion;
 // Extension/Objects/placement_physics.h); a claimed object's moved pose is never saved to the park.
@@ -73,8 +77,8 @@ namespace {
 // "videos" moves the videos the game exports from its replay editor into a folder the player picks for the plugin
 // with Windows' folder picker (reskate.videos; Extension/Rendering/export_videos.h): the plugin names them by their
 // files' names alone, never has a path, and reads or writes no file of the player's.
-constexpr std::array<std::string_view, 74> permissions{
-    "console", "storage", "overlay", "menu", "ui.screen", "input", "input.write", "hud", "events.tricks", "events.skater",
+constexpr std::array<std::string_view, 76> permissions{
+    "console", "storage", "overlay", "menu", "ui.screen", "input", "input.lease", "input.capture", "input.write", "hud", "events.tricks", "events.skater",
     "skater.read", "skater.teleport", "skater.control", "skater.animation", "trainer", "camera",
     "world.raycast", "world.vehicles", "world.physics", "world.physics.observe", "world.physics.reuse", "world.objects", "world.entities", "world.environment", "world.ai", "travel", "session.read",
     "session.skaters", "session.nametags", "net.session", "net.http", "voice.control", "chat.read",
