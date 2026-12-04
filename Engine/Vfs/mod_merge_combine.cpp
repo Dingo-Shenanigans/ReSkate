@@ -1312,6 +1312,11 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                         for (std::size_t index = 0; index < editBytes.size(); ++index)
                             tables.push_back({editBytes[index], edits[index]->resourceMeta});
                         const auto table = fb::bundle_ref::merge({baseBytes, baseCopy->resourceMeta}, tables);
+                        // A copy that could not be used leaves its mod's items without presets: that mod
+                        // is left out (MergeReport::problems), not the others that changed the table.
+                        for (const auto& refused : table.refused)
+                            report.problems[path_utf8(edits[refused.edit]->root->filename())].push_back(
+                                entry.asset.name + ": this mod's copy cannot be used (" + refused.why + ")");
                         if (!table.added) continue;
                         rebuilt = table.resource;
                         rebuiltMeta = table.resourceMeta;

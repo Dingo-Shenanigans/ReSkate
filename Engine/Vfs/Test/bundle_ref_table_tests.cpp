@@ -1,11 +1,13 @@
-// Merges the game's character bundle-reference table with a cosmetic mod's
-// copy of it. Arguments: <Skate folder> <cosmetic mod folder> [<another
+// Merges small tables made here, one mod's copy among them unusable, then the
+// game's character bundle-reference table with a cosmetic mod's copy of it.
+// Arguments for the second: <Skate folder> <cosmetic mod folder> [<another
 // cosmetic mod folder>]; skipped when either of the first two is missing.
 #include "Engine/Vfs/mod_merge_internal.h"
 #include "Engine/Resource/bundle_ref_table.h"
 #include "Engine/Resource/cas_codec.h"
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 
@@ -37,9 +39,105 @@ Copy read_table(const CasStore& store, const fs::path& root, const fs::path& bas
     }
     throw std::runtime_error("no cas_main_bundlereftable in " + root.string());
 }
+
+std::uint64_t lookup_hash(std::string_view name) {
+    std::uint64_t value = 0xCBF29CE484222325ULL;
+    for (const auto c : name) value = value * 0x100000001B3ULL ^ static_cast<unsigned char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+    return value;
+}
+void put32(std::vector<std::byte>& data, std::size_t at, std::uint32_t value) { std::memcpy(data.data() + at, &value, 4); }
+void put64(std::vector<std::byte>& data, std::size_t at, std::uint64_t value) { std::memcpy(data.data() + at, &value, 8); }
+
+struct Preset {
+    std::string path;
+    std::uint32_t bundle{};
+    // Its lookups name the descriptor's text, four bytes in, instead of the
+    // descriptor: a mistake seen in a mod's table, which no reader can follow.
+    bool misplaced{};
+};
+// A table laid out as the game's are (bundle_ref_table.cpp): the header, the
+// path descriptors, four bundles (the first a sentinel), a full and a leaf
+// lookup for each preset sorted by hash, and the five relocations.
+Copy make_table(const std::vector<Preset>& presets) {
+    constexpr std::uint32_t none = 0xFFFFFFFFU, bundle_count = 4;
+    std::vector<std::byte> pool;
+    const auto describe = [&](std::string_view text, bool misplaced) {
+        const auto at = pool.size();
+        pool.resize(at + ((4 + text.size() + 15) & ~std::size_t{15}));
+        put32(pool, at, none);
+        std::memcpy(pool.data() + at + 4, text.data(), text.size());
+        return static_cast<std::uint32_t>(at + (misplaced ? 4 : 0)) | 0x800000U | static_cast<std::uint32_t>(text.size()) << 24;
+    };
+    const auto bundle = describe("win32/characters/customization/presets", false);
+    struct Row { std::uint64_t hash{}; std::uint32_t bundle{}, token{}; };
+    std::vector<Row> rows;
+    for (const auto& preset : presets) {
+        const auto token = describe(preset.path, preset.misplaced);
+        rows.push_back({lookup_hash(preset.path), preset.bundle, token});
+        rows.push_back({lookup_hash(preset.path.substr(preset.path.rfind('/') + 1)), preset.bundle, token});
+    }
+    std::ranges::sort(rows, {}, &Row::hash);
+    const std::size_t bundles = 128 + pool.size(), lookups = bundles + bundle_count * 8, payload = lookups + rows.size() * 16;
+    Copy table{std::vector<std::byte>(payload + 20), std::vector<std::byte>(16)};
+    put64(table.bytes, 0, 128);
+    put64(table.bytes, 8, lookups);
+    put64(table.bytes, 16, 128);
+    put64(table.bytes, 24, bundles);
+    put64(table.bytes, 32, 128);
+    put32(table.bytes, 72, static_cast<std::uint32_t>(rows.size()));
+    put32(table.bytes, 76, bundle_count);
+    put32(table.bytes, 92, 1);
+    std::ranges::copy(pool, table.bytes.begin() + 128);
+    put32(table.bytes, bundles, none);
+    for (std::uint32_t index = 1; index < bundle_count; ++index) put32(table.bytes, bundles + index * 8, bundle);
+    for (std::size_t index = 0; index < rows.size(); ++index) {
+        put64(table.bytes, lookups + index * 16, rows[index].hash);
+        put32(table.bytes, lookups + index * 16 + 8, rows[index].bundle);
+        put32(table.bytes, lookups + index * 16 + 12, rows[index].token);
+    }
+    for (std::uint32_t index = 0; index < 5; ++index) put32(table.bytes, payload + index * 4, index * 8);
+    put32(table.meta, 0, static_cast<std::uint32_t>(payload));
+    put32(table.meta, 4, 20);
+    return table;
+}
+
+// One mod's copy that cannot be read, or that moves one of the game's presets,
+// is left out on its own: the other mods' presets are still added, wherever the
+// bad copy is among them. (It used to fail the whole merge, so the merge kept
+// the highest mod's copy and every other cosmetic mod lost to it.)
+void a_bad_copy_is_left_out_alone() {
+    const Preset game{"cust_tops/game_ap", 1};
+    const auto base = make_table({game});
+    const auto first = make_table({game, {"mod_a/cust_tops/1_ap", 2}});
+    const auto second = make_table({game, {"mod_b/cust_tops/2_ap", 3}});
+    const auto both = make_table({game, {"mod_a/cust_tops/1_ap", 2}, {"mod_b/cust_tops/2_ap", 3}});
+    const auto unreadable = make_table({game, {"mod_c/cust_tops/3_ap", 1, true}});
+    const auto moved = make_table({{game.path, 2}, {"mod_d/cust_tops/4_ap", 1}});
+    const fb::bundle_ref::Table base_table{base.bytes, base.meta}, both_table{both.bytes, both.meta};
+    for (const auto* bad : {&unreadable, &moved})
+        for (std::size_t place = 0; place < 3; ++place) {
+            std::vector<fb::bundle_ref::Table> edits{{first.bytes, first.meta}, {second.bytes, second.meta}};
+            edits.insert(edits.begin() + static_cast<std::ptrdiff_t>(place), fb::bundle_ref::Table{bad->bytes, bad->meta});
+            try {
+                const auto merged = fb::bundle_ref::merge(base_table, edits);
+                check(merged.added == 2, "the other copies' presets are added beside a bad one");
+                check(merged.refused.size() == 1 && merged.refused.front().edit == place &&
+                          !merged.refused.front().why.empty(),
+                      "the bad copy is the one left out, with the reason");
+                const fb::bundle_ref::Table result{merged.resource, merged.resourceMeta};
+                const auto again = fb::bundle_ref::merge(result, std::span(&both_table, 1));
+                check(!again.added && again.refused.empty(), "the merged table reads back with both mods' presets");
+            } catch (const std::exception& error) {
+                std::cerr << "FAILED: one bad copy failed the merge of the others: " << error.what() << "\n";
+                ++failures;
+            }
+        }
+}
 } // namespace
 
 int main(int argc, char** argv) {
+    a_bad_copy_is_left_out_alone();
+    if (failures) return 1;
     if (argc < 3 || !fs::exists(argv[1]) || !fs::exists(fs::path(argv[2]) / L"Win32" / L"items.toc")) {
         std::cout << "No game or cosmetic mod given; skipped.\n";
         return 0;

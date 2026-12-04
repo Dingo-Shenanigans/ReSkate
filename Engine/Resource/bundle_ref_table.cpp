@@ -227,15 +227,24 @@ MergedTable merge(const Table& base, std::span<const Table> edits) {
     Builder builder(base.resource, original);
     for (std::size_t index = 0; index < edits.size(); ++index) {
         const auto& edit = edits[index];
-        const auto copy = Reader(edit.resource, edit.resourceMeta).out;
-        // Additions only: the same bundle list, and every base preset where it was.
-        const auto bundles = edit.resource.subspan(copy.bundles, copy.lookups - copy.bundles);
-        if (!std::ranges::equal(bundles, base_bundles))
-            throw std::runtime_error("an edit changes the bundle list");
-        for (const auto& [path, bundle] : original.presets) {
-            const auto found = copy.presets.find(path);
-            if (found == copy.presets.end() || found->second != bundle)
-                throw std::runtime_error("an edit moves or drops " + path);
+        // A copy that cannot be read (a path token that does not name its
+        // descriptor, say) or that changes more than its own presets is that
+        // edit's fault alone: it is left out, and the others are still combined.
+        Parsed copy;
+        try {
+            copy = Reader(edit.resource, edit.resourceMeta).out;
+            // Additions only: the same bundle list, and every base preset where it was.
+            const auto bundles = edit.resource.subspan(copy.bundles, copy.lookups - copy.bundles);
+            if (!std::ranges::equal(bundles, base_bundles))
+                throw std::runtime_error("an edit changes the bundle list");
+            for (const auto& [path, bundle] : original.presets) {
+                const auto found = copy.presets.find(path);
+                if (found == copy.presets.end() || found->second != bundle)
+                    throw std::runtime_error("an edit moves or drops " + path);
+            }
+        } catch (const std::runtime_error& failure) {
+            result.refused.push_back({index, failure.what()});
+            continue;
         }
         for (const auto& [path, bundle] : copy.presets) {
             if (original.presets.contains(path)) continue;
