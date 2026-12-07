@@ -1,5 +1,6 @@
 #include "spotify_web.h"
 #include "spotify_web_pages.h"
+#include "spotify_web_wait.h"
 #include "spotify_cover.h"
 #include "spotify_device.h"
 #include "local_music_ui.h"
@@ -20,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
@@ -295,25 +297,58 @@ std::string await_callback(const std::string& expected_state) {
 constexpr std::uint64_t paced_ms = 200, longest_wait_s = 10;
 // (The worker's alone.)
 std::uint64_t last_asked{};
+// A playlist picked while Spotify's wait lasts, held until it is over (spotify_web_wait.h).
+// (The worker's alone.)
+PlayHold hold;
 
-void start_playlist(const std::string& playlist, const std::string& track);
+// Starts a playlist; true when Spotify asked for a wait instead (a 429).
+bool start_playlist(const std::string& playlist, const std::string& track);
+// Into the log: a playlist picked during Spotify's wait, held for its end or (a wait too long)
+// not.
+void say_held() {
+    const auto seconds = (quiet_until - std::min(quiet_until, GetTickCount64()) + 999) / 1000;
+    if (hold.holding()) say(logging::Level::info, std::format("Spotify asks for a wait of {} s (too many requests): the playlist picked starts when it is over.", seconds));
+    else problem(std::format("Spotify asks for a wait of {} s (too many requests): pick the playlist again once it is over", seconds));
+}
 void run_play(const std::string& command) {
     const auto space = command.find(' ', 5);
-    start_playlist(command.substr(5, space == std::string::npos ? space : space - 5), space == std::string::npos ? std::string() : command.substr(space + 1));
+    if (start_playlist(command.substr(5, space == std::string::npos ? space : space - 5), space == std::string::npos ? std::string() : command.substr(space + 1))) {
+        // (Asked again once the wait is over, unless the player picks another first.)
+        hold.again(command, GetTickCount64(), quiet_until);
+        say_held();
+    }
 }
-// A playlist the player picked while the playlists are fetched is started now, not after them.
+// A playlist the player picked: started now, or held while Spotify's wait lasts.
+void play_picked(std::string command) {
+    command = hold.picked(std::move(command), GetTickCount64(), quiet_until);
+    if (!command.empty()) return run_play(command);
+    say_held();
+}
+// A playlist the player picked while the playlists are fetched is started now, not after them;
+// so is one held through a wait that is now over. (One picked while a wait lasts is left in line
+// for it.)
 void start_waiting_play() {
+    if (GetTickCount64() < quiet_until) return;
     std::string command;
+    bool newer{};
     {
         std::lock_guard lock(mutex);
         // (Only one next in line, after looks at the queue: one asked for after a sign-out, say,
         // waits for it.)
-        const auto found = std::find_if(commands.begin(), commands.end(), [](const std::string& waiting) { return waiting != "queue" && waiting != "refresh"; });
-        if (found == commands.end() || !found->starts_with("play ")) return;
-        command = std::move(*found);
-        commands.erase(found);
+        const auto found = std::find_if(commands.begin(), commands.end(), [](const std::string& waiting) { return waiting != "queue" && waiting != "refresh" && waiting != "unpick"; });
+        if (found != commands.end() && found->starts_with("play ")) {
+            command = std::move(*found);
+            // (A let-go asked for before it is done with: this pick takes the place of what was held.)
+            const auto taken = commands.erase(std::remove(commands.begin(), found, std::string("unpick")), found);
+            commands.erase(taken);
+        }
+        // (One picked since, waiting further on in line, is newer than the one held; so is a let-go
+        // still waiting, as those before a pick taken are done with.)
+        newer = std::any_of(commands.begin(), commands.end(), [](const std::string& waiting) { return waiting.starts_with("play ") || waiting == "unpick"; });
     }
-    run_play(command);
+    if (!command.empty()) play_picked(std::move(command));
+    else if (newer) hold.clear();
+    else if (auto due = hold.due(GetTickCount64(), quiet_until); !due.empty()) run_play(due);
 }
 // Asked at the pace above. A wait Spotify asked for (a 429's Retry-After) is waited out when it
 // is short, and the same is asked again, twice at the most; while a longer one lasts, Spotify is
@@ -366,21 +401,10 @@ struct Room {
     }
     bool full() const { return songs.size() >= profile_runtime::music_ui_most_songs || places >= profile_runtime::music_ui_most_places / 2; }
 };
-// A playlist's songs (or Liked Songs'): its first page's, then those of the pages after it while
-// there is room (a hundred pages at the most). `failed` when a page could not be had (`tracks`
-// are then those before it); `part` when there was no room for the rest.
-enum class Filled { all, part, failed };
+// A playlist's songs (or Liked Songs'), page by page while there is room (spotify_web_pages.h).
+using pages::Filled;
 Filled fill(std::vector<Track>& tracks, Page page, Room& room) {
-    tracks = std::move(page.tracks);
-    room.count(tracks);
-    for (int pages = 1; !page.next.empty(); ++pages) {
-        if (room.full() || pages >= 100) return Filled::part;
-        page = page_of(page.next);
-        if (page.status != 200) return Filled::failed;
-        room.count(page.tracks);
-        tracks.insert(tracks.end(), std::make_move_iterator(page.tracks.begin()), std::make_move_iterator(page.tracks.end()));
-    }
-    return Filled::all;
+    return pages::fill(tracks, std::move(page), room, page_of);
 }
 
 // A copy of the songs of each playlist as last fetched, with the playlist's version
@@ -520,7 +544,7 @@ void fetch_playlists() {
     std::vector<Playlist> found;
     // Liked Songs first, when the sign-in lets them be read (one made before this asked for
     // that does not: signing in again does).
-    if (auto first = page_of("/v1/me/tracks?limit=50"); first.status == 200) {
+    if (auto first = page_of("/v1/me/tracks?limit=" + std::to_string(pages::page_size)); first.status == 200) {
         Playlist liked{liked_songs, "Liked Songs", {}, {}};
         const auto count = std::to_string(first.total);
         const auto* copied = saved(liked_songs);
@@ -601,9 +625,9 @@ void fetch_playlists() {
                     room.count(playlist.tracks);
                     copy.playlists[playlist.id] = *copied;
                 } else {
-                    auto first = page_of("/v1/playlists/" + playlist.id + (old_paths == OldPaths::yes ? "/tracks" : "/items") + "?limit=100");
+                    auto first = page_of(pages::first_page_of(playlist.id, old_paths == OldPaths::yes));
                     if (first.status == 404 && old_paths == OldPaths::unknown) {
-                        first = page_of("/v1/playlists/" + playlist.id + "/tracks?limit=100");
+                        first = page_of(pages::first_page_of(playlist.id, true));
                         old_paths = first.status == 200 ? OldPaths::yes : OldPaths::no;
                     }
                     const auto status = first.status;
@@ -661,7 +685,7 @@ void sign_in() {
     fetch_playlists();
 }
 
-void start_playlist(const std::string& playlist, const std::string& track) {
+bool start_playlist(const std::string& playlist, const std::string& track) {
     Json wanted = Json::object();
     if (playlist == liked_songs) {
         // Spotify has nothing to start Liked Songs by: those fetched are handed to it. (A
@@ -679,7 +703,10 @@ void start_playlist(const std::string& playlist, const std::string& track) {
                         uris.push_back(song.uri);
                     }
         }
-        if (uris.empty()) return problem("there are no Liked Songs to play");
+        if (uris.empty()) {
+            problem("there are no Liked Songs to play");
+            return false;
+        }
         const std::size_t from = uris.size() > 100 ? std::min<std::size_t>(static_cast<std::size_t>(position), uris.size() - 100) : 0;
         position -= from;
         Json songs = Json::array();
@@ -702,7 +729,9 @@ void start_playlist(const std::string& playlist, const std::string& track) {
     auto reply = api(L"PUT", "/v1/me/player/play", body);
     if (reply.status == 404) { // no player of theirs is the active one: this computer's is made it
         std::string device;
-        if (const auto devices = api(L"GET", "/v1/me/player/devices"); devices.status == 200) {
+        const auto devices = api(L"GET", "/v1/me/player/devices");
+        if (devices.status == 429) return true;
+        if (devices.status == 200) {
             try {
                 const auto json = Json::parse(devices.body);
                 const auto& list = json.at("devices");
@@ -722,12 +751,23 @@ void start_playlist(const std::string& playlist, const std::string& track) {
                 }
             } catch (...) {}
         }
-        if (device.empty()) return problem("Spotify is not open on any device to play the playlist on");
+        if (device.empty()) {
+            problem("Spotify is not open on any device to play the playlist on");
+            return false;
+        }
         reply = api(L"PUT", "/v1/me/player/play?device_id=" + url_escaped(device), body);
     }
-    if (reply.status == 403) return problem("Spotify only lets Premium accounts start a playlist from another application");
-    if (reply.status != 200 && reply.status != 202 && reply.status != 204) return problem(std::format("the playlist could not be started ({})", reply.status));
+    if (reply.status == 429) return true;
+    if (reply.status == 403) {
+        problem("Spotify only lets Premium accounts start a playlist from another application");
+        return false;
+    }
+    if (reply.status != 200 && reply.status != 202 && reply.status != 204) {
+        problem(std::format("the playlist could not be started ({})", reply.status));
+        return false;
+    }
     say(logging::Level::debug, "started playlist " + playlist + (track.empty() ? std::string() : " at " + track) + ".");
+    return false;
 }
 
 void run() noexcept {
@@ -737,18 +777,33 @@ void run() noexcept {
         if (!token().empty()) fetch_playlists();
     } catch (...) {}
     for (;;) {
-        std::string command;
+        // (A playlist held through Spotify's wait, which is now over, comes first.)
+        std::string command = hold.due(GetTickCount64(), quiet_until);
+        bool held{};
         {
             std::unique_lock lock(mutex);
-            is_busy = false;
-            wake.wait(lock, [] { return !commands.empty(); });
-            command = std::move(commands.front());
-            commands.pop_front();
-            is_busy = command != "queue"; // (a look at the queue is not something the player waits on)
+            // (One picked since, waiting in line, is the newer: it is started instead. A let-go
+            // waiting means the player has played something else.)
+            if (!command.empty() && std::any_of(commands.begin(), commands.end(), [](const std::string& waiting) { return waiting.starts_with("play ") || waiting == "unpick"; })) command.clear();
+            held = !command.empty();
+            if (command.empty()) {
+                is_busy = false;
+                const auto ready = [] { return !commands.empty(); };
+                if (const auto until = hold.wake_at(quiet_until)) {
+                    const auto tick = GetTickCount64();
+                    if (!wake.wait_for(lock, std::chrono::milliseconds(*until > tick ? *until - tick : 0), ready)) continue; // (the wait is over)
+                } else {
+                    wake.wait(lock, ready);
+                }
+                command = std::move(commands.front());
+                commands.pop_front();
+            }
+            is_busy = command != "queue" && command != "unpick"; // (a look at the queue is not something the player waits on)
         }
         try {
             if (command == "login") sign_in();
             else if (command == "queue") fetch_queue();
+            else if (command == "unpick") hold.clear();
             else if (command == "refresh") fetch_playlists();
             else if (command.starts_with("client ")) {
                 {
@@ -769,8 +824,11 @@ void run() noexcept {
                 }
                 keep();
                 forget_saved();
+                hold.clear();
+            } else if (held) {
+                run_play(command); // (started as held: another wait counts from when it was picked)
             } else if (command.starts_with("play ")) {
-                run_play(command);
+                play_picked(std::move(command));
             }
         } catch (...) {}
     }
@@ -782,7 +840,7 @@ void ask(std::string command) {
         std::lock_guard lock(mutex);
         // (Only the last playlist asked for matters.)
         if (command.starts_with("play ")) std::erase_if(commands, [](const std::string& waiting) { return waiting.starts_with("play "); });
-        if (command == "queue") std::erase_if(commands, [](const std::string& waiting) { return waiting == "queue"; });
+        if (command == "queue" || command == "unpick") std::erase_if(commands, [&](const std::string& waiting) { return waiting == command; });
         commands.push_back(std::move(command));
     }
     wake.notify_one();
@@ -802,10 +860,17 @@ std::string client() {
 }
 void login() { ask("login"); }
 void logout() { ask("logout"); }
+void forget_pick() noexcept {
+    try {
+        if (started.load()) ask("unpick");
+    } catch (...) {}
+}
 void refresh() { ask("refresh"); }
 void play(const std::string& playlist, const std::string& track) {
     // On the game's own device (spotify_device.h) when an account is on it: it is told itself.
+    // (A pick held through Spotify's wait is let go: this one is newer.)
     if (spotify_device::connected()) {
+        forget_pick();
         if (playlist != liked_songs) return spotify_device::load("spotify:playlist:" + playlist, track);
         // (Five hundred at the most, from the picked song on, or the last five hundred when it is
         // near the end: before more than fifty were fetched there were never more.)

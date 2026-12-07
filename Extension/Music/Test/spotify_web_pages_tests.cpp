@@ -52,6 +52,77 @@ int main() {
     check(pages::next_of(Json::parse(R"({})")).empty(), "no next given: no next");
     check(pages::next_of(Json::parse(R"({"next":"https://example.com/v1/me/tracks"})")).empty(), "a next page elsewhere than Spotify's Web API is not followed");
 
+    // A playlist's songs are asked for 50 to a page (Spotify's most), at /items or at /tracks.
+    check(pages::page_size == 50, "pages of 50");
+    check(pages::first_page_of("abc", false) == "/v1/playlists/abc/items?limit=50", "the first page at /items, 50 to a page");
+    check(pages::first_page_of("abc", true) == "/v1/playlists/abc/tracks?limit=50", "the first page at /tracks, 50 to a page");
+
+    // A playlist of 101 songs comes in three pages (50, 50, 1), following each page's "next".
+    struct Page {
+        unsigned long status{};
+        std::vector<dingosdk::spotify_web::Track> tracks;
+        std::string next;
+    };
+    // (Spotify's answer for songs `from` to `to`, read as spotify_web.cpp reads it.)
+    const auto answer = [](int from, int to, int total) {
+        std::string items;
+        for (int i = from; i < to; ++i)
+            items += (items.empty() ? "" : ",") + std::string(R"({"item":{"name":"Song )") + std::to_string(i) + R"(","uri":"spotify:track:s)" + std::to_string(i) + R"(","artists":[{"name":"Band"}]}})";
+        const auto next = to < total ? "\"https://api.spotify.com/v1/playlists/abc/items?offset=" + std::to_string(to) + "&limit=50\"" : std::string("null");
+        const auto json = Json::parse("{\"items\":[" + items + "],\"total\":" + std::to_string(total) + ",\"next\":" + next + "}");
+        return Page{200, pages::tracks_in(json), pages::next_of(json)};
+    };
+    struct Room {
+        std::size_t songs{}, most{1000000};
+        void count(const std::vector<dingosdk::spotify_web::Track>& tracks) { songs += tracks.size(); }
+        bool full() const { return songs >= most; }
+    };
+    std::vector<std::string> asked;
+    const auto spotify = [&](unsigned long second_page_status) {
+        return [&asked, &answer, second_page_status](const std::string& path) {
+            asked.push_back(path);
+            if (path == "/v1/playlists/abc/items?offset=50&limit=50") return second_page_status == 200 ? answer(50, 100, 101) : Page{second_page_status, {}, {}};
+            if (path == "/v1/playlists/abc/items?offset=100&limit=50") return answer(100, 101, 101);
+            return Page{404, {}, {}};
+        };
+    };
+    {
+        std::vector<dingosdk::spotify_web::Track> tracks;
+        Room room;
+        const auto first = answer(0, 50, 101);
+        check(first.tracks.size() == 50 && first.next == "/v1/playlists/abc/items?offset=50&limit=50", "101 songs: the first page has 50, and says where the next is");
+        const auto filled = pages::fill(tracks, first, room, spotify(200));
+        check(filled == pages::Filled::all, "101 songs: all of them had");
+        check(tracks.size() == 101 && tracks.front().title == "Song 0" && tracks[50].title == "Song 50" && tracks.back().title == "Song 100", "101 songs: all 101, in order, over three pages");
+        check(asked.size() == 2 && asked[0] == "/v1/playlists/abc/items?offset=50&limit=50" && asked[1] == "/v1/playlists/abc/items?offset=100&limit=50", "101 songs: the second and third pages asked for, 50 to a page, and nothing more");
+        check(room.songs == 101, "101 songs: all counted against the music screen's room");
+    }
+    {
+        // A page after the first refused: the songs before it, and `failed` (the playlist then keeps
+        // what it had: spotify_web.cpp).
+        asked.clear();
+        std::vector<dingosdk::spotify_web::Track> tracks;
+        Room room;
+        const auto filled = pages::fill(tracks, answer(0, 50, 101), room, spotify(400));
+        check(filled == pages::Filled::failed && tracks.size() == 50 && asked.size() == 1, "a later page refused: failed, with the first page's 50, and no page asked for after it");
+    }
+    {
+        // No room after the first page: `part`, and no more pages asked for.
+        asked.clear();
+        std::vector<dingosdk::spotify_web::Track> tracks;
+        Room room{0, 50};
+        const auto filled = pages::fill(tracks, answer(0, 50, 101), room, spotify(200));
+        check(filled == pages::Filled::part && tracks.size() == 50 && asked.empty(), "the music screen full: part, and no more pages asked for");
+    }
+    {
+        // A playlist of one page: nothing more asked for.
+        asked.clear();
+        std::vector<dingosdk::spotify_web::Track> tracks;
+        Room room;
+        const auto filled = pages::fill(tracks, answer(0, 7, 7), room, spotify(200));
+        check(filled == pages::Filled::all && tracks.size() == 7 && asked.empty(), "a playlist of one page: all of it, nothing more asked for");
+    }
+
     if (failures) return 1;
     std::printf("spotify_web_pages: all checks passed\n");
     return 0;

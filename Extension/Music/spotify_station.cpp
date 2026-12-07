@@ -403,6 +403,7 @@ void tick() noexcept {
             const bool others = playlist == external_audio::station, tube = playlist.starts_with(youtube_music::station_prefix);
             if (others != external_audio::on() || tube != youtube_music::on()) {
                 external_player::send(external_player::Command::pause);
+                if (others || tube) spotify_web::forget_pick(); // (a Spotify pick held through a wait is not started over it)
                 external_audio::set_on(others);
                 youtube_music::set_on(tube);
             }
@@ -432,6 +433,7 @@ void tick() noexcept {
             } catch (...) {}
         } else {
             external_player::send(external_player::Command::pause);
+            spotify_web::forget_pick(); // (nor once the station is left)
         }
     }
     // A row the player picked: Spotify is started at its track, and the game is had to go on
