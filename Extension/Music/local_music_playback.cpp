@@ -17,6 +17,7 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <vector>
 
 namespace dingosdk::profile_runtime {
 namespace {
@@ -646,8 +647,12 @@ std::uintptr_t __fastcall music_channel_playlist_bind_hook(std::uintptr_t channe
         favorites_remapped = playlist_id != requested_playlist_id;
     }
 
-    // A Spotify station is a playlist whose only member is the song it was given
-    // (spotify_station.h). Looked up under the manager's lock, as Favorites is.
+    // A Spotify station is a playlist whose members are its rows and the game's song it was
+    // given (spotify_station.h). Looked up under the manager's lock, as Favorites is.
+    // (As many members as the music screen can have songs, and the game's song: a playlist of
+    // more than 127 songs, such as a long Liked Songs, was not known as its station, so the game
+    // played nothing on it. Seen 2026-12-07.)
+    constexpr std::uint32_t station_most_members = 4096;
     std::uint32_t station_members{};
     int station{-1};
     if (have_binding) {
@@ -657,8 +662,8 @@ std::uintptr_t __fastcall music_channel_playlist_bind_hook(std::uintptr_t channe
             CriticalSectionGuard manager_lock(manager + 0x20);
             std::uintptr_t begin{};
             if (const auto node = find_playlist_node(manager, playlist_id); node && member_count(node, begin, station_members) &&
-                station_members <= 128 && spotify_station::has_stations()) {
-                std::array<unsigned char, 128 * 16> members{};
+                station_members && station_members <= station_most_members && spotify_station::has_stations()) {
+                std::vector<unsigned char> members(std::size_t{station_members} * 16);
                 std::array<unsigned char, 16> carrier{};
                 bool add{};
                 if (dingosdk::memory::peek_bytes(begin, members.data(), std::size_t{station_members} * 16))
