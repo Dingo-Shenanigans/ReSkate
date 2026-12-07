@@ -1,7 +1,39 @@
 #include "Extension/Music/spotify_web_wait.h"
+#include <algorithm>
 #include <cstdio>
+#include <deque>
+#include <string>
+#include <vector>
 
 using dingosdk::spotify_web::PlayHold;
+using dingosdk::spotify_web::line_up;
+
+namespace {
+// Spotify's thread as spotify_web.cpp's run() takes its line: what was held and is due first
+// (unless a pick or let-go waits in line), then each command in turn. `sent` is every play started.
+struct Line {
+    std::deque<std::string> commands;
+    PlayHold hold;
+    std::vector<std::string> sent;
+
+    void ask(std::string command) { line_up(commands, std::move(command)); }
+    void take(std::uint64_t now, std::uint64_t quiet_until) {
+        for (;;) {
+            if (auto due = hold.due(now, quiet_until); !due.empty()) {
+                const bool newer = std::any_of(commands.begin(), commands.end(), [](const std::string& waiting) { return waiting.starts_with("play ") || waiting == "unpick"; });
+                if (!newer) sent.push_back(std::move(due));
+            }
+            if (commands.empty()) return;
+            auto command = std::move(commands.front());
+            commands.pop_front();
+            if (command == "unpick") hold.clear();
+            else if (command.starts_with("play ")) {
+                if (auto play = hold.picked(std::move(command), now, quiet_until); !play.empty()) sent.push_back(std::move(play));
+            }
+        }
+    }
+};
+} // namespace
 
 int main() {
     int failures = 0;
@@ -93,6 +125,60 @@ int main() {
         hold.picked("play abc", 0, 10'000);
         hold.clear();
         check(!hold.holding() && hold.due(10'000, 10'000).empty(), "signed out: what was held is let go");
+    }
+    {
+        // play A, then unpick (the station left), both still in line while Spotify's thread is busy
+        // (a refresh during the wait): nothing is sent, then or when the wait is over.
+        Line line;
+        line.ask("play A");
+        line.ask("unpick");
+        check(line.commands.size() == 1 && line.commands.front() == "unpick", "play A then unpick: only the let-go is left in line");
+        line.take(10'000, 60'000);
+        line.take(60'000, 60'000);
+        check(line.sent.empty() && !line.hold.holding(), "play A then unpick: nothing sent");
+    }
+    {
+        // play A taken and held through the wait, then unpick: nothing is sent when it ends.
+        Line line;
+        line.ask("play A");
+        line.take(10'000, 60'000);
+        check(line.hold.holding(), "play A during the wait: held");
+        line.ask("unpick");
+        line.take(20'000, 60'000);
+        line.take(60'000, 60'000);
+        check(line.sent.empty(), "play A held, then unpick: nothing sent when the wait ends");
+    }
+    {
+        // unpick, then play B, both in line during the wait: B is sent once, when the wait is over.
+        Line line;
+        line.ask("unpick");
+        line.ask("play B");
+        check(line.commands.size() == 1 && line.commands.front() == "play B", "unpick then play B: only the pick is left in line");
+        line.take(10'000, 60'000);
+        check(line.sent.empty(), "unpick then play B: not sent while the wait lasts");
+        line.take(60'000, 60'000);
+        line.take(70'000, 60'000);
+        check(line.sent == std::vector<std::string>{"play B"}, "unpick then play B: B sent once, when the wait is over");
+    }
+    {
+        // unpick, then play B, with no wait: B is sent once, at once; and an A held before it is not.
+        Line line;
+        line.ask("play A");
+        line.take(0, 30'000);
+        line.ask("unpick");
+        line.ask("play B");
+        line.take(40'000, 30'000);
+        line.take(50'000, 30'000);
+        check(line.sent == std::vector<std::string>{"play B"}, "A held, unpick then play B after the wait: only B sent, once");
+    }
+    {
+        // A look at the queue is lined up once, and picks keep only the last.
+        std::deque<std::string> commands;
+        line_up(commands, "queue");
+        line_up(commands, "play A");
+        line_up(commands, "queue");
+        line_up(commands, "play B");
+        check(commands == std::deque<std::string>{"queue", "play B"}, "one look at the queue and the last pick");
     }
 
     if (failures) return 1;

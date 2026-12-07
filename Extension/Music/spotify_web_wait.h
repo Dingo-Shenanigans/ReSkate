@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <deque>
 #include <optional>
 #include <string>
 #include <utility>
@@ -78,4 +79,17 @@ private:
     std::string held_, given_;
     std::uint64_t picked_at_{}, given_at_{};
 };
+
+// A command put in line for Spotify's thread ("play <id>", "unpick", "queue", ...). Of a pick and
+// a let-go still waiting in line, the last asked for wins: a pick takes the place of an earlier
+// pick or let-go (it replaces what is held itself), and a let-go takes the place of an earlier
+// pick (it was let go before it was started). So a pick followed by leaving the station while
+// Spotify's thread was busy (a refresh, a wait) is never started once it is free; a let-go and
+// then a pick starts that pick once. A look at the queue waiting is asked for once.
+inline void line_up(std::deque<std::string>& commands, std::string command) {
+    const bool pick = command.starts_with("play "), unpick = command == "unpick";
+    if (pick || unpick) std::erase_if(commands, [](const std::string& waiting) { return waiting.starts_with("play ") || waiting == "unpick"; });
+    else if (command == "queue") std::erase_if(commands, [](const std::string& waiting) { return waiting == "queue"; });
+    commands.push_back(std::move(command));
+}
 } // namespace dingosdk::spotify_web

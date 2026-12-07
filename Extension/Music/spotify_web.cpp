@@ -338,12 +338,10 @@ void start_waiting_play() {
         const auto found = std::find_if(commands.begin(), commands.end(), [](const std::string& waiting) { return waiting != "queue" && waiting != "refresh" && waiting != "unpick"; });
         if (found != commands.end() && found->starts_with("play ")) {
             command = std::move(*found);
-            // (A let-go asked for before it is done with: this pick takes the place of what was held.)
-            const auto taken = commands.erase(std::remove(commands.begin(), found, std::string("unpick")), found);
-            commands.erase(taken);
+            commands.erase(found);
         }
-        // (One picked since, waiting further on in line, is newer than the one held; so is a let-go
-        // still waiting, as those before a pick taken are done with.)
+        // (A pick or a let-go waiting in line is newer than the one held. A pick taken here is the
+        // last of them: line_up keeps no other with it.)
         newer = std::any_of(commands.begin(), commands.end(), [](const std::string& waiting) { return waiting.starts_with("play ") || waiting == "unpick"; });
     }
     if (!command.empty()) play_picked(std::move(command));
@@ -838,10 +836,8 @@ void ask(std::string command) {
     start();
     {
         std::lock_guard lock(mutex);
-        // (Only the last playlist asked for matters.)
-        if (command.starts_with("play ")) std::erase_if(commands, [](const std::string& waiting) { return waiting.starts_with("play "); });
-        if (command == "queue" || command == "unpick") std::erase_if(commands, [&](const std::string& waiting) { return waiting == command; });
-        commands.push_back(std::move(command));
+        // (Of picks and let-gos, only the last asked for matters: spotify_web_wait.h.)
+        line_up(commands, std::move(command));
     }
     wake.notify_one();
 }
