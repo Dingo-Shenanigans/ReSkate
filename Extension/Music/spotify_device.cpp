@@ -98,15 +98,6 @@ void told(const char* text) {
             if (parts.size() > 1 && logged.fetch_add(1, std::memory_order_relaxed) < 300) say(wrong ? logging::Level::warning : logging::Level::debug, "(librespot) " + parts[1]);
             // (What it says just before it gives up on an account that is not Premium.)
             if (parts.size() > 1 && parts[1].find("does not support") != std::string::npos && parts[1].find("accounts") != std::string::npos) not_premium.store(true);
-            // (What it says for each song whose key Spotify refused.)
-            if (parts.size() > 1 && policy::key_refused(parts[1])) {
-                bool give_up{};
-                {
-                    std::lock_guard lock(mutex);
-                    give_up = refusals.refused();
-                }
-                if (give_up) give_up_refused_keys();
-            }
         } else if (parts[0] == "READY") {
             ready.store(true);
             say(logging::Level::info, "\"ReSkate\" is among Spotify's devices on this network.");
@@ -140,7 +131,6 @@ void told(const char* text) {
                 track.album.clear();
                 track.artwork.clear();
                 of = ++track.revision;
-                refusals.played(); // (a song loaded: its key was given)
             }
             changes.fetch_add(1, std::memory_order_relaxed);
             if (parts.size() > 4 && !parts[4].empty()) std::thread(fetch_cover, parts[4], of).detach();
@@ -149,6 +139,14 @@ void told(const char* text) {
             track.playing = parts[1] == "playing";
             changes.fetch_add(1, std::memory_order_relaxed);
         }
+        // (Songs whose key Spotify refused, counted for the session on the device now: a song that
+        // loads, or another session, starts the count again. spotify_device_policy.h.)
+        bool give_up{};
+        {
+            std::lock_guard lock(mutex);
+            give_up = refusals.heard(parts[0], parts.size() > 1 ? std::string_view(parts[1]) : std::string_view());
+        }
+        if (give_up) give_up_refused_keys();
     } catch (...) {}
 }
 
