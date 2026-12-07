@@ -966,6 +966,13 @@ std::vector<Installed> installed() {
     return result;
 }
 
+std::string fingerprint_of(std::string_view id) {
+    std::lock_guard lock(rows_mutex);
+    for (const auto& row : rows)
+        if (row.id == id) return row.fingerprint;
+    return {};
+}
+
 void set_enabled(std::string_view id, bool on) {
     if (!approvals) return;
     std::lock_guard lock(rows_mutex);

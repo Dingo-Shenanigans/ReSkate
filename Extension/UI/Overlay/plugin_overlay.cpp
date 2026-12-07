@@ -9,6 +9,7 @@
 #include "Extension/UI/Overlay/overlay.h"
 #include "Extension/UI/Overlay/skate_style.h"
 #include "Extension/UI/Overlay/plugin_fonts.h"
+#include "Extension/UI/Overlay/cover_notice.h"
 #include <algorithm>
 #include <array>
 #include <map>
@@ -567,7 +568,8 @@ void draw_plugins() {
         const float allowed = std::min(over.light, glare.shown + light_rise_per_second * dt);
         glare.shown = allowed;
         const float dim = over.light > allowed && over.light > 0 ? allowed / over.light : 1.0f;
-        if (!on_surface && over.hidden >= named_cover) covering.push_back(layer.plugin);
+        // (Not one the player trusts to: they hid its notice on PLUGINS. Its flashes are still held back, above.)
+        if (!on_surface && over.hidden >= named_cover && !cover_notice::hidden(layer.plugin)) covering.push_back(layer.plugin);
         // The plugin's own fonts (its manifest's "fonts"), each found once a layer. One that cannot
         // be read is none here: its texts are "body"'s, as the plugin measured them.
         std::array<detail::OwnFont*, 8> layer_fonts{};
@@ -789,7 +791,8 @@ void draw_plugins() {
     if (!covering.empty()) {
         std::string names;
         for (const auto& name : covering) names += (names.empty() ? "" : ", ") + name;
-        const auto line = "Plugin " + names + " is drawing over your screen. Ctrl+Shift+End switches plugins off.";
+        const auto line = "Plugin " + names + " is drawing over your screen. Ctrl+Shift+End switches plugins off; "
+                          "you can hide this notice for a plugin you trust in its details on PLUGINS.";
         auto* top = ImGui::GetForegroundDrawList();
         auto* font = fonts[1];
         const float size = 18.0f * native_scale, pad = 8.0f * native_scale;
