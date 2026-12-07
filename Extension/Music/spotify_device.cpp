@@ -9,6 +9,7 @@
 #include <Windows.h>
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <filesystem>
 #include <format>
 #include <mutex>
@@ -51,6 +52,16 @@ void ask(const std::string& line) noexcept {
 #else
     (void)line;
 #endif
+}
+// The player picked something to play: asked of the device, and the refusals counted for this pick
+// (a song refused for an earlier pick counts again if this one is refused too).
+void pick(const std::string& line) noexcept {
+    try {
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::lock_guard lock(mutex);
+        refusals.picked(line, seconds);
+    } catch (...) {}
+    ask(line);
 }
 
 // Spotify refused the keys to song after song: none of them can play here, and librespot would
@@ -306,11 +317,11 @@ void start_radio() noexcept {
 }
 void load(const std::string& context, const std::string& track_uri) noexcept {
     asked_for_player.fetch_add(1, std::memory_order_relaxed);
-    ask("load " + context + (track_uri.empty() ? std::string() : " " + track_uri));
+    pick("load " + context + (track_uri.empty() ? std::string() : " " + track_uri));
 }
 void load_tracks(const std::string& tracks_spaced, unsigned index) noexcept {
     asked_for_player.fetch_add(1, std::memory_order_relaxed);
-    ask("tracks " + std::to_string(index) + " " + tracks_spaced);
+    pick("tracks " + std::to_string(index) + " " + tracks_spaced);
 }
 std::string status() {
     std::lock_guard lock(mutex);

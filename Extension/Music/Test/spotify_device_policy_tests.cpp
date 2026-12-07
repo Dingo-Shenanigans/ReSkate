@@ -113,6 +113,44 @@ int main() {
         again.heard("LOG", refused);
         check(again.in_a_row == 1, "after a song plays, a song refused before counts again");
     }
+    {
+        // Once for each pick: the player picks song A, refused on the first try and both retries,
+        // then picks A again, and again; each pick of it refused counts, and the third gives up.
+        policy::Refusals refusals;
+        constexpr std::string_view refused = "ERROR: error audio key 0 1";
+        constexpr std::string_view pick_a = "load spotify:playlist:p spotify:track:a";
+        const auto tries = [&](int attempts) {
+            bool gave_up = false;
+            for (int attempt = 0; attempt < attempts; ++attempt) {
+                refusals.heard("LOG", "INFO: Loading <A> with Spotify URI <spotify:track:a>");
+                gave_up = refusals.heard("LOG", refused) || gave_up;
+            }
+            return gave_up;
+        };
+        refusals.picked(pick_a, 10.0);
+        check(!tries(3) && refusals.in_a_row == 1, "a pick of A, refused with both retries: one");
+        refusals.picked(pick_a, 30.0);
+        check(!tries(3) && refusals.in_a_row == 2, "A picked again and refused: two");
+        refusals.picked(pick_a, 50.0);
+        check(tries(1), "A picked a third time and refused: given up on");
+    }
+    {
+        // The game asking for the same pick twice at once is one pick; a different pick at once is
+        // another.
+        policy::Refusals refusals;
+        constexpr std::string_view refused = "ERROR: error audio key 0 1";
+        refusals.picked("load spotify:playlist:p spotify:track:a", 10.0);
+        refusals.heard("LOG", "INFO: Loading <A> with Spotify URI <spotify:track:a>");
+        refusals.heard("LOG", refused);
+        refusals.picked("load spotify:playlist:p spotify:track:a", 11.0);
+        refusals.heard("LOG", "INFO: Loading <A> with Spotify URI <spotify:track:a>");
+        refusals.heard("LOG", refused);
+        check(refusals.in_a_row == 1, "the same pick asked twice within 2 s: one");
+        refusals.picked("tracks 0 spotify:track:a spotify:track:b", 11.5);
+        refusals.heard("LOG", "INFO: Loading <A> with Spotify URI <spotify:track:a>");
+        refusals.heard("LOG", refused);
+        check(refusals.in_a_row == 2, "another pick of A at once: counted again");
+    }
 
     if (failures == 0) std::printf("spotify_device_policy: all passed\n");
     return failures == 0 ? 0 : 1;

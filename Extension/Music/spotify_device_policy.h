@@ -36,19 +36,35 @@ constexpr std::string_view loading_uri(std::string_view line) noexcept {
     return rest.substr(at + with.size(), rest.size() - at - with.size() - 1);
 }
 
+// The game asking the device for the same pick again within this many seconds is that pick, not
+// another (the game asks twice for one pick at times).
+inline constexpr double same_pick_seconds = 2.0;
+
 // Counts the songs refused since a song last played, on the Spotify session that is on the device
-// now. Each song once: the device asks again for a song the game picked when its key was not given
-// (SpotifyHelper/src/lib.rs's `retry`, twice at the most), and one song refused on the first try
-// and on both retries is one refused song, not three (the review, 2026-12-07). Three different
-// songs refused in a row still give up.
+// now. Each song once for each pick: the device asks again for a song the game picked when its key
+// was not given (SpotifyHelper/src/lib.rs's `retry`, twice at the most), and one song refused on the
+// first try and on both retries is one refused song, not three (the review, 2026-12-07). Three
+// different songs refused in a row still give up, and so does the same song picked again by the
+// player and refused each time.
 struct Refusals {
     int in_a_row{};
     std::string loading;               // the song librespot last began to load
-    std::vector<std::string> songs;    // the songs refused since one last played
+    std::vector<std::string> songs;    // the songs refused since one last played, in this pick
+    std::string pick;                  // the game's last pick (its line to the device)
+    double pick_at{-1e9};              // when, in seconds
+    // The game picked something to play (`line`, its ask of the device, at `seconds`): a song
+    // refused before is counted again if it is refused for this pick. The same line within
+    // same_pick_seconds of the last is the same pick.
+    void picked(std::string_view line, double seconds) {
+        if (line == pick && seconds - pick_at < same_pick_seconds) return;
+        pick = std::string(line);
+        pick_at = seconds;
+        songs.clear();
+    }
     // A key was refused: whether that makes enough in a row to give up.
     constexpr bool refused() noexcept { return ++in_a_row == refused_in_a_row; }
     // `song`'s key was refused (empty: not known, counted): whether that makes enough songs in a
-    // row to give up. A song already refused since one played is not counted again.
+    // row to give up. A song already refused in this pick, since one played, is not counted again.
     bool refused(std::string_view song) {
         if (!song.empty()) {
             if (std::find(songs.begin(), songs.end(), song) != songs.end()) return false;
