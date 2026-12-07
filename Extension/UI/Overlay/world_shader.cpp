@@ -38,8 +38,8 @@ using Microsoft::WRL::ComPtr;
 
 // Slots of the D3D12 interfaces' tables (d3d12.h's declaration order).
 constexpr std::size_t queue_execute = 10;
-// The cbuffer (prelude): 22 float4s, in a part of its own of the upload buffer.
-constexpr std::size_t cbuffer_floats = 24 * 4; // (the prelude's cbuffer: reskate_view last)
+// The cbuffer (prelude): 25 float4s, in a part of its own of the upload buffer.
+constexpr std::size_t cbuffer_floats = 25 * 4; // (the prelude's cbuffer: reskate_scene last)
 constexpr UINT64 cbuffer_bytes = 512;
 // Our copy of the game's depth, taken as soon as the game has finished it each frame (snapshot_depth):
 // read at the shader's moment the game's own had sometimes been used for something else by then, and
@@ -928,7 +928,7 @@ constexpr const char* builtin_source = R"hlsl(
 cbuffer ReSkateWorld : register(b0) {
     float4 right_focal; float4 up_width; float4 back_height; float4 eye_near;
     float4 last_right; float4 last_up; float4 last_back; float4 last_eye;
-    float4 anchor; float4 clock; float4 values[12]; float4 light; float4 view;
+    float4 anchor; float4 clock; float4 values[12]; float4 light; float4 view; float4 scene;
 };
 Texture2D<float4> picture : register(t0);
 Texture2D<float> depth : register(t1);
@@ -2127,6 +2127,14 @@ void fill_slice(Shared& s, Asked& a, const Drawn& drawn, std::uint8_t* slice, Da
     const auto& m = camera; // right, up, back, eye: three a row
     const auto& l = s.last_camera;
     const float clock = static_cast<float>(clock_seconds());
+    // reskate_scene: the size the scene is drawn at, and against the picture's: smaller with an upscaler (DLSS, FSR), whose
+    // picture is the scene made bigger (Shared::scene_depth); the picture's own without one. 1 in w: known. (The same for
+    // every layer.)
+    float scene_width = width, scene_height = height;
+    if (s.scene_depth) {
+        const auto scene_desc = s.scene_depth->GetDesc();
+        scene_width = static_cast<float>(scene_desc.Width), scene_height = static_cast<float>(scene_desc.Height);
+    }
     for (std::size_t layer = 0; layer < drawn.count; ++layer) {
         const Shader& sh = *drawn.shader[layer];
         const bool anchored = sh.anchor && now < sh.anchor_until;
@@ -2149,6 +2157,10 @@ void fill_slice(Shared& s, Asked& a, const Drawn& drawn, std::uint8_t* slice, Da
         constants[91] = s.far_known ? s.far_light : 0.0f;
         // reskate_view: the game's own view as the body was drawn (its near and far planes, its vertical field of view), 1 then.
         for (std::size_t i = 0; i < 4; ++i) constants[92 + i] = sh.body && body_wanted.load() ? s.view[i] : 0.0f;
+        constants[96] = scene_width;
+        constants[97] = scene_height;
+        constants[98] = width > 0 ? scene_width / width : 1.0f;
+        constants[99] = 1.0f;
         std::memcpy(slice + layer * cbuffer_bytes, constants.data(), sizeof(constants));
     }
     s.last_camera = camera;

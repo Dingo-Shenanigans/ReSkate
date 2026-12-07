@@ -31,7 +31,8 @@
 // plugin_shader_compile.h says with what), or a compiled pixel shader container (.cso or .dxbc: DXBC; .dxil: DXIL, signed), as screen_shader_file.h
 // checks. Its bindings, which ReSkate gives it and nothing else:
 //   b0  the cbuffer in `prelude` (the camera the picture was drawn with, last frame's, the measured near distance,
-//       an anchor, a clock, the plugin's 48 values, and the picture's brightness eased);
+//       an anchor, a clock, the plugin's 48 values, the picture's brightness eased, the game's view and the size
+//       the scene is drawn at: below the picture's with an upscaler);
 //   t0  a copy of the world's picture before the shader (float, linear, not tone-mapped);
 //   t1  the world's depth, copied (R32_FLOAT, reversed: 1 at the near plane, 0 far away, 0 the sky; a pixel's
 //       distance along the view is near / depth);
@@ -105,6 +106,9 @@ cbuffer ReSkateWorld : register(b0) {
     float4 reskate_view;         // with the body (t5): the game's own view the skater was drawn with, read from it: its near
                                  // plane's distance (the depth is near / distance along the view, exactly), its far plane's,
                                  // its vertical field of view (radians), 1 then; 0 without
+    float4 reskate_scene;        // the size the game drew the scene at (pixels) and its width against the picture's: below 1
+                                 // with an upscaler (DLSS, FSR), whose picture is that scene made bigger, 1 without; w 1
+                                 // (all 0 from a ReSkate before it)
 };
 Texture2D<float4> reskate_picture : register(t0);
 Texture2D<float> reskate_depth : register(t1);
