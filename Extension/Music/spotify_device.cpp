@@ -1,4 +1,5 @@
 #include "spotify_device.h"
+#include "spotify_device_policy.h"
 #include "app_audio_capture.h"
 #include "local_music_ui.h"
 #include "Engine/Core/Log/logging.h"
@@ -31,6 +32,9 @@ std::mutex mutex; // the track
 external_player::Track track;
 std::string user_name, gave_up_why;
 std::atomic<bool> not_premium{};
+// Spotify refuses this account the keys to its songs (spotify_device_policy.h). Counted under the mutex.
+std::atomic<bool> keys_refused{};
+policy::Refusals refusals;
 
 void say(logging::Level level, const std::string& text) noexcept {
     try {
@@ -43,6 +47,26 @@ void ask(const std::string& line) noexcept {
 #else
     (void)line;
 #endif
+}
+
+// Spotify refused the keys to song after song: none of them can play here, and librespot would
+// go on skipping through the player's songs. The device is stopped for this run and the account
+// forgotten (kept, it would be taken up again, and refused again, at every start), so Spotify is
+// played through its own app on this computer, as it is for an account with no device.
+void give_up_refused_keys() noexcept {
+    if (keys_refused.exchange(true)) return;
+    try {
+        {
+            std::lock_guard lock(mutex);
+            gave_up_why = "Spotify refuses this account the songs' keys on devices like this one (librespot issue 1649); "
+                          "Spotify is played through its own app on this computer, and the account was forgotten";
+        }
+        std::error_code ignored;
+        std::filesystem::remove(redirected_local_app_data().parent_path() / L"spotify-device" / L"credentials.json", ignored);
+        say(logging::Level::warning, "Spotify refused the keys to several songs in a row (\"error audio key 0 1\"), so none of them could play here. "
+                                     "The device is off for this run and the account was forgotten: play Spotify in its own app on this computer, and the game takes its sound from there.");
+    } catch (...) {}
+    ask("quit");
 }
 
 // A song's cover, fetched from where Spotify keeps it, for the music screen.
@@ -115,6 +139,14 @@ void told(const char* text) {
             track.playing = parts[1] == "playing";
             changes.fetch_add(1, std::memory_order_relaxed);
         }
+        // (Songs whose key Spotify refused, counted for the session on the device now: a song that
+        // loads, or another session, starts the count again. spotify_device_policy.h.)
+        bool give_up{};
+        {
+            std::lock_guard lock(mutex);
+            give_up = refusals.heard(parts[0], parts.size() > 1 ? std::string_view(parts[1]) : std::string_view());
+        }
+        if (give_up) give_up_refused_keys();
     } catch (...) {}
 }
 
@@ -171,7 +203,7 @@ void library_gave_up() noexcept {
     } catch (...) {}
 }
 bool in_use() noexcept {
-    if (!running.load(std::memory_order_relaxed) || not_premium.load(std::memory_order_relaxed)) return false;
+    if (!running.load(std::memory_order_relaxed) || not_premium.load(std::memory_order_relaxed) || keys_refused.load(std::memory_order_relaxed)) return false;
     if (account.load(std::memory_order_relaxed)) return true;
     try {
         std::error_code ignored;
