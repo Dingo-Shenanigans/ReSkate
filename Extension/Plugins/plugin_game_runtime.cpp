@@ -1658,17 +1658,30 @@ public:
             screen_shader::clear(plugin);
             return {};
         }
-        return screen_shader::set(plugin, shader->file, shader->bytes, shader->kind, shader->values);
+        return screen_shader::set(plugin, shader->file, shader->bytes, shader->kind, shader->values, shader->layer);
     }
     std::string world_shader(std::string_view plugin, std::optional<WorldShader> shader) override {
         if (!shader) {
             world_shader::clear(plugin);
             return {};
         }
-        return world_shader::set(plugin, shader->file, shader->bytes, shader->kind, shader->values, shader->heights, shader->body);
+        return world_shader::set(plugin, shader->file, shader->bytes, shader->kind, shader->values, shader->heights, shader->body, shader->data_most,
+                                 shader->layer);
     }
-    std::string world_shader_data(std::string_view plugin, std::shared_ptr<const std::string> bytes) override {
-        return world_shader::set_data(plugin, std::move(bytes));
+    template <class Layers>
+    static std::vector<ShaderLayer> shader_layers(const Layers& layers) {
+        std::vector<ShaderLayer> out;
+        for (const auto& l : layers) {
+            using State = decltype(l.state);
+            out.push_back({l.owner, l.name, l.layer, l.cost_ms,
+                           l.off ? "off" : l.state == State::ready ? "ready" : l.state == State::refused ? "refused" : "compiling"});
+        }
+        return out;
+    }
+    std::vector<ShaderLayer> world_shaders() override { return shader_layers(world_shader::layers()); }
+    std::vector<ShaderLayer> screen_shaders() override { return shader_layers(screen_shader::layers()); }
+    std::string world_shader_data(std::string_view plugin, std::shared_ptr<const std::string> bytes, std::optional<std::size_t> at) override {
+        return world_shader::set_data(plugin, std::move(bytes), at);
     }
     void world_shader_anchor(std::string_view plugin, std::optional<Vec3> at) override { world_shader::set_anchor(plugin, at); }
     std::optional<double> world_shader_cost(std::string_view plugin) override { return world_shader::cost_ms(plugin); }

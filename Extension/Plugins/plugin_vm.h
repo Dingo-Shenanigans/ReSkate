@@ -488,6 +488,8 @@ private:
         screen_shader::Kind kind{};
     };
     std::map<std::string, CachedShader, std::less<>> shader_files_;
+    // reskate.world.shader's data_most, as last asked (the room world.shader_data is checked against).
+    std::size_t world_data_most_{screen_shader::world_data_most_bytes};
     std::size_t wave_bytes_{};
     std::uint64_t wave_plays_{};
     // reskate.animation.preload and reskate.audio.preload: a package file read and decoded on a

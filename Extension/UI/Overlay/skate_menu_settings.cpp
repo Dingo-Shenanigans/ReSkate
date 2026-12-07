@@ -96,6 +96,7 @@ void performance_page(SkateMenu& menu, const Model&, const CallbacksV3& callback
         dingosdk::profiler::set_window(window);
     note("Console: perf, perf sample [seconds] [client|present|thread id], perf report, perf status.");
     end_card();
+    shaders_card(menu);
 }
 
 namespace {

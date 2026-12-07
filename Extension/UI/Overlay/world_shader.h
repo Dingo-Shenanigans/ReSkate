@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // A plugin's own pixel shader drawn into the game's lit picture of the world (reskate.world.shader): before the
 // game's post-processing and its UI, so menus, the HUD and the overlay are never under it, and the game's grading,
@@ -52,16 +53,28 @@
 // Its input: SV_Position (pixels) and TEXCOORD0 (0..1 across, y down); its output one float4 at SV_Target0, which
 // replaces the pixel of the world's picture (alpha is not blended).
 //
-// It runs on the GPU in the game's frame, so it is watched there: each frame is timed, and one that takes more than
-// world_budget_ms a frame on average (or world_long_frames frames over world_frame_most_ms in one stretch: one alone
+// More than one plugin's can be on at once (up to most_layers), each a layer: drawn one after another in the same
+// moment, lowest `layer` first (the one turned on first, of the same layer), each one's t0 the picture as the one before
+// it left it. The depth, the stencil, the ground heights and the body's coordinates are the same for all of them, and
+// made once.
+//
+// It runs on the GPU in the game's frame, so it is watched there: each frame each layer is timed, and one that takes more
+// than world_budget_ms a frame on average (or world_long_frames frames over world_frame_most_ms in one stretch: one alone
 // can be the game's window left and come back to) is turned off for the rest of the run, as is one that does not
-// compile or that the driver refuses. Nothing it draws is read back for the plugin.
+// compile or that the driver refuses; the others go on. Nothing it draws is read back for the plugin.
 namespace dingosdk::world_shader {
 inline constexpr double world_budget_ms = 12.0;     // on average, over world_budget_frames frames
 inline constexpr unsigned world_budget_frames = 120;
 inline constexpr double world_frame_most_ms = 100.0; // a long frame: left out of the average, and counted
 inline constexpr unsigned world_long_frames = 3;     // long frames in one stretch of world_budget_frames that turn it off
-inline constexpr std::size_t most_data_bytes = screen_shader::world_data_most_bytes; // the plugin's data: 4096 float4s
+// The plugin's data: 4096 float4s, unless it asks for more room (set's data_most), up to 16384.
+inline constexpr std::size_t most_data_bytes = screen_shader::world_data_most_bytes;
+inline constexpr std::size_t largest_data_bytes = screen_shader::world_data_largest_bytes;
+// Plugins' world shaders on at once, and the room all their data shares (each one's data_most, in steps of 256 bytes).
+inline constexpr std::size_t most_layers = 4;
+inline constexpr std::size_t data_pool_bytes = 512u * 1024u;
+// A layer's place: lower drawn first (under the others).
+inline constexpr int lowest_layer = screen_shader::lowest_layer, highest_layer = screen_shader::highest_layer;
 inline constexpr float body_reach = 0.08f; // metres the skeleton is grown by over its surface for t5 (bone to cloth)
 
 // In front of a plugin's HLSL source. A compiled shader declares the same itself (the bindings are what count).
@@ -126,14 +139,34 @@ inline constexpr std::size_t value_count = screen_shader::value_count;
 
 // Client thread. The plugin's shader, on until clear(owner) (or the plugin goes): `name` its file, `bytes` its content
 // as check_file found it to be `kind`, `values` its numbers, `heights` whether the ground heights are measured for it,
-// `body` whether the local skater's body coordinates are drawn for it (t5).
-// Empty, or why it is not drawn (another plugin's is on; it did not compile, the driver refused it, or it took too long
-// on the GPU, which keeps the same file off for the rest of the run).
+// `body` whether the local skater's body coordinates are drawn for it (t5), `data_most` the room for its data (t2) in
+// bytes: whole float4s, most_data_bytes unless it asks for more, largest_data_bytes at most (data already set past a
+// smaller room is cut to it), `layer` its place among the plugins' world shaders on (lowest_layer..highest_layer).
+// Empty, or why it is not drawn (most_layers others are on, or their data leaves too little room for its; it did not
+// compile, the driver refused it, or it took too long on the GPU, which keeps the same file off for the rest of the run).
 std::string set(std::string_view owner, std::string_view name, std::shared_ptr<const std::string> bytes, Kind kind,
-                const std::array<float, value_count>& values, bool heights, bool body = false) noexcept;
+                const std::array<float, value_count>& values, bool heights, bool body = false,
+                std::size_t data_most = most_data_bytes, int layer = 0) noexcept;
 void clear(std::string_view owner = {}) noexcept;
-// The owner's data (t2): float4s, at most most_data_bytes; kept until replaced. Empty, or why not.
-std::string set_data(std::string_view owner, std::shared_ptr<const std::string> bytes) noexcept;
+// The world shaders on, in the order they are drawn.
+struct Layer {
+    std::string owner, name;
+    int layer{};
+    std::optional<double> cost_ms; // its average time a frame on the GPU, once known
+    enum class State : std::uint8_t { compiling, ready, refused } state{};
+    bool off{}; // turned off by the player: on for its plugin, not drawn
+    std::string why; // refused: why
+};
+std::vector<Layer> layers() noexcept;
+// The player's say (shader_choices.h): plugins in the order they put them (first under the others; empty: the mods'
+// own `layer`s), and those whose shader they turned off. A shader turned off stays on for its plugin (set still takes it)
+// and is not drawn, nor timed, nor asks for the heights or the body.
+void set_choices(std::vector<std::string> order, std::vector<std::string> off) noexcept;
+// The owner's data (t2): float4s, within its room (set's data_most); kept until replaced. With `at`, the float4s from
+// that one on (0 the first) are replaced and the rest kept: the data grows to take them (any float4s between its end and
+// `at` are 0). None (nullptr): no data. Empty, or why not.
+std::string set_data(std::string_view owner, std::shared_ptr<const std::string> bytes,
+                     std::optional<std::size_t> at = std::nullopt) noexcept;
 // Where the depth's near distance is measured (on screen, at a known place: the skater, standing), for the next 300 ms
 // (set it every tick); none: not measured (the distance measured last is kept).
 void set_anchor(std::string_view owner, std::optional<std::array<float, 3>> at) noexcept;
