@@ -53,7 +53,9 @@
 #include "Extension/Multiplayer/Remote/stand_ins.h"
 #include "Extension/Multiplayer/Remote/native_audio.h"
 #include "Extension/Music/external_player.h"
+#include "Extension/Music/game_listen_runtime.h"
 #include "Extension/Music/music_inject.h"
+#include "Extension/Music/music_listen_runtime.h"
 #include "Extension/Music/spotify_station.h"
 #include "Extension/Objects/ParkEditor/park_editor_runtime.h"
 #include "Extension/Profile/local_profile_runtime.h"
@@ -644,6 +646,45 @@ public:
         if (!spatial) music_inject::set_spatial(false, 1.0f, 1.0f);
         else music_inject::set_spatial(true, spatial->left, spatial->right, spatial->lpf_left, spatial->lpf_right, spatial->itd, spatial->env, spatial->mute_loops);
         return music_inject::spatial_active();
+    }
+    std::optional<MusicLevels> music_levels() override {
+        const auto levels = music_listen::heard_levels();
+        if (!levels) return std::nullopt;
+        return MusicLevels{levels->left, levels->right, levels->peak, levels->rms};
+    }
+    std::vector<float> music_spectrum(int bands) override { return music_listen::heard_spectrum(bands); }
+    std::optional<MusicBeat> music_beat() override {
+        const auto beat = music_listen::heard_beat();
+        if (!beat) return std::nullopt;
+        MusicBeat out{beat->bpm, beat->confidence, beat->phase, std::nullopt};
+        if (beat->since_ms) out.since = *beat->since_ms / 1000.0;
+        return out;
+    }
+    std::vector<float> music_samples(int count, int frames, bool stereo) override { return music_listen::heard_samples(count, frames, stereo); }
+    std::vector<MusicHit> music_hits() override {
+        std::vector<MusicHit> out;
+        for (const auto& hit : music_listen::take_hits())
+            out.push_back({hit.kind == music_listen::Hit::Kind::beat, hit.strength, hit.bpm, hit.band});
+        return out;
+    }
+    std::optional<MusicLevels> game_audio_levels() override {
+        const auto levels = game_listen::heard_levels();
+        if (!levels) return std::nullopt;
+        return MusicLevels{levels->left, levels->right, levels->peak, levels->rms};
+    }
+    std::vector<float> game_audio_spectrum(int bands) override { return game_listen::heard_spectrum(bands); }
+    std::optional<MusicBeat> game_audio_beat() override {
+        const auto beat = game_listen::heard_beat();
+        if (!beat) return std::nullopt;
+        MusicBeat out{beat->bpm, beat->confidence, beat->phase, std::nullopt};
+        if (beat->since_ms) out.since = *beat->since_ms / 1000.0;
+        return out;
+    }
+    std::vector<MusicHit> game_audio_hits() override {
+        std::vector<MusicHit> out;
+        for (const auto& hit : game_listen::take_hits())
+            out.push_back({hit.kind == music_listen::Hit::Kind::beat, hit.strength, hit.bpm, hit.band});
+        return out;
     }
     Progress progress() override {
         const auto model = local_profile_progression();

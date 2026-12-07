@@ -29,6 +29,9 @@ void set_gain(float gain) noexcept;
 // or lapsed, it starts with empty filters.
 void set_spatial(bool active, float left, float right, float lpf_l = 1.0f, float lpf_r = 1.0f, int itd = 0, float env = 0.0f, bool mute_loops = true) noexcept;
 bool spatial_active() noexcept;
+// Whether the station's sound (app_audio_capture.h's buffer) is going through the game now: the
+// station is on and the game took its sound in the last 700 ms. Any thread.
+bool flowing() noexcept;
 
 // The client thread, each frame: starts the capture when the station is first on, turns
 // Spotify's own output down while its sound is going through the game, and writes what the

@@ -85,6 +85,9 @@ constexpr Capability capabilities[] = {
     {"ui.models", "SCREEN", Risk::grey, "Send numbers to its own mod's menus and HUD"},
     {"menu", "SCREEN", Risk::grey, "Edit the game's menu and add its own menu page"},
     {"music", "SOUND", Risk::amber, "Read and control your music playback"},
+    {"music.listen", "SOUND", Risk::grey, "Read your music's loudness, spectrum and beat"},
+    // Amber, though it only reads: other players' voice chat is in the game's sound.
+    {"game.listen", "SOUND", Risk::amber, "Read the loudness, spectrum and beat of all the game's sound, voice chat included"},
     {"audio", "SOUND", Risk::grey, "Play, stop and adjust sounds"},
     {"audio.ui", "SOUND", Risk::grey, "Play interface sounds"},
     {"files", "FILES", Risk::amber, "Read and write files in its own data folder"},
@@ -331,7 +334,12 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
             if (has("ui.models")) actions.push_back("send numbers to its own mod's menus and HUD");
             if (has("menu")) actions.push_back("edit the game's menu and add menu pages");
         } else if (group.category == "SOUND") {
-            if (has("music")) actions.push_back("read and control music playback");
+            // (In one line: the question with every permission stays under 3000 characters.)
+            const bool game_too = has("game.listen");
+            if (has("music") && has("music.listen")) actions.push_back(game_too ? "read, control and hear music, game audio" : "read, control and hear music playback");
+            else if (has("music")) actions.push_back("read and control music playback");
+            else if (has("music.listen")) actions.push_back(game_too ? "hear your music's and the game's loudness and beat" : "hear your music's loudness and beat");
+            if (game_too && !has("music.listen")) actions.push_back("hear the game's loudness and beat, voice chat included");
             if (has("audio")) actions.push_back("play, stop, and adjust sounds");
             if (has("audio.ui")) actions.push_back("play interface sounds");
         } else if (group.category == "FILES") {

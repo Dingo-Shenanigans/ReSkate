@@ -20,7 +20,7 @@ namespace {
 struct Event {
     std::string_view name, permission;
 };
-constexpr std::array<Event, 33> events{{
+constexpr std::array<Event, 37> events{{
     {"load", {}}, {"unload", {}}, {"tick", {}}, {"level_loaded", {}}, {"level_unloading", {}},
     {"trick_started", "events.tricks"}, {"trick_landed", "events.tricks"}, {"line_broken", "events.tricks"},
     {"draw", "overlay"}, {"player_joined", "session.read"}, {"player_left", "session.read"}, {"message", "net.session"},
@@ -30,6 +30,7 @@ constexpr std::array<Event, 33> events{{
     {"physics_step", "events.physics"}, {"launch", "events.skater"}, {"trick_notes", "events.tricks"},
     {"throwdown_ui", "throwdowns"}, {"touch", "session.skaters"}, {"touch_end", "session.skaters"}, {"camera_cycle", "camera"},
     {"poll_answer", "server"}, {"poll_closed", "server"}, {"favorites_changed", "menu"}, {"menu_changed", "menu"},
+    {"beat", "music.listen"}, {"onset", "music.listen"}, {"audio_beat", "game.listen"}, {"audio_onset", "game.listen"},
 }};
 constexpr std::size_t maximum_key = 128;
 constexpr std::size_t maximum_command = 48;

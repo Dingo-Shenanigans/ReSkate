@@ -333,6 +333,8 @@ public:
     // function): the name, its arguments as help shows them, and its help.
     std::vector<CommandInfo> commands() const;
     bool has(std::string_view permission) const { return manifest_.permissions.contains(permission); }
+    // Whether it has a handler for `event` (reskate.on).
+    bool listens(std::string_view event) const { return handlers_.contains(event); }
     // Its own fonts (the manifest's "fonts"). The number a text's style carries for the one at `path`
     // in the package (plugin_ui::own_fonts on), or 0 for a path the manifest does not list.
     int font_number(std::string_view path) const noexcept;
