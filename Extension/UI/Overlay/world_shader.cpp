@@ -144,6 +144,7 @@ struct Program {
     double budget_ms{};
     unsigned budget_frames{};
     unsigned budget_long{}; // its frames over world_frame_most_ms in this stretch (world_long_frames of them: off)
+    bool heavy{};           // refused for its time on the GPU (refuse_heavy): back when the player stops that (allow_heavy)
 };
 
 // One plugin's shader, a layer: what it asked for (client thread).
@@ -169,8 +170,8 @@ struct Asked {
     std::vector<Shader> shaders; // the layers on, in the order they are drawn
     std::uint64_t counter{};     // ids and data versions
     std::vector<std::string> player_order, player_off; // set_choices
-    bool heights{};              // any of them asks for the ground heights
     std::map<std::uint64_t, std::shared_ptr<Program>> programs;
+    screen_shader::detail::Together together; // the layers' times together, against world_together_ms
     // The ground heights (measure_heights): a cell's (highest surface over it, x, z, 1 once measured), and where the
     // camera was last drawn from.
     std::array<std::vector<std::array<float, 4>>, 2> heights_cells{std::vector<std::array<float, 4>>(height_cells_of(height_grids[0])),
@@ -204,25 +205,42 @@ void refuse(Program& program, std::string_view name, std::string why) {
     program.why = std::move(why);
     logging::write(logging::Level::warning, logging::Channel::graphics, std::format("World shader {} is off for this run: {}.", name, program.why));
 }
+// Refuses a shader for its time on the GPU, unless the player turned that off (shader_choices::stop_heavy). Under
+// asked()'s lock.
+void refuse_heavy(Program& program, std::string_view name, std::string why) {
+    if (!shader_choices::stop_heavy() || program.state == Program::State::refused) return;
+    refuse(program, name, std::move(why));
+    program.heavy = true;
+}
 std::atomic<bool> wanted{};      // a world shader is on
 std::atomic<bool> body_wanted{}; // one asked for the body's coordinates (t5), and is not refused
 Shader* shader_of(Asked& a, std::string_view owner) {
     const auto found = std::find_if(a.shaders.begin(), a.shaders.end(), [&](const Shader& sh) { return sh.owner == owner; });
     return found == a.shaders.end() ? nullptr : &*found;
 }
+// Whether a layer's program is refused: it is not drawn again this run, and takes no slot, no room for its data and no
+// ground heights (set, data_fits, heights_wanted). Under asked()'s lock.
+bool refused(const Asked& a, const Shader& sh) {
+    const auto program = a.programs.find(sh.key);
+    return program == a.programs.end() || program->second->state == Program::State::refused;
+}
+// Whether the ground heights are measured: a layer that may be drawn (not refused, not turned off by the player) asks for
+// them. Worked out as it is asked, so a layer refused on the GPU lets them stop at once. Under asked()'s lock.
+bool heights_wanted(const Asked& a) {
+    return std::any_of(a.shaders.begin(), a.shaders.end(), [&](const Shader& sh) {
+        return sh.heights && !refused(a, sh) && !screen_shader::detail::listed(a.player_off, sh.owner);
+    });
+}
 // After the layers changed: their order, and what any of them asks for. Under asked()'s lock.
 void settle(Asked& a) {
     screen_shader::detail::order_layers(a.shaders);
     screen_shader::detail::apply_player_order(a.shaders, a.player_order);
-    bool heights = false, body = false, any = false;
+    bool body = false, any = false;
     for (const auto& sh : a.shaders) {
         if (screen_shader::detail::listed(a.player_off, sh.owner)) continue;
         any = true;
-        heights = heights || sh.heights;
-        const auto program = a.programs.find(sh.key);
-        body = body || (sh.body && program != a.programs.end() && program->second->state != Program::State::refused);
+        body = body || (sh.body && !refused(a, sh));
     }
-    a.heights = heights;
     // Follow the x-ray pose while the body is asked for.
     if (body != body_wanted.load()) xray::prepare("world shader", body);
     body_wanted.store(body);
@@ -499,7 +517,7 @@ void count_gpu_time(Asked& a, std::uint64_t id, std::uint64_t key, double ms) {
         // Not at the first: one frame of it can be long for a reason that is not the shader's (the game's window left and
         // come back to, another program on the GPU). A long frame is left out of the average, and counted.
         if (++program.budget_long >= world_long_frames)
-            refuse(program, name, std::format("{} frames of it in {} took over {:.0f} ms on the GPU (the last {:.1f})", world_long_frames,
+            refuse_heavy(program, name, std::format("{} frames of it in {} took over {:.0f} ms on the GPU (the last {:.1f})", world_long_frames,
                                               world_budget_frames, world_frame_most_ms, ms));
         return;
     }
@@ -510,7 +528,7 @@ void count_gpu_time(Asked& a, std::uint64_t id, std::uint64_t key, double ms) {
         for (auto& one : a.shaders)
             if (one.key == key) one.cost_ms = average;
         if (average > world_budget_ms)
-            refuse(program, name, std::format("it took {:.2f} ms a frame on the GPU (at most {:.1f})", average, world_budget_ms));
+            refuse_heavy(program, name, std::format("it took {:.2f} ms a frame on the GPU (at most {:.1f})", average, world_budget_ms));
     }
 }
 // A list's layers' times, read back once it has run (its timestamps from `first`), each against its budget with its share
@@ -520,6 +538,8 @@ void count_layers(Shared& s, Asked& a, const LayerTimes& times, std::size_t firs
     std::size_t bodies = 0;
     for (std::size_t i = 0; i < times.count; ++i) bodies += times.layer[i].body ? 1 : 0;
     double total = 0;
+    bool long_frame = false;
+    std::vector<std::pair<std::uint64_t, double>> frame; // (program, ms) of each layer, for the budget together
     for (std::size_t i = 0; i < times.count; ++i) {
         const auto start = s.timer_cpu[first + i * 2], end = s.timer_cpu[first + i * 2 + 1];
         if (end <= start) continue;
@@ -527,9 +547,21 @@ void count_layers(Shared& s, Asked& a, const LayerTimes& times, std::size_t firs
         const double ms = static_cast<double>(end - start) * 1000.0 / static_cast<double>(s.timer_frequency) +
                           (one.body && bodies ? s.body_ms / static_cast<double>(bodies) : 0.0);
         total += ms;
+        long_frame = long_frame || ms > world_frame_most_ms;
+        frame.emplace_back(one.key, ms);
         count_gpu_time(a, one.id, one.key, ms);
     }
     if (total > 0) s.gpu_ms_total += total, s.gpu_ms_most = std::max(s.gpu_ms_most, total), ++s.gpu_samples;
+    // All of them together (a long frame is left out, as each layer's own budget leaves it out).
+    if (frame.empty() || long_frame) return;
+    if (const auto over = a.together.add(frame, world_budget_frames, world_together_ms)) {
+        const auto program = a.programs.find(over->program);
+        if (program == a.programs.end()) return;
+        const auto sh = std::find_if(a.shaders.begin(), a.shaders.end(), [&](const Shader& one) { return one.key == over->program; });
+        refuse_heavy(*program->second, sh != a.shaders.end() ? sh->name : std::string("(an earlier one)"),
+               std::format("the world shaders on together took {:.2f} ms a frame on the GPU (at most {:.0f}), and this one the most of it ({:.2f})",
+                           over->average, world_together_ms, over->share));
+    }
 }
 // The layers ready to draw this frame, in order, with their pipelines for the picture's format (a layer still compiling
 // or refused is left out; one the driver refuses now is refused). Under both locks.
@@ -1894,7 +1926,7 @@ void fill_slice(Shared& s, Asked& a, const Drawn& drawn, std::uint8_t* slice, Da
     // What was at the places after the last drawn may have been written over by now (a room grown, fewer layers ready this
     // frame): taken as unknown, so a layer back in one of them is copied again.
     for (std::size_t i = drawn.count; i < most_layers; ++i) data_uploaded[i] = {};
-    if (a.heights) {
+    if (heights_wanted(a)) {
         float* const head = reinterpret_cast<float*>(slice + heights_offset);
         head[0] = 1.0f;
         head[1] = static_cast<float>(height_grids[0].cells), head[2] = height_grids[0].size, head[3] = static_cast<float>(height_grids[1].cells);
@@ -2769,10 +2801,13 @@ std::string set(std::string_view owner, std::string_view name, std::shared_ptr<c
         {
             std::lock_guard lock(a.mutex);
             Shader* sh = shader_of(a, owner);
-            if (!sh && a.shaders.size() >= most_layers)
-                return std::format("{} other plugins' world shaders are on (at most {} at once)", a.shaders.size(), most_layers);
+            // (A refused layer takes no place and no room: it is never drawn again this run.)
+            const auto gone = [&](const Shader& one) { return refused(a, one); };
+            const auto taking = static_cast<std::size_t>(std::count_if(a.shaders.begin(), a.shaders.end(), [&](const Shader& one) { return !gone(one); }));
+            if ((!sh || gone(*sh)) && taking >= most_layers) // (one of its own refused takes a place again with another file)
+                return std::format("{} other plugins' world shaders are on (at most {} at once)", taking, most_layers);
             // The data's room, with the others' (data_pool_bytes in all).
-            if (const auto fit = screen_shader::detail::data_fits(a.shaders, owner, data_most, data_pool_bytes); !fit.fits)
+            if (const auto fit = screen_shader::detail::data_fits(a.shaders, owner, data_most, data_pool_bytes, gone); !fit.fits)
                 return std::format("the other world shaders on leave {} KB for its data, not the {:g} KB of its data_most", fit.left / 1024,
                                    static_cast<double>(data_most) / 1024.0);
             const std::uint64_t key = key_of(name, *bytes);
@@ -2849,6 +2884,22 @@ void set_choices(std::vector<std::string> order, std::vector<std::string> off) n
         settle(a);
     } catch (...) {}
 }
+void allow_heavy() noexcept {
+    try {
+        auto& a = asked();
+        std::lock_guard lock(a.mutex);
+        for (auto& [key, program] : a.programs) {
+            if (!program->heavy || program->state != Program::State::refused) continue;
+            program->state = Program::State::ready;
+            program->why.clear();
+            program->heavy = false;
+            program->budget_ms = 0, program->budget_frames = 0, program->budget_long = 0;
+        }
+        a.together = {};
+        settle(a); // (their body asked for again)
+        logging::write(logging::Level::info, logging::Channel::graphics, "World shaders: none is stopped for its time on the GPU now (the player's choice).");
+    } catch (...) {}
+}
 std::string set_data(std::string_view owner, std::shared_ptr<const std::string> bytes, std::optional<std::size_t> at) noexcept {
     try {
         auto& a = asked();
@@ -2901,7 +2952,7 @@ void measure_heights(GroundTop ground_top) noexcept {
         bool measuring = wanted.load() && allowed.load();
         {
             std::lock_guard lock(a.mutex);
-            measuring = measuring && a.heights && a.eye_known;
+            measuring = measuring && heights_wanted(a) && a.eye_known;
             eye = a.eye, next = a.heights_next;
         }
         // What this thread has measured, by slot: which cell, and its highest surface (the same as a.heights_cells,

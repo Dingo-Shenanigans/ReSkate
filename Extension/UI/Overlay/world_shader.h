@@ -61,9 +61,13 @@
 // It runs on the GPU in the game's frame, so it is watched there: each frame each layer is timed, and one that takes more
 // than world_budget_ms a frame on average (or world_long_frames frames over world_frame_most_ms in one stretch: one alone
 // can be the game's window left and come back to) is turned off for the rest of the run, as is one that does not
-// compile or that the driver refuses; the others go on. Nothing it draws is read back for the plugin.
+// compile or that the driver refuses; the others go on. All the layers together have a budget too (world_together_ms):
+// when they take more than that a frame on average, the one that took the most is turned off. A layer turned off
+// (refused) gives back its place among the most_layers, its room for data and the ground heights it asked for. Nothing it
+// draws is read back for the plugin.
 namespace dingosdk::world_shader {
 inline constexpr double world_budget_ms = 12.0;     // on average, over world_budget_frames frames
+inline constexpr double world_together_ms = 16.0;   // all the layers together, likewise
 inline constexpr unsigned world_budget_frames = 120;
 inline constexpr double world_frame_most_ms = 100.0; // a long frame: left out of the average, and counted
 inline constexpr unsigned world_long_frames = 3;     // long frames in one stretch of world_budget_frames that turn it off
@@ -162,6 +166,9 @@ std::vector<Layer> layers() noexcept;
 // own `layer`s), and those whose shader they turned off. A shader turned off stays on for its plugin (set still takes it)
 // and is not drawn, nor timed, nor asks for the heights or the body.
 void set_choices(std::vector<std::string> order, std::vector<std::string> off) noexcept;
+// The player turned off stopping shaders for their GPU time (shader_choices::set_stop_heavy): those stopped for it come
+// back (those that did not compile or that the driver refused stay refused).
+void allow_heavy() noexcept;
 // The owner's data (t2): float4s, within its room (set's data_most); kept until replaced. With `at`, the float4s from
 // that one on (0 the first) are replaced and the rest kept: the data grows to take them (any float4s between its end and
 // `at` are 0). None (nullptr): no data. Empty, or why not.

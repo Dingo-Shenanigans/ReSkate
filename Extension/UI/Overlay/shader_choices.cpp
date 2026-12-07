@@ -5,6 +5,7 @@
 #include "Engine/Core/Platform/user_data_paths.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -14,9 +15,10 @@
 namespace dingosdk::shader_choices {
 namespace {
 // One line each, its fields apart by tabs (a plugin id may have spaces): "world<TAB>order<TAB>id<TAB>id...",
-// "screen<TAB>off<TAB>id...".
+// "screen<TAB>off<TAB>id...", and "stop_heavy<TAB>0" once the player turned that off.
 std::mutex mutex;
 std::array<Choices, 2> held;
+std::atomic<bool> heavy_stopped{true}; // stop_heavy (written under the mutex)
 std::once_flag loaded;
 
 Choices& of(Kind kind) { return held[kind == Kind::world ? 0 : 1]; }
@@ -41,6 +43,7 @@ void read() {
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         auto parts = fields(line);
+        if (parts.size() == 2 && parts[0] == "stop_heavy") heavy_stopped.store(parts[1] != "0");
         if (parts.size() < 2 || (parts[0] != "world" && parts[0] != "screen")) continue;
         auto& choices = of(parts[0] == "world" ? Kind::world : Kind::screen);
         std::vector<std::string> ids(parts.begin() + 2, parts.end());
@@ -69,6 +72,7 @@ void write() {
                 line("order", of(kind).order);
                 line("off", of(kind).off);
             }
+            if (!heavy_stopped.load()) out << "stop_heavy\t0\n";
             out.flush();
             if (!out) throw std::runtime_error("not written");
         }
@@ -135,6 +139,20 @@ void set_order(Kind kind, std::vector<std::string> order) noexcept {
 void reset(Kind kind) noexcept {
     try {
         change(kind, [](Choices& c) { c = {}; });
+    } catch (...) {}
+}
+bool stop_heavy() noexcept { return heavy_stopped.load(); }
+void set_stop_heavy(bool stop) noexcept {
+    try {
+        load();
+        {
+            std::lock_guard lock(mutex);
+            if (heavy_stopped.load() == stop) return;
+            heavy_stopped.store(stop);
+            write();
+        }
+        // (Outside the mutex: the shaders take their own locks.)
+        if (!stop) world_shader::allow_heavy(), screen_shader::allow_heavy();
     } catch (...) {}
 }
 } // namespace dingosdk::shader_choices

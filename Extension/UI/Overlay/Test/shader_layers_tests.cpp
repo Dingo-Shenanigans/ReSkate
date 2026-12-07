@@ -4,7 +4,8 @@
 #include <string>
 
 // The plugins' shaders on at once (shader_layers.h): drawn lowest layer first, the one turned on first of the same layer,
-// the player's order over the mods', and the world shaders' data sharing the upload buffer's room.
+// the player's order over the mods', the world shaders' data sharing the upload buffer's room (a refused one's given
+// back), and the budget for all the layers' time together.
 namespace {
 using namespace dingosdk::screen_shader::detail;
 int failures = 0;
@@ -73,6 +74,31 @@ int main() {
         apply_player_order(layers, {"gone", "fog", "sky"});
         expect(order(layers) == "fogsnowskytext", "a plugin named that is not on is passed over");
         expect(listed({"a", "b"}, "b") && !listed({"a"}, "b"), "listed finds an owner");
+    }
+    {
+        // A refused layer gives back its room: with it left out, what it held is free for another.
+        constexpr std::size_t pool = 512 * 1024;
+        std::vector<Layer> layers{{"a", 0, 1, 262144}, {"b", 0, 2, 262144}};
+        expect(!data_fits(layers, "c", 65536, pool).fits, "a full pool takes no more");
+        const auto fit = data_fits(layers, "c", 65536, pool, [](const Layer& l) { return l.owner == "b"; });
+        expect(fit.fits && fit.left == 262144, "b refused: its room is free for c");
+    }
+    {
+        // All the layers together: over the budget on average over the stretch, the one that took the most goes.
+        Together together;
+        std::optional<Together::Over> over;
+        for (int frame = 0; frame < 4 && !over; ++frame) over = together.add({{1, 10.0}, {2, 4.0}, {3, 4.0}}, 4, 16.0);
+        expect(over && over->program == 1, "18 ms a frame together against 16: the 10 ms one is turned off");
+        expect(over && over->average > 17.9 && over->average < 18.1 && over->share > 9.9 && over->share < 10.1, "the average and its share");
+        // Under the budget, nothing goes; and each stretch starts again.
+        over.reset();
+        bool any = false;
+        for (int frame = 0; frame < 8; ++frame) any = together.add({{2, 4.0}, {3, 4.0}}, 4, 16.0).has_value() || any;
+        expect(!any, "8 ms together is within 16: none is turned off");
+        // Only at the stretch's end: three heavy frames then a light one average under.
+        for (int frame = 0; frame < 3; ++frame) any = together.add({{1, 20.0}}, 4, 16.0).has_value() || any;
+        expect(!any, "nothing is decided before the stretch ends");
+        expect(!together.add({{1, 1.0}}, 4, 16.0), "61 ms over 4 frames is 15.25 a frame: within 16");
     }
     if (failures) std::printf("%d failed\n", failures);
     else std::printf("shader layers: all passed\n");

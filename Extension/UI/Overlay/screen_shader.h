@@ -19,10 +19,13 @@
 // It runs on the GPU in the game's frame, so it is watched there: each layer is timed on the GPU each frame it is drawn,
 // and one that takes more than shader_budget_ms a frame on average (or shader_long_frames frames over
 // shader_frame_most_ms in one stretch: one alone can be the game's window left and come back to) is turned off for the
-// rest of the run, as is one that does not compile or that the driver refuses; the others go on. The plugin is told why
-// (set's answer). Nothing it draws is ever read back for the plugin: its only output is the picture.
+// rest of the run, as is one that does not compile or that the driver refuses; the others go on. All the layers together
+// have a budget too (screen_together_ms): when they take more than that a frame on average, the one that took the most is
+// turned off. A layer turned off (refused) gives back its place among the most_layers. The plugin is told why (set's
+// answer). Nothing it draws is ever read back for the plugin: its only output is the picture.
 namespace dingosdk::screen_shader {
 inline constexpr double shader_budget_ms = 3.0;     // on average, over shader_budget_frames frames
+inline constexpr double screen_together_ms = 6.0;   // all the layers together, likewise
 inline constexpr unsigned shader_budget_frames = 30;
 inline constexpr double shader_frame_most_ms = 50.0; // a long frame: left out of the average, and counted
 inline constexpr unsigned shader_long_frames = 3;    // long frames in one stretch of shader_budget_frames that turn it off
@@ -49,6 +52,9 @@ std::vector<Layer> layers() noexcept;
 // The player's say (shader_choices.h): plugins in the order they put them (first under the others; empty: the mods'
 // own `layer`s), and those whose shader they turned off (still on for its plugin, not drawn nor timed).
 void set_choices(std::vector<std::string> order, std::vector<std::string> off) noexcept;
+// The player turned off stopping shaders for their GPU time (shader_choices::set_stop_heavy): those stopped for it come
+// back (those that did not compile or that the driver refused stay refused).
+void allow_heavy() noexcept;
 
 // Render thread only (the overlay's present hook).
 // A shader wants this frame drawn. Cheap: once a frame.

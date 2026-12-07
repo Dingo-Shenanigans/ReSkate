@@ -1,12 +1,16 @@
 #pragma once
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <string>
+#include <utility>
 #include <string_view>
 #include <vector>
 
 // The rules for the plugins' shaders on at once (screen_shader.cpp, world_shader.cpp), each a layer: the order they are
-// drawn in, and how the world shaders' data share the upload buffer. Kept apart so they can be tested without a GPU.
+// drawn in, how the world shaders' data share the upload buffer, and their GPU time together. Kept apart so they can be
+// tested without a GPU.
 namespace dingosdk::screen_shader::detail {
 // Lowest `layer` first (under the others), and of the same layer the one turned on first (`arrival`).
 template <class Layer>
@@ -40,12 +44,50 @@ struct Fit {
     bool fits{};
     std::size_t left{}; // bytes the others leave
 };
-template <class Layer>
-Fit data_fits(const std::vector<Layer>& layers, std::string_view owner, std::size_t data_most, std::size_t pool) {
+// A layer `gone` says is refused (it is never drawn again this run) takes no room.
+template <class Layer, class Gone>
+Fit data_fits(const std::vector<Layer>& layers, std::string_view owner, std::size_t data_most, std::size_t pool, Gone gone) {
     std::size_t taken = 0;
     for (const auto& other : layers)
-        if (other.owner != owner) taken += data_room(other.data_most);
+        if (other.owner != owner && !gone(other)) taken += data_room(other.data_most);
     const std::size_t left = taken < pool ? pool - taken : 0;
     return {data_room(data_most) <= left, left};
 }
+template <class Layer>
+Fit data_fits(const std::vector<Layer>& layers, std::string_view owner, std::size_t data_most, std::size_t pool) {
+    return data_fits(layers, owner, data_most, pool, [](const Layer&) { return false; });
+}
+
+// The layers' GPU time together, against a budget for all of them (world_together_ms, screen_together_ms): each one has
+// its own budget too, but four each just under it would still take the frame. Over a stretch of frames, each frame's
+// time by program is added up; at the stretch's end, when the average frame took more than `most`, the program that took
+// the most of it is the one to turn off (the others go on).
+struct Together {
+    double ms{};
+    unsigned frames{};
+    std::vector<std::pair<std::uint64_t, double>> by_program; // program key, its ms in this stretch
+    struct Over {
+        std::uint64_t program{};
+        double average{}; // the layers' ms a frame together
+        double share{};   // that program's ms a frame
+    };
+    // One frame's times, as (program, ms). At the end of a stretch of `stretch` frames, the program to turn off, if any.
+    std::optional<Over> add(const std::vector<std::pair<std::uint64_t, double>>& frame, unsigned stretch, double most) {
+        for (const auto& [program, time] : frame) {
+            ms += time;
+            const auto found = std::find_if(by_program.begin(), by_program.end(), [&](const auto& p) { return p.first == program; });
+            if (found == by_program.end()) by_program.emplace_back(program, time);
+            else found->second += time;
+        }
+        if (++frames < stretch) return std::nullopt;
+        std::optional<Over> over;
+        const double average = ms / frames;
+        if (average > most && !by_program.empty()) {
+            const auto worst = std::max_element(by_program.begin(), by_program.end(), [](const auto& x, const auto& y) { return x.second < y.second; });
+            over = Over{worst->first, average, worst->second / frames};
+        }
+        ms = 0, frames = 0, by_program.clear();
+        return over;
+    }
+};
 } // namespace dingosdk::screen_shader::detail
