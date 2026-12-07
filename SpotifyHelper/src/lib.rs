@@ -10,15 +10,18 @@
 //!              CONNECTED <user>           a Spotify account is using it
 //!              DISCONNECTED
 //!              TRACK <uri> <artist> <title> <cover address> <milliseconds>
-//!              STATE playing|paused|stopped
+//!              STATE playing|paused|stopped [<milliseconds>]   and where in the song it is
+//!              AT <milliseconds>          the song was moved to there (a seek)
 //!              LOG <text>                 this library's own log
 //!              ENDED                      it has stopped for good
 //!   `reskate_spotify_ask` takes a line for each thing the game asks:
 //!              activate                   play here, taking over from wherever Spotify plays
+//!              transfer                   the same, bringing over what Spotify plays there
 //!              play | pause | next | prev
 //!              load <context uri> [<track uri>]     a playlist or album, at a track of it
 //!              shuffle <context uri>                the same, in no order and over again
 //!              tracks <index> <track uri>...        these tracks, at one of them
+//!            (load and tracks keep the shuffle and repeat the player last set in Spotify)
 //!              quit
 //!
 //! Who the account is comes from the Spotify app: picking the device there hands it over, and
@@ -104,8 +107,9 @@ fn told(event: PlayerEvent) {
             let cover = audio_item.covers.iter().max_by_key(|cover| cover.width).map(|cover| cover.url.clone()).unwrap_or_default();
             tell(&["TRACK", &audio_item.uri, &artist, &audio_item.name, &cover, &audio_item.duration_ms.to_string()]);
         }
-        PlayerEvent::Playing { .. } => tell(&["STATE", "playing"]),
-        PlayerEvent::Paused { .. } => tell(&["STATE", "paused"]),
+        PlayerEvent::Playing { position_ms, .. } => tell(&["STATE", "playing", &position_ms.to_string()]),
+        PlayerEvent::Paused { position_ms, .. } => tell(&["STATE", "paused", &position_ms.to_string()]),
+        PlayerEvent::Seeked { position_ms, .. } | PlayerEvent::PositionCorrection { position_ms, .. } => tell(&["AT", &position_ms.to_string()]),
         PlayerEvent::Stopped { .. } => tell(&["STATE", "stopped"]),
         PlayerEvent::SessionConnected { user_name, .. } => tell(&["CONNECTED", &user_name]),
         PlayerEvent::SessionDisconnected { .. } => tell(&["DISCONNECTED"]),
@@ -132,6 +136,11 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
     };
 
     let mut credentials: Option<Credentials> = cache.as_ref().and_then(|cache| cache.credentials());
+    // Shuffle and repeat as the player last set them in Spotify while the device was the one
+    // playing (as it was told): what the game loads keeps them. (Loading with none turned both
+    // off.) The device no longer the one playing, they are off again: what the player sets
+    // elsewhere is not told to it.
+    let mut options = Options::default();
     // Tries in a row that could not reach Spotify with the account (the wait grows with them).
     let mut unreachable: u32 = 0;
     loop {
@@ -204,6 +213,7 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
             tokio::select! {
                 _ = &mut task => {
                     tell(&["DISCONNECTED"]);
+                    options = Options::default();
                     // (The connection to Spotify ended under it: the account is taken up again,
                     // as kept since it was given, rather than waiting to be picked in Spotify's app.)
                     if credentials.is_none() {
@@ -216,7 +226,18 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
                     break;
                 }
                 event = events.recv() => match event {
-                    Some(event) => told(event),
+                    Some(event) => {
+                        match &event {
+                            PlayerEvent::ShuffleChanged { shuffle } => options.shuffle = *shuffle,
+                            PlayerEvent::RepeatChanged { context, track } => {
+                                options.repeat = *context;
+                                options.repeat_track = *track;
+                            }
+                            PlayerEvent::SessionDisconnected { .. } => options = Options::default(),
+                            _ => {}
+                        }
+                        told(event)
+                    }
                     None => break,
                 },
                 found = async { match discovery.as_mut() { Some(discovery) => discovery.next().await, None => std::future::pending().await } } => {
@@ -231,6 +252,8 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
                     let mut words = line.split_whitespace();
                     let result = match words.next() {
                         Some("activate") => spirc.activate(),
+                        // (Ignored, with a warning in the log, when the device is already the one playing.)
+                        Some("transfer") => spirc.transfer(None),
                         Some("play") => spirc.play(),
                         Some("pause") => spirc.pause(),
                         Some("next") => spirc.next(),
@@ -241,7 +264,8 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
                                 // (Loading is for the device that is playing: this is made it first.)
                                 let _ = spirc.activate();
                                 tokio::time::sleep(Duration::from_millis(400)).await;
-                                spirc.load(LoadRequest::from_context_uri(context.to_string(), LoadRequestOptions { start_playing: true, seek_to: 0, context_options: None, playing_track }))
+                                spirc.load(LoadRequest::from_context_uri(context.to_string(), LoadRequestOptions { start_playing: true, seek_to: 0, context_options: unshuffled(&options), playing_track }))
+                                    .and_then(|()| shuffle_after(&spirc, &options))
                             }
                             None => Ok(()),
                         },
@@ -262,7 +286,8 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
                             } else {
                                 let _ = spirc.activate();
                                 tokio::time::sleep(Duration::from_millis(400)).await;
-                                spirc.load(LoadRequest::from_tracks(tracks, LoadRequestOptions { start_playing: true, seek_to: 0, context_options: None, playing_track: Some(PlayingTrack::Index(index)) }))
+                                spirc.load(LoadRequest::from_tracks(tracks, LoadRequestOptions { start_playing: true, seek_to: 0, context_options: unshuffled(&options), playing_track: Some(PlayingTrack::Index(index)) }))
+                                    .and_then(|()| shuffle_after(&spirc, &options))
                             }
                         }
                         Some("quit") => {
@@ -278,6 +303,17 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
             }
         }
     }
+}
+
+// The game's loads keep the player's repeat, and are shuffled after, as a tap on shuffle in
+// Spotify does. (A load with shuffle on leaves what comes next empty until all the playlist's
+// pages have come, and a shuffled song that ended stopped Spotify. Seen 2026-12-06.)
+fn unshuffled(options: &Options) -> Option<LoadContextOptions> {
+    Some(LoadContextOptions::Options(Options { shuffle: false, ..options.clone() }))
+}
+
+fn shuffle_after(spirc: &Spirc, options: &Options) -> Result<(), librespot_core::Error> {
+    if options.shuffle { spirc.shuffle(true) } else { Ok(()) }
 }
 
 fn text(pointer: *const c_char) -> Option<String> {

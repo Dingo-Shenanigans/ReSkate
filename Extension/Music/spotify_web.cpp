@@ -1,4 +1,5 @@
 #include "spotify_web.h"
+#include "spotify_web_pages.h"
 #include "spotify_cover.h"
 #include "spotify_device.h"
 #include "local_music_ui.h"
@@ -16,13 +17,17 @@
 #include <objbase.h>
 #include <shellapi.h>
 #include <winhttp.h>
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 
 #pragma comment(lib, "winhttp")
@@ -48,6 +53,10 @@ std::atomic<bool> started{};
 // (The worker's alone.)
 std::string access_token;
 std::uint64_t access_until{};
+// Until when Spotify asked to be left alone (a 429's Retry-After).
+std::uint64_t quiet_until{};
+// Whose the playlists last fetched are (Spotify's id for the account).
+std::string known_user;
 
 void say(logging::Level level, const std::string& text) noexcept {
     try {
@@ -134,6 +143,7 @@ void read_kept() {
 struct Reply {
     unsigned long status{};
     std::string body;
+    unsigned long retry_after{}; // (seconds, with a 429)
 };
 struct Handle {
     HINTERNET h{};
@@ -153,6 +163,11 @@ Reply request(const wchar_t* method, const wchar_t* host, const std::wstring& pa
     DWORD status{}, size = sizeof(status);
     WinHttpQueryHeaders(call.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
     reply.status = status;
+    if (status == 429) {
+        DWORD after{};
+        size = sizeof(after);
+        if (WinHttpQueryHeaders(call.h, WINHTTP_QUERY_RETRY_AFTER | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &after, &size, WINHTTP_NO_HEADER_INDEX)) reply.retry_after = after;
+    }
     char buffer[8192];
     for (DWORD got{}; WinHttpReadData(call.h, buffer, sizeof(buffer), &got) && got && reply.body.size() < 4 * 1024 * 1024;) reply.body.append(buffer, got);
     return reply;
@@ -210,7 +225,9 @@ std::string token() {
 Reply api(const wchar_t* method, const std::string& path, const std::string& body = {}) {
     const auto bearer = token();
     if (bearer.empty()) return {};
-    return request(method, L"api.spotify.com", utf8_to_wide(path), utf8_to_wide("Authorization: Bearer " + bearer) + (body.empty() ? L"" : L"\r\nContent-Type: application/json"), body);
+    auto reply = request(method, L"api.spotify.com", utf8_to_wide(path), utf8_to_wide("Authorization: Bearer " + bearer) + (body.empty() ? L"" : L"\r\nContent-Type: application/json"), body);
+    if (reply.status == 429) quiet_until = GetTickCount64() + std::max<std::uint64_t>(reply.retry_after, 1) * 1000;
+    return reply;
 }
 
 // Waits for the browser to come back to the redirect address, and answers it. The code, or
@@ -271,34 +288,173 @@ std::string await_callback(const std::string& expected_state) {
     return code == "-" ? std::string() : code;
 }
 
-// The tracks out of Spotify's answer for a playlist's (or the liked songs'): those the music
-// screen can show.
-std::vector<Track> tracks_of(const Reply& reply) {
+// While the playlists are fetched, Spotify's Web API is asked no more often than this, and a
+// "too many requests" (429) is waited out as Spotify says (Retry-After) when that is short. Each
+// player asks with an application of their own, whose limit Spotify does not tell: fetching every
+// playlist at once, as fast as it could, was what went over it.
+constexpr std::uint64_t paced_ms = 200, longest_wait_s = 10;
+// (The worker's alone.)
+std::uint64_t last_asked{};
+
+void start_playlist(const std::string& playlist, const std::string& track);
+void run_play(const std::string& command) {
+    const auto space = command.find(' ', 5);
+    start_playlist(command.substr(5, space == std::string::npos ? space : space - 5), space == std::string::npos ? std::string() : command.substr(space + 1));
+}
+// A playlist the player picked while the playlists are fetched is started now, not after them.
+void start_waiting_play() {
+    std::string command;
+    {
+        std::lock_guard lock(mutex);
+        // (Only one next in line, after looks at the queue: one asked for after a sign-out, say,
+        // waits for it.)
+        const auto found = std::find_if(commands.begin(), commands.end(), [](const std::string& waiting) { return waiting != "queue" && waiting != "refresh"; });
+        if (found == commands.end() || !found->starts_with("play ")) return;
+        command = std::move(*found);
+        commands.erase(found);
+    }
+    run_play(command);
+}
+// Asked at the pace above. A wait Spotify asked for (a 429's Retry-After) is waited out when it
+// is short, and the same is asked again, twice at the most; while a longer one lasts, Spotify is
+// not asked at all (the answer is taken to be another 429).
+Reply paced(const std::string& path) {
+    for (int tries = 0;; ++tries) {
+        start_waiting_play();
+        if (const auto tick = GetTickCount64(); tick < quiet_until) {
+            if (quiet_until - tick > longest_wait_s * 1000 || tries > 2) return {429, {}, static_cast<unsigned long>((quiet_until - tick) / 1000)};
+            say(logging::Level::debug, std::format("Spotify asked for a wait of {} ms (too many requests).", quiet_until - tick));
+            Sleep(static_cast<DWORD>(quiet_until - tick));
+        }
+        if (const auto since = GetTickCount64() - last_asked; since < paced_ms) Sleep(static_cast<DWORD>(paced_ms - since));
+        last_asked = GetTickCount64();
+        auto reply = api(L"GET", path);
+        if (reply.status != 429 || tries >= 2) return reply;
+    }
+}
+// A page of songs: Spotify's answer (200 when it was had and read), its songs, Spotify's count
+// of them all, and where the next page is.
+struct Page {
+    unsigned long status{};
     std::vector<Track> tracks;
-    if (reply.status != 200) return tracks;
+    std::uint64_t total{};
+    std::string next;
+};
+Page page_of(const std::string& path) {
+    Page page;
+    const auto reply = paced(path);
+    page.status = reply.status;
+    if (reply.status != 200) return page;
     try {
         const auto json = Json::parse(reply.body);
-        if (!json.contains("items") || !json.at("items").is_array()) return tracks;
-        const auto& items = json.at("items");
-        const auto plain = [](const std::string& text) {
-            return !text.empty() && text.size() <= 200 && std::all_of(text.begin(), text.end(), [](unsigned char c) { return c >= 0x20; });
-        };
-        for (std::size_t i = 0; i < items.size(); ++i) {
-            const auto& item = items.at(i);
-            if (!item.is_object() || !item.contains("track") || !item.at("track").is_object()) continue;
-            const auto& song = item.at("track");
-            Track track{{}, song.value("name", ""), song.value("uri", "")};
-            if (song.contains("artists") && song.at("artists").is_array() && song.at("artists").size() && song.at("artists").at(std::size_t{0}).is_object())
-                track.artist = song.at("artists").at(std::size_t{0}).value("name", "");
-            if (plain(track.artist) && plain(track.title) && track.uri.starts_with("spotify:track:")) tracks.push_back(std::move(track));
+        page.tracks = pages::tracks_in(json);
+        if (json.contains("total") && json.at("total").is_number()) page.total = json.at("total").get<std::uint64_t>();
+        page.next = pages::next_of(json);
+    } catch (...) {
+        page.status = 0; // (unreadable: as if it had not been had)
+    }
+    return page;
+}
+// What the music screen has room for (local_music_assets.cpp keeps its rows under it): the pages
+// after a playlist's first are fetched only while there is room for their songs.
+struct Room {
+    std::set<std::string, std::less<>> songs;
+    std::size_t places{};
+    void count(const std::vector<Track>& tracks) {
+        for (const auto& track : tracks) songs.insert(track.artist + " - " + track.title);
+        places += tracks.size();
+    }
+    bool full() const { return songs.size() >= profile_runtime::music_ui_most_songs || places >= profile_runtime::music_ui_most_places / 2; }
+};
+// A playlist's songs (or Liked Songs'): its first page's, then those of the pages after it while
+// there is room (a hundred pages at the most). `failed` when a page could not be had (`tracks`
+// are then those before it); `part` when there was no room for the rest.
+enum class Filled { all, part, failed };
+Filled fill(std::vector<Track>& tracks, Page page, Room& room) {
+    tracks = std::move(page.tracks);
+    room.count(tracks);
+    for (int pages = 1; !page.next.empty(); ++pages) {
+        if (room.full() || pages >= 100) return Filled::part;
+        page = page_of(page.next);
+        if (page.status != 200) return Filled::failed;
+        room.count(page.tracks);
+        tracks.insert(tracks.end(), std::make_move_iterator(page.tracks.begin()), std::make_move_iterator(page.tracks.end()));
+    }
+    return Filled::all;
+}
+
+// A copy of the songs of each playlist as last fetched, with the playlist's version
+// (Spotify's "snapshot_id"): a playlist that has not changed since is not fetched again. (One
+// had only in part, for want of room, is fetched again when there is room for more of it now.)
+// Liked Songs have no version: theirs is had again when their count or first page has changed. In
+// <Local AppData>\ReSkate\spotify-playlists.json, for the account it was fetched for; forgotten
+// when the player signs out.
+struct Saved {
+    std::string version; // (Liked Songs': their count)
+    std::vector<Track> tracks;
+    bool part{}; // (the music screen had no room for the rest)
+};
+struct SavedCopy {
+    std::string user;
+    std::map<std::string, Saved, std::less<>> playlists;
+};
+std::filesystem::path saved_file() { return redirected_local_app_data().parent_path() / L"spotify-playlists.json"; }
+SavedCopy read_saved() {
+    SavedCopy copy;
+    try {
+        std::ifstream in(saved_file(), std::ios::binary);
+        if (!in) return copy;
+        // (Larger than Spotify's pages: a hundred playlists' songs and more.)
+        const auto json = Json::parse(std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()), JsonLimits{32 * 1024 * 1024, 32, 16384 * 256});
+        copy.user = json::text_of(json, "user");
+        if (!json.contains("playlists") || !json.at("playlists").is_object()) return copy;
+        for (const auto& [id, entry] : json.at("playlists").items()) {
+            Saved saved{json::text_of(entry, "version"), {}, entry.contains("part") && entry.at("part").is_boolean() && entry.at("part").get<bool>()};
+            if (saved.version.empty() || !entry.contains("tracks") || !entry.at("tracks").is_array()) continue;
+            const auto& tracks = entry.at("tracks");
+            for (std::size_t i = 0; i < tracks.size(); ++i) {
+                const auto& track = tracks.at(i);
+                if (!track.is_array() || track.size() != 3 || !track.at(std::size_t{0}).is_string() || !track.at(std::size_t{1}).is_string() || !track.at(std::size_t{2}).is_string()) continue;
+                saved.tracks.push_back({track.at(std::size_t{0}).string(), track.at(std::size_t{1}).string(), track.at(std::size_t{2}).string()});
+            }
+            copy.playlists.emplace(id, std::move(saved));
         }
+    } catch (...) {
+        return {};
+    }
+    return copy;
+}
+void write_saved(const SavedCopy& copy) {
+    try {
+        Json playlists = Json::object();
+        for (const auto& [id, saved] : copy.playlists) {
+            Json tracks = Json::array();
+            for (const auto& track : saved.tracks) tracks.push_back(Json::array({track.artist, track.title, track.uri}));
+            Json entry = Json::object();
+            entry["version"] = saved.version;
+            entry["tracks"] = std::move(tracks);
+            if (saved.part) entry["part"] = true;
+            playlists[id] = std::move(entry);
+        }
+        Json json = Json::object();
+        json["user"] = copy.user;
+        json["playlists"] = std::move(playlists);
+        std::error_code ignored;
+        std::filesystem::create_directories(saved_file().parent_path(), ignored);
+        std::ofstream(saved_file(), std::ios::binary | std::ios::trunc) << json.dump();
     } catch (...) {}
-    return tracks;
+}
+void forget_saved() {
+    std::error_code ignored;
+    std::filesystem::remove(saved_file(), ignored);
 }
 
 // What Spotify has lined up (its "queue"): the song playing and those to come.
 void fetch_queue() {
+    // (While Spotify asks for a wait, it is not asked: what was lined up stays as it was.)
+    if (GetTickCount64() < quiet_until) return;
     const auto reply = api(L"GET", "/v1/me/player/queue");
+    if (reply.status == 429) return;
     std::vector<Queued> found;
     if (reply.status == 200) {
         try {
@@ -325,55 +481,160 @@ void fetch_queue() {
     lined_up = std::move(found);
 }
 
+// The player's playlists, Liked Songs first, each with its songs while the music screen has room
+// for them. A playlist whose songs could not be had this time (Spotify asked for a wait, or did
+// not answer) keeps those it had, rather than being left with none.
 void fetch_playlists() {
-    std::vector<Playlist> found;
-    if (const auto me = api(L"GET", "/v1/me"); me.status == 200) {
+    std::vector<Playlist> before;
+    {
+        std::lock_guard lock(mutex);
+        before = known;
+    }
+    const auto had = read_saved();
+    std::string user_id;
+    if (const auto me = paced("/v1/me"); me.status == 200) {
         try {
             const auto json = Json::parse(me.body);
+            user_id = json::text_of(json, "id");
             std::lock_guard lock(mutex);
-            user_name = json.value("display_name", "");
+            user_name = json::text_of(json, "display_name");
         } catch (...) {}
     }
+    // (The copy is only for the account it was made for.)
+    const bool same_user = !user_id.empty() && had.user == user_id;
+    const auto saved = [&](const std::string& id) -> const Saved* {
+        if (!same_user) return nullptr;
+        const auto found = had.playlists.find(id);
+        return found == had.playlists.end() ? nullptr : &found->second;
+    };
+    const auto previous = [&](const std::string& id) {
+        // (Those had before, unless they were another account's: signed in again as someone else.)
+        if (user_id.empty() || user_id == known_user)
+            for (const auto& playlist : before)
+                if (playlist.id == id && !playlist.tracks.empty()) return playlist.tracks;
+        const auto* copy = saved(id);
+        return copy ? copy->tracks : std::vector<Track>{};
+    };
+    SavedCopy copy{user_id, {}};
+    Room room;
+    std::vector<Playlist> found;
     // Liked Songs first, when the sign-in lets them be read (one made before this asked for
     // that does not: signing in again does).
-    if (const auto liked = api(L"GET", "/v1/me/tracks?limit=50"); liked.status == 200) found.push_back({liked_songs, "Liked Songs", {}, tracks_of(liked)});
-    else if (liked.status == 401 || liked.status == 403) say(logging::Level::info, "Liked Songs need the sign-in made again (music spotify login).");
-    const auto reply = api(L"GET", "/v1/me/playlists?limit=50");
-    if (reply.status != 200) {
-        if (reply.status) problem(std::format("the playlists could not be fetched ({})", reply.status));
-        return;
-    }
-    try {
-        const auto json = Json::parse(reply.body);
-        if (!json.contains("items") || !json.at("items").is_array()) return;
-        const auto& items = json.at("items");
-        for (std::size_t i = 0; i < items.size(); ++i) {
-            const auto& item = items.at(i);
-            if (!item.is_object()) continue;
-            Playlist playlist{item.value("id", ""), item.value("name", ""), {}, {}};
-            if (playlist.id.empty() || playlist.name.empty() || playlist.id.size() > 64 ||
-                !std::all_of(playlist.id.begin(), playlist.id.end(), [](unsigned char c) { return std::isalnum(c) != 0; }))
-                continue;
-            // Its picture, fetched and made into what the music screen shows.
-            if (item.contains("images") && item.at("images").is_array() && item.at("images").size() && item.at("images").at(std::size_t{0}).is_object()) {
-                const auto address = item.at("images").at(std::size_t{0}).value("url", "");
-                if (address.starts_with("https://"))
-                    if (const auto image = https::get_text(utf8_to_wide(address), 4 * 1024 * 1024, 15, agent))
-                        playlist.artwork = spotify_cover::serve(std::vector<std::uint8_t>(image->begin(), image->end()), "playlist-" + playlist.id + ".png");
-            }
-            playlist.tracks = tracks_of(api(L"GET", "/v1/playlists/" + playlist.id + "/tracks?limit=50"));
-            found.push_back(std::move(playlist));
+    if (auto first = page_of("/v1/me/tracks?limit=50"); first.status == 200) {
+        Playlist liked{liked_songs, "Liked Songs", {}, {}};
+        const auto count = std::to_string(first.total);
+        const auto* copied = saved(liked_songs);
+        // (Unchanged since the copy: the same count, and the same songs at the top.)
+        if (copied && copied->version == count && copied->tracks.size() >= first.tracks.size() &&
+            std::equal(first.tracks.begin(), first.tracks.end(), copied->tracks.begin(), [](const Track& a, const Track& b) { return a.uri == b.uri; })) {
+            liked.tracks = copied->tracks;
+            room.count(liked.tracks);
+            copy.playlists[liked_songs] = *copied;
+        } else if (const auto filled = fill(liked.tracks, std::move(first), room); filled != Filled::failed) {
+            // (Had in part, it is still the copy: Liked Songs come first, and fill the same room.)
+            copy.playlists[liked_songs] = {count, liked.tracks, filled == Filled::part};
+        } else {
+            if (auto kept = previous(liked_songs); kept.size() > liked.tracks.size()) liked.tracks = std::move(kept);
         }
-    } catch (...) {
-        problem("Spotify's list of playlists could not be read");
-        return;
+        found.push_back(std::move(liked));
+    } else if (first.status == 401 || first.status == 403) {
+        say(logging::Level::info, "Liked Songs need the sign-in made again (music spotify login).");
+    } else if (auto kept = previous(liked_songs); !kept.empty()) {
+        found.push_back({liked_songs, "Liked Songs", {}, std::move(kept)});
+        if (const auto* copied = saved(liked_songs)) copy.playlists[liked_songs] = *copied;
+    }
+    // The playlists, a hundred at the most: the music screen takes 256 playlists in all, the
+    // game's own and YouTube Music's among them, and with more it is given none.
+    // (Before Spotify's changes of February 2026 a playlist's songs were its "tracks": asked for
+    // that way once, when "items" is not found, and from then on when that is had.)
+    enum class OldPaths { unknown, no, yes } old_paths{};
+    // (When the list is not had to its end, the playlists stay as they were; the copies of those
+    // had so far are kept, with the others' as they were, so the next try asks for less.)
+    const auto keep_copies_so_far = [&] {
+        if (user_id.empty()) return;
+        auto kept = copy;
+        if (same_user)
+            for (const auto& [id, old] : had.playlists) kept.playlists.try_emplace(id, old);
+        write_saved(kept);
+    };
+    int list_pages{};
+    for (std::string path = "/v1/me/playlists?limit=50"; !path.empty() && list_pages < 10; ++list_pages) {
+        const auto reply = paced(path);
+        if (reply.status != 200) {
+            keep_copies_so_far();
+            if (reply.status == 429) problem("Spotify asked for a wait (too many requests): the playlists are as they were; in a while, Refresh playlists fetches them again");
+            else if (reply.status) problem(std::format("the playlists could not be fetched ({})", reply.status));
+            return;
+        }
+        try {
+            const auto json = Json::parse(reply.body);
+            if (!json.contains("items") || !json.at("items").is_array()) {
+                keep_copies_so_far();
+                return;
+            }
+            path = pages::next_of(json);
+            const auto& items = json.at("items");
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                const auto& item = items.at(i);
+                if (!item.is_object()) continue;
+                Playlist playlist{json::text_of(item, "id"), json::text_of(item, "name"), {}, {}};
+                if (playlist.id.empty() || playlist.name.empty() || playlist.id.size() > 64 ||
+                    !std::all_of(playlist.id.begin(), playlist.id.end(), [](unsigned char c) { return std::isalnum(c) != 0; }) ||
+                    std::any_of(found.begin(), found.end(), [&](const Playlist& listed) { return listed.id == playlist.id; })) // (on two pages, as the list changed between them)
+                    continue;
+                if (std::count_if(found.begin(), found.end(), [](const Playlist& listed) { return listed.id != liked_songs; }) >= 100) {
+                    path.clear();
+                    break;
+                }
+                // Its picture, fetched and made into what the music screen shows.
+                if (item.contains("images") && item.at("images").is_array() && item.at("images").size() && item.at("images").at(std::size_t{0}).is_object()) {
+                    const auto address = json::text_of(item.at("images").at(std::size_t{0}), "url");
+                    if (address.starts_with("https://"))
+                        if (const auto image = https::get_text(utf8_to_wide(address), 4 * 1024 * 1024, 15, agent))
+                            playlist.artwork = spotify_cover::serve(std::vector<std::uint8_t>(image->begin(), image->end()), "playlist-" + playlist.id + ".png");
+                }
+                // Its songs: as copied when it has not changed since, otherwise fetched.
+                const auto version = json::text_of(item, "snapshot_id");
+                // (A copy had in part is used while there is no more room now than when it was made.)
+                if (const auto* copied = saved(playlist.id); copied && !version.empty() && copied->version == version && (!copied->part || room.full())) {
+                    playlist.tracks = copied->tracks;
+                    room.count(playlist.tracks);
+                    copy.playlists[playlist.id] = *copied;
+                } else {
+                    auto first = page_of("/v1/playlists/" + playlist.id + (old_paths == OldPaths::yes ? "/tracks" : "/items") + "?limit=100");
+                    if (first.status == 404 && old_paths == OldPaths::unknown) {
+                        first = page_of("/v1/playlists/" + playlist.id + "/tracks?limit=100");
+                        old_paths = first.status == 200 ? OldPaths::yes : OldPaths::no;
+                    }
+                    const auto status = first.status;
+                    const auto filled = status == 200 ? fill(playlist.tracks, std::move(first), room) : Filled::failed;
+                    if (filled != Filled::failed) {
+                        if (!version.empty()) copy.playlists[playlist.id] = {version, playlist.tracks, filled == Filled::part};
+                    } else if (status == 200 || status == 429 || status == 0 || status >= 500) {
+                        // (Not had this time, or not all of it: what it had, when that is more.)
+                        if (auto kept = previous(playlist.id); kept.size() > playlist.tracks.size()) playlist.tracks = std::move(kept);
+                        if (const auto* old = saved(playlist.id)) copy.playlists[playlist.id] = *old;
+                    }
+                }
+                found.push_back(std::move(playlist));
+            }
+        } catch (...) {
+            keep_copies_so_far();
+            problem("Spotify's list of playlists could not be read");
+            return;
+        }
     }
     say(logging::Level::info, std::format("{} playlist(s) fetched.", found.size()));
+    // (Spotify still asking for a wait: the songs of those after it were not asked for.)
+    const bool cut_short = GetTickCount64() < quiet_until;
+    if (!user_id.empty()) write_saved(copy);
     {
         std::lock_guard lock(mutex);
         known = std::move(found);
-        problem_text.clear();
+        known_user = user_id;
+        problem_text = cut_short ? "Spotify asked for a wait (too many requests): some playlists' songs are as they were; in a while, Refresh playlists fetches them again" : std::string();
     }
+    if (cut_short) say(logging::Level::warning, "Spotify asked for a wait (too many requests): some playlists' songs are as they were.");
     profile_runtime::request_music_catalog_refresh();
 }
 
@@ -403,20 +664,26 @@ void sign_in() {
 void start_playlist(const std::string& playlist, const std::string& track) {
     Json wanted = Json::object();
     if (playlist == liked_songs) {
-        // Spotify has nothing to start Liked Songs by: those fetched are handed to it.
-        Json songs = Json::array();
-        std::uint64_t position{}, at{};
+        // Spotify has nothing to start Liked Songs by: those fetched are handed to it. (A
+        // hundred at the most, from the picked song on, or the last hundred when it is near the
+        // end: Spotify takes only so many in one start, and before more than fifty were fetched
+        // there were never more.)
+        std::vector<std::string> uris;
+        std::uint64_t position{};
         {
             std::lock_guard lock(mutex);
             for (const auto& known_playlist : known)
                 if (known_playlist.id == liked_songs)
                     for (const auto& song : known_playlist.tracks) {
-                        if (song.uri == track) position = at;
-                        songs.push_back(song.uri);
-                        ++at;
+                        if (song.uri == track) position = uris.size();
+                        uris.push_back(song.uri);
                     }
         }
-        if (songs.empty()) return problem("there are no Liked Songs to play");
+        if (uris.empty()) return problem("there are no Liked Songs to play");
+        const std::size_t from = uris.size() > 100 ? std::min<std::size_t>(static_cast<std::size_t>(position), uris.size() - 100) : 0;
+        position -= from;
+        Json songs = Json::array();
+        for (std::size_t i = from; i < uris.size() && i < from + 100; ++i) songs.push_back(uris[i]);
         wanted["uris"] = std::move(songs);
         if (position) {
             Json offset = Json::object();
@@ -439,8 +706,20 @@ void start_playlist(const std::string& playlist, const std::string& track) {
             try {
                 const auto json = Json::parse(devices.body);
                 const auto& list = json.at("devices");
-                for (std::size_t i = 0; i < list.size(); ++i)
-                    if (device.empty() || list.at(i).value("type", "") == "Computer") device = list.at(i).value("id", "");
+                // (The Spotify app on this computer is named after it: that one is had first, rather
+                // than the last computer in the list, which can be another of the player's.)
+                wchar_t name[256]{};
+                DWORD length = 256;
+                const auto here = GetComputerNameExW(ComputerNamePhysicalDnsHostname, name, &length) ? wide_to_utf8(std::wstring(name, length)) : std::string();
+                const auto same_name = [&](const std::string& other) {
+                    return !here.empty() && other.size() == here.size() &&
+                           std::equal(other.begin(), other.end(), here.begin(), [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); });
+                };
+                bool this_computer{};
+                for (std::size_t i = 0; i < list.size() && !this_computer; ++i) {
+                    this_computer = same_name(list.at(i).value("name", ""));
+                    if (this_computer || device.empty() || list.at(i).value("type", "") == "Computer") device = list.at(i).value("id", "");
+                }
             } catch (...) {}
         }
         if (device.empty()) return problem("Spotify is not open on any device to play the playlist on");
@@ -489,9 +768,9 @@ void run() noexcept {
                     problem_text.clear();
                 }
                 keep();
+                forget_saved();
             } else if (command.starts_with("play ")) {
-                const auto space = command.find(' ', 5);
-                start_playlist(command.substr(5, space == std::string::npos ? space : space - 5), space == std::string::npos ? std::string() : command.substr(space + 1));
+                run_play(command);
             }
         } catch (...) {}
     }
@@ -528,19 +807,23 @@ void play(const std::string& playlist, const std::string& track) {
     // On the game's own device (spotify_device.h) when an account is on it: it is told itself.
     if (spotify_device::connected()) {
         if (playlist != liked_songs) return spotify_device::load("spotify:playlist:" + playlist, track);
-        std::string tracks;
-        unsigned index{}, at{};
+        // (Five hundred at the most, from the picked song on, or the last five hundred when it is
+        // near the end: before more than fifty were fetched there were never more.)
+        std::vector<std::string> uris;
+        std::size_t index{};
         {
             std::lock_guard lock(mutex);
             for (const auto& known_playlist : known)
                 if (known_playlist.id == liked_songs)
                     for (const auto& song : known_playlist.tracks) {
-                        if (song.uri == track) index = at;
-                        tracks += (tracks.empty() ? "" : " ") + song.uri;
-                        ++at;
+                        if (song.uri == track) index = uris.size();
+                        uris.push_back(song.uri);
                     }
         }
-        if (!tracks.empty()) spotify_device::load_tracks(tracks, index);
+        const std::size_t from = uris.size() > 500 ? std::min(index, uris.size() - 500) : 0;
+        std::string tracks;
+        for (std::size_t i = from; i < uris.size() && i < from + 500; ++i) tracks += (tracks.empty() ? "" : " ") + uris[i];
+        if (!tracks.empty()) spotify_device::load_tracks(tracks, static_cast<unsigned>(index - from));
         return;
     }
     ask("play " + playlist + (track.empty() ? std::string() : " " + track));

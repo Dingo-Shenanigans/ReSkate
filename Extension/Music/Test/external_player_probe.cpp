@@ -30,6 +30,9 @@ int main(int argc, char** argv) {
                           << " [" << track.album << "] cover " << track.artwork.size() << " bytes; next " << track.can_next << " previous "
                           << track.can_previous << '\n';
         }
+        // Where the song is, at every look: it goes on while the song plays.
+        if (const auto track = external_player::now(); track.available)
+            std::cout << "  at " << static_cast<double>(external_player::position_now(track)) / 1000.0 << " s of " << static_cast<double>(track.duration_ms) / 1000.0 << " s\n";
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
     external_player::stop();

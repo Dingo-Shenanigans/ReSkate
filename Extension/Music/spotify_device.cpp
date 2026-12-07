@@ -8,6 +8,7 @@
 #include "Engine/Core/Platform/wide_text.h"
 #include <Windows.h>
 #include <atomic>
+#include <charconv>
 #include <filesystem>
 #include <format>
 #include <mutex>
@@ -35,6 +36,9 @@ std::atomic<bool> not_premium{};
 // Spotify refuses this account the keys to its songs (spotify_device_policy.h). Counted under the mutex.
 std::atomic<bool> keys_refused{};
 policy::Refusals refusals;
+// Counts what the game asks of the device for the player (play, pause, a playlist...): the
+// radio's own late asks are let go when something was asked since it started.
+std::atomic<std::uint64_t> asked_for_player{};
 
 void say(logging::Level level, const std::string& text) noexcept {
     try {
@@ -81,6 +85,18 @@ void fetch_cover(std::string address, std::uint64_t of) {
         ++track.artwork_revision;
         changes.fetch_add(1, std::memory_order_relaxed);
     } catch (...) {}
+}
+
+// A count of milliseconds as the device writes it, or -1.
+std::int64_t milliseconds(const std::string& text) {
+    std::int64_t value{};
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    return error == std::errc{} && end == text.data() + text.size() && value >= 0 ? value : -1;
+}
+// Where the device says the song is, as of now. (With the mutex held.)
+void place(const std::string& text) {
+    track.position_ms = milliseconds(text);
+    track.position_at = std::chrono::steady_clock::now();
 }
 
 // A line the device told the game (SpotifyHelper/src/lib.rs), on a thread of the device's.
@@ -130,6 +146,9 @@ void told(const char* text) {
                 track.title = parts[3];
                 track.album.clear();
                 track.artwork.clear();
+                // (How long it is comes with it; where it is, with the STATE that follows.)
+                track.duration_ms = parts.size() > 5 ? milliseconds(parts[5]) : -1;
+                track.position_ms = -1;
                 of = ++track.revision;
             }
             changes.fetch_add(1, std::memory_order_relaxed);
@@ -137,7 +156,11 @@ void told(const char* text) {
         } else if (parts[0] == "STATE" && parts.size() >= 2) {
             std::lock_guard lock(mutex);
             track.playing = parts[1] == "playing";
+            if (parts.size() > 2) place(parts[2]);
             changes.fetch_add(1, std::memory_order_relaxed);
+        } else if (parts[0] == "AT" && parts.size() >= 2) {
+            std::lock_guard lock(mutex);
+            place(parts[1]);
         }
         // (Songs whose key Spotify refused, counted for the session on the device now: a song that
         // loads, or another session, starts the count again. spotify_device_policy.h.)
@@ -219,6 +242,7 @@ external_player::Track now() {
 }
 std::uint64_t revision() noexcept { return changes.load(std::memory_order_relaxed); }
 void send(external_player::Command command) noexcept {
+    asked_for_player.fetch_add(1, std::memory_order_relaxed);
     switch (command) {
     case external_player::Command::play: ask("play"); break;
     case external_player::Command::pause: ask("pause"); break;
@@ -238,28 +262,56 @@ void send(external_player::Command command) noexcept {
 void activate() noexcept { ask("activate"); }
 void start_radio() noexcept {
     try {
-        std::thread([] {
-            ask("activate");
+        const auto asked = asked_for_player.load(std::memory_order_relaxed);
+        std::thread([asked] {
+            // (Something asked since, such as a pause as the station is left: the radio's late
+            // asks are let go.)
+            const auto still = [asked] { return asked_for_player.load(std::memory_order_relaxed) == asked; };
+            std::uint64_t before{};
+            {
+                std::lock_guard lock(mutex);
+                before = track.revision;
+            }
+            // (What Spotify is playing elsewhere is brought over: "activate" alone makes the device
+            // the one playing, with nothing in it. When it already is, the transfer is let go by
+            // and "play" goes on with what it has.)
+            ask("transfer");
             ask("play");
-            // (A moment for what Spotify was playing to come over; with nothing to come over,
-            // there is nothing playing after it.)
-            Sleep(2000);
+            // (A moment for it to come over: up to 5 s. A song that came over paused is played;
+            // with nothing to come over, there is nothing playing after it.)
             std::string user;
-            bool playing{};
+            bool playing{}, came{};
+            for (int waited = 0; waited < 50 && !playing && !came; ++waited) {
+                Sleep(100);
+                std::lock_guard lock(mutex);
+                playing = track.playing;
+                came = track.revision != before;
+            }
+            for (int waited = 0; waited < 15 && came && !playing; ++waited) {
+                Sleep(100);
+                std::lock_guard lock(mutex);
+                playing = track.playing;
+            }
+            if (came && !playing && still()) ask("play");
             {
                 std::lock_guard lock(mutex);
                 user = user_name;
-                playing = track.playing;
             }
-            if (!playing && !user.empty()) {
+            if (!playing && !came && !user.empty() && still()) {
                 say(logging::Level::info, "nothing was playing to go on with: Liked Songs, in no order.");
                 ask("shuffle spotify:user:" + user + ":collection");
             }
         }).detach();
     } catch (...) {}
 }
-void load(const std::string& context, const std::string& track_uri) noexcept { ask("load " + context + (track_uri.empty() ? std::string() : " " + track_uri)); }
-void load_tracks(const std::string& tracks_spaced, unsigned index) noexcept { ask("tracks " + std::to_string(index) + " " + tracks_spaced); }
+void load(const std::string& context, const std::string& track_uri) noexcept {
+    asked_for_player.fetch_add(1, std::memory_order_relaxed);
+    ask("load " + context + (track_uri.empty() ? std::string() : " " + track_uri));
+}
+void load_tracks(const std::string& tracks_spaced, unsigned index) noexcept {
+    asked_for_player.fetch_add(1, std::memory_order_relaxed);
+    ask("tracks " + std::to_string(index) + " " + tracks_spaced);
+}
 std::string status() {
     std::lock_guard lock(mutex);
     if (!gave_up_why.empty()) return "Spotify device: off (" + gave_up_why + ").";

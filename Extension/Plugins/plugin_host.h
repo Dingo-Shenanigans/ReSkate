@@ -208,6 +208,11 @@ private:
     bool chat_started_{};
     std::uint64_t track_revision_{};
     double next_track_{};
+    // The song at the last look, where it was, whether it was playing, and when that was.
+    std::string track_song_;
+    std::optional<double> track_position_;
+    bool track_playing_{};
+    double track_looked_{};
     std::uint64_t favorites_generation_{};
     bool favorites_known_{};
     bool throwdown_active_{};

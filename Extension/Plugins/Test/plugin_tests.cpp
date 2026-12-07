@@ -8568,6 +8568,89 @@ void plugins_spatialize_the_station() {
         check(environment.fake.called(call), std::string("The game was asked: ") + call + "\n" + environment.all());
 }
 
+// reskate.music.current() says where the song is and how long it is, when the player does. A
+// song playing on is nothing new; one that was moved is a music_seek, one paused or played again
+// a music_state; track_changed stays for a change of song. A plugin without music can't listen.
+void plugins_read_where_the_song_is() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    auto& game = environment.fake;
+    host.apply({script("lyrics", R"(
+        local changes = 0
+        reskate.on("track_changed", function(t)
+            changes += 1
+            reskate.log("change " .. changes .. " at " .. tostring(t.position) .. " of " .. tostring(t.duration))
+        end)
+        local seeks, states = 0, 0
+        reskate.on("music_seek", function(s)
+            seeks += 1
+            reskate.log("seek " .. seeks .. " to " .. tostring(s.position) .. " of " .. tostring(s.duration) .. " playing " .. tostring(s.playing))
+        end)
+        reskate.on("music_state", function(s)
+            states += 1
+            reskate.log("state " .. states .. " playing " .. tostring(s.playing) .. " at " .. tostring(s.position))
+        end)
+        reskate.console.command("where", "x", function()
+            local t = reskate.music.current()
+            reskate.log(t and ("at " .. tostring(t.position) .. " of " .. tostring(t.duration)) or "nothing playing")
+        end)
+    )", R"("console", "music")"),
+                script("deaf", R"(
+        local ok, why = pcall(function() return reskate.music.current() end)
+        assert(not ok and why:find("permission"), tostring(why))
+        for _, event in { "music_seek", "music_state" } do
+            local listened = pcall(reskate.on, event, function() end)
+            assert(not listened, event .. " without music")
+        end
+        reskate.log("refused")
+    )", R"("console")")});
+    running(host, "lyrics", environment);
+    const auto look = [&] {
+        environment.now += 1000; // the music is looked at once a second
+        ticks(host, environment, 1);
+    };
+    host.run_console("where");
+    game.now_playing = {true, true, "Spotify", "Song", "Band", "Album", 9};
+    look();
+    host.run_console("where");
+    check(environment.logged("[lyrics] nothing playing") && environment.logged("[lyrics] change 1 at nil of nil") && environment.logged("[lyrics] at nil of nil") &&
+          environment.logged("[deaf] refused"),
+          "A player that does not say where its song is: neither field; a plugin without music reads nothing\n" + environment.all());
+    game.now_playing.position = 12.5;
+    game.now_playing.duration = 215;
+    host.run_console("where");
+    check(environment.logged("[lyrics] at 12.5 of 215"), "Where the song is and how long it is, in seconds\n" + environment.all());
+    for (const double at : {12.5, 13.5, 14.6, 14.6}) { // playing on, and held still
+        game.now_playing.position = at;
+        look();
+    }
+    check(!environment.logged("[lyrics] change 2"), "A song playing on is no change\n" + environment.all());
+    check(!environment.logged("[lyrics] seek") && !environment.logged("[lyrics] state"), "Nor a seek, nor a state\n" + environment.all());
+    game.now_playing.position = 60;
+    look();
+    check(environment.logged("[lyrics] seek 1 to 60 of 215 playing true"), "A song moved on is a seek\n" + environment.all());
+    game.now_playing.position = 3;
+    look();
+    check(environment.logged("[lyrics] seek 2 to 3 of 215 playing true"), "And one moved back, or begun again\n" + environment.all());
+    game.now_playing.position = 4;
+    look();
+    check(!environment.logged("[lyrics] seek 3"), "Once for each\n" + environment.all());
+    game.now_playing.playing = false;
+    look();
+    check(environment.logged("[lyrics] state 1 playing false at 4"), "A song paused is a state\n" + environment.all());
+    look();
+    check(!environment.logged("[lyrics] state 2") && !environment.logged("[lyrics] seek 3"), "A paused song held still is neither\n" + environment.all());
+    game.now_playing.playing = true;
+    look();
+    check(environment.logged("[lyrics] state 2 playing true at 4"), "And played again\n" + environment.all());
+    check(!environment.logged("[lyrics] change 2"), "track_changed is only for a change of song, as before\n" + environment.all());
+    game.now_playing = {true, false, "Spotify", "Other", "Band", "Album", 10};
+    game.now_playing.position = 100;
+    look();
+    check(environment.logged("[lyrics] change 2 at 100 of nil") && !environment.logged("[lyrics] seek 3") && !environment.logged("[lyrics] state 3"),
+          "Another song is a change, not a seek or a state, wherever it starts\n" + environment.all());
+}
+
 void plugins_play_sounds_and_read_the_mods() {
     TestEnvironment environment;
     environment.mod_list = {{"Owner-Map", "A Map", true}, {"OldThing", "Old Thing", false}};
@@ -10482,6 +10565,7 @@ int main() {
         run(plugins_have_menu_panels);
         run(plugins_have_pages);
         run(plugins_spatialize_the_station);
+        run(plugins_read_where_the_song_is);
         run(plugins_play_sounds_and_read_the_mods);
         run(plugins_read_item_origins_and_favorites);
         run(plugins_follow_the_session_and_message_each_other);

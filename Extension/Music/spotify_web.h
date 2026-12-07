@@ -22,7 +22,7 @@ struct Track {
 struct Playlist {
     std::string id, name;
     std::string artwork;       // served by the artwork server (music_artwork.h), or empty
-    std::vector<Track> tracks; // its first fifty
+    std::vector<Track> tracks; // as many as the music screen has room for (spotify_web.cpp)
 };
 // A song of what Spotify has lined up, with where its album's picture is (Spotify's address).
 struct Queued {

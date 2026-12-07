@@ -300,6 +300,9 @@ public:
     std::optional<float> touch_reach() const noexcept { return touch_reach_; }
     void touch_tick(const std::vector<Body>& bodies);
     void track_changed(const Track& track);
+    // music: the same song started or stopped playing (music_state), or was moved (music_seek).
+    void music_state(const Track& track);
+    void music_seek(const Track& track);
     void throwdown_phase(const char* phase);
     void action(const std::string& name);
     // menu: the player's starred items changed (reskate.menu.favorites). No arguments.
