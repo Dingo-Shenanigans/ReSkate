@@ -88,7 +88,7 @@ int main() {
         Together together;
         std::optional<Together::Over> over;
         for (int frame = 0; frame < 4 && !over; ++frame) over = together.add({{1, 10.0}, {2, 4.0}, {3, 4.0}}, 4, 16.0);
-        expect(over && over->program == 1, "18 ms a frame together against 16: the 10 ms one is turned off");
+        expect(over && over->layer == 1, "18 ms a frame together against 16: the 10 ms one is turned off");
         expect(over && over->average > 17.9 && over->average < 18.1 && over->share > 9.9 && over->share < 10.1, "the average and its share");
         // Under the budget, nothing goes; and each stretch starts again.
         over.reset();
@@ -99,6 +99,45 @@ int main() {
         for (int frame = 0; frame < 3; ++frame) any = together.add({{1, 20.0}}, 4, 16.0).has_value() || any;
         expect(!any, "nothing is decided before the stretch ends");
         expect(!together.add({{1, 1.0}}, 4, 16.0), "61 ms over 4 frames is 15.25 a frame: within 16");
+    }
+    {
+        // Two plugins shipping the same file (one program, 7) are two layers: each timed and turned off as its own. With a
+        // third at 2.7 ms, 6.3 ms together is over the screen shaders' 6: only the third goes (the review, 2026-12-08).
+        Budgets budgets;
+        Budget& first = budgets.of("snow", 7);
+        Budget& second = budgets.of("snow-copy", 7);
+        Budget& third = budgets.of("tint", 9);
+        expect(first.tag != second.tag, "the same file from two plugins: a layer, and a budget, each");
+        expect(&budgets.of("snow", 7) == &first, "the same plugin and file again: its budget for the run (kept across a lapse)");
+        expect(budgets.find(third.tag) == &third, "found by its tag");
+        Together together, by_program;
+        std::optional<Together::Over> over, over_by_program;
+        bool any_own = false;
+        for (int frame = 0; frame < 30; ++frame) {
+            for (auto [budget, ms] : {std::pair{&first, 1.8}, std::pair{&second, 1.8}, std::pair{&third, 2.7}}) {
+                const auto verdict = budget->add(ms, 30, 3.0, 50.0, 3);
+                any_own = any_own || verdict.over || verdict.too_long;
+            }
+            over = together.add({{first.tag, 1.8}, {second.tag, 1.8}, {third.tag, 2.7}}, 30, 6.0);
+            over_by_program = by_program.add({{7, 1.8}, {7, 1.8}, {9, 2.7}}, 30, 6.0);
+        }
+        expect(!any_own, "1.8, 1.8 and 2.7 ms are each within a screen shader's own 3 ms");
+        expect(over && over->layer == third.tag, "6.3 ms together against 6: the 2.7 ms layer is turned off");
+        expect(over && over->share > 2.69 && over->share < 2.71, "its share is its own 2.7 ms, not the copies' added up");
+        expect(over_by_program && over_by_program->layer == 7, "(timed by program, the copies' 3.6 ms would have turned both off)");
+        third.refused = true;
+        expect(!first.refused && !second.refused && !budgets.of("snow-copy", 7).refused, "the copies go on");
+    }
+    {
+        // A layer's own budget: the average at a stretch's end, long frames left out and counted.
+        Budget budget;
+        auto verdict = budget.add(2.0, 3, 3.0, 50.0, 3);
+        expect(!verdict.average && !verdict.over, "nothing before the stretch ends");
+        budget.add(4.0, 3, 3.0, 50.0, 3);
+        verdict = budget.add(4.0, 3, 3.0, 50.0, 3);
+        expect(verdict.average && *verdict.average > 3.32 && *verdict.average < 3.34 && verdict.over, "10 ms over 3 frames is over 3 a frame");
+        expect(!budget.add(60.0, 3, 3.0, 50.0, 3).too_long && !budget.add(60.0, 3, 3.0, 50.0, 3).too_long, "two long frames: not yet");
+        expect(budget.add(60.0, 3, 3.0, 50.0, 3).too_long, "the third long frame in a stretch: over");
     }
     if (failures) std::printf("%d failed\n", failures);
     else std::printf("shader layers: all passed\n");

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
@@ -58,35 +59,105 @@ Fit data_fits(const std::vector<Layer>& layers, std::string_view owner, std::siz
     return data_fits(layers, owner, data_most, pool, [](const Layer&) { return false; });
 }
 
+// A layer's own time on the GPU, and whether it is refused for it. Kept for its plugin and its program together: two
+// plugins can ship the same file (name and content), and they share the compiled program, but each is timed and refused
+// for its time as a layer of its own, so one too slow does not turn the other off, nor do their times add up (the review,
+// 2026-12-08). A program that does not compile or that the driver refuses is refused for every plugin, as the program's.
+// Kept for the run: a layer turned off and on again within a stretch is still averaged, and one refused stays refused
+// (until the player stops refusing shaders for their time: allow_heavy).
+struct Budget {
+    std::string owner;
+    std::uint64_t program{};
+    std::uint64_t tag{}; // its own for the run (Budgets::of): its frames' times are matched to it by this, and Together's
+    double ms{};
+    unsigned frames{};
+    unsigned long_frames{}; // its frames over the frame's most in this stretch
+    bool refused{};
+    std::string why;
+    struct Verdict {
+        std::optional<double> average; // at a stretch's end: its time a frame on average
+        bool over{};                   // that average was over the budget
+        bool too_long{};               // `long_most` frames over `frame_most` in this stretch
+    };
+    // One frame's time: over `most` ms a frame on average over `stretch` frames, or `long_most` frames over `frame_most`
+    // in one stretch, and it is over its budget. A long frame is left out of the average (one can be long for a reason
+    // that is not the shader's: the game's window left and come back to, another program on the GPU), and counted.
+    Verdict add(double time, unsigned stretch, double most, double frame_most, unsigned long_most) {
+        Verdict verdict;
+        if (time > frame_most) {
+            verdict.too_long = ++long_frames >= long_most;
+            return verdict;
+        }
+        ms += time;
+        if (++frames >= stretch) {
+            verdict.average = ms / frames;
+            verdict.over = *verdict.average > most;
+            restart();
+        }
+        return verdict;
+    }
+    void restart() { ms = 0, frames = 0, long_frames = 0; }
+};
+// Every layer's budget this run, by plugin and program.
+class Budgets {
+public:
+    // The budget of `owner`'s layer with `program`: the one it had, if it had one this run.
+    Budget& of(std::string_view owner, std::uint64_t program) {
+        for (auto& [tag, budget] : by_tag)
+            if (budget.program == program && budget.owner == owner) return budget;
+        auto& budget = by_tag[++counter];
+        budget.owner = std::string(owner);
+        budget.program = program;
+        budget.tag = counter;
+        return budget;
+    }
+    Budget* find(std::uint64_t tag) {
+        const auto found = by_tag.find(tag);
+        return found == by_tag.end() ? nullptr : &found->second;
+    }
+    const Budget* find(std::uint64_t tag) const {
+        const auto found = by_tag.find(tag);
+        return found == by_tag.end() ? nullptr : &found->second;
+    }
+    template <class Each>
+    void each(Each each) {
+        for (auto& [tag, budget] : by_tag) each(budget);
+    }
+
+private:
+    std::map<std::uint64_t, Budget> by_tag;
+    std::uint64_t counter{};
+};
+
 // The layers' GPU time together, against a budget for all of them (world_together_ms, screen_together_ms): each one has
 // its own budget too, but four each just under it would still take the frame. Over a stretch of frames, each frame's
-// time by program is added up; at the stretch's end, when the average frame took more than `most`, the program that took
-// the most of it is the one to turn off (the others go on).
+// time by layer (its Budget::tag) is added up; at the stretch's end, when the average frame took more than `most`, the
+// layer that took the most of it is the one to turn off (the others go on, those with the same program too).
 struct Together {
     double ms{};
     unsigned frames{};
-    std::vector<std::pair<std::uint64_t, double>> by_program; // program key, its ms in this stretch
+    std::vector<std::pair<std::uint64_t, double>> by_layer; // layer, its ms in this stretch
     struct Over {
-        std::uint64_t program{};
+        std::uint64_t layer{};
         double average{}; // the layers' ms a frame together
-        double share{};   // that program's ms a frame
+        double share{};   // that layer's ms a frame
     };
-    // One frame's times, as (program, ms). At the end of a stretch of `stretch` frames, the program to turn off, if any.
+    // One frame's times, as (layer, ms). At the end of a stretch of `stretch` frames, the layer to turn off, if any.
     std::optional<Over> add(const std::vector<std::pair<std::uint64_t, double>>& frame, unsigned stretch, double most) {
-        for (const auto& [program, time] : frame) {
+        for (const auto& [layer, time] : frame) {
             ms += time;
-            const auto found = std::find_if(by_program.begin(), by_program.end(), [&](const auto& p) { return p.first == program; });
-            if (found == by_program.end()) by_program.emplace_back(program, time);
+            const auto found = std::find_if(by_layer.begin(), by_layer.end(), [&](const auto& p) { return p.first == layer; });
+            if (found == by_layer.end()) by_layer.emplace_back(layer, time);
             else found->second += time;
         }
         if (++frames < stretch) return std::nullopt;
         std::optional<Over> over;
         const double average = ms / frames;
-        if (average > most && !by_program.empty()) {
-            const auto worst = std::max_element(by_program.begin(), by_program.end(), [](const auto& x, const auto& y) { return x.second < y.second; });
+        if (average > most && !by_layer.empty()) {
+            const auto worst = std::max_element(by_layer.begin(), by_layer.end(), [](const auto& x, const auto& y) { return x.second < y.second; });
             over = Over{worst->first, average, worst->second / frames};
         }
-        ms = 0, frames = 0, by_program.clear();
+        ms = 0, frames = 0, by_layer.clear();
         return over;
     }
 };

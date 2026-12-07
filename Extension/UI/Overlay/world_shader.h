@@ -62,7 +62,9 @@
 // than world_budget_ms a frame on average (or world_long_frames frames over world_frame_most_ms in one stretch: one alone
 // can be the game's window left and come back to) is turned off for the rest of the run, as is one that does not
 // compile or that the driver refuses; the others go on. All the layers together have a budget too (world_together_ms):
-// when they take more than that a frame on average, the one that took the most is turned off. A layer turned off
+// when they take more than that a frame on average, the one that took the most is turned off. Each plugin's layer is
+// timed, and turned off for its time, as its own, even when two plugins ship the same file (they share the compiled
+// program, not its time). A layer turned off
 // (refused) gives back its place among the most_layers, its room for data and the ground heights it asked for. Nothing it
 // draws is read back for the plugin.
 namespace dingosdk::world_shader {

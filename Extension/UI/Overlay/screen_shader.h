@@ -21,8 +21,9 @@
 // shader_frame_most_ms in one stretch: one alone can be the game's window left and come back to) is turned off for the
 // rest of the run, as is one that does not compile or that the driver refuses; the others go on. All the layers together
 // have a budget too (screen_together_ms): when they take more than that a frame on average, the one that took the most is
-// turned off. A layer turned off (refused) gives back its place among the most_layers. The plugin is told why (set's
-// answer). Nothing it draws is ever read back for the plugin: its only output is the picture.
+// turned off. Each plugin's layer is timed, and turned off for its time, as its own, even when two plugins ship the same
+// file (they share the compiled program, not its time). A layer turned off (refused) gives back its place among the
+// most_layers. The plugin is told why (set's answer). Nothing it draws is ever read back for the plugin: its only output is the picture.
 namespace dingosdk::screen_shader {
 inline constexpr double shader_budget_ms = 3.0;     // on average, over shader_budget_frames frames
 inline constexpr double screen_together_ms = 6.0;   // all the layers together, likewise

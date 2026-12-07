@@ -138,20 +138,15 @@ struct Program {
     enum class State : std::uint8_t { compiling, ready, refused } state{State::compiling};
     std::string code; // DXBC or DXIL
     bool dxil{};
-    std::string why;  // refused: why (said to the plugin, and once in the log)
-    // Its frames' time on the GPU in this stretch (count_gpu_time): kept with the program, so a shader turned off and on
-    // again within a stretch is still averaged (the review, 2026-12-07).
-    double budget_ms{};
-    unsigned budget_frames{};
-    unsigned budget_long{}; // its frames over world_frame_most_ms in this stretch (world_long_frames of them: off)
-    bool heavy{};           // refused for its time on the GPU (refuse_heavy): back when the player stops that (allow_heavy)
+    std::string why;  // refused (it did not compile, the driver refused it): why (said to the plugin, and once in the log)
 };
 
 // One plugin's shader, a layer: what it asked for (client thread).
 struct Shader {
     std::string owner, name;
-    std::uint64_t id{};      // its own while it is on (its frames timed on the GPU are matched to it by this)
+    std::uint64_t id{};      // its own while it is on
     std::uint64_t key{};     // its program
+    std::uint64_t budget{};  // its time on the GPU (its Budget::tag: its frames timed are matched to it by this)
     int layer{};             // its place (set's layer), then the order it was turned on in
     std::uint64_t arrival{};
     std::array<float, value_count> values{};
@@ -171,6 +166,7 @@ struct Asked {
     std::uint64_t counter{};     // ids and data versions
     std::vector<std::string> player_order, player_off; // set_choices
     std::map<std::uint64_t, std::shared_ptr<Program>> programs;
+    screen_shader::detail::Budgets budgets;   // each layer's time on the GPU, by plugin and program
     screen_shader::detail::Together together; // the layers' times together, against world_together_ms
     // The ground heights (measure_heights): a cell's (highest surface over it, x, z, 1 once measured), and where the
     // camera was last drawn from.
@@ -205,12 +201,14 @@ void refuse(Program& program, std::string_view name, std::string why) {
     program.why = std::move(why);
     logging::write(logging::Level::warning, logging::Channel::graphics, std::format("World shader {} is off for this run: {}.", name, program.why));
 }
-// Refuses a shader for its time on the GPU, unless the player turned that off (shader_choices::stop_heavy). Under
-// asked()'s lock.
-void refuse_heavy(Program& program, std::string_view name, std::string why) {
-    if (!shader_choices::stop_heavy() || program.state == Program::State::refused) return;
-    refuse(program, name, std::move(why));
-    program.heavy = true;
+// Refuses a layer for its time on the GPU, unless the player turned that off (shader_choices::stop_heavy): that plugin's,
+// not another's with the same file. Under asked()'s lock.
+void refuse_heavy(screen_shader::detail::Budget& budget, std::string_view name, std::string why) {
+    if (!shader_choices::stop_heavy() || budget.refused) return;
+    budget.refused = true;
+    budget.why = std::move(why);
+    logging::write(logging::Level::warning, logging::Channel::graphics,
+                   std::format("World shader {} of {} is off for this run: {}.", name, budget.owner, budget.why));
 }
 std::atomic<bool> wanted{};      // a world shader is on
 std::atomic<bool> body_wanted{}; // one asked for the body's coordinates (t5), and is not refused
@@ -218,11 +216,23 @@ Shader* shader_of(Asked& a, std::string_view owner) {
     const auto found = std::find_if(a.shaders.begin(), a.shaders.end(), [&](const Shader& sh) { return sh.owner == owner; });
     return found == a.shaders.end() ? nullptr : &*found;
 }
-// Whether a layer's program is refused: it is not drawn again this run, and takes no slot, no room for its data and no
-// ground heights (set, data_fits, heights_wanted). Under asked()'s lock.
-bool refused(const Asked& a, const Shader& sh) {
+// Why a layer is refused (its program, or the layer for its time), or null. Under asked()'s lock.
+const std::string* refused_why(const Asked& a, const Shader& sh) {
+    static const std::string unknown = "it was not taken";
     const auto program = a.programs.find(sh.key);
-    return program == a.programs.end() || program->second->state == Program::State::refused;
+    if (program == a.programs.end()) return &unknown;
+    if (program->second->state == Program::State::refused) return &program->second->why;
+    const auto* budget = a.budgets.find(sh.budget);
+    return budget && budget->refused ? &budget->why : nullptr;
+}
+// Whether a layer is refused: it is not drawn again this run, and takes no slot, no room for its data and no ground
+// heights (set, data_fits, heights_wanted). Under asked()'s lock.
+bool refused(const Asked& a, const Shader& sh) { return refused_why(a, sh) != nullptr; }
+// Its program, ready, for a layer that is drawn (not refused, not turned off by the player), or null. Under asked()'s lock.
+Program* drawable(Asked& a, const Shader& sh) {
+    if (screen_shader::detail::listed(a.player_off, sh.owner) || refused(a, sh)) return nullptr;
+    Program& program = *a.programs.find(sh.key)->second;
+    return program.state == Program::State::ready ? &program : nullptr;
 }
 // Whether the ground heights are measured: a layer that may be drawn (not refused, not turned off by the player) asks for
 // them. Worked out as it is asked, so a layer refused on the GPU lets them stop at once. Under asked()'s lock.
@@ -290,11 +300,10 @@ struct Notes {
     std::uint64_t inside_recording{}; // and which recording into it (InsideSlots: the slot may hold another's later)
     const char* inside_why{}; // why it was not, where it was looked at
 };
-// The layers a list drew, in order, for its timestamps: which layer (Shader::id), with which program, and whether it had
-// the body pass.
+// The layers a list drew, in order, for its timestamps: which layer (Shader::budget), and whether it had the body pass.
 struct LayerTimes {
     struct One {
-        std::uint64_t id{}, key{};
+        std::uint64_t budget{};
         bool body{};
     };
     std::array<One, most_layers> layer{};
@@ -503,33 +512,28 @@ void count_unsubmitted(const Shared& s) { inside_unsubmitted.store(s.inside.unsu
 void retire(Shared& s, ComPtr<ID3D12Pageable> pageable) {
     if (pageable) s.retiring.push_back({inside_pending(s) ? ~UINT64{0} : s.fence_value, std::move(pageable)});
 }
-// One frame's time on the GPU of layer `id`'s program `key` (with its share of the body pass's), drawn on our list
-// (record_shader) or inside a game's (draw_inside), against the budget: over world_budget_ms on average over
+// The file of the layer with budget `tag`, for what is said when it is refused.
+std::string name_of(const Asked& a, std::uint64_t tag) {
+    const auto sh = std::find_if(a.shaders.begin(), a.shaders.end(), [&](const Shader& one) { return one.budget == tag; });
+    return sh != a.shaders.end() ? sh->name : std::string("(an earlier one)");
+}
+// One frame's time on the GPU of the layer with budget `tag` (with its share of the body pass's), drawn on our list
+// (record_shader) or inside a game's (draw_inside), against its budget: over world_budget_ms on average over
 // world_budget_frames frames, or world_long_frames frames over world_frame_most_ms in one stretch, and it is refused (the
-// other layers go on). The sums are the program's: one turned off and on again is still averaged. Under asked()'s lock.
-void count_gpu_time(Asked& a, std::uint64_t id, std::uint64_t key, double ms) {
-    const auto found = a.programs.find(key);
-    if (found == a.programs.end()) return;
-    Program& program = *found->second;
-    const auto sh = std::find_if(a.shaders.begin(), a.shaders.end(), [&](const Shader& one) { return one.id == id; });
-    const std::string name = sh != a.shaders.end() && sh->key == key ? sh->name : std::string("(an earlier one)");
-    if (ms > world_frame_most_ms) {
-        // Not at the first: one frame of it can be long for a reason that is not the shader's (the game's window left and
-        // come back to, another program on the GPU). A long frame is left out of the average, and counted.
-        if (++program.budget_long >= world_long_frames)
-            refuse_heavy(program, name, std::format("{} frames of it in {} took over {:.0f} ms on the GPU (the last {:.1f})", world_long_frames,
-                                              world_budget_frames, world_frame_most_ms, ms));
-        return;
-    }
-    program.budget_ms += ms;
-    if (++program.budget_frames >= world_budget_frames) {
-        const double average = program.budget_ms / program.budget_frames;
-        program.budget_ms = 0, program.budget_frames = 0, program.budget_long = 0;
-        for (auto& one : a.shaders)
-            if (one.key == key) one.cost_ms = average;
-        if (average > world_budget_ms)
-            refuse_heavy(program, name, std::format("it took {:.2f} ms a frame on the GPU (at most {:.1f})", average, world_budget_ms));
-    }
+// other layers go on, those with the same program too). The sums are the layer's for the run: one turned off and on again
+// is still averaged. Under asked()'s lock.
+void count_gpu_time(Asked& a, std::uint64_t tag, double ms) {
+    auto* budget = a.budgets.find(tag);
+    if (!budget) return;
+    const auto verdict = budget->add(ms, world_budget_frames, world_budget_ms, world_frame_most_ms, world_long_frames);
+    if (verdict.too_long)
+        refuse_heavy(*budget, name_of(a, tag), std::format("{} frames of it in {} took over {:.0f} ms on the GPU (the last {:.1f})",
+                                                           world_long_frames, world_budget_frames, world_frame_most_ms, ms));
+    if (!verdict.average) return;
+    for (auto& one : a.shaders)
+        if (one.budget == tag) one.cost_ms = verdict.average;
+    if (verdict.over)
+        refuse_heavy(*budget, name_of(a, tag), std::format("it took {:.2f} ms a frame on the GPU (at most {:.1f})", *verdict.average, world_budget_ms));
 }
 // A list's layers' times, read back once it has run (its timestamps from `first`), each against its budget with its share
 // of the body pass's last time (the layers that asked for the body share it). Under asked()'s lock.
@@ -539,7 +543,7 @@ void count_layers(Shared& s, Asked& a, const LayerTimes& times, std::size_t firs
     for (std::size_t i = 0; i < times.count; ++i) bodies += times.layer[i].body ? 1 : 0;
     double total = 0;
     bool long_frame = false;
-    std::vector<std::pair<std::uint64_t, double>> frame; // (program, ms) of each layer, for the budget together
+    std::vector<std::pair<std::uint64_t, double>> frame; // (layer, ms) of each layer, for the budget together
     for (std::size_t i = 0; i < times.count; ++i) {
         const auto start = s.timer_cpu[first + i * 2], end = s.timer_cpu[first + i * 2 + 1];
         if (end <= start) continue;
@@ -548,17 +552,16 @@ void count_layers(Shared& s, Asked& a, const LayerTimes& times, std::size_t firs
                           (one.body && bodies ? s.body_ms / static_cast<double>(bodies) : 0.0);
         total += ms;
         long_frame = long_frame || ms > world_frame_most_ms;
-        frame.emplace_back(one.key, ms);
-        count_gpu_time(a, one.id, one.key, ms);
+        frame.emplace_back(one.budget, ms);
+        count_gpu_time(a, one.budget, ms);
     }
     if (total > 0) s.gpu_ms_total += total, s.gpu_ms_most = std::max(s.gpu_ms_most, total), ++s.gpu_samples;
     // All of them together (a long frame is left out, as each layer's own budget leaves it out).
     if (frame.empty() || long_frame) return;
     if (const auto over = a.together.add(frame, world_budget_frames, world_together_ms)) {
-        const auto program = a.programs.find(over->program);
-        if (program == a.programs.end()) return;
-        const auto sh = std::find_if(a.shaders.begin(), a.shaders.end(), [&](const Shader& one) { return one.key == over->program; });
-        refuse_heavy(*program->second, sh != a.shaders.end() ? sh->name : std::string("(an earlier one)"),
+        auto* budget = a.budgets.find(over->layer);
+        if (!budget) return;
+        refuse_heavy(*budget, name_of(a, over->layer),
                std::format("the world shaders on together took {:.2f} ms a frame on the GPU (at most {:.0f}), and this one the most of it ({:.2f})",
                            over->average, world_together_ms, over->share));
     }
@@ -575,10 +578,9 @@ Drawn ready_layers(Shared& s, Asked& a) {
     Drawn drawn;
     for (auto& sh : a.shaders) {
         if (drawn.count == most_layers) break;
-        if (screen_shader::detail::listed(a.player_off, sh.owner)) continue;
-        const auto found = a.programs.find(sh.key);
-        if (found == a.programs.end() || found->second->state != Program::State::ready) continue;
-        auto* const pipeline = plugin_pipeline(s, sh.key, *found->second, sh.name, s.colour_format);
+        auto* const program = drawable(a, sh);
+        if (!program) continue;
+        auto* const pipeline = plugin_pipeline(s, sh.key, *program, sh.name, s.colour_format);
         if (!pipeline) continue;
         drawn.shader[drawn.count] = &sh;
         drawn.pipeline[drawn.count] = pipeline;
@@ -589,7 +591,7 @@ Drawn ready_layers(Shared& s, Asked& a) {
 // What a list drew, for its timestamps.
 LayerTimes times_of(const Drawn& drawn) {
     LayerTimes times;
-    for (std::size_t i = 0; i < drawn.count; ++i) times.layer[i] = {drawn.shader[i]->id, drawn.shader[i]->key, drawn.shader[i]->body};
+    for (std::size_t i = 0; i < drawn.count; ++i) times.layer[i] = {drawn.shader[i]->budget, drawn.shader[i]->body};
     times.count = drawn.count;
     return times;
 }
@@ -1405,10 +1407,9 @@ void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT6
         std::lock_guard lock(a.mutex);
         bool alive = false;
         for (const auto& sh : a.shaders) {
-            const auto found = a.programs.find(sh.key);
-            if (!sh.body || screen_shader::detail::listed(a.player_off, sh.owner) || found == a.programs.end() || found->second->state == Program::State::refused) continue;
+            if (!sh.body || screen_shader::detail::listed(a.player_off, sh.owner) || refused(a, sh)) continue;
             alive = true;
-            ready = ready || found->second->state == Program::State::ready;
+            ready = ready || a.programs.find(sh.key)->second->state == Program::State::ready;
         }
         if (body_wanted.load() && !alive && body_wanted.exchange(false)) xray::prepare("world shader", false);
     }
@@ -2802,7 +2803,7 @@ std::string set(std::string_view owner, std::string_view name, std::shared_ptr<c
             std::lock_guard lock(a.mutex);
             Shader* sh = shader_of(a, owner);
             // (A refused layer takes no place and no room: it is never drawn again this run.)
-            const auto gone = [&](const Shader& one) { return refused(a, one); };
+            const auto gone = [&](const Shader& one) { return refused(a, one); }; // (its program, or the layer for its time)
             const auto taking = static_cast<std::size_t>(std::count_if(a.shaders.begin(), a.shaders.end(), [&](const Shader& one) { return !gone(one); }));
             if ((!sh || gone(*sh)) && taking >= most_layers) // (one of its own refused takes a place again with another file)
                 return std::format("{} other plugins' world shaders are on (at most {} at once)", taking, most_layers);
@@ -2823,6 +2824,8 @@ std::string set(std::string_view owner, std::string_view name, std::shared_ptr<c
                 }
             }
             if (program->state == Program::State::refused) return program->why;
+            const auto& budget = a.budgets.of(owner, key);
+            if (budget.refused) return budget.why;
             if (!sh) {
                 // A new layer, with no data yet, after those turned on before it in its layer.
                 sh = &a.shaders.emplace_back();
@@ -2831,11 +2834,12 @@ std::string set(std::string_view owner, std::string_view name, std::shared_ptr<c
                 sh->arrival = sh->id;
                 sh->data_version = ++a.counter;
             }
-            if (sh->key != key) sh->cost_ms.reset();
+            if (sh->budget != budget.tag) sh->cost_ms.reset();
             sh->data_most = data_most;
             if (sh->data.size() > data_most) sh->data.resize(data_most), sh->data_version = ++a.counter; // (cut to a smaller room)
             sh->name = std::string(name);
             sh->key = key;
+            sh->budget = budget.tag;
             sh->layer = layer;
             sh->heights = heights;
             sh->body = body;
@@ -2863,14 +2867,12 @@ std::vector<Layer> layers() noexcept {
         auto& a = asked();
         std::lock_guard lock(a.mutex);
         for (const auto& sh : a.shaders) {
-            const auto program = a.programs.find(sh.key);
-            const auto state = program == a.programs.end() ? Program::State::refused : program->second->state;
+            const std::string* why = refused_why(a, sh);
             out.push_back({sh.owner, sh.name, sh.layer, sh.cost_ms,
-                           state == Program::State::ready     ? Layer::State::ready
-                           : state == Program::State::refused ? Layer::State::refused
-                                                              : Layer::State::compiling,
-                           screen_shader::detail::listed(a.player_off, sh.owner),
-                           program != a.programs.end() && state == Program::State::refused ? program->second->why : std::string()});
+                           why ? Layer::State::refused
+                           : a.programs.find(sh.key)->second->state == Program::State::ready ? Layer::State::ready
+                                                                                             : Layer::State::compiling,
+                           screen_shader::detail::listed(a.player_off, sh.owner), why ? *why : std::string()});
         }
     } catch (...) {}
     return out;
@@ -2888,13 +2890,11 @@ void allow_heavy() noexcept {
     try {
         auto& a = asked();
         std::lock_guard lock(a.mutex);
-        for (auto& [key, program] : a.programs) {
-            if (!program->heavy || program->state != Program::State::refused) continue;
-            program->state = Program::State::ready;
-            program->why.clear();
-            program->heavy = false;
-            program->budget_ms = 0, program->budget_frames = 0, program->budget_long = 0;
-        }
+        a.budgets.each([](screen_shader::detail::Budget& budget) {
+            budget.refused = false;
+            budget.why.clear();
+            budget.restart();
+        });
         a.together = {};
         settle(a); // (their body asked for again)
         logging::write(logging::Level::info, logging::Channel::graphics, "World shaders: none is stopped for its time on the GPU now (the player's choice).");
