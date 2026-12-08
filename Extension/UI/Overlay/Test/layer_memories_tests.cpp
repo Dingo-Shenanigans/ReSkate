@@ -4,8 +4,9 @@
 #include <vector>
 
 // Each world shader layer's memory (layer_memories.h): a draw inside the game's list thrown away with its recording leaves
-// its memories' history untrusted, so their next draw starts afresh (cleared: all 0, read as no history); a layer turned
-// off, or the last one with the shader resting, has its textures let go of.
+// its memories' history untrusted, so their next draw starts afresh (cleared: all 0, read as no history); a layer is not
+// drawn again while a draw of it waits to be submitted; a layer turned off, or the last one with the shader resting, has
+// its textures let go of.
 namespace {
 using Memories = dingosdk::world_shader::detail::LayerMemories<int, 4, 4>; // (a texture by a number here)
 int failures = 0;
@@ -56,20 +57,26 @@ int main() {
         expect(!m.fresh && m.read() == 1, "a submitted draw's history is kept");
     }
     {
-        // Drawn again while its draw inside a game's list is not yet submitted: that history is not to be trusted either.
+        // Two draws of one layer, A then B, with B's batch submitted before A's: A wrote 101, and the next draw read 0 from
+        // B's clear as history (the review). B is not drawn while A waits, so they cannot reach the GPU out of order.
         Memories memories;
         auto& m = made(memories, 5, 1, 2);
-        draw(m);
-        memories.recorded(2, {0, 5, 0, 0});
-        memories.before_draw(5);
-        expect(m.fresh, "the next draw starts afresh");
+        draw(m);                             // A, inside a game's list, writes texture 1
+        memories.recorded(0, {5, 0, 0, 0});
+        expect(memories.waiting(5), "A waits to be submitted");
+        // (B would be drawn here: world_shader.cpp's ready_layers leaves the layer out while it waits.)
+        memories.submitted(0);               // A's batch goes
+        expect(!memories.waiting(5), "submitted, A waits no more: B can be drawn");
+        expect(!m.fresh && m.read() == 1, "and B reads what A wrote");
+        draw(m);                             // B writes texture 2
+        memories.recorded(1, {5, 0, 0, 0});
+        memories.thrown(1);                  // and is thrown away
+        expect(!memories.waiting(5) && m.fresh, "thrown away, B waits no more, and the memory starts afresh");
         auto& other = made(memories, 6, 3, 4);
         draw(other);
-        memories.before_draw(6);
-        expect(!other.fresh, "a memory with no draw waiting is not touched");
+        expect(!memories.waiting(6) && !memories.waiting(0), "a layer with no draw waiting, and no layer, never wait");
         memories.thrown(3); // (a slot with nothing in it)
-        memories.before_draw(99); // (and a layer with no memory)
-        expect(!other.fresh, "nor by a slot or a layer that has nothing of it");
+        expect(!other.fresh, "nor is it touched by a slot that has nothing of it");
     }
     {
         // The only layer with a memory turned off: its two textures are let go of (to the GPU's retiring list).

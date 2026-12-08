@@ -12,7 +12,9 @@
 // that recording away (reset the list without submitting it): then the texture now read next was never written by it, and a
 // new memory's clear went with it. Each slot of those draws keeps which layers' memories it swapped, until its batch is
 // submitted; one thrown away makes those memories new again (cleared before their next draw: nothing kept, all 0, which a
-// shader reads as no history), as does a draw of a memory whose last draw inside a game's list is not yet submitted.
+// shader reads as no history). And a layer whose memory has such a draw waiting is not drawn again until it is submitted or
+// thrown away (waiting): the two could reach the GPU in either order, and with the second's clear run first, the first's
+// write landed after it and was read as history (the review, 2026-12-08).
 //
 // `Texture` is the texture's handle (ComPtr in world_shader.cpp), `Layers` the layers at most, `Slots` the draws inside the
 // game's lists at most (inside_slots.h).
@@ -48,14 +50,13 @@ template <class Texture, std::size_t Layers, std::size_t Slots> struct LayerMemo
             if (const auto found = id ? by_layer.find(id) : by_layer.end(); found != by_layer.end()) found->second.fresh = true;
         in_slot[slot] = {};
     }
-    // Before a draw of layer `id`'s memory: one whose last draw inside a game's list is not yet submitted cannot trust what
-    // it would read (that draw may yet be thrown away, or run after this one), so it starts afresh.
-    void before_draw(std::uint64_t id) {
-        const auto found = by_layer.find(id);
-        if (found == by_layer.end()) return;
+    // Whether layer `id`'s memory has a draw inside a game's list not yet submitted: then it is not drawn again until it is.
+    bool waiting(std::uint64_t id) const {
+        if (id == 0) return false;
         for (const auto& ids : in_slot)
             for (const auto one : ids)
-                if (one == id) found->second.fresh = true;
+                if (one == id) return true;
+        return false;
     }
     // Only the memories `keep(id)` says, the others' textures given to `retire` (to be let go once the GPU is done with them).
     template <class Keep, class Retire> void keep_only(Keep&& keep, Retire&& retire) {

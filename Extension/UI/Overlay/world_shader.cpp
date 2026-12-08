@@ -313,6 +313,10 @@ struct Notes {
     bool scene_stencil_known{};
     D3D12_RESOURCE_STATES scene_stencil_state{}; // the scene's own depth's stencil plane's (Shared::scene_depth)
     bool scene_unsafe{};   // a split barrier on it: its stencil not copied this frame
+    // The scene's depth finished (its stencil made readable) on this list; and an aliasing barrier that can reach it (naming
+    // it, or naming no resource) after that on this list, or anywhere on it (for a finish on an earlier list of the batch):
+    // its memory may be something else's by the time its stencil is copied, after the batch.
+    bool scene_finished_here{}, scene_aliased_after{}, scene_aliasing{};
     bool unsafe{};         // a split or aliasing barrier on the colour or depth: no shader this frame
     std::uint64_t last_written{}; // the kind (format, flags, compute or drawn) of the last full-size float picture written on it
     // The frame's last list: the screen goes from PRESENT to a render target on it, and the float
@@ -645,7 +649,9 @@ Drawn ready_layers(Shared& s, Asked& a, UINT64 width, UINT height) {
         // Its memory, where it asks for one: its pipeline has the second target then (as many targets as are bound). One that
         // cannot be made leaves the layer out until it can: its shader writes SV_Target1, and its pipeline without the second
         // target would be refused by the driver, the layer with it for the run.
-        if (sh.memory) s.memories.before_draw(sh.id);
+        // Its memory's last draw inside a game's list still waiting to be submitted: not drawn again until it is (or is
+        // thrown away), so the two never reach the GPU out of order (layer_memories.h).
+        if (sh.memory && s.memories.waiting(sh.id)) continue;
         auto* const memory = sh.memory ? prepare_memory(s, sh.id, width, height) : nullptr;
         if (sh.memory && !memory) continue;
         auto* const pipeline = plugin_pipeline(s, sh.key, *program, sh.name, s.colour_format, memory != nullptr);
@@ -868,7 +874,7 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
                 }
             }
         }
-        bool depth_finished = false, scene_finished = false;
+        bool depth_finished = false, scene_finished = false, scene_aliased = false;
         std::uint64_t depth_frame = 0; // the frame of the view the depth was drawn with (the last list's to move it)
         for (UINT i = 0; i < count; ++i) {
             const auto found = s.notes.find(static_cast<ID3D12GraphicsCommandList*>(lists[i]));
@@ -884,6 +890,9 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
                 s.stencil_state_known = true;
                 s.stencil_state = n.stencil_state;
             }
+            // The scene's depth's memory reused after it was finished in this batch: finished on an earlier list and any
+            // aliasing that can reach it on this one, or both on this one in that order.
+            if ((scene_finished && n.scene_aliasing) || n.scene_aliased_after) scene_aliased = true;
             if (n.scene_stencil_known) {
                 s.scene_stencil_known = true;
                 s.scene_stencil_state = n.scene_stencil_state;
@@ -925,8 +934,12 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             s.notes.erase(found);
         }
         forward();
-        // The scene's own stencil first, as soon as the batch that finished it has gone (snapshot_scene_stencil).
-        if (scene_finished) {
+        // The scene's own stencil first, as soon as the batch that finished it has gone (snapshot_scene_stencil); not from one
+        // that reused its memory after it was finished (the last copy stands).
+        if (scene_finished && scene_aliased) {
+            std::lock_guard again(s.mutex);
+            ++s.outcomes["the scene's stencil not copied: its memory reused after it was finished"];
+        } else if (scene_finished) {
             std::lock_guard again(s.mutex);
             if (s.queue == queue && active.load(std::memory_order_relaxed)) {
                 if (!s.said_scene_batch && s.scene_depth) {
@@ -3824,6 +3837,18 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
                 std::lock_guard lock(s.mutex);
                 s.notes[list].unsafe = true;
             }
+            // The scene's own depth's memory reused (or any placed resource's, with none named): its stencil is copied after
+            // the batch (snapshot_scene_stencil), so not from a batch where this comes after it was finished (the review,
+            // 2026-12-08). Before it was finished in the batch it is no reason (a placed resource is made active so).
+            auto* const scene = scene_depth_now.load(std::memory_order_relaxed);
+            if (scene && (b.Aliasing.pResourceBefore == scene || b.Aliasing.pResourceAfter == scene || !b.Aliasing.pResourceBefore ||
+                          !b.Aliasing.pResourceAfter)) {
+                auto& s = shared();
+                std::lock_guard lock(s.mutex);
+                auto& n = s.notes[list];
+                n.scene_aliasing = true;
+                if (n.scene_finished_here) n.scene_aliased_after = true;
+            }
             return;
         }
         if (b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !b.Transition.pResource) return;
@@ -3986,6 +4011,9 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
                 if (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || b.Transition.Subresource == 1) {
                     n.scene_stencil_known = true;
                     n.scene_stencil_state = b.Transition.StateAfter;
+                    if ((b.Transition.StateAfter & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) &&
+                        !(b.Transition.StateAfter & (D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_UNORDERED_ACCESS)))
+                        n.scene_finished_here = true;
                 }
                 return;
             }
