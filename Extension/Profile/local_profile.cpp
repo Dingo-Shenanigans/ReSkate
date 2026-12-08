@@ -1,4 +1,5 @@
 #include "embedded_profile_defaults.h"
+#include "Engine/Core/Platform/splitscreen_paths.h"
 #include "Engine/Core/Platform/user_data_paths.h"
 #include "profile_internal.h"
 #include "database_codec.h"
@@ -241,15 +242,8 @@ static Snapshot decode_document(Json root) {
 Snapshot decode(std::string_view text) { return decode_document(parse_json(text)); }
 
 std::filesystem::path default_path() {
-    const auto* cmd = GetCommandLineW();
-    if (cmd && wcsstr(cmd, L"-splitscreen-guest") != nullptr) {
-        int slot = 1;
-        const auto* slot_arg = wcsstr(cmd, L"-slot ");
-        if (slot_arg) {
-            slot = _wtoi(slot_arg + 6);
-            if (slot <= 0) slot = 1;
-        }
-        auto dir = user_data::root() / L"Splitscreen" / (L"GuestProfile_" + std::to_wstring(slot));
+    if (const auto slot = splitscreen_paths::current_guest_slot()) {
+        auto dir = splitscreen_paths::guest_profile_root(user_data::root(), *slot);
         std::filesystem::create_directories(dir);
         return dir / L"reskate.sqlite3";
     }

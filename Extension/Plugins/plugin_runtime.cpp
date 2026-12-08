@@ -14,6 +14,7 @@
 #include "Engine/Vfs/thunderstore_package.h"
 #include "Engine/Vfs/initfs.h"
 #include "Engine/Core/Log/logging.h"
+#include "Engine/Core/Platform/splitscreen_paths.h"
 #include "Engine/Core/Platform/user_data_paths.h"
 #include "Engine/Game/Multiplayer/session_tools.h"
 #include "Extension/Multiplayer/Session/session.h"
@@ -560,15 +561,8 @@ std::filesystem::path local_storage() {
         try { return user_data::known_folder_root(); } catch (...) { return {}; }
     }();
     if (root.empty()) return {};
-    const auto* cmd = GetCommandLineW();
-    if (cmd && wcsstr(cmd, L"-splitscreen-guest") != nullptr) {
-        int slot = 1;
-        const auto* slot_arg = wcsstr(cmd, L"-slot ");
-        if (slot_arg) {
-            slot = _wtoi(slot_arg + 6);
-            if (slot <= 0) slot = 1;
-        }
-        return root / L"Splitscreen" / (L"GuestProfile_" + std::to_wstring(slot)) / L"Plugins";
+    if (const auto slot = splitscreen_paths::current_guest_slot()) {
+        return splitscreen_paths::guest_profile_root(root, *slot) / L"Plugins";
     }
     return root / L"Plugins";
 }

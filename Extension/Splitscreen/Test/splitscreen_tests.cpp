@@ -4,6 +4,7 @@
 #include "Extension/Splitscreen/splitscreen_perf_model.h"
 #include "Extension/Splitscreen/splitscreen_scaling_model.h"
 #include "Engine/Core/Log/types.h"
+#include "Engine/Core/Platform/splitscreen_paths.h"
 #include "Launcher/game_settings.h"
 #include <Windows.h>
 #include <cmath>
@@ -3122,6 +3123,22 @@ static void test_bug003_singleplayer_profile_redirect_bypass() {
         "Resolution Scale Enable;resolution_scaling_on|Motion Blur;motion_blur_off");
 }
 
+static void test_splitscreen_paths_helpers() {
+    using namespace dingosdk::splitscreen_paths;
+    CHECK(!parse_guest_slot(L"\"Skate.exe\" -online").has_value());
+    CHECK(parse_guest_slot(L"\"Skate.exe\" -splitscreen-guest") == 1);
+    CHECK(parse_guest_slot(L"\"Skate.exe\" -splitscreen-guest -slot 2") == 2);
+    CHECK(parse_guest_slot(L"\"Skate.exe\" -splitscreen-guest -slot 3") == 3);
+    CHECK(parse_guest_slot(L"\"Skate.exe\" -splitscreen-guest -slot 0") == 1);
+    CHECK(parse_guest_slot(L"\"Skate.exe\" -splitscreen-guest -slot 99") == 3);
+
+    const std::filesystem::path base = L"C:\\Users\\Test\\AppData\\Local\\ReSkate";
+    CHECK(guest_profile_root(base, 2) == base / L"Splitscreen" / L"GuestProfile_2");
+    CHECK(guest_game_root(base, 2) == base / L"Splitscreen" / L"GuestProfile_2" / L"Game");
+    CHECK(guest_profile_root(base, 0) == base / L"Splitscreen" / L"GuestProfile_1");
+    CHECK(guest_game_root(base, 9) == base / L"Splitscreen" / L"GuestProfile_3" / L"Game");
+}
+
 int main() {
     test_horizontal_split();
     test_horizontal_split_preserve_16_9();
@@ -3178,6 +3195,7 @@ int main() {
     test_slice_8_3_multimonitor_scaling_and_viewport_tiers();
     test_bug002_concurrent_start_to_join();
     test_bug003_singleplayer_profile_redirect_bypass();
+    test_splitscreen_paths_helpers();
     std::cout << "All splitscreen unit tests passed!\n";
     return 0;
 }

@@ -800,7 +800,7 @@ void code_card(Ui &ui, ImVec2 a, ImVec2 z) {
                  ss_locked ? "DISABLED IN SPLITSCREEN" : mp.lobby_joining ? "JOINING..." : idle ? "JOIN" : "LEAVE YOUR SESSION FIRST",
                  true, true, idle && !h.code.empty());
     if (ss_locked && ui.input && inside(ui.mouse, join_btn_a, join_btn_b)) {
-        ImGui::SetTooltip("%s", dingosdk::splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data());
+        menu::hint_tooltip(dingosdk::splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data());
     }
     if (go && idle && !h.code.empty() && send(h, "join", h.code, h.code_password)) h.joining_name.clear(), asked_join(h), say(h, "Joining..."), wipe(h.code_password);
     if (action(ui, hash("code-back"), ImVec2(split + 8 * u, y), ImVec2(edge, y + tall), "BACK TO THE LIST", false, true)) h.code_mode = false, h.focus_next = hash("hero-code");
@@ -1044,7 +1044,7 @@ void browser_page(Ui &ui, ImVec2 a, ImVec2 z) {
             const ImVec2 join_a(x, y0), join_b(x + join_width, y1);
             if (action(ui, join_id, join_a, join_b, does, true, false, row_joinable, &list.box)) join(h, row);
             if (ss_locked && ui.input && inside(ui.mouse, join_a, join_b) && inside(ui.mouse, list.box.a, list.box.b)) {
-                ImGui::SetTooltip("%s", dingosdk::splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data());
+                menu::hint_tooltip(dingosdk::splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data());
             }
             x += join_width + 16 * u;
             if (lobby.dedicated) {
@@ -1308,7 +1308,7 @@ void friends_page(Ui &ui, ImVec2 a, ImVec2 z) {
                 label(draw, ui.bold, size, ImVec2(join_a.x + std::max(16 * u, (join_b.x - join_a.x - w) * .5f), join_a.y + (buttons - size) * .5f), join_b.x - 16 * u,
                       can_join_friend ? (focused ? theme::paper : focus_ink) : focused ? focus_ink : chip_ink, does);
                 if (ss_locked && over_join) {
-                    ImGui::SetTooltip("%s", dingosdk::splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data());
+                    menu::hint_tooltip(dingosdk::splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data());
                 }
             }
             // VIEW PROFILE: a lighter tile under the pointer.
@@ -1497,7 +1497,7 @@ void host_page(Ui &ui, ImVec2 a, ImVec2 z) {
             wipe(h.host_password);
     }
     if (ss_locked && ui.input && inside(ui.mouse, host_btn_a, host_btn_b)) {
-        ImGui::SetTooltip("%s", dingosdk::splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data());
+        menu::hint_tooltip(dingosdk::splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data());
     }
     if (ss_locked || !h.notice.empty() || !mp.status.empty())
         label(draw, ui.body, 28 * u, ImVec2(a.x, z.y + 20 * u), a.x + left_w, ss_locked ? skate_theme::warning : theme::muted,

@@ -7,6 +7,7 @@
 #include "Engine/Core/Platform/launcher_support.h"
 #include "Engine/Core/Platform/memory.h"
 #include "Engine/Core/Platform/path_text.h"
+#include "Engine/Core/Platform/splitscreen_paths.h"
 #include "Engine/Core/Platform/user_data_paths.h"
 #include "Engine/Game/Multiplayer/session_tools.h"
 #include "Engine/Game/World/world_layers.h"
@@ -375,7 +376,7 @@ void prepare_guest_data_container(std::uint32_t slot, bool want_hdr, std::string
         log_verbose("[Splitscreen] [GuestPrep] prepare_guest_data_container: slot={}, want_hdr={}, preset='{}', options_len={}",
             slot, want_hdr ? "true" : "false", preset, options_str.size());
         const auto reskate_root = user_data::root();
-        const auto root = reskate_root / L"Splitscreen" / (L"GuestProfile_" + std::to_wstring(slot)) / L"Game";
+        const auto root = splitscreen_paths::guest_game_root(reskate_root, static_cast<int>(slot));
         std::error_code ec;
         std::filesystem::create_directories(root / L"Skate" / L"cache", ec);
         std::filesystem::create_directories(root / L"Skate" / L"CrashDumps", ec);

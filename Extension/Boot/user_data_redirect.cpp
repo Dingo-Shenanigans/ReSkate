@@ -2,6 +2,7 @@
 
 #include "Engine/Core/Hooks/hooks.h"
 #include "Engine/Core/Log/logging.h"
+#include "Engine/Core/Platform/splitscreen_paths.h"
 #include "Engine/Core/Platform/user_data_paths.h"
 #include "Extension/Splitscreen/splitscreen_service.h"
 #include "Extension/Splitscreen/splitscreen_model.h"
@@ -76,17 +77,12 @@ struct ScopedRedirectGuard {
     ~ScopedRedirectGuard() noexcept { t_in_redirect_hook = false; }
 };
 
-static bool is_guest_process() noexcept {
-    const auto* cmd = GetCommandLineW();
-    return cmd && wcsstr(cmd, L"-splitscreen-guest") != nullptr;
-}
-
 static std::wstring redirect_if_splitscreen(LPCWSTR path) {
     if (!path) return {};
     return splitscreen::redirect_splitscreen_profile_path(
         std::wstring_view(path),
         g_splitscreen_profile_redirect.load(std::memory_order_relaxed),
-        is_guest_process(),
+        splitscreen_paths::is_guest_process(),
         t_redirect_bypass_depth > 0);
 }
 
@@ -190,15 +186,8 @@ BOOL WINAPI hooked_create_directory_w(LPCWSTR lpPathName, LPSECURITY_ATTRIBUTES 
 // reports), and without path::string(), which throws on characters outside the ANSI code page.
 std::string shown_target() {
     const std::string base = user_data::development_requested() ? R"(%RESKATE_DATA_ROOT%)" : R"(%LOCALAPPDATA%\ReSkate)";
-    const auto* cmd = GetCommandLineW();
-    if (cmd && wcsstr(cmd, L"-splitscreen-guest") != nullptr) {
-        int slot = 1;
-        const auto* slot_arg = wcsstr(cmd, L"-slot ");
-        if (slot_arg) {
-            slot = _wtoi(slot_arg + 6);
-            if (slot <= 0) slot = 1;
-        }
-        return base + "\\Splitscreen\\GuestProfile_" + std::to_string(slot) + "\\Game";
+    if (const auto slot = splitscreen_paths::current_guest_slot()) {
+        return base + "\\Splitscreen\\GuestProfile_" + std::to_string(*slot) + "\\Game";
     }
     return base + R"(\Game)";
 }
@@ -288,15 +277,8 @@ void hook(HMODULE module, const char* name, void* replacement, std::atomic<Fn>& 
 
 fs::path redirected_local_app_data() {
     static const auto path = [] {
-        const auto* cmd = GetCommandLineW();
-        if (cmd && wcsstr(cmd, L"-splitscreen-guest") != nullptr) {
-            int slot = 1;
-            const auto* slot_arg = wcsstr(cmd, L"-slot ");
-            if (slot_arg) {
-                slot = _wtoi(slot_arg + 6);
-                if (slot <= 0) slot = 1;
-            }
-            auto root = user_data::root() / L"Splitscreen" / (L"GuestProfile_" + std::to_wstring(slot)) / L"Game";
+        if (const auto slot = splitscreen_paths::current_guest_slot()) {
+            auto root = splitscreen_paths::guest_game_root(user_data::root(), *slot);
             std::error_code ec;
             fs::create_directories(root / L"Skate" / L"cache", ec);
             fs::create_directories(root / L"Skate" / L"CrashDumps", ec);
@@ -333,6 +315,7 @@ fs::path redirected_local_app_data() {
             }
 
             // Synchronize settings (HDR and graphics preset) in guest save containers
+            const auto* cmd = GetCommandLineW();
             const bool want_hdr = (cmd && wcsstr(cmd, L"-splitscreen-hdr 1") != nullptr);
             const wchar_t* preset_arg = cmd ? wcsstr(cmd, L"-splitscreen-preset ") : nullptr;
             std::string preset = "Low";
@@ -345,7 +328,7 @@ fs::path redirected_local_app_data() {
                 }
                 preset = buf;
             }
-            splitscreen::prepare_guest_data_container(static_cast<std::uint32_t>(slot), want_hdr, preset);
+            splitscreen::prepare_guest_data_container(static_cast<std::uint32_t>(*slot), want_hdr, preset);
 
             return root;
         }

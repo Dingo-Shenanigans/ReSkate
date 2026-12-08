@@ -9,6 +9,7 @@
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/memory.h"
 #include "Engine/Core/Platform/path_text.h"
+#include "Engine/Core/Platform/splitscreen_paths.h"
 #include "Engine/Core/Platform/user_data_paths.h"
 #include "Extension/Settings/named_settings.h"
 #include "Extension/Scripting/lua_startup.h"
@@ -16,7 +17,6 @@
 
 #include <cstdlib>
 #include "Extension/UI/Overlay/input_capture.h"
-#include "Extension/Multiplayer/Hud/game_ui_state.h"
 #include "Engine/Game/Multiplayer/session_tools.h"
 #include "Extension/Multiplayer/Session/session.h"
 #include "Extension/World/loading_screen.h"
@@ -716,7 +716,7 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
                                     for (std::uint32_t s = 1; s <= 3; ++s) {
                                         if (c.guests[s - 1].process || c.guests[s - 1].is_spawning.load(std::memory_order_relaxed)) {
                                             for (const auto& candidate : {L"skate.\u2122", L"skate.T"}) {
-                                                const auto guest_account_dir = reskate_root / L"Splitscreen" / (L"GuestProfile_" + std::to_wstring(s)) / L"Game" / L"Skate" / L"data" / L"2" / candidate;
+                                                const auto guest_account_dir = splitscreen_paths::guest_game_root(reskate_root, static_cast<int>(s)) / L"Skate" / L"data" / L"2" / candidate;
                                                 copy_container_directory(ss_path, guest_account_dir);
                                             }
                                         }

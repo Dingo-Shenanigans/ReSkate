@@ -136,7 +136,7 @@ void host_page(SkateMenu &menu, const Model &model, const CallbacksV3 &) {
                                                  !ss_locked && editable && mp.local_ready);
         ImGui::EndDisabled();
         if (ss_locked && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-            ImGui::SetTooltip("%s", splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data());
+            hint_tooltip(splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data());
         }
         if (host_clicked && !ss_locked) {
             if (locked && !menu.multiplayer_host_password[0])

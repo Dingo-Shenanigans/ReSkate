@@ -581,8 +581,9 @@ int first_xinput_slot() noexcept {
 }
 bool set_controller_rumble(int slot, float low, float high) noexcept {
     if (slot < 0 || slot >= XUSER_MAX_COUNT) return false;
-    DWORD physical = static_cast<DWORD>(slot);
-    if (!dingosdk::splitscreen::remap_pad_slot(static_cast<DWORD>(slot), physical)) return false;
+    // XInputSetState is hooked by splitscreen_focus.cpp (hooked_xinput_set_state), which handles the
+    // single logical->physical pad remap and enforces is_guest_rumble(). Remapping here as well would
+    // double-remap guest slots and fail.
     using SetState = DWORD (WINAPI*)(DWORD, XINPUT_VIBRATION*);
     static const auto set_state = []() -> SetState {
         for (const auto name : {L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll"}) {
@@ -600,16 +601,19 @@ bool set_controller_rumble(int slot, float low, float high) noexcept {
         return nullptr;
     }();
     XINPUT_VIBRATION motors{static_cast<WORD>(low * 65535.0f), static_cast<WORD>(high * 65535.0f)};
-    return set_state && set_state(physical, &motors) == ERROR_SUCCESS;
+    return set_state && set_state(static_cast<DWORD>(slot), &motors) == ERROR_SUCCESS;
 }
 Gamepad read_gamepad(int controller) {
     detail::OverlayInputAccess access;
     auto sample = controller < 0 ? read_controller_sample() : ControllerSample{};
     if (controller >= 0 && controller < 4) {
-        XINPUT_STATE raw{};
-        const auto get = xinput_get_state();
-        if (get && get(static_cast<DWORD>(controller), &raw) == ERROR_SUCCESS) {
-            sample.pad = raw.Gamepad; sample.device = 1u << controller;
+        DWORD physical = static_cast<DWORD>(controller);
+        if (dingosdk::splitscreen::remap_pad_slot(static_cast<DWORD>(controller), physical)) {
+            XINPUT_STATE raw{};
+            const auto get = xinput_get_state();
+            if (get && get(physical, &raw) == ERROR_SUCCESS) {
+                sample.pad = raw.Gamepad; sample.device = 1u << controller;
+            }
         }
     } else if (controller == 4) {
         const auto ps = read_playstation_pads();
@@ -736,7 +740,7 @@ bool read_mouse_look(MouseLook& output, bool hold) noexcept {
     const long x = s.look_mouse_x.exchange(0), y = s.look_mouse_y.exchange(0);
     const long wheel_raw = s.look_wheel_raw.exchange(0), wheel_message = s.look_wheel_message.exchange(0);
     const HWND window = s.window.load();
-    if (!window || s.stop.load() || s.failed.load() || interactive_visible(s) || !game_window_foreground(window)) return false;
+    if (!window || s.stop.load() || s.failed.load() || interactive_visible(s) || dingosdk::splitscreen::is_guest() || !game_window_foreground(window)) return false;
     output.x = x;
     output.y = y;
     // Skate hands the mouse over in two ways, by the input it thinks the player uses. On a controller

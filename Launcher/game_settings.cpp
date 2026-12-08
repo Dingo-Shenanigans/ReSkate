@@ -183,7 +183,7 @@ constexpr Choice quality[]{{"low", "Low"}, {"medium", "Medium"}, {"high", "High"
 #define DINGO_QUALITY(prefix) \
     {{prefix "_low", "Low"}, {prefix "_medium", "Medium"}, {prefix "_high", "High"}, {prefix "_ultra", "Ultra"}}
 constexpr Choice frame_rate[]{{"target_30_present_tltr", "30"}, {"target_60_present_tltr", "60"},
-    {"target_120_present", "120"}};
+    {"target_120_present", "120"}, {"target_uncapped_present_tltr", "Unlimited"}};
 constexpr Choice vsync[]{{"v_sync_off", "Off"}, {"v_sync_on", "On"}, {"v_sync_1_2", "Every 2nd refresh"},
     {"v_sync_1_3", "Every 3rd refresh"}, {"v_sync_1_4", "Every 4th refresh"}};
 constexpr Choice scaling[]{{"resolution_scaling_off", "Off"}, {"resolution_scaling_on", "On"}};

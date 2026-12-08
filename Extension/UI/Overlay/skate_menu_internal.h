@@ -81,6 +81,7 @@ void field(SkateMenu& menu, const char* label, const char* tooltip = nullptr);
 void info(SkateMenu& menu, const char* label, const std::string& value);
 void note(const char* text);
 void warn(const char* text);
+void hint_tooltip(const char* text);
 // width 0 fills the rest of the row. tooltips, when given, are shown on hovering the option at the
 // same position (one per option; nullptr for none).
 bool choice(SkateMenu& menu, const char* id, int& selected, std::initializer_list<const char*> options,

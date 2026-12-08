@@ -2187,7 +2187,7 @@ public:
     bool key_down(int virtual_key) override {
         return !splitscreen::is_guest() && joystick::game_in_foreground() && !overlay::text_entry_open() && overlay::key_down(virtual_key);
     }
-    int mouse_wheel() override { return overlay::take_mouse_wheel(); }
+    int mouse_wheel() override { return splitscreen::is_guest() ? 0 : overlay::take_mouse_wheel(); }
     // One read of the overlay's mouse a call, shared out: every plugin that read it in the last two
     // seconds gets the movement, so two plugins never take it from each other.
     std::string typed_text(bool capture) override { return overlay::take_plugin_text(capture); }

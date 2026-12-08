@@ -25,6 +25,15 @@ using namespace menu;
 namespace menu {
 using namespace theme;
 
+// A control's hover hint, wrapped into a box a few hundred pixels wide (a long one ran off the screen on one line).
+void hint_tooltip(const char* text) {
+    ImGui::BeginTooltip();
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 28.0f);
+    ImGui::TextUnformatted(text);
+    ImGui::PopTextWrapPos();
+    ImGui::EndTooltip();
+}
+
 namespace {
 // Set once per frame in draw_skate_menu, then read through px() while the menu and its pages draw.
 float ui_scale = default_menu_scale;
@@ -145,14 +154,6 @@ float held_for() {
 // The item just drawn has the controller's or the keyboard's focus, shown. (After a click ImGui
 // keeps its focus on the item too, but hidden: the pointer then lights it as hovered instead.)
 bool nav_lit() { return ImGui::IsItemFocused() && ImGui::GetIO().NavVisible; }
-// A control's hover hint, wrapped into a box a few hundred pixels wide (a long one ran off the screen on one line).
-void hint_tooltip(const char* text) {
-    ImGui::BeginTooltip();
-    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 28.0f);
-    ImGui::TextUnformatted(text);
-    ImGui::PopTextWrapPos();
-    ImGui::EndTooltip();
-}
 // The tile under a row: the focus blue under the focus, a lighter grey under the pointer, rough-cut
 // like the game's tiles.
 void row_frame(ImDrawList* draw, ImVec2 at, ImVec2 end, bool lit, bool hovered, bool disabled) {
