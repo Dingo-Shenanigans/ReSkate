@@ -6,6 +6,9 @@
 // is not one curve a channel: a bright, saturated colour's other channels are lifted toward white, and in the middle
 // they are pushed down. The inverse was solved from the forward table, read as the shaders read it, by least squares in
 // sRGB: a colour past what the mapping can show is the nearest one it can. Not edited by hand.
+// Made by contrib/display_mapping/solve/make_display_table.py version 1
+// (sha256 of the script: 0e130fc2220c139a65f97e2b7cd7fcebbbdf5a63f6a2ef11aaabedae3d396255).
+// The measurements and how to make this again: contrib/display_mapping/README.md.
 #include <cstdint>
 
 namespace dingosdk::display_mapping {
