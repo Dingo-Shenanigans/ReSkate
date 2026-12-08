@@ -301,6 +301,10 @@ struct Notes {
     bool stencil_state_known{};
     D3D12_RESOURCE_STATES stencil_state{}; // and its stencil plane's (the game moves the planes apart at times)
     bool unsafe{};         // a split or aliasing barrier on the colour or depth: no shader this frame
+    // The world's depth finished (made readable) on this list; and an aliasing barrier that can reach it (naming it, or naming
+    // no resource) after that on this list, or anywhere on it (for a finish on an earlier list of the batch): its memory may
+    // be something else's by the time it is copied, after the batch (snapshot_depth).
+    bool depth_finished_here{}, depth_aliased_after{}, depth_aliasing{};
     std::uint64_t last_written{}; // the kind (format, flags, compute or drawn) of the last full-size float picture written on it
     // The frame's last list: the screen goes from PRESENT to a render target on it, and the float
     // picture of the finished scene it puts there (with the UI, from a layer of its own) is moved from
@@ -363,6 +367,7 @@ struct Shared {
     std::uint64_t candidate_frame{};
     unsigned candidate_run{};
     bool unsafe{};         // this frame's colour or depth went through a split or aliasing barrier
+    bool unnamed_aliasing{}; // this frame: an aliasing barrier naming no resource, with a picture known (counted, for the log)
     bool pending{};        // the world was drawn in a submitted batch, the shader not yet
     bool drawn{};          // the shader is drawn this frame
     std::uint64_t frame{};
@@ -796,12 +801,16 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
                 }
             }
         }
-        bool depth_finished = false;
+        bool depth_finished = false, depth_readable = false, depth_aliased = false;
         std::uint64_t depth_frame = 0; // the frame of the view the depth was drawn with (the last list's to move it)
         for (UINT i = 0; i < count; ++i) {
             const auto found = s.notes.find(static_cast<ID3D12GraphicsCommandList*>(lists[i]));
             if (found == s.notes.end()) continue;
             const auto& n = found->second;
+            // The world's depth's memory reused after it was made readable in this batch: on an earlier list and any aliasing
+            // that can reach it on this one, or both on this one in that order.
+            if ((depth_readable && n.depth_aliasing) || n.depth_aliased_after) depth_aliased = true;
+            if (n.depth_finished_here) depth_readable = true;
             if (n.depth_state_known) {
                 s.depth_state_known = true;
                 s.depth_state = n.depth_state;
@@ -843,7 +852,12 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             s.notes.erase(found);
         }
         forward();
-        if (depth_finished) {
+        // Not copied from a batch that reused its memory after it was finished: the last copy stands (as for a frame where it
+        // is not readable).
+        if (depth_finished && depth_aliased) {
+            std::lock_guard again(s.mutex);
+            ++s.outcomes["the depth not copied: its memory reused after it was finished"];
+        } else if (depth_finished) {
             std::lock_guard again(s.mutex);
             if (s.queue == queue && active.load(std::memory_order_relaxed))
                 (void)snapshot_depth(s, queue, original, depth_frame);
@@ -3302,6 +3316,7 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
             if (!s.drawn && !s.tried && s.finished_frame != s.frame) ++s.outcomes["no finished picture seen this frame"];
             if (!s.drawn && !s.tried && s.skipped_at.size() < 12) s.skipped_at.push_back(s.active_frames);
             if (s.depth_copies > 1) ++s.outcomes["the depth copied more than once"];
+            if (s.unnamed_aliasing) ++s.outcomes["an aliasing barrier naming no resource (not taken for the picture's)"];
             if (++s.outcome_frames >= 600) {
                 // Said whenever a frame of them went without the shader (a blink of it, 2026-11-16), else the first
                 // eight times at debug.
@@ -3361,7 +3376,7 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
         s.depth_copies = 0;
         ++s.active_frames;
         s.locked_seen = false;
-        s.pending = s.drawn = s.depth_elsewhere = s.unsafe = s.main_seen = false;
+        s.pending = s.drawn = s.depth_elsewhere = s.unsafe = s.main_seen = s.unnamed_aliasing = false;
         s.colour_state_known = false;
         ++s.frame;
         // Notes left from lists recorded but never submitted would otherwise grow without end.
@@ -3465,10 +3480,29 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
         auto* const colour = colour_now.load(std::memory_order_relaxed);
         // Memory aliased onto (or off) the world's colour: it is not ours to touch this frame.
         if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+            const bool unnamed = !b.Aliasing.pResourceBefore || !b.Aliasing.pResourceAfter;
             if (colour && (b.Aliasing.pResourceBefore == colour || b.Aliasing.pResourceAfter == colour)) {
                 auto& s = shared();
                 std::lock_guard lock(s.mutex);
                 s.notes[list].unsafe = true;
+            }
+            // One naming no resource can reach the colour too, but is not taken for it: if the game sends them every frame,
+            // the shader would never draw. Counted, so the log says whether it does (2026-12-08).
+            if (colour && unnamed) {
+                auto& s = shared();
+                std::lock_guard lock(s.mutex);
+                s.unnamed_aliasing = true;
+            }
+            // The world's depth's memory reused (or any placed resource's, with none named): it is copied after the batch
+            // (snapshot_depth), so not from a batch where this comes after it was finished. Before it was finished in the
+            // batch it is no reason (a placed resource is made active so).
+            auto* const depth = main_depth_now.load(std::memory_order_relaxed);
+            if (depth && (b.Aliasing.pResourceBefore == depth || b.Aliasing.pResourceAfter == depth || unnamed)) {
+                auto& s = shared();
+                std::lock_guard lock(s.mutex);
+                auto& n = s.notes[list];
+                n.depth_aliasing = true;
+                if (n.depth_finished_here) n.depth_aliased_after = true;
             }
             return;
         }
@@ -3628,6 +3662,9 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
                 n.depth_state_known = true;
                 n.depth_state = b.Transition.StateAfter;
                 n.depth_frame = xray::view_frame();
+                if ((b.Transition.StateAfter & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) &&
+                    !(b.Transition.StateAfter & (D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_UNORDERED_ACCESS)))
+                    n.depth_finished_here = true;
             }
             // The stencil plane (subresource 1: one mip, no array) where the barrier takes it.
             if (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || b.Transition.Subresource == 1) {
