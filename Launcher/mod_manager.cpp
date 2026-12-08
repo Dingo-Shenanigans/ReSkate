@@ -279,7 +279,9 @@ DWORD move_unpacked(const fs::path& from, const fs::path& to) {
 // go into "Valhalla_Industries-Street_Fighter_6_Skateboard_Deck_Collection_", and installing one
 // replaced the other without a word. So a copy for a folder at the limit whose manifest.json names
 // a different package from the one there is refused. A folder under the limit holds the whole name, and
-// a mod without a manifest naming it is replaced as before.
+// a mod without a manifest naming it is replaced as before. A copy is checked when it is installed
+// (commit), when it is put aside for the next start (install_later), and again at that start, right
+// before it goes in (apply_pending): by then the folder can hold another package.
 void refuse_other_package(const fs::path& installed, const fs::path& incoming, const std::string& name) {
     if (name.size() < mods::maximum_mod_name) return;
     const auto have = read_manifest(installed / mods::manifest_file);
@@ -975,7 +977,8 @@ void write_removals(const fs::path& mods, const std::vector<std::string>& names)
 std::string install_later(const fs::path& mods, const fs::path& source, const Progress& progress,
                           const std::atomic<bool>& cancel, const InstallOptions& options) {
     const auto name = install(pending_root(mods), source, true, progress, cancel, options);
-    // The waiting copy goes over the installed one at the next start, so it is held to the same check.
+    // The waiting copy goes over the installed one at the next start, so it is held to the same check
+    // now, and apply_pending checks it again then.
     const auto copy = pending_root(mods) / from_utf8(name);
     try {
         refuse_other_package(mods / from_utf8(name), copy, name);
@@ -1024,9 +1027,25 @@ std::vector<std::string> apply_pending(const fs::path& mods) noexcept {
             const auto aside = root / (from_utf8(name).wstring() + L".replaced");
             std::error_code error;
             fs::remove_all(aside, error);
-            if (fs::exists(target, error) && !MoveFileExW(target.c_str(), aside.c_str(), MOVEFILE_WRITE_THROUGH)) {
-                lines.push_back("The update of " + name + " waits: its folder is in use (Windows error " + std::to_string(GetLastError()) + ").");
-                continue;
+            if (fs::exists(target, error)) {
+                // install_later checked the copy against the package installed when it was put aside, but the
+                // folder can hold another package by now: the installed one moved out of Mods and one whose name
+                // is cut to the same folder installed in its place. A copy put aside by an older build was never
+                // checked. The installed package stays, and the copy is dropped rather than refused again at
+                // every start.
+                try {
+                    refuse_other_package(target, copy, name);
+                } catch (const OtherPackageInstalled& other) {
+                    fs::remove_all(copy, error);
+                    lines.push_back(error ? "The update of " + name + " is refused, and its copy could not be deleted (Windows error " +
+                                                std::to_string(error.value()) + "): " + other.what()
+                                          : "The update of " + name + " was dropped: " + other.what());
+                    continue;
+                }
+                if (!MoveFileExW(target.c_str(), aside.c_str(), MOVEFILE_WRITE_THROUGH)) {
+                    lines.push_back("The update of " + name + " waits: its folder is in use (Windows error " + std::to_string(GetLastError()) + ").");
+                    continue;
+                }
             }
             if (!MoveFileExW(copy.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) {
                 const auto code = GetLastError();

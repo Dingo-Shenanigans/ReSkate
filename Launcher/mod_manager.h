@@ -32,6 +32,8 @@ struct AlreadyInstalled : std::runtime_error {
 // Thrown when the folder a package goes into holds another package. Folder names are cut to 64
 // characters (mods::maximum_mod_name), so two Thunderstore packages whose names start alike are given
 // the same folder (thunderstore::folder_for). Nothing is replaced: the installed package stays as it was.
+// An update put aside for the next start is checked when it is put aside (install_later) and again at that
+// start (apply_pending), where it is deleted rather than thrown.
 struct OtherPackageInstalled : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
@@ -133,7 +135,8 @@ std::vector<std::string> orphaned_dependencies(const std::filesystem::path& mods
 inline constexpr char pending_folder[] = ".reskate-pending";
 // Installs `source` as install() does, into the pending folder, and returns the mod's name. A
 // removal waiting for the same mod is dropped: the update is what was asked for last. A copy that
-// would replace another package (OtherPackageInstalled) is refused and does not wait.
+// would replace another package (OtherPackageInstalled) is refused and does not wait; apply_pending
+// checks again at the start, as the folder can hold another package by then.
 std::string install_later(const std::filesystem::path& mods_root, const std::filesystem::path& source,
                           const Progress& progress, const std::atomic<bool>& cancel, const InstallOptions& options = {});
 // Marks Mods/<name> to be uninstalled at the next start, dropping an update waiting for it.
@@ -145,8 +148,10 @@ struct Pending {
 // What waits. A missing or unreadable folder is nothing; never throws.
 Pending pending(const std::filesystem::path& mods_root) noexcept;
 // Moves each waiting copy into place (the old copy deleted for good, as an update's is) and moves
-// each mod to remove to the Recycle Bin. What could not be done stays for the next try. Never
-// throws; returns what happened, a line each, for the log.
+// each mod to remove to the Recycle Bin. What could not be done stays for the next try, except a
+// copy whose folder now holds another package (OtherPackageInstalled): the installed package is left
+// as it was and the copy deleted (kept, and refused again, only if it cannot be). Never throws;
+// returns what happened, a line each, for the log.
 std::vector<std::string> apply_pending(const std::filesystem::path& mods_root) noexcept;
 
 // What the mods give the game's data, as one line: each mod that ships a layout, in load order, with

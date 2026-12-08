@@ -728,7 +728,7 @@ int main() {
         const std::string folder = "Valhalla_Industries-Street_Fighter_6_Skateboard_Deck_Collection_";
         check(folder.size() == mods::maximum_mod_name, "cut name: the test folder is at the limit");
         make_zip(sources / L"cut-vol1.zip", {{"manifest.json", R"({"name":"Street_Fighter_6_Skateboard_Deck_Collection_Vol1","version_number":"1.0.0"})"},
-            {"layout.toc", "vol1"}});
+            {"layout.toc", "vol1"}, {"vol1-only.txt", "vol1"}});
         make_zip(sources / L"cut-vol2.zip", {{"manifest.json", R"({"name":"Street_Fighter_6_Skateboard_Deck_Collection_Vol2","version_number":"1.0.0"})"},
             {"layout.toc", "vol2"}});
         make_zip(sources / L"cut-vol1-update.zip", {{"manifest.json", R"({"name":"street_fighter_6_skateboard_deck_collection_vol1","version_number":"1.0.1"})"},
@@ -764,8 +764,42 @@ int main() {
         check(launcher_mods::install_later(cut_mods, sources / L"cut-vol1.zip", {}, cancel, options) == folder &&
                   launcher_mods::pending(cut_mods).updates == std::vector<std::string>{folder},
               "cut name: the same package still waits for the next start");
-        launcher_mods::apply_pending(cut_mods);
-        check(read(cut_mods / folder / L"layout.toc") == "vol1", "cut name: and goes in then");
+        const auto applied = launcher_mods::apply_pending(cut_mods);
+        check(read(cut_mods / folder / L"layout.toc") == "vol1" && applied.size() == 1 && applied.front().starts_with("Updated " + folder) &&
+                  !fs::exists(cut_mods / launcher_mods::pending_folder),
+              "cut name: and goes in then");
+
+        // The update is checked again at the start: the folder can hold another package by then. Vol2 is
+        // installed and an update of it put aside in game; before the next start Vol2's folder is moved out
+        // of Mods and Vol1 installed, into the same cut folder.
+        {
+            const auto swap_root = root / L"cut-swap";
+            const auto swap_mods = swap_root / L"Mods";
+            make_zip(sources / L"cut-vol2-update.zip", {{"manifest.json", R"({"name":"Street_Fighter_6_Skateboard_Deck_Collection_Vol2","version_number":"1.0.1"})"},
+                {"layout.toc", "vol2 update"}});
+            check(launcher_mods::install(swap_mods, sources / L"cut-vol2.zip", true, {}, cancel, options) == folder &&
+                      launcher_mods::install_later(swap_mods, sources / L"cut-vol2-update.zip", {}, cancel, options) == folder &&
+                      launcher_mods::pending(swap_mods).updates == std::vector<std::string>{folder},
+                  "cut name, moved out: an update of the package installed waits for the next start");
+            fs::rename(swap_mods / folder, swap_root / L"Vol2 moved out");
+            check(launcher_mods::install(swap_mods, sources / L"cut-vol1.zip", true, {}, cancel, options) == folder,
+                  "cut name, moved out: the other package installs into the empty folder");
+            const auto lines = launcher_mods::apply_pending(swap_mods);
+            check(read(swap_mods / folder / L"manifest.json").find("Deck_Collection_Vol1") != std::string::npos &&
+                      read(swap_mods / folder / L"layout.toc") == "vol1" && fs::exists(swap_mods / folder / L"vol1-only.txt"),
+                  "cut name, moved out: the waiting update is not moved over the other package installed since");
+            check(lines.size() == 1 && lines.front().find("dropped") != std::string::npos &&
+                      lines.front().find("Deck_Collection_Vol1") != std::string::npos && lines.front().find("Deck_Collection_Vol2") != std::string::npos,
+                  "cut name, moved out: the line for the log says it was dropped and names both packages");
+            const auto left = launcher_mods::pending(swap_mods);
+            check(left.updates.empty() && left.removals.empty() && !fs::exists(swap_mods / launcher_mods::pending_folder),
+                  "cut name, moved out: the refused copy is dropped and nothing waits");
+            bool replaced = false;
+            std::error_code walk_error;
+            for (fs::recursive_directory_iterator it(swap_root, walk_error), end; !walk_error && it != end; it.increment(walk_error))
+                replaced = replaced || it->path().filename().wstring().ends_with(L".replaced");
+            check(!walk_error && !replaced, "cut name, moved out: nothing is left aside");
+        }
 
         options.folder = "Valhalla_Industries-Short";
         check(install_package(L"cut-vol1.zip") == options.folder && install_package(L"cut-vol2.zip") == options.folder &&
