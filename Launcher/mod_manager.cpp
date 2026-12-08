@@ -274,6 +274,27 @@ DWORD move_unpacked(const fs::path& from, const fs::path& to) {
     }
 }
 
+// A package's folder name is cut to mods::maximum_mod_name, so two packages whose names start alike
+// share a folder: Valhalla_Industries' Street_Fighter_6_Skateboard_Deck_Collection_Vol1 and _Vol2 both
+// go into "Valhalla_Industries-Street_Fighter_6_Skateboard_Deck_Collection_", and installing one
+// replaced the other without a word. So a copy for a folder at the limit whose manifest.json names
+// a different package from the one there is refused. A folder under the limit holds the whole name, and
+// a mod without a manifest naming it is replaced as before.
+void refuse_other_package(const fs::path& installed, const fs::path& incoming, const std::string& name) {
+    if (name.size() < mods::maximum_mod_name) return;
+    const auto have = read_manifest(installed / mods::manifest_file);
+    const auto coming = read_manifest(incoming / mods::manifest_file);
+    const auto named = [](const std::optional<Json>& json) {
+        return json && json->contains("name") && json->at("name").is_string() && !json->at("name").string().empty();
+    };
+    if (!named(have) || !named(coming)) return;
+    const auto& have_name = have->at("name").string();
+    const auto& coming_name = coming->at("name").string();
+    if (lower(have_name) == lower(coming_name)) return;
+    throw OtherPackageInstalled(coming_name + " was not installed: its folder, " + name + " (a name cut to " +
+        std::to_string(mods::maximum_mod_name) + " characters), holds " + have_name + ". Nothing was replaced.");
+}
+
 // Moves the finished staging folder into place, replacing only when asked. The copy it
 // replaces (an update, mostly) is deleted for good rather than recycled: it is moved aside
 // into the staging folder first, so a new copy that cannot go in leaves the old one where it was.
@@ -283,6 +304,7 @@ void commit(const fs::path& mods, const Staging& staging, const std::string& nam
     fs::path aside;
     if (fs::exists(target, error)) {
         if (!replace) throw AlreadyInstalled(name);
+        refuse_other_package(target, staging.path(), name);
         aside = staging.path().parent_path() / (from_utf8(name).wstring() + L".replaced");
         fs::remove_all(aside, error);
         if (!MoveFileExW(target.c_str(), aside.c_str(), MOVEFILE_WRITE_THROUGH))
@@ -953,6 +975,16 @@ void write_removals(const fs::path& mods, const std::vector<std::string>& names)
 std::string install_later(const fs::path& mods, const fs::path& source, const Progress& progress,
                           const std::atomic<bool>& cancel, const InstallOptions& options) {
     const auto name = install(pending_root(mods), source, true, progress, cancel, options);
+    // The waiting copy goes over the installed one at the next start, so it is held to the same check.
+    const auto copy = pending_root(mods) / from_utf8(name);
+    try {
+        refuse_other_package(mods / from_utf8(name), copy, name);
+    } catch (const OtherPackageInstalled&) {
+        std::error_code error;
+        fs::remove_all(copy, error);
+        if (fs::is_empty(pending_root(mods), error)) fs::remove(pending_root(mods), error);
+        throw;
+    }
     auto removals = read_removals(mods);
     if (std::erase(removals, name)) write_removals(mods, removals);
     return name;
