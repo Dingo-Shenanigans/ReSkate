@@ -7,6 +7,7 @@
 #include "Extension/Plugins/plugin_camera.h"
 #include "Extension/Skater/xray.h"
 #include "inside_slots.h"
+#include "layer_memories.h"
 #include "picture_camera.h"
 #include "shader_layers.h"
 #include "shader_choices.h"
@@ -440,17 +441,11 @@ struct Shared {
     ComPtr<ID3D12RootSignature> root;
     // The plugin's shader's pipelines, by its program and the picture's format.
     std::map<std::tuple<std::uint64_t, DXGI_FORMAT, bool>, ComPtr<ID3D12PipelineState>> pipelines; // (with a second target: a memory)
-    // Each layer's memory (memory_format), by its Shader::id: memory[next] is written by its next draw, the other read; both
-    // read (pixel shader resources) between draws. Made new: cleared (to 0) by its first draw.
-    struct Memory {
-        std::array<ComPtr<ID3D12Resource>, 2> memory;
-        std::size_t next{};
-        UINT64 width{};
-        UINT height{};
-        bool fresh{};
-        std::uint64_t failed_at{}; // (GetTickCount64) it could not be made at this size: tried again 10 s on
-    };
-    std::map<std::uint64_t, Memory> memories;
+    // Each layer's memory (memory_format), by its Shader::id (layer_memories.h): both textures read (pixel shader resources)
+    // between draws. Made new, or its history not to be trusted: cleared (to 0) by its next draw.
+    using Memories = detail::LayerMemories<ComPtr<ID3D12Resource>, most_layers, inside_ring>;
+    using Memory = Memories::Memory;
+    Memories memories;
     bool said_memory_failed{};
     // Eight: the GPU runs frames behind, and with three every other frame found none free (2026-11-10).
     std::array<ComPtr<ID3D12CommandAllocator>, allocator_count> allocators;
@@ -650,6 +645,7 @@ Drawn ready_layers(Shared& s, Asked& a, UINT64 width, UINT height) {
         // Its memory, where it asks for one: its pipeline has the second target then (as many targets as are bound). One that
         // cannot be made leaves the layer out until it can: its shader writes SV_Target1, and its pipeline without the second
         // target would be refused by the driver, the layer with it for the run.
+        if (sh.memory) s.memories.before_draw(sh.id);
         auto* const memory = sh.memory ? prepare_memory(s, sh.id, width, height) : nullptr;
         if (sh.memory && !memory) continue;
         auto* const pipeline = plugin_pipeline(s, sh.key, *program, sh.name, s.colour_format, memory != nullptr);
@@ -659,16 +655,13 @@ Drawn ready_layers(Shared& s, Asked& a, UINT64 width, UINT height) {
         drawn.memory[drawn.count] = memory;
         ++drawn.count;
     }
-    // A memory whose layer is gone, or keeps none now: let go of.
-    for (auto it = s.memories.begin(); it != s.memories.end();) {
-        const bool kept = std::any_of(a.shaders.begin(), a.shaders.end(), [&](const Shader& sh) { return sh.id == it->first && sh.memory; });
-        if (kept) {
-            ++it;
-            continue;
-        }
-        for (auto& m : it->second.memory) retire(s, m);
-        it = s.memories.erase(it);
-    }
+    // A memory whose layer is gone, keeps none now, or is not drawn (turned off by the player, or refused): let go of, once
+    // the GPU is done with it.
+    s.memories.keep_only(
+        [&](std::uint64_t id) {
+            return std::any_of(a.shaders.begin(), a.shaders.end(), [&](const Shader& sh) { return sh.id == id && sh.memory && live(a, sh); });
+        },
+        [&](ComPtr<ID3D12Resource>& texture) { retire(s, texture); });
     return drawn;
 }
 // What a list drew, for its timestamps.
@@ -750,6 +743,8 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             if (s.inside.unsubmitted()) {
                 for (UINT i = 0; i < count; ++i)
                     s.inside.submitting(static_cast<ID3D12GraphicsCommandList*>(lists[i]), recordings);
+                for (std::size_t k = 0; k < inside_ring; ++k)
+                    if (recordings[k]) s.memories.submitted(k); // (its memories' swap stands: the draw runs)
                 count_unsubmitted(s);
             }
             const bool submitted = std::any_of(recordings.begin(), recordings.end(), [](auto id) { return id != 0; });
@@ -1414,7 +1409,7 @@ void create_body_ray_view(Shared& s, D3D12_CPU_DESCRIPTOR_HANDLE view) {
 // A layer's memory, the picture's size: made (both, cleared by its next draw) when it has none or the picture's size
 // changed. Null when it cannot be made (said once): tried again 10 s on, or at another size.
 Shared::Memory* prepare_memory(Shared& s, std::uint64_t id, UINT64 width, UINT height) {
-    auto& m = s.memories[id];
+    auto& m = s.memories.by_layer[id];
     if (m.memory[0] && m.memory[1] && m.width == width && m.height == height) return &m;
     const std::uint64_t now = GetTickCount64();
     if (m.failed_at && m.width == width && m.height == height && now - m.failed_at < 10000) return nullptr;
@@ -1460,7 +1455,7 @@ void create_memory_view(Shared& s, D3D12_CPU_DESCRIPTOR_HANDLE view, const Share
     memory_view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     memory_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     memory_view.Texture2D.MipLevels = 1;
-    s.device->CreateShaderResourceView(memory ? memory->memory[memory->next ^ 1].Get() : nullptr, &memory_view, view);
+    s.device->CreateShaderResourceView(memory ? memory->read().Get() : nullptr, &memory_view, view);
 }
 // Each layer's t7 in a slot's views from memory_views_first on (`view` there): theirs, and nothing for the rest.
 void create_memory_views(Shared& s, D3D12_CPU_DESCRIPTOR_HANDLE view, const std::array<Shared::Memory*, most_layers>& memory) {
@@ -1488,15 +1483,15 @@ template <class Move> D3D12_CPU_DESCRIPTOR_HANDLE memory_begin(Shared& s, Shared
     }
     auto target = s.targets->GetCPUDescriptorHandleForHeapStart();
     target.ptr += SIZE_T{target_step} * slot;
-    auto* const written = m.memory[m.next].Get();
+    auto* const written = m.written().Get();
     s.device->CreateRenderTargetView(written, &target_view, target);
     move(written, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     return target;
 }
 // After it: the one written read from now on, and the other written next.
 template <class Move> void memory_end(Shared::Memory& m, Move&& move) {
-    move(m.memory[m.next].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    m.next ^= 1;
+    move(m.written().Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    m.drawn();
 }
 
 // The body pass's own parts, made once (the target and its depth again for another size). False when they cannot be
@@ -2553,7 +2548,12 @@ bool record_shader(Shared& s) {
 
     transition(list, s.colour, D3D12_RESOURCE_STATE_RENDER_TARGET, before);
     transition(list, s.picture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-    if (FAILED(list->Close())) return false;
+    if (FAILED(list->Close())) {
+        // Never run: the memories this list swapped hold no new history (their next draw starts afresh).
+        for (std::size_t i = 0; i < drawn.count; ++i)
+            if (drawn.memory[i]) drawn.memory[i]->fresh = true;
+        return false;
+    }
     // Only once the list is closed (it goes to the GPU now): one that failed to close never runs, and its slot read
     // back next time would be an older frame's, taken as this one's.
     s.measure_waiting[at] = true;
@@ -2695,6 +2695,7 @@ void inside_list_reset(ID3D12GraphicsCommandList* list, const detail::InsideSlot
         if (!freed[k]) continue;
         s.measure_waiting[s.allocators.size() + k] = false; // (it never ran: nothing measured, nothing timed)
         s.inside_timer_waiting[k] = false;
+        s.memories.thrown(k); // (nor did its memories' swap: their history is not to be trusted)
         any = true;
     }
     if (!any) return;
@@ -2988,6 +2989,14 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
     // the list has run (above), against the budget with the body pass's (the review, 2026-12-03).
     begin_layers(s, list, upload, table, 0, measure_here, measured_at, move);
     draw_layers(s, list, drawn, picture, target, upload, data_at, desc.Width, desc.Height, inside_stamp(slot), table, memory_targets_inside, move);
+    {
+        // The memories this draw swapped, kept for its slot until its batch is submitted: thrown away with the game's
+        // recording, their history is not what the swap says (layer_memories.h).
+        Shared::Memories::Ids swapped{};
+        for (std::size_t i = 0; i < drawn.count; ++i)
+            if (drawn.memory[i]) swapped[i] = drawn.shader[i]->id;
+        s.memories.recorded(slot, swapped);
+    }
     s.inside_timer_waiting[slot] = s.timer_heap != nullptr;
     s.inside_timer_layers[slot] = times_of(drawn);
     if (measure_here) {
@@ -3547,6 +3556,10 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
                 s.depth_view = {};
                 s.view = {};
             }
+            // The layers' memories let go of, once the GPU is done with them: resting, nothing is drawn, so ready_layers (which
+            // lets go of a layer's as it goes) never runs. The last world shader turned off kept its two textures (about
+            // 127 MiB at 4K) until the next one came (the review, 2026-12-08).
+            s.memories.release_all([&](ComPtr<ID3D12Resource>& texture) { retire(s, texture); });
             if (s.fence) {
                 const UINT64 done = s.fence->GetCompletedValue();
                 settle_retiring(s);
@@ -3662,7 +3675,8 @@ void release() noexcept {
         s.fence.Reset();
         s.fence_value = 0;
         s.picture.Reset();
-        s.memories.clear();
+        s.memories.by_layer.clear();
+        s.memories.in_slot = {};
         s.retiring.clear(); // the overlay waits for the GPU before it tears down
         s.depth_copy.Reset();
         s.depth_pipeline.Reset();
