@@ -8604,6 +8604,28 @@ void plugins_spatialize_the_station() {
         check(environment.fake.called(call), std::string("The game was asked: ") + call + "\n" + environment.all());
 }
 
+void plugins_play_sounds_and_read_the_mods() {
+    TestEnvironment environment;
+    environment.mod_list = {{"Owner-Map", "A Map", true}, {"OldThing", "Old Thing", false}};
+    Host host(environment, Side::client);
+    host.apply({script("listener", R"(
+        reskate.console.command("sounds", "x", function()
+            local played = 0
+            for i = 1, 20 do if reskate.audio.play_ui("select") then played += 1 end end
+            reskate.log("played " .. played)
+            assert(not pcall(reskate.audio.play_ui, "explosion"), "a sound there is not")
+        end)
+        reskate.console.command("mods", "x", function()
+            reskate.log(string.format("mods %s %s %s %s %d", tostring(reskate.mods.installed("a map")), tostring(reskate.mods.installed("OWNER-MAP")),
+                tostring(reskate.mods.installed("Old Thing")), tostring(reskate.mods.installed("nothing")), #reskate.mods.list()))
+        end)
+    )", R"("console", "audio.ui", "mods.read")")});
+    host.run_console("sounds");
+    check(environment.logged("played 10") && environment.sounds.size() == 10, "Ten sounds a second\n" + environment.all());
+    host.run_console("mods");
+    check(environment.logged("mods on on off nil 2"), "Mods by folder or title, on or off\n" + environment.all());
+}
+
 void plugins_listen_to_the_music() {
     TestEnvironment environment;
     Host host(environment, Side::client);
@@ -8753,28 +8775,6 @@ void plugins_listen_to_the_game() {
     check(ask(R"("music.listen", "game.listen")").find("ear your music's and the game's loudness and beat") != std::string::npos, "with music.listen");
     check(ask(R"("music", "music.listen", "game.listen")").find("ead, control and hear music, game audio") != std::string::npos, "with music and music.listen");
     check(ask(R"("music", "game.listen")").find("voice chat included") != std::string::npos, "with music only");
-}
-
-void plugins_play_sounds_and_read_the_mods() {
-    TestEnvironment environment;
-    environment.mod_list = {{"Owner-Map", "A Map", true}, {"OldThing", "Old Thing", false}};
-    Host host(environment, Side::client);
-    host.apply({script("listener", R"(
-        reskate.console.command("sounds", "x", function()
-            local played = 0
-            for i = 1, 20 do if reskate.audio.play_ui("select") then played += 1 end end
-            reskate.log("played " .. played)
-            assert(not pcall(reskate.audio.play_ui, "explosion"), "a sound there is not")
-        end)
-        reskate.console.command("mods", "x", function()
-            reskate.log(string.format("mods %s %s %s %s %d", tostring(reskate.mods.installed("a map")), tostring(reskate.mods.installed("OWNER-MAP")),
-                tostring(reskate.mods.installed("Old Thing")), tostring(reskate.mods.installed("nothing")), #reskate.mods.list()))
-        end)
-    )", R"("console", "audio.ui", "mods.read")")});
-    host.run_console("sounds");
-    check(environment.logged("played 10") && environment.sounds.size() == 10, "Ten sounds a second\n" + environment.all());
-    host.run_console("mods");
-    check(environment.logged("mods on on off nil 2"), "Mods by folder or title, on or off\n" + environment.all());
 }
 
 void plugins_read_item_origins_and_favorites() {
@@ -10669,10 +10669,10 @@ int main() {
         run(plugins_have_menu_panels);
         run(plugins_have_pages);
         run(plugins_spatialize_the_station);
-        run(plugins_listen_to_the_music);
-        run(plugins_listen_to_the_game);
         run(plugins_play_sounds_and_read_the_mods);
         run(plugins_read_item_origins_and_favorites);
+        run(plugins_listen_to_the_music);
+        run(plugins_listen_to_the_game);
         run(plugins_follow_the_session_and_message_each_other);
         run(plugins_call_and_hear_each_other);
         run(web_requests_go_only_to_listed_domains);
