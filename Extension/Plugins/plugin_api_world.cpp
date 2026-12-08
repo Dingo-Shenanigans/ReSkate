@@ -4143,13 +4143,14 @@ struct WorldApi {
         shader.kind = file.kind;
         return result(L, game_of(plugin).screen_shader(plugin.id(), std::move(shader)));
     }
-    // world.shader(file, {values = {...}, heights = bool, body = bool, data_most = bytes, layer = n}): the plugin's own
+    // world.shader(file, {values = {...}, heights = bool, body = bool, data_most = bytes, layer = n, memory = bool}): the plugin's own
     // pixel shader in the game's lit picture of the world, before its UI (Extension/UI/Overlay/world_shader.h says what it
     // is given), on until nil. Up to four plugins' at once, each drawn over the picture the one before it left: `layer`
     // its place among them (lower first; -1000 to 1000, 0 unless asked; of the same layer, the one turned on first).
     // `heights`: the ground heights round the camera are measured for it (t3). `body`: the local skater's body coordinates
     // are drawn for it (t5; needs "skater.read"). `data_most`: the room for its data (world.shader_data), whole float4s,
-    // 64 KB unless asked, 256 KB at most (512 KB is shared by all those on). True, or false and why it is not drawn; a file
+    // 64 KB unless asked, 256 KB at most (512 KB is shared by all those on). `memory`: what it writes through SV_Target1 is
+    // kept and given back to it next frame (t7), its own. True, or false and why it is not drawn; a file
     // that is not a shader at all, or options that are not as said, are an error.
     static int world_shader_set(lua_State* L) {
         auto& plugin = plugin_of(L);
@@ -4188,6 +4189,10 @@ struct WorldApi {
             lua_pop(L, 1);
             lua_getfield(L, 2, "layer");
             shader.layer = shader_layer(L, lua_gettop(L), "world shader");
+            lua_pop(L, 1);
+            lua_getfield(L, 2, "memory");
+            if (!lua_isnil(L, -1) && lua_type(L, -1) != LUA_TBOOLEAN) luaL_error(L, "a world shader's memory is true or false");
+            shader.memory = lua_toboolean(L, -1) != 0;
             lua_pop(L, 1);
         }
         const auto& file = shader_file(L, plugin, path, "world shader");
