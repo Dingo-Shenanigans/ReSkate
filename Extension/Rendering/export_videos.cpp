@@ -101,34 +101,6 @@ fs::path folders_file() {
     const auto local = local_app_data();
     return local.empty() ? fs::path() : local / L"ReSkate" / L"plugin_video_folders.json";
 }
-// A game closed in the middle of a copy to another drive leaves "<video>.part" in the player's folder: the folders ReSkate
-// knows (the plugins' and the game's own) are cleaned once, on a thread of its own, when they are first loaded. Only
-// names left_part_name accepts go, never another file of the player's.
-void remove_left_parts(const State& s) {
-    std::set<fs::path> folders;
-    for (const auto& [plugin, folder] : s.folders)
-        if (!folder.empty()) folders.insert(from_utf8(folder));
-    for (const auto& folder : game_folders()) folders.insert(folder);
-    try {
-        std::thread([folders = std::move(folders)] {
-            for (const auto& folder : folders) {
-                try {
-                    std::error_code error;
-                    if (!fs::is_directory(folder, error)) continue;
-                    for (fs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
-                        const auto file_name = utf8(it->path().filename());
-                        std::error_code kind;
-                        if (!left_part_name(file_name) || !it->is_regular_file(kind)) continue;
-                        if (fs::remove(it->path(), kind))
-                            logging::log(logging::Level::info, logging::Channel::plugins, "Removed {}, left by a video move that did not finish.", utf8(it->path()));
-                    }
-                } catch (...) {
-                }
-            }
-        }).detach();
-    } catch (...) {
-    }
-}
 void read_folders(State& s) {
     try {
         const auto file = folders_file();
@@ -148,7 +120,6 @@ void read_folders(State& s) {
 void load(State& s) {
     if (std::exchange(s.loaded, true)) return;
     read_folders(s);
-    remove_left_parts(s);
 }
 void save(const State& s) {
     try {
@@ -174,6 +145,40 @@ void picker_closed(std::string_view plugin) noexcept {
     }
     picking.store(false);
 }
+}
+
+// A game closed in the middle of a copy to another drive leaves "<video>.part" in the player's folder: the folders ReSkate
+// knows (the plugins' and the game's own) are cleaned once as ReSkate starts, on a thread of its own (the folders' file is
+// read there too). Only names left_part_name accepts go, never another file of the player's.
+void remove_left_parts() {
+    try {
+        std::thread([] {
+            try {
+                std::set<fs::path> folders;
+                {
+                    auto& s = state();
+                    std::lock_guard lock(s.mutex);
+                    load(s);
+                    for (const auto& [plugin, folder] : s.folders)
+                        if (!folder.empty()) folders.insert(from_utf8(folder));
+                }
+                for (const auto& folder : game_folders()) folders.insert(folder);
+                for (const auto& folder : folders) {
+                    std::error_code error;
+                    if (!fs::is_directory(folder, error)) continue;
+                    for (fs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+                        const auto file_name = utf8(it->path().filename());
+                        std::error_code kind;
+                        if (!left_part_name(file_name) || !it->is_regular_file(kind)) continue;
+                        if (fs::remove(it->path(), kind))
+                            logging::log(logging::Level::info, logging::Channel::plugins, "Removed {}, left by a video move that did not finish.", utf8(it->path()));
+                    }
+                }
+            } catch (...) {
+            }
+        }).detach();
+    } catch (...) {
+    }
 }
 
 std::vector<Video> list() {
