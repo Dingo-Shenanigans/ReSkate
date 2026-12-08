@@ -7,10 +7,11 @@ what they were made from and the tools to make them again:
 | Path | What it is |
 |---|---|
 | `measured/` | the measurements, taken on 2026-11-21: `dmp-1.csv` to `dmp-61.csv` (the grid), `dmp-902.csv` to `dmp-998.csv` (greys) |
+| `measured/greys-2026-11-18/` | the earlier measurements the per-channel curve was fitted to |
 | `capture_plugin/` | a ReSkate plugin mod that draws the grid into the game's world picture, one set at a time |
 | `capture.py` | reads a set back off the screen into `dmp-<set>.csv` |
 | `solve/make_display_table.py` | the solver: reads the CSVs, writes the header |
-| `solve/fit_curve.py` | refits the per-channel curve to the greys, to check it |
+| `solve/fit_curve.py` | fits the per-channel curve again from `measured/greys-2026-11-18/` |
 
 None of it is part of the build. All of it is Python 3 with its standard library only, and the plugin; `capture.py`
 runs on Windows only (it reads the screen through GDI with ctypes).
@@ -91,17 +92,37 @@ with slope s1 in the toe, s2 above the bend at x0, the bend w wide. The recorded
 |---|---|---|---|---|
 | 9.50878 | 2.87576 | 0.98509 | -5.10907 | 1.14271 |
 
-They were fitted to the greys when the measurements were taken. That fit's exact weighting was not kept, and it cannot
-be made again exactly from these files. `solve/fit_curve.py` fits the same curve to the greys (the grey sets and the
-grid's own greys) by least squares in sRGB with Nelder-Mead, and prints its parameters beside the recorded ones:
+They come from an earlier session, on 2026-11-18, before the grid was measured: `measured/greys-2026-11-18/`. Each
+file there is one read-back of blocks of the game's own picture of the world, taken while the exposure (`t-*.csv`)
+or the white point (`g-*.csv`) was swept, with the same columns as the grid's files (`picture_*` read from the world's
+picture before the display mapping, `screen_*` off the screen, linear). The `c-*.csv` files are colour scenes from the
+same session; the curve was not fitted to them.
 
-    9771 grey pairs
-    recorded P: t0 9.50878 s1 2.87576 s2 0.98509 x0 -5.10907 w 1.14271  rms error (sRGB) 0.00420
-    this fit:   t0 4.29083 s1 2.19519 s2 1.00371 x0 -3.68094 w 0.97999  rms error (sRGB) 0.00106
+The fit, which `solve/fit_curve.py` does:
 
-The five parameters trade off against each other in the toe, so quite different numbers draw nearly the same curve. The
-recorded ones are kept because the shaders use them and the inverse table is laid out over them: changing them means
-changing `world_shader.h` and solving the inverse again.
+- From each of `g-*.csv` and `t-*.csv`, the blocks marked even whose picture channels are within 1.25 times of each
+  other (near neutral, so the mapping's lift of saturated colours does not bias it) and whose screen channels are all
+  between 0.002 and 0.998. Each channel of such a block is one pair (x, t).
+- The pairs binned in x a quarter octave wide (x - 1/8 to x + 1/8), every quarter octave from log2(0.02) to log2(40).
+  A bin with at least 5 pairs gives one point, its median t, so every level weighs the same however many blocks it had.
+- Nelder-Mead on the rms error in t over those points, from (t0, s1, s2, x0, w) = (-0.5, 1.8, 1.0, 0.0, 1.0), 20,000
+  iterations, restarted 5 times from where it stopped.
+
+To fit it again, from `solve/`:
+
+    python fit_curve.py
+
+    9 files, 1722 near-neutral pairs, 31 points
+    this fit:   t0 9.50878 s1 2.87576 s2 0.98509 x0 -5.10907 w 1.14271  rms t error 0.0444
+    recorded P: t0 9.50878 s1 2.87576 s2 0.98509 x0 -5.10907 w 1.14271
+    largest difference: 5e-06
+    recorded P on the 2026-11-21 greys: 9771 pairs, rms error (sRGB) 0.00420
+
+It gives the recorded parameters to the five decimals they are recorded with. `--files` fits other files instead.
+
+The curve is a stand-in where the tables are not used, and its five parameters trade off against each other in the
+toe, so quite different numbers draw nearly the same curve. Changing them means changing `world_shader.h` and
+`make_display_table.py` together and solving the inverse again, since the inverse is laid out over the curve.
 
 ## The tables
 

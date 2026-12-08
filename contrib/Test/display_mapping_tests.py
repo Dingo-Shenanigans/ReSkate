@@ -45,6 +45,15 @@ class DisplayMappingTableTests(unittest.TestCase):
         kept = [line for line in self.header.splitlines() if not line.startswith("    ")]
         self.assertEqual(words, kept)
 
+    def test_curve_is_fitted_again_from_the_2026_11_18_greys(self):
+        import fit_curve
+        greys = here / "measured" / "greys-2026-11-18"
+        paths = sorted(str(p) for pattern in ("g-*.csv", "t-*.csv") for p in greys.glob(pattern))
+        self.assertEqual(len(paths), 9)
+        q, _ = fit_curve.fit(fit_curve.binned([pair for path in paths for pair in fit_curve.near_neutral_pairs(path)]))
+        for name, value in zip(("t0", "s1", "s2", "x0", "w"), q):
+            self.assertAlmostEqual(value, table.P[name], delta=1e-5, msg=name)
+
     @staticmethod
     def placeholder_inverse():
         return {(r, g, b): [0.0, 0.0, 0.0] for r in range(table.NI) for g in range(table.NI) for b in range(table.NI)}
