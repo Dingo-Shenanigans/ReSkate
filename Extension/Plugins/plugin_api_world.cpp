@@ -4300,7 +4300,7 @@ struct WorldApi {
             std::string error;
             auto bytes = read_package_file(package_file(L, plugin, path), screen_shader::world_image_most_bytes, error);
             if (bytes.empty()) luaL_error(L, "the picture %s cannot be read: %s", path.c_str(), error.empty() ? "it is empty" : error.c_str());
-            if (plugin.shader_images_.size() >= 8) plugin.shader_images_.clear(); // a few kept, not every one ever used
+            if (plugin.shader_images_.size() >= 4) plugin.shader_images_.clear(); // four kept (64 MB at most), not every one ever used
             found = plugin.shader_images_.emplace(path, std::make_shared<const std::string>(std::move(bytes))).first;
         }
         return result(L, game_of(plugin).world_shader_image(plugin.id(), static_cast<int>(slot), path, found->second));

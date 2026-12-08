@@ -161,10 +161,12 @@ struct Image {
     enum class State : std::uint8_t { decoding, ready, failed } state{State::decoding};
     std::string name;
     std::uint64_t key{};             // its file and content (key_of)
-    std::vector<unsigned char> rgba; // 8 bits a channel, red first, alpha not multiplied in
+    std::shared_ptr<const std::string> bytes; // its file (the plugin holds the same bytes): decoded again once its pixels have gone
+    std::vector<unsigned char> rgba; // 8 bits a channel, red first, alpha not multiplied in; let go once they are on the GPU
     std::uint32_t width{}, height{};
     std::uint64_t version{};         // which picture this is (Asked::counter): the GPU's copy follows it
 };
+bool decode_picture(const std::shared_ptr<Image>& image);
 
 // One plugin's shader, a layer: what it asked for (client thread).
 struct Shader {
@@ -1398,15 +1400,36 @@ void upload_images(Shared& s) {
         std::shared_ptr<Image> image;
         Image::State state{};
         std::uint64_t version{};
+        bool pixels{}; // it has its pixels (they go once they are on the GPU)
     };
     std::map<std::string, std::array<Wanted, image_count>, std::less<>> wanted_now;
+    auto& a = asked();
     {
-        auto& a = asked();
         std::lock_guard lock(a.mutex);
         for (const auto& sh : a.shaders) {
             auto& w = wanted_now[sh.owner];
             for (std::size_t i = 0; i < image_count; ++i)
-                if (const auto& image = sh.images[i]) w[i] = {image, image->state, image->version};
+                if (const auto& image = sh.images[i]) w[i] = {image, image->state, image->version, !image->rgba.empty()};
+        }
+    }
+    // A picture whose pixels went once they were on the GPU, and whose GPU copy has gone since (release): decoded again from
+    // its file, within the caps on new pictures (one refused now is asked again next frame), and put up once it is ready.
+    for (auto& [owner, wants] : wanted_now) {
+        const auto images = s.images.find(owner);
+        for (std::size_t i = 0; i < image_count; ++i) {
+            const auto& w = wants[i];
+            if (!w.image || w.state != Image::State::ready || w.pixels || (images != s.images.end() && images->second[i].version == w.version)) continue;
+            {
+                std::lock_guard lock(a.mutex);
+                if (w.image->state != Image::State::ready || !w.image->rgba.empty() || !a.image_starts.start(static_cast<double>(GetTickCount64())).empty())
+                    continue;
+                w.image->state = Image::State::decoding;
+            }
+            if (!decode_picture(w.image)) {
+                std::lock_guard lock(a.mutex);
+                a.image_starts.decoded();
+                w.image->state = Image::State::ready; // (still without pixels: tried again next frame)
+            }
         }
     }
     for (auto it = s.images.begin(); it != s.images.end();) {
@@ -1428,7 +1451,7 @@ void upload_images(Shared& s) {
                 g = {};
                 continue;
             }
-            if (w.state != Image::State::ready || g.version == w.version) continue;
+            if (w.state != Image::State::ready || !w.pixels || g.version == w.version) continue;
             if (s.image_list_fence > done) return; // the last upload still running: the next frame
             const auto& image = *w.image;
             D3D12_HEAP_PROPERTIES gpu{};
@@ -1468,6 +1491,13 @@ void upload_images(Shared& s) {
                 std::memcpy(static_cast<std::uint8_t*>(cpu) + footprint.Offset + std::uint64_t{row} * footprint.Footprint.RowPitch,
                             image.rgba.data() + std::size_t{row} * image.width * 4, std::size_t{image.width} * 4);
             staging->Unmap(0, nullptr);
+            {
+                // Its pixels are in the staging buffer now: let go (up to 64 MB a picture), the file's bytes kept to decode
+                // again should the GPU's copy go (the review, 2026-12-08).
+                std::lock_guard lock(a.mutex);
+                w.image->rgba.clear();
+                w.image->rgba.shrink_to_fit();
+            }
             if (!s.image_allocator &&
                 (FAILED(s.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s.image_allocator))) ||
                  FAILED(s.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s.image_allocator.Get(), nullptr, IID_PPV_ARGS(&s.image_list))) ||
@@ -1641,6 +1671,7 @@ ComPtr<ID3D12PipelineState> make_pipeline(Shared& s, D3D12_SHADER_BYTECODE verte
 // format it was made for, and it is made again for another.
 bool build_single(Shared& s, const char* entry, DXGI_FORMAT format, ComPtr<ID3D12PipelineState>& pipeline, DXGI_FORMAT* made_for = nullptr) {
     if (pipeline && (!made_for || *made_for == format)) return true;
+    retire(s, pipeline); // (a list in flight may still run the old one: kept until the GPU is past it, as textures are)
     pipeline.Reset();
     if (!build_root(s)) return false;
     const auto vertex = builtin(s, "vs_main"), pixel = builtin(s, entry);
@@ -3653,6 +3684,23 @@ void picture_decoded(Image& image, bool decoded, overlay::detail::CardPixels& pi
         }
     } catch (...) {}
 }
+// A picture decoded from its file's bytes on a thread of its own (a big one takes a while, and the plugin's call does not
+// wait for it), into its pixels (picture_decoded). False when no thread could be made: it is not decoding then.
+bool decode_picture(const std::shared_ptr<Image>& image) {
+    try {
+        std::thread([image] {
+            overlay::detail::CardPixels pixels;
+            bool decoded = false;
+            try {
+                decoded = image->bytes && overlay::detail::decode_picture_within(*image->bytes, pixels, most_image_side) && pixels.width && pixels.height;
+            } catch (...) {}
+            picture_decoded(*image, decoded, pixels);
+        }).detach();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
 } // namespace
 std::string set_image(std::string_view owner, std::size_t slot, std::string_view name, std::shared_ptr<const std::string> bytes) noexcept {
     try {
@@ -3679,19 +3727,10 @@ std::string set_image(std::string_view owner, std::size_t slot, std::string_view
             start->name = std::string(name);
             start->key = key;
             start->version = ++a.counter;
+            start->bytes = bytes;
             sh->images[slot] = start;
         }
-        // Decoded on a thread of its own: a big picture takes a while, and the plugin's call does not wait for it.
-        try {
-            std::thread([start, bytes = std::move(bytes)] {
-                overlay::detail::CardPixels pixels;
-                bool decoded = false;
-                try {
-                    decoded = overlay::detail::decode_picture_within(*bytes, pixels, most_image_side) && pixels.width && pixels.height;
-                } catch (...) {}
-                picture_decoded(*start, decoded, pixels);
-            }).detach();
-        } catch (...) {
+        if (!decode_picture(start)) {
             // No thread: the slot is let go (asked again, it starts anew), and the picture counts no more.
             std::lock_guard lock(a.mutex);
             a.image_starts.decoded();

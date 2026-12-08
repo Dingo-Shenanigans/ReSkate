@@ -308,7 +308,8 @@ std::string set_data(std::string_view owner, std::shared_ptr<const std::string> 
                      std::optional<std::size_t> at = std::nullopt) noexcept;
 // The owner's picture `slot` (0 to 3: t7 to t10) from a picture file's bytes (a PNG, JPEG or BMP, as Windows reads them),
 // at most most_image_side pixels a side; kept until replaced, none without bytes. The same file again is kept as it is.
-// Decoded on a thread of its own, then put on the GPU: the shader reads 0 there until it is. Empty, or why not (a
+// Decoded on a thread of its own, then put on the GPU: the shader reads 0 there until it is; its pixels are let go once
+// they are there, and decoded again from the file should the GPU's copy go (release). Empty, or why not (a
 // picture that could not be read is said in the log, and refused when it is asked for again; a new one past
 // screen_shader::WorldImageStarts's caps is refused, and the slot keeps the one it has).
 std::string set_image(std::string_view owner, std::size_t slot, std::string_view name, std::shared_ptr<const std::string> bytes) noexcept;
