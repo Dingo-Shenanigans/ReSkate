@@ -557,6 +557,8 @@ void fetch_playlists() {
             copy.playlists[liked_songs] = {count, liked.tracks, filled == Filled::part};
         } else {
             if (auto kept = previous(liked_songs); kept.size() > liked.tracks.size()) liked.tracks = std::move(kept);
+            // (The copy stays as it was, so the next try does not start Liked Songs from nothing.)
+            if (copied) copy.playlists[liked_songs] = *copied;
         }
         found.push_back(std::move(liked));
     } else if (first.status == 401 || first.status == 403) {
