@@ -11,7 +11,8 @@
 // monitor (the taskbar told the game is full screen, so it stays out of the way), and the render size is the window's in
 // the monitor's own pixels (with Windows' display scaling the game's threads see a scaled screen in scaled units: a 4:3
 // picture at 200% was rendered at half size and stretched). All of it is put back as it was once no plugin asks for a
-// shape. It needs the game full screen, its window borderless (not_borderless): windowed, a shape is refused, and one held
+// shape. It needs the game full screen, its window borderless and over its whole monitor (not_full_screen): windowed, or in a
+// borderless window smaller than its monitor, a shape is refused, and one held
 // is let go while the game is windowed (taken up again once it is not). Nothing changes while a video is exported
 // (Extension/Rendering/replay_export.h): its frames' size must not change under it.
 namespace dingosdk::picture_shape {
@@ -45,6 +46,19 @@ Size in_pixels(Size window, Size seen, Size pixels) noexcept;
 inline std::string not_borderless(std::uint32_t style) {
     constexpr std::uint32_t title_bar = 0x00c00000, sizing_border = 0x00040000; // WS_CAPTION, WS_THICKFRAME
     if ((style & title_bar) == title_bar || (style & sizing_border)) return "it needs the game full screen, and it is in a window";
+    return {};
+}
+// A window's or a monitor's rectangle, as Windows gives it (left and top in, right and bottom out).
+struct Rect {
+    int left{}, top{}, right{}, bottom{};
+};
+// Pure (tested). The same, and the window (`window`, before any shape was put on it) over the whole of its monitor
+// (`monitor`): the game's windowed-borderless mode (RenderDevice.WindowedBorderless) has no title bar or sizing border
+// either, but its window can be smaller than the monitor, and a shape put on it would cover the rest of the desktop.
+inline std::string not_full_screen(std::uint32_t style, Rect window, Rect monitor) {
+    if (auto why = not_borderless(style); !why.empty()) return why;
+    if (window.left > monitor.left || window.top > monitor.top || window.right < monitor.right || window.bottom < monitor.bottom)
+        return "it needs the game full screen, and its window does not fill the monitor";
     return {};
 }
 } // namespace dingosdk::picture_shape

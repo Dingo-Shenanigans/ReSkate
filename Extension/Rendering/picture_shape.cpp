@@ -143,11 +143,7 @@ Size monitor_pixels(HWND game) noexcept {
 }
 bool same(const RECT& a, const RECT& b) { return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom; }
 std::uint32_t style_of(HWND window) { return static_cast<std::uint32_t>(GetWindowLongPtrW(window, GWL_STYLE)); }
-// Why the game's window is not one a shape is put on now (empty: it is).
-std::string window_refused(HWND game) {
-    if (!game || !IsWindow(game)) return "the game has no window";
-    return not_borderless(style_of(game));
-}
+Rect rect_of(const RECT& r) { return {static_cast<int>(r.left), static_cast<int>(r.top), static_cast<int>(r.right), static_cast<int>(r.bottom)}; }
 
 struct State {
     std::mutex mutex;
@@ -164,6 +160,22 @@ struct State {
 State& state() {
     static auto* value = new State;
     return *value;
+}
+// Why the game's window is not one a shape is put on now (empty: it is). Its style is read as it is now, so a shape held
+// is let go once the game is put in a window. Whether it covers its monitor is judged by the window as it was before the
+// shape was put on (`original`), while that same window is shaped: shaped, it is smaller than its monitor on purpose (it
+// is the shaped picture), and that must not let the shape go, nor refuse a plugin changing the shape it holds. So the
+// cover check decides whether a shape is started on a window, and a new window of the game's is judged afresh. (The game
+// switched to windowed-borderless while shaped, its style unchanged, is not seen by it: the shape stays until the game
+// makes another window or a caption.)
+std::string window_refused(const State& s, HWND game) {
+    if (!game || !IsWindow(game)) return "the game has no window";
+    RECT window{};
+    if (s.shaped && s.game == game) window = s.original;
+    else if (!GetWindowRect(game, &window)) return "the game has no window";
+    MONITORINFO info{sizeof(MONITORINFO)};
+    if (!GetMonitorInfoW(MonitorFromWindow(game, MONITOR_DEFAULTTONEAREST), &info)) return "the game's monitor is not known";
+    return not_full_screen(style_of(game), rect_of(window), rect_of(info.rcMonitor));
 }
 // The render size held at `size` (its settings found first, to put back), or put back (no size). Client thread.
 void hold_render_size(State& s, std::optional<Size> size) {
@@ -203,7 +215,7 @@ std::string set(std::string_view owner, std::optional<float> aspect) noexcept {
         if (!s.owner.empty() && s.owner != owner) return s.owner + " has the picture's shape";
         // (A window not found yet is looked at once it is, before anything is changed: tick.)
         if (const HWND game = static_cast<HWND>(game_window()); game && IsWindow(game))
-            if (auto why = window_refused(game); !why.empty()) return why;
+            if (auto why = window_refused(s, game); !why.empty()) return why;
         s.owner = std::string(owner);
         s.aspect = *aspect;
         return {};
@@ -230,7 +242,7 @@ void tick() noexcept {
         const HWND game = static_cast<HWND>(game_window());
         const auto now = GetTickCount64();
         // Only the game full screen is shaped: windowed, a shape held is let go until it is full screen again.
-        if (!s.owner.empty() && window_refused(game).empty()) {
+        if (!s.owner.empty() && window_refused(s, game).empty()) {
             const HWND self = backdrop_window();
             const auto seen = monitor_seen(game);
             const auto window = fitted(s.aspect, seen);

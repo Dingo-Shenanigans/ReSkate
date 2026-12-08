@@ -7940,8 +7940,9 @@ void plugins_shape_the_picture() {
     check(environment.logged("[nosy] shape false false") && !game.called("shape nosy"), "screen.shape needs its permission, screen.memory settings.read");
 }
 
-// screen.shape is put only on the game full screen (Extension/Rendering/picture_shape.h not_borderless): its window with no
-// title bar and no sizing border, never on a window with either.
+// screen.shape is put only on the game full screen (Extension/Rendering/picture_shape.h not_borderless, not_full_screen): its
+// window with no title bar and no sizing border, over its whole monitor; never on a window with either, nor on the game's
+// windowed-borderless window smaller than its monitor.
 void the_picture_is_shaped_only_full_screen() {
     namespace picture_shape = dingosdk::picture_shape;
     // WS_POPUP | WS_VISIBLE; WS_CAPTION, WS_BORDER (a thin line, half of WS_CAPTION), WS_THICKFRAME; WS_OVERLAPPEDWINDOW | WS_VISIBLE.
@@ -7951,6 +7952,17 @@ void the_picture_is_shaped_only_full_screen() {
     check(picture_shape::not_borderless(windowed) == "it needs the game full screen, and it is in a window", "A window is not");
     check(!picture_shape::not_borderless(popup | caption).empty() && !picture_shape::not_borderless(popup | sizing).empty(),
           "nor one with a title bar, or a sizing border");
+    using Rect = picture_shape::Rect;
+    const Rect monitor{0, 0, 2560, 1440}, second{2560, 0, 4480, 1080};
+    check(picture_shape::not_full_screen(popup, monitor, monitor).empty(), "The game full screen covers its monitor, and is shaped");
+    check(picture_shape::not_full_screen(popup, second, second).empty(), "as on a second monitor");
+    check(picture_shape::not_full_screen(popup, Rect{-8, -8, 2568, 1448}, monitor).empty(), "and a window over the edges of it");
+    check(picture_shape::not_full_screen(popup, Rect{320, 180, 2240, 1260}, monitor) == "it needs the game full screen, and its window does not fill the monitor",
+          "Windowed-borderless, smaller than its monitor, is not");
+    check(!picture_shape::not_full_screen(popup, Rect{0, 0, 2560, 1400}, monitor).empty() && !picture_shape::not_full_screen(popup, Rect{0, 0, 1920, 1080}, second).empty(),
+          "nor a borderless window short of its monitor's bottom, or on another monitor");
+    check(picture_shape::not_full_screen(windowed, monitor, monitor) == "it needs the game full screen, and it is in a window",
+          "A window with a title bar is refused as a window, even maximized over its monitor");
 }
 
 // screen.shape's picture is as big as fits in the middle of the monitor, its sides even (Extension/Rendering/picture_shape.h
