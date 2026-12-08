@@ -29,7 +29,8 @@ void tick() noexcept;
 void before_level_transition(unsigned next) noexcept;
 
 // The graphics card's memory as Windows gives this process it now (its budget and what it uses), and how much the PC can
-// still commit (RAM and page file): bytes. Nothing when the card's is not known (Engine/Game/UI/game_window.h).
+// still commit (RAM and page file): bytes. Nothing when the card's is not known (Engine/Game/UI/game_window.h). Read at most
+// about once a second; asked again sooner, the last answer.
 struct Memory {
     std::uint64_t budget{}, usage{}, commit_free{};
 };

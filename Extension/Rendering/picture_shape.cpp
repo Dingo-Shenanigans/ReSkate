@@ -307,7 +307,8 @@ void before_level_transition(unsigned next) noexcept {
     } catch (...) {}
 }
 
-std::optional<Memory> memory() noexcept {
+namespace {
+std::optional<Memory> read_memory() noexcept {
     try {
         Memory result;
         MEMORYSTATUSEX status{sizeof(MEMORYSTATUSEX)};
@@ -338,6 +339,29 @@ std::optional<Memory> memory() noexcept {
             return std::nullopt;
         }
         return std::nullopt;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+} // namespace
+
+std::optional<Memory> memory() noexcept {
+    // Read at most about once a second: a plugin may ask every frame, on the game's thread, and each read makes a DXGI
+    // factory and lists the adapters. What it tells changes slowly enough for a second-old answer.
+    struct Cache {
+        std::mutex mutex;
+        std::uint64_t next_read{};
+        std::optional<Memory> last;
+    };
+    static auto* cache = new Cache;
+    try {
+        std::lock_guard lock(cache->mutex);
+        const auto now = GetTickCount64();
+        if (now >= cache->next_read) {
+            cache->last = read_memory();
+            cache->next_read = now + 1000;
+        }
+        return cache->last;
     } catch (...) {
         return std::nullopt;
     }
