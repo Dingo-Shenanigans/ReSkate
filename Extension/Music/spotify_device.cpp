@@ -65,21 +65,23 @@ void pick(const std::string& line) noexcept {
 }
 
 // Spotify refused the keys to song after song: none of them can play here, and librespot would
-// go on skipping through the player's songs. The device is stopped for this run and the account
-// forgotten (kept, it would be taken up again, and refused again, at every start), so Spotify is
-// played through its own app on this computer, as it is for an account with no device.
+// go on skipping through the player's songs. The device is stopped for this run, so Spotify is
+// played through its own app on this computer, as it is for an account with no device. The account
+// is kept (the device's pairing, credentials.json): the count can be fooled (a late answer from
+// Spotify taken for a refusal, spotify_device_policy.h), and the device is tried again at the next
+// start without the player having to pick it in Spotify's app again (the review, 2026-12-08). An
+// account Spotify does refuse is refused again then, a few songs in, and given up on for that run.
 void give_up_refused_keys() noexcept {
     if (keys_refused.exchange(true)) return;
     try {
         {
             std::lock_guard lock(mutex);
             gave_up_why = "Spotify refuses this account the songs' keys on devices like this one (librespot issue 1649); "
-                          "Spotify is played through its own app on this computer, and the account was forgotten";
+                          "Spotify is played through its own app on this computer for this run, and the device is tried again the next time the game is started";
         }
-        std::error_code ignored;
-        std::filesystem::remove(redirected_local_app_data().parent_path() / L"spotify-device" / L"credentials.json", ignored);
         say(logging::Level::warning, "Spotify refused the keys to several songs in a row (\"error audio key 0 1\"), so none of them could play here. "
-                                     "The device is off for this run and the account was forgotten: play Spotify in its own app on this computer, and the game takes its sound from there.");
+                                     "The device is off for this run: play Spotify in its own app on this computer, and the game takes its sound from there. "
+                                     "The account is kept, and the device is tried again the next time the game is started.");
     } catch (...) {}
     ask("quit");
 }

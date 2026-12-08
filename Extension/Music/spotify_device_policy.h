@@ -50,7 +50,9 @@ inline constexpr std::size_t most_unpaired_keys = 8;
 // How long a key error waits for its song's NO_KEY, in seconds. librespot hands the answer to the
 // song's load as it logs the error, and the load says so at once (milliseconds); one not said by
 // then never will be (the load was let go of while it waited: the player skipped on), and it is let
-// go of, so it does not keep the ones after it from being counted.
+// go of, so it does not keep the ones after it from being counted. (A load that did say so later,
+// held up past this, could be taken for a newer song's refusal and the count fooled: so giving up
+// only stops the device for the run, and keeps its pairing. spotify_device.cpp, the review 2026-12-08.)
 inline constexpr double key_answer_seconds = 5.0;
 
 // Counts the songs refused since a song last played, on the Spotify session that is on the device
