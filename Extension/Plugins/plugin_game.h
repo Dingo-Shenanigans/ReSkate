@@ -931,6 +931,44 @@ public:
     virtual void release_camera(std::string_view /*plugin*/) {}
     // "" while the plugin's view is the one shown, otherwise why not.
     virtual std::string camera_status(std::string_view /*plugin*/) { return unavailable; }
+    // ---- the replay editor (reskate.replay; Extension/ReplayKeyframes/replay_editor.h says how each is read) ------------
+    struct ReplayChunk {
+        double clock_from{}, clock_to{}; // its footage on the replay's clock
+        float from{}, to{};              // the share of the whole replay it fills
+    };
+    struct ReplayState {
+        double time{};     // the moment the picture shows, on the replay's clock (an export's: the frame it films)
+        double playhead{}; // the editor's playhead on the clock
+        double from{}, to{}; // the replay's footage on its clock
+        bool timeline{};   // the editor's timeline was read: its bar's start on the clock and length (seconds), the
+                           // playhead's share of it, the trim and the part of the whole replay the bar shows (shares)
+        double start{}, length{};
+        float at{}, trim_from{}, trim_to{1}, shown_from{}, shown_to{1};
+        std::vector<ReplayChunk> chunks;
+        bool keys_playing{}, exporting{}, ui_hidden{};
+        std::uint64_t frame{}; // an export's frames encoded so far
+        float fps{};           // and its frame rate
+    };
+    // Nothing outside the replay editor.
+    virtual std::optional<ReplayState> replay_state() { return std::nullopt; }
+    struct ReplayKey {
+        int session{};
+        double time{};
+        int camera{}; // 0 orbit, 1 free
+        float fov{}, speed{};
+    };
+    virtual std::vector<ReplayKey> replay_keys() { return {}; }
+    // A copy of every camera keyframe, kept by ReSkate for the plugin (it gets only the copy's number; 0: none), and that
+    // copy put back (`put`: how many; else why not, and `unfinished` when part of it went back and calling again with the
+    // copy finishes it).
+    virtual std::uint64_t replay_copy_keys(std::string_view /*plugin*/) { return 0; }
+    virtual std::string replay_put_keys(std::string_view /*plugin*/, std::uint64_t /*copy*/, std::size_t& /*put*/, bool& /*unfinished*/) {
+        return unavailable;
+    }
+    struct ReplaySkater {
+        Vec3 body{}, upper{}, board{};
+    };
+    virtual std::optional<ReplaySkater> replay_skater() { return std::nullopt; }
     // The plugin's camera as a step of the game's camera height button cycle (Engine/Game/Skater/
     // first_person_cycle.h): out of it, in it and off (ready to start), or in it and on. Held 300 ms,
     // so said every tick; one plugin at a time. The steps the button asks for come back from

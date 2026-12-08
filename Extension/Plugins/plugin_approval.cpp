@@ -97,7 +97,9 @@ constexpr Capability capabilities[] = {
     {"files.folders", "FILES", Risk::red, "Read and write files in folders beside the game"},
     {"room", "GAME", Risk::red, "Open and control the character room, where others see your skater"},
     {"game.speed", "GAME", Risk::amber, "Control slow motion and the speed of the game"},
-    {"replay", "GAME", Risk::grey, "Use replays"},
+    {"replay", "GAME", Risk::grey, "Read the replay editor and its camera keyframes"},
+    // Amber: it changes your replay editor's camera keyframes (only in sessions with none of your own).
+    {"replay.write", "GAME", Risk::amber, "Put camera keyframes back into your replay editor"},
     {"variants", "GAME", Risk::grey, "Choose which variant of its mod your game loads"},
     {"progression.read", "GAME", Risk::grey, "Read your progression"},
     {"mods.read", "GAME", Risk::grey, "Read your installed mods and their content"},
@@ -352,7 +354,8 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
         } else if (group.category == "GAME") {
             if (has("game.speed")) actions.push_back("control game speed and slow motion");
             if (has("room")) actions.push_back("open and control the character room, where others see your skater");
-            if (has("replay")) actions.push_back("use replays");
+            if (has("replay")) actions.push_back(has("replay.write") ? "read the replay editor and restore keyframes" : "read the replay editor");
+            else if (has("replay.write")) actions.push_back("restore replay editor keyframes");
             if (has("variants")) actions.push_back("choose variants for its mod");
             if (has("progression.read")) actions.push_back("read progression");
             if (has("mods.read")) actions.push_back("read installed mods and their content");
