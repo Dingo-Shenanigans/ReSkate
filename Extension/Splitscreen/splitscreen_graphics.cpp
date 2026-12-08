@@ -5,6 +5,7 @@
 #include "splitscreen_scaling_model.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/memory.h"
+#include "Engine/Core/Platform/user_data_paths.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/local_native_settings.h"
 #include "Extension/Rendering/graphics_labels.h"
@@ -63,22 +64,17 @@ bool detect_system_hdr() noexcept {
     }
 
     try {
-        std::wstring local_app(32768, L'\0');
-        const auto len = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app.data(), 32768);
-        if (len > 0) {
-            local_app.resize(len);
-            const std::filesystem::path host_data = std::filesystem::path(local_app) / L"ReSkate" / L"Game" / L"Skate" / L"data";
-            std::error_code ec;
-            for (const auto& entry : std::filesystem::recursive_directory_iterator(host_data, ec)) {
-                if (entry.is_regular_file() && entry.path().filename() == L"DATA") {
-                    std::ifstream df(entry.path(), std::ios::binary);
-                    std::vector<char> buffer((std::istreambuf_iterator<char>(df)), std::istreambuf_iterator<char>());
-                    for (std::size_t i = 0; i + 5 < buffer.size(); ++i) {
-                        if (buffer[i] == 'H' && buffer[i+1] == 'D' && buffer[i+2] == 'R') {
-                            if (i >= 1 && static_cast<unsigned char>(buffer[i-1]) == 3) {
-                                const unsigned char val = static_cast<unsigned char>(buffer[i+4]);
-                                if (val <= 1) return val == 1;
-                            }
+        const std::filesystem::path host_data = user_data::root() / L"Game" / L"Skate" / L"data";
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(host_data, ec)) {
+            if (entry.is_regular_file() && entry.path().filename() == L"DATA") {
+                std::ifstream df(entry.path(), std::ios::binary);
+                std::vector<char> buffer((std::istreambuf_iterator<char>(df)), std::istreambuf_iterator<char>());
+                for (std::size_t i = 0; i + 5 < buffer.size(); ++i) {
+                    if (buffer[i] == 'H' && buffer[i+1] == 'D' && buffer[i+2] == 'R') {
+                        if (i >= 1 && static_cast<unsigned char>(buffer[i-1]) == 3) {
+                            const unsigned char val = static_cast<unsigned char>(buffer[i+4]);
+                            if (val <= 1) return val == 1;
                         }
                     }
                 }

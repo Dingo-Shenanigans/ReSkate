@@ -55,7 +55,6 @@ bool initialize_bootstrap(std::uintptr_t base, std::string& failure) {
         return false;
     }
     logging::write(logging::Level::info, Channel::hooks, "Microsoft Detours hook service ready.");
-<<<<<<< HEAD
     // The service waits for a thread that is ending and starts its transaction over without a
     // word (hooks.cpp, exiting_wait_ms). Said here, so a log shows when an install met one and
     // what the wait cost. A transaction that failed all the same is a warning: its caller says

@@ -572,11 +572,17 @@ std::uint64_t controls_touched_at() noexcept { return detail::controls_at.load(s
 void note_joystick(std::uint32_t buttons, const std::array<float, 6>& axes) noexcept { detail::note_pad(5, buttons, axes); }
 int first_xinput_slot() noexcept {
     const auto slots = xinput_slots().connected.load();
-    for (int i = 0; i < XUSER_MAX_COUNT; ++i) if (slots & (1u << i)) return i;
+    for (int i = 0; i < XUSER_MAX_COUNT; ++i) {
+        DWORD physical = static_cast<DWORD>(i);
+        if (!dingosdk::splitscreen::remap_pad_slot(static_cast<DWORD>(i), physical)) continue;
+        if (slots & (1u << physical)) return i;
+    }
     return -1;
 }
 bool set_controller_rumble(int slot, float low, float high) noexcept {
     if (slot < 0 || slot >= XUSER_MAX_COUNT) return false;
+    DWORD physical = static_cast<DWORD>(slot);
+    if (!dingosdk::splitscreen::remap_pad_slot(static_cast<DWORD>(slot), physical)) return false;
     using SetState = DWORD (WINAPI*)(DWORD, XINPUT_VIBRATION*);
     static const auto set_state = []() -> SetState {
         for (const auto name : {L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll"}) {
@@ -594,7 +600,7 @@ bool set_controller_rumble(int slot, float low, float high) noexcept {
         return nullptr;
     }();
     XINPUT_VIBRATION motors{static_cast<WORD>(low * 65535.0f), static_cast<WORD>(high * 65535.0f)};
-    return set_state && set_state(static_cast<DWORD>(slot), &motors) == ERROR_SUCCESS;
+    return set_state && set_state(physical, &motors) == ERROR_SUCCESS;
 }
 Gamepad read_gamepad(int controller) {
     detail::OverlayInputAccess access;

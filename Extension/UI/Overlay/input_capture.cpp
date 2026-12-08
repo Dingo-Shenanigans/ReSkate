@@ -144,14 +144,17 @@ std::uint16_t gameplay_hidden_buttons() noexcept {
     return hidden && !native_menu_observation::known_open(GetTickCount64()) ? hidden : 0;
 }
 bool block_polled_input() {
-    if (dingosdk::splitscreen::is_unfocused_render_enabled()) {
-        return !overlay_input_access && (interactive_visible(state()) ||
-                                          state().freecam_controller_active.load(std::memory_order_relaxed) ||
-                                          state().prompt_input_active.load(std::memory_order_relaxed));
-    }
     const auto error = GetLastError();
-    const bool capture = !overlay_input_access && (trusted_polled_capture() ||
-        (gameplay_capture() && !native_menu_observation::known_open(GetTickCount64())));
+    bool capture{};
+    if (dingosdk::splitscreen::is_unfocused_render_enabled()) {
+        capture = !overlay_input_access && (interactive_visible(state()) ||
+                                            (state().freecam_controller_active.load(std::memory_order_relaxed) &&
+                                                !native_menu_observation::known_open(GetTickCount64())) ||
+                                            state().prompt_input_active.load(std::memory_order_relaxed));
+    } else {
+        capture = !overlay_input_access && (trusted_polled_capture() ||
+            (gameplay_capture() && !native_menu_observation::known_open(GetTickCount64())));
+    }
     SetLastError(error);
     return capture;
 }

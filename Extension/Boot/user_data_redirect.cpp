@@ -76,14 +76,6 @@ struct ScopedRedirectGuard {
     ~ScopedRedirectGuard() noexcept { t_in_redirect_hook = false; }
 };
 
-fs::path local_app_data() {
-    std::wstring value(32768, L'\0');
-    const auto length = GetEnvironmentVariableW(L"LOCALAPPDATA", value.data(), static_cast<DWORD>(value.size()));
-    if (!length || length >= value.size()) throw std::runtime_error("LOCALAPPDATA is unavailable");
-    value.resize(length);
-    return value;
-}
-
 static bool is_guest_process() noexcept {
     const auto* cmd = GetCommandLineW();
     return cmd && wcsstr(cmd, L"-splitscreen-guest") != nullptr;
@@ -405,8 +397,7 @@ bool copy_container_directory(const fs::path& src, const fs::path& dst) noexcept
 void ensure_splitscreen_profile_container() noexcept {
     ScopedSplitscreenRedirectBypass bypass;
     try {
-        const auto local = local_app_data();
-        const auto host_data = local / L"ReSkate" / L"Game" / L"Skate" / L"data";
+        const auto host_data = user_data::root() / L"Game" / L"Skate" / L"data";
         std::error_code ec;
         for (const auto& entry : fs::directory_iterator(host_data, ec)) {
             if (entry.is_directory(ec)) {
@@ -469,8 +460,7 @@ ScopedSplitscreenRedirectBypass::~ScopedSplitscreenRedirectBypass() noexcept {
 fs::path singleplayer_profile_container_path() noexcept {
     ScopedSplitscreenRedirectBypass bypass;
     try {
-        const auto local = local_app_data();
-        const auto host_data = local / L"ReSkate" / L"Game" / L"Skate" / L"data";
+        const auto host_data = user_data::root() / L"Game" / L"Skate" / L"data";
         std::error_code ec;
         for (const auto& entry : fs::directory_iterator(host_data, ec)) {
             if (entry.is_directory(ec)) {
@@ -493,8 +483,7 @@ fs::path singleplayer_profile_container_path() noexcept {
 
 fs::path splitscreen_profile_container_path() noexcept {
     try {
-        const auto local = local_app_data();
-        const auto host_data = local / L"ReSkate" / L"Game" / L"Skate" / L"data";
+        const auto host_data = user_data::root() / L"Game" / L"Skate" / L"data";
         std::error_code ec;
         for (const auto& entry : fs::directory_iterator(host_data, ec)) {
             if (entry.is_directory(ec)) {

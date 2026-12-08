@@ -9,6 +9,7 @@
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/memory.h"
 #include "Engine/Core/Platform/path_text.h"
+#include "Engine/Core/Platform/user_data_paths.h"
 #include "Extension/Settings/named_settings.h"
 #include "Extension/Scripting/lua_startup.h"
 #include "Extension/UI/Overlay/overlay.h"
@@ -711,16 +712,12 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
                                     s_last_write = cur_write;
                                     logging::write(logging::Level::info, logging::Channel::runtime,
                                         "[Splitscreen] Host splitscreen profile changed on disk; synchronizing to all active guests");
-                                    std::wstring local_app(32768, L'\0');
-                                    const auto len = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app.data(), 32768);
-                                    if (len > 0) {
-                                        local_app.resize(len);
-                                        for (std::uint32_t s = 1; s <= 3; ++s) {
-                                            if (c.guests[s - 1].process || c.guests[s - 1].is_spawning.load(std::memory_order_relaxed)) {
-                                                for (const auto& candidate : {L"skate.\u2122", L"skate.T"}) {
-                                                    const auto guest_account_dir = std::filesystem::path(local_app) / L"ReSkate" / L"Splitscreen" / (L"GuestProfile_" + std::to_wstring(s)) / L"Game" / L"Skate" / L"data" / L"2" / candidate;
-                                                    copy_container_directory(ss_path, guest_account_dir);
-                                                }
+                                    const auto reskate_root = user_data::root();
+                                    for (std::uint32_t s = 1; s <= 3; ++s) {
+                                        if (c.guests[s - 1].process || c.guests[s - 1].is_spawning.load(std::memory_order_relaxed)) {
+                                            for (const auto& candidate : {L"skate.\u2122", L"skate.T"}) {
+                                                const auto guest_account_dir = reskate_root / L"Splitscreen" / (L"GuestProfile_" + std::to_wstring(s)) / L"Game" / L"Skate" / L"data" / L"2" / candidate;
+                                                copy_container_directory(ss_path, guest_account_dir);
                                             }
                                         }
                                     }

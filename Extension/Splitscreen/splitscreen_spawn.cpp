@@ -7,6 +7,7 @@
 #include "Engine/Core/Platform/launcher_support.h"
 #include "Engine/Core/Platform/memory.h"
 #include "Engine/Core/Platform/path_text.h"
+#include "Engine/Core/Platform/user_data_paths.h"
 #include "Engine/Game/Multiplayer/session_tools.h"
 #include "Engine/Game/World/world_layers.h"
 #include "Extension/Progression/local_challenge_runtime.h"
@@ -373,19 +374,14 @@ void prepare_guest_data_container(std::uint32_t slot, bool want_hdr, std::string
     try {
         log_verbose("[Splitscreen] [GuestPrep] prepare_guest_data_container: slot={}, want_hdr={}, preset='{}', options_len={}",
             slot, want_hdr ? "true" : "false", preset, options_str.size());
-        std::wstring local_app(32768, L'\0');
-        const auto len = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app.data(), 32768);
-        if (len == 0) return;
-        local_app.resize(len);
-
-        const auto local_dir = std::filesystem::path(local_app);
-        const auto root = local_dir / L"ReSkate" / L"Splitscreen" / (L"GuestProfile_" + std::to_wstring(slot)) / L"Game";
+        const auto reskate_root = user_data::root();
+        const auto root = reskate_root / L"Splitscreen" / (L"GuestProfile_" + std::to_wstring(slot)) / L"Game";
         std::error_code ec;
         std::filesystem::create_directories(root / L"Skate" / L"cache", ec);
         std::filesystem::create_directories(root / L"Skate" / L"CrashDumps", ec);
         std::filesystem::create_directories(root / L"Skate" / L"data", ec);
 
-        const auto host_data = local_dir / L"ReSkate" / L"Game" / L"Skate" / L"data";
+        const auto host_data = reskate_root / L"Game" / L"Skate" / L"data";
         const auto guest_data = root / L"Skate" / L"data";
         for (const auto& fname : {L"savedcpu.score", L"device_signature.txt", L"tier-manager-cache.json"}) {
             const auto src = host_data / fname;
@@ -466,7 +462,7 @@ void prepare_guest_data_container(std::uint32_t slot, bool want_hdr, std::string
                 if (profile_runtime::local_runtime().store) {
                     host_snapshot_opt = profile_runtime::local_runtime().store->snapshot();
                 } else {
-                    const auto host_db_path = local_dir / L"ReSkate" / L"profiles" / L"offline" / L"reskate.sqlite3";
+                    const auto host_db_path = reskate_root / L"profiles" / L"offline" / L"reskate.sqlite3";
                     if (std::filesystem::exists(host_db_path, ec)) {
                         profile::Store host_store(host_db_path);
                         host_snapshot_opt = host_store.snapshot();
@@ -533,7 +529,7 @@ void prepare_guest_data_container(std::uint32_t slot, bool want_hdr, std::string
 
         // Mirror and approve plugins for GuestProfile_<slot>:
         // Ensure splitscreen plugin is approved (on: true) so it executes immediately without prompts
-        const auto host_approvals_path = local_dir / L"ReSkate" / L"plugin_approvals.json";
+        const auto host_approvals_path = reskate_root / L"plugin_approvals.json";
         const auto guest_approvals_path = guest_profile_dir / L"plugin_approvals.json";
         try {
             dingosdk::Json approvals_json = dingosdk::Json::object();

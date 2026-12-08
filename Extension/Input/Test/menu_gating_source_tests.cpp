@@ -74,6 +74,15 @@ void write(Level, Context, Channel, std::string_view) noexcept {}
 void write(Level, Channel, std::string_view) noexcept {}
 void printf(Level, Channel, const char*, ...) noexcept {}
 }
+namespace dingosdk::splitscreen {
+bool is_verbose_logging() noexcept { return false; }
+bool is_unfocused_render_enabled() noexcept { return false; }
+bool is_pad_active() noexcept { return false; }
+bool remap_pad_slot(DWORD query_user, DWORD& physical_user) noexcept { physical_user = query_user; return true; }
+bool read_shared_xinput_state(DWORD, void*, DWORD&) noexcept { return false; }
+bool read_shared_xinput_capabilities(DWORD, void*, DWORD&) noexcept { return false; }
+void log_xinput_poll(const char*, DWORD, DWORD, DWORD, const void*) noexcept {}
+}
 
 namespace {
 using namespace dingosdk;

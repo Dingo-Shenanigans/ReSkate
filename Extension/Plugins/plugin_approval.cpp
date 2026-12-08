@@ -337,12 +337,20 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
             if (has("hud")) actions.push_back("hide your HUD or change the trick ticker");
             if (has("hud.score")) actions.push_back("show its own tricks and points in skate.'s score HUD (they never count)");
             if (has("overlay")) actions.push_back("draw on screen, including screen effects");
-            if (has("screen.shader")) actions.push_back("run its own shader over your whole screen");
-            if (has("world.shader")) actions.push_back("run its own shader drawing into the game's world");
-            if (has("ui.screen")) actions.push_back("open plugin screens and dialogs");
-            if (has("ui.models")) actions.push_back("send numbers to its own mod's menus and HUD");
+            if (has("screen.shader") && has("world.shader"))
+                actions.push_back("run its own shaders over your screen and into the game's world");
+            else {
+                if (has("screen.shader")) actions.push_back("run its own shader over your whole screen");
+                if (has("world.shader")) actions.push_back("run its own shader drawing into the game's world");
+            }
+            if (has("ui.screen") && has("ui.models"))
+                actions.push_back("open plugin screens and send numbers to mod menus and HUD");
+            else {
+                if (has("ui.screen")) actions.push_back("open plugin screens and dialogs");
+                if (has("ui.models")) actions.push_back("send numbers to its own mod's menus and HUD");
+            }
             if (has("menu")) actions.push_back("edit the game's menu and add menu pages");
-            if (has("window")) actions.push_back("arrange windows across displays");
+            if (has("window")) actions.push_back("arrange windows");
         } else if (group.category == "SOUND") {
             // (In one line: the question with every permission stays under 3000 characters.)
             const bool game_too = has("game.listen");
