@@ -9,7 +9,7 @@
 // Only what the analysis makes of it is given: the loudness, a coarse spectrum, the beat and the onsets.
 // Never the sound itself, as voice chat is in it. The capture runs on a thread of its own only while a
 // plugin has asked in the last 2 s, and is closed after. When Windows refuses it, it is tried again
-// 30 s later, and the log says why once.
+// 30 s later, and the log says why once; lost on the way (the sound device changed), it is opened again 1 s later.
 namespace dingosdk::game_listen {
 // The spectrum's bands, at most: coarse, as voice chat is in the sound.
 inline constexpr int most_bands = 16;

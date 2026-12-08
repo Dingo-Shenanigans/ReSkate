@@ -14,7 +14,9 @@ namespace dingosdk::game_listen {
 namespace {
 constexpr std::uint64_t asked_for_ms = 2000;  // the capture runs this long after a plugin asks
 constexpr std::uint64_t retry_ms = 30000;     // and is tried again this long after Windows refuses it
+constexpr std::uint64_t lost_retry_ms = 1000; // and this long after the capture was lost on the way
 constexpr std::size_t most_hits = 64;
+constexpr double stale_ms = 500;            // a hit not taken in this long is past: not given
 constexpr unsigned rate = 48000;
 
 std::atomic<std::uint64_t> asked_at{}, retry_at{};
@@ -39,8 +41,12 @@ template <class T> struct Com {
     explicit operator bool() const { return p != nullptr; }
 };
 
-// One capture, until no plugin has asked for 2 s. False when Windows refused it.
-bool capture() {
+// How a capture ended: no plugin asked for 2 s, Windows refused it (tried again retry_ms later), or it was lost on the
+// way (the sound device changed or went away: tried again lost_retry_ms later, on the device in use then).
+enum class Ended { unasked, refused, lost };
+
+// One capture, until no plugin has asked for 2 s.
+Ended capture() {
     long result{};
     Com<IAudioClient> client;
     client.p = app_audio::open_loopback(GetCurrentProcessId(), result);
@@ -49,7 +55,7 @@ bool capture() {
             logging::log(logging::Level::warning, logging::Channel::music,
                          "Listening to the game: its sound could not be opened (0x{:08x}; this needs Windows 10 version 2004 or later).",
                          static_cast<unsigned long>(result));
-        return false;
+        return Ended::refused;
     }
     WAVEFORMATEX format{};
     format.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
@@ -59,7 +65,7 @@ bool capture() {
     format.nBlockAlign = 8;
     format.nAvgBytesPerSec = rate * 8;
     const auto event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!event) return false;
+    if (!event) return Ended::refused;
     Com<IAudioCaptureClient> taker;
     HRESULT started = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
                                          0, 0, &format, nullptr);
@@ -71,7 +77,7 @@ bool capture() {
             logging::log(logging::Level::warning, logging::Channel::music, "Listening to the game: its sound could not be started (0x{:08x}).",
                          static_cast<unsigned long>(started));
         CloseHandle(event);
-        return false;
+        return Ended::refused;
     }
     std::array<float, 1024> left{}, right{};
     while (asked(GetTickCount64())) {
@@ -80,7 +86,14 @@ bool capture() {
             BYTE* data{};
             UINT32 frames{};
             DWORD flags{};
-            if (FAILED(taker->GetBuffer(&data, &frames, &flags, nullptr, nullptr)) || !frames) break;
+            if (FAILED(taker->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) {
+                // (AUDCLNT_E_DEVICE_INVALIDATED: the device it was opened on changed or went away. Waiting on it would
+                // hear nothing for as long as plugins ask; opened again, it follows the device in use now.)
+                client->Stop();
+                CloseHandle(event);
+                return Ended::lost;
+            }
+            if (!frames) break;
             const auto* samples = reinterpret_cast<const float*>(data);
             const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !samples;
             for (UINT32 done = 0; done < frames;) {
@@ -97,16 +110,16 @@ bool capture() {
     }
     client->Stop();
     CloseHandle(event);
-    return true;
+    return Ended::unasked;
 }
 
 void run() noexcept {
     const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
-    bool done = false;
+    Ended ended = Ended::refused;
     try {
-        done = capture();
+        ended = capture();
     } catch (...) {}
-    if (!done) retry_at.store(GetTickCount64() + retry_ms, std::memory_order_relaxed);
+    if (ended != Ended::unasked) retry_at.store(GetTickCount64() + (ended == Ended::lost ? lost_retry_ms : retry_ms), std::memory_order_relaxed);
     if (com) CoUninitialize();
     running.store(false);
 }
@@ -179,6 +192,9 @@ std::vector<music_listen::Hit> take_hits() noexcept {
         std::lock_guard lock(mutex);
         std::vector<music_listen::Hit> out;
         out.swap(hits);
+        // (Kept while no plugin took them, as one asking for the levels keeps the analysis running: a plugin that
+        // starts listening is not given a burst of the beats and onsets of the last moments.)
+        if (analysis) std::erase_if(out, [now = analysis->now_ms()](const auto& hit) { return now - hit.at_ms > stale_ms; });
         return out;
     } catch (...) {}
     return {};

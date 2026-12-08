@@ -191,6 +191,13 @@ int main() {
         tap->push(2, left.data(), right.data(), 480, 4000, 1620);
         tap->push(2, left.data(), right.data(), listen::Tap::size, 48000, 1630);
         check(tap->written() == had, "no sides, a rate under 8 kHz, or a block too big: left out");
+        // Minutes later a song comes again: started again from nothing, only what came after the gap is read.
+        tap->push(2, other.data(), other.data(), 480, 48000, 300000);
+        look = tap->read(0, out.data(), 24000);
+        check(look.from == had && look.frames == 480 && out[0] == 0.9f, "nothing from before a gap is read again");
+        tap->push(2, other.data(), other.data(), 480, 48000, 300100);
+        look = tap->read(0, out.data(), 24000);
+        check(look.from == had && look.frames == 960, "the flow after the gap is all read");
     }
     if (failures == 0) std::printf("music_listen: all passed\n");
     return failures == 0 ? 0 : 1;

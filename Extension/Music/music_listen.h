@@ -356,6 +356,8 @@ class Tap {
 public:
     static constexpr std::size_t size = std::size_t{1} << 16; // frames kept, stereo (about 1.4 s at 48 kHz)
     static constexpr std::uint64_t switch_ms = 150;
+    // Sound after a gap this long (no song came) starts a new flow: what came before it is never read again.
+    static constexpr std::uint64_t gap_ms = 300;
 
     // A block of `frames` of the song `reader` (a stream: a player's file in one mix) at `rate` Hz.
     void push(std::uint64_t reader, const float* left, const float* right, std::uint32_t frames, std::uint32_t rate,
@@ -369,6 +371,8 @@ public:
         bool idle = false;
         if (!busy_.compare_exchange_strong(idle, true, std::memory_order_acquire)) return;
         const auto at = written_.load(std::memory_order_relaxed);
+        // (A restart reads up to half a second back: never from before the gap, which may be minutes old.)
+        if (!at || now_ms - last_ms_.load(std::memory_order_relaxed) >= gap_ms) flow_from_.store(at, std::memory_order_relaxed);
         for (std::uint32_t i = 0; i < frames; ++i) {
             const auto k = static_cast<std::size_t>((at + i) % size) * 2;
             ring_[k] = std::isfinite(left[i]) ? left[i] : 0.0f;
@@ -380,20 +384,21 @@ public:
         busy_.store(false, std::memory_order_release);
     }
     // Whether a song came in the last `within_ms`.
-    bool flowing(std::uint64_t now_ms, std::uint64_t within_ms = 300) const noexcept {
+    bool flowing(std::uint64_t now_ms, std::uint64_t within_ms = gap_ms) const noexcept {
         return written_.load(std::memory_order_acquire) > 0 && now_ms - last_ms_.load(std::memory_order_relaxed) < within_ms;
     }
     std::uint32_t rate() const noexcept { return rate_.load(std::memory_order_relaxed); }
     std::uint64_t written() const noexcept { return written_.load(std::memory_order_acquire); }
-    // The frames after frame `since` (the newest `most` of them at most, and none older than half of what
-    // is kept: the rest may be being written over), left and right, into `out`. {the first frame given,
-    // how many}.
+    // The frames after frame `since` (the newest `most` of them at most, none older than half of what is
+    // kept: the rest may be being written over, and none from before the last gap), left and right, into
+    // `out`. {the first frame given, how many}.
     struct Look {
         std::uint64_t from{}, frames{};
     };
     Look read(std::uint64_t since, float* out, std::size_t most) const noexcept {
         const auto end = written_.load(std::memory_order_acquire);
         auto from = std::max<std::uint64_t>(std::min(since, end), end > size / 2 ? end - size / 2 : 0);
+        from = std::max(from, std::min(flow_from_.load(std::memory_order_relaxed), end));
         if (end - from > most) from = end - most;
         for (std::uint64_t f = from; f < end; ++f) {
             const auto k = static_cast<std::size_t>(f % size) * 2;
@@ -405,7 +410,7 @@ public:
 
 private:
     std::array<float, size * 2> ring_{};
-    std::atomic<std::uint64_t> written_{}, last_ms_{}, following_{};
+    std::atomic<std::uint64_t> written_{}, last_ms_{}, following_{}, flow_from_{};
     std::atomic<std::uint32_t> rate_{};
     std::atomic<bool> busy_{};
 };

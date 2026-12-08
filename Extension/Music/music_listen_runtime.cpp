@@ -12,6 +12,7 @@ namespace dingosdk::music_listen {
 namespace {
 constexpr std::uint64_t asked_for_ms = 2000;     // the analysis runs this long after a plugin asks
 constexpr std::size_t most_hits = 64;
+constexpr double stale_ms = 500;            // a hit not taken in this long is past: not given
 
 std::atomic<std::uint64_t> asked_at{};
 Tap game_songs; // the game's own songs (music_inject.cpp puts them in: feed_game)
@@ -148,6 +149,9 @@ std::vector<Hit> take_hits() noexcept {
         std::lock_guard lock(mutex);
         std::vector<Hit> out;
         out.swap(hits);
+        // (Kept while no plugin took them, as one asking for the levels keeps the analysis running: a plugin that
+        // starts listening is not given a burst of the beats and onsets of the last moments.)
+        if (analysis) std::erase_if(out, [now = analysis->now_ms()](const auto& hit) { return now - hit.at_ms > stale_ms; });
         return out;
     } catch (...) {}
     return {};

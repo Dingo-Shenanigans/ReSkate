@@ -8767,13 +8767,13 @@ void plugins_listen_to_the_game() {
     check(environment.fake.game_hit_looks > 0 && environment.fake.hit_looks == 0, "Only the game's are looked for\n" + environment.all());
     check(environment.logged("[ears] audio beat 120 0.75") && environment.logged("[ears] audio onset mid 0.5"), "They reach it as events\n" + environment.all());
 
-    // The question says voice chat is in it, unless it shares the music's line.
+    // The question says voice chat is in it, whichever line it shares.
     const auto ask = [](std::string_view permissions) {
         return approval_prompt(permission_groups(parse_manifest(manifest(std::string(permissions)))));
     };
     check(ask(R"("game.listen")").find("ear the game's loudness and beat, voice chat included") != std::string::npos, "game.listen alone\n" + ask(R"("game.listen")"));
-    check(ask(R"("music.listen", "game.listen")").find("ear your music's and the game's loudness and beat") != std::string::npos, "with music.listen");
-    check(ask(R"("music", "music.listen", "game.listen")").find("ead, control and hear music, game audio") != std::string::npos, "with music and music.listen");
+    check(ask(R"("music.listen", "game.listen")").find("ear your music's and the game's loudness and beat, voice chat included") != std::string::npos, "with music.listen");
+    check(ask(R"("music", "music.listen", "game.listen")").find("ontrol and hear music, game, voice chat") != std::string::npos, "with music and music.listen");
     check(ask(R"("music", "game.listen")").find("voice chat included") != std::string::npos, "with music only");
 }
 

@@ -336,9 +336,9 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
         } else if (group.category == "SOUND") {
             // (In one line: the question with every permission stays under 3000 characters.)
             const bool game_too = has("game.listen");
-            if (has("music") && has("music.listen")) actions.push_back(game_too ? "read, control and hear music, game audio" : "read, control and hear music playback");
+            if (has("music") && has("music.listen")) actions.push_back(game_too ? "control and hear music, game, voice chat" : "read, control and hear music playback");
             else if (has("music")) actions.push_back("read and control music playback");
-            else if (has("music.listen")) actions.push_back(game_too ? "hear your music's and the game's loudness and beat" : "hear your music's loudness and beat");
+            else if (has("music.listen")) actions.push_back(game_too ? "hear your music's and the game's loudness and beat, voice chat included" : "hear your music's loudness and beat");
             if (game_too && !has("music.listen")) actions.push_back("hear the game's loudness and beat, voice chat included");
             if (has("audio")) actions.push_back("play, stop, and adjust sounds");
             if (has("audio.ui")) actions.push_back("play interface sounds");
