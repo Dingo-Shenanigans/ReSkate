@@ -53,6 +53,13 @@ constexpr Capability capabilities[] = {
     // Red: real bodies in your game's physics world, pushed with forces, which the game cannot free until it restarts.
     {"world.physics", "WORLD", Risk::red, "Create physical bodies in your world and push them around"},
     {"world.physics.observe", "WORLD", Risk::red, "See what its rays hit, other skaters' shapes included"},
+    // Red, like the world.physics it extends: it lets a plugin's bodies meet traffic and whatever
+    // else your camera treats as solid. In game runs a camera body stopped at a parked car and was
+    // pushed along by a car that drove off (rigid_bodies.h camera_solid_collisions), but what else
+    // carries the camera filter's bits has not been seen. The mask shares no bit with the
+    // categories named for skaters, ragdolls and boards; whether an actor's shape carries one of
+    // its other bits has not been checked.
+    {"world.physics.collide", "WORLD", Risk::red, "Make its own physical bodies hit traffic and other solid things"},
     // Amber: only its own parked bodies, but each comes back at any place it asks, every few ticks,
     // where world.physics alone sets a body's place once, at one of eight creations.
     {"world.physics.reuse", "WORLD", Risk::amber, "Bring its own physical bodies back, anywhere in your world"},
@@ -297,7 +304,11 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
             if (has("marker.read")) actions.push_back("see when you save and return to your marker");
         } else if (group.category == "WORLD") {
             if (has("world.objects")) actions.push_back("list and edit park objects");
-            if (has("world.physics")) actions.push_back("create physical bodies in your world and push them around");
+            // world.physics.collide only widens what world.physics creates (the manifest refuses it alone),
+            // so it is said in the same sentence: the card for every permission has no room for another.
+            if (has("world.physics")) actions.push_back(has("world.physics.collide")
+                ? "create physical bodies that hit traffic too, and push them around"
+                : "create physical bodies in your world and push them around");
             if (has("world.physics.observe")) actions.push_back("see what its rays hit, other skaters' shapes included");
             if (has("world.physics.reuse")) actions.push_back("reuse its own parked bodies");
             if (has("objects.physics")) actions.push_back("make your own park's objects fall, roll, and get knocked over (offline)");
