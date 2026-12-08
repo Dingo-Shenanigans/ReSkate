@@ -9,6 +9,7 @@
 #include "Engine/Game/Build/20260929/engine.h"
 #include "Engine/Game/Build/20260929/replay_activity.h"
 #include "Engine/Game/Build/20260929/replay_keyframes.h"
+#include "Engine/Game/Build/20260929/replay_timeline.h"
 #include "Extension/Multiplayer/Hud/game_ui_state.h"
 #include "Extension/Rendering/replay_export.h"
 #include "Extension/UI/NativeMenu/native_menu_data.h"
@@ -129,13 +130,13 @@ std::uint64_t note_editor(Reader& r, bool open) {
     return r.editor_session;
 }
 
-// The replay editor's timeline: a root of schema 0xd71ee0a1 lists widgets (0x61742cb4), each holding (0x716496c8, then
-// 0x25e4d6c8) a reference (0xecfbf5f3) to its model. The timeline's has the replay's length in seconds (0x3e6bd625, a
-// double) and three shares of it (floats): 0xadb99775 the trim's start, 0xa2df9b3b its end, 0x50b950bb the playhead
-// (`ui dump`, 2026-11-16). Under the UI model's lock. False when it could not be read.
+// The replay editor's timeline in the game's UI models (Engine/Game/Build/20260929/replay_timeline.h: a root lists the
+// editor's widgets, each with a reference to its model; the timeline's is the one with a length). Under the UI model's
+// lock. False when it could not be read.
 bool read_timeline(const md::Context& context, Reader& r, std::uint64_t now) {
-    constexpr std::uint32_t root_schema = 0xd71ee0a1, widgets = 0x61742cb4, slot = 0x716496c8, binding = 0x25e4d6c8, reference = 0xecfbf5f3;
-    constexpr std::uint32_t length = 0x3e6bd625, trim_from = 0xadb99775, trim_to = 0xa2df9b3b, at = 0x50b950bb;
+    namespace tl = addr::replay_timeline;
+    constexpr std::uint32_t root_schema = tl::root_schema, widgets = tl::widgets, slot = tl::slot, binding = tl::binding, reference = tl::reference;
+    constexpr std::uint32_t length = tl::length, trim_from = tl::trim_from, trim_to = tl::trim_to, at = tl::playhead;
     if (!r.timeline_handle || context.type_of(r.timeline_handle) != r.timeline_type) {
         r.timeline_handle = 0;
         if (now < r.next_search) return false;
