@@ -1,5 +1,6 @@
 #include "Extension/Music/spotify_device_policy.h"
 #include <cstdio>
+#include <string>
 #include <string_view>
 
 namespace policy = dingosdk::spotify_device::policy;
@@ -19,6 +20,24 @@ int main() {
     check(!policy::key_refused("ERROR: Skipping to next track, unable to load track <spotify:track:x>: ()"),
           "a skip for another reason is not a refusal");
     check(!policy::key_refused(""), "an empty line is not a refusal");
+    check(policy::key_error("ERROR: error audio key 0 2") == 2 && policy::key_error("ERROR: error audio key 0 10") == 16,
+          "the code of a key not given is read (hex)");
+    check(policy::key_error("ERROR: error audio key 0 ") == -1 && policy::key_error("ERROR: error audio key 0 1x") == -1 &&
+              policy::key_error("INFO: Loading <A> with Spotify URI <spotify:track:a>") == -1,
+          "not a key error: -1");
+
+    constexpr std::string_view refused = "ERROR: error audio key 0 1";
+    constexpr std::string_view fewer = "ERROR: error audio key 0 2";
+    constexpr std::string_view warning = "WARN: Unable to load key, continuing without decryption: Service unavailable { audio key error }";
+    // One song's key refused, as the device tells it: librespot's error line, then the song's own
+    // NO_KEY from the thread loading it (SpotifyHelper/src/lib.rs's Log), then the warning.
+    const auto refuse = [&](policy::Refusals& refusals, std::string_view uri) {
+        const std::string loading = "INFO: Loading <song> with Spotify URI <" + std::string(uri) + ">";
+        bool gave_up = refusals.heard("LOG", loading);
+        gave_up = refusals.heard("LOG", refused) || gave_up;
+        gave_up = refusals.heard("NO_KEY", uri) || gave_up;
+        return refusals.heard("LOG", warning) || gave_up;
+    };
 
     {
         policy::Refusals refusals;
@@ -35,96 +54,100 @@ int main() {
         check(refusals.refused(), "three in a row after it still give up");
     }
     {
+        // A, B and C loading at once, each refused (the review, 2026-12-07): A starts loading,
+        // then B (the next song, loaded ahead of time); both keys are refused, and only then do
+        // their loads say so. The song last logged as loading is B, but A's refusal is A's.
+        policy::Refusals refusals;
+        refusals.heard("LOG", "INFO: Loading <A> with Spotify URI <spotify:track:a>");
+        refusals.heard("LOG", "INFO: Loading <B> with Spotify URI <spotify:track:b>");
+        check(!refusals.heard("LOG", refused) && !refusals.heard("LOG", refused), "the two refusals alone name no song");
+        check(!refusals.heard("NO_KEY", "spotify:track:a") && refusals.in_a_row == 1, "A's refusal is counted for A");
+        check(!refusals.heard("NO_KEY", "spotify:track:b") && refusals.in_a_row == 2, "B's for B: two songs, not one");
+        refusals.heard("LOG", warning);
+        check(refuse(refusals, "spotify:track:c"), "C refused as well: three songs, given up on");
+    }
+    {
+        // A retried: refused on the first try and on both of the device's retries (SpotifyHelper's
+        // `retry`), with B loading ahead of time in between; A still counts once.
+        policy::Refusals refusals;
+        bool gave_up = false;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            gave_up = refusals.heard("LOG", "INFO: Loading <A> with Spotify URI <spotify:track:a>") || gave_up;
+            gave_up = refusals.heard("LOG", "INFO: Loading <B> with Spotify URI <spotify:track:b>") || gave_up;
+            gave_up = refusals.heard("LOG", refused) || gave_up;
+            gave_up = refusals.heard("NO_KEY", "spotify:track:a") || gave_up;
+            gave_up = refusals.heard("LOG", warning) || gave_up;
+        }
+        check(!gave_up && refusals.in_a_row == 1, "A retried three times counts once, not against B");
+        check(!refuse(refusals, "spotify:track:b") && refusals.in_a_row == 2, "B refused: two songs");
+        check(!refuse(refusals, "spotify:track:a") && refusals.in_a_row == 2, "A asked for again: still two songs");
+        check(refuse(refusals, "spotify:track:c"), "a third song refused gives up");
+    }
+    {
+        // Spotify asking for fewer requests (code 2) for one song while another's key is refused:
+        // each load is paired with its own error, oldest first, and only the refusal counts.
+        policy::Refusals refusals;
+        refusals.heard("LOG", fewer);
+        refusals.heard("LOG", refused);
+        refusals.heard("NO_KEY", "spotify:track:a");
+        check(refusals.in_a_row == 0, "the song asked again too soon is not counted");
+        refusals.heard("NO_KEY", "spotify:track:b");
+        check(refusals.in_a_row == 1, "the song refused is");
+        check(!refusals.heard("NO_KEY", "spotify:track:c") && refusals.in_a_row == 1, "a key not given with no error said is not counted");
+    }
+    {
         // One account handed over to another, as the device tells the game (SpotifyHelper/src/lib.rs):
         // account A is refused twice and goes; account B comes on and is refused once. B is not
         // given up on; three in a row of B's own still are.
         policy::Refusals refusals;
-        constexpr std::string_view refused = "ERROR: error audio key 0 1";
         check(!refusals.heard("CONNECTED", "account-a"), "A comes on");
-        check(!refusals.heard("LOG", refused) && !refusals.heard("LOG", refused), "A is refused twice: not given up on yet");
+        check(!refuse(refusals, "spotify:track:a") && !refuse(refusals, "spotify:track:b"), "A is refused twice: not given up on yet");
         check(!refusals.heard("DISCONNECTED", ""), "A goes");
         check(!refusals.heard("CONNECTED", "account-b"), "B comes on");
-        check(!refusals.heard("LOG", refused), "B's first refusal is not counted with A's: B stays on");
-        check(!refusals.heard("LOG", refused), "nor B's second");
-        check(refusals.heard("LOG", refused), "B's third in a row gives up");
+        check(!refuse(refusals, "spotify:track:c"), "B's first refusal is not counted with A's: B stays on");
+        check(!refuse(refusals, "spotify:track:d"), "nor B's second");
+        check(refuse(refusals, "spotify:track:e"), "B's third in a row gives up");
     }
     {
         // The same without the DISCONNECTED in between (another account handed over in Spotify's app
         // while one is on: the device takes the new one up straight away).
         policy::Refusals refusals;
-        constexpr std::string_view refused = "ERROR: error audio key 0 1";
+        refuse(refusals, "spotify:track:a");
+        refuse(refusals, "spotify:track:b");
+        check(!refusals.heard("CONNECTED", "account-b") && !refuse(refusals, "spotify:track:c"), "a new session alone starts the count again");
+    }
+    {
+        // A key error from before the session changed is not paired with a song after it.
+        policy::Refusals refusals;
         refusals.heard("LOG", refused);
-        refusals.heard("LOG", refused);
-        check(!refusals.heard("CONNECTED", "account-b") && !refusals.heard("LOG", refused), "a new session alone starts the count again");
+        refusals.heard("CONNECTED", "account-b");
+        check(!refusals.heard("NO_KEY", "spotify:track:a") && refusals.in_a_row == 0, "an error from the last session pairs with nothing");
     }
     {
         // The lines that are not a refusal count for nothing; a song that loads starts it again.
         policy::Refusals refusals;
-        constexpr std::string_view refused = "ERROR: error audio key 0 1";
-        refusals.heard("LOG", refused);
-        refusals.heard("LOG", "WARN: Unable to load key, continuing without decryption: Service unavailable { audio key error }");
+        refuse(refusals, "spotify:track:a");
         refusals.heard("STATE", "playing");
-        refusals.heard("LOG", refused);
+        refuse(refusals, "spotify:track:b");
         check(refusals.in_a_row == 2, "only the refusals are counted");
         refusals.heard("TRACK", "spotify:track:x");
-        check(!refusals.heard("LOG", refused) && !refusals.heard("LOG", refused) && refusals.heard("LOG", refused), "a song that loads starts the count again");
+        check(!refuse(refusals, "spotify:track:a") && !refuse(refusals, "spotify:track:b") && refuse(refusals, "spotify:track:c"),
+              "a song that loads starts the count again, its songs too");
     }
     {
-        // The song librespot is loading, from its log.
-        check(policy::loading_uri("INFO: Loading <Song <B-side>> with Spotify URI <spotify:track:a>") == "spotify:track:a", "the song being loaded");
-        check(policy::loading_uri("ERROR: error audio key 0 1").empty(), "not a song being loaded");
-        check(policy::loading_uri("INFO: Loading <x> with Spotify URI <spotify:track:a").empty(), "cut short: not read");
-    }
-    {
-        // One song refused on the first try and on both of the device's retries (SpotifyHelper's
-        // `retry`): one refused song, and the pairing is kept (the review, 2026-12-07).
+        // Key errors whose song is never said are not kept for ever.
         policy::Refusals refusals;
-        constexpr std::string_view refused = "ERROR: error audio key 0 1";
-        bool gave_up = false;
-        for (int attempt = 0; attempt < 3; ++attempt) {
-            refusals.heard("LOG", "INFO: Loading <A> with Spotify URI <spotify:track:a>");
-            gave_up = refusals.heard("LOG", refused) || gave_up;
-            refusals.heard("LOG", "WARN: Unable to load key, continuing without decryption: Service unavailable { audio key error }");
-        }
-        check(!gave_up && refusals.in_a_row == 1, "one song refused three times keeps the pairing");
-        // A refused song skipped to the next, refused too, then the first asked for again: two songs.
-        refusals.heard("LOG", "INFO: Loading <B> with Spotify URI <spotify:track:b>");
-        check(!refusals.heard("LOG", refused), "a second song refused: not given up on yet");
-        refusals.heard("LOG", "INFO: Loading <A> with Spotify URI <spotify:track:a>");
-        check(!refusals.heard("LOG", refused) && refusals.in_a_row == 2, "the first asked for again: still two songs");
-        refusals.heard("LOG", "INFO: Loading <C> with Spotify URI <spotify:track:c>");
-        check(refusals.heard("LOG", refused), "a third song refused gives up");
-    }
-    {
-        // Three different songs refused in a row still give up; a song that plays starts again, its
-        // songs too.
-        policy::Refusals refusals;
-        constexpr std::string_view refused = "ERROR: error audio key 0 1";
-        const auto refuse = [&](std::string_view uri) {
-            refusals.heard("LOG", "INFO: Loading <song> with Spotify URI <" + std::string(uri) + ">");
-            return refusals.heard("LOG", refused);
-        };
-        check(!refuse("spotify:track:a") && !refuse("spotify:track:b") && refuse("spotify:track:c"), "three different songs refused in a row give up");
-        policy::Refusals again;
-        again.heard("LOG", "INFO: Loading <A> with Spotify URI <spotify:track:a>");
-        again.heard("LOG", refused);
-        again.heard("TRACK", "spotify:track:x");
-        again.heard("LOG", "INFO: Loading <A> with Spotify URI <spotify:track:a>");
-        again.heard("LOG", refused);
-        check(again.in_a_row == 1, "after a song plays, a song refused before counts again");
+        for (std::size_t i = 0; i < policy::most_unpaired_keys + 4; ++i) refusals.heard("LOG", fewer);
+        check(refusals.keys.size() == policy::most_unpaired_keys, "at most most_unpaired_keys are kept");
     }
     {
         // Once for each pick: the player picks song A, refused on the first try and both retries,
         // then picks A again, and again; each pick of it refused counts, and the third gives up.
         policy::Refusals refusals;
-        constexpr std::string_view refused = "ERROR: error audio key 0 1";
         constexpr std::string_view pick_a = "load spotify:playlist:p spotify:track:a";
         const auto tries = [&](int attempts) {
             bool gave_up = false;
-            for (int attempt = 0; attempt < attempts; ++attempt) {
-                refusals.heard("LOG", "INFO: Loading <A> with Spotify URI <spotify:track:a>");
-                gave_up = refusals.heard("LOG", refused) || gave_up;
-            }
+            for (int attempt = 0; attempt < attempts; ++attempt) gave_up = refuse(refusals, "spotify:track:a") || gave_up;
             return gave_up;
         };
         refusals.picked(pick_a, 10.0);
@@ -138,17 +161,13 @@ int main() {
         // The game asking for the same pick twice at once is one pick; a different pick at once is
         // another.
         policy::Refusals refusals;
-        constexpr std::string_view refused = "ERROR: error audio key 0 1";
         refusals.picked("load spotify:playlist:p spotify:track:a", 10.0);
-        refusals.heard("LOG", "INFO: Loading <A> with Spotify URI <spotify:track:a>");
-        refusals.heard("LOG", refused);
+        refuse(refusals, "spotify:track:a");
         refusals.picked("load spotify:playlist:p spotify:track:a", 11.0);
-        refusals.heard("LOG", "INFO: Loading <A> with Spotify URI <spotify:track:a>");
-        refusals.heard("LOG", refused);
+        refuse(refusals, "spotify:track:a");
         check(refusals.in_a_row == 1, "the same pick asked twice within 2 s: one");
         refusals.picked("tracks 0 spotify:track:a spotify:track:b", 11.5);
-        refusals.heard("LOG", "INFO: Loading <A> with Spotify URI <spotify:track:a>");
-        refusals.heard("LOG", refused);
+        refuse(refusals, "spotify:track:a");
         check(refusals.in_a_row == 2, "another pick of A at once: counted again");
     }
 

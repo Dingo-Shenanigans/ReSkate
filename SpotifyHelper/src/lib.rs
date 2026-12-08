@@ -13,6 +13,8 @@
 //!              STATE playing|paused|stopped [<milliseconds>]   and where in the song it is
 //!              AT <milliseconds>          the song was moved to there (a seek)
 //!              LOG <text>                 this library's own log
+//!              NO_KEY <uri>               the key to this song did not come (said from the thread
+//!                                         loading it, after librespot's "error audio key" line)
 //!              ENDED                      it has stopped for good
 //!   `reskate_spotify_ask` takes a line for each thing the game asks:
 //!              activate                   play here, taking over from wherever Spotify plays
@@ -119,8 +121,13 @@ impl log::Log for Log {
             }
         } else if text.starts_with("Unable to load key") {
             let uri = LOADING.with(|loading| loading.borrow().clone());
-            if let (false, Some(ask)) = (uri.is_empty(), ASK.get()) {
-                let _ = ask.send(format!("retry {uri}"));
+            if !uri.is_empty() {
+                // Which song this key was for: librespot's own error line names none, and two songs
+                // can be loading at once (spotify_device_policy.h pairs the two).
+                tell(&["NO_KEY", &uri]);
+                if let Some(ask) = ASK.get() {
+                    let _ = ask.send(format!("retry {uri}"));
+                }
             }
         }
         tell(&["LOG", &format!("{}: {text}", record.level())]);
