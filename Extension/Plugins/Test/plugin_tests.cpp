@@ -7987,6 +7987,22 @@ void plugins_move_exported_videos() {
 // The windows reskate.videos opens over the game, paced (Extension/Rendering/export_videos.h WindowPace): File Explorer
 // once every 5 seconds, and the folder picker one at a time and not again until 5 seconds after it closed, however long
 // it was open.
+void a_left_video_part_is_told_from_a_players_files() {
+    namespace export_videos = dingosdk::export_videos;
+    check(export_videos::left_part_name("skate-2026-11-20_17-50-05.mp4.part"), "a game video's .part is ReSkate's");
+    check(export_videos::left_part_name("skate-2026-11-20_17-50-05.webm.part"), "a webm's too");
+    check(export_videos::left_part_name("skate-2026-11-20_17-50-05 (2).mp4.part"), "one with a free-name suffix");
+    check(!export_videos::left_part_name("SKATE-2026-11-20_17-50-05.MP4.PART"),"the game's prefix is lower case");
+    check(export_videos::left_part_name("skate-2026-11-20_17-50-05.MP4.PART"), "the extensions in any case");
+    check(!export_videos::left_part_name("skate-2026-11-20_17-50-05.mp4"), "a whole video is not");
+    check(!export_videos::left_part_name("movie.mp4.part"), "a player's own .part is not");
+    check(!export_videos::left_part_name("download.part"), "nor one without a video name");
+    check(!export_videos::left_part_name("skate-2026-11-20_17-50-05.mov.part"), "nor another extension");
+    check(!export_videos::left_part_name("skate-2026-11-20_17-50-05 copy.mp4.part"), "nor another suffix");
+    check(!export_videos::left_part_name("skate-2026-11-20_17-50-05 ().mp4.part"), "nor an empty number");
+    check(!export_videos::left_part_name("skate-2026-11-2x_17-50-05.mp4.part"), "nor a stamp with a letter");
+    check(!export_videos::left_part_name(".part") && !export_videos::left_part_name(""), "nor nothing");
+}
 void a_plugins_windows_are_paced() {
     namespace export_videos = dingosdk::export_videos;
     export_videos::WindowPace pace;
@@ -11096,6 +11112,7 @@ int main() {
         run(plugins_carry_and_take_a_step_in_the_camera_cycle);
         run(plugins_move_exported_videos);
         run(a_plugins_windows_are_paced);
+        run(a_left_video_part_is_told_from_a_players_files);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);

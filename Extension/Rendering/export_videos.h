@@ -56,9 +56,40 @@ struct WindowPace {
         picker_closed_at = now;
     }
 };
-// One of the game's videos moved into the plugin's folder (a name in it not taken yet), on a thread of its own: to
-// another drive it is copied and the game's file deleted. "" when it started, else why not.
+// One of the game's videos moved into the plugin's folder (a name in it not taken yet), on a thread of its own: on the
+// same drive it is renamed; to another drive it is copied to "<name>.part" in the folder, renamed to its name once whole,
+// and only then is the game's file deleted. A game closed mid-copy therefore leaves a ".part" file and never a partial
+// video under a real name; the next start removes it (left_part_name), in the folders ReSkate knows: the plugins' and
+// the game's own. "" when it started, else why not.
 std::string move(std::string_view plugin, std::string_view name);
+// Whether a file name is one a move of ReSkate's can leave behind: "<a name the game exports>.part", that is
+// skate-YYYY-MM-DD_HH-MM-SS, optionally " (N)" (what a taken name gets), then ".mp4" or ".webm" in any case, then ".part".
+// Nothing else, so that a player's other ".part" files are never touched. Pure (tested).
+inline bool left_part_name(std::string_view name) {
+    const auto ends = [&](std::string_view tail) {
+        if (name.size() < tail.size()) return false;
+        for (std::size_t i = 0; i < tail.size(); ++i) {
+            const char c = name[name.size() - tail.size() + i];
+            if ((c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c) != tail[i]) return false;
+        }
+        return true;
+    };
+    if (!ends(".part")) return false;
+    name.remove_suffix(5);
+    if (ends(".mp4")) name.remove_suffix(4);
+    else if (ends(".webm")) name.remove_suffix(5);
+    else return false;
+    constexpr std::string_view stamp = "skate-0000-00-00_00-00-00"; // 0: a digit
+    if (name.size() < stamp.size() || name.substr(0, 6) != "skate-") return false;
+    for (std::size_t i = 0; i < stamp.size(); ++i)
+        if (stamp[i] == '0' ? (name[i] < '0' || name[i] > '9') : name[i] != stamp[i]) return false;
+    name.remove_prefix(stamp.size());
+    if (name.empty()) return true;
+    if (name.size() < 4 || name.substr(0, 2) != " (" || name.back() != ')') return false; // " (N)"
+    for (const char c : name.substr(2, name.size() - 3))
+        if (c < '0' || c > '9') return false;
+    return true;
+}
 struct Moved {
     std::string name, to, why; // `to`: its name in the folder; `why`: "" moved, else why it stays where the game put it
 };

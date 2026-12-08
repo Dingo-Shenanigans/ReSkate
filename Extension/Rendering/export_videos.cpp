@@ -101,9 +101,35 @@ fs::path folders_file() {
     const auto local = local_app_data();
     return local.empty() ? fs::path() : local / L"ReSkate" / L"plugin_video_folders.json";
 }
-// Under the lock.
-void load(State& s) {
-    if (std::exchange(s.loaded, true)) return;
+// A game closed in the middle of a copy to another drive leaves "<video>.part" in the player's folder: the folders ReSkate
+// knows (the plugins' and the game's own) are cleaned once, on a thread of its own, when they are first loaded. Only
+// names left_part_name accepts go, never another file of the player's.
+void remove_left_parts(const State& s) {
+    std::set<fs::path> folders;
+    for (const auto& [plugin, folder] : s.folders)
+        if (!folder.empty()) folders.insert(from_utf8(folder));
+    for (const auto& folder : game_folders()) folders.insert(folder);
+    try {
+        std::thread([folders = std::move(folders)] {
+            for (const auto& folder : folders) {
+                try {
+                    std::error_code error;
+                    if (!fs::is_directory(folder, error)) continue;
+                    for (fs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+                        const auto file_name = utf8(it->path().filename());
+                        std::error_code kind;
+                        if (!left_part_name(file_name) || !it->is_regular_file(kind)) continue;
+                        if (fs::remove(it->path(), kind))
+                            logging::log(logging::Level::info, logging::Channel::plugins, "Removed {}, left by a video move that did not finish.", utf8(it->path()));
+                    }
+                } catch (...) {
+                }
+            }
+        }).detach();
+    } catch (...) {
+    }
+}
+void read_folders(State& s) {
     try {
         const auto file = folders_file();
         std::ifstream in(file, std::ios::binary);
@@ -117,6 +143,12 @@ void load(State& s) {
     } catch (const std::exception& error) {
         logging::log(logging::Level::warning, logging::Channel::plugins, "Plugins' video folders could not be read: {}.", error.what());
     }
+}
+// Under the lock.
+void load(State& s) {
+    if (std::exchange(s.loaded, true)) return;
+    read_folders(s);
+    remove_left_parts(s);
 }
 void save(const State& s) {
     try {
@@ -302,12 +334,39 @@ std::string move(std::string_view plugin, std::string_view name) {
             try {
                 std::error_code error;
                 fs::create_directories(to, error);
-                const auto target = free_name(to, source.filename());
-                if (MoveFileExW(source.c_str(), target.c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH)) {
+                auto target = free_name(to, source.filename());
+                // On the same drive a rename is atomic: the file is whole under its real name or not there at all.
+                bool done = MoveFileExW(source.c_str(), target.c_str(), 0) != FALSE;
+                DWORD code = done ? 0 : GetLastError();
+                if (!done && code == ERROR_NOT_SAME_DEVICE) {
+                    // Another drive: copy under <name>.part, so that a game closed mid-copy leaves no partial video under
+                    // a real name, then rename it whole and only then delete the game's file.
+                    done = false;
+                    for (int attempt = 0; attempt < 3 && !done; ++attempt) {
+                        if (attempt) target = free_name(to, source.filename()); // (the name was taken meanwhile)
+                        auto part = target;
+                        part += L".part";
+                        if (!CopyFileExW(source.c_str(), part.c_str(), nullptr, nullptr, nullptr, 0)) {
+                            code = GetLastError();
+                            DeleteFileW(part.c_str());
+                            break;
+                        }
+                        if (MoveFileExW(part.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) { // (never over a file)
+                            done = true;
+                            if (!DeleteFileW(source.c_str()))
+                                logging::log(logging::Level::warning, logging::Channel::plugins, "Plugin {}: the video {} was copied but the game's file could not be deleted (error {}).", owner, video, GetLastError());
+                        } else {
+                            code = GetLastError();
+                            DeleteFileW(part.c_str());
+                            if (code != ERROR_ALREADY_EXISTS && code != ERROR_FILE_EXISTS) break;
+                        }
+                    }
+                }
+                if (done) {
                     result.to = utf8(target.filename());
                     logging::log(logging::Level::info, logging::Channel::plugins, "Plugin {}: the video {} went to {}.", owner, video, utf8(target));
                 } else {
-                    result.why = std::format("Windows could not move it (error {})", GetLastError());
+                    result.why = std::format("Windows could not move it (error {})", code);
                 }
             } catch (...) {
                 result.why = "it could not be moved"; // (not the error's own text: a file system error's names the paths)
