@@ -102,7 +102,8 @@ struct Layer {
     std::string plugin;
     std::vector<Shape> shapes;
     // The plugin's own fonts (its manifest's "fonts"), in the manifest's order: each one's file, its
-    // full path in UTF-8. None for a plugin without any.
+    // full path in UTF-8; then, once it has named one, the game's faces, each the key it is held in memory
+    // under (plugin_font.h's memory_scheme). None for a plugin without any.
     std::shared_ptr<const std::vector<std::string>> fonts;
 };
 

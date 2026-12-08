@@ -870,9 +870,12 @@ public:
     // draws a text in it: each character's advance, with no kerning (plugin_ui.h's FontMetrics, `own`).
     // `path` is the font's in the package and `file` where that is on disk. Nothing when the font
     // cannot be read: the plugin's texts in it are then set in "body". Asked once a font a load.
-    // The file one of the game's own faces is kept in (plugin_ui::game_faces; Extension/UI/Overlay/game_faces.h), whether
-    // it is there yet or not (its reading starts when one is first asked for); none when it has no place.
-    virtual std::filesystem::path game_face_file(std::size_t /*face*/) { return {}; }
+    // The key one of the game's own faces is held in memory under (plugin_ui::game_faces; Extension/UI/Overlay/game_faces.h),
+    // given where a font file's path is (plugin_font_metrics, a layer's fonts), whether it is held yet or not (its reading
+    // starts when one is first asked for); empty when there is none. It is never a file on disk.
+    virtual std::string game_face_key(std::size_t /*face*/) { return {}; }
+    // Which holding of that face is in memory (never 0, and another each time it is held), or 0 while it is not held yet.
+    virtual std::uint64_t game_face_held(std::size_t /*face*/) { return 0; }
     // One of the game's own pictures' size in pixels as it is kept (plugin_ui::game_images), once it has been read.
     virtual std::optional<std::array<int, 2>> game_image_size(std::string_view /*name*/) { return std::nullopt; }
     virtual std::shared_ptr<const plugin_ui::detail::FontMetrics> plugin_font_metrics(std::string_view /*plugin*/, std::string_view /*path*/,

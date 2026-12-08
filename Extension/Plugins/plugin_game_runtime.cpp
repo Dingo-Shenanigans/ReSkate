@@ -2569,10 +2569,11 @@ public:
         camera_releasing_ = true;
         camera_status_.clear();
     }
-    std::filesystem::path game_face_file(std::size_t face) override {
+    std::string game_face_key(std::size_t face) override {
         overlay::game_faces::prepare();
-        return overlay::game_faces::file(face);
+        return overlay::game_faces::key(face);
     }
+    std::uint64_t game_face_held(std::size_t face) override { return font::memory_font_generation(overlay::game_faces::key(face)); }
     std::optional<std::array<int, 2>> game_image_size(std::string_view name) override { return overlay::game_image_size(name); }
     std::string camera_status(std::string_view plugin) override {
         if (follower_ == plugin) return multiplayer::party_spectating() ? std::string{} : "Spectate is starting";

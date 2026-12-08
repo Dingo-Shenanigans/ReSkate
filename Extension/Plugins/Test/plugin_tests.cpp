@@ -1533,8 +1533,13 @@ struct FakeGame final : Game {
     std::shared_ptr<const plugin_ui::detail::FontMetrics> plugin_font_metrics(std::string_view plugin, std::string_view path,
                                                                               const std::filesystem::path& file) override {
         font_asks.push_back(std::format("{} {}", plugin, path));
-        std::error_code error;
-        if (path.find("unreadable") != std::string_view::npos || !std::filesystem::is_regular_file(file, error)) return nullptr;
+        // One of the game's faces is a memory key, read from what the fake holds and never looked for on disk.
+        if (const auto name = file.generic_string(); name.starts_with(face_scheme)) {
+            if (!face_bytes.contains(name.substr(face_scheme.size()))) return nullptr;
+        } else {
+            std::error_code error;
+            if (path.find("unreadable") != std::string_view::npos || !std::filesystem::is_regular_file(file, error)) return nullptr;
+        }
         auto metrics = std::make_shared<plugin_ui::detail::FontMetrics>();
         metrics->own = true;
         metrics->size = 20;
@@ -1656,10 +1661,19 @@ struct FakeGame final : Game {
         return {};
     }
     void release_camera(std::string_view plugin) override { calls.push_back("camera release " + std::string(plugin)); }
-    std::filesystem::path face_folder;
-    std::filesystem::path game_face_file(std::size_t face) override {
-        if (face_folder.empty() || face >= plugin_ui::game_faces.size()) return {};
-        return face_folder / (std::string(plugin_ui::game_faces[face]) + ".ttf");
+    // The game's faces as the fake holds them in memory: each one's font bytes by its name, and which holding they are.
+    static constexpr std::string_view face_scheme = "reskate-memory:";
+    std::map<std::string, std::pair<std::string, std::uint64_t>, std::less<>> face_bytes;
+    std::uint64_t face_holdings{};
+    void hold_face(std::string_view name, std::string bytes) { face_bytes[std::string(name)] = {std::move(bytes), ++face_holdings}; }
+    std::string game_face_key(std::size_t face) override {
+        if (face >= plugin_ui::game_faces.size()) return {};
+        return std::string(face_scheme) + std::string(plugin_ui::game_faces[face]);
+    }
+    std::uint64_t game_face_held(std::size_t face) override {
+        if (face >= plugin_ui::game_faces.size()) return 0;
+        const auto found = face_bytes.find(plugin_ui::game_faces[face]);
+        return found == face_bytes.end() ? 0 : found->second.second;
     }
     std::map<std::string, std::array<int, 2>, std::less<>> image_sizes;
     std::optional<std::array<int, 2>> game_image_size(std::string_view name) override {
@@ -8057,12 +8071,7 @@ void picture_pixels_are_kept_and_paced() {
 void plugins_draw_the_games_faces_and_prompts() {
     TestEnvironment environment;
     auto& game = environment.fake;
-    const auto folder = std::filesystem::temp_directory_path() / "reskate-plugin-tests-faces";
-    std::error_code error;
-    std::filesystem::remove_all(folder, error);
-    std::filesystem::create_directories(folder);
-    std::ofstream(folder / "game_label.ttf") << "a face"; // the value face not read from the game yet
-    game.face_folder = folder;
+    game.hold_face("game_label", "a face"); // the value face not read from the game yet
     game.image_sizes["xbox_a"] = {72, 72};
     plugin_ui::detail::FontMetrics body;
     body.size = 20;
@@ -8091,20 +8100,22 @@ void plugins_draw_the_games_faces_and_prompts() {
     check(environment.layers.size() == 1, "It has a layer\n" + environment.all());
     {
         const auto& layer = environment.layers[0];
-        check(layer.fonts && layer.fonts->size() == 3 && (*layer.fonts)[0].ends_with("game_label.ttf") && (*layer.fonts)[2].ends_with("game_title.ttf"),
-              "The layer names the files the game's faces are kept in");
+        check(layer.fonts && layer.fonts->size() == 3 && (*layer.fonts)[0] == "reskate-memory:game_label" &&
+                  (*layer.fonts)[2] == "reskate-memory:game_title",
+              "The layer names the keys the game's faces are held in memory under");
         check(layer.shapes.size() == 4 && layer.shapes[0].style.font == plugin_ui::own_fonts, "A text in one of the game's faces is drawn in it");
         check(layer.shapes[1].style.font == 1, "One not read from the game yet is drawn in body");
         check(layer.shapes[2].kind == Kind::game_image && layer.shapes[2].text == "key" && layer.shapes[2].fit == 2 &&
                   layer.shapes[3].text == "replay_camera",
               "The prompts and icons are game pictures");
     }
-    std::ofstream(folder / "game_value.ttf") << "a face";
-    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    const auto asks = [&](std::string_view face) { return std::ranges::count(game.font_asks, std::format("panel {}", face)); };
+    check(asks("game_label") == 1 && asks("game_value") == 0, "A face's metrics are asked for once it is held, and not before");
+    game.hold_face("game_value", "a face");
     ticks(host, environment, 2);
     check(environment.layers.size() == 1 && environment.layers[0].shapes.size() == 4 && environment.layers[0].shapes[1].style.font == plugin_ui::own_fonts + 1,
-          "and drawn in its face once it is there\n" + environment.all());
-    std::filesystem::remove_all(folder, error);
+          "and drawn in its face as soon as it is held\n" + environment.all());
+    check(asks("game_value") == 1 && asks("game_label") == 1, "Each asked for once");
 }
 
 void plugins_carry_and_take_a_step_in_the_camera_cycle() {

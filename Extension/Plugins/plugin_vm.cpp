@@ -103,8 +103,7 @@ int Plugin::game_font_number(std::size_t face) {
         files.resize(manifest_.fonts.size());
         for (std::size_t one = 0; one < plugin_ui::game_faces.size(); ++one) {
             const Untimed untimed{*this};
-            const auto utf8 = services_.game().game_face_file(one).u8string();
-            files.emplace_back(utf8.begin(), utf8.end());
+            files.push_back(services_.game().game_face_key(one)); // (a memory key, given as a path is: never a file)
         }
         fonts_.resize(files.size());
         font_files_ = std::make_shared<const std::vector<std::string>>(std::move(files));
@@ -117,16 +116,18 @@ const plugin_ui::detail::FontMetrics* Plugin::font_metrics(int number) {
     if (number < plugin_ui::own_fonts || index >= fonts_.size()) return nullptr;
     auto& font = fonts_[index];
     if (index >= manifest_.fonts.size()) {
-        // One of the game's faces: read from the game into its file as ReSkate starts, so asked for again (a second
-        // apart) until it is there.
-        const auto now = std::chrono::steady_clock::now();
-        if (!font.metrics && now >= font.again && font_files_ && index < font_files_->size()) {
-            font.again = now + std::chrono::seconds(1);
+        // One of the game's faces: read from the game into memory on a thread of its own once one is named, so its
+        // metrics are asked for once it is held, and again only when it is held again.
+        const auto face = index - manifest_.fonts.size();
+        if (!font.metrics && font_files_ && index < font_files_->size()) {
             const Untimed untimed{*this};
-            const auto& file = (*font_files_)[index];
-            font.metrics = services_.game().plugin_font_metrics(id_, plugin_ui::game_faces[index - manifest_.fonts.size()],
-                                                               std::filesystem::path(std::u8string(file.begin(), file.end())));
-            if (font.metrics && !(font.metrics->size > 0)) font.metrics.reset();
+            if (const auto held = services_.game().game_face_held(face); held && held != font.held) {
+                font.held = held;
+                const auto& key = (*font_files_)[index];
+                font.metrics = services_.game().plugin_font_metrics(id_, plugin_ui::game_faces[face],
+                                                                   std::filesystem::path(std::u8string(key.begin(), key.end())));
+                if (font.metrics && !(font.metrics->size > 0)) font.metrics.reset();
+            }
         }
         return font.metrics.get();
     }

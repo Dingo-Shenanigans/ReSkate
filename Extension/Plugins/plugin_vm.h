@@ -474,7 +474,7 @@ private:
     struct OwnFont {
         bool asked{};
         std::shared_ptr<const plugin_ui::detail::FontMetrics> metrics;
-        std::chrono::steady_clock::time_point again{}; // a game's face not read yet is asked for again from then
+        std::uint64_t held{}; // a game's face: the holding of it its metrics were last asked for (Game::game_face_held)
     };
     std::vector<OwnFont> fonts_; // then the game's faces, once one is named (game_font_number)
     bool game_faces_{};
