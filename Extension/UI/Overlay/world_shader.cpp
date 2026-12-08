@@ -390,7 +390,7 @@ struct Shared {
     unsigned scene_run{};
     bool depth_elsewhere{}; // a list for another queue changed the depth's state this frame
     bool main_seen{};      // the main depth went through a barrier since the last present
-    unsigned main_missed{}; // presents in a row it did not: after 30 another may take its place
+    unsigned main_missed{}; // presents in a row it did not: after 2 another of its size may take its place, after smaller_after a smaller one
     // One of the same size seen in its place, and in how many frames in a row (it takes over after 3).
     ID3D12Resource* candidate{};
     std::uint64_t candidate_frame{};
@@ -3955,18 +3955,26 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
             resource != main_depth_now.load(std::memory_order_relaxed)) {
             auto& s = shared();
             std::lock_guard lock(s.mutex);
-            if (finished) note_finished_depth(s, resource);
-            if (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
-                s.scene_unsafe = true; // another queue moves it: not copied this frame
+            // The world's depth not seen for smaller_after presents (a render scale below 100%, the screen smaller): this
+            // one no longer the scene's, and on to the world's below, where a smaller one takes over. Returned here
+            // whatever, it never could: the world's depth copy went stale and the shader stopped drawing after six
+            // frames until it rested.
+            if (s.main_missed >= smaller_after) {
+                forget_scene_depth(s);
+            } else {
+                if (finished) note_finished_depth(s, resource);
+                if (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                    s.scene_unsafe = true; // another queue moves it: not copied this frame
+                    return;
+                }
+                auto& n = s.notes[list];
+                if (b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE) n.scene_unsafe = true;
+                if (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || b.Transition.Subresource == 1) {
+                    n.scene_stencil_known = true;
+                    n.scene_stencil_state = b.Transition.StateAfter;
+                }
                 return;
             }
-            auto& n = s.notes[list];
-            if (b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE) n.scene_unsafe = true;
-            if (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || b.Transition.Subresource == 1) {
-                n.scene_stencil_known = true;
-                n.scene_stencil_state = b.Transition.StateAfter;
-            }
-            return;
         }
         // The main depth buffer: where it goes, so our list knows whether it can read it as it is. Its copy is never
         // recorded on the game's lists (one put on them hung the GPU).
