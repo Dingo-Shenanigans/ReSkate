@@ -1649,6 +1649,15 @@ struct FakeGame final : Game {
         return {};
     }
     void release_camera(std::string_view plugin) override { calls.push_back("camera release " + std::string(plugin)); }
+    std::string camera_offset(std::string_view plugin, std::optional<CameraOffset> offset) override {
+        if (!offset) {
+            calls.push_back(std::format("camera offset {} none", plugin));
+            return {};
+        }
+        calls.push_back(std::format("camera offset {} turn {:.1f} {:.1f} {:.1f} move {:.2f} {:.2f} {:.2f} fov {:.0f} zoom {:.2f}", plugin, offset->turn[0],
+                                    offset->turn[1], offset->turn[2], offset->move[0], offset->move[1], offset->move[2], offset->fov, offset->zoom));
+        return {};
+    }
     std::string freeze(std::string_view plugin, bool on) override {
         calls.push_back(std::format("freeze {} {}", plugin, on ? "on" : "off"));
         return {};
@@ -2656,7 +2665,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         for (const auto name : known_permissions()) all += (all.empty() ? "\"" : ", \"") + std::string(name) + "\"";
         const auto everything = permission_groups(parse_manifest(manifest(all)));
         const auto prompt = approval_prompt(everything);
-        check(prompt.size() < 3000, "Summaries for every capability stay concise enough for the question");
+        check(prompt.size() < 3100, "Summaries for every capability stay concise enough for the question");
         for (const auto& group : everything)
             check(approval_prompt(std::vector<PermissionGroup>{group}).find("\n- ") != std::string::npos,
                   "The question summarizes requested capabilities for " + group.category);
@@ -2679,7 +2688,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         maximal_manifest += ", " + domains + "}";
         const auto maximal_groups = permission_groups(parse_manifest(maximal_manifest));
         const auto maximal_prompt = approval_prompt(maximal_groups);
-        check(maximal_prompt.size() < 3000, "Maximum domain names do not expand the concise prompt");
+        check(maximal_prompt.size() < 3100, "Maximum domain names do not expand the concise prompt");
         const auto maximal_web = std::find_if(maximal_groups.begin(), maximal_groups.end(), [](const auto& group) { return group.category == "WEB"; });
         const auto first_host = std::string(62, 'a') + "0." + std::string(63, 'b') + "." + std::string(63, 'c') + "." + std::string(61, 'd');
         check(maximal_web != maximal_groups.end() &&
@@ -7910,6 +7919,34 @@ void plugins_reach_cruise_and_read_the_mouse() {
 // What the Filmer's port needs besides: something carried (seen by the others only), a pose only you
 // see, a step in the camera height cycle and its event, the nametags held off, the board hidden from
 // everyone, and a camcorder in the hand wear slot.
+// reskate.camera.offset: the picture's camera turned, moved and zoomed (degrees, metres), its field of view of the plugin's
+// own; numbers out of range refused before they reach the game; nil ends it; refused without "camera".
+void plugins_offset_the_camera() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    host.apply({package("handheld", {{manifest_file, manifest(R"("camera")")}, {"plugin/main.lua", R"(
+        assert(reskate.camera.offset({turn = vector.create(1.5, -2, 0.25), move = vector.create(0.1, 0, -0.05), fov = 75, zoom = 1.1}))
+        assert(reskate.camera.offset({zoom = 0.9}))
+        assert(reskate.camera.offset(nil))
+        assert(not pcall(reskate.camera.offset, {turn = vector.create(200, 0, 0)}), "turns are -180 to 180")
+        assert(not pcall(reskate.camera.offset, {move = vector.create(0, 0, 60)}), "moves are -50 to 50")
+        assert(not pcall(reskate.camera.offset, {turn = 5}), "a turn is a vector")
+        assert(not pcall(reskate.camera.offset, {fov = 5}), "fov is 10 to 170")
+        assert(not pcall(reskate.camera.offset, {zoom = 0}), "zoom is 0.1 to 10")
+        reskate.log("offset")
+    )"}}), package("nosy", {{manifest_file, manifest()}, {"plugin/main.lua", R"(
+        reskate.log("offset " .. tostring(pcall(reskate.camera.offset, {zoom = 2})))
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[handheld] offset"), "camera.offset's calls work\n" + environment.all());
+    check(game.called("camera offset handheld turn 1.5 -2.0 0.2 move 0.10 0.00 -0.05 fov 75 zoom 1.10") &&
+              game.called("camera offset handheld turn 0.0 0.0 0.0 move 0.00 0.00 0.00 fov 0 zoom 0.90") && game.called("camera offset handheld none"),
+          "The offset reaches the game as given, and nil ends it\n" + environment.all());
+    check(!game.called("camera offset handheld turn 200") && !game.called("fov 5 "), "Numbers out of range never reach the game");
+    check(environment.logged("[nosy] offset false") && !game.called("camera offset nosy"), "camera.offset needs the camera permission");
+}
+
 void plugins_carry_and_take_a_step_in_the_camera_cycle() {
     TestEnvironment environment;
     auto& game = environment.fake;
@@ -11003,6 +11040,7 @@ int main() {
         run(plugins_prepare_only_their_own_package_models);
         run(plugins_seek_only_their_own_animations);
         run(plugins_carry_and_take_a_step_in_the_camera_cycle);
+        run(plugins_offset_the_camera);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);

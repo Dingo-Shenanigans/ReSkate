@@ -320,6 +320,38 @@ struct WorldApi {
         lua_setfield(L, -2, "free");
         return 1;
     }
+    // camera.offset({turn = vector(yaw, pitch, roll), move = vector(right, up, forward), fov = degrees, zoom = k} | nil): the
+    // picture's camera moved and turned from where the game puts it, for 0.3 s (so every tick). Yaw turns it right, pitch
+    // up and roll clockwise (degrees, -180 to 180 each, roll first, then pitch, then yaw, about its own axes); move goes
+    // along its own right, up and forward (metres, -50 to 50); fov is its vertical field of view (10 to 170 degrees; 0 or
+    // none its own) and zoom multiplies it (0.1 to 10). The game's cameras, the replay editor's keyframes and other plugins
+    // see the camera as the game puts it; the picture, its shadows and the replay editor's exported videos are drawn from
+    // the moved one. One plugin's at a time. True, or false and why not.
+    static int camera_offset(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "camera", "reskate.camera.offset");
+        if (lua_isnoneornil(L, 1)) return result(L, game_of(plugin).camera_offset(plugin.id(), std::nullopt));
+        luaL_checktype(L, 1, LUA_TTABLE);
+        Game::CameraOffset offset;
+        const auto vector_field = [&](const char* name, float most, std::array<float, 3>& out) {
+            lua_getfield(L, 1, name);
+            if (!lua_isnil(L, -1)) {
+                if (!lua_isvector(L, -1)) luaL_error(L, "%s is a vector", name);
+                const float* v = lua_tovector(L, -1);
+                for (std::size_t i = 0; i < 3; ++i) {
+                    if (!std::isfinite(v[i]) || std::abs(v[i]) > most) luaL_error(L, "%s's parts are -%d to %d", name, static_cast<int>(most), static_cast<int>(most));
+                    out[i] = v[i];
+                }
+            }
+            lua_pop(L, 1);
+        };
+        vector_field("turn", 180.0f, offset.turn);
+        vector_field("move", 50.0f, offset.move);
+        offset.fov = static_cast<float>(number_option(L, 1, "fov", 0, 0, 170, "fov is 10 to 170 degrees (0: the camera's own)"));
+        if (offset.fov != 0 && offset.fov < 10) luaL_error(L, "fov is 10 to 170 degrees (0: the camera's own)");
+        offset.zoom = static_cast<float>(number_option(L, 1, "zoom", 1, 0.1, 10, "zoom is 0.1 to 10"));
+        return result(L, game_of(plugin).camera_offset(plugin.id(), offset));
+    }
     // ---- trainer: one save point of the plugin's own -------------------------------------------
     static int set_point(lua_State* L) {
         auto& plugin = plugin_of(L);
@@ -4452,7 +4484,8 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
     add_functions(L, "board", {{"motion", board_motion}, {"bones", board_bones}, {"set", board_set}, {"mount", board_mount}, {"hide", board_hide}, {"clear", board_clear}, {"scale", board_scale},
                                {"park", board_park}, {"fit", board_fit}, {"toss", board_toss}, {"parameters", board_parameters},
                                {"set_parameter", board_set_parameter}, {"clear_parameter", board_clear_parameter}, {"parameter_scopes", board_parameter_scopes}});
-    add_functions(L, "camera", {{"look", camera_look}, {"set", camera_set}, {"follow", camera_follow}, {"release", camera_release}, {"held", camera_held}, {"get", camera_get}, {"cycle", camera_cycle}});
+    add_functions(L, "camera", {{"look", camera_look}, {"set", camera_set}, {"follow", camera_follow}, {"release", camera_release}, {"held", camera_held}, {"get", camera_get},
+                                {"cycle", camera_cycle}, {"offset", camera_offset}});
     add_functions(L, "trainer", {{"set_point", set_point}, {"back", back}, {"hold_preset", hold_preset}});
     add_functions(L, "hud", {{"hide", hide_hud}, {"corner", hud_corner}, {"score_line", score_line}});
     add_functions(L, "time", {{"slow", slow}, {"speed", speed}});

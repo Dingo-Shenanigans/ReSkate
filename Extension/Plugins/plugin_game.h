@@ -931,6 +931,15 @@ public:
     virtual void release_camera(std::string_view /*plugin*/) {}
     // "" while the plugin's view is the one shown, otherwise why not.
     virtual std::string camera_status(std::string_view /*plugin*/) { return unavailable; }
+    // The picture's camera moved and turned from where the game puts it (Extension/Rendering/view_offset.h): `turn` in
+    // degrees (yaw right, pitch up, roll clockwise), `move` in metres (along its right, up and forward), the vertical field
+    // of view in degrees (0 its own) times `zoom`. Held 300 ms, so said every tick; none ends it. In play, in the replay
+    // editor and in the videos it exports. One plugin's at a time.
+    struct CameraOffset {
+        std::array<float, 3> turn{}, move{};
+        float fov{}, zoom{1.0f};
+    };
+    virtual std::string camera_offset(std::string_view /*plugin*/, std::optional<CameraOffset>) { return unavailable; }
     // The plugin's camera as a step of the game's camera height button cycle (Engine/Game/Skater/
     // first_person_cycle.h): out of it, in it and off (ready to start), or in it and on. Held 300 ms,
     // so said every tick; one plugin at a time. The steps the button asks for come back from
