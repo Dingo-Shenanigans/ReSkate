@@ -114,9 +114,14 @@ RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, s
 bool same_replay(const ReplayIdentity& copied, const ReplayIdentity& now) noexcept {
     constexpr double within = 1.0 / 120.0;
     const auto same = [](double a, double b) { return std::isfinite(a) && std::isfinite(b) && std::abs(a - b) <= within; };
-    if (!(copied.to > copied.from) || !same(copied.from, now.from) || !same(copied.to, now.to) || copied.chunks.size() != now.chunks.size()) return false;
-    for (std::size_t i = 0; i < copied.chunks.size(); ++i)
-        if (!same(copied.chunks[i].first, now.chunks[i].first) || !same(copied.chunks[i].second, now.chunks[i].second)) return false;
+    if (!(copied.to > copied.from) || !same(copied.from, now.from) || now.to + within < copied.to || copied.chunks.empty() ||
+        copied.chunks.size() > now.chunks.size())
+        return false;
+    for (std::size_t i = 0; i < copied.chunks.size(); ++i) {
+        const bool last = i + 1 == copied.chunks.size();
+        if (!same(copied.chunks[i].first, now.chunks[i].first)) return false;
+        if (last ? now.chunks[i].second + within < copied.chunks[i].second : !same(copied.chunks[i].second, now.chunks[i].second)) return false;
+    }
     return true;
 }
 } // namespace dingosdk::replay_keyframes

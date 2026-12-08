@@ -502,15 +502,18 @@ void a_retry_looks_before_it_writes() {
     check(fake.value(1, 1.0) == 100 && fake.value(1, 2.0) == 101 && fake.value(1, 3.0) == 102, "(each as the copy has it)");
 }
 
-// A copy of the keys goes back only into the replay it came from (replay_restore.h same_replay): the same footage and
-// the same chunks, each within half a frame; other footage, footage grown by more skating, or another string of chunks is
-// another replay, and a copy of no footage fits none.
+// A copy of the keys goes back only into the replay it came from (replay_restore.h same_replay): the same start and the
+// copy's chunks, each within half a frame, with more footage recorded since or not; another start, footage cut short or
+// other chunks is another replay, and a copy of no footage fits none.
 void a_copy_is_of_one_replay() {
     const ReplayIdentity taken{10.0, 56.5, {{10.0, 30.0}, {31.0, 56.5}}};
     check(same_replay(taken, taken), "The replay it was taken from");
     const ReplayIdentity jitter{10.0 + 1.0 / 240.0, 56.5 - 1.0 / 240.0, {{10.0, 30.0 + 1.0 / 240.0}, {31.0 - 1.0 / 240.0, 56.5}}};
     check(same_replay(taken, jitter), "read a quarter of a frame off, still the same");
-    check(!same_replay(taken, {10.0, 60.0, {{10.0, 30.0}, {31.0, 60.0}}}), "Footage grown by more skating is another replay");
+    check(same_replay(taken, {10.0, 60.0, {{10.0, 30.0}, {31.0, 60.0}}}), "The same replay with its last chunk grown since is still it");
+    check(same_replay(taken, {10.0, 90.0, {{10.0, 30.0}, {31.0, 56.5}, {57.0, 90.0}}}), "as with a chunk recorded after the copy's");
+    check(!same_replay(taken, {10.0, 50.0, {{10.0, 30.0}, {31.0, 50.0}}}), "Footage cut short is not");
+    check(!same_replay({10.0, 56.5, {{10.0, 56.5}}}, {10.0, 56.5, {{10.0, 30.0}, {31.0, 56.5}}}), "nor one whose chunks were split since");
     check(!same_replay(taken, {12.0, 58.5, {{12.0, 32.0}, {33.0, 58.5}}}), "as is other footage");
     check(!same_replay(taken, {10.0, 56.5, {{10.0, 56.5}}}), "or the same footage in other chunks");
     check(!same_replay(taken, {10.0, 56.5, {{10.0, 30.0}, {31.5, 56.5}}}), "or a chunk's clock moved by half a second");

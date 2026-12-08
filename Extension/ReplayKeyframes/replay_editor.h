@@ -53,8 +53,9 @@ std::vector<Key> keys(std::uintptr_t base) noexcept;
 // (from 1), or 0 when there are none to copy (or no editor, or the replay cannot be told). At most 8 kept for an owner;
 // the oldest goes.
 std::uint64_t copy_keys(std::uintptr_t base, std::string_view owner) noexcept;
-// That copy put back (replay_restore.h): only into the replay it was taken from (the same footage and chunks; of another
-// replay it is refused: replay_keyframes::another_replay), each key made by the game's own add (its node, its place in
+// That copy put back (replay_restore.h): only into the replay it was taken from (the same start and chunks, with more
+// footage recorded since or not; of another replay it is refused: replay_keyframes::another_replay), each key made by the
+// game's own add (its node, its place in
 // the map), then given its kept value byte for byte and read back; only into sessions with no keys of their own (or ones an earlier call with
 // this copy began, while all their keys are at the copy's times), only those on footage the replay still has and within
 // what the editor shows; each session written into rebuilt by the game. How many went back, or why not, and whether part
