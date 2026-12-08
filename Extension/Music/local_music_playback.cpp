@@ -663,7 +663,9 @@ std::uintptr_t __fastcall music_channel_playlist_bind_hook(std::uintptr_t channe
             std::uintptr_t begin{};
             if (const auto node = find_playlist_node(manager, playlist_id); node && member_count(node, begin, station_members) &&
                 station_members && station_members <= station_most_members && spotify_station::has_stations()) {
-                std::vector<unsigned char> members(std::size_t{station_members} * 16);
+                // (No allocation in the game's hook, under its lock: one buffer for the most members, used only
+                // under that lock, the asset manager's, so never by two threads at once.)
+                static std::array<unsigned char, std::size_t{station_most_members} * 16> members;
                 std::array<unsigned char, 16> carrier{};
                 bool add{};
                 if (dingosdk::memory::peek_bytes(begin, members.data(), std::size_t{station_members} * 16))

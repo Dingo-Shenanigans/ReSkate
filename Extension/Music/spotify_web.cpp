@@ -57,6 +57,8 @@ std::string access_token;
 std::uint64_t access_until{};
 // Until when Spotify asked to be left alone (a 429's Retry-After).
 std::uint64_t quiet_until{};
+// The answers paced() gave as a 429 (Spotify's, or one taken to be while a long wait lasts), counted.
+std::uint64_t refused_for_wait{};
 // Whose the playlists last fetched are (Spotify's id for the account).
 std::string known_user;
 
@@ -355,14 +357,20 @@ Reply paced(const std::string& path) {
     for (int tries = 0;; ++tries) {
         start_waiting_play();
         if (const auto tick = GetTickCount64(); tick < quiet_until) {
-            if (quiet_until - tick > longest_wait_s * 1000 || tries > 2) return {429, {}, static_cast<unsigned long>((quiet_until - tick) / 1000)};
+            if (quiet_until - tick > longest_wait_s * 1000 || tries > 2) {
+                ++refused_for_wait;
+                return {429, {}, static_cast<unsigned long>((quiet_until - tick) / 1000)};
+            }
             say(logging::Level::debug, std::format("Spotify asked for a wait of {} ms (too many requests).", quiet_until - tick));
             Sleep(static_cast<DWORD>(quiet_until - tick));
         }
         if (const auto since = GetTickCount64() - last_asked; since < paced_ms) Sleep(static_cast<DWORD>(paced_ms - since));
         last_asked = GetTickCount64();
         auto reply = api(L"GET", path);
-        if (reply.status != 429 || tries >= 2) return reply;
+        if (reply.status != 429 || tries >= 2) {
+            if (reply.status == 429) ++refused_for_wait;
+            return reply;
+        }
     }
 }
 // A page of songs: Spotify's answer (200 when it was had and read), its songs, Spotify's count
@@ -507,6 +515,7 @@ void fetch_queue() {
 // for them. A playlist whose songs could not be had this time (Spotify asked for a wait, or did
 // not answer) keeps those it had, rather than being left with none.
 void fetch_playlists() {
+    const auto refused_before = refused_for_wait;
     std::vector<Playlist> before;
     {
         std::lock_guard lock(mutex);
@@ -649,8 +658,9 @@ void fetch_playlists() {
         }
     }
     say(logging::Level::info, std::format("{} playlist(s) fetched.", found.size()));
-    // (Spotify still asking for a wait: the songs of those after it were not asked for.)
-    const bool cut_short = GetTickCount64() < quiet_until;
+    // (Spotify asked for a wait that was not waited out: the songs of those after it were not had. Told by what was
+    // refused, as the wait may have ended by now, before the songs fetched after it.)
+    const bool cut_short = refused_for_wait != refused_before || GetTickCount64() < quiet_until;
     if (!user_id.empty()) write_saved(copy);
     {
         std::lock_guard lock(mutex);

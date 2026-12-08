@@ -158,6 +158,27 @@ impl Sink for GameSink {
     }
 }
 
+/// A player event: what it changes of the options and of a load waiting to be given again, then
+/// told to the game.
+fn heard(event: PlayerEvent, options: &mut Options, retry_at: &mut Option<Instant>, retries: &mut u32) {
+    match &event {
+        PlayerEvent::ShuffleChanged { shuffle } => options.shuffle = *shuffle,
+        PlayerEvent::RepeatChanged { context, track } => {
+            options.repeat = *context;
+            options.repeat_track = *track;
+        }
+        PlayerEvent::SessionDisconnected { .. } => *options = Options::default(),
+        _ => {}
+    }
+    // (Played elsewhere now, or stopped: a load waiting to be given again is let go, so the
+    // device does not take it back.)
+    if matches!(event, PlayerEvent::Stopped { .. } | PlayerEvent::SessionDisconnected { .. }) {
+        *retry_at = None;
+        *retries = MOST_RETRIES;
+    }
+    told(event);
+}
+
 fn told(event: PlayerEvent) {
     match event {
         PlayerEvent::TrackChanged { audio_item } => {
@@ -317,22 +338,7 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
                     }
                     event = events.recv() => match event {
                         Some(event) => {
-                            match &event {
-                                PlayerEvent::ShuffleChanged { shuffle } => options.shuffle = *shuffle,
-                                PlayerEvent::RepeatChanged { context, track } => {
-                                    options.repeat = *context;
-                                    options.repeat_track = *track;
-                                }
-                                PlayerEvent::SessionDisconnected { .. } => options = Options::default(),
-                                _ => {}
-                            }
-                            // (Played elsewhere now, or stopped: a load waiting to be given again
-                            // is let go, so the device does not take it back.)
-                            if matches!(event, PlayerEvent::Stopped { .. } | PlayerEvent::SessionDisconnected { .. }) {
-                                retry_at = None;
-                                retries = MOST_RETRIES;
-                            }
-                            told(event);
+                            heard(event, &mut options, &mut retry_at, &mut retries);
                             continue;
                         }
                         None => break,
@@ -377,7 +383,18 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
                 if let Some(at) = last_load_at {
                     until = until.max(at + LOAD_GAP);
                 }
-                tokio::time::sleep_until(until).await;
+                // (The player's events are told as they come while it waits, not held up to 1.4 s.)
+                let gap = tokio::time::sleep_until(until);
+                tokio::pin!(gap);
+                loop {
+                    tokio::select! {
+                        _ = &mut gap => break,
+                        event = events.recv() => match event {
+                            Some(event) => heard(event, &mut options, &mut retry_at, &mut retries),
+                            None => break,
+                        },
+                    }
+                }
                 while let Ok(more) = asked.try_recv() {
                     waiting.push_back(more);
                 }

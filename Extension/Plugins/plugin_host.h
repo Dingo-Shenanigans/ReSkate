@@ -211,6 +211,7 @@ private:
     // The song at the last look, where it was, whether it was playing, and when that was.
     std::string track_song_;
     std::optional<double> track_position_;
+    std::optional<double> track_said_; // (Track::position_said)
     bool track_playing_{};
     double track_looked_{};
     std::uint64_t favorites_generation_{};
