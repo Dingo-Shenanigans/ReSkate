@@ -357,6 +357,16 @@ bool configured(const Slot& s) noexcept {
         peek(s.anchor.state + r::inverse_mass_array, masses_again) && masses_again == masses &&
         peek(masses + std::uintptr_t{s.body.index} * 4, inverse_again) && inverse_again == inverse;
 }
+// The collides-with mask of a preset, and 0 for any value that is not one, which valid() has
+// already refused. A body's own mask is its slot's preset's; 0 is a parked or not yet armed shape.
+std::uint32_t collision_mask(CollisionPreset preset) noexcept {
+    switch (preset) {
+    case CollisionPreset::world: return r::safe_world_collisions;
+    case CollisionPreset::camera: return r::camera_solid_collisions;
+    }
+    return 0;
+}
+std::uint32_t collision_mask(const Slot& s) noexcept { return collision_mask(s.definition.collision); }
 bool shape_current(const Slot& s, std::size_t i, bool masks = true) noexcept {
     if (i >= s.made || !body_current(s) || s.shapes[i].world != s.anchor.world || !valid_handle(service.api.shape_valid, s.shapes[i])) return false;
     if (!masks) return anchor_current(s.anchor);
@@ -367,7 +377,7 @@ bool shape_current(const Slot& s, std::size_t i, bool masks = true) noexcept {
         owner == r::unassigned_shape_owner &&
         peek(s.anchor.state + r::shape_categories, categories) && pointer(categories) && peek(categories + offset, category) && category == r::safe_categories &&
         peek(s.anchor.state + r::shape_collides, with) && pointer(with) && peek(with + offset, collides) &&
-        (collides == 0 || collides == r::safe_world_collisions) && body_current(s);
+        (collides == 0 || collides == collision_mask(s)) && body_current(s);
 }
 bool pool_current(const Slot& s, bool dynamic = false) noexcept {
     if (!body_current(s, dynamic) || s.made != s.definition.count || !configured(s)) return false;
@@ -380,7 +390,7 @@ bool producer_owner(const Slot& s, const NativeHandle& incoming) noexcept {
         std::uintptr_t masks{};
         std::uint32_t collides{};
         if (!peek(s.anchor.state + r::shape_collides, masks) || !pointer(masks) ||
-            !peek(masks + std::uintptr_t{s.shapes[i].index} * 4, collides) || collides != r::safe_world_collisions) return false;
+            !peek(masks + std::uintptr_t{s.shapes[i].index} * 4, collides) || !collision_mask(s) || collides != collision_mask(s)) return false;
     }
     return pool_current(s, true) && allocated(s.anchor.state, incoming.index) && valid_handle(service.api.body_valid, incoming);
 }
@@ -574,14 +584,15 @@ bool sample(Slot& s, Sample& out) noexcept {
     return true;
 }
 // The end of every creation, and all a re-activation writes after park(): place the configured
-// keyframed body at its definition's pose, let its shapes collide with the world, then make it
-// dynamic and wake it, checking the whole pool around each step.
+// keyframed body at its definition's pose, let its shapes collide by the definition's preset (the
+// world alone, or what the camera treats as solid too), then make it dynamic and wake it, checking
+// the whole pool around each step.
 bool arm(Slot& s) noexcept {
     const auto& d = s.definition;
     alignas(16) const std::array<float, 8> pose{d.rotation[0], d.rotation[1], d.rotation[2], d.rotation[3], d.position[0], d.position[1], d.position[2], 1};
     if (!pool_current(s) || !pending_zero(s) || !vector(service.api.transform, s.body, pose.data()) || !pool_current(s)) return false;
     for (std::size_t i = 0; i < s.made; ++i)
-        if (!mask(service.api.collides, s.shapes[i], r::safe_world_collisions) || !shape_current(s, i)) return false;
+        if (!collision_mask(s) || !mask(service.api.collides, s.shapes[i], collision_mask(s)) || !shape_current(s, i)) return false;
     if (!set_int(service.api.motion, s.body, 3) || !pool_current(s, true) || !touch(service.api.wake, s.body) || !pool_current(s, true)) return false;
     s.active = true;
     return true;
@@ -694,7 +705,7 @@ bool parked_witness(const Slot& s) noexcept {
             !peek(shape_bodies + at * 4, body) || body != s.body.index ||
             !peek(owners + at * 4, owner) || owner != r::unassigned_shape_owner ||
             !peek(categories + at * 4, category) || category != r::safe_categories ||
-            // Exactly zero: an active shape's 0x101 means it was never parked or was set again.
+            // Exactly zero: an active shape's preset mask means it was never parked or was set again.
             !peek(with + at * 4, collides) || collides != 0) return false;
     }
     return body_current(s);

@@ -99,8 +99,11 @@ struct FakeGame final : Game {
     unsigned batch_refusal_casts{};
     bool batch_refusal_accounting_valid{true};
     body_query::Request last_batch;
+    // The collision preset of every definition forwarded to the game, in order.
+    std::vector<owned_body::CollisionPreset> body_create_presets;
     std::string body_create(std::uint64_t owner, const owned_body::Definition& definition, owned_body::Handle& handle) override {
         ++body_create_calls;
+        body_create_presets.push_back(definition.collision);
         if (!owned_body::valid(definition) || owned.size() >= owned_body::retained_capacity) return "definition or capacity";
         if (!test_body_create_refusal.empty()) return test_body_create_refusal;
         ++body_creates;
@@ -2121,6 +2124,16 @@ void effects_require_resident_roots() {
     try { (void)parse_manifest(manifest(R"("world.physics.reuse")")); }
     catch (const std::exception&) { denied = true; }
     check(denied, "Body reuse does not come without the world physics permission");
+    // world.physics.collide only widens create, as reuse does, so like it it is refused without
+    // the world.physics permission that create needs.
+    std::string collide_alone;
+    try { (void)parse_manifest(manifest(R"("world.physics.collide")")); }
+    catch (const std::exception& error) { collide_alone = error.what(); }
+    check(collide_alone == "world.physics.collide also needs the world.physics permission",
+        "A manifest asking for world.physics.collide alone was not refused for the missing world.physics: " + collide_alone);
+    const auto collide = parse_manifest(manifest(R"("world.physics", "world.physics.collide")"));
+    check(collide.permissions.contains("world.physics.collide") && collide.permissions.contains("world.physics"),
+        "A manifest naming world.physics.collide does not load");
 }
 
 void expired_effects_return_their_quota() {
@@ -2522,6 +2535,12 @@ void plugin_approval_follows_the_plugins_own_files() {
           "Permissions come under a category each, the riskiest first");
     const auto sound = std::find_if(groups.begin(), groups.end(), [](const auto& g) { return g.category == "SOUND"; });
     check(sound != groups.end() && sound->phrases.size() == 2 && sound->risk == Risk::grey, "A category lists each of its permissions once");
+    // world.physics.collide is red like the world.physics it extends: both of the WORLD category's
+    // phrases are at its own risk, so the collide phrase is not listed among the lesser ones.
+    const auto collide_groups = permission_groups(parse_manifest(manifest(R"("world.physics", "world.physics.collide")")));
+    check(collide_groups.size() == 1 && collide_groups.front().category == "WORLD" && collide_groups.front().risk == Risk::red &&
+              collide_groups.front().phrases.size() == 2 && collide_groups.front().loud == 2,
+          "world.physics.collide is not rated red beside world.physics");
     const auto input_groups = permission_groups(parse_manifest(manifest(R"("input", "input.write")")));
     check(input_groups.size() == 1 && input_groups.front().category == "INPUT" &&
           input_groups.front().phrases.size() == 2 && input_groups.front().risk == Risk::amber &&
@@ -2567,6 +2586,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         if (name == "events.physics.geometry") requested = R"("events.physics", "events.physics.geometry")";
         if (name == "world.physics.reuse") requested = R"("world.physics", "world.physics.reuse")";
         if (name == "effects.game") requested = R"("effects", "effects.game")";
+        if (name == "world.physics.collide") requested = R"("world.physics", "world.physics.collide")";
         const auto requested_prompt = approval_prompt(permission_groups(parse_manifest(manifest(requested))));
         check(requested_prompt.find("\n- ") != std::string::npos && requested_prompt.find("No special permissions") == std::string::npos,
               "A request for " + std::string(name) + " has a capability summary");
@@ -2579,6 +2599,9 @@ void plugin_approval_follows_the_plugins_own_files() {
         if (name == "hud.score")
             check(requested_prompt.find("its own tricks and points in skate.'s score HUD (they never count)") != std::string::npos,
                   "The score HUD permission says what it shows never counts");
+        if (name == "world.physics.collide")
+            check(requested_prompt.find("physical bodies that hit traffic too, and push them around") != std::string::npos,
+                  "The collide permission says its bodies hit traffic");
     }
 
     // Every requested permission group contributes a capability summary, while the card remains bounded.
@@ -2915,9 +2938,10 @@ void plugins_command_every_step_when_the_tick_precedes_the_synchronizer() {
     }
 }
 // How a plugin learns, before it relies on it, that this runtime queues a second command:
-// reskate.world.physics.limits() returns {pending_commands = 2}. A runtime whose inbox holds one
+// reskate.world.physics.limits() returns {pending_commands = 2, ...}. A runtime whose inbox holds one
 // command has no limits function. It needs world.physics like every other call there, runs on
-// the client only, and nothing readable without the permission says the number.
+// the client only, and nothing readable without the permission says the number. It also lists the
+// collision presets create takes, so a plugin can tell a runtime with them from one without.
 void plugins_read_how_many_commands_a_body_holds_pending() {
     TestEnvironment environment;
     Host host(environment, Side::client);
@@ -2927,10 +2951,19 @@ void plugins_read_how_many_commands_a_body_holds_pending() {
         assert(type(limits) == "table" and getmetatable(limits) == nil, "limits is a plain table")
         assert(type(limits.pending_commands) == "number" and limits.pending_commands == 2, "limits did not say the inbox holds two pending commands")
         local count = 0
-        for key in limits do assert(key == "pending_commands", key); count += 1 end
-        assert(count == 1, "limits says more than it was asked to")
+        for key in limits do assert(key == "pending_commands" or key == "collision_presets", key); count += 1 end
+        assert(count == 2, "limits says more than it was asked to")
+        local presets = limits.collision_presets
+        assert(type(presets) == "table" and getmetatable(presets) == nil and #presets == 2 and presets[1] == "world" and presets[2] == "camera",
+            "limits did not list the world and camera collision presets")
+        local entries = 0
+        for _ in presets do entries += 1 end
+        assert(entries == 2, "the preset list has entries beyond its two names")
         limits.pending_commands = 9
+        presets[1], presets[3] = "all", "terrain"
         assert(P.limits().pending_commands == 2, "a plugin changed what limits returns")
+        local again = P.limits().collision_presets
+        assert(#again == 2 and again[1] == "world" and again[2] == "camera", "a plugin changed the preset list limits returns")
         assert(not pcall(P.limits, 1) and not pcall(P.limits, {}), "limits takes no arguments")
         -- What it says is true of submit: the next sample's command queues behind a pending one.
         local h = assert(P.create({mass = 12, inertia = v(2, 3, 4), position = v(0, 2, 0), rotation = {0, 0, 0, 1},
@@ -3161,6 +3194,88 @@ void native_body_permission_and_client_boundary_are_enforced() {
     server.apply({server_plugin});
     running(server, "server-body", server_environment);
     check(server_environment.fake.body_creates == 0 && server_environment.fake.body_reuse_requests.empty(), "server reached native body creation");
+}
+
+// create's collision_preset: only the strings "world" and "camera", never a number or another
+// name, so no raw mask can be expressed. "world" (and no field) is today's body and needs only
+// world.physics; "camera" also needs world.physics.collide, checked before anything is created or
+// counted. The preset reaches the game as asked for, with options and with reuse too.
+void plugins_choose_a_body_collision_preset() {
+    const std::string definition = R"(
+        local P, v = reskate.world.physics, vector.create
+        local function d(preset)
+            return {mass = 12, inertia = v(2, 3, 4), position = v(0, 2, 0), rotation = {0, 0, 0, 1},
+                capsules = {{a = v(0, 0, 0), b = v(0, .5, 0), radius = .1}}, collision_preset = preset}
+        end
+        local function refused_value(preset)
+            local ok, why = pcall(P.create, d(preset))
+            assert(not ok and string.find(why, 'collision_preset is "world" or "camera"', 1, true), tostring(preset) .. ": " .. tostring(why))
+        end
+        local bad = {1, 0x40080303, 0x101, 0, true, false, {}, {"camera"}, "World", "CAMERA", "camera ", " world", "", "all", "terrain",
+            "static", "camera\0", vector.create(1, 0, 0)}
+    )";
+    {
+        TestEnvironment environment;
+        Host host(environment, Side::client);
+        host.apply({script("preset-world-only", definition + R"(
+            assert(type(P.create(d(nil))) == "userdata", "a definition without a preset was refused")
+            assert(select("#", P.create(d("world"))) == 1, "naming world changed plain create")
+            for _, value in bad do refused_value(value) end
+            local ok, why = pcall(P.create, d("camera"))
+            assert(not ok and string.find(why, 'reskate.world.physics.create collision_preset "camera" needs the "world.physics.collide" permission', 1, true),
+                tostring(why))
+            ok, why = pcall(P.create, d("camera"), {reuse = false})
+            assert(not ok and string.find(why, "world.physics.collide", 1, true), tostring(why))
+            local body, none, origin = P.create(d("world"), {reuse = false})
+            assert(type(body) == "userdata" and none == nil and origin == "allocated", "world with options needs only world.physics")
+            reskate.log("world needs no new permission")
+        )", R"("world.physics")")});
+        running(host, "preset-world-only", environment);
+        const auto& fake = environment.fake;
+        check(environment.logged("world needs no new permission"), environment.all());
+        check(fake.body_create_calls == 3 && fake.body_creates == 3 && fake.body_reuse_requests.size() == 1 &&
+            fake.body_create_presets == std::vector<owned_body::CollisionPreset>(3, owned_body::CollisionPreset::world),
+            "a refused preset reached the game, or a world body did not reach it as world");
+    }
+    {
+        TestEnvironment environment;
+        Host host(environment, Side::client);
+        host.apply({script("preset-camera", definition + R"(
+            for _, value in bad do refused_value(value) end
+            assert(type(P.create(d("camera"))) == "userdata", "camera was refused with world.physics.collide")
+            assert(type(P.create(d("world"))) == "userdata" and type(P.create(d(nil))) == "userdata", "world was refused with world.physics.collide")
+            local body, none, origin = P.create(d("camera"), {reuse = false})
+            assert(type(body) == "userdata" and none == nil and origin == "allocated", "camera with options")
+            local reused, why, how = P.create(d("camera"), {reuse = true})
+            assert(type(reused) == "userdata" and why == nil and how == "reused", "camera with reuse")
+            reskate.log("camera chosen")
+        )", R"("world.physics", "world.physics.collide", "world.physics.reuse")")});
+        running(host, "preset-camera", environment);
+        const auto& fake = environment.fake;
+        using owned_body::CollisionPreset;
+        check(environment.logged("camera chosen"), environment.all());
+        check(fake.body_create_presets == std::vector<CollisionPreset>{CollisionPreset::camera, CollisionPreset::world, CollisionPreset::world,
+            CollisionPreset::camera, CollisionPreset::camera} && fake.body_reuse_requests.size() == 2 &&
+            !fake.body_reuse_requests[0].second && fake.body_reuse_requests[1].second,
+            "the preset or the reuse flag did not reach the game as asked");
+    }
+    {
+        // Without the permission, camera with reuse is refused before the tick's one reuse request is spent.
+        TestEnvironment environment;
+        Host host(environment, Side::client);
+        host.apply({script("preset-reuse-no-collide", definition + R"(
+            local ok, why = pcall(P.create, d("camera"), {reuse = true})
+            assert(not ok and string.find(why, "world.physics.collide", 1, true), tostring(why))
+            local body, none, how = P.create(d("world"), {reuse = true})
+            assert(type(body) == "userdata" and none == nil and how == "reused", "the refused camera reuse spent the tick's reuse")
+            reskate.log("camera reuse refused first")
+        )", R"("world.physics", "world.physics.reuse")")});
+        running(host, "preset-reuse-no-collide", environment);
+        const auto& fake = environment.fake;
+        check(environment.logged("camera reuse refused first") && fake.body_reuse_requests.size() == 1 &&
+            fake.body_create_presets == std::vector<owned_body::CollisionPreset>{owned_body::CollisionPreset::world},
+            "a camera reuse without world.physics.collide reached the game\n" + environment.all());
+    }
 }
 
 std::string batch_main(std::string body) {
@@ -10374,6 +10489,7 @@ int main() {
         run(plugins_command_every_step_when_the_tick_precedes_the_synchronizer);
         run(plugins_reuse_their_own_parked_bodies);
         run(native_body_permission_and_client_boundary_are_enforced);
+        run(plugins_choose_a_body_collision_preset);
         run(body_prepare_host_fixture_v1);
         run(owned_body_batches_are_permissioned_opaque_and_transactional);
         run(body_contact_details_are_known_and_epoch_bound);

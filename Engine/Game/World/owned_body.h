@@ -19,16 +19,34 @@ inline constexpr std::uint64_t command_lifetime_ms = 100;
 inline constexpr float maximum_force = 40000, maximum_torque = 4000, maximum_impulse = 600;
 
 struct Capsule { Vec a{}, b{}; float radius{}; };
+// What a body's capsules collide with, fixed when it is created and named, never a mask. world:
+// the static world alone, which every owned body had before presets. camera: the static world and
+// what the game's camera treats as solid, traffic vehicles among them. The masks are the Build
+// layer's (rigid_bodies.h); this contract only names them. A body the service has to give up
+// without parking it (the client left its phase, a session began, an arming write did not hold)
+// is left as it is, as before presets, and so keeps its mask while its world lasts: a camera body
+// given up that way stays solid to traffic.
+enum class CollisionPreset : std::uint8_t { world, camera };
+inline constexpr std::array<CollisionPreset, 2> collision_presets{CollisionPreset::world, CollisionPreset::camera};
+inline const char* name(CollisionPreset value) noexcept {
+    switch (value) {
+    case CollisionPreset::world: return "world";
+    case CollisionPreset::camera: return "camera";
+    }
+    return nullptr;
+}
 struct Definition {
     std::array<Capsule, maximum_capsules> capsules{};
     std::size_t count{};
     float mass{};
     Vec inertia{}, position{};
     Quaternion rotation{};
+    CollisionPreset collision{CollisionPreset::world};
 };
 // What a parked body keeps from its definition: the capsules, mass and inertia, compared bit for
 // bit, so a re-activated body is exactly the body that was asked for. Position and rotation say
-// only where it starts, and may differ.
+// only where it starts, and may differ. So may the collision preset: a parked body's shapes
+// collide with nothing, and re-activation arms them with the preset asked for then.
 inline bool same_shape(const Definition& a, const Definition& b) noexcept {
     const auto same = [](float x, float y) { return std::bit_cast<std::uint32_t>(x) == std::bit_cast<std::uint32_t>(y); };
     const auto same_vec = [&](const Vec& x, const Vec& y) { return same(x[0], y[0]) && same(x[1], y[1]) && same(x[2], y[2]); };
@@ -116,6 +134,7 @@ inline bool calibrated(float seconds) noexcept {
     return std::isfinite(seconds) && std::abs(static_cast<double>(seconds) - native_seconds) <= 1e-7;
 }
 inline bool valid(const Definition& value) noexcept {
+    if (!name(value.collision)) return false;
     if (!value.count || value.count > maximum_capsules || !std::isfinite(value.mass) ||
         value.mass < 1 || value.mass > 1000 || !finite(value.inertia, 10000) || !finite(value.position, 100000)) return false;
     for (float v : value.inertia) if (v < .01f) return false;

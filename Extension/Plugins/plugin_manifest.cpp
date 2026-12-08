@@ -33,7 +33,11 @@ namespace {
 // query_preset "all" (a filter that tests every shape with a category, actors' shapes included).
 // It grants no force, raw filter, exclusion or actor identity. probe_batch's
 // require_named_actor_categories_absent shows no category and needs only "world.physics" and
-// "world.raycast". "world.physics.reuse" needs "world.physics" too and lets create re-activate
+// "world.raycast". "world.physics.collide" needs "world.physics" too, since like reuse it only
+// widens create: it lets create name the collision preset "camera", so its
+// body collides with what the game's camera treats as solid (traffic among it) as well as the
+// static world; "world" and a definition with no preset need only "world.physics". It grants no
+// mask, category, force or other body. "world.physics.reuse" needs "world.physics" too and lets create re-activate
 // a body this same VM instance parked, with identical capsules, mass and inertia, instead of
 // spending another of the process's native allocations; it grants no slot choice, mask, force or
 // other owner's body. A manifest's "resident" list and "variants" are the merge's
@@ -65,10 +69,10 @@ namespace {
 // Extension/Multiplayer/Session/skater_copy.h): this game's alone, never in a session, nothing sent.
 // "replay" grants nothing yet: no API checks it. It stays known so a manifest that lists it still
 // loads (an unknown permission refuses the whole manifest).
-constexpr std::array<std::string_view, 72> permissions{
+constexpr std::array<std::string_view, 73> permissions{
     "console", "storage", "overlay", "menu", "ui.screen", "input", "input.lease", "input.capture", "input.write", "hud", "events.tricks", "events.skater",
     "skater.read", "skater.teleport", "skater.control", "skater.animation", "trainer", "camera",
-    "world.raycast", "world.vehicles", "world.physics", "world.physics.observe", "world.physics.reuse", "world.objects", "world.entities", "world.environment", "world.ai", "travel", "session.read",
+    "world.raycast", "world.vehicles", "world.physics", "world.physics.observe", "world.physics.collide", "world.physics.reuse", "world.objects", "world.entities", "world.environment", "world.ai", "travel", "session.read",
     "session.skaters", "session.nametags", "net.session", "net.http", "voice.control", "chat.read",
     "chat.send", "chat.local", "chat.commands", "server", "server.parks", "throwdowns", "replay", "music", "progression.read", "settings.read", "audio.ui", "audio", "outfit", "board", "mods.read",
     "events.physics", "game.speed", "files", "variants", "settings.write", "room", "capture", "effects", "events.physics.geometry", "viewmodel", "strings", "outfit.stand_ins",
@@ -191,6 +195,8 @@ Manifest parse_manifest(std::string_view text) {
         throw std::runtime_error("world.physics.reuse also needs the world.physics permission");
     if (result.permissions.contains("effects.game") && !result.permissions.contains("effects"))
         throw std::runtime_error("effects.game also needs the effects permission");
+    if (result.permissions.contains("world.physics.collide") && !result.permissions.contains("world.physics"))
+        throw std::runtime_error("world.physics.collide also needs the world.physics permission");
     if (json.contains("effects")) {
         const auto& list = json.at("effects");
         if (!result.permissions.contains("effects") || !list.is_array() || list.size() > 128)

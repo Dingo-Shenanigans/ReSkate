@@ -1092,6 +1092,7 @@ void the_next_steps_command_queues_behind_a_pending_one_in_the_service() {
 
 #include "body_prepare_source_fixture.inc"
 #include "body_reuse_source_fixture.inc"
+#include "body_collision_preset_source_fixture.inc"
 
 // Two pending commands through the actual produce(), the synchronizer hook's body, with the
 // reuse fixture's recording setters standing in for the native force and torque calls. The
@@ -1324,6 +1325,13 @@ int main() {
         run("a_failed_setter_bars_reuse_after_a_clean_park", a_failed_setter_bars_reuse_after_a_clean_park);
         run("a_body_parked_too_recently_is_pending_not_allocated", a_body_parked_too_recently_is_pending_not_allocated);
         run("reactivation_writes_hold_the_service_lock", reactivation_writes_hold_the_service_lock);
+        run("collision_preset_masks_are_the_build_headers", collision_preset_masks_are_the_build_headers);
+        run("the_world_preset_writes_and_checks_todays_mask", the_world_preset_writes_and_checks_todays_mask);
+        run("the_camera_preset_writes_and_checks_its_own_mask", the_camera_preset_writes_and_checks_its_own_mask);
+        run("an_arming_write_that_did_not_hold_is_refused", an_arming_write_that_did_not_hold_is_refused);
+        run("release_parks_a_camera_body_to_zero_masks", release_parks_a_camera_body_to_zero_masks);
+        run("reuse_arms_the_preset_asked_for_now", reuse_arms_the_preset_asked_for_now);
+        run("an_unnamed_preset_is_refused_before_anything", an_unnamed_preset_is_refused_before_anything);
         run("the_producer_applies_two_pending_commands_each_in_its_own_step", the_producer_applies_two_pending_commands_each_in_its_own_step);
         run("a_faulting_setter_on_the_first_pending_command_rejects_the_second", a_faulting_setter_on_the_first_pending_command_rejects_the_second);
         run("the_producer_expires_each_pending_command_by_its_own_deadline", the_producer_expires_each_pending_command_by_its_own_deadline);
