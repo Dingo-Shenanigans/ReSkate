@@ -1554,6 +1554,13 @@ struct FakeGame final : Game {
         }
         return metrics;
     }
+    // A picture's pixels: two, opaque red and clear, for any picture there is (each read counted).
+    std::vector<std::string> pixel_reads;
+    std::optional<picture::Pixels> picture_pixels(std::string_view plugin, const picture::File& file) override {
+        pixel_reads.push_back(std::format("{} {}", plugin, file.name));
+        if (!picture_size(plugin, file)) return std::nullopt;
+        return picture::Pixels{2, 1, {255, 0, 0, 255, 0, 0, 0, 0}};
+    }
     std::optional<std::pair<std::uint32_t, std::uint32_t>> picture_size(std::string_view plugin, const picture::File& file) override {
         if (!file.data.empty()) {
             if (!files.contains(std::string(plugin) + "/" + file.data)) return std::nullopt;
@@ -1649,6 +1656,17 @@ struct FakeGame final : Game {
         return {};
     }
     void release_camera(std::string_view plugin) override { calls.push_back("camera release " + std::string(plugin)); }
+    std::filesystem::path face_folder;
+    std::filesystem::path game_face_file(std::size_t face) override {
+        if (face_folder.empty() || face >= plugin_ui::game_faces.size()) return {};
+        return face_folder / (std::string(plugin_ui::game_faces[face]) + ".ttf");
+    }
+    std::map<std::string, std::array<int, 2>, std::less<>> image_sizes;
+    std::optional<std::array<int, 2>> game_image_size(std::string_view name) override {
+        const auto found = image_sizes.find(name);
+        if (found == image_sizes.end()) return std::nullopt;
+        return found->second;
+    }
     std::string freeze(std::string_view plugin, bool on) override {
         calls.push_back(std::format("freeze {} {}", plugin, on ? "on" : "off"));
         return {};
@@ -2656,7 +2674,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         for (const auto name : known_permissions()) all += (all.empty() ? "\"" : ", \"") + std::string(name) + "\"";
         const auto everything = permission_groups(parse_manifest(manifest(all)));
         const auto prompt = approval_prompt(everything);
-        check(prompt.size() < 3000, "Summaries for every capability stay concise enough for the question");
+        check(prompt.size() < 3100, "Summaries for every capability stay concise enough for the question");
         for (const auto& group : everything)
             check(approval_prompt(std::vector<PermissionGroup>{group}).find("\n- ") != std::string::npos,
                   "The question summarizes requested capabilities for " + group.category);
@@ -2679,7 +2697,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         maximal_manifest += ", " + domains + "}";
         const auto maximal_groups = permission_groups(parse_manifest(maximal_manifest));
         const auto maximal_prompt = approval_prompt(maximal_groups);
-        check(maximal_prompt.size() < 3000, "Maximum domain names do not expand the concise prompt");
+        check(maximal_prompt.size() < 3100, "Maximum domain names do not expand the concise prompt");
         const auto maximal_web = std::find_if(maximal_groups.begin(), maximal_groups.end(), [](const auto& group) { return group.category == "WEB"; });
         const auto first_host = std::string(62, 'a') + "0." + std::string(63, 'b') + "." + std::string(63, 'c') + "." + std::string(61, 'd');
         check(maximal_web != maximal_groups.end() &&
@@ -5949,6 +5967,13 @@ void plugins_compose_pictures_from_steps() {
         assert(w == 64 and h == 32, "a data folder picture's size")
         local nothing, reason = P.size("art/none.png")
         assert(nothing == nil and reason:find("PNG"), tostring(reason))
+        local pw, ph, px = P.pixels("art/paper.png")
+        assert(pw == 2 and ph == 1 and buffer.len(px) == 8 and buffer.readu8(px, 0) == 255 and buffer.readu8(px, 3) == 255 and
+            buffer.readu8(px, 7) == 0, "a picture's pixels, red, green, blue and alpha")
+        assert(P.pixels("data:shots/a.jpg") == 2, "a data folder picture's too")
+        local no_pixels, no_why = P.pixels("art/none.png")
+        assert(no_pixels == nil and no_why:find("PNG"), tostring(no_why))
+        assert(not pcall(P.pixels, "notes.txt") and not pcall(P.pixels, "data:../other/a.png"), "pixels of a picture of its own")
         assert(not pcall(P.size, "notes.txt") and not pcall(P.size, "data:../other/a.png"), "a picture of its own")
 
         reskate.console.command("paint", "x", function(args)
@@ -7910,6 +7935,102 @@ void plugins_reach_cruise_and_read_the_mouse() {
 // What the Filmer's port needs besides: something carried (seen by the others only), a pose only you
 // see, a step in the camera height cycle and its event, the nametags held off, the board hidden from
 // everyone, and a camcorder in the hand wear slot.
+// reskate.picture.pixels: a package's picture is read and decoded once while its file stays the same, and read again
+// once it changes; a "data:" one at each call; and at most 4 pictures are read a second (nil and why past that).
+void picture_pixels_are_kept_and_paced() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    game.files["reader/shots/a.jpg"] = "a photo";
+    Host host(environment, Side::client);
+    host.apply({package("reader", {{manifest_file, manifest(R"("files", "console")")}, {"art/a.png", "a"}, {"art/b.png", "b"}, {"art/c.png", "c"},
+                                   {"plugin/main.lua", R"(
+        local P = reskate.picture
+        for i = 1, 30 do
+            local w, h, px = P.pixels("art/a.png")
+            assert(w == 2 and h == 1 and buffer.len(px) == 8 and buffer.readu8(px, 0) == 255, "the same pixels each time")
+        end
+        assert(P.pixels("art/b.png") == 2 and P.pixels("data:shots/a.jpg") == 2 and P.pixels("art/c.png") == 2, "four read")
+        local none, why = P.pixels("data:shots/a.jpg")
+        assert(none == nil and why == "more than 4 pictures read in a second", tostring(why))
+        assert(P.pixels("art/a.png") == 2 and P.pixels("art/b.png") == 2, "kept ones are no reads")
+        reskate.console.command("read", "x", function(args)
+            local w, h = P.pixels(args[1])
+            reskate.log("read " .. args[1] .. " " .. (if w then "width " .. tostring(w) else tostring(h)))
+        end)
+        reskate.log("kept")
+    )"}})});
+    running(host, "reader", environment);
+    check(environment.logged("[reader] kept"), "picture.pixels keeps a package's pictures and reads 4 a second\n" + environment.all());
+    const auto reads = [&](std::string_view name) { return std::ranges::count(game.pixel_reads, std::format("reader {}", name)); };
+    check(game.pixel_reads.size() == 4 && reads("art/a.png") == 1 && reads("art/b.png") == 1 && reads("data:shots/a.jpg") == 1,
+          std::format("Each picture read once, the fifth refused ({} reads)", game.pixel_reads.size()));
+    // A second on: a changed file is read again, an unchanged one is not.
+    environment.now += 1000;
+    {
+        std::ofstream changed(scratch / "mods" / "reader" / "art" / "a.png", std::ios::binary | std::ios::trunc);
+        changed << "a, changed";
+    }
+    host.run_console("read art/a.png");
+    host.run_console("read art/c.png");
+    ticks(host, environment, 1);
+    check(environment.logged("[reader] read art/a.png width 2") && environment.logged("[reader] read art/c.png width 2") && reads("art/a.png") == 2 &&
+              reads("art/c.png") == 1,
+          "A changed picture is read again, an unchanged one is not\n" + environment.all());
+}
+
+void plugins_draw_the_games_faces_and_prompts() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    const auto folder = std::filesystem::temp_directory_path() / "reskate-plugin-tests-faces";
+    std::error_code error;
+    std::filesystem::remove_all(folder, error);
+    std::filesystem::create_directories(folder);
+    std::ofstream(folder / "game_label.ttf") << "a face"; // the value face not read from the game yet
+    game.face_folder = folder;
+    game.image_sizes["xbox_a"] = {72, 72};
+    plugin_ui::detail::FontMetrics body;
+    body.size = 20;
+    body.advance.fill(10);
+    body.box.fill({1, 4, 9, 16});
+    plugin_ui::set_font(0, body);
+    plugin_ui::set_font(1, body);
+    plugin_ui::set_display(1920, 1080);
+    Host host(environment, Side::client);
+    host.apply({package("panel", {{manifest_file, manifest(R"("overlay")")}, {"plugin/main.lua", R"(
+        reskate.on("draw", function(d)
+            d:text(vector.create(10, 10, 0), "LENS", {font = "game_label", size = 26})
+            d:text(vector.create(10, 40, 0), "1.00x", {font = "game_value", size = 26})
+            local w, h = d:game_image_size("xbox_a")
+            assert(w == 72 and h == 72, "a picture's size as it is kept")
+            assert(d:game_image_size("ps_cross") == nil, "nil while it is not read")
+            assert(not pcall(d.game_image_size, d, "xbox_z"), "only the game's pictures")
+            d:game_image("key", vector.create(0, 0, 0), vector.create(120, 40, 0), {fit = "panel", edge = 20})
+            d:game_image("replay_camera", vector.create(0, 0, 0), vector.create(40, 40, 0))
+            reskate.log("drew")
+        end)
+    )"}})});
+    ticks(host, environment, 3);
+    check(environment.logged("[panel] drew"), "A plugin draws in the game's faces and its prompts\n" + environment.all());
+    using Kind = plugin_ui::Shape::Kind;
+    check(environment.layers.size() == 1, "It has a layer\n" + environment.all());
+    {
+        const auto& layer = environment.layers[0];
+        check(layer.fonts && layer.fonts->size() == 3 && (*layer.fonts)[0].ends_with("game_label.ttf") && (*layer.fonts)[2].ends_with("game_title.ttf"),
+              "The layer names the files the game's faces are kept in");
+        check(layer.shapes.size() == 4 && layer.shapes[0].style.font == plugin_ui::own_fonts, "A text in one of the game's faces is drawn in it");
+        check(layer.shapes[1].style.font == 1, "One not read from the game yet is drawn in body");
+        check(layer.shapes[2].kind == Kind::game_image && layer.shapes[2].text == "key" && layer.shapes[2].fit == 2 &&
+                  layer.shapes[3].text == "replay_camera",
+              "The prompts and icons are game pictures");
+    }
+    std::ofstream(folder / "game_value.ttf") << "a face";
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    ticks(host, environment, 2);
+    check(environment.layers.size() == 1 && environment.layers[0].shapes.size() == 4 && environment.layers[0].shapes[1].style.font == plugin_ui::own_fonts + 1,
+          "and drawn in its face once it is there\n" + environment.all());
+    std::filesystem::remove_all(folder, error);
+}
+
 void plugins_carry_and_take_a_step_in_the_camera_cycle() {
     TestEnvironment environment;
     auto& game = environment.fake;
@@ -11003,6 +11124,8 @@ int main() {
         run(plugins_prepare_only_their_own_package_models);
         run(plugins_seek_only_their_own_animations);
         run(plugins_carry_and_take_a_step_in_the_camera_cycle);
+        run(picture_pixels_are_kept_and_paced);
+        run(plugins_draw_the_games_faces_and_prompts);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);

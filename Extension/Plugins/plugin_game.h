@@ -863,11 +863,18 @@ public:
     // The size in pixels of a picture of the package or of the data folder; nothing for one a step
     // would not draw.
     virtual std::optional<std::pair<std::uint32_t, std::uint32_t>> picture_size(std::string_view /*plugin*/, const picture::File&) { return std::nullopt; }
+    // A picture file's pixels, decoded (picture::decode): nothing for a file that is not a PNG or JPEG it decodes.
+    virtual std::optional<picture::Pixels> picture_pixels(std::string_view /*plugin*/, const picture::File&) { return std::nullopt; }
     // ---- a plugin's own fonts (its manifest's "fonts"; style.font in a drawn text) -----------------------
     // The metrics of a font file of the plugin's package, for d:measure and d:glyph, as the overlay
     // draws a text in it: each character's advance, with no kerning (plugin_ui.h's FontMetrics, `own`).
     // `path` is the font's in the package and `file` where that is on disk. Nothing when the font
     // cannot be read: the plugin's texts in it are then set in "body". Asked once a font a load.
+    // The file one of the game's own faces is kept in (plugin_ui::game_faces; Extension/UI/Overlay/game_faces.h), whether
+    // it is there yet or not (its reading starts when one is first asked for); none when it has no place.
+    virtual std::filesystem::path game_face_file(std::size_t /*face*/) { return {}; }
+    // One of the game's own pictures' size in pixels as it is kept (plugin_ui::game_images), once it has been read.
+    virtual std::optional<std::array<int, 2>> game_image_size(std::string_view /*name*/) { return std::nullopt; }
     virtual std::shared_ptr<const plugin_ui::detail::FontMetrics> plugin_font_metrics(std::string_view /*plugin*/, std::string_view /*path*/,
                                                                                       const std::filesystem::path& /*file*/) {
         return nullptr;

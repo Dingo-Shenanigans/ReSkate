@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <format>
 #include <optional>
 
@@ -333,11 +334,68 @@ struct PictureApi {
         lua_pushnumber(L, found->second);
         return 2;
     }
+    // pixels(picture): its pixels as Windows decodes them (a PNG or JPEG of at most 4096 x 4096): its width, its height
+    // and a buffer of width x height x 4 bytes, row after row from the top, each pixel's red, green, blue and alpha (8
+    // bits each, the colour multiplied by alpha); or nil and why. For a plugin that reads a picture of its own (a mask, a
+    // map, an overlay's see-through middle); the buffer counts towards the plugin's memory. A package's picture needs no
+    // permission, and is read and decoded once while its file stays the same (kept for the plugin: at most 64 MB of
+    // them); a "data:" one is a file call, read at each call. At most 4 pictures are read a second: past that it is nil
+    // and why.
+    static int pixels(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        const auto file = picture_file(L, plugin, 1);
+        if (!file.data.empty() && !within(plugin.services_.now_ms(), plugin.files_second_, plugin.file_calls_, plugin.limits_.file_calls_per_second))
+            luaL_error(L, "more than %d file calls in a second", plugin.limits_.file_calls_per_second);
+        // A package's picture as it was decoded, while its file is as it was then.
+        std::optional<Plugin::KeptPixels> stamp;
+        if (file.data.empty()) {
+            std::error_code error;
+            Plugin::KeptPixels now;
+            now.size = std::filesystem::file_size(file.file, error);
+            if (!error) now.written = std::filesystem::last_write_time(file.file, error);
+            if (!error) stamp = std::move(now);
+        }
+        std::shared_ptr<const picture::Pixels> found;
+        if (stamp)
+            if (const auto kept = plugin.kept_pixels_.find(file.name);
+                kept != plugin.kept_pixels_.end() && kept->second.size == stamp->size && kept->second.written == stamp->written)
+                found = kept->second.pixels;
+        if (!found) {
+            if (!within(plugin.services_.now_ms(), plugin.pixels_second_, plugin.pixel_reads_, picture::most_a_second))
+                return failed(L, std::format("more than {} pictures read in a second", picture::most_a_second));
+            std::optional<picture::Pixels> read;
+            {
+                const Plugin::Untimed untimed{plugin}; // reading and decoding it
+                read = game_of(plugin).picture_pixels(plugin.id(), file);
+            }
+            if (!read || read->rgba.size() != std::size_t{read->width} * read->height * 4)
+                return failed(L, "it is not a PNG or JPG of at most 4096 x 4096 pixels");
+            found = std::make_shared<const picture::Pixels>(std::move(*read));
+            if (stamp && found->rgba.size() <= picture::most_kept_pixels) {
+                if (const auto old = plugin.kept_pixels_.find(file.name); old != plugin.kept_pixels_.end()) {
+                    plugin.kept_pixel_bytes_ -= old->second.pixels->rgba.size();
+                    plugin.kept_pixels_.erase(old);
+                }
+                if (plugin.kept_pixel_bytes_ + found->rgba.size() > picture::most_kept_pixels || plugin.kept_pixels_.size() >= 8) {
+                    plugin.kept_pixels_.clear(); // the latest kept, not every one ever read
+                    plugin.kept_pixel_bytes_ = 0;
+                }
+                stamp->pixels = found;
+                plugin.kept_pixels_.emplace(file.name, std::move(*stamp));
+                plugin.kept_pixel_bytes_ += found->rgba.size();
+            }
+        }
+        lua_pushnumber(L, found->width);
+        lua_pushnumber(L, found->height);
+        void* bytes = lua_newbuffer(L, found->rgba.size());
+        if (!found->rgba.empty()) std::memcpy(bytes, found->rgba.data(), found->rgba.size());
+        return 3;
+    }
 };
 
 void install_picture_api(Plugin&, lua_State* L) {
     using P = PictureApi;
-    add_functions(L, "picture", {{"make", P::make}, {"text_width", P::text_width}, {"size", P::size}});
+    add_functions(L, "picture", {{"make", P::make}, {"text_width", P::text_width}, {"size", P::size}, {"pixels", P::pixels}});
 }
 void deliver_pictures(Plugin& plugin) { PictureApi::deliver(plugin); }
 }
