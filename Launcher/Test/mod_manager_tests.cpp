@@ -20,6 +20,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -628,6 +629,53 @@ int main() {
         check(launcher_mods::game_shader_cache().filename() == L"cache" &&
                   launcher_mods::game_shader_cache().parent_path().filename() == L"Skate",
               "The game's shader cache is ReSkate's own, under Game/Skate");
+    }
+
+    // An antivirus opens the files of a fresh unpack to scan them, and Windows will not rename a folder
+    // while a file in it is open: the install's last move waits a scan out instead of failing.
+    {
+        const auto scanned_mods = root / L"scanned" / L"Mods";
+        const auto staged = scanned_mods / L".reskate-install" / L"Scanned Mod" / L"layout.toc";
+        // Opens the unpacked file once the unpack is done, as a scan does, and lets it go `release_ms`
+        // later (or only once the install has given up, when that is negative). The install reports
+        // 1.0 just before its last move; if it ever stops doing so, the held_* checks below fail.
+        const auto install_scanned = [&](const fs::path& source, bool replace, int release_ms) {
+            HANDLE held = INVALID_HANDLE_VALUE;
+            std::thread scan;
+            std::atomic<bool> cancel{};
+            const auto failure = error_of([&] {
+                launcher_mods::install(scanned_mods, source, replace, [&](float fraction) {
+                    if (fraction < 1.f || held != INVALID_HANDLE_VALUE) return;
+                    held = CreateFileW(staged.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    if (held != INVALID_HANDLE_VALUE && release_ms >= 0)
+                        scan = std::thread([held, release_ms] { Sleep(static_cast<DWORD>(release_ms)); CloseHandle(held); });
+                }, cancel);
+            });
+            if (scan.joinable()) scan.join();
+            else if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+            return std::pair(held != INVALID_HANDLE_VALUE, failure);
+        };
+        make_zip(sources / L"scanned-v1.zip", {{"Scanned Mod/layout.toc", "v1"}});
+        make_zip(sources / L"scanned-v2.zip", {{"Scanned Mod/layout.toc", "v2"}});
+        make_zip(sources / L"scanned-v3.zip", {{"Scanned Mod/layout.toc", "v3"}});
+        const auto [held_new, new_failure] = install_scanned(sources / L"scanned-v1.zip", false, 300);
+        if (!new_failure.empty()) std::cerr << "  (" << new_failure << ")\n";
+        check(held_new && new_failure.empty() && read(scanned_mods / L"Scanned Mod" / L"layout.toc") == "v1" &&
+                  !fs::exists(scanned_mods / L".reskate-install"),
+              "A new mod goes in once the scan of its unpacked files is over");
+        const auto [held_update, update_failure] = install_scanned(sources / L"scanned-v2.zip", true, 300);
+        if (!update_failure.empty()) std::cerr << "  (" << update_failure << ")\n";
+        check(held_update && update_failure.empty() && read(scanned_mods / L"Scanned Mod" / L"layout.toc") == "v2" &&
+                  !fs::exists(scanned_mods / L".reskate-install"),
+              "An update goes in once the scan of its unpacked files is over");
+        install(scanned_mods, sources / L"scanned-v2.zip", true);
+        const auto [held_stuck, stuck_failure] = install_scanned(sources / L"scanned-v3.zip", true, -1);
+        check(held_stuck && stuck_failure.find("Could not move the mod into the Mods folder") != std::string::npos &&
+                  read(scanned_mods / L"Scanned Mod" / L"layout.toc") == "v2",
+              "A file that stays open still fails the install, and the installed copy stays as it was");
+        check(install(scanned_mods, sources / L"scanned-v3.zip", true) == "Scanned Mod" &&
+                  read(scanned_mods / L"Scanned Mod" / L"layout.toc") == "v3" && !fs::exists(scanned_mods / L".reskate-install"),
+              "Once nothing holds it, the same update goes in and nothing is left behind");
     }
 
     // Changes the game cannot make while it holds a mod's files: they wait for the next start.
