@@ -6,6 +6,7 @@
 #include "Engine/Core/Log/logging.h"
 #include "Extension/Plugins/plugin_camera.h"
 #include "Extension/Skater/xray.h"
+#include "depth_reuse.h"
 #include "inside_slots.h"
 #include "picture_camera.h"
 #include "shader_layers.h"
@@ -106,6 +107,9 @@ constexpr UINT measure_columns = 32; // the near distance's (ps_measure)
 // the CPU into reskate_light.
 constexpr UINT light_columns = 32;
 constexpr UINT measure_width = measure_columns + light_columns;
+static_assert(detail::state_unordered_access == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && detail::state_depth_write == D3D12_RESOURCE_STATE_DEPTH_WRITE &&
+                  detail::state_pixel_shader_resource == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+              "depth_reuse.h's states are d3d12.h's");
 constexpr UINT measure_pitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
 // Each slot's place in the readback buffer: a placed footprint's offset is 512-byte aligned
 // (D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) unless the device has OPTIONS13's unrestricted copies, so a slot is 512 bytes
@@ -301,10 +305,9 @@ struct Notes {
     bool stencil_state_known{};
     D3D12_RESOURCE_STATES stencil_state{}; // and its stencil plane's (the game moves the planes apart at times)
     bool unsafe{};         // a split or aliasing barrier on the colour or depth: no shader this frame
-    // The world's depth finished (made readable) on this list; and an aliasing barrier that can reach it (naming it, or naming
-    // no resource) after that on this list, or anywhere on it (for a finish on an earlier list of the batch): its memory may
-    // be something else's by the time it is copied, after the batch (snapshot_depth).
-    bool depth_finished_here{}, depth_aliased_after{}, depth_aliasing{};
+    // Whether the world's depth finished on this list, and an aliasing barrier that can reach it came after (depth_reuse.h):
+    // its memory may be something else's by the time it is copied, after the batch (snapshot_depth).
+    detail::ReuseNote depth_reuse;
     std::uint64_t last_written{}; // the kind (format, flags, compute or drawn) of the last full-size float picture written on it
     // The frame's last list: the screen goes from PRESENT to a render target on it, and the float
     // picture of the finished scene it puts there (with the UI, from a layer of its own) is moved from
@@ -801,16 +804,14 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
                 }
             }
         }
-        bool depth_finished = false, depth_readable = false, depth_aliased = false;
+        bool depth_finished = false;
+        detail::BatchReuse depth_batch; // (depth_reuse.h)
         std::uint64_t depth_frame = 0; // the frame of the view the depth was drawn with (the last list's to move it)
         for (UINT i = 0; i < count; ++i) {
             const auto found = s.notes.find(static_cast<ID3D12GraphicsCommandList*>(lists[i]));
             if (found == s.notes.end()) continue;
             const auto& n = found->second;
-            // The world's depth's memory reused after it was made readable in this batch: on an earlier list and any aliasing
-            // that can reach it on this one, or both on this one in that order.
-            if ((depth_readable && n.depth_aliasing) || n.depth_aliased_after) depth_aliased = true;
-            if (n.depth_finished_here) depth_readable = true;
+            depth_batch.add(n.depth_reuse); // (its depth's memory reused after it was finished in this batch, or not)
             if (n.depth_state_known) {
                 s.depth_state_known = true;
                 s.depth_state = n.depth_state;
@@ -854,7 +855,7 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
         forward();
         // Not copied from a batch that reused its memory after it was finished: the last copy stands (as for a frame where it
         // is not readable).
-        if (depth_finished && depth_aliased) {
+        if (depth_finished && depth_batch.reused) {
             std::lock_guard again(s.mutex);
             ++s.outcomes["the depth not copied: its memory reused after it was finished"];
         } else if (depth_finished) {
@@ -3500,9 +3501,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
             if (depth && (b.Aliasing.pResourceBefore == depth || b.Aliasing.pResourceAfter == depth || unnamed)) {
                 auto& s = shared();
                 std::lock_guard lock(s.mutex);
-                auto& n = s.notes[list];
-                n.depth_aliasing = true;
-                if (n.depth_finished_here) n.depth_aliased_after = true;
+                s.notes[list].depth_reuse.aliased();
             }
             return;
         }
@@ -3662,9 +3661,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
                 n.depth_state_known = true;
                 n.depth_state = b.Transition.StateAfter;
                 n.depth_frame = xray::view_frame();
-                if ((b.Transition.StateAfter & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) &&
-                    !(b.Transition.StateAfter & (D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_UNORDERED_ACCESS)))
-                    n.depth_finished_here = true;
+                n.depth_reuse.moved(b.Transition.StateAfter);
             }
             // The stencil plane (subresource 1: one mip, no array) where the barrier takes it.
             if (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || b.Transition.Subresource == 1) {
@@ -3734,6 +3731,9 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
         n.depth_state_known = true;
         n.depth_state = b.Transition.StateAfter;
         n.depth_frame = xray::view_frame();
+        // (As for the depth already known: taken here, finishing it on this list was not noted, and its memory reused after
+        // that later in the batch still had it copied; the review of #510.)
+        n.depth_reuse.moved(b.Transition.StateAfter);
         if (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
             n.stencil_state_known = true;
             n.stencil_state = b.Transition.StateAfter;
