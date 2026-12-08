@@ -106,6 +106,7 @@
 #include "Extension/Multiplayer/Hud/game_ui_state.h"
 #include <shellapi.h>
 #include "Engine/Core/Platform/launcher_support.h"
+#include "Extension/Rendering/export_videos.h"
 #include "Extension/Plugins/plugin_manifest.h"
 #include <algorithm>
 #include <array>
@@ -2555,6 +2556,21 @@ public:
         camera_releasing_ = true;
         camera_status_.clear();
     }
+    std::vector<ExportedVideo> exported_videos() override {
+        std::vector<ExportedVideo> result;
+        for (auto& video : export_videos::list()) result.push_back({std::move(video.name), video.bytes, video.written, video.ready});
+        return result;
+    }
+    std::string video_folder(std::string_view plugin) override { return export_videos::folder(plugin); }
+    std::string pick_video_folder(std::string_view plugin, std::string_view title) override { return export_videos::pick_folder(plugin, title); }
+    void forget_video_folder(std::string_view plugin) override { export_videos::forget_folder(plugin); }
+    std::string open_video_folder(std::string_view plugin) override { return export_videos::open_folder(plugin); }
+    std::string move_video(std::string_view plugin, std::string_view name) override { return export_videos::move(plugin, name); }
+    std::vector<VideoMove> video_moves(std::string_view plugin) override {
+        std::vector<VideoMove> result;
+        for (auto& move : export_videos::moved(plugin)) result.push_back({std::move(move.name), std::move(move.to), std::move(move.why)});
+        return result;
+    }
     std::string camera_status(std::string_view plugin) override {
         if (follower_ == plugin) return multiplayer::party_spectating() ? std::string{} : "Spectate is starting";
         if (camera_holder_ != plugin) return "it does not hold the camera";
@@ -2710,6 +2726,7 @@ public:
         }
         screen_shader::clear(plugin);
         world_shader::clear(plugin);
+        export_videos::forget(plugin);
         if (viewmodeler_ == plugin) {
             stop_rumble();
             input_scene_until_ = 0;

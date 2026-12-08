@@ -25,6 +25,7 @@
 #include "Extension/UI/Overlay/glyph_pages.h"
 #include "Extension/Customization/board_material.h"
 #include "Extension/Localization/text_overrides.h"
+#include "Extension/Rendering/export_videos.h" // (its windows' pace, pure)
 #include "miniz.h" // the tests pack the zips they hand the unpacker
 #include <algorithm>
 #include <chrono>
@@ -1649,6 +1650,40 @@ struct FakeGame final : Game {
         return {};
     }
     void release_camera(std::string_view plugin) override { calls.push_back("camera release " + std::string(plugin)); }
+    std::vector<ExportedVideo> videos;
+    std::map<std::string, std::string, std::less<>> video_folders;
+    std::map<std::string, std::vector<VideoMove>, std::less<>> video_moves_made;
+    std::vector<ExportedVideo> exported_videos() override { return videos; }
+    std::string video_folder(std::string_view plugin) override {
+        const auto found = video_folders.find(plugin);
+        return found == video_folders.end() ? std::string() : found->second;
+    }
+    std::string pick_video_folder(std::string_view plugin, std::string_view title) override {
+        calls.push_back(std::format("pick {} {}", plugin, title));
+        video_folders[std::string(plugin)] = "C:\\Users\\Someone\\Videos\\Clips\\";
+        return {};
+    }
+    void forget_video_folder(std::string_view plugin) override {
+        calls.push_back(std::format("forget {}", plugin));
+        video_folders.erase(std::string(plugin));
+    }
+    std::string open_video_folder(std::string_view plugin) override {
+        calls.push_back(std::format("open {}", plugin));
+        return {};
+    }
+    std::string move_video(std::string_view plugin, std::string_view name) override {
+        if (video_folder(plugin).empty()) return "the player has picked no folder for its videos";
+        calls.push_back(std::format("move {} {}", plugin, name));
+        video_moves_made[std::string(plugin)].push_back({std::string(name), std::string(name), {}});
+        return {};
+    }
+    std::vector<VideoMove> video_moves(std::string_view plugin) override {
+        const auto found = video_moves_made.find(plugin);
+        if (found == video_moves_made.end()) return {};
+        auto moves = std::move(found->second);
+        video_moves_made.erase(found);
+        return moves;
+    }
     std::string freeze(std::string_view plugin, bool on) override {
         calls.push_back(std::format("freeze {} {}", plugin, on ? "on" : "off"));
         return {};
@@ -2656,7 +2691,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         for (const auto name : known_permissions()) all += (all.empty() ? "\"" : ", \"") + std::string(name) + "\"";
         const auto everything = permission_groups(parse_manifest(manifest(all)));
         const auto prompt = approval_prompt(everything);
-        check(prompt.size() < 3000, "Summaries for every capability stay concise enough for the question");
+        check(prompt.size() < 3100, "Summaries for every capability stay concise enough for the question");
         for (const auto& group : everything)
             check(approval_prompt(std::vector<PermissionGroup>{group}).find("\n- ") != std::string::npos,
                   "The question summarizes requested capabilities for " + group.category);
@@ -2679,7 +2714,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         maximal_manifest += ", " + domains + "}";
         const auto maximal_groups = permission_groups(parse_manifest(maximal_manifest));
         const auto maximal_prompt = approval_prompt(maximal_groups);
-        check(maximal_prompt.size() < 3000, "Maximum domain names do not expand the concise prompt");
+        check(maximal_prompt.size() < 3100, "Maximum domain names do not expand the concise prompt");
         const auto maximal_web = std::find_if(maximal_groups.begin(), maximal_groups.end(), [](const auto& group) { return group.category == "WEB"; });
         const auto first_host = std::string(62, 'a') + "0." + std::string(63, 'b') + "." + std::string(63, 'c') + "." + std::string(61, 'd');
         check(maximal_web != maximal_groups.end() &&
@@ -7910,6 +7945,62 @@ void plugins_reach_cruise_and_read_the_mouse() {
 // What the Filmer's port needs besides: something carried (seen by the others only), a pose only you
 // see, a step in the camera height cycle and its event, the nametags held off, the board hidden from
 // everyone, and a camcorder in the hand wear slot.
+void plugins_move_exported_videos() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    game.videos = {{"replay 2.mp4", 1000, 2.0e9, false}, {"replay 1.mp4", 2000, 1.9e9, true}};
+    game.video_folders["rooted"] = "E:\\";
+    Host host(environment, Side::client);
+    host.apply({package("editor", {{manifest_file, manifest(R"("videos")")}, {"plugin/main.lua", R"(
+        local list = reskate.videos.list()
+        assert(#list == 2 and list[1].name == "replay 2.mp4" and not list[1].ready and list[2].ready and list[2].bytes == 2000 and
+            list[1].written == 2e9, "the game's videos, newest first")
+        assert(reskate.videos.folder() == nil, "no folder until the player picks one")
+        local ok, why = reskate.videos.move("replay 1.mp4")
+        assert(not ok and why:find("picked"), tostring(why))
+        assert(reskate.videos.pick_folder("Where your videos go"))
+        assert(reskate.videos.folder() == "Clips", "the folder picked, by its name alone: " .. tostring(reskate.videos.folder()))
+        assert(reskate.videos.move("replay 1.mp4"))
+        local moves = reskate.videos.moved()
+        assert(#moves == 1 and moves[1].name == "replay 1.mp4" and moves[1].to == "replay 1.mp4" and moves[1].why == nil, "how it ended")
+        assert(#reskate.videos.moved() == 0, "said once")
+        assert(not pcall(reskate.videos.move, string.rep("x", 300)), "a name is a file's")
+        assert(reskate.videos.open_folder())
+        reskate.videos.forget_folder()
+        assert(reskate.videos.folder() == nil, "forgotten")
+        reskate.log("moved")
+    )"}}), package("rooted", {{manifest_file, manifest(R"("videos")")}, {"plugin/main.lua", R"(
+        reskate.log("folder " .. tostring(reskate.videos.folder()))
+    )"}}), package("nosy", {{manifest_file, manifest()}, {"plugin/main.lua", R"(
+        reskate.log("videos " .. tostring(pcall(reskate.videos.list)) .. " " .. tostring(pcall(reskate.videos.pick_folder)))
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[editor] moved"), "reskate.videos lists, moves into the picked folder and says how it went\n" + environment.all());
+    check(environment.logged("[rooted] folder E:"), "A drive's root is told as its drive\n" + environment.all());
+    check(environment.all().find("Someone") == std::string::npos, "No plugin is told the folder's path");
+    check(game.called("pick editor Where your videos go") && game.called("move editor replay 1.mp4") && game.called("open editor") &&
+              game.called("forget editor"),
+          "Each reaches the game");
+    check(environment.logged("[nosy] videos false false") && !game.called("pick nosy"), "reskate.videos needs its permission");
+}
+
+// The windows reskate.videos opens over the game, paced (Extension/Rendering/export_videos.h WindowPace): File Explorer
+// once every 5 seconds, and the folder picker one at a time and not again until 5 seconds after it closed, however long
+// it was open.
+void a_plugins_windows_are_paced() {
+    namespace export_videos = dingosdk::export_videos;
+    export_videos::WindowPace pace;
+    check(pace.explorer(1000).empty(), "File Explorer opens");
+    check(pace.explorer(5999) == "File Explorer opens once every 5 seconds", "and not again within 5 seconds");
+    check(pace.explorer(6000).empty() && !pace.explorer(6000).empty(), "but 5 seconds on, once");
+    check(pace.picker(1000).empty(), "The folder picker opens");
+    check(pace.picker(2000) == "a folder picker is open already" && !pace.picker(90000).empty(), "and not again while it is open");
+    pace.closed(90000);
+    check(pace.picker(94999) == "the folder picker opens again 5 seconds after it closed", "nor within 5 seconds of its closing, open a minute and more");
+    check(pace.picker(95000).empty(), "then it opens again");
+    check(!pace.picker(95001).empty(), "one at a time");
+}
+
 void plugins_carry_and_take_a_step_in_the_camera_cycle() {
     TestEnvironment environment;
     auto& game = environment.fake;
@@ -11003,6 +11094,8 @@ int main() {
         run(plugins_prepare_only_their_own_package_models);
         run(plugins_seek_only_their_own_animations);
         run(plugins_carry_and_take_a_step_in_the_camera_cycle);
+        run(plugins_move_exported_videos);
+        run(a_plugins_windows_are_paced);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);
