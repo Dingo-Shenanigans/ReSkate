@@ -1,5 +1,7 @@
 #pragma once
 #include <algorithm>
+#include <cstddef>
+#include <deque>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -42,8 +44,14 @@ constexpr bool key_refused(std::string_view line) noexcept { return key_error(li
 inline constexpr double same_pick_seconds = 2.0;
 
 // Key errors kept waiting for their song at the most (each is paired as its load says so; past
-// this, one was lost, and none waiting is counted until a song plays).
-inline constexpr int most_unpaired_keys = 8;
+// this, one was lost, and none waiting is counted until they are all answered for or gone).
+inline constexpr std::size_t most_unpaired_keys = 8;
+
+// How long a key error waits for its song's NO_KEY, in seconds. librespot hands the answer to the
+// song's load as it logs the error, and the load says so at once (milliseconds); one not said by
+// then never will be (the load was let go of while it waited: the player skipped on), and it is let
+// go of, so it does not keep the ones after it from being counted.
+inline constexpr double key_answer_seconds = 5.0;
 
 // Counts the songs refused since a song last played, on the Spotify session that is on the device
 // now. Each song once for each pick: the device asks again for a song the game picked when its key
@@ -61,14 +69,19 @@ inline constexpr int most_unpaired_keys = 8;
 // answer (librespot logs it where the song is not known), and two songs' NO_KEY can come in the
 // other order from their errors. So a NO_KEY is counted only when every error waiting for its song
 // has the same code, when which one is its own does not matter: all refusals (code 1), counted;
-// all Spotify asking for fewer requests (code 2), not. Once the codes waiting are mixed, none of
-// them is counted, nor any after them, until all have been answered for or a song plays: a pairing
-// is not let go of on a guess (the review, 2026-12-08).
+// all Spotify asking for fewer requests (code 2), not. Once which is whose is not known, none of
+// those waiting is counted, nor any that come before they are all answered for (or gone): a
+// pairing is not let go of on a guess (the review, 2026-12-08). That is so when the codes waiting
+// are mixed, and when a song plays or the session changes with answers still on their way: the
+// count starts again, and a late answer could be from before it or after (the review, 2026-12-08).
 struct Refusals {
+    struct Waiting {
+        double at;                     // when its error was logged, in seconds
+        bool refused;                  // code 1
+    };
     int in_a_row{};
-    int keys_refused{};                // key errors waiting for their song's NO_KEY: refusals (code 1),
-    int keys_other{};                  // other codes,
-    int keys_unsure{};                 // and ones whose code is no longer known (those mixed)
+    std::deque<Waiting> keys;          // key errors waiting for their song's NO_KEY, oldest first
+    bool keys_unsure{};                // which of those is whose is not known: none of them counted
     std::vector<std::string> songs;    // the songs refused since one last played, in this pick
     std::string pick;                  // the game's last pick (its line to the device)
     double pick_at{-1e9};              // when, in seconds
@@ -92,46 +105,49 @@ struct Refusals {
         }
         return refused();
     }
-    // A song played: the account can play here.
+    // A song played: the account can play here. The count starts again; answers still on their way
+    // are waited for, and not counted (each could be from before or after).
     void played() noexcept {
         in_a_row = 0;
         songs.clear();
-        keys_refused = keys_other = keys_unsure = 0;
+        if (!keys.empty()) keys_unsure = true;
     }
     // The session changed (an account came on, or went): what the last one was refused is not
     // counted against the next, which may be another account.
     void session_changed() noexcept { played(); }
-    // A line the device told the game (SpotifyHelper/src/lib.rs: its first part, the second and
-    // the third, or empty): whether it makes enough refusals in a row to give up.
-    bool heard(std::string_view kind, std::string_view text, std::string_view more = {}) {
+    // The errors waited for longer than key_answer_seconds at `seconds` are let go of.
+    void expire(double seconds) {
+        while (!keys.empty() && seconds - keys.front().at > key_answer_seconds) keys.pop_front();
+        if (keys.empty()) keys_unsure = false;
+    }
+    // A line the device told the game at `seconds` (SpotifyHelper/src/lib.rs: its first part, the
+    // second and the third, or empty): whether it makes enough refusals in a row to give up.
+    bool heard(std::string_view kind, std::string_view text, std::string_view more = {}, double seconds = 0.0) {
         if (kind == "LOG") {
             if (const int code = key_error(text); code >= 0) {
-                if (const int waiting = keys_refused + keys_other + keys_unsure; keys_unsure > 0 || waiting >= most_unpaired_keys) {
-                    keys_unsure = waiting + 1;
-                    keys_refused = keys_other = 0;
-                } else {
-                    ++(code == 1 ? keys_refused : keys_other);
+                expire(seconds);
+                if (keys.size() >= most_unpaired_keys) {
+                    keys.pop_front();
+                    keys_unsure = true;
                 }
+                keys.push_back({seconds, code == 1});
             }
             return false;
         }
         if (kind == "NO_KEY") {
             if (more != "answered") return false; // no answer came (its error is not one of those waiting)
-            if (keys_unsure > 0) {
-                --keys_unsure;
-                return false;
-            }
-            if (keys_refused > 0 && keys_other > 0) {
-                keys_unsure = keys_refused + keys_other - 1;
-                keys_refused = keys_other = 0;
-                return false;
-            }
-            if (keys_refused > 0) {
-                --keys_refused;
-                return refused(text);
-            }
-            if (keys_other > 0) --keys_other;
-            return false;
+            expire(seconds);
+            if (keys.empty()) return false;       // no error said for it
+            const auto refusal = [](const Waiting& w) { return w.refused; };
+            const bool all = std::all_of(keys.begin(), keys.end(), refusal);
+            const bool none = std::none_of(keys.begin(), keys.end(), refusal);
+            const bool count = all && !keys_unsure;
+            if (!all && !none) keys_unsure = true;
+            // Its own, or one just like it (all alike), or not known (none counted): the newest, as an
+            // answer comes at once, and an old one left waiting is one whose song never said so.
+            keys.pop_back();
+            if (keys.empty()) keys_unsure = false;
+            return count && refused(text);
         }
         if (kind == "TRACK") played();
         else if (kind == "CONNECTED" || kind == "DISCONNECTED") session_changed();

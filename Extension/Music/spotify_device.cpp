@@ -177,9 +177,10 @@ void told(const char* text) {
         // loads, or another session, starts the count again. spotify_device_policy.h.)
         bool give_up{};
         {
+            const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
             std::lock_guard lock(mutex);
             give_up = refusals.heard(parts[0], parts.size() > 1 ? std::string_view(parts[1]) : std::string_view(),
-                                     parts.size() > 2 ? std::string_view(parts[2]) : std::string_view());
+                                     parts.size() > 2 ? std::string_view(parts[2]) : std::string_view(), seconds);
         }
         if (give_up) give_up_refused_keys();
     } catch (...) {}

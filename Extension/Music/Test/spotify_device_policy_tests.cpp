@@ -32,12 +32,12 @@ int main() {
     constexpr std::string_view warning = "WARN: Unable to load key, continuing without decryption: Service unavailable { audio key error }";
     // One song's key refused, as the device tells it: librespot's error line, then the song's own
     // NO_KEY from the thread loading it (SpotifyHelper/src/lib.rs's Log), then the warning.
-    const auto refuse = [&](policy::Refusals& refusals, std::string_view uri) {
+    const auto refuse = [&](policy::Refusals& refusals, std::string_view uri, double at = 0.0) {
         const std::string loading = "INFO: Loading <song> with Spotify URI <" + std::string(uri) + ">";
-        bool gave_up = refusals.heard("LOG", loading);
-        gave_up = refusals.heard("LOG", refused) || gave_up;
-        gave_up = refusals.heard("NO_KEY", uri, "answered") || gave_up;
-        return refusals.heard("LOG", warning) || gave_up;
+        bool gave_up = refusals.heard("LOG", loading, {}, at);
+        gave_up = refusals.heard("LOG", refused, {}, at) || gave_up;
+        gave_up = refusals.heard("NO_KEY", uri, "answered", at) || gave_up;
+        return refusals.heard("LOG", warning, {}, at) || gave_up;
     };
 
     {
@@ -125,7 +125,7 @@ int main() {
         refusals.heard("LOG", refused); // B's, while C's is still waiting
         refusals.heard("NO_KEY", "spotify:track:b", "answered");
         refusals.heard("NO_KEY", "spotify:track:c", "answered");
-        check(refusals.in_a_row == 0 && refusals.keys_unsure == 0, "none of the mixed ones counted, and none left waiting");
+        check(refusals.in_a_row == 0 && refusals.keys.empty() && !refusals.keys_unsure, "none of the mixed ones counted, and none left waiting");
         check(!refuse(refusals, "spotify:track:d") && refusals.in_a_row == 1, "then counted again");
     }
     {
@@ -180,12 +180,44 @@ int main() {
     {
         // Key errors whose song is never said are not kept for ever.
         policy::Refusals refusals;
-        for (int i = 0; i < policy::most_unpaired_keys; ++i) refusals.heard("LOG", fewer);
+        for (std::size_t i = 0; i < policy::most_unpaired_keys; ++i) refusals.heard("LOG", fewer);
         refusals.heard("LOG", refused);
         check(!refusals.heard("NO_KEY", "spotify:track:a", "answered") && refusals.in_a_row == 0,
               "past most_unpaired_keys waiting, one was lost: none is counted");
-        refusals.heard("TRACK", "spotify:track:x");
-        check(!refuse(refusals, "spotify:track:a") && refusals.in_a_row == 1, "a song that plays starts again");
+        check(!refuse(refusals, "spotify:track:b", policy::key_answer_seconds + 1) && refusals.in_a_row == 1,
+              "once those waiting are let go of (key_answer_seconds), counting goes on");
+    }
+    {
+        // The review (2026-12-08): the song changes while an answer is on its way. C is asked to wait
+        // (code 2), then the song changes before C's NO_KEY comes; B is refused, and C's late NO_KEY
+        // comes before B's. Either could be either's: neither is counted. B refused again and D: two.
+        for (const bool c_first : {true, false}) {
+            policy::Refusals refusals;
+            refusals.heard("LOG", fewer, {}, 1.0);                  // C's
+            refusals.heard("TRACK", "spotify:track:x", {}, 1.1);
+            check(refusals.in_a_row == 0 && refusals.keys.size() == 1, "the count starts again, C's answer still waited for");
+            refusals.heard("LOG", refused, {}, 1.2);                // B's
+            bool gave_up = false;
+            for (const std::string_view song : c_first ? std::array{"spotify:track:c", "spotify:track:b"} : std::array{"spotify:track:b", "spotify:track:c"})
+                gave_up = refusals.heard("NO_KEY", song, "answered", 1.3) || gave_up;
+            check(!gave_up && refusals.in_a_row == 0, c_first ? "C's late answer first: neither counted" : "B's first: neither counted either");
+            gave_up = refuse(refusals, "spotify:track:b", 4.0) || gave_up; // B's retry
+            gave_up = refuse(refusals, "spotify:track:d", 6.0) || gave_up;
+            check(!gave_up && refusals.in_a_row == 2, "B and D refused: two songs, the pairing kept");
+            check(refuse(refusals, "spotify:track:e", 8.0), "a third song refused still gives up");
+        }
+    }
+    {
+        // A song changing with no answers on their way changes nothing about the next ones; an answer
+        // whose NO_KEY never comes (its load let go of) holds the ones after it back only a moment.
+        policy::Refusals refusals;
+        refusals.heard("TRACK", "spotify:track:x", {}, 1.0);
+        check(!refuse(refusals, "spotify:track:a", 1.5) && refusals.in_a_row == 1, "nothing on its way: counted");
+        refusals.heard("LOG", refused, {}, 2.0);                    // a load let go of while it waited
+        refusals.heard("TRACK", "spotify:track:y", {}, 2.1);
+        check(!refuse(refusals, "spotify:track:b", 3.0) && refusals.in_a_row == 0, "with it waiting: not counted");
+        check(!refuse(refusals, "spotify:track:c", 2.0 + policy::key_answer_seconds + 0.5) && refusals.in_a_row == 1,
+              "once it is let go of: counted again");
     }
     {
         // Once for each pick: the player picks song A, refused on the first try and both retries,
