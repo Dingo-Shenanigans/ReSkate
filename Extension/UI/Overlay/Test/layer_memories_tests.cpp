@@ -1,6 +1,10 @@
 #include "Extension/UI/Overlay/layer_memories.h"
 
+#include <array>
 #include <cstdio>
+#include <latch>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 // Each world shader layer's memory (layer_memories.h): a draw inside the game's list thrown away with its recording leaves
@@ -77,6 +81,39 @@ int main() {
         expect(!memories.waiting(6) && !memories.waiting(0), "a layer with no draw waiting, and no layer, never wait");
         memories.thrown(3); // (a slot with nothing in it)
         expect(!other.fresh, "nor is it touched by a slot that has nothing of it");
+    }
+    {
+        // A's batch paused inside the DirectX call (made without the lock, on its own thread): B, taking the lock meanwhile,
+        // still finds the layer waiting; once the call has returned, it does not (the review of #506: A was marked submitted
+        // before the lock was let go, and B could reach the queue first, reading 0 for A's 101).
+        Memories memories;
+        std::mutex mutex;
+        auto& m = made(memories, 9, 101, 2);
+        draw(m); // A writes texture 101
+        memories.recorded(0, {9, 0, 0, 0});
+        std::latch in_call{1}, go_on{1};
+        std::thread a([&] {
+            std::unique_lock lock(mutex);
+            memories.submit(lock, std::array<std::uint64_t, 4>{1, 0, 0, 0}, [&] {
+                in_call.count_down(); // just before DirectX takes the batch
+                go_on.wait();
+            });
+        });
+        in_call.wait();
+        bool blocked = false;
+        {
+            std::lock_guard lock(mutex); // B's ready_layers, between A's unlock and its call returning
+            blocked = memories.waiting(9);
+        }
+        go_on.count_down();
+        a.join();
+        bool after = true;
+        {
+            std::lock_guard lock(mutex);
+            after = memories.waiting(9);
+        }
+        expect(blocked, "while A's submission call has not returned, B is still left out");
+        expect(!after && !m.fresh && m.read() == 101, "once it has, B can be drawn, and reads A's 101");
     }
     {
         // The only layer with a memory turned off: its two textures are let go of (to the GPU's retiring list).

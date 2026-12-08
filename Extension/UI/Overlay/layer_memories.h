@@ -43,6 +43,17 @@ template <class Texture, std::size_t Layers, std::size_t Slots> struct LayerMemo
     void submitted(std::size_t slot) {
         if (slot < Slots) in_slot[slot] = {};
     }
+    // The batch holding these draws (`batch`: each slot's recording, 0 none) goes to the queue: `call`, the DirectX
+    // submission, is made with `lock` released, and the memories those draws swapped wait until it has returned (not for the
+    // GPU). Let go of before the call, another thread could take the lock, see them waiting no more and put a later draw of
+    // the same layer on the queue first (the review of #506). `lock` is held again when this returns.
+    template <class Lock, class Call> void submit(Lock& lock, const std::array<std::uint64_t, Slots>& batch, Call&& call) {
+        lock.unlock();
+        call();
+        lock.lock();
+        for (std::size_t k = 0; k < Slots; ++k)
+            if (batch[k]) submitted(k);
+    }
     // That draw thrown away with its recording: its memories' history is not what their swap says.
     void thrown(std::size_t slot) {
         if (slot >= Slots) return;

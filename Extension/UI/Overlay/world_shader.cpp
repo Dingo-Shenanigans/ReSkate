@@ -749,25 +749,26 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             if (s.inside.unsubmitted()) {
                 for (UINT i = 0; i < count; ++i)
                     s.inside.submitting(static_cast<ID3D12GraphicsCommandList*>(lists[i]), recordings);
-                for (std::size_t k = 0; k < inside_ring; ++k)
-                    if (recordings[k]) s.memories.submitted(k); // (its memories' swap stands: the draw runs)
                 count_unsubmitted(s);
             }
             const bool submitted = std::any_of(recordings.begin(), recordings.end(), [](auto id) { return id != 0; });
             const auto fence = submitted ? s.fence : ComPtr<ID3D12Fence>{};
+            // Made without the lock; the memories those draws swapped stay waiting until the call has returned, so no later
+            // draw of the same layer reaches the queue before them (layer_memories.h). The lock is held again after it.
+            s.memories.submit(lock, recordings, [&] {
+                forwarded = true;
+                original(queue, count, lists);
+            });
+            if (fence && s.queue == queue && s.fence.Get() == fence.Get()) {
+                const auto value = s.fence_value + 1;
+                if (SUCCEEDED(queue->Signal(fence.Get(), value))) {
+                    s.fence_value = value;
+                    for (std::size_t k = 0; k < inside_ring; ++k)
+                        (void)s.inside.fenced(k, recordings[k], value);
+                    settle_retiring(s);
+                }
+            }
             lock.unlock();
-            forwarded = true;
-            original(queue, count, lists);
-            if (!fence) return;
-
-            std::lock_guard again(s.mutex);
-            if (s.queue != queue || s.fence.Get() != fence.Get()) return;
-            const auto value = s.fence_value + 1;
-            if (FAILED(queue->Signal(fence.Get(), value))) return;
-            s.fence_value = value;
-            for (std::size_t k = 0; k < inside_ring; ++k)
-                (void)s.inside.fenced(k, recordings[k], value);
-            settle_retiring(s);
         };
         if (!active.load(std::memory_order_relaxed)) {
             forward();
