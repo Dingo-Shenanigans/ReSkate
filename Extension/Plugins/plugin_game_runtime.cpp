@@ -1674,7 +1674,11 @@ public:
         for (const auto& l : layers) {
             using State = decltype(l.state);
             out.push_back({l.owner, l.name, l.layer, l.cost_ms,
-                           l.off ? "off" : l.state == State::ready ? "ready" : l.state == State::refused ? "refused" : "compiling"});
+                           l.off                         ? "off"
+                           : l.state == State::ready   ? "ready"
+                           : l.state == State::refused ? "refused"
+                           : l.state == State::no_room ? "no_room"
+                                                       : "compiling"});
         }
         return out;
     }

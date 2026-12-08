@@ -3963,7 +3963,8 @@ struct WorldApi {
         return 1;
     }
     // screen.shaders(): the plugins' screen shaders on, in the order they are drawn: {plugin, file, layer, cost (ms a
-    // frame on the GPU, once known), state ("compiling", "ready", "refused", or "off": the player turned it off in the menu)} each.
+    // frame on the GPU, once known), state ("compiling", "ready", "refused", "no_room": on and waiting for a place, or
+    // "off": the player turned it off in the menu)} each.
     static int screen_shaders(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "screen.shader", "reskate.screen.shaders");

@@ -45,17 +45,18 @@ struct Layer {
     std::string owner, name;
     int layer{};
     std::optional<double> cost_ms; // its average time a frame on the GPU, once known
-    enum class State : std::uint8_t { compiling, ready, refused } state{};
+    enum class State : std::uint8_t { compiling, ready, refused, no_room } state{}; // no_room: on, waiting for a place (most_layers)
     bool off{}; // turned off by the player: on for its plugin, not drawn
     std::string why; // refused: why
 };
 std::vector<Layer> layers() noexcept;
 // The player's say (shader_choices.h): plugins in the order they put them (first under the others; empty: the mods'
-// own `layer`s), and those whose shader they turned off (still on for its plugin, not drawn nor timed).
+// own `layer`s), and those whose shader they turned off (still on for its plugin, not drawn nor timed, and taking no
+// place among the most_layers: turned back on, it takes a place still free, else waits for one, Layer::State::no_room).
 void set_choices(std::vector<std::string> order, std::vector<std::string> off) noexcept;
 // The player turned off stopping shaders for their GPU time (shader_choices::set_stop_heavy): those stopped for it come
-// back while a place (and room for their data) is left, and those that do not fit are taken off (those that did not
-// compile or that the driver refused stay refused).
+// back into a place still free, else wait for one (those that did not compile or that the driver refused stay
+// refused).
 void allow_heavy() noexcept;
 
 // Render thread only (the overlay's present hook).

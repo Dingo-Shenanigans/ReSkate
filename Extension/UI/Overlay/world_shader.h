@@ -159,18 +159,19 @@ struct Layer {
     std::string owner, name;
     int layer{};
     std::optional<double> cost_ms; // its average time a frame on the GPU, once known
-    enum class State : std::uint8_t { compiling, ready, refused } state{};
+    enum class State : std::uint8_t { compiling, ready, refused, no_room } state{}; // no_room: on, waiting for a place (most_layers)
     bool off{}; // turned off by the player: on for its plugin, not drawn
     std::string why; // refused: why
 };
 std::vector<Layer> layers() noexcept;
 // The player's say (shader_choices.h): plugins in the order they put them (first under the others; empty: the mods'
 // own `layer`s), and those whose shader they turned off. A shader turned off stays on for its plugin (set still takes it)
-// and is not drawn, nor timed, nor asks for the heights or the body.
+// and is not drawn, nor timed, nor asks for the heights or the body, and takes no place among the most_layers nor room
+// for its data. Turned back on, it takes a place still free, else waits for one (Layer::State::no_room).
 void set_choices(std::vector<std::string> order, std::vector<std::string> off) noexcept;
 // The player turned off stopping shaders for their GPU time (shader_choices::set_stop_heavy): those stopped for it come
-// back while a place (and room for their data) is left, and those that do not fit are taken off (those that did not
-// compile or that the driver refused stay refused).
+// back into a place still free (and room for their data), else wait for one (those that did not compile or that the
+// driver refused stay refused).
 void allow_heavy() noexcept;
 // The owner's data (t2): float4s, within its room (set's data_most); kept until replaced. With `at`, the float4s from
 // that one on (0 the first) are replaced and the rest kept: the data grows to take them (any float4s between its end and

@@ -68,6 +68,7 @@ struct Shader {
     std::array<float, value_count> values{};
     double until{};      // on until then (set every tick)
     std::optional<double> cost_ms;
+    bool placed{true}; // it has one of the places (place: take_places), else it waits for one (no room)
 };
 // What the plugins asked for (client thread), and every shader's program (any thread), under the mutex.
 struct Asked {
@@ -89,6 +90,7 @@ Asked &asked() {
     return *value;
 }
 
+void place(Asked &a);
 // Refuses a shader for the rest of the run, and says so once in the log.
 void refuse(Program &program, std::string_view name, std::string why) {
     if (program.state == Program::State::refused) return;
@@ -96,6 +98,7 @@ void refuse(Program &program, std::string_view name, std::string why) {
     program.why = std::move(why);
     logging::write(logging::Level::warning, logging::Channel::graphics,
                    std::format("Screen shader {} is off for this run: {}.", name, program.why));
+    place(asked()); // (its place to one waiting)
 }
 // Refuses a layer for its time on the GPU, unless the player turned that off (shader_choices::stop_heavy): that plugin's,
 // not another's with the same file. Under the lock.
@@ -105,6 +108,7 @@ void refuse_heavy(detail::Budget &budget, std::string_view name, std::string why
     budget.why = std::move(why);
     logging::write(logging::Level::warning, logging::Channel::graphics,
                    std::format("Screen shader {} of {} is off for this run: {}.", name, budget.owner, budget.why));
+    place(asked()); // (its place to one waiting)
 }
 // Why a layer is refused (its program, or the layer for its time), or null. Under the lock.
 const std::string *refused_why(const Asked &a, const Shader &sh) {
@@ -117,14 +121,25 @@ const std::string *refused_why(const Asked &a, const Shader &sh) {
 }
 // Whether a layer is refused: it is never drawn again this run, and takes no place. Under the lock.
 bool refused(const Asked &a, const Shader &sh) { return refused_why(a, sh) != nullptr; }
-// Whether a layer is drawn: ready, not refused, not turned off by the player. Under the lock.
+// Whether a layer may be drawn at all: not turned off by the player, nor refused. Those take no place. Under the lock.
+bool live(const Asked &a, const Shader &sh) { return !detail::listed(a.player_off, sh.owner) && !refused(a, sh); }
+// Which layers have a place (at most most_layers): those drawn keep theirs, one turned back on or let back takes one
+// still free, else waits. Never moves a layer (a refusal comes while the layers are being gone through to draw). Under
+// the lock.
+void place(Asked &a) {
+    const auto places = detail::take_places(
+        a.shaders, most_layers, ~std::size_t{0}, [&](const Shader &sh) { return live(a, sh); }, [](const Shader &sh) { return sh.placed; },
+        [](const Shader &) { return std::size_t{0}; });
+    for (std::size_t i = 0; i < a.shaders.size(); ++i) a.shaders[i].placed = places[i];
+}
+// Whether a layer is drawn: ready, live, with a place. Under the lock.
 bool drawable(const Asked &a, const Shader &sh) {
-    if (detail::listed(a.player_off, sh.owner) || refused(a, sh)) return false;
+    if (!sh.placed || !live(a, sh)) return false;
     return a.programs.find(sh.key)->second->state == Program::State::ready;
 }
 // The layers no longer set (their 300 ms are up) go. Under the lock.
 void prune(Asked &a, double now) {
-    std::erase_if(a.shaders, [&](const Shader &sh) { return now >= sh.until; });
+    if (std::erase_if(a.shaders, [&](const Shader &sh) { return now >= sh.until; })) place(a);
 }
 
 struct Graphics {
@@ -426,9 +441,11 @@ std::string set(std::string_view owner, std::string_view name, std::shared_ptr<c
             const double at = steady_seconds();
             prune(a, at);
             auto sh = std::find_if(a.shaders.begin(), a.shaders.end(), [&](const Shader &one) { return one.owner == owner; });
-            // (A refused layer takes no place: it is never drawn again this run.)
-            const auto taking = static_cast<std::size_t>(std::count_if(a.shaders.begin(), a.shaders.end(), [&](const Shader &one) { return !refused(a, one); }));
-            if ((sh == a.shaders.end() || refused(a, *sh)) && taking >= most_layers)
+            // (A refused layer takes no place: it is never drawn again this run. Nor does one the player turned off: one of
+            // those is taken whatever the others take, and waits for a place once turned back on.)
+            const bool turned_off = detail::listed(a.player_off, owner);
+            const auto taking = static_cast<std::size_t>(std::count_if(a.shaders.begin(), a.shaders.end(), [&](const Shader &one) { return live(a, one); }));
+            if (!turned_off && (sh == a.shaders.end() || !live(a, *sh)) && taking >= most_layers)
                 return std::format("{} other plugins' screen shaders are on (at most {} at once)", taking, most_layers);
             const std::uint64_t key = key_of(name, *bytes);
             auto &program = a.programs[key];
@@ -464,6 +481,7 @@ std::string set(std::string_view owner, std::string_view name, std::shared_ptr<c
             sh->until = at + 0.3;
             detail::order_layers(a.shaders);
             detail::apply_player_order(a.shaders, a.player_order);
+            place(a);
         }
         if (start) compile(std::move(start), std::string(name), std::move(bytes));
         return {};
@@ -479,6 +497,7 @@ void clear(std::string_view owner) noexcept {
         std::erase_if(a.shaders, [&](const Shader &sh) { return owner.empty() || sh.owner == owner; });
         if (owner.empty()) a.arrivals.clear();
         else if (const auto kept = a.arrivals.find(owner); kept != a.arrivals.end()) a.arrivals.erase(kept);
+        place(a);
     } catch (...) {}
 }
 
@@ -490,11 +509,13 @@ std::vector<Layer> layers() noexcept {
         prune(a, steady_seconds());
         for (const auto &sh : a.shaders) {
             const std::string *why = refused_why(a, sh);
+            const bool off = detail::listed(a.player_off, sh.owner);
             out.push_back({sh.owner, sh.name, sh.layer, sh.cost_ms,
-                           why ? Layer::State::refused
+                           why                  ? Layer::State::refused
+                           : !off && !sh.placed ? Layer::State::no_room
                            : a.programs.find(sh.key)->second->state == Program::State::ready ? Layer::State::ready
                                                                                              : Layer::State::compiling,
-                           detail::listed(a.player_off, sh.owner), why ? *why : std::string()});
+                           off, why ? *why : std::string()});
         }
     } catch (...) {}
     return out;
@@ -508,6 +529,7 @@ void set_choices(std::vector<std::string> order, std::vector<std::string> off) n
         a.player_off = std::move(off);
         detail::order_layers(a.shaders);
         detail::apply_player_order(a.shaders, a.player_order);
+        place(a);
     } catch (...) {}
 }
 
@@ -515,23 +537,15 @@ void allow_heavy() noexcept {
     try {
         auto &a = asked();
         std::lock_guard lock(a.mutex);
-        // A layer stopped for its time gave back its place, and others may have taken it since: those on now keep theirs,
-        // and a stopped one comes back only while there is still a place for it (in the order they are drawn). One that
-        // does not fit is taken off; set again (each tick), it is told why, or takes a place freed by then.
-        const auto stopped = [&](const Shader &sh) {
-            const auto *budget = a.budgets.find(sh.budget);
-            const auto program = a.programs.find(sh.key);
-            return budget && budget->refused && program != a.programs.end() && program->second->state != Program::State::refused;
-        };
-        const auto no_place = detail::no_place_to_come_back(
-            a.shaders, most_layers, ~std::size_t{0}, [&](const Shader &sh) { return refused(a, sh); }, stopped, [](const Shader &) { return std::size_t{0}; });
-        for (auto i = no_place.rbegin(); i != no_place.rend(); ++i) a.shaders.erase(a.shaders.begin() + static_cast<std::ptrdiff_t>(*i));
+        // (A layer stopped for its time gave back its place, and others may have taken it since: let back, it takes only a
+        // place still free, else waits for one.)
         a.budgets.each([](detail::Budget &budget) {
             budget.refused = false;
             budget.why.clear();
             budget.restart();
         });
         a.together = {};
+        place(a);
         logging::write(logging::Level::info, logging::Channel::graphics, "Screen shaders: none is stopped for its time on the GPU now (the player's choice).");
     } catch (...) {}
 }

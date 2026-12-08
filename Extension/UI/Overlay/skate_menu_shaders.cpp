@@ -33,7 +33,7 @@ struct Row {
     std::string owner, name, why;
     int layer{};
     std::optional<double> cost_ms;
-    enum class State { compiling, ready, refused } state{};
+    enum class State { compiling, ready, refused, no_room } state{};
     bool off{};
 };
 template <class Layers>
@@ -42,7 +42,11 @@ std::vector<Row> rows_of(const Layers& layers) {
     for (const auto& l : layers) {
         using S = decltype(l.state);
         out.push_back({l.owner, l.name, l.why, l.layer, l.cost_ms,
-                       l.state == S::ready ? Row::State::ready : l.state == S::refused ? Row::State::refused : Row::State::compiling, l.off});
+                       l.state == S::ready       ? Row::State::ready
+                       : l.state == S::refused ? Row::State::refused
+                       : l.state == S::no_room ? Row::State::no_room
+                                               : Row::State::compiling,
+                       l.off});
     }
     return out;
 }
@@ -218,7 +222,11 @@ void shader_list(SkateMenu& menu, Kind kind, const std::vector<Row>& rows) {
             draw->AddRectFilled(ImVec2(a.x + 14 * k, y - 0.8f * k), ImVec2(a.x + 28 * k, y + 0.8f * k), grip, 0.8f * k);
         }
         // The tag at the right end, the arrows before it, the cost before them, the name and its line in what is left.
-        const char* tag = row.off ? "OFF" : row.state == Row::State::ready ? "ON" : row.state == Row::State::refused ? "REFUSED" : "COMPILING";
+        const char* tag = row.off                               ? "OFF"
+                          : row.state == Row::State::ready   ? "ON"
+                          : row.state == Row::State::refused ? "REFUSED"
+                          : row.state == Row::State::no_room ? "NO ROOM"
+                                                             : "COMPILING";
         const ImU32 tag_fill = row.off ? off_fill : row.state == Row::State::ready ? blue : row.state == Row::State::refused ? red : amber;
         const ImU32 tag_ink = row.off ? off_ink : row.state == Row::State::refused ? paper : dark_ink;
         const auto tag_size = menu.bold->CalcTextSizeA(px(14), FLT_MAX, 0, tag);
@@ -245,7 +253,9 @@ void shader_list(SkateMenu& menu, Kind kind, const std::vector<Row>& rows) {
         const auto slash = row.name.find_last_of("/\\");
         const std::string file = slash == std::string::npos ? row.name : row.name.substr(slash + 1);
         std::string detail = row.state == Row::State::refused && !row.why.empty() ? row.why
-                                                                                  : std::format("{}  ·  mod's layer {}", file, row.layer);
+                             : row.state == Row::State::no_room
+                                 ? std::string("Waiting for a place: the other shaders on take them all (or their room for data). Turn one off to make room.")
+                                 : std::format("{}  ·  mod's layer {}", file, row.layer);
         draw->PushClipRect(ImVec2(x, a.y), ImVec2(std::max(x + 40 * k, right), b.y), true);
         draw->AddText(menu.bold, px(17), ImVec2(x, a.y + 10 * k), text, row.owner.c_str());
         draw->AddText(menu.body, px(14), ImVec2(x, a.y + 10 * k + px(17) + 5 * k),

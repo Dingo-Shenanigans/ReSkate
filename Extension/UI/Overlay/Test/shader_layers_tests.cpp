@@ -140,27 +140,32 @@ int main() {
         expect(budget.add(60.0, 3, 3.0, 50.0, 3).too_long, "the third long frame in a stretch: over");
     }
     {
-        // Heavy layers let back: those on keep their places and room, a stopped one comes back only into what is left.
+        // The places: those drawn keep theirs, one turned back on (or let back) takes only what is left, and waits.
         struct One {
             std::string owner;
-            bool gone{}, stopped{};
+            bool live{true}, placed{true};
             std::size_t room{};
         };
-        const auto gone = [](const One& l) { return l.gone; };
-        const auto stopped = [](const One& l) { return l.stopped; };
+        const auto live = [](const One& l) { return l.live; };
+        const auto placed = [](const One& l) { return l.placed; };
         const auto room = [](const One& l) { return l.room; };
-        // A stopped while B, C, D and E took all four places: A stays off; F, refused for good (not stopped), is left alone.
-        const std::vector<One> full{{"a", true, true, 0}, {"b"}, {"c"}, {"d"}, {"e"}, {"f", true, false, 0}};
-        const auto off = no_place_to_come_back(full, 4, 1000, gone, stopped, room);
-        expect(off.size() == 1 && off[0] == 0, "four on: the stopped one has no place to come back to");
-        // A place is left, but not the room for its data.
-        const std::vector<One> roomy{{"a", true, true, 600}, {"b", false, false, 500}};
-        expect(no_place_to_come_back(roomy, 4, 1000, gone, stopped, room).size() == 1, "its data does not fit in what the others leave");
-        // Two stopped, one place left: the first in the order comes back, the second does not.
-        const std::vector<One> one_left{{"a"}, {"b"}, {"c"}, {"d", true, true, 0}, {"e", true, true, 0}};
-        const auto left = no_place_to_come_back(one_left, 4, 1000, gone, stopped, room);
-        expect(left.size() == 1 && left[0] == 4, "one place left: the first stopped one takes it");
-        expect(no_place_to_come_back(std::vector<One>{{"a", true, true, 100}, {"b"}}, 4, 1000, gone, stopped, room).empty(), "room and a place: it comes back");
+        const auto drawn = [&](const std::vector<One>& layers, std::size_t pool = 1000) {
+            std::string out;
+            const auto places = take_places(layers, 4, pool, live, placed, room);
+            for (std::size_t i = 0; i < layers.size(); ++i)
+                if (places[i]) out += layers[i].owner;
+            return out;
+        };
+        // A turned back on while B, C, D and E hold all four places: it waits, though it is first in the order.
+        expect(drawn({{"a", true, false}, {"b"}, {"c"}, {"d"}, {"e"}}) == "bcde", "four drawn: the one turned back on waits");
+        // One turned off (or refused) takes no place: a fifth is drawn.
+        expect(drawn({{"a", false, false}, {"b"}, {"c"}, {"d"}, {"e"}}) == "bcde", "one off: the other four are drawn");
+        // A place freed (E gone): the waiting one takes it.
+        expect(drawn({{"a", true, false}, {"b"}, {"c"}, {"d"}}) == "abcd", "a place freed: the one waiting is drawn");
+        // A place, but not the room for its data.
+        expect(drawn({{"a", true, false, 600}, {"b", true, true, 500}}) == "b", "its data does not fit in what the others leave: it waits");
+        // Two waiting, one place: the first in the order takes it.
+        expect(drawn({{"a"}, {"b"}, {"c"}, {"d", true, false}, {"e", true, false}}) == "abcd", "one place: the first waiting one takes it");
     }
     if (failures) std::printf("%d failed\n", failures);
     else std::printf("shader layers: all passed\n");

@@ -58,22 +58,20 @@ template <class Layer>
 Fit data_fits(const std::vector<Layer>& layers, std::string_view owner, std::size_t data_most, std::size_t pool) {
     return data_fits(layers, owner, data_most, pool, [](const Layer&) { return false; });
 }
-// When the player lets the layers stopped for their time come back (allow_heavy): a stopped layer gave back its place
-// and its room, and others may have taken them since. Those on now (`gone` false) keep theirs; a stopped one (`stopped`
-// true) comes back while one of `most` places and room for its data (`room`: 0 for none) in `pool` bytes are left, in
-// the order of `layers`. The indexes of the stopped ones that do not fit, to be taken off.
-template <class Layer, class Gone, class Stopped, class Room>
-std::vector<std::size_t> no_place_to_come_back(const std::vector<Layer>& layers, std::size_t most, std::size_t pool, Gone gone, Stopped stopped,
-                                               Room room) {
+// Which of the layers are drawn: at most `most`, their data's rooms (`room`: 0 for none) within `pool` bytes. One the
+// player turned off, or refused (`live` false), takes no place. Those drawn last time (`placed` true) keep their places
+// first, in the order of `layers`; the rest take what is left, in the same order. One that finds none waits (no room)
+// and is drawn once a place is freed: a shader turned back on by the player, or let back after it was stopped for its
+// time (allow_heavy), never takes the place of one drawn now. Each layer's place, by index.
+template <class Layer, class Live, class Placed, class Room>
+std::vector<bool> take_places(const std::vector<Layer>& layers, std::size_t most, std::size_t pool, Live live, Placed placed, Room room) {
+    std::vector<bool> out(layers.size());
     std::size_t taking = 0, taken = 0;
-    for (const auto& layer : layers)
-        if (!gone(layer)) ++taking, taken += room(layer);
-    std::vector<std::size_t> out;
-    for (std::size_t i = 0; i < layers.size(); ++i) {
-        if (!gone(layers[i]) || !stopped(layers[i])) continue;
-        if (taking < most && taken + room(layers[i]) <= pool) ++taking, taken += room(layers[i]);
-        else out.push_back(i);
-    }
+    for (const bool first : {true, false})
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            if (!live(layers[i]) || static_cast<bool>(placed(layers[i])) != first) continue;
+            if (taking < most && taken + room(layers[i]) <= pool) out[i] = true, ++taking, taken += room(layers[i]);
+        }
     return out;
 }
 
