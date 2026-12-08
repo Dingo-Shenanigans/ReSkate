@@ -799,6 +799,7 @@ struct FakeGame final : Game {
         }
         calls.push_back(std::format("shader {} {} {} {} {:.2f} {:.2f} {:.2f}", plugin, s->file, static_cast<int>(s->kind), s->bytes ? s->bytes->size() : 0,
                                     s->values[0], s->values[1], s->values[47]));
+        if (s->layer != 0) calls.push_back(std::format("shader layer {} {}", plugin, s->layer));
         // As the overlay answers one that took too long on the GPU.
         if (s->file == "shaders/slow.hlsl") return "it took 9.00 ms a frame on the GPU (at most 3.0)";
         return {};
@@ -811,12 +812,24 @@ struct FakeGame final : Game {
         calls.push_back(std::format("world {} {} {} {} {} {:.2f} {:.2f}", plugin, s->file, static_cast<int>(s->kind), s->bytes ? s->bytes->size() : 0,
                                     s->heights, s->values[0], s->values[47]));
         if (s->body) calls.push_back(std::format("world body {} {}", plugin, s->file));
+        if (s->data_most != dingosdk::screen_shader::world_data_most_bytes) calls.push_back(std::format("world room {} {}", plugin, s->data_most));
+        if (s->layer != 0) calls.push_back(std::format("world layer {} {}", plugin, s->layer));
         return {};
     }
-    std::string world_shader_data(std::string_view plugin, std::shared_ptr<const std::string> bytes) override {
+    // The shaders on, as the overlay lists them: one whose cost is known, one still compiling.
+    std::vector<ShaderLayer> world_shaders() override {
+        calls.push_back("world shaders");
+        return {{"snow", "shaders/snow.hlsl", -2, 1.25, "ready"}, {"world", "shaders/tint.hlsl", 3, std::nullopt, "compiling"}};
+    }
+    std::vector<ShaderLayer> screen_shaders() override {
+        calls.push_back("screen shaders");
+        return {{"shader", "shaders/tint.hlsl", 0, 0.5, "ready"}};
+    }
+    std::string world_shader_data(std::string_view plugin, std::shared_ptr<const std::string> bytes, std::optional<std::size_t> at) override {
         float first = 0;
         if (bytes && bytes->size() >= 4) std::memcpy(&first, bytes->data(), 4);
-        calls.push_back(bytes ? std::format("world data {} {} {:.2f}", plugin, bytes->size(), first) : std::format("world data {} none", plugin));
+        calls.push_back(bytes ? std::format("world data {} {} {:.2f}{}", plugin, bytes->size(), first, at ? std::format(" at {}", *at) : std::string())
+                              : std::format("world data {} none", plugin));
         return {};
     }
     void world_shader_anchor(std::string_view plugin, std::optional<Vec3> at) override {
@@ -7440,6 +7453,18 @@ void plugins_run_a_screen_shader() {
         assert(not pcall(reskate.screen.shader, "shaders/notes.txt"), "a shader file")
         assert(not pcall(reskate.screen.shader, "shaders/missing.hlsl"), "a file in the package")
         assert(not pcall(reskate.screen.shader, "../outside.hlsl"), "inside the package")
+        -- Its layer among the plugins' on at once: a whole number from -1000 to 1000.
+        assert(reskate.screen.shader("shaders/tint.hlsl", nil, {layer = 7}))
+        assert(reskate.screen.shader("shaders/tint.hlsl", {0.5}, {layer = -1000}))
+        assert(reskate.screen.shader("shaders/tint.hlsl", nil, {}), "no layer: 0")
+        assert(not pcall(reskate.screen.shader, "shaders/tint.hlsl", nil, {layer = 1001}), "at most 1000")
+        assert(not pcall(reskate.screen.shader, "shaders/tint.hlsl", nil, {layer = 1.5}), "whole")
+        assert(not pcall(reskate.screen.shader, "shaders/tint.hlsl", nil, {layer = "top"}), "a number")
+        assert(not pcall(reskate.screen.shader, "shaders/tint.hlsl", nil, 3), "options are a table")
+        -- The ones on, in the order they are drawn.
+        local on = reskate.screen.shaders()
+        assert(#on == 1 and on[1].plugin == "shader" and on[1].file == "shaders/tint.hlsl" and on[1].layer == 0 and on[1].cost == 0.5 and
+            on[1].state == "ready", "the screen shaders on")
         reskate.log("shaded")
     )"}};
     host.apply({package("shader", files)});
@@ -7453,13 +7478,19 @@ void plugins_run_a_screen_shader() {
           "DXIL reaches the game as DXIL, values not given are 0\n" + environment.all());
     check(game.called("shader shader none"), "nil ends it");
     check(!game.called("shaders/vertex.dxil") && !game.called("shaders/notes.txt"), "files that are not screen shaders never reach the game");
+    check(game.called("shader layer shader 7") && game.called("shader layer shader -1000"), "Its layer reaches the game\n" + environment.all());
+    check(!game.called("shader layer shader 1001") && !game.called("shader layer shader 1"), "Layers that are not right never reach the game");
+    check(game.called("screen shaders"), "The screen shaders on are asked for");
     // It needs its permission: "overlay" is not enough.
     host.apply({package("sneaky", {{manifest_file, manifest(R"("overlay")")}, {"shaders/tint.hlsl", files.at("shaders/tint.hlsl")}, {"plugin/main.lua", R"(
-        reskate.log("shader " .. tostring(pcall(reskate.screen.shader, "shaders/tint.hlsl")) .. " " .. tostring(pcall(reskate.screen.shader, nil)))
+        reskate.log("shader " .. tostring(pcall(reskate.screen.shader, "shaders/tint.hlsl")) .. " " .. tostring(pcall(reskate.screen.shader, nil)) .. " " ..
+            tostring(pcall(reskate.screen.shaders)))
     )"}})});
+    const auto listed = std::count(game.calls.begin(), game.calls.end(), std::string("screen shaders"));
     ticks(host, environment, 1);
-    check(environment.logged("[sneaky] shader false false"), "screen.shader is needed\n" + environment.all());
+    check(environment.logged("[sneaky] shader false false false"), "screen.shader is needed\n" + environment.all());
     check(!game.called("shader sneaky"), "Nothing of a plugin without it reaches the game");
+    check(std::count(game.calls.begin(), game.calls.end(), std::string("screen shaders")) == listed, "Nor does it see the screen shaders on");
 }
 
 // reskate.world.shader: the plugin's file checked as a screen shader's is, its values and heights, its data as a buffer
@@ -7489,11 +7520,43 @@ void plugins_run_a_world_shader() {
         assert(not pcall(reskate.world.shader_data, buffer.create(20)), "whole float4s")
         assert(not pcall(reskate.world.shader_data, buffer.create(65536 + 16)), "at most 64 KB")
         assert(not pcall(reskate.world.shader_data, "not a buffer"), "a buffer")
+        -- Part of it: the float4s from `at` on, within the room.
+        local part = buffer.create(16)
+        buffer.writef32(part, 0, 2.5)
+        assert(reskate.world.shader_data(part, 7))
+        assert(reskate.world.shader_data(part, 4095), "the last float4 of 64 KB")
+        assert(not pcall(reskate.world.shader_data, part, 4096), "past 64 KB")
+        assert(not pcall(reskate.world.shader_data, buffer.create(32), 4095), "running past 64 KB")
+        assert(not pcall(reskate.world.shader_data, part, -1), "at is from 0")
+        assert(not pcall(reskate.world.shader_data, part, 1.5), "at is whole")
+        assert(not pcall(reskate.world.shader_data, nil, 3), "at needs a buffer")
+        -- More room, when asked for: 256 KB at most.
+        assert(reskate.world.shader("shaders/tint.hlsl", {data_most = 262144}))
+        assert(reskate.world.shader_data(buffer.create(262144)), "256 KB with the room for it")
+        assert(reskate.world.shader_data(part, 16383), "the last float4 of 256 KB")
+        assert(not pcall(reskate.world.shader_data, buffer.create(262144 + 16)), "not past the room asked for")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {data_most = 262144 + 16}), "data_most is 256 KB at most")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {data_most = 100}), "data_most is whole float4s")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {data_most = 0}), "data_most is some room")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {data_most = "lots"}), "data_most is a number")
+        assert(reskate.world.shader("shaders/tint.hlsl"))
+        assert(not pcall(reskate.world.shader_data, buffer.create(65536 + 16)), "the room is 64 KB again when not asked for")
         assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {heights = "yes"}), "heights is true or false")
         assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {body = true}), "the body needs skater.read")
         assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {values = {"a"}}), "values are numbers")
         assert(not pcall(reskate.world.shader, "shaders/vertex.dxil"), "a pixel shader")
         assert(not pcall(reskate.world.shader_anchor, "here"), "an anchor is a position")
+        -- Its layer among the plugins' on at once: a whole number from -1000 to 1000.
+        assert(reskate.world.shader("shaders/tint.hlsl", {layer = 3}))
+        assert(reskate.world.shader("shaders/tint.hlsl", {layer = 1000}))
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {layer = -1001}), "at least -1000")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {layer = 0.25}), "whole")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {layer = true}), "a number")
+        -- The ones on, in the order they are drawn: a cost only once known.
+        local on = reskate.world.shaders()
+        assert(#on == 2, "two world shaders on")
+        assert(on[1].plugin == "snow" and on[1].file == "shaders/snow.hlsl" and on[1].layer == -2 and on[1].cost == 1.25 and on[1].state == "ready", "the first")
+        assert(on[2].plugin == "world" and on[2].layer == 3 and on[2].cost == nil and on[2].state == "compiling", "the second, still compiling")
         assert(reskate.world.shader(nil))
         reskate.log("snowed")
     )"}};
@@ -7506,18 +7569,28 @@ void plugins_run_a_world_shader() {
     check(game.called(std::format("world world shaders/tint.dxil 2 {} false 0.00 0.00", files.at("shaders/tint.dxil").size())),
           "DXIL reaches the game as DXIL, with no heights unless asked\n" + environment.all());
     check(game.called("world data world 32 1.50") && game.called("world data world none"), "Its data as float4s, and none");
+    check(game.called("world data world 16 2.50 at 7") && game.called("world data world 16 2.50 at 4095") &&
+              game.called("world data world 16 2.50 at 16383"), "Part of its data, from a float4 on\n" + environment.all());
+    check(game.called("world room world 262144") && game.called("world data world 262144 0.00"), "More room when asked for, and data that fills it");
+    check(!game.called("at 4096") && !game.called("world room world 100") && !game.called("world data world 262160"),
+          "Parts and room that are not right never reach the game");
     check(game.called("world anchor world 1.0 2.0 3.0") && game.called("world anchor world none"), "Its anchor, and none");
     check(game.called("world world none"), "nil ends it");
     check(!game.called("world data world 20") && !game.called("shaders/vertex.dxil"), "Data and files that are not right never reach the game");
+    check(game.called("world layer world 3") && game.called("world layer world 1000"), "Its layer reaches the game\n" + environment.all());
+    check(!game.called("world layer world -1001"), "Layers that are not right never reach the game");
+    check(game.called("world shaders"), "The world shaders on are asked for");
+    const auto listed = std::count(game.calls.begin(), game.calls.end(), std::string("world shaders"));
     host.apply({package("sneaky", {{manifest_file, manifest(R"("screen.shader")")}, {"shaders/tint.hlsl", files.at("shaders/tint.hlsl")}, {"plugin/main.lua", R"(
         reskate.log("world " .. tostring(pcall(reskate.world.shader, "shaders/tint.hlsl")) .. " " .. tostring(pcall(reskate.world.shader_data, nil)) .. " " ..
             tostring(pcall(reskate.world.shader_anchor, nil)) .. " " .. tostring(pcall(reskate.world.shader_cost)) .. " " ..
-            tostring(pcall(reskate.world.shader_clock)))
+            tostring(pcall(reskate.world.shader_clock)) .. " " .. tostring(pcall(reskate.world.shaders)))
     )"}})});
     ticks(host, environment, 1);
-    check(environment.logged("[sneaky] world false false false false false"), "world.shader is needed\n" + environment.all());
+    check(environment.logged("[sneaky] world false false false false false false"), "world.shader is needed\n" + environment.all());
     check(!game.called("world sneaky") && !game.called("world data sneaky") && !game.called("world anchor sneaky"),
           "Nothing of a plugin without it reaches the game");
+    check(std::count(game.calls.begin(), game.calls.end(), std::string("world shaders")) == listed, "Nor does it see the world shaders on");
     check(!game.called("world body world"), "The body is not asked for by a plugin without skater.read");
     // With "skater.read" too, the body coordinates are asked for.
     host.apply({package("bodied", {{manifest_file, manifest(R"("world.shader", "skater.read")")}, {"shaders/tint.hlsl", files.at("shaders/tint.hlsl")},

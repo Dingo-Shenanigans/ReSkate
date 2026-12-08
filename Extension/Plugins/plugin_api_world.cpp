@@ -3895,9 +3895,10 @@ struct WorldApi {
     // screen.shader(file, values): the plugin's own pixel shader (a file in its package: .hlsl, or a compiled .cso,
     // .dxbc or .dxil; Extension/UI/Overlay/screen_shader_file.h says what it is given) over the game's picture for
     // 0.3 s, so every tick; nil ends it. `values`: up to 48 numbers, the shader's reskate_values (four to a float4).
-    // One plugin's at a time. True, or false and why it is not drawn (another plugin's is on, or this one did not
-    // compile, was refused or took too long on the GPU, which keeps it off for the run). A file that is not a screen
-    // shader at all, or values that are not numbers, are an error.
+    // Up to four plugins' at once, each drawn over the frame the one before it left (screen.shader's `layer` below).
+    // True, or false and why it is not drawn (four others are on, or this one did not compile, was refused or took too
+    // long on the GPU, which keeps it off for the run). A file that is not a screen shader at all, or values that are not
+    // numbers, are an error.
     // A shader's numbers (screen.shader's and world.shader's values): up to 48, finite.
     static void shader_values(lua_State* L, int index, std::array<float, screen_shader::value_count>& values, const char* what) {
         if (lua_isnoneornil(L, index)) return;
@@ -3930,6 +3931,52 @@ struct WorldApi {
         }
         return found->second;
     }
+    // A shader's layer (screen.shader's and world.shader's `layer`, at `index`): a whole number from -1000 to 1000, 0 when
+    // not given. Lower is drawn first, under the others' (more than one plugin's can be on at once).
+    static int shader_layer(lua_State* L, int index, const char* what) {
+        if (lua_isnoneornil(L, index)) return 0;
+        const double layer = lua_type(L, index) == LUA_TNUMBER ? lua_tonumber(L, index) : 0.5;
+        if (!(layer >= screen_shader::lowest_layer && layer <= screen_shader::highest_layer) || std::floor(layer) != layer)
+            luaL_error(L, "a %s's layer is a whole number from %d to %d", what, screen_shader::lowest_layer, screen_shader::highest_layer);
+        return static_cast<int>(layer);
+    }
+    // The plugins' shaders on (world.shaders, screen.shaders): a table a shader, in the order they are drawn.
+    static int push_shader_layers(lua_State* L, const std::vector<Game::ShaderLayer>& layers) {
+        lua_createtable(L, static_cast<int>(layers.size()), 0);
+        int i = 0;
+        for (const auto& l : layers) {
+            lua_createtable(L, 0, 5);
+            lua_pushstring(L, l.plugin.c_str());
+            lua_setfield(L, -2, "plugin");
+            lua_pushstring(L, l.file.c_str());
+            lua_setfield(L, -2, "file");
+            lua_pushinteger(L, l.layer);
+            lua_setfield(L, -2, "layer");
+            if (l.cost_ms) {
+                lua_pushnumber(L, *l.cost_ms);
+                lua_setfield(L, -2, "cost");
+            }
+            lua_pushstring(L, l.state.c_str());
+            lua_setfield(L, -2, "state");
+            lua_rawseti(L, -2, ++i);
+        }
+        return 1;
+    }
+    // screen.shaders(): the plugins' screen shaders on, in the order they are drawn: {plugin, file, layer, cost (ms a
+    // frame on the GPU, once known), state ("compiling", "ready", "refused", "no_room": on and waiting for a place, or
+    // "off": the player turned it off in the menu)} each.
+    static int screen_shaders(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "screen.shader", "reskate.screen.shaders");
+        return push_shader_layers(L, game_of(plugin).screen_shaders());
+    }
+    // world.shaders(): the plugins' world shaders on, the same way.
+    static int world_shaders(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "world.shader", "reskate.world.shaders");
+        return push_shader_layers(L, game_of(plugin).world_shaders());
+    }
+    // screen.shader(file, values, {layer = n}): as above; `layer` its place among the plugins' screen shaders on.
     static int screen_shader(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "screen.shader", "reskate.screen.shader");
@@ -3938,20 +3985,32 @@ struct WorldApi {
         Game::ScreenShader shader;
         shader.file = path;
         shader_values(L, 2, shader.values, "screen shader");
+        if (!lua_isnoneornil(L, 3)) {
+            luaL_checktype(L, 3, LUA_TTABLE);
+            lua_getfield(L, 3, "layer");
+            shader.layer = shader_layer(L, lua_gettop(L), "screen shader");
+            lua_pop(L, 1);
+        }
         const auto& file = shader_file(L, plugin, path, "screen shader");
         shader.bytes = file.bytes;
         shader.kind = file.kind;
         return result(L, game_of(plugin).screen_shader(plugin.id(), std::move(shader)));
     }
-    // world.shader(file, {values = {...}, heights = bool, body = bool}): the plugin's own pixel shader in the game's lit
-    // picture of the world, before its UI (Extension/UI/Overlay/world_shader.h says what it is given), on until nil. One
-    // plugin's at a time. `heights`: the ground heights round the camera are measured for it (t3). `body`: the local
-    // skater's body coordinates are drawn for it (t5; needs "skater.read"). True, or false and why it is not drawn; a file
+    // world.shader(file, {values = {...}, heights = bool, body = bool, data_most = bytes, layer = n}): the plugin's own
+    // pixel shader in the game's lit picture of the world, before its UI (Extension/UI/Overlay/world_shader.h says what it
+    // is given), on until nil. Up to four plugins' at once, each drawn over the picture the one before it left: `layer`
+    // its place among them (lower first; -1000 to 1000, 0 unless asked; of the same layer, the one turned on first).
+    // `heights`: the ground heights round the camera are measured for it (t3). `body`: the local skater's body coordinates
+    // are drawn for it (t5; needs "skater.read"). `data_most`: the room for its data (world.shader_data), whole float4s,
+    // 64 KB unless asked, 256 KB at most (512 KB is shared by all those on). True, or false and why it is not drawn; a file
     // that is not a shader at all, or options that are not as said, are an error.
     static int world_shader_set(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "world.shader", "reskate.world.shader");
-        if (lua_isnoneornil(L, 1)) return result(L, game_of(plugin).world_shader(plugin.id(), std::nullopt));
+        if (lua_isnoneornil(L, 1)) {
+            plugin.world_data_most_ = screen_shader::world_data_most_bytes;
+            return result(L, game_of(plugin).world_shader(plugin.id(), std::nullopt));
+        }
         const std::string path = luaL_checkstring(L, 1);
         Game::WorldShader shader;
         shader.file = path;
@@ -3971,26 +4030,55 @@ struct WorldApi {
             shader.body = lua_toboolean(L, -1) != 0;
             lua_pop(L, 1);
             if (shader.body) need(L, plugin, "skater.read", "reskate.world.shader's body");
+            lua_getfield(L, 2, "data_most");
+            if (!lua_isnil(L, -1)) {
+                const double most = lua_type(L, -1) == LUA_TNUMBER ? lua_tonumber(L, -1) : -1;
+                if (!(most >= 16 && most <= static_cast<double>(screen_shader::world_data_largest_bytes)) || std::floor(most) != most ||
+                    static_cast<std::size_t>(most) % 16 != 0)
+                    luaL_error(L, "a world shader's data_most is bytes of whole float4s (16 each), at most 262144 (256 KB)");
+                shader.data_most = static_cast<std::size_t>(most);
+            }
+            lua_pop(L, 1);
+            lua_getfield(L, 2, "layer");
+            shader.layer = shader_layer(L, lua_gettop(L), "world shader");
+            lua_pop(L, 1);
         }
         const auto& file = shader_file(L, plugin, path, "world shader");
         shader.bytes = file.bytes;
         shader.kind = file.kind;
-        return result(L, game_of(plugin).world_shader(plugin.id(), std::move(shader)));
+        const auto data_most = shader.data_most;
+        auto why = game_of(plugin).world_shader(plugin.id(), std::move(shader));
+        if (why.empty()) plugin.world_data_most_ = data_most; // (one not taken leaves the room as it was)
+        return result(L, std::move(why));
     }
-    // world.shader_data(buffer | nil): the plugin's data for its world shader (t2): a buffer of float4s (16 bytes
-    // each, little-endian floats, as buffer.writef32 writes them), at most 64 KB; kept until replaced.
+    // world.shader_data(buffer | nil, at?): the plugin's data for its world shader (t2): a buffer of float4s (16 bytes
+    // each, little-endian floats, as buffer.writef32 writes them), at most 64 KB unless world.shader's data_most gave it
+    // more room; kept until replaced. With `at` (a float4's place, 0 the first, as the shader indexes reskate_data), only
+    // the float4s from there on are replaced and the rest kept: the data grows to take them, any float4s between its end
+    // and `at` being 0.
     static int world_shader_data(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "world.shader", "reskate.world.shader_data");
         std::shared_ptr<const std::string> bytes;
+        std::optional<std::size_t> at;
+        const std::size_t room = plugin.world_data_most_;
+        if (!lua_isnoneornil(L, 2)) {
+            const double place = lua_type(L, 2) == LUA_TNUMBER ? lua_tonumber(L, 2) : -1;
+            if (!(place >= 0 && place <= static_cast<double>(room / 16)) || std::floor(place) != place)
+                luaL_error(L, "a world shader's data's at is a float4's place, from 0, within its room (%d float4s)", static_cast<int>(room / 16));
+            at = static_cast<std::size_t>(place);
+        }
         if (!lua_isnoneornil(L, 1)) {
             if (!lua_isbuffer(L, 1)) luaL_argerror(L, 1, "a buffer of float4s");
             std::size_t length = 0;
             const void* data = lua_tobuffer(L, 1, &length);
-            if (length % 16 != 0 || length > screen_shader::world_data_most_bytes) luaL_error(L, "a world shader's data is whole float4s (16 bytes each), at most 64 KB");
+            if (length % 16 != 0 || length > room - (at ? *at * 16 : 0))
+                luaL_error(L, "a world shader's data is whole float4s (16 bytes each), within its room of %d KB (data_most)", static_cast<int>(room / 1024));
             bytes = std::make_shared<const std::string>(static_cast<const char*>(data), length);
+        } else if (at) {
+            luaL_error(L, "a world shader's data's at needs a buffer");
         }
-        return result(L, game_of(plugin).world_shader_data(plugin.id(), std::move(bytes)));
+        return result(L, game_of(plugin).world_shader_data(plugin.id(), std::move(bytes), at));
     }
     // world.shader_anchor(position | nil): where the world's depth's scale is measured, for 0.3 s (so every tick): a
     // place on screen the plugin knows, standing about two metres tall over it (the skater's place).
@@ -4220,7 +4308,7 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
                                   {"bounds", entities_bounds}});
     add_functions(L, "world", {{"set_time", set_time}, {"time", time_now}, {"set_control", set_control}, {"set_park", set_park}, {"controls", controls},
                                {"controls_text", controls_text}, {"set_atmosphere", set_atmosphere}, {"pick", world_pick}, {"probe", world_probe}, {"trace", world_trace}, {"map", world_map},
-                               {"shader", world_shader_set}, {"shader_data", world_shader_data}, {"shader_anchor", world_shader_anchor},
+                               {"shader", world_shader_set}, {"shaders", world_shaders}, {"shader_data", world_shader_data}, {"shader_anchor", world_shader_anchor},
                                {"shader_cost", world_shader_cost}, {"shader_clock", world_shader_clock}});
     add_functions(L, "travel", {{"locations", locations}, {"levels", levels}, {"go", go}, {"load", load}});
     add_functions(L, "ai", {{"spawn", ai_spawn}, {"clear", ai_clear}, {"count", ai_count}});
@@ -4252,7 +4340,7 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
                                {"write", input_write}, {"hide", input_hide}, {"cursor", input_cursor}, {"text", input_text}});
     add_functions(L, "room", {{"open", room_open}, {"leave", room_leave}, {"state", room_state}, {"show", room_show}, {"place", room_place}});
     add_functions(L, "ui", {{"screen", screen}, {"open", open}, {"close", close}});
-    add_functions(L, "screen", {{"look", screen_look}, {"slap", screen_slap}, {"shader", screen_shader}});
+    add_functions(L, "screen", {{"look", screen_look}, {"slap", screen_slap}, {"shader", screen_shader}, {"shaders", screen_shaders}});
 }
 
 std::uint32_t combo_of(std::string_view name) {

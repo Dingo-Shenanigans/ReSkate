@@ -2,6 +2,7 @@
 #include "Extension/Plugins/plugin_runtime.h"
 #include "Extension/Plugins/plugin_ui.h"
 #include "Extension/UI/skate_theme.h"
+#include "cover_notice.h"
 
 #include <imgui_internal.h>
 #include <algorithm>
@@ -405,6 +406,14 @@ void plugin_row(SkateMenu& menu, const plugins::Installed& plugin, bool has_page
             menu.plugin_page = plugin.id;
             open.clear();
         }
+        // The line naming a plugin that covers most of the screen (plugin_overlay.cpp): the player's to hide for one they trust.
+        bool named = !cover_notice::hidden(plugin.id);
+        if (toggle_row(menu, "Covering-screen notice",
+                       "Names this plugin, and how to stop it, when it draws over most of your screen. Turn it off only for a plugin "
+                       "you trust: bright flashes stay held back either way, and Ctrl+Shift+End still switches plugins off.",
+                       named))
+            cover_notice::set_hidden(plugin.id, !named);
+        warn("Recommended on. Disable only for trusted plugins, as this notice identifies mods that cover your screen.");
     }
 }
 

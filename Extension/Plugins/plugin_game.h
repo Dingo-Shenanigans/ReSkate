@@ -1294,17 +1294,20 @@ public:
     virtual std::string screen_look(std::string_view /*plugin*/, std::optional<ScreenLook>) { return unavailable; }
     // The plugin's own pixel shader over the game's picture (reskate.screen.shader; Extension/UI/Overlay/screen_shader.h):
     // `file` its path in the package, `bytes` its content as checked (screen_shader::check_file), `values` the numbers
-    // it is given. None: the plugin's ends. Empty, or why it is not drawn.
+    // it is given, `layer` its place among the plugins' screen shaders on (lower drawn first). None: the plugin's ends.
+    // Empty, or why it is not drawn.
     struct ScreenShader {
         std::string file;
         std::shared_ptr<const std::string> bytes;
         screen_shader::Kind kind{};
         std::array<float, screen_shader::value_count> values{};
+        int layer{};
     };
     virtual std::string screen_shader(std::string_view /*plugin*/, std::optional<ScreenShader>) { return unavailable; }
     // The plugin's own pixel shader in the game's lit picture of the world, before its UI (reskate.world.shader;
     // Extension/UI/Overlay/world_shader.h): as ScreenShader, whether the ground heights are measured for it, and whether
-    // the local skater's body coordinates are drawn for it. On until none. Empty, or why it is not drawn.
+    // the local skater's body coordinates are drawn for it, and the room for its data (bytes). On until none. Empty, or
+    // why it is not drawn.
     struct WorldShader {
         std::string file;
         std::shared_ptr<const std::string> bytes;
@@ -1312,11 +1315,26 @@ public:
         std::array<float, screen_shader::value_count> values{};
         bool heights{};
         bool body{};
+        std::size_t data_most{screen_shader::world_data_most_bytes};
+        int layer{};
     };
     virtual std::string world_shader(std::string_view /*plugin*/, std::optional<WorldShader>) { return unavailable; }
-    // Its data (float4s, at most 64 KB; none: none), where its near distance is measured (for 300 ms), and its average
-    // time a frame on the GPU (milliseconds), once known.
-    virtual std::string world_shader_data(std::string_view /*plugin*/, std::shared_ptr<const std::string>) { return unavailable; }
+    // The plugins' shaders on (reskate.world.shaders, reskate.screen.shaders), in the order they are drawn: whose, its
+    // file, its layer, its average time a frame on the GPU once known, and whether it is "compiling", "ready",
+    // "refused" or "off" (the player turned it off in the menu: still on for the plugin, not drawn).
+    struct ShaderLayer {
+        std::string plugin, file;
+        int layer{};
+        std::optional<double> cost_ms;
+        std::string state;
+    };
+    virtual std::vector<ShaderLayer> world_shaders() { return {}; }
+    virtual std::vector<ShaderLayer> screen_shaders() { return {}; }
+    // Its data (float4s, within its room; none: none; with `at`, the float4s from that one on, the rest kept), where its
+    // near distance is measured (for 300 ms), and its average time a frame on the GPU (milliseconds), once known.
+    virtual std::string world_shader_data(std::string_view /*plugin*/, std::shared_ptr<const std::string>, std::optional<std::size_t> /*at*/) {
+        return unavailable;
+    }
     virtual void world_shader_anchor(std::string_view /*plugin*/, std::optional<Vec3>) {}
     virtual std::optional<double> world_shader_cost(std::string_view /*plugin*/) { return std::nullopt; }
     // The world shader's clock (its reskate_clock.x): seconds, from 0 again every 1000.

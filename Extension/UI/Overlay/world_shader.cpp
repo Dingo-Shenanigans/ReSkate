@@ -8,6 +8,8 @@
 #include "Extension/Skater/xray.h"
 #include "inside_slots.h"
 #include "picture_camera.h"
+#include "shader_layers.h"
+#include "shader_choices.h"
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -91,10 +93,13 @@ constexpr int height_blocks = heights_layout.near_cells / height_block; // acros
 static_assert(heights_layout.near_cells == height_blocks * height_block, "the near grid is whole blocks");
 constexpr std::size_t height_floats4 = 2 + height_cells_of(height_grids[0]) + height_cells_of(height_grids[1]) + height_blocks * height_blocks / 4;
 constexpr float height_reach = 60.0f; // metres over and under the camera the rays start and end
-// Each command allocator's part of the upload buffer: the cbuffer, the plugin's data, the heights.
-constexpr UINT64 data_offset = cbuffer_bytes;
-constexpr UINT64 heights_offset = data_offset + most_data_bytes;
+// Each command allocator's part of the upload buffer: each layer's cbuffer, the plugins' data (each layer's room after the
+// one before's, in the order they are drawn), the heights.
+constexpr UINT64 data_offset = cbuffer_bytes * most_layers;
+constexpr UINT64 heights_offset = data_offset + data_pool_bytes;
 constexpr UINT64 upload_slice = (heights_offset + height_floats4 * 16 + 255) / 256 * 256;
+static_assert(largest_data_bytes <= data_pool_bytes, "one layer may take the most any plugin may ask for");
+using screen_shader::detail::data_room; // (a layer's room in it, shader_layers.h)
 // The measurements: a column a point (ps_measure), read back by the CPU.
 constexpr UINT measure_columns = 32; // the near distance's (ps_measure)
 // And the picture's brightness, at a grid of 8 by 4 points (ps_measure, after the near distance's): averaged and eased on
@@ -111,6 +116,13 @@ constexpr std::size_t allocator_count = 16;
 constexpr std::size_t inside_ring = 4;
 // The measurements' slots in the readback buffer: one each allocator's list, then one each draw inside a game's list.
 constexpr std::size_t measure_slots = allocator_count + inside_ring;
+// The timestamps: two for each layer drawn by each allocator's list, then two for its body pass, then two for each layer of
+// each draw inside a game's list.
+constexpr std::size_t layer_stamps = most_layers * 2;
+constexpr UINT shader_stamp(std::size_t at) { return static_cast<UINT>(at * layer_stamps); }
+constexpr UINT body_stamp(std::size_t at) { return static_cast<UINT>(allocator_count * layer_stamps + at * 2); }
+constexpr UINT inside_stamp(std::size_t slot) { return static_cast<UINT>(allocator_count * (layer_stamps + 2) + slot * layer_stamps); }
+constexpr std::size_t stamp_count = allocator_count * (layer_stamps + 2) + inside_ring * layer_stamps;
 // A smaller screen-shaped depth takes the world's place only once the one known has been missed this many presents
 // (a render scale below 100%, a smaller screen). At 30, the game's half-size depth (960x540 at 1080p) took over for a
 // moment as the time of day's shadow and sky caches came back on (the full one is made anew then), and the near
@@ -126,23 +138,37 @@ struct Program {
     enum class State : std::uint8_t { compiling, ready, refused } state{State::compiling};
     std::string code; // DXBC or DXIL
     bool dxil{};
-    std::string why;  // refused: why (said to the plugin, and once in the log)
+    std::string why;  // refused (it did not compile, the driver refused it): why (said to the plugin, and once in the log)
 };
 
-// What a plugin asked for (client thread), and every shader's program, under the mutex.
-struct Asked {
-    std::mutex mutex;
+// One plugin's shader, a layer: what it asked for (client thread).
+struct Shader {
     std::string owner, name;
-    std::uint64_t key{};
+    std::uint64_t id{};      // its own while it is on
+    std::uint64_t key{};     // its program
+    std::uint64_t budget{};  // its time on the GPU (its Budget::tag: its frames timed are matched to it by this)
+    int layer{};             // its place (set's layer), then the order it was turned on in
+    std::uint64_t arrival{};
     std::array<float, value_count> values{};
     bool heights{};
     bool body{};
-    std::shared_ptr<const std::string> data;
-    std::uint64_t data_version{};
+    std::string data;                         // the plugin's float4s (set_data)
+    std::size_t data_most{most_data_bytes};   // the room it asked for (set's data_most)
+    std::uint64_t data_version{};             // (counted with Asked::counter: no two layers' are the same)
     std::optional<std::array<float, 3>> anchor;
     std::uint64_t anchor_until{}; // set_anchor holds for 300 ms
+    std::optional<double> cost_ms; // its average on the GPU, once known
+    bool placed{true}; // it has one of the places (settle: take_places), else it waits for one (no room)
+};
+// What the plugins asked for (client thread), and every shader's program, under the mutex.
+struct Asked {
+    std::mutex mutex;
+    std::vector<Shader> shaders; // the layers on, in the order they are drawn
+    std::uint64_t counter{};     // ids and data versions
+    std::vector<std::string> player_order, player_off; // set_choices
     std::map<std::uint64_t, std::shared_ptr<Program>> programs;
-    std::optional<double> cost_ms; // the shader's average on the GPU, once known
+    screen_shader::detail::Budgets budgets;   // each layer's time on the GPU, by plugin and program
+    screen_shader::detail::Together together; // the layers' times together, against world_together_ms
     // The ground heights (measure_heights): a cell's (highest surface over it, x, z, 1 once measured), and where the
     // camera was last drawn from.
     std::array<std::vector<std::array<float, 4>>, 2> heights_cells{std::vector<std::array<float, 4>>(height_cells_of(height_grids[0])),
@@ -169,15 +195,83 @@ std::uint64_t key_of(std::string_view name, std::string_view bytes) {
     mix(bytes);
     return hash;
 }
+void place(Asked& a);
 // Refuses a shader for the rest of the run, and says so once in the log. Under asked()'s lock.
 void refuse(Program& program, std::string_view name, std::string why) {
     if (program.state == Program::State::refused) return;
     program.state = Program::State::refused;
     program.why = std::move(why);
     logging::write(logging::Level::warning, logging::Channel::graphics, std::format("World shader {} is off for this run: {}.", name, program.why));
+    place(asked()); // (its place to one waiting; nothing left on: the hooks rest)
 }
-std::atomic<bool> wanted{};
-std::atomic<bool> body_wanted{}; // the plugin's shader asked for the body's coordinates (t5)
+// Refuses a layer for its time on the GPU, unless the player turned that off (shader_choices::stop_heavy): that plugin's,
+// not another's with the same file. Under asked()'s lock.
+void refuse_heavy(screen_shader::detail::Budget& budget, std::string_view name, std::string why) {
+    if (!shader_choices::stop_heavy() || budget.refused) return;
+    budget.refused = true;
+    budget.why = std::move(why);
+    logging::write(logging::Level::warning, logging::Channel::graphics,
+                   std::format("World shader {} of {} is off for this run: {}.", name, budget.owner, budget.why));
+    place(asked()); // (its place to one waiting; nothing left on: the hooks rest)
+}
+std::atomic<bool> wanted{};      // a world shader is on
+std::atomic<bool> body_wanted{}; // one asked for the body's coordinates (t5), and is not refused
+Shader* shader_of(Asked& a, std::string_view owner) {
+    const auto found = std::find_if(a.shaders.begin(), a.shaders.end(), [&](const Shader& sh) { return sh.owner == owner; });
+    return found == a.shaders.end() ? nullptr : &*found;
+}
+// Why a layer is refused (its program, or the layer for its time), or null. Under asked()'s lock.
+const std::string* refused_why(const Asked& a, const Shader& sh) {
+    static const std::string unknown = "it was not taken";
+    const auto program = a.programs.find(sh.key);
+    if (program == a.programs.end()) return &unknown;
+    if (program->second->state == Program::State::refused) return &program->second->why;
+    const auto* budget = a.budgets.find(sh.budget);
+    return budget && budget->refused ? &budget->why : nullptr;
+}
+// Whether a layer is refused: it is not drawn again this run, and takes no slot, no room for its data and no ground
+// heights (set, data_fits, heights_wanted). Under asked()'s lock.
+bool refused(const Asked& a, const Shader& sh) { return refused_why(a, sh) != nullptr; }
+// Whether a layer may be drawn at all: not turned off by the player, nor refused. Those take no place (set, settle).
+// Under asked()'s lock.
+bool live(const Asked& a, const Shader& sh) { return !screen_shader::detail::listed(a.player_off, sh.owner) && !refused(a, sh); }
+// Its program, ready, for a layer that is drawn (live, with a place), or null. Under asked()'s lock.
+Program* drawable(Asked& a, const Shader& sh) {
+    if (!sh.placed || !live(a, sh)) return nullptr;
+    Program& program = *a.programs.find(sh.key)->second;
+    return program.state == Program::State::ready ? &program : nullptr;
+}
+// Whether the ground heights are measured: a layer that may be drawn (live, with a place) asks for them. Worked out as it
+// is asked, so a layer refused on the GPU lets them stop at once. Under asked()'s lock.
+bool heights_wanted(const Asked& a) {
+    return std::any_of(a.shaders.begin(), a.shaders.end(), [&](const Shader& sh) { return sh.heights && sh.placed && live(a, sh); });
+}
+// Which layers have a place, and what those ask for: after one was refused, turned off or on by the player, or let back.
+// Never moves a layer (a refusal comes while the layers are being gone through to draw). Under asked()'s lock.
+void place(Asked& a) {
+    const auto places = screen_shader::detail::take_places(
+        a.shaders, most_layers, data_pool_bytes, [&](const Shader& sh) { return live(a, sh); }, [](const Shader& sh) { return sh.placed; },
+        [](const Shader& sh) { return data_room(sh.data_most); });
+    bool body = false, any = false;
+    for (std::size_t i = 0; i < a.shaders.size(); ++i) {
+        auto& sh = a.shaders[i];
+        sh.placed = places[i];
+        if (!sh.placed) continue;
+        any = true;
+        body = body || sh.body;
+    }
+    // Follow the x-ray pose while the body is asked for.
+    if (body != body_wanted.load()) xray::prepare("world shader", body);
+    body_wanted.store(body);
+    wanted.store(any);
+}
+// After the layers changed (set, cleared, the player's order or choices): their order, then their places. Under asked()'s
+// lock.
+void settle(Asked& a) {
+    screen_shader::detail::order_layers(a.shaders);
+    screen_shader::detail::apply_player_order(a.shaders, a.player_order);
+    place(a);
+}
 // A draw inside a game's list (draw_inside) holds its slot from being recorded until its list is submitted and the GPU is
 // past it, or until the game resets that list without submitting it and that Reset succeeds (hooked_reset): inside_slots.h.
 // A timeout (16 frames, at first) could let a slot go that a later submission still needed (the review, 2026-12-03).
@@ -222,6 +316,20 @@ struct Notes {
     std::uint64_t inside_recording{}; // and which recording into it (InsideSlots: the slot may hold another's later)
     const char* inside_why{}; // why it was not, where it was looked at
 };
+// The layers a list drew, in order, for its timestamps: which layer (Shader::budget), and whether it had the body pass.
+struct LayerTimes {
+    struct One {
+        std::uint64_t budget{};
+        bool body{};
+    };
+    std::array<One, most_layers> layer{};
+    std::size_t count{};
+};
+// Each layer's data as a part of the upload buffer has it, by its place in the order drawn: its version and where it starts.
+struct Uploaded {
+    std::uint64_t version{}, at{};
+};
+using DataUploaded = std::array<Uploaded, most_layers>;
 struct Shared {
     std::mutex mutex;
     std::unordered_map<ID3D12GraphicsCommandList*, Notes> notes;
@@ -311,7 +419,7 @@ struct Shared {
     // A draw inside a game's list: the fence value once its list has run (set when the list is submitted, ~0 before).
     detail::InsideSlots<inside_ring> inside; // each draw inside's slot: held until the GPU is done with it (inside_slots.h)
     std::array<bool, inside_ring> inside_timer_waiting{};          // its timestamps (after the allocators' and the body pass's)
-    std::array<std::uint64_t, inside_ring> inside_timer_key{};
+    std::array<LayerTimes, inside_ring> inside_timer_layers{};
     std::size_t inside_last_slot{};
     // The picture's brightness (reskate_light): the last measured, and eased over about half a second, and when.
     float light_raw{}, light{};
@@ -320,25 +428,23 @@ struct Shared {
     bool far_known{};
     std::uint64_t far_since_us{}; // when it was first taken
     std::uint64_t light_at_us{};
-    // The shader's time on the GPU: a timestamp before and after each allocator's list, read back when it is free,
-    // against the budget (world_budget_ms), for the shader it was drawn with.
+    // The shaders' time on the GPU: a timestamp before and after each layer drawn, read back when its list is done, against
+    // the budget (world_budget_ms), for the layer and the program it was drawn with.
     ComPtr<ID3D12QueryHeap> timer_heap;
     ComPtr<ID3D12Resource> timer_readback;
     const std::uint64_t* timer_cpu{};
     std::array<bool, allocator_count> timer_waiting{};
     std::array<bool, allocator_count> body_timer_waiting{}; // the body pass's own two timestamps (after the shader's)
-    double body_ms{}; // the body pass's last time on the GPU, counted in with the shader's against the budget
-    std::array<std::uint64_t, allocator_count> timer_key{};
+    double body_ms{}; // the body pass's last time on the GPU, shared out among the layers that asked for it
+    std::array<LayerTimes, allocator_count> timer_layers{};
     UINT64 timer_frequency{};
-    double gpu_ms_total{}, gpu_ms_most{};
+    double gpu_ms_total{}, gpu_ms_most{}; // all the layers' time a frame, for the cost said in the log
     unsigned gpu_samples{};
-    std::uint64_t budget_key{}; // the shader the sums below are for
-    double budget_ms{};
-    unsigned budget_frames{};
-    unsigned budget_long{}; // its frames over world_frame_most_ms in this stretch (world_long_frames of them: off)
-    // The heights' and the data's versions in each allocator's part of the upload buffer: copied only when they changed.
-    std::array<std::uint64_t, allocator_count> heights_uploaded{}, data_uploaded{};
-    std::array<std::uint64_t, inside_ring> inside_heights_uploaded{}, inside_data_uploaded{};
+    // The heights' and each layer's data's versions in each allocator's part of the upload buffer: copied only when they changed.
+    std::array<std::uint64_t, allocator_count> heights_uploaded{};
+    std::array<DataUploaded, allocator_count> data_uploaded{};
+    std::array<std::uint64_t, inside_ring> inside_heights_uploaded{};
+    std::array<DataUploaded, inside_ring> inside_data_uploaded{};
     std::size_t inside_next{};
     std::uint64_t inside_frame{~std::uint64_t{0}}; // the frame last drawn inside a game's list
     bool relearning{}; // a new camera: the next middle measured is taken, up or down
@@ -422,32 +528,88 @@ void count_unsubmitted(const Shared& s) { inside_unsubmitted.store(s.inside.unsu
 void retire(Shared& s, ComPtr<ID3D12Pageable> pageable) {
     if (pageable) s.retiring.push_back({inside_pending(s) ? ~UINT64{0} : s.fence_value, std::move(pageable)});
 }
-// One frame's time on the GPU of the shader `key` (with the body pass's), drawn on our list (record_shader) or inside a
-// game's (draw_inside), against the budget: over world_budget_ms on average over world_budget_frames frames, or
-// world_long_frames frames over world_frame_most_ms in one stretch, and it is refused. Under asked()'s lock.
-void count_gpu_time(Shared& s, Asked& a, std::uint64_t key, double ms) {
-    const auto program = a.programs.find(key);
-    if (program == a.programs.end()) return;
-    s.gpu_ms_total += ms, s.gpu_ms_most = std::max(s.gpu_ms_most, ms), ++s.gpu_samples;
-    if (key != s.budget_key) s.budget_key = key, s.budget_ms = 0, s.budget_frames = 0, s.budget_long = 0;
-    const std::string name = key == a.key ? a.name : std::string("(an earlier one)");
-    if (ms > world_frame_most_ms) {
-        // Not at the first: the time is the GPU's from the list's start to its end, and one frame of it can be long for a
-        // reason that is not the shader's (the game's window left and come back to, another program on the GPU). A long
-        // frame is left out of the average, and counted.
-        if (++s.budget_long >= world_long_frames)
-            refuse(*program->second, name, std::format("{} frames of it in {} took over {:.0f} ms on the GPU (the last {:.1f})", world_long_frames,
-                                                       world_budget_frames, world_frame_most_ms, ms));
-        return;
+// The file of the layer with budget `tag`, for what is said when it is refused.
+std::string name_of(const Asked& a, std::uint64_t tag) {
+    const auto sh = std::find_if(a.shaders.begin(), a.shaders.end(), [&](const Shader& one) { return one.budget == tag; });
+    return sh != a.shaders.end() ? sh->name : std::string("(an earlier one)");
+}
+// One frame's time on the GPU of the layer with budget `tag` (with its share of the body pass's), drawn on our list
+// (record_shader) or inside a game's (draw_inside), against its budget: over world_budget_ms on average over
+// world_budget_frames frames, or world_long_frames frames over world_frame_most_ms in one stretch, and it is refused (the
+// other layers go on, those with the same program too). The sums are the layer's for the run: one turned off and on again
+// is still averaged. Under asked()'s lock.
+void count_gpu_time(Asked& a, std::uint64_t tag, double ms) {
+    auto* budget = a.budgets.find(tag);
+    if (!budget) return;
+    const auto verdict = budget->add(ms, world_budget_frames, world_budget_ms, world_frame_most_ms, world_long_frames);
+    if (verdict.too_long)
+        refuse_heavy(*budget, name_of(a, tag), std::format("{} frames of it in {} took over {:.0f} ms on the GPU (the last {:.1f})",
+                                                           world_long_frames, world_budget_frames, world_frame_most_ms, ms));
+    if (!verdict.average) return;
+    for (auto& one : a.shaders)
+        if (one.budget == tag) one.cost_ms = verdict.average;
+    if (verdict.over)
+        refuse_heavy(*budget, name_of(a, tag), std::format("it took {:.2f} ms a frame on the GPU (at most {:.1f})", *verdict.average, world_budget_ms));
+}
+// A list's layers' times, read back once it has run (its timestamps from `first`), each against its budget with its share
+// of the body pass's last time (the layers that asked for the body share it). Under asked()'s lock.
+void count_layers(Shared& s, Asked& a, const LayerTimes& times, std::size_t first) {
+    if (!s.timer_cpu || !s.timer_frequency) return;
+    std::size_t bodies = 0;
+    for (std::size_t i = 0; i < times.count; ++i) bodies += times.layer[i].body ? 1 : 0;
+    double total = 0;
+    bool long_frame = false;
+    std::vector<std::pair<std::uint64_t, double>> frame; // (layer, ms) of each layer, for the budget together
+    for (std::size_t i = 0; i < times.count; ++i) {
+        const auto start = s.timer_cpu[first + i * 2], end = s.timer_cpu[first + i * 2 + 1];
+        if (end <= start) continue;
+        const auto& one = times.layer[i];
+        const double ms = static_cast<double>(end - start) * 1000.0 / static_cast<double>(s.timer_frequency) +
+                          (one.body && bodies ? s.body_ms / static_cast<double>(bodies) : 0.0);
+        total += ms;
+        long_frame = long_frame || ms > world_frame_most_ms;
+        frame.emplace_back(one.budget, ms);
+        count_gpu_time(a, one.budget, ms);
     }
-    s.budget_ms += ms;
-    if (++s.budget_frames >= world_budget_frames) {
-        const double average = s.budget_ms / s.budget_frames;
-        s.budget_ms = 0, s.budget_frames = 0, s.budget_long = 0;
-        if (key == a.key) a.cost_ms = average;
-        if (average > world_budget_ms)
-            refuse(*program->second, name, std::format("it took {:.2f} ms a frame on the GPU (at most {:.1f})", average, world_budget_ms));
+    if (total > 0) s.gpu_ms_total += total, s.gpu_ms_most = std::max(s.gpu_ms_most, total), ++s.gpu_samples;
+    // All of them together (a long frame is left out, as each layer's own budget leaves it out).
+    if (frame.empty() || long_frame) return;
+    if (const auto over = a.together.add(frame, world_budget_frames, world_together_ms)) {
+        auto* budget = a.budgets.find(over->layer);
+        if (!budget) return;
+        refuse_heavy(*budget, name_of(a, over->layer),
+               std::format("the world shaders on together took {:.2f} ms a frame on the GPU (at most {:.0f}), and this one the most of it ({:.2f})",
+                           over->average, world_together_ms, over->share));
     }
+}
+// The layers ready to draw this frame, in order, with their pipelines for the picture's format (a layer still compiling
+// or refused is left out; one the driver refuses now is refused). Under both locks.
+struct Drawn {
+    std::array<Shader*, most_layers> shader{};
+    std::array<ID3D12PipelineState*, most_layers> pipeline{};
+    std::size_t count{};
+};
+ID3D12PipelineState* plugin_pipeline(Shared& s, std::uint64_t key, Program& program, std::string_view name, DXGI_FORMAT format);
+Drawn ready_layers(Shared& s, Asked& a) {
+    Drawn drawn;
+    for (auto& sh : a.shaders) {
+        if (drawn.count == most_layers) break;
+        auto* const program = drawable(a, sh);
+        if (!program) continue;
+        auto* const pipeline = plugin_pipeline(s, sh.key, *program, sh.name, s.colour_format);
+        if (!pipeline) continue;
+        drawn.shader[drawn.count] = &sh;
+        drawn.pipeline[drawn.count] = pipeline;
+        ++drawn.count;
+    }
+    return drawn;
+}
+// What a list drew, for its timestamps.
+LayerTimes times_of(const Drawn& drawn) {
+    LayerTimes times;
+    for (std::size_t i = 0; i < drawn.count; ++i) times.layer[i] = {drawn.shader[i]->budget, drawn.shader[i]->body};
+    times.count = drawn.count;
+    return times;
 }
 // Once no draw inside is waiting to be submitted, what waited for one waits for the fence's value now (past those lists).
 void settle_retiring(Shared& s) {
@@ -1025,13 +1187,12 @@ bool build_list(Shared& s) {
     if (!s.timer_heap && s.queue && SUCCEEDED(s.queue->GetTimestampFrequency(&s.timer_frequency)) && s.timer_frequency) {
         D3D12_QUERY_HEAP_DESC queries{};
         queries.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-        queries.Count = static_cast<UINT>(allocator_count * 4 + inside_ring * 2); // the shader's two a list, the body pass's two, then
-                                                                                   // each draw inside a game's list's two
+        queries.Count = static_cast<UINT>(stamp_count); // (shader_stamp, body_stamp, inside_stamp)
         D3D12_HEAP_PROPERTIES readback{};
         readback.Type = D3D12_HEAP_TYPE_READBACK;
         D3D12_RESOURCE_DESC bytes{};
         bytes.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        bytes.Width = (allocator_count * 4 + inside_ring * 2) * sizeof(std::uint64_t);
+        bytes.Width = stamp_count * sizeof(std::uint64_t);
         bytes.Height = 1, bytes.DepthOrArraySize = 1, bytes.MipLevels = 1, bytes.SampleDesc.Count = 1;
         bytes.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         void* read{};
@@ -1253,17 +1414,20 @@ bool upload_buffer(Shared& s, UINT64 bytes, ComPtr<ID3D12Resource>& buffer, std:
 // is in the rest pose; the front-most where they overlap (an arm before the chest). Nothing to draw (no picture of the
 // skater, not asked for): the target cleared once.
 void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT64 width, UINT height, const detail::DepthView& seen) {
-    // Only for a shader that is on and ready: cleared, its plugin gone, or refused (it did not compile, the driver turned it
-    // down, it went over the GPU's budget), the pass stops and it releases its x-ray request (review, 2026-12-02);
-    // while it compiles, nothing is drawn yet.
+    // Only for a shader that asked for it, on and ready: once none is (cleared, their plugins gone, or refused: they did not
+    // compile, the driver turned them down, they went over the GPU's budget), the pass stops and it releases its x-ray
+    // request (review, 2026-12-02); while they compile, nothing is drawn yet.
     bool ready = false;
     {
         auto& a = asked();
         std::lock_guard lock(a.mutex);
-        const auto found = a.programs.find(a.key);
-        const bool refused = found == a.programs.end() || found->second->state == Program::State::refused;
-        ready = wanted.load() && !refused && found->second->state == Program::State::ready;
-        if (body_wanted.load() && (!wanted.load() || refused) && body_wanted.exchange(false)) xray::prepare("world shader", false);
+        bool alive = false;
+        for (const auto& sh : a.shaders) {
+            if (!sh.body || !sh.placed || !live(a, sh)) continue;
+            alive = true;
+            ready = ready || a.programs.find(sh.key)->second->state == Program::State::ready;
+        }
+        if (body_wanted.load() && !alive && body_wanted.exchange(false)) xray::prepare("world shader", false);
     }
     if (!ready || !body_wanted.load()) s.body_ms = 0;
     if ((!ready || !body_wanted.load()) && (s.body_cleared || !s.body_target)) return;
@@ -1536,14 +1700,15 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, st
         transition(list, s.stencil_copy.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
     // The local skater's body coordinates, for this frame's shader (t5): the renderer has drawn the skater by now. Timed (its
-    // own two timestamps, after the shader's), and counted in with the shader's time against the budget (record_shader).
+    // own two timestamps, after the shaders'), and shared out among the layers that asked for it, with their own time against
+    // the budget (count_layers).
     if (s.body_timer_waiting[at] && s.timer_cpu && s.timer_frequency) {
-        const auto start = s.timer_cpu[allocator_count * 2 + at * 2], end = s.timer_cpu[allocator_count * 2 + at * 2 + 1];
+        const auto start = s.timer_cpu[body_stamp(at)], end = s.timer_cpu[body_stamp(at) + 1];
         if (end > start) s.body_ms = static_cast<double>(end - start) * 1000.0 / static_cast<double>(s.timer_frequency);
     }
     s.body_timer_waiting[at] = false;
     const bool timing = s.timer_heap && body_wanted.load();
-    if (timing) list->EndQuery(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, static_cast<UINT>(allocator_count * 2 + at * 2));
+    if (timing) list->EndQuery(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, body_stamp(at));
     // The renderer's view of this depth's own frame (the frame number its list recorded with the barrier), kept with the
     // copy once it is made (picture_camera.h). None kept for that frame: the guess, and reskate_view not known.
     detail::DepthView seen;
@@ -1555,9 +1720,9 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, st
     }
     draw_body(s, list, at, d.Width, d.Height, seen);
     if (timing) {
-        list->EndQuery(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, static_cast<UINT>(allocator_count * 2 + at * 2 + 1));
-        list->ResolveQueryData(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, static_cast<UINT>(allocator_count * 2 + at * 2), 2, s.timer_readback.Get(),
-                               (allocator_count * 2 + at * 2) * sizeof(std::uint64_t));
+        list->EndQuery(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, body_stamp(at) + 1);
+        list->ResolveQueryData(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, body_stamp(at), 2, s.timer_readback.Get(),
+                               UINT64{body_stamp(at)} * sizeof(std::uint64_t));
     }
     if (FAILED(list->Close())) return false;
     ID3D12CommandList* ours[] = {list};
@@ -1744,19 +1909,41 @@ detail::PictureCamera picture_camera(Shared& s, const plugin_camera::Projector& 
     return body_wanted.load() ? detail::camera_for_picture(s.depth_view, guessed) : guessed;
 }
 
-// A part of an upload buffer for one draw of the plugin's shader: the cbuffer, and the plugin's data and the heights where
-// they changed since they last went into that part (a part never written holds whatever the buffer had, so each is
-// written once at least). Under both locks.
-void fill_slice(Shared& s, Asked& a, std::uint8_t* slice, std::uint64_t& data_uploaded, std::uint64_t& heights_uploaded,
-                const std::array<float, camera_floats>& camera, float focal, float width, float height, bool have_last) {
+// The anchored layer the near distance is measured with: the first drawn whose anchor is set (set_anchor), else none
+// (drawn.count).
+std::size_t anchored_layer(const Drawn& drawn, std::uint64_t now) {
+    for (std::size_t i = 0; i < drawn.count; ++i)
+        if (drawn.shader[i]->anchor && now < drawn.shader[i]->anchor_until) return i;
+    return drawn.count;
+}
+// A part of an upload buffer for one draw of the layers: each one's cbuffer (by its place in the order drawn), and each
+// one's data and the heights where they changed since they last went into that part (a part never written holds whatever
+// the buffer had, so each is written once at least). `data_at`: where each one's data starts after data_offset. Under both
+// locks.
+void fill_slice(Shared& s, Asked& a, const Drawn& drawn, std::uint8_t* slice, DataUploaded& data_uploaded, std::uint64_t& heights_uploaded,
+                std::array<UINT64, most_layers>& data_at, const std::array<float, camera_floats>& camera, float focal, float width, float height,
+                bool have_last) {
     const std::uint64_t now = GetTickCount64();
-    const bool anchored = a.anchor && now < a.anchor_until;
-    const std::size_t data_floats4 = a.data ? std::min(a.data->size(), most_data_bytes) / 16 : 0;
-    if (a.data && data_uploaded != a.data_version + 1) {
-        data_uploaded = a.data_version + 1;
-        std::memcpy(slice + data_offset, a.data->data(), data_floats4 * 16);
+    // Each layer's data in its room, after the room of the one drawn before it (set keeps them all within data_pool_bytes).
+    UINT64 room_at = 0;
+    std::array<std::size_t, most_layers> data_floats4{};
+    for (std::size_t i = 0; i < drawn.count; ++i) {
+        const Shader& sh = *drawn.shader[i];
+        data_at[i] = room_at;
+        std::size_t data_bytes = std::min(sh.data.size(), sh.data_most) / 16 * 16;
+        if (room_at + data_bytes > data_pool_bytes) data_bytes = 0;
+        data_floats4[i] = data_bytes / 16;
+        if (!data_bytes) data_uploaded[i] = {}; // (its room is free for the others to be copied over, frame to frame)
+        else if (data_uploaded[i].version != sh.data_version || data_uploaded[i].at != room_at) {
+            data_uploaded[i] = {sh.data_version, room_at};
+            std::memcpy(slice + data_offset + room_at, sh.data.data(), data_bytes);
+        }
+        room_at += data_room(sh.data_most);
     }
-    if (a.heights) {
+    // What was at the places after the last drawn may have been written over by now (a room grown, fewer layers ready this
+    // frame): taken as unknown, so a layer back in one of them is copied again.
+    for (std::size_t i = drawn.count; i < most_layers; ++i) data_uploaded[i] = {};
+    if (heights_wanted(a)) {
         float* const head = reinterpret_cast<float*>(slice + heights_offset);
         head[0] = 1.0f;
         head[1] = static_cast<float>(height_grids[0].cells), head[2] = height_grids[0].size, head[3] = static_cast<float>(height_grids[1].cells);
@@ -1790,27 +1977,84 @@ void fill_slice(Shared& s, Asked& a, std::uint8_t* slice, std::uint64_t& data_up
     s.last_seconds = seconds;
     const auto& m = camera; // right, up, back, eye: three a row
     const auto& l = s.last_camera;
-    std::array<float, cbuffer_floats> constants{
-        m[0], m[1], m[2], focal,
-        m[3], m[4], m[5], width,
-        m[6], m[7], m[8], height,
-        m[9], m[10], m[11], s.shown_near, // the near distance measured (0: not yet)
-        l[0], l[1], l[2], have_last ? 1.0f : 0.0f,
-        l[3], l[4], l[5], 0,
-        l[6], l[7], l[8], 0,
-        l[9], l[10], l[11], 0,
-        anchored ? (*a.anchor)[0] : 0.0f, anchored ? (*a.anchor)[1] : 0.0f, anchored ? (*a.anchor)[2] : 0.0f, anchored ? 1.0f : 0.0f,
-        static_cast<float>(clock_seconds()), frame_seconds, static_cast<float>(data_floats4), a.heights ? 1.0f : 0.0f};
-    for (std::size_t i = 0; i < value_count; ++i) constants[40 + i] = a.values[i];
-    // reskate_light: the picture's brightness eased, the last measured, 1 once measured.
-    constants[88] = s.light_known ? s.light : 0.0f;
-    constants[89] = s.light_known ? s.light_raw : 0.0f;
-    constants[90] = s.light_known ? 1.0f : 0.0f;
-    constants[91] = s.far_known ? s.far_light : 0.0f;
-    // reskate_view: the game's own view as the body was drawn (its near and far planes, its vertical field of view), 1 then.
-    for (std::size_t i = 0; i < 4; ++i) constants[92 + i] = body_wanted.load() ? s.view[i] : 0.0f;
-    std::memcpy(slice, constants.data(), sizeof(constants));
+    const float clock = static_cast<float>(clock_seconds());
+    for (std::size_t layer = 0; layer < drawn.count; ++layer) {
+        const Shader& sh = *drawn.shader[layer];
+        const bool anchored = sh.anchor && now < sh.anchor_until;
+        std::array<float, cbuffer_floats> constants{
+            m[0], m[1], m[2], focal,
+            m[3], m[4], m[5], width,
+            m[6], m[7], m[8], height,
+            m[9], m[10], m[11], s.shown_near, // the near distance measured (0: not yet)
+            l[0], l[1], l[2], have_last ? 1.0f : 0.0f,
+            l[3], l[4], l[5], 0,
+            l[6], l[7], l[8], 0,
+            l[9], l[10], l[11], 0,
+            anchored ? (*sh.anchor)[0] : 0.0f, anchored ? (*sh.anchor)[1] : 0.0f, anchored ? (*sh.anchor)[2] : 0.0f, anchored ? 1.0f : 0.0f,
+            clock, frame_seconds, static_cast<float>(data_floats4[layer]), sh.heights ? 1.0f : 0.0f};
+        for (std::size_t i = 0; i < value_count; ++i) constants[40 + i] = sh.values[i];
+        // reskate_light: the picture's brightness eased, the last measured, 1 once measured.
+        constants[88] = s.light_known ? s.light : 0.0f;
+        constants[89] = s.light_known ? s.light_raw : 0.0f;
+        constants[90] = s.light_known ? 1.0f : 0.0f;
+        constants[91] = s.far_known ? s.far_light : 0.0f;
+        // reskate_view: the game's own view as the body was drawn (its near and far planes, its vertical field of view), 1 then.
+        for (std::size_t i = 0; i < 4; ++i) constants[92 + i] = sh.body && body_wanted.load() ? s.view[i] : 0.0f;
+        std::memcpy(slice + layer * cbuffer_bytes, constants.data(), sizeof(constants));
+    }
     s.last_camera = camera;
+}
+static_assert(cbuffer_floats * sizeof(float) <= cbuffer_bytes, "a layer's cbuffer fits its part");
+
+// The layers drawn one after another into `picture` (a render target now, at `target`), each reading the picture as the
+// one before it left it: our copy (s.picture, a pixel shader resource now) taken again before each layer after the first.
+// Each with its own pipeline, cbuffer and data, the views and the heights shared (set already, with the root signature),
+// and its own two timestamps from `first_stamp` (none without the timer heap). `move` records a barrier.
+template <class Move>
+void draw_layers(Shared& s, ID3D12GraphicsCommandList* list, const Drawn& drawn, ID3D12Resource* picture, D3D12_CPU_DESCRIPTOR_HANDLE target,
+                 D3D12_GPU_VIRTUAL_ADDRESS upload, const std::array<UINT64, most_layers>& data_at, UINT64 width, UINT height, UINT first_stamp,
+                 Move&& move) {
+    const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(width), static_cast<float>(height), 0, 1};
+    const D3D12_RECT scissor{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+    for (std::size_t i = 0; i < drawn.count; ++i) {
+        const UINT stamp = first_stamp + static_cast<UINT>(i * 2);
+        if (s.timer_heap) list->EndQuery(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, stamp);
+        if (i > 0) {
+            move(picture, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            move(s.picture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            list->CopyResource(s.picture.Get(), picture);
+            move(s.picture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            move(picture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        }
+        list->SetPipelineState(drawn.pipeline[i]);
+        list->SetGraphicsRootConstantBufferView(0, upload + i * cbuffer_bytes);
+        list->SetGraphicsRootShaderResourceView(2, upload + data_offset + data_at[i]);
+        list->RSSetViewports(1, &viewport);
+        list->RSSetScissorRects(1, &scissor);
+        list->OMSetRenderTargets(1, &target, FALSE, nullptr);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list->DrawInstanced(3, 1, 0, 0);
+        if (s.timer_heap) list->EndQuery(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, stamp + 1);
+    }
+    if (s.timer_heap && drawn.count)
+        list->ResolveQueryData(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_stamp, static_cast<UINT>(drawn.count * 2), s.timer_readback.Get(),
+                               UINT64{first_stamp} * sizeof(std::uint64_t));
+}
+// Before the layers: the root signature, the heaps, the shared views (`table`) and heights, and the measurements on the
+// picture as the game drew it (record_measure: our copy of it, s.picture), with the anchored layer's cbuffer (the first
+// layer's without one).
+template <class Move>
+void begin_layers(Shared& s, ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS upload, D3D12_GPU_DESCRIPTOR_HANDLE table,
+                  std::size_t measured_layer, bool measure, std::size_t measure_slot, Move&& move) {
+    ID3D12DescriptorHeap* heaps[] = {s.views.Get()};
+    list->SetDescriptorHeaps(1, heaps);
+    list->SetGraphicsRootSignature(s.root.Get());
+    list->SetGraphicsRootDescriptorTable(1, table);
+    list->SetGraphicsRootShaderResourceView(3, upload + heights_offset);
+    list->SetGraphicsRootConstantBufferView(0, upload + measured_layer * cbuffer_bytes);
+    list->SetGraphicsRootShaderResourceView(2, upload + data_offset);
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    if (measure) record_measure(s, list, measure_slot, move);
 }
 
 // The camera for the shader: the game's now, else, for up to 5 s, the last one read for a picture of this size. While
@@ -1890,27 +2134,18 @@ bool record_shader(Shared& s) {
         if (s.measure_anchored[at] && s.measure_fresh[at]) take_measurements(s, rows);
     }
     s.measure_waiting[at] = false;
-    // And how long its shader took on the GPU, against the budget.
-    if (s.timer_waiting[at] && s.timer_cpu && s.timer_frequency) {
-        const auto start = s.timer_cpu[at * 2], end = s.timer_cpu[at * 2 + 1];
-        // With the body pass's last time (its own list, earlier in the frame): its cost is the shader's too.
-        if (end > start) count_gpu_time(s, a, s.timer_key[at], static_cast<double>(end - start) * 1000.0 / static_cast<double>(s.timer_frequency) + s.body_ms);
-    }
+    // And how long its layers took on the GPU, each against its budget (with the body pass's last time, from its own list
+    // earlier in the frame, shared out among those that asked for it).
+    if (s.timer_waiting[at]) count_layers(s, a, s.timer_layers[at], shader_stamp(at));
     s.timer_waiting[at] = false;
-    // The plugin's shader, ready.
-    const auto found = a.programs.find(a.key);
-    if (found == a.programs.end() || found->second->state != Program::State::ready) {
-        s.why = "the plugin's shader is not ready (compiling, or refused)";
-        return false;
-    }
-    auto* const pipeline = plugin_pipeline(s, a.key, *found->second, a.name, s.colour_format);
-    if (!pipeline) {
-        if (!s.why) s.why = "the plugin's shader has no pipeline";
+    // The plugins' shaders that are ready.
+    const Drawn drawn = ready_layers(s, a);
+    if (!drawn.count) {
+        s.why = "no plugin's shader is ready (compiling, or refused)";
         return false;
     }
     s.why = "recording failed";
     if (FAILED(s.allocators[at]->Reset()) || FAILED(s.list->Reset(s.allocators[at].Get(), nullptr))) return false;
-    s.list->EndQuery(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, static_cast<UINT>(at * 2));
     s.next_allocator = (at + 1) % s.allocators.size();
     const auto camera = picture_camera(s, *projector);
     if (++s.cost_frames >= 600) {
@@ -1935,8 +2170,7 @@ bool record_shader(Shared& s) {
         s.gpu_ms_total = s.gpu_ms_most = 0;
         s.gpu_samples = 0;
     }
-    const std::uint64_t now = GetTickCount64();
-    const bool anchored = a.anchor && now < a.anchor_until;
+    const std::size_t anchored = anchored_layer(drawn, GetTickCount64()); // (drawn.count: none)
     // This allocator's part of the upload buffer.
     std::uint8_t* const slice = s.upload_cpu + at * upload_slice;
     // Views: the picture's copy as the target's format reads it, our copies of the depth and the stencil, and the body's
@@ -1980,43 +2214,27 @@ bool record_shader(Shared& s) {
     transition(list, s.colour, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
 
     const float width = static_cast<float>(colour_desc.Width), height = static_cast<float>(colour_desc.Height);
-    fill_slice(s, a, slice, s.data_uploaded[at], s.heights_uploaded[at], camera.camera, camera.focal, width, height, have_last);
+    std::array<UINT64, most_layers> data_at{};
+    fill_slice(s, a, drawn, slice, s.data_uploaded[at], s.heights_uploaded[at], data_at, camera.camera, camera.focal, width, height, have_last);
     const auto upload = s.upload->GetGPUVirtualAddress() + at * upload_slice;
-    ID3D12DescriptorHeap* heaps[] = {s.views.Get()};
-    list->SetDescriptorHeaps(1, heaps);
-    list->SetGraphicsRootSignature(s.root.Get());
-    list->SetPipelineState(pipeline);
-    list->SetGraphicsRootConstantBufferView(0, upload);
     auto table = s.views->GetGPUDescriptorHandleForHeapStart();
     table.ptr += UINT64{view_step} * views_each * at;
-    list->SetGraphicsRootDescriptorTable(1, table);
-    list->SetGraphicsRootShaderResourceView(2, upload + data_offset);
-    list->SetGraphicsRootShaderResourceView(3, upload + heights_offset);
-    const D3D12_VIEWPORT viewport{0, 0, width, height, 0, 1};
-    const D3D12_RECT scissor{0, 0, static_cast<LONG>(colour_desc.Width), static_cast<LONG>(colour_desc.Height)};
-    list->RSSetViewports(1, &viewport);
-    list->RSSetScissorRects(1, &scissor);
-    list->OMSetRenderTargets(1, &target, FALSE, nullptr);
-    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    list->DrawInstanced(3, 1, 0, 0);
-    list->EndQuery(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, static_cast<UINT>(at * 2 + 1));
-
-    // The measurements, with the same constants and views, copied out for the CPU (take_light, take_measurements): every
-    // frame, for the picture's brightness; the near distance's only with an anchor set.
-    record_measure(s, list, at, [&](ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to_state) { transition(list, r, from, to_state); });
+    const auto move = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to_state) { transition(list, r, from, to_state); };
+    // The measurements first, on the picture as the game drew it, copied out for the CPU (take_light, take_measurements):
+    // every frame, for the picture's brightness; the near distance's only with an anchor set.
+    begin_layers(s, list, upload, table, anchored == drawn.count ? 0 : anchored, true, at, move);
+    draw_layers(s, list, drawn, s.colour, target, upload, data_at, colour_desc.Width, colour_desc.Height, shader_stamp(at), move);
 
     transition(list, s.colour, D3D12_RESOURCE_STATE_RENDER_TARGET, before);
     transition(list, s.picture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-    list->ResolveQueryData(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, static_cast<UINT>(at * 2), 2, s.timer_readback.Get(),
-                           at * 2 * sizeof(std::uint64_t));
     if (FAILED(list->Close())) return false;
     // Only once the list is closed (it goes to the GPU now): one that failed to close never runs, and its slot read
     // back next time would be an older frame's, taken as this one's.
     s.measure_waiting[at] = true;
-    s.measure_anchored[at] = anchored;
+    s.measure_anchored[at] = anchored < drawn.count;
     s.measure_fresh[at] = s.depth_copied_frame == s.frame;
-    s.timer_waiting[at] = true;
-    s.timer_key[at] = a.key;
+    s.timer_waiting[at] = s.timer_heap != nullptr;
+    s.timer_layers[at] = times_of(drawn);
     s.last_drawn_frame = s.frame;
     s.why = nullptr;
     return true;
@@ -2352,10 +2570,8 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
     if (!projector) return false;
     auto& a = asked();
     std::lock_guard asked_lock(a.mutex);
-    const auto found = a.programs.find(a.key);
-    if (found == a.programs.end() || found->second->state != Program::State::ready) return false;
-    auto* const pipeline = plugin_pipeline(s, a.key, *found->second, a.name, s.colour_format);
-    if (!pipeline) return false;
+    const Drawn drawn = ready_layers(s, a);
+    if (!drawn.count) return false;
     // A slot the GPU is done with: its views and its part of the upload buffer are written below, and an earlier draw in it
     // may still be waiting to run (its list not yet submitted, or submitted and not yet past). None free: not drawn inside.
     const std::size_t slot = s.inside_next;
@@ -2366,12 +2582,8 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
             return false;
         }
     }
-    // Its last draw's time on the GPU (its list has run): the shader's, with the body pass's, against the budget.
-    if (s.inside_timer_waiting[slot] && s.timer_cpu && s.timer_frequency && s.inside.fence[slot] != 0) {
-        const std::size_t base = allocator_count * 4 + slot * 2;
-        const auto start = s.timer_cpu[base], end = s.timer_cpu[base + 1];
-        if (end > start) count_gpu_time(s, a, s.inside_timer_key[slot], static_cast<double>(end - start) * 1000.0 / static_cast<double>(s.timer_frequency) + s.body_ms);
-    }
+    // Its last draw's time on the GPU (its list has run): each layer's, with its share of the body pass's, against its budget.
+    if (s.inside_timer_waiting[slot] && s.inside.fence[slot] != 0) count_layers(s, a, s.inside_timer_layers[slot], inside_stamp(slot));
     s.inside_timer_waiting[slot] = false;
     s.inside_next = (slot + 1) % inside_ring;
     // This slot's last measurements, once the game's list they were in has run (its fence); until then none taken here.
@@ -2389,7 +2601,9 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
     const bool have_last = s.last_drawn_frame + 1 == s.frame;
     const std::size_t part = s.allocators.size() + slot; // the upload buffer's parts after the allocators'
     std::uint8_t* const slice = s.upload_cpu + part * upload_slice;
-    fill_slice(s, a, slice, s.inside_data_uploaded[slot], s.inside_heights_uploaded[slot], camera.camera, camera.focal, width, height, have_last);
+    std::array<UINT64, most_layers> data_at{};
+    fill_slice(s, a, drawn, slice, s.inside_data_uploaded[slot], s.inside_heights_uploaded[slot], data_at, camera.camera, camera.focal, width, height,
+               have_last);
     // Views: the picture's copy, our copies of the depth and the stencil, and the body's coordinates, in this draw's own four
     // after the allocators'.
     const UINT view_step = s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -2439,35 +2653,16 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
     move(s.picture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     move(picture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     const auto upload = s.upload->GetGPUVirtualAddress() + part * upload_slice;
-    ID3D12DescriptorHeap* heaps[] = {s.views.Get()};
-    list->SetDescriptorHeaps(1, heaps);
-    list->SetGraphicsRootSignature(s.root.Get());
-    list->SetPipelineState(pipeline);
-    list->SetGraphicsRootConstantBufferView(0, upload);
     auto table = s.views->GetGPUDescriptorHandleForHeapStart();
     table.ptr += UINT64{view_step} * first_view;
-    list->SetGraphicsRootDescriptorTable(1, table);
-    list->SetGraphicsRootShaderResourceView(2, upload + data_offset);
-    list->SetGraphicsRootShaderResourceView(3, upload + heights_offset);
-    const D3D12_VIEWPORT viewport{0, 0, width, height, 0, 1};
-    const D3D12_RECT scissor{0, 0, static_cast<LONG>(desc.Width), static_cast<LONG>(desc.Height)};
-    list->RSSetViewports(1, &viewport);
-    list->RSSetScissorRects(1, &scissor);
-    list->OMSetRenderTargets(1, &target, FALSE, nullptr);
-    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    // Timed on the game's list itself, as record_shader's draw is on ours: its slot's two timestamps, read back once the list
-    // has run (above), against the budget with the body pass's (the review, 2026-12-03).
-    const UINT timed = static_cast<UINT>(allocator_count * 4 + slot * 2);
-    if (s.timer_heap) list->EndQuery(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, timed);
-    list->DrawInstanced(3, 1, 0, 0);
-    if (s.timer_heap) {
-        list->EndQuery(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, timed + 1);
-        list->ResolveQueryData(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, timed, 2, s.timer_readback.Get(), UINT64{timed} * sizeof(std::uint64_t));
-        s.inside_timer_waiting[slot] = true;
-        s.inside_timer_key[slot] = a.key;
-    }
+    // The measurements first, on the picture as the game drew it (only its brightness is read from them: below), then the
+    // layers, each timed on the game's list itself, as record_shader's are on ours: this slot's timestamps, read back once
+    // the list has run (above), against the budget with the body pass's (the review, 2026-12-03).
+    begin_layers(s, list, upload, table, 0, measure_here, measured_at, move);
+    draw_layers(s, list, drawn, picture, target, upload, data_at, desc.Width, desc.Height, inside_stamp(slot), move);
+    s.inside_timer_waiting[slot] = s.timer_heap != nullptr;
+    s.inside_timer_layers[slot] = times_of(drawn);
     if (measure_here) {
-        record_measure(s, list, measured_at, move);
         s.measure_waiting[measured_at] = true;
         s.measure_anchored[measured_at] = false; // (its near distance's points are not read)
         s.measure_fresh[measured_at] = false;
@@ -2612,14 +2807,28 @@ static void compile(std::shared_ptr<Program> program, std::string name, std::sha
 }
 
 std::string set(std::string_view owner, std::string_view name, std::shared_ptr<const std::string> bytes, Kind kind,
-                const std::array<float, value_count>& values, bool heights, bool body) noexcept {
+                const std::array<float, value_count>& values, bool heights, bool body, std::size_t data_most, int layer) noexcept {
     try {
+        shader_choices::load(); // the player's say, before the lock (it is given through set_choices)
         if (!bytes) return "it has no content";
+        if (data_most == 0 || data_most % 16 != 0 || data_most > largest_data_bytes) return "its data_most is whole float4s, at most 256 KB";
+        if (layer < lowest_layer || layer > highest_layer) return std::format("its layer is from {} to {}", lowest_layer, highest_layer);
         auto& a = asked();
         std::shared_ptr<Program> start; // an HLSL program to compile, outside the lock
         {
             std::lock_guard lock(a.mutex);
-            if (wanted.load() && a.owner != owner) return "another plugin's world shader is on";
+            Shader* sh = shader_of(a, owner);
+            // (A refused layer takes no place and no room: it is never drawn again this run. Nor does one the player turned
+            // off: one of those is taken whatever the others take, and waits for a place once turned back on.)
+            const auto gone = [&](const Shader& one) { return !live(a, one); };
+            const bool turned_off = screen_shader::detail::listed(a.player_off, owner);
+            const auto taking = static_cast<std::size_t>(std::count_if(a.shaders.begin(), a.shaders.end(), [&](const Shader& one) { return !gone(one); }));
+            if (!turned_off && (!sh || gone(*sh)) && taking >= most_layers) // (one of its own refused takes a place again with another file)
+                return std::format("{} other plugins' world shaders are on (at most {} at once)", taking, most_layers);
+            // The data's room, with the others' (data_pool_bytes in all).
+            if (const auto fit = screen_shader::detail::data_fits(a.shaders, owner, data_most, data_pool_bytes, gone); !turned_off && !fit.fits)
+                return std::format("the other world shaders on leave {} KB for its data, not the {:g} KB of its data_most", fit.left / 1024,
+                                   static_cast<double>(data_most) / 1024.0);
             const std::uint64_t key = key_of(name, *bytes);
             auto& program = a.programs[key];
             if (!program) {
@@ -2633,20 +2842,29 @@ std::string set(std::string_view owner, std::string_view name, std::shared_ptr<c
                 }
             }
             if (program->state == Program::State::refused) return program->why;
-            if (a.owner != owner || a.key != key) a.cost_ms.reset();
-            if (a.owner != owner) a.data.reset(), a.anchor.reset();
-            a.owner = std::string(owner);
-            a.name = std::string(name);
-            a.key = key;
-            a.heights = heights;
-            a.body = body;
-            for (std::size_t i = 0; i < value_count; ++i) a.values[i] = std::isfinite(values[i]) ? values[i] : 0.0f;
+            const auto& budget = a.budgets.of(owner, key);
+            if (budget.refused) return budget.why;
+            if (!sh) {
+                // A new layer, with no data yet, after those turned on before it in its layer.
+                sh = &a.shaders.emplace_back();
+                sh->owner = std::string(owner);
+                sh->id = ++a.counter;
+                sh->arrival = sh->id;
+                sh->data_version = ++a.counter;
+            }
+            if (sh->budget != budget.tag) sh->cost_ms.reset();
+            sh->data_most = data_most;
+            if (sh->data.size() > data_most) sh->data.resize(data_most), sh->data_version = ++a.counter; // (cut to a smaller room)
+            sh->name = std::string(name);
+            sh->key = key;
+            sh->budget = budget.tag;
+            sh->layer = layer;
+            sh->heights = heights;
+            sh->body = body;
+            for (std::size_t i = 0; i < value_count; ++i) sh->values[i] = std::isfinite(values[i]) ? values[i] : 0.0f;
+            settle(a); // (sh points elsewhere after this)
         }
         if (start) compile(std::move(start), std::string(name), std::move(bytes));
-        // Follow the x-ray pose while the body is requested.
-        if (body != body_wanted.load()) xray::prepare("world shader", body);
-        body_wanted.store(body);
-        wanted.store(true);
         ensure_hooks();
         return {};
     } catch (...) {
@@ -2654,40 +2872,98 @@ std::string set(std::string_view owner, std::string_view name, std::shared_ptr<c
     }
 }
 void clear(std::string_view owner) noexcept {
-    auto& a = asked();
-    std::lock_guard lock(a.mutex);
-    if (!owner.empty() && a.owner != owner) return;
-    wanted.store(false);
-    a.owner.clear();
-    a.data.reset();
-    a.anchor.reset();
-    a.heights = false;
-    a.body = false;
-    a.cost_ms.reset();
-    if (body_wanted.exchange(false)) xray::prepare("world shader", false);
+    try {
+        auto& a = asked();
+        std::lock_guard lock(a.mutex);
+        std::erase_if(a.shaders, [&](const Shader& sh) { return owner.empty() || sh.owner == owner; });
+        settle(a);
+    } catch (...) {}
 }
-std::string set_data(std::string_view owner, std::shared_ptr<const std::string> bytes) noexcept {
-    auto& a = asked();
-    std::lock_guard lock(a.mutex);
-    if (!wanted.load() || a.owner != owner) return "the plugin has no world shader on";
-    if (bytes && (bytes->size() % 16 != 0 || bytes->size() > most_data_bytes)) return "a world shader's data is whole float4s, at most 64 KB";
-    a.data = std::move(bytes);
-    ++a.data_version;
-    return {};
+std::vector<Layer> layers() noexcept {
+    std::vector<Layer> out;
+    try {
+        auto& a = asked();
+        std::lock_guard lock(a.mutex);
+        for (const auto& sh : a.shaders) {
+            const std::string* why = refused_why(a, sh);
+            const bool off = screen_shader::detail::listed(a.player_off, sh.owner);
+            out.push_back({sh.owner, sh.name, sh.layer, sh.cost_ms,
+                           why                 ? Layer::State::refused
+                           : !off && !sh.placed ? Layer::State::no_room
+                           : a.programs.find(sh.key)->second->state == Program::State::ready ? Layer::State::ready
+                                                                                             : Layer::State::compiling,
+                           off, why ? *why : std::string()});
+        }
+    } catch (...) {}
+    return out;
+}
+void set_choices(std::vector<std::string> order, std::vector<std::string> off) noexcept {
+    try {
+        auto& a = asked();
+        std::lock_guard lock(a.mutex);
+        a.player_order = std::move(order);
+        a.player_off = std::move(off);
+        settle(a);
+    } catch (...) {}
+}
+void allow_heavy() noexcept {
+    try {
+        auto& a = asked();
+        std::lock_guard lock(a.mutex);
+        // (A layer stopped for its time gave back its place and its room for data, and others may have taken them since:
+        // let back, it takes only a place still free, else waits for one (settle).)
+        a.budgets.each([](screen_shader::detail::Budget& budget) {
+            budget.refused = false;
+            budget.why.clear();
+            budget.restart();
+        });
+        a.together = {};
+        settle(a); // (their places, and their body asked for again)
+        logging::write(logging::Level::info, logging::Channel::graphics, "World shaders: none is stopped for its time on the GPU now (the player's choice).");
+    } catch (...) {}
+}
+std::string set_data(std::string_view owner, std::shared_ptr<const std::string> bytes, std::optional<std::size_t> at) noexcept {
+    try {
+        auto& a = asked();
+        std::lock_guard lock(a.mutex);
+        Shader* const sh = shader_of(a, owner);
+        if (!sh) return "the plugin has no world shader on";
+        const auto room = [&] { return std::format("at most {} KB (data_most)", sh->data_most / 1024.0); };
+        if (!bytes) {
+            sh->data.clear();
+        } else if (bytes->size() % 16 != 0) {
+            return "a world shader's data is whole float4s";
+        } else if (!at) {
+            if (bytes->size() > sh->data_most) return "a world shader's data is " + room();
+            sh->data.assign(*bytes);
+        } else {
+            // (Counted in float4s, so a place far out cannot overflow.)
+            const std::size_t room_floats4 = sh->data_most / 16, floats4 = bytes->size() / 16;
+            if (*at > room_floats4 || floats4 > room_floats4 - *at) return "a world shader's data, with the float4s from " + std::to_string(*at) + ", is " + room();
+            const std::size_t end = (*at + floats4) * 16;
+            if (sh->data.size() < end) sh->data.resize(end, '\0');
+            std::memcpy(sh->data.data() + *at * 16, bytes->data(), bytes->size());
+        }
+        sh->data_version = ++a.counter;
+        return {};
+    } catch (...) {
+        return "it could not be taken";
+    }
 }
 void set_anchor(std::string_view owner, std::optional<std::array<float, 3>> at) noexcept {
     auto& a = asked();
     std::lock_guard lock(a.mutex);
-    if (a.owner != owner) return;
-    a.anchor = at;
-    a.anchor_until = at ? GetTickCount64() + 300 : 0;
+    Shader* const sh = shader_of(a, owner);
+    if (!sh) return;
+    sh->anchor = at;
+    sh->anchor_until = at ? GetTickCount64() + 300 : 0;
 }
 double clock_seconds() noexcept { return std::fmod(static_cast<double>(now_us()) / 1e6, 1000.0); }
 std::optional<double> cost_ms(std::string_view owner) noexcept {
     auto& a = asked();
     std::lock_guard lock(a.mutex);
-    if (a.owner != owner) return std::nullopt;
-    return a.cost_ms;
+    const Shader* const sh = shader_of(a, owner);
+    return sh ? sh->cost_ms : std::nullopt;
 }
 void measure_heights(GroundTop ground_top) noexcept {
     try {
@@ -2698,7 +2974,7 @@ void measure_heights(GroundTop ground_top) noexcept {
         bool measuring = wanted.load() && allowed.load();
         {
             std::lock_guard lock(a.mutex);
-            measuring = measuring && a.heights && a.eye_known;
+            measuring = measuring && heights_wanted(a) && a.eye_known;
             eye = a.eye, next = a.heights_next;
         }
         // What this thread has measured, by slot: which cell, and its highest surface (the same as a.heights_cells,
@@ -3084,7 +3360,7 @@ void release() noexcept {
         s.body_timer_waiting = {};
         s.body_ms = 0;
         s.inside_timer_waiting = {};
-        s.inside_timer_key = {};
+        s.inside_timer_layers = {};
         inside_unsubmitted.store(0);
         s.relearning = false;
         s.cameras_known = 0;
@@ -3110,8 +3386,7 @@ void release() noexcept {
         s.inside_heights_uploaded = {};
         s.inside_data_uploaded = {};
         s.inside_frame = ~std::uint64_t{0};
-        s.timer_key = {};
-        s.budget_key = 0, s.budget_ms = 0, s.budget_frames = 0, s.budget_long = 0;
+        s.timer_layers = {};
         s.device = nullptr;
         s.queue = nullptr;
         s.colour = nullptr;
