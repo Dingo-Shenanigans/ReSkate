@@ -13,6 +13,7 @@
 #include "Extension/World/traffic_vehicles.h"
 #include "Engine/Core/Json/json.h"
 #include "Engine/Game/World/body_query.h"
+#include "Engine/Game/World/body_follow.h"
 #include "Extension/AnimationStudio/anim_core.h"
 #include "Extension/Skater/pose_place.h"
 #include "Extension/Throwdowns/throwdown_kit.h"
@@ -368,6 +369,10 @@ public:
     virtual std::string body_release(std::uint64_t, const owned_body::Handle&) { return unavailable; }
     // When the VM closes: every body it still owns is released (retained and parked).
     virtual void body_release_all(std::uint64_t) {}
+    // The local skater follows the body for body_follow::lease_ms after each accepted call: "" or one
+    // body_follow::Reason name (owned_bodies::follow). Stopping leaves the body active and owned.
+    virtual std::string body_follow(std::uint64_t, const owned_body::Handle&, const dingosdk::body_follow::Attachment&) { return unavailable; }
+    virtual void body_stop_follow(std::uint64_t, const owned_body::Handle&) {}
     // Client-only particles and projected materials. Handles are owned by their plugin.
     virtual std::uint64_t effect_create(std::string_view, const EffectRequest&) { return 0; }
     // Asks for one of the game's effect bundles, so the named effect in it can be played.

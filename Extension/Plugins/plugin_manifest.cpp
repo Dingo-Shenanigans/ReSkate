@@ -36,7 +36,15 @@ namespace {
 // "world.raycast". "world.physics.reuse" needs "world.physics" too and lets create re-activate
 // a body this same VM instance parked, with identical capsules, mass and inertia, instead of
 // spending another of the process's native allocations; it grants no slot choice, mask, force or
-// other owner's body. A manifest's "resident" list and "variants" are the merge's
+// other owner's body. "world.physics.follow" needs "world.physics" and "skater.teleport" (a body can
+// take the skater anywhere it goes) and lets follow(body, attachment) carry the local skater with one
+// of its active bodies for 500 ms after each accepted call, offline only, and stop_follow end it. One
+// follow per process. A refused or ended follow names one reason: busy, not_ready, focus_lost,
+// menu_open, debug_control, teleporting, not_on_foot, body_unavailable or expired. not_ready covers no
+// level running or a level loading, a multiplayer session or lobby, a throwdown, competition stock
+// physics, another writer of the skater's motion and a menu state not yet known. The skater must be on
+// foot and not ragdolled: on the board or in a bail the answer is not_on_foot. It never parks or
+// releases a body. A manifest's "resident" list and "variants" are the merge's
 // (Engine/Vfs/mod_list.h ResidentAssets, Variants), not the plugin host's.
 // "input.lease" reserves one observed XInput source for bounded passive reads
 // and renewal. It neither captures/changes reports nor controls a native actor.
@@ -65,10 +73,10 @@ namespace {
 // Extension/Multiplayer/Session/skater_copy.h): this game's alone, never in a session, nothing sent.
 // "replay" grants nothing yet: no API checks it. It stays known so a manifest that lists it still
 // loads (an unknown permission refuses the whole manifest).
-constexpr std::array<std::string_view, 74> permissions{
+constexpr std::array<std::string_view, 75> permissions{
     "console", "storage", "overlay", "menu", "ui.screen", "input", "input.lease", "input.capture", "input.write", "hud", "events.tricks", "events.skater",
     "skater.read", "skater.teleport", "skater.control", "skater.animation", "trainer", "camera",
-    "world.raycast", "world.vehicles", "world.physics", "world.physics.observe", "world.physics.reuse", "world.objects", "world.entities", "world.environment", "world.ai", "travel", "session.read",
+    "world.raycast", "world.vehicles", "world.physics", "world.physics.observe", "world.physics.reuse", "world.physics.follow", "world.objects", "world.entities", "world.environment", "world.ai", "travel", "session.read",
     "session.skaters", "session.nametags", "net.session", "net.http", "voice.control", "chat.read",
     "chat.send", "chat.local", "chat.commands", "server", "server.parks", "throwdowns", "replay", "music", "progression.read", "settings.read", "audio.ui", "audio", "outfit", "board", "mods.read",
     "events.physics", "game.speed", "files", "variants", "settings.write", "room", "capture", "effects", "events.physics.geometry", "viewmodel", "strings", "outfit.stand_ins",
@@ -197,6 +205,10 @@ Manifest parse_manifest(std::string_view text) {
         throw std::runtime_error("events.physics.geometry also needs the events.physics permission");
     if (result.permissions.contains("world.physics.reuse") && !result.permissions.contains("world.physics"))
         throw std::runtime_error("world.physics.reuse also needs the world.physics permission");
+    if (result.permissions.contains("world.physics.follow") && !result.permissions.contains("world.physics"))
+        throw std::runtime_error("world.physics.follow also needs the world.physics permission");
+    if (result.permissions.contains("world.physics.follow") && !result.permissions.contains("skater.teleport"))
+        throw std::runtime_error("world.physics.follow also needs the skater.teleport permission");
     if (result.permissions.contains("effects.game") && !result.permissions.contains("effects"))
         throw std::runtime_error("effects.game also needs the effects permission");
     if (json.contains("effects")) {

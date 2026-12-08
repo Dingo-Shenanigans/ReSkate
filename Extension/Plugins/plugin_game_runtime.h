@@ -19,6 +19,9 @@ void tick_plugin_animation(std::uintptr_t image_base, std::uintptr_t client) noe
 // Each client tick: game settings plugins hold (reskate.settings.set) that change how the game plays
 // go back as a multiplayer session starts.
 void tick_plugin_settings() noexcept;
+// Each client tick, before the plugins' own tick: while a plugin's body carries the local skater,
+// ends the follow once its lease or the game's state no longer allows it, and logs each end.
+void tick_body_follow() noexcept;
 // Each client tick: plugins' sounds (reskate.audio); `ready` while a level plays.
 void tick_plugin_sounds(std::uintptr_t image_base, std::uintptr_t client, bool ready) noexcept;
 }

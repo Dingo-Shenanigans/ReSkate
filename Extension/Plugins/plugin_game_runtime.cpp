@@ -63,6 +63,7 @@
 #include "Engine/Game/Settings/multiplayer_settings_lock.h"
 #include "Extension/Skater/ai_skaters.h"
 #include "Extension/Skater/no_bail.h"
+#include "Engine/Game/Build/20260929/no_bail.h"
 #include "Extension/Throwdowns/native_throwdowns.h"
 #include "Extension/Throwdowns/throwdown_relay.h"
 #include "Extension/Throwdowns/throwdown_debug_text.h"
@@ -183,6 +184,54 @@ void tick_plugin_settings() noexcept {
 }
 
 namespace {
+// What a follow needs from the game, read on the client thread. Only a plugin's follow call and
+// the tick while a follow runs read these, so a player with no follow pays nothing for them.
+// A state that cannot be read counts as not clear.
+dingosdk::body_follow::Facts follow_facts() noexcept {
+    dingosdk::body_follow::Facts f;
+    f.ready = client_motion_hook_active() && client_motion_writers_idle() && !competition_stock_physics() &&
+        !multiplayer::local_throwdown_active();
+    const auto now = GetTickCount64();
+    const bool closed = native_menu_observation::known_closed(now);
+    f.menu_known = closed || native_menu_observation::known_open(now);
+    // The throwdown menu's answer is a menu fact, not readiness: it is false while a game menu or its
+    // match panel is up, so a skater standing in the pause menu hears menu_open. It is false while a
+    // level loads too, but then the menu state is unknown and not_ready is said first. And it stays
+    // false when ReSkate's native menu could not start (the log says "Native ReSkate menu disabled"
+    // at startup): every follow is then refused as menu_open.
+    f.menu_closed = closed && !overlay::interface_open() && multiplayer::native_throwdown_gameplay_input_allowed();
+    DWORD process{};
+    const auto window = GetForegroundWindow();
+    f.focused = window && GetWindowThreadProcessId(window, &process) && process == GetCurrentProcessId();
+    f.debug_clear = client_debug_motion_clear() && !client_free_camera_active();
+    try { f.no_teleport = !local_skater_teleport_pending(); } catch (...) {}
+    const auto w = watched_physics_state();
+    f.on_foot = w.valid && w.state == addr::no_bail::offboard_physics_state && w.ragdoll_known && !w.ragdoll;
+    return f;
+}
+}
+void tick_body_follow() noexcept {
+    if (owned_bodies::following()) owned_bodies::follow_check(follow_facts());
+    // One line per tick that saw an end: how many of the skater's steps the follow that ended last
+    // filled and how many it let the game keep, which is the measure of whether the motion callback
+    // could read the body in time. More than one end since the last line is said with its count.
+    static std::uint64_t last_ends{};
+    const auto stats = owned_bodies::follow_stats();
+    if (stats.ends == last_ends) return;
+    const auto ended = stats.ends - last_ends;
+    last_ends = stats.ends;
+    const char* why = stats.last_reason == dingosdk::body_follow::Reason::none ? "stopped by its plugin" :
+        dingosdk::body_follow::name(stats.last_reason);
+    if (ended > 1)
+        logging::log(logging::Level::info, logging::Channel::plugins,
+            "Plugins: a body stopped carrying the skater ({}): {} steps, {} skipped ({} follows ended, this is the last).",
+            why, stats.steps, stats.skipped, ended);
+    else
+        logging::log(logging::Level::info, logging::Channel::plugins, "Plugins: a body stopped carrying the skater ({}): {} steps, {} skipped.",
+            why, stats.steps, stats.skipped);
+}
+
+namespace {
 // A request on the queue the console's own debug commands use; its outcome shows in the console's
 // model a tick later, so "" here means it was queued.
 std::string queue(overlay::DebugAction action, bool enabled = false, float value = 0) {
@@ -233,6 +282,10 @@ public:
     std::string body_acknowledge(std::uint64_t owner, const owned_body::Handle& h, std::uint64_t sequence) override { return owned_bodies::acknowledge(owner, h, sequence); }
     std::string body_release(std::uint64_t owner, const owned_body::Handle& h) override { return owned_bodies::release(owner, h); }
     void body_release_all(std::uint64_t owner) override { owned_bodies::release_all(owner); }
+    std::string body_follow(std::uint64_t owner, const owned_body::Handle& h, const dingosdk::body_follow::Attachment& a) override {
+        return owned_bodies::follow(owner, h, a, follow_facts());
+    }
+    void body_stop_follow(std::uint64_t owner, const owned_body::Handle& h) override { owned_bodies::stop_follow(owner, h); }
     std::string object_physics(std::string_view plugin, std::uint64_t id, const std::optional<ObjectPhysics>& options) override {
         return placement_physics::configure(base_, plugin, id, options);
     }
@@ -1331,6 +1384,8 @@ public:
         return {};
     }
     std::string set_velocity(std::string_view, const Vec3& velocity, bool add) override {
+        // The velocity would be written to the skater off the board, where a follow places it.
+        if (owned_bodies::following()) return "the skater is following a plugin's body";
         if (multiplayer_session_active() && !session_boosts_allowed()) return "the host has turned boosts off";
         if (multiplayer::local_throwdown_active() && !competition_stock_physics()) return "not while a throwdown runs";
         set_plugin_velocity(velocity, add);
