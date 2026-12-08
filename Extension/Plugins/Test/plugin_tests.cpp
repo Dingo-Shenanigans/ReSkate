@@ -7953,6 +7953,46 @@ void the_picture_is_shaped_only_full_screen() {
           "nor one with a title bar, or a sizing border");
 }
 
+// screen.shape's picture is as big as fits in the middle of the monitor, its sides even (Extension/Rendering/picture_shape.h
+// fitted), and rendered in the monitor's own pixels under Windows' display scaling (in_pixels).
+void the_shaped_picture_fits_its_monitor() {
+    namespace picture_shape = dingosdk::picture_shape;
+    using Size = picture_shape::Size;
+    const auto fits = [](Size s, Size monitor) {
+        return s.width > 0 && s.height > 0 && s.width % 2 == 0 && s.height % 2 == 0 && s.width <= monitor.width && s.height <= monitor.height;
+    };
+    const auto shown = [](Size s) { return std::to_string(s.width) + "x" + std::to_string(s.height); };
+    const Size wide{1920, 1080};
+    const auto four_three = picture_shape::fitted(4.0f / 3.0f, wide);
+    check(four_three == Size{1440, 1080} && fits(four_three, wide), "4:3 on 16:9 is the monitor's height, pillarboxed: " + shown(four_three));
+    const auto cinema = picture_shape::fitted(21.0f / 9.0f, wide);
+    check(cinema == Size{1920, 822} && fits(cinema, wide), "21:9 on 16:9 is the monitor's width, letterboxed, even: " + shown(cinema));
+    const auto portrait = picture_shape::fitted(9.0f / 16.0f, wide);
+    check(portrait == Size{608, 1080} && fits(portrait, wide), "A portrait shape is the monitor's height, its width even: " + shown(portrait));
+    const Size odd{1365, 767};
+    const auto on_odd = picture_shape::fitted(4.0f / 3.0f, odd);
+    check(fits(on_odd, odd) && on_odd.height == 766, "On a monitor of odd sides it still fits, even: " + shown(on_odd));
+    check(picture_shape::fitted(16.0f / 9.0f, wide) == wide, "The monitor's own shape fills it");
+    check(picture_shape::fitted(0.0f, wide) == Size{} && picture_shape::fitted(1.5f, Size{}) == Size{}, "No shape, or no monitor: nothing");
+
+    // 100%: the game's threads see the monitor in its own pixels, and the window is rendered at its own size.
+    check(picture_shape::in_pixels(four_three, wide, wide) == four_three, "At 100% the size is the window's");
+    // 150%: a 3840x2160 monitor seen as 2560x1440.
+    const Size uhd{3840, 2160}, at_150{2560, 1440}, at_200{1920, 1080};
+    const auto seen_150 = picture_shape::fitted(4.0f / 3.0f, at_150);
+    const auto pixels_150 = picture_shape::in_pixels(seen_150, at_150, uhd);
+    check(seen_150 == Size{1920, 1440} && pixels_150 == Size{2880, 2160} && fits(pixels_150, uhd), "At 150% 4:3 renders in the monitor's pixels: " + shown(pixels_150));
+    const auto cinema_150 = picture_shape::in_pixels(picture_shape::fitted(21.0f / 9.0f, Size{1280, 720}), Size{1280, 720}, wide);
+    check(cinema_150 == Size{1920, 822} && fits(cinema_150, wide), "and 21:9 at 150% to even sides: " + shown(cinema_150));
+    // 200%: the same monitor seen as 1920x1080 (a 4:3 picture there was rendered at half size and stretched).
+    const auto pixels_200 = picture_shape::in_pixels(picture_shape::fitted(4.0f / 3.0f, at_200), at_200, uhd);
+    check(pixels_200 == Size{2880, 2160} && fits(pixels_200, uhd), "At 200% 4:3 renders in the monitor's pixels: " + shown(pixels_200));
+    check(picture_shape::in_pixels(Size{1920, 1080}, at_200, uhd) == uhd, "and a window the size of the screen seen is the whole monitor");
+    const Size odd_pixels{1921, 1081};
+    const auto whole_odd = picture_shape::in_pixels(Size{1280, 720}, Size{1280, 720}, odd_pixels);
+    check(whole_odd == Size{1920, 1080} && fits(whole_odd, odd_pixels), "and on a monitor of odd pixels, within it and even: " + shown(whole_odd));
+}
+
 void plugins_carry_and_take_a_step_in_the_camera_cycle() {
     TestEnvironment environment;
     auto& game = environment.fake;
@@ -11048,6 +11088,7 @@ int main() {
         run(plugins_carry_and_take_a_step_in_the_camera_cycle);
         run(plugins_shape_the_picture);
         run(the_picture_is_shaped_only_full_screen);
+        run(the_shaped_picture_fits_its_monitor);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);

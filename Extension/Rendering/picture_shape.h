@@ -30,13 +30,13 @@ struct Memory {
 };
 std::optional<Memory> memory() noexcept;
 
-// Pure (tested). The size (even numbers) of a picture of `aspect` as big as fits in `width` x `height`.
+// Pure (tested; picture_shape_math.cpp). The size (even numbers) of a picture of `aspect` as big as fits in `monitor`.
 struct Size {
     int width{}, height{};
     bool operator==(const Size&) const = default;
 };
 Size fitted(float aspect, Size monitor) noexcept;
-// A window's size, as the game's threads see the screen (`seen`, in scaled units), in the monitor's own pixels: each side
+// Pure (tested; picture_shape_math.cpp). A window's size, as the game's threads see the screen (`seen`, in scaled units), in the monitor's own pixels: each side
 // by its own share, to even numbers, within the monitor. The same when the screen is not scaled.
 Size in_pixels(Size window, Size seen, Size pixels) noexcept;
 // Pure (tested). Why the game's window is not one a shape is put on (empty: it is): full screen, the game's window is
