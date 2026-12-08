@@ -1364,6 +1364,10 @@ public:
         bool body{};
         std::size_t data_most{screen_shader::world_data_most_bytes};
         int layer{};
+        bool mips{};  // the picture's copy (t0) with its mips
+        bool shown{}; // and as the screen shows it, through the display mapping
+        bool export_frame{}; // in a replay export, drawn into the video's own frames (with shown)
+        bool depth{true};    // it reads the world's depth: drawn only on frames whose depth is found
     };
     virtual std::string world_shader(std::string_view /*plugin*/, std::optional<WorldShader>) { return unavailable; }
     // The plugins' shaders on (reskate.world.shaders, reskate.screen.shaders), in the order they are drawn: whose, its
@@ -1382,6 +1386,8 @@ public:
     virtual std::string world_shader_data(std::string_view /*plugin*/, std::shared_ptr<const std::string>, std::optional<std::size_t> /*at*/) {
         return unavailable;
     }
+    // One of its pictures (slot 0 to 3, its shader's t7 to t10): a picture file's bytes and its name, or none to clear it.
+    virtual std::string world_shader_image(std::string_view /*plugin*/, int /*slot*/, std::string_view /*name*/, std::shared_ptr<const std::string>) { return unavailable; }
     virtual void world_shader_anchor(std::string_view /*plugin*/, std::optional<Vec3>) {}
     virtual std::optional<double> world_shader_cost(std::string_view /*plugin*/) { return std::nullopt; }
     // The world shader's clock (its reskate_clock.x): seconds, from 0 again every 1000.
