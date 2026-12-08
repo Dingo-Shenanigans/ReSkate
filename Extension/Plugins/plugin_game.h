@@ -232,6 +232,13 @@ struct Track {
     bool available{}, playing{};
     std::string app, title, artist, album;
     std::uint64_t revision{};
+    // Where the song is now and how long it is, in seconds, from a player that says. Not part of
+    // `revision`: a song playing on is no change.
+    std::optional<double> position, duration;
+    // Where the player last said the song was, in seconds: `position` goes on from it while the song plays. Only the
+    // player moves it (a start, a pause, a seek, or putting right where it is after a stall), so a seek can be told
+    // from the guess at `position` being put right.
+    std::optional<double> position_said;
 };
 // reskate.spatialize_music: the Spotify station's song between the speakers (each side's gain 0 to
 // 4, low-pass 0.04 to 1, the delay between ears -32 to 32 samples, room 0 to 0.65), and short world

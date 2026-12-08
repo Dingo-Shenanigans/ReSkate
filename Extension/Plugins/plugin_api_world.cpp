@@ -3413,7 +3413,7 @@ struct WorldApi {
     }
     // ---- music -------------------------------------------------------------------------------------------
     static void push_track(lua_State* L, const Track& t) {
-        lua_createtable(L, 0, 5);
+        lua_createtable(L, 0, 7);
         lua_pushlstring(L, t.app.data(), t.app.size());
         lua_setfield(L, -2, "app");
         lua_pushlstring(L, t.title.data(), t.title.size());
@@ -3424,6 +3424,15 @@ struct WorldApi {
         lua_setfield(L, -2, "album");
         lua_pushboolean(L, t.playing);
         lua_setfield(L, -2, "playing");
+        // (In seconds; each left out when the player does not say.)
+        if (t.position) {
+            lua_pushnumber(L, *t.position);
+            lua_setfield(L, -2, "position");
+        }
+        if (t.duration) {
+            lua_pushnumber(L, *t.duration);
+            lua_setfield(L, -2, "duration");
+        }
     }
     static int current(lua_State* L) {
         auto& plugin = plugin_of(L);

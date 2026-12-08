@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -18,6 +19,11 @@ struct Track {
     std::vector<std::uint8_t> artwork;  // the cover as the player gives it (PNG or JPEG bytes), or empty
     std::uint64_t revision{};           // changes whenever anything above does
     std::uint64_t artwork_revision{};   // changes whenever the cover does
+    // Where the song is and how long it is, in milliseconds, each -1 when the player does not say.
+    // The position is the one the player gave, as of `position_at`: `position_now` goes on from
+    // it. Neither is part of `revision`, which a song merely playing on does not change.
+    std::int64_t position_ms{-1}, duration_ms{-1};
+    std::chrono::steady_clock::time_point position_at{};
 };
 enum class Command { play, pause, toggle, next, previous };
 
@@ -27,6 +33,9 @@ void start() noexcept;
 void stop() noexcept;
 // The last track seen. Any thread; a copy.
 Track now();
+// Where a track's song is now, in milliseconds, or -1: where its player last said it was, and
+// on from there for as long as it has been playing since (no further than the song's end).
+std::int64_t position_now(const Track& track) noexcept;
 // Only what changes often, without copying the cover. Any thread.
 std::uint64_t revision() noexcept;
 // Asks the player to do it. Any thread; done by the watcher, a moment later.

@@ -896,13 +896,51 @@ void Plugin::chat_line(const ChatLine& line) {
 void Plugin::track_changed(const Track& track) {
     if (state_ != State::running || !has("music")) return;
     fire_with("track_changed", [&](lua_State* L) {
-        lua_createtable(L, 0, 4);
+        lua_createtable(L, 0, 6);
         lua_pushlstring(L, track.app.data(), track.app.size());
         lua_setfield(L, -2, "app");
         lua_pushlstring(L, track.title.data(), track.title.size());
         lua_setfield(L, -2, "title");
         lua_pushlstring(L, track.artist.data(), track.artist.size());
         lua_setfield(L, -2, "artist");
+        lua_pushboolean(L, track.playing);
+        lua_setfield(L, -2, "playing");
+        if (track.position) {
+            lua_pushnumber(L, *track.position);
+            lua_setfield(L, -2, "position");
+        }
+        if (track.duration) {
+            lua_pushnumber(L, *track.duration);
+            lua_setfield(L, -2, "duration");
+        }
+        return 1;
+    });
+}
+
+// The song's playing and where it is, in seconds (each left out when the player does not say).
+void Plugin::music_state(const Track& track) {
+    if (state_ != State::running || !has("music")) return;
+    fire_with("music_state", [&](lua_State* L) {
+        lua_createtable(L, 0, 2);
+        lua_pushboolean(L, track.playing);
+        lua_setfield(L, -2, "playing");
+        if (track.position) {
+            lua_pushnumber(L, *track.position);
+            lua_setfield(L, -2, "position");
+        }
+        return 1;
+    });
+}
+void Plugin::music_seek(const Track& track) {
+    if (state_ != State::running || !has("music") || !track.position) return;
+    fire_with("music_seek", [&](lua_State* L) {
+        lua_createtable(L, 0, 3);
+        lua_pushnumber(L, *track.position);
+        lua_setfield(L, -2, "position");
+        if (track.duration) {
+            lua_pushnumber(L, *track.duration);
+            lua_setfield(L, -2, "duration");
+        }
         lua_pushboolean(L, track.playing);
         lua_setfield(L, -2, "playing");
         return 1;

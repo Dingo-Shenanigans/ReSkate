@@ -66,7 +66,7 @@ std::size_t playing_list{}, playing_song{};
 std::uint64_t playing_stream{}, begun_number{};
 int failures{};
 external_player::Track track;
-std::atomic<std::uint64_t> changes{1}, wanted_stream{}, begun_at{}, heard_stream{};
+std::atomic<std::uint64_t> changes{1}, wanted_stream{}, begun_at{}, heard_stream{}, heard_frames{};
 
 void say(logging::Level level, const std::string& text) noexcept {
     try {
@@ -708,14 +708,17 @@ void sound(const float* samples, std::uint32_t frames, std::uint32_t rate) {
     const auto mine = wanted_stream.load(std::memory_order_relaxed);
     sound_rate.store(rate, std::memory_order_relaxed);
     // (The first of a song's sound: how long it was in coming, into the log.)
-    if (mine && heard_stream.exchange(mine, std::memory_order_relaxed) != mine)
+    if (mine && heard_stream.exchange(mine, std::memory_order_relaxed) != mine) {
+        heard_frames.store(0, std::memory_order_relaxed);
         say(logging::Level::debug, std::format("the song's sound began {:.1f} s after it was asked for.", static_cast<double>(GetTickCount64() - begun_at.load(std::memory_order_relaxed)) / 1000.0));
+    }
     for (int waited = 0; paused.load(std::memory_order_relaxed) || app_audio::ahead_frames() > rate * 15 / 100; ++waited) {
         if (wanted_stream.load(std::memory_order_relaxed) != mine) return; // (another song is wanted)
         if (!paused.load(std::memory_order_relaxed) && waited >= 125) return; // (the game is not listening)
         Sleep(4);
     }
     app_audio::push(samples, frames);
+    heard_frames.fetch_add(frames, std::memory_order_relaxed); // (how far into the song the game is: `now`)
 }
 void begin(std::size_t list, std::size_t song, bool asked = false);
 // Whether a song has been asked for whose sound has not begun yet. (With the mutex held.)
@@ -1035,7 +1038,14 @@ std::vector<std::uint8_t> art(std::size_t playlist, std::size_t song) {
 }
 external_player::Track now() {
     std::lock_guard lock(mutex);
-    return track;
+    auto out = track;
+    // Where a song is: as much of its sound as the game has taken. (A station has no such place,
+    // and how long a song is is not known here.)
+    if (playing_stream && heard_stream.load(std::memory_order_relaxed) == playing_stream && playing_list < library.size() && library[playing_list].kind != Kind::radio) {
+        out.position_ms = static_cast<std::int64_t>(heard_frames.load(std::memory_order_relaxed) * 1000 / std::max(sound_rate.load(std::memory_order_relaxed), 1u));
+        out.position_at = std::chrono::steady_clock::now();
+    }
+    return out;
 }
 std::uint64_t revision() noexcept { return changes.load(std::memory_order_relaxed); }
 void send(external_player::Command command) noexcept {

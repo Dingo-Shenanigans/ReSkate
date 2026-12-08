@@ -618,7 +618,11 @@ public:
             external_player::start();
         }
         const auto now = external_player::now();
-        return {now.available, now.playing, now.app, now.title, now.artist, now.album, now.revision};
+        Track track{now.available, now.playing, now.app, now.title, now.artist, now.album, now.revision};
+        if (const auto at = external_player::position_now(now); at >= 0) track.position = static_cast<double>(at) / 1000.0;
+        if (now.position_ms >= 0) track.position_said = static_cast<double>(now.position_ms) / 1000.0;
+        if (now.duration_ms >= 0) track.duration = static_cast<double>(now.duration_ms) / 1000.0;
+        return track;
     }
     std::string music(std::string_view command) override {
         using external_player::Command;
