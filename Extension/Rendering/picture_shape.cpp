@@ -101,6 +101,9 @@ void backdrop_thread() {
     const HWND self = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, backdrop_class, L"ReSkate", WS_POPUP, 0, 0, 16, 16, nullptr, nullptr,
                                       type.hInstance, nullptr);
     b.window.store(self, std::memory_order_release);
+    // Made only once a plugin has asked for a shape (tick): a game without one never shows this line.
+    logging::log(logging::Level::debug, logging::Channel::graphics, "screen.shape: its backdrop window (ReSkatePictureBackdrop) {}.",
+                 self ? "is made" : "could not be made");
     MSG message{};
     while (self && GetMessageW(&message, nullptr, 0, 0) > 0) {
         TranslateMessage(&message);
@@ -247,11 +250,14 @@ void tick() noexcept {
         std::lock_guard lock(s.mutex);
         // Nothing changes under a video being exported.
         if (replay_export::running().running) return;
+        // No shape asked for and none to put back: nothing at all, so a game with no plugin that shapes never starts the
+        // backdrop's thread, its window or the taskbar's COM object (backdrop_window is called only past this).
+        if (s.owner.empty() && !s.shaped) return;
         const HWND game = static_cast<HWND>(game_window());
-        const HWND self = backdrop_window();
         const auto now = GetTickCount64();
         // Only the game full screen is shaped: windowed, a shape held is let go until it is full screen again.
         if (!s.owner.empty() && window_refused(game).empty()) {
+            const HWND self = backdrop_window();
             const auto seen = monitor_seen(game);
             const auto window = fitted(s.aspect, seen);
             if (window.width <= 0) return;
@@ -287,6 +293,7 @@ void tick() noexcept {
         hold_render_size(s, std::nullopt);
         if (!s.shaped) return;
         s.shaped = false;
+        const HWND self = backdrop_window(); // (started when the shape was put on)
         // Where it was, unless the game has put it in a window of its own since (it places that itself).
         if (s.game && IsWindow(s.game) && not_borderless(style_of(s.game)).empty())
             SetWindowPos(s.game, nullptr, s.original.left, s.original.top, s.original.right - s.original.left, s.original.bottom - s.original.top,
