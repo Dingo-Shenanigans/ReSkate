@@ -107,7 +107,11 @@ constexpr UINT measure_columns = 32; // the near distance's (ps_measure)
 constexpr UINT light_columns = 32;
 constexpr UINT measure_width = measure_columns + light_columns;
 constexpr UINT measure_pitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
-constexpr UINT64 measure_slice = UINT64{measure_pitch};
+// Each slot's place in the readback buffer: a placed footprint's offset is 512-byte aligned
+// (D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) unless the device has OPTIONS13's unrestricted copies, so a slot is 512 bytes
+// for its row of 256 (at 256 a slot, every other one's copy went to an offset D3D12 does not allow).
+constexpr UINT64 measure_slice = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+static_assert(measure_slice >= measure_pitch && measure_slice % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT == 0);
 // Command allocators: the depth's copy and the shader each take one a frame, and the GPU runs frames
 // behind; with eight a frame now and then found none free and went without the snow (2026-11-11).
 constexpr std::size_t allocator_count = 16;
