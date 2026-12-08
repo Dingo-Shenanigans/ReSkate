@@ -443,6 +443,41 @@ struct PhysicsApi {
         const auto b = body(L, p, 1);
         return result(L, p.services_.game().body_release(p.instance(), b.handle));
     }
+    // true while the local skater follows this body for the next lease, or false and one reason.
+    // Every argument is checked here, so a malformed attachment never reaches the game.
+    static int follow(lua_State* L) {
+        auto& p = plugin(L);
+        need(L, p, "world.physics.follow", "reskate.world.physics.follow");
+        if (lua_gettop(L) != 2) luaL_error(L, "follow takes one owned body and one attachment");
+        const auto b = body(L, p, 1);
+        fields(L, 2, {"offset_from_com", "root_in_body"});
+        body_follow::Attachment a;
+        a.offset_from_com = vec_field(L, 2, "offset_from_com");
+        lua_getfield(L, 2, "root_in_body");
+        if (!lua_isnil(L, -1)) {
+            luaL_checktype(L, -1, LUA_TTABLE);
+            if (lua_objlen(L, -1) != 4) luaL_error(L, "root_in_body has four XYZW values");
+            for (int i = 0; i < 4; ++i) { lua_rawgeti(L, -1, i + 1); a.root_in_body[static_cast<std::size_t>(i)] = static_cast<float>(luaL_checknumber(L, -1)); lua_pop(L, 1); }
+        }
+        lua_pop(L, 1);
+        if (!body_follow::valid(a)) luaL_error(L, "follow attachment needs a finite offset_from_com within 10 m on each axis and a unit root_in_body");
+        // valid() allows a norm a little off 1, and the product with the body's rotation must still pass transform()'s unit check.
+        double squared{};
+        for (const auto component : a.root_in_body) squared += static_cast<double>(component) * component;
+        const double magnitude = std::sqrt(squared);
+        for (auto& component : a.root_in_body) component = static_cast<float>(component / magnitude);
+        return result(L, p.services_.game().body_follow(p.instance(), b.handle, a));
+    }
+    // Ends this plugin's follow of this body, if any. The body stays active and owned.
+    static int stop_follow(lua_State* L) {
+        auto& p = plugin(L);
+        need(L, p, "world.physics.follow", "reskate.world.physics.stop_follow");
+        if (lua_gettop(L) != 1) luaL_error(L, "stop_follow takes one owned body");
+        const auto b = body(L, p, 1);
+        p.services_.game().body_stop_follow(p.instance(), b.handle);
+        lua_pushboolean(L, true);
+        return 1;
+    }
 };
 void install_physics_api(Plugin&, lua_State* L) {
     metatable(L, handle_type);
@@ -458,7 +493,7 @@ void install_physics_api(Plugin&, lua_State* L) {
     lua_getfield(L, -1, "world");
     add_functions(L, "physics", {{"prepare", PhysicsApi::prepare}, {"create", PhysicsApi::create}, {"read", PhysicsApi::read}, {"submit", PhysicsApi::submit},
         {"receipt", PhysicsApi::receipt}, {"acknowledge", PhysicsApi::acknowledge}, {"release", PhysicsApi::release}, {"probe_batch", PhysicsApi::probe_batch},
-        {"limits", PhysicsApi::limits}});
+        {"limits", PhysicsApi::limits}, {"follow", PhysicsApi::follow}, {"stop_follow", PhysicsApi::stop_follow}});
     lua_pop(L, 1);
 }
 } // namespace dingosdk::plugins

@@ -296,6 +296,22 @@ struct FakeGame final : Game {
         body_releases.push_back(owner);
         for (auto& [id, b] : owned) { (void)id; if (b.owner == owner) { b.released = true; b.mailbox.cancel(); } }
     }
+    // follow and stop_follow, as the fake answers them: it records who asked, for which body and
+    // with which attachment, and returns the scripted answer. It keeps no follow of its own; what
+    // starts, renews and ends a follow is the service's rule, tested in owned_body_source_tests.cpp.
+    struct FollowRequest {
+        std::uint64_t owner{};
+        owned_body::Handle handle{};
+        dingosdk::body_follow::Attachment attachment{};
+    };
+    std::vector<FollowRequest> body_follow_requests;
+    std::vector<std::pair<std::uint64_t, owned_body::Handle>> body_stop_follow_requests;
+    std::string test_follow_refusal;
+    std::string body_follow(std::uint64_t owner, const owned_body::Handle& h, const dingosdk::body_follow::Attachment& a) override {
+        body_follow_requests.push_back({owner, h, a});
+        return test_follow_refusal;
+    }
+    void body_stop_follow(std::uint64_t owner, const owned_body::Handle& h) override { body_stop_follow_requests.emplace_back(owner, h); }
     // The clock edge alone: the physics step that publishes every body's next sample.
     void body_clock_step() {
         for (auto& [id, b] : owned) {
@@ -2615,6 +2631,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         auto requested = std::string("\"") + std::string(name) + "\"";
         if (name == "events.physics.geometry") requested = R"("events.physics", "events.physics.geometry")";
         if (name == "world.physics.reuse") requested = R"("world.physics", "world.physics.reuse")";
+        if (name == "world.physics.follow") requested = R"("world.physics", "skater.teleport", "world.physics.follow")";
         if (name == "effects.game") requested = R"("effects", "effects.game")";
         const auto requested_prompt = approval_prompt(permission_groups(parse_manifest(manifest(requested))));
         check(requested_prompt.find("\n- ") != std::string::npos && requested_prompt.find("No special permissions") == std::string::npos,
@@ -2628,6 +2645,9 @@ void plugin_approval_follows_the_plugins_own_files() {
         if (name == "hud.score")
             check(requested_prompt.find("its own tricks and points in skate.'s score HUD (they never count)") != std::string::npos,
                   "The score HUD permission says what it shows never counts");
+        if (name == "world.physics.follow")
+            check(requested_prompt.find("carry your skater") != std::string::npos && requested_prompt.find("Teleport your skater") != std::string::npos,
+                  "The follow permission says a body can carry the skater, beside the teleport it needs");
     }
 
     // Every requested permission group contributes a capability summary, while the card remains bounded.
@@ -3169,7 +3189,7 @@ void native_body_permission_and_client_boundary_are_enforced() {
     Host host(environment, Side::client);
     host.apply({script("no-body-permission", R"(
         local P = reskate.world.physics
-        for _, name in {"create", "read", "submit", "receipt", "acknowledge", "release", "probe_batch"} do
+        for _, name in {"create", "read", "submit", "receipt", "acknowledge", "release", "probe_batch", "follow", "stop_follow"} do
             local ok, why = pcall(P[name], {})
             assert(not ok and string.find(why, "world.physics"), name)
         end
@@ -3177,7 +3197,8 @@ void native_body_permission_and_client_boundary_are_enforced() {
         assert(not ok and string.find(why, "world.physics"), "create with options")
     )")});
     running(host, "no-body-permission", environment);
-    check(environment.fake.body_creates == 0 && environment.fake.body_submissions == 0, "missing permission reached Game");
+    check(environment.fake.body_creates == 0 && environment.fake.body_submissions == 0 && environment.fake.body_follow_requests.empty() &&
+        environment.fake.body_stop_follow_requests.empty(), "missing permission reached Game");
     // world.physics alone allocates but cannot ask to reuse: that needs world.physics.reuse.
     TestEnvironment reuse_environment;
     Host reuse_host(reuse_environment, Side::client);
@@ -3210,6 +3231,163 @@ void native_body_permission_and_client_boundary_are_enforced() {
     server.apply({server_plugin});
     running(server, "server-body", server_environment);
     check(server_environment.fake.body_creates == 0 && server_environment.fake.body_reuse_requests.empty(), "server reached native body creation");
+}
+
+// world.physics.follow is known, needs world.physics (checked first) and skater.teleport, because a
+// body can take the skater anywhere it goes, and is a red row of WORLD. Its words in the question
+// share the world.physics sentence, so the question for every permission keeps its size.
+void world_physics_follow_needs_its_permissions_and_says_what_it_does() {
+    check(known_permission("world.physics.follow") && permission_category("world.physics.follow") == "WORLD",
+          "world.physics.follow is a known permission under WORLD");
+    const auto refused = [](const std::string& permissions, std::string_view because) {
+        try {
+            (void)parse_manifest(manifest(permissions));
+        } catch (const std::exception& error) {
+            check(std::string(error.what()).find(because) != std::string::npos,
+                  "Follow refused for \"" + std::string(error.what()) + "\", not " + std::string(because));
+            return;
+        }
+        throw std::runtime_error("A follow manifest that should be refused was read: " + permissions);
+    };
+    // Each manifest lists the other dependency, so only the missing one can refuse it.
+    refused(R"("skater.teleport", "world.physics.follow")", "world.physics.follow also needs the world.physics permission");
+    refused(R"("world.physics", "world.physics.follow")", "world.physics.follow also needs the skater.teleport permission");
+    refused(R"("world.physics.follow")", "world.physics.follow also needs the world.physics permission");
+    const auto granted = parse_manifest(manifest(R"("world.physics", "skater.teleport", "world.physics.follow")"));
+    check(granted.permissions.contains("world.physics.follow"), "follow with both of its dependencies is read");
+
+    const auto groups = permission_groups(granted);
+    const auto world = std::find_if(groups.begin(), groups.end(), [](const auto& group) { return group.category == "WORLD"; });
+    check(world != groups.end() && world->risk == Risk::red, "follow comes under a red WORLD group");
+    // The phrases at the group's own risk come first, so a red row sits before `loud`.
+    const auto row = std::find_if(world->phrases.begin(), world->phrases.end(), [](const std::string& phrase) {
+        return phrase.starts_with("Let one of its physical bodies carry your skater");
+    });
+    check(row != world->phrases.end() && static_cast<std::size_t>(row - world->phrases.begin()) < world->loud,
+          "The follow row is red and says a body carries the skater");
+    check(row->find("for as long as it keeps asking") != std::string::npos, "The follow row says how long a follow lasts");
+    const auto prompt = approval_prompt(groups);
+    check(prompt.find("carry your skater") != std::string::npos && prompt.find("Teleport your skater") != std::string::npos,
+          "The question says a body can carry the skater");
+    const auto plain = approval_prompt(permission_groups(parse_manifest(manifest(R"("world.physics")"))));
+    check(plain.find("push them around") != std::string::npos && plain.find("carry you") == std::string::npos,
+          "world.physics alone does not claim to carry the skater");
+}
+
+// The binding without world.physics.follow: both functions exist for every plugin and raise an error
+// naming the permission before anything reaches the game. A server plugin is refused as it is for
+// every native body call.
+void world_physics_follow_is_refused_without_its_permission() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("no-follow-permission", R"(
+        local P, v = reskate.world.physics, vector.create
+        local d = {mass = 12, inertia = v(2, 3, 4), position = v(0, 2, 0), rotation = {0, 0, 0, 1}, capsules = {{a = v(0, 0, 0), b = v(0, .5, 0), radius = .1}}}
+        local h = assert(P.create(d))
+        assert(type(P.follow) == "function" and type(P.stop_follow) == "function", "follow is not registered for every plugin")
+        local ok, why = pcall(P.follow, h, {offset_from_com = v(0, .9, 0)})
+        assert(not ok and string.find(why, 'reskate.world.physics.follow needs the "world.physics.follow" permission', 1, true), tostring(why))
+        ok, why = pcall(P.stop_follow, h)
+        assert(not ok and string.find(why, 'reskate.world.physics.stop_follow needs the "world.physics.follow" permission', 1, true), tostring(why))
+        reskate.log("follow needs its own permission")
+    )", R"("world.physics", "skater.teleport")")});
+    running(host, "no-follow-permission", environment);
+    check(environment.logged("follow needs its own permission"), environment.all());
+    check(environment.fake.body_creates == 1 && environment.fake.body_follow_requests.empty() && environment.fake.body_stop_follow_requests.empty(),
+          "a plugin without world.physics.follow reached the game's follow");
+
+    TestEnvironment server_environment;
+    Host server(server_environment, Side::server);
+    server.apply({package("server-follow", {{manifest_file, manifest(R"("world.physics", "skater.teleport", "world.physics.follow")", "server")},
+                                            {"plugin/main.lua", R"(
+        local ok, why = pcall(reskate.world.physics.follow, {}, {})
+        assert(not ok and string.find(why, "client phase only"), tostring(why))
+        ok, why = pcall(reskate.world.physics.stop_follow, {})
+        assert(not ok and string.find(why, "client phase only"), tostring(why))
+    )"}})});
+    running(server, "server-follow", server_environment);
+    check(server_environment.fake.body_follow_requests.empty() && server_environment.fake.body_stop_follow_requests.empty(),
+          "server reached the game's follow");
+}
+
+// follow(body, attachment) and stop_follow(body) with the permission: every malformed call raises
+// before the game is asked, and a well-formed one forwards this VM's instance, the body's handle and
+// the attachment, then returns the game's answer as true, or false and the reason.
+void world_physics_follow_checks_its_arguments_and_forwards_the_answer() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    auto& fake = environment.fake;
+    host.apply({script("follow-forward", R"(
+        local P, v = reskate.world.physics, vector.create
+        local d = {mass = 12, inertia = v(2, 3, 4), position = v(0, 2, 0), rotation = {0, 0, 0, 1}, capsules = {{a = v(0, 0, 0), b = v(0, .5, 0), radius = .1}}}
+        local h = assert(P.create(d))
+        local a = {offset_from_com = v(0, .9, 0)}
+        -- Each case names the words of the error that gives its own cause, so it cannot pass by
+        -- failing for another reason.
+        local malformed = {
+            {"unknown field", function() return P.follow(h, {offset_from_com = v(0, .9, 0), lead = 1}) end, "unknown native body field"},
+            {"no offset", function() return P.follow(h, {root_in_body = {0, 0, 0, 1}}) end, "vector expected, got nil"},
+            {"NaN offset", function() return P.follow(h, {offset_from_com = v(0 / 0, 0, 0)}) end, "offset_from_com must be a finite position"},
+            {"three-value root", function() return P.follow(h, {offset_from_com = v(0, .9, 0), root_in_body = {0, 0, 1}}) end, "four XYZW values"},
+            {"five-value root", function() return P.follow(h, {offset_from_com = v(0, .9, 0), root_in_body = {0, 0, 0, 1, 5}}) end, "four XYZW values"},
+            {"root not a table", function() return P.follow(h, {offset_from_com = v(0, .9, 0), root_in_body = 1}) end, "table expected, got number"},
+            {"missing attachment", function() return P.follow(h) end, "follow takes one owned body and one attachment"},
+            {"nil attachment", function() return P.follow(h, nil) end, "table expected, got nil"},
+            {"attachment not a table", function() return P.follow(h, 5) end, "table expected, got number"},
+            {"extra argument", function() return P.follow(h, a, 1) end, "follow takes one owned body and one attachment"},
+            {"no arguments", function() return P.follow() end, "follow takes one owned body and one attachment"},
+            {"forged body", function() return P.follow({}, a) end, "reskate.world.physics.body expected"},
+            {"stop without a body", function() return P.stop_follow() end, "stop_follow takes one owned body"},
+            {"stop with two arguments", function() return P.stop_follow(h, 1) end, "stop_follow takes one owned body"},
+            {"stop with a forged body", function() return P.stop_follow({}) end, "reskate.world.physics.body expected"},
+        }
+        for _, case in malformed do
+            local ok, why = pcall(case[2])
+            assert(not ok, case[1] .. " was accepted")
+            assert(string.find(tostring(why), case[3], 1, true), case[1] .. " was refused for another cause: " .. tostring(why))
+        end
+        for _, attachment in {{offset_from_com = v(0, 11, 0)}, {offset_from_com = v(0, .9, 0), root_in_body = {0, 0, 0, 2}}} do
+            local ok, why = pcall(P.follow, h, attachment)
+            assert(not ok and string.find(why, "within 10 m on each axis and a unit root_in_body", 1, true), tostring(why))
+        end
+        local ok, why = P.follow(h, a)
+        assert(ok == true and why == nil, "an accepted follow did not return true alone")
+        -- valid() accepts this root (its squared norm is within 1e-4 of 1); the game gets it normalised.
+        assert(P.follow(h, {offset_from_com = v(0, .9, 0), root_in_body = {0, 0, 0, 1.00004}}) == true, "a root valid() accepts was refused")
+        local ticks = 0
+        reskate.on("tick", function()
+            ticks += 1
+            if ticks ~= 1 then return end
+            -- 10 m is the bound itself, and a half turn about Y is a unit root.
+            local refused, reason = P.follow(h, {offset_from_com = v(0, 10, 0), root_in_body = {0, 1, 0, 0}})
+            assert(refused == false and reason == "menu_open", tostring(reason))
+            local stopped = table.pack(P.stop_follow(h))
+            assert(stopped.n == 1 and stopped[1] == true, "stop_follow did not return true")
+            reskate.log("follow answers forwarded")
+        end)
+    )", R"("world.physics", "skater.teleport", "world.physics.follow")")});
+    running(host, "follow-forward", environment);
+    check(fake.body_creates == 1 && fake.body_follow_requests.size() == 2 && fake.body_stop_follow_requests.empty(),
+          "a malformed follow reached the game, or the well-formed ones did not");
+    const auto& body = fake.owned.begin()->second;
+    const auto& first = fake.body_follow_requests.front();
+    check(first.owner == body.owner && first.handle == body.handle, "follow did not forward this VM's instance and the body's handle");
+    check(first.attachment.offset_from_com == owned_body::Vec{0, .9f, 0} && first.attachment.root_in_body == owned_body::Quaternion{0, 0, 0, 1},
+          "follow did not forward the offset, or root_in_body did not default to {0, 0, 0, 1}");
+    double root_norm{};
+    for (const auto component : fake.body_follow_requests[1].attachment.root_in_body) root_norm += static_cast<double>(component) * component;
+    check(std::abs(root_norm - 1) < 1e-6, "a root_in_body a little off unit did not reach the game normalised");
+    fake.test_follow_refusal = "menu_open";
+    ticks(host, environment, 1);
+    running(host, "follow-forward", environment);
+    check(environment.logged("follow answers forwarded"), environment.all());
+    check(fake.body_follow_requests.size() == 3 && fake.body_stop_follow_requests.size() == 1, "follow or stop_follow did not reach the game once each");
+    const auto& second = fake.body_follow_requests.back();
+    check(second.owner == body.owner && second.handle == body.handle && second.attachment.offset_from_com == owned_body::Vec{0, 10, 0} &&
+              second.attachment.root_in_body == owned_body::Quaternion{0, 1, 0, 0},
+          "follow did not forward the attachment it was given");
+    const auto& stop = fake.body_stop_follow_requests.front();
+    check(stop.first == body.owner && stop.second == body.handle, "stop_follow did not forward this VM's instance and the body's handle");
 }
 
 std::string batch_main(std::string body) {
@@ -10634,6 +10812,9 @@ int main() {
         run(plugins_command_every_step_when_the_tick_precedes_the_synchronizer);
         run(plugins_reuse_their_own_parked_bodies);
         run(native_body_permission_and_client_boundary_are_enforced);
+        run(world_physics_follow_needs_its_permissions_and_says_what_it_does);
+        run(world_physics_follow_is_refused_without_its_permission);
+        run(world_physics_follow_checks_its_arguments_and_forwards_the_answer);
         run(body_prepare_host_fixture_v1);
         run(owned_body_batches_are_permissioned_opaque_and_transactional);
         run(body_contact_details_are_known_and_epoch_bound);

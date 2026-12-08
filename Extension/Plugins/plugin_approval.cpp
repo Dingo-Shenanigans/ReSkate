@@ -56,6 +56,8 @@ constexpr Capability capabilities[] = {
     // Amber: only its own parked bodies, but each comes back at any place it asks, every few ticks,
     // where world.physics alone sets a body's place once, at one of eight creations.
     {"world.physics.reuse", "WORLD", Risk::amber, "Bring its own physical bodies back, anywhere in your world"},
+    // Red: while the plugin keeps asking, one of its bodies decides where your skater is, wherever it goes.
+    {"world.physics.follow", "WORLD", Risk::red, "Let one of its physical bodies carry your skater, anywhere it goes, for as long as it keeps asking"},
     {"objects.physics", "WORLD", Risk::red, "Make your own park's objects fall, roll and get knocked over (offline)"},
     {"travel", "WORLD", Risk::red, "Travel to locations and levels"},
     {"world.environment", "WORLD", Risk::red, "Change the time of day, world controls and parks"},
@@ -300,7 +302,10 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
             if (has("marker.read")) actions.push_back("see when you save and return to your marker");
         } else if (group.category == "WORLD") {
             if (has("world.objects")) actions.push_back("list and edit park objects");
-            if (has("world.physics")) actions.push_back("create physical bodies in your world and push them around");
+            // Follow shares the world.physics sentence (which it always comes with) instead of adding its
+            // own, so the question for every permission stays under its size limit.
+            if (has("world.physics")) actions.push_back(has("world.physics.follow") ? "create physical bodies, push them, carry your skater"
+                                                                                   : "create physical bodies in your world and push them around");
             if (has("world.physics.observe")) actions.push_back("see what its rays hit, other skaters' shapes included");
             if (has("world.physics.reuse")) actions.push_back("reuse its own parked bodies");
             if (has("objects.physics")) actions.push_back("make your own park's objects fall, roll, and get knocked over (offline)");
