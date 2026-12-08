@@ -18,6 +18,10 @@ void poll_level_loading(std::uintptr_t client) noexcept;
 std::string last_level_destination() noexcept;
 // The client reached an active level (in game), so its content loaded.
 bool level_content_active() noexcept;
+// How many times the client has left its level or started loading one (its exact transitions into Unloading, Starting
+// level load and Leaving level, from the transition hook; 0 until one is seen): a feature that holds things of a level
+// (Extension/World/plugin_lights.h) forgets them when this changes.
+std::uint64_t level_changes() noexcept;
 // Words to append to a warning about `destination`: which mod a custom level
 // came from, what built it and what the mod merge could not use from it.
 // Empty for a level no mod registers.

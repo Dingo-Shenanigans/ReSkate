@@ -3,6 +3,7 @@
 #include "Engine/Core/Platform/memory.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/light_tables.h"
+#include "Extension/World/level_loading.h"
 #include <Windows.h>
 #include <algorithm>
 #include <cmath>
@@ -29,9 +30,12 @@ using ReleaseFn = void(__fastcall*)(void* what);
 
 struct Made {
     std::uintptr_t renderer{};
+    std::uint64_t level{}; // level_loading::level_changes() when it was made: another now, and it is the level's no more
     std::uint32_t id{};
     Light light;
 };
+// Whether a light made is still the current level's and renderer's. Under the mutex.
+bool current(const Made& m, std::uintptr_t renderer, std::uint64_t level) noexcept { return m.renderer == renderer && m.level == level; }
 struct State {
     std::mutex mutex;
     int checked{}; // 0 not yet, 1 known, -1 not this build's
@@ -167,8 +171,9 @@ std::string set(std::uintptr_t base, std::string_view owner, std::string_view na
         if (!base || !check(s, base)) return "this game build's light renderer is not the one known";
         const auto renderer = renderer_now(base);
         if (!renderer) return "the game has no light renderer now (no level)";
-        if (found != s.made.end() && found->second.renderer != renderer) {
-            s.made.erase(found); // made in a renderer that is gone
+        const auto level = level_changes();
+        if (found != s.made.end() && !current(found->second, renderer, level)) {
+            s.made.erase(found); // made in a renderer, or a level, that is gone
             found = s.made.end();
         }
         if (found == s.made.end()) {
@@ -203,7 +208,7 @@ std::string set(std::uintptr_t base, std::string_view owner, std::string_view na
                              name, id);
                 return "the game's renderer would not make it";
             }
-            s.made.emplace(key, Made{renderer, id, *light});
+            s.made.emplace(key, Made{renderer, level, id, *light});
             return {};
         }
         // Changed: only what changed, marked; moved where it moved.
@@ -257,7 +262,11 @@ void tick(std::uintptr_t base) noexcept {
         std::lock_guard lock(s.mutex);
         if (s.made.empty()) return;
         const auto renderer = base ? renderer_now(base) : 0;
-        std::erase_if(s.made, [&](const auto& m) { return m.second.renderer != renderer; });
+        const auto level = level_changes();
+        const auto gone = std::erase_if(s.made, [&](const auto& m) { return !current(m.second, renderer, level); });
+        if (gone)
+            logging::log(logging::Level::info, logging::Channel::graphics, "Plugin lights: {} light(s) forgotten with the level (renderer {:#x}, level change {}).", gone,
+                         renderer, level);
     } catch (...) {}
 }
 } // namespace dingosdk::plugin_lights

@@ -11,7 +11,9 @@
 // videos as on the screen. A camera's light that follows the camera, a lamp placed in a spot.
 //
 // Nothing else in the game knows of them (they are no entity's): they are taken away when the plugin clears them, when it
-// stops, and when the level goes (a new renderer never had them).
+// stops, and when the level goes: a new renderer never had them, and one kept, or made again at the same address, has its
+// own lights under their IDs by then, so a light is forgotten (never destroyed by its old ID) as soon as the client leaves
+// the level it was made in (level_loading.h level_changes), whatever the renderer's pointer says (the review, 2026-12-08).
 namespace dingosdk::plugin_lights {
 struct Light {
     // Where it is and which way it shines: rows right, up, back and position (as a camera's), and it shines along -back.
@@ -29,6 +31,6 @@ inline constexpr std::size_t most_lights = 32; // and all plugins together
 std::string set(std::uintptr_t base, std::string_view owner, std::string_view name, std::optional<Light> light) noexcept;
 // Every light of `owner`'s taken away (its plugin stopped). Game thread.
 void clear(std::uintptr_t base, std::string_view owner) noexcept;
-// Game thread, every tick: lights made in a renderer that is gone (a level loaded) are forgotten.
+// Game thread, every tick: lights made in a renderer that is gone, or in a level the client has left since, are forgotten.
 void tick(std::uintptr_t base) noexcept;
 } // namespace dingosdk::plugin_lights
