@@ -2890,6 +2890,24 @@ void allow_heavy() noexcept {
     try {
         auto& a = asked();
         std::lock_guard lock(a.mutex);
+        // A layer stopped for its time gave back its place and its room for data, and others may have taken them since
+        // (no_place_to_come_back). One that does not fit is taken off, as if its plugin had cleared it: set again, it is
+        // told why, or takes a place freed by then.
+        const auto stopped = [&](const Shader& sh) {
+            const auto* budget = a.budgets.find(sh.budget);
+            const auto program = a.programs.find(sh.key);
+            return budget && budget->refused && program != a.programs.end() && program->second->state != Program::State::refused;
+        };
+        const auto no_place = screen_shader::detail::no_place_to_come_back(
+            a.shaders, most_layers, data_pool_bytes, [&](const Shader& sh) { return refused(a, sh); }, stopped,
+            [](const Shader& sh) { return data_room(sh.data_most); });
+        for (auto i = no_place.rbegin(); i != no_place.rend(); ++i) {
+            const Shader& sh = a.shaders[*i];
+            logging::write(logging::Level::info, logging::Channel::graphics,
+                           std::format("World shader {} of {} is off: the other world shaders on took its place or its room for data while it was stopped.",
+                                       sh.name, sh.owner));
+            a.shaders.erase(a.shaders.begin() + static_cast<std::ptrdiff_t>(*i));
+        }
         a.budgets.each([](screen_shader::detail::Budget& budget) {
             budget.refused = false;
             budget.why.clear();

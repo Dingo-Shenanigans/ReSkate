@@ -515,6 +515,17 @@ void allow_heavy() noexcept {
     try {
         auto &a = asked();
         std::lock_guard lock(a.mutex);
+        // A layer stopped for its time gave back its place, and others may have taken it since: those on now keep theirs,
+        // and a stopped one comes back only while there is still a place for it (in the order they are drawn). One that
+        // does not fit is taken off; set again (each tick), it is told why, or takes a place freed by then.
+        const auto stopped = [&](const Shader &sh) {
+            const auto *budget = a.budgets.find(sh.budget);
+            const auto program = a.programs.find(sh.key);
+            return budget && budget->refused && program != a.programs.end() && program->second->state != Program::State::refused;
+        };
+        const auto no_place = detail::no_place_to_come_back(
+            a.shaders, most_layers, ~std::size_t{0}, [&](const Shader &sh) { return refused(a, sh); }, stopped, [](const Shader &) { return std::size_t{0}; });
+        for (auto i = no_place.rbegin(); i != no_place.rend(); ++i) a.shaders.erase(a.shaders.begin() + static_cast<std::ptrdiff_t>(*i));
         a.budgets.each([](detail::Budget &budget) {
             budget.refused = false;
             budget.why.clear();

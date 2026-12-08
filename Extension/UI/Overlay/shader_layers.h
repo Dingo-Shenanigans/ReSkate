@@ -58,6 +58,24 @@ template <class Layer>
 Fit data_fits(const std::vector<Layer>& layers, std::string_view owner, std::size_t data_most, std::size_t pool) {
     return data_fits(layers, owner, data_most, pool, [](const Layer&) { return false; });
 }
+// When the player lets the layers stopped for their time come back (allow_heavy): a stopped layer gave back its place
+// and its room, and others may have taken them since. Those on now (`gone` false) keep theirs; a stopped one (`stopped`
+// true) comes back while one of `most` places and room for its data (`room`: 0 for none) in `pool` bytes are left, in
+// the order of `layers`. The indexes of the stopped ones that do not fit, to be taken off.
+template <class Layer, class Gone, class Stopped, class Room>
+std::vector<std::size_t> no_place_to_come_back(const std::vector<Layer>& layers, std::size_t most, std::size_t pool, Gone gone, Stopped stopped,
+                                               Room room) {
+    std::size_t taking = 0, taken = 0;
+    for (const auto& layer : layers)
+        if (!gone(layer)) ++taking, taken += room(layer);
+    std::vector<std::size_t> out;
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        if (!gone(layers[i]) || !stopped(layers[i])) continue;
+        if (taking < most && taken + room(layers[i]) <= pool) ++taking, taken += room(layers[i]);
+        else out.push_back(i);
+    }
+    return out;
+}
 
 // A layer's own time on the GPU, and whether it is refused for it. Kept for its plugin and its program together: two
 // plugins can ship the same file (name and content), and they share the compiled program, but each is timed and refused

@@ -139,6 +139,29 @@ int main() {
         expect(!budget.add(60.0, 3, 3.0, 50.0, 3).too_long && !budget.add(60.0, 3, 3.0, 50.0, 3).too_long, "two long frames: not yet");
         expect(budget.add(60.0, 3, 3.0, 50.0, 3).too_long, "the third long frame in a stretch: over");
     }
+    {
+        // Heavy layers let back: those on keep their places and room, a stopped one comes back only into what is left.
+        struct One {
+            std::string owner;
+            bool gone{}, stopped{};
+            std::size_t room{};
+        };
+        const auto gone = [](const One& l) { return l.gone; };
+        const auto stopped = [](const One& l) { return l.stopped; };
+        const auto room = [](const One& l) { return l.room; };
+        // A stopped while B, C, D and E took all four places: A stays off; F, refused for good (not stopped), is left alone.
+        const std::vector<One> full{{"a", true, true, 0}, {"b"}, {"c"}, {"d"}, {"e"}, {"f", true, false, 0}};
+        const auto off = no_place_to_come_back(full, 4, 1000, gone, stopped, room);
+        expect(off.size() == 1 && off[0] == 0, "four on: the stopped one has no place to come back to");
+        // A place is left, but not the room for its data.
+        const std::vector<One> roomy{{"a", true, true, 600}, {"b", false, false, 500}};
+        expect(no_place_to_come_back(roomy, 4, 1000, gone, stopped, room).size() == 1, "its data does not fit in what the others leave");
+        // Two stopped, one place left: the first in the order comes back, the second does not.
+        const std::vector<One> one_left{{"a"}, {"b"}, {"c"}, {"d", true, true, 0}, {"e", true, true, 0}};
+        const auto left = no_place_to_come_back(one_left, 4, 1000, gone, stopped, room);
+        expect(left.size() == 1 && left[0] == 4, "one place left: the first stopped one takes it");
+        expect(no_place_to_come_back(std::vector<One>{{"a", true, true, 100}, {"b"}}, 4, 1000, gone, stopped, room).empty(), "room and a place: it comes back");
+    }
     if (failures) std::printf("%d failed\n", failures);
     else std::printf("shader layers: all passed\n");
     return failures ? 1 : 0;

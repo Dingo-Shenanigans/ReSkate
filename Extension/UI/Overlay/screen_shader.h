@@ -54,7 +54,8 @@ std::vector<Layer> layers() noexcept;
 // own `layer`s), and those whose shader they turned off (still on for its plugin, not drawn nor timed).
 void set_choices(std::vector<std::string> order, std::vector<std::string> off) noexcept;
 // The player turned off stopping shaders for their GPU time (shader_choices::set_stop_heavy): those stopped for it come
-// back (those that did not compile or that the driver refused stay refused).
+// back while a place (and room for their data) is left, and those that do not fit are taken off (those that did not
+// compile or that the driver refused stay refused).
 void allow_heavy() noexcept;
 
 // Render thread only (the overlay's present hook).

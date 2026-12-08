@@ -169,7 +169,8 @@ std::vector<Layer> layers() noexcept;
 // and is not drawn, nor timed, nor asks for the heights or the body.
 void set_choices(std::vector<std::string> order, std::vector<std::string> off) noexcept;
 // The player turned off stopping shaders for their GPU time (shader_choices::set_stop_heavy): those stopped for it come
-// back (those that did not compile or that the driver refused stay refused).
+// back while a place (and room for their data) is left, and those that do not fit are taken off (those that did not
+// compile or that the driver refused stay refused).
 void allow_heavy() noexcept;
 // The owner's data (t2): float4s, within its room (set's data_most); kept until replaced. With `at`, the float4s from
 // that one on (0 the first) are replaced and the rest kept: the data grows to take them (any float4s between its end and
