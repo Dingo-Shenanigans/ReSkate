@@ -150,7 +150,7 @@ struct State {
     std::string owner;
     float aspect{};
     // The window as shaped (client thread only): the game's, where it was, and the render size found before.
-    bool shaped{};
+    bool shaped{}, closing{};
     HWND game{};
     RECT original{};
     std::uint64_t next_size_try{}, next_cover{};
@@ -202,6 +202,18 @@ void hold_render_size(State& s, std::optional<Size> size) {
     s.found_width.reset();
     s.found_height.reset();
 }
+// The render size put back, and the window and the backdrop if shaped. Client thread.
+void let_go(State& s) {
+    hold_render_size(s, std::nullopt);
+    if (!s.shaped) return;
+    s.shaped = false;
+    const HWND self = backdrop_window(); // (started when the shape was put on)
+    // Where it was, unless the game has put it in a window of its own since (it places that itself).
+    if (s.game && IsWindow(s.game) && not_borderless(style_of(s.game)).empty())
+        SetWindowPos(s.game, nullptr, s.original.left, s.original.top, s.original.right - s.original.left, s.original.bottom - s.original.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    if (self) PostMessageW(self, hide_message, 0, reinterpret_cast<LPARAM>(s.game));
+}
 } // namespace
 
 std::string set(std::string_view owner, std::optional<float> aspect) noexcept {
@@ -212,6 +224,7 @@ std::string set(std::string_view owner, std::optional<float> aspect) noexcept {
             if (s.owner == owner) s.owner.clear();
             return {};
         }
+        if (s.closing) return "the game is closing";
         if (!s.owner.empty() && s.owner != owner) return s.owner + " has the picture's shape";
         // (A window not found yet is looked at once it is, before anything is changed: tick.)
         if (const HWND game = static_cast<HWND>(game_window()); game && IsWindow(game))
@@ -276,15 +289,21 @@ void tick() noexcept {
             hold_render_size(s, render);
             return;
         }
-        hold_render_size(s, std::nullopt);
-        if (!s.shaped) return;
-        s.shaped = false;
-        const HWND self = backdrop_window(); // (started when the shape was put on)
-        // Where it was, unless the game has put it in a window of its own since (it places that itself).
-        if (s.game && IsWindow(s.game) && not_borderless(style_of(s.game)).empty())
-            SetWindowPos(s.game, nullptr, s.original.left, s.original.top, s.original.right - s.original.left, s.original.bottom - s.original.top,
-                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-        if (self) PostMessageW(self, hide_message, 0, reinterpret_cast<LPARAM>(s.game));
+        let_go(s);
+    } catch (...) {}
+}
+
+void before_level_transition(unsigned next) noexcept {
+    if (next != 24 && next != 25) return;
+    try {
+        auto& s = state();
+        std::lock_guard lock(s.mutex);
+        s.closing = true;
+        s.owner.clear();
+        // (Even under a video being exported: the game is going, and the settings must not stay ours.)
+        const bool held = s.shaped || s.found_width.has_value();
+        let_go(s);
+        if (held) logging::log(logging::Level::info, logging::Channel::graphics, "screen.shape: the game is closing; its render size and window are put back.");
     } catch (...) {}
 }
 

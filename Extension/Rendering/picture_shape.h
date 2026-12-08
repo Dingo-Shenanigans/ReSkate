@@ -23,6 +23,10 @@ void clear(std::string_view owner) noexcept;
 // Client thread (the game's update thread, which the game's settings need), every tick: the window and the render size
 // kept as asked, or put back.
 void tick() noexcept;
+// Client thread, before the game's level state changes to `next`: as the game shuts down (24, 25), a shape held is let go
+// and its render size put back before the game's own shutdown runs, so the game never closes with (or saves) the shaped
+// picture's size in RenderDevice.FullscreenWidth and Height; and no shape is taken after.
+void before_level_transition(unsigned next) noexcept;
 
 // The graphics card's memory as Windows gives this process it now (its budget and what it uses), and how much the PC can
 // still commit (RAM and page file): bytes. Nothing when the card's is not known (Engine/Game/UI/game_window.h).
