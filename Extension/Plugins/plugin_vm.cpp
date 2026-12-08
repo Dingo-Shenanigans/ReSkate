@@ -375,6 +375,7 @@ void Plugin::close() {
     shapes_.clear();
     panels_.clear();
     page_.reset();
+    tabs_.clear();
     pending_.clear();
     building_ = nullptr;
     drawing_ = false;
@@ -619,9 +620,35 @@ void Plugin::draw() {
     drawing_ = false;
 }
 
+bool Plugin::tab_is_visible(const TabSpec& tab) {
+    if (state_ != State::running || !has("menu")) return false;
+    if (plugin_ui::is_host_tab_hidden(tab.target, tab.title)) return false;
+    if (tab.visible_fn != 0 && L_) {
+        lua_getref(L_, tab.visible_fn);
+        if (!call(0, "the tab visibility predicate for " + tab.title, limits_.call_ms, 1)) return false;
+        const bool vis = lua_toboolean(L_, -1) != 0;
+        lua_pop(L_, 1);
+        return vis;
+    }
+    return tab.visible;
+}
+
+std::vector<plugin_ui::TabEntry> Plugin::tab_entries() {
+    std::vector<plugin_ui::TabEntry> result;
+    if (state_ != State::running || !has("menu") || tabs_.empty()) return result;
+    const auto snapshot = tabs_;
+    for (const auto& tab : snapshot) {
+        if (state_ != State::running) break;
+        if (tab_is_visible(tab)) {
+            result.push_back({id_, tab.target, tab.title, tab.order, tab.after, tab.columns});
+        }
+    }
+    return result;
+}
+
 std::vector<plugin_ui::Panel> Plugin::build_panels(const std::vector<plugin_ui::Action>& actions) {
     std::vector<plugin_ui::Panel> result;
-    if (state_ != State::running || !has("menu") || (panels_.empty() && !page_)) return result;
+    if (state_ != State::running || !has("menu") || (panels_.empty() && !page_ && tabs_.empty())) return result;
     pending_ = actions;
     std::vector<std::pair<PanelEntry, bool>> entries;
     if (page_) entries.emplace_back(*page_, true);
@@ -635,6 +662,23 @@ std::vector<plugin_ui::Panel> Plugin::build_panels(const std::vector<plugin_ui::
         lua_getref(L_, entry.function);
         lua_getref(L_, ui_table_);
         call(1, (page ? "the page " : "the panel ") + entry.title, limits_.call_ms);
+        building_ = nullptr;
+        result.push_back(std::move(panel));
+    }
+    const auto tabs_snapshot = tabs_;
+    for (const auto& tab : tabs_snapshot) {
+        if (state_ != State::running) break;
+        if (!tab_is_visible(tab)) continue;
+        plugin_ui::Panel panel{id_, tab.title, {}};
+        panel.page = true;
+        panel.columns = tab.columns;
+        panel.target = tab.target;
+        panel.order = tab.order;
+        panel.after = tab.after;
+        building_ = &panel;
+        lua_getref(L_, tab.function);
+        lua_getref(L_, ui_table_);
+        call(1, "the tab " + tab.title, limits_.call_ms);
         building_ = nullptr;
         result.push_back(std::move(panel));
     }

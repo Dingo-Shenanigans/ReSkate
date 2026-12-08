@@ -43,7 +43,7 @@ struct ServiceContext {
     bool enabled{true}; // Enabled by default in ReSkate splitscreen mod
     bool verbose_logging{false};
     Layout layout{Layout::horizontal};
-    bool preserve_aspect_ratio{true}; // Default to 16:9 preserved (undistorted aspect ratio)
+    bool preserve_aspect_ratio{false}; // Edge-to-edge tiling is the sole tiling mode
     AudioMode audio_mode{AudioMode::full_both}; // Default to both instances simultaneous stereo audio
     bool audio_inverted{false};
     bool audio_initialized{false};
@@ -88,16 +88,18 @@ struct ServiceContext {
     LONG_PTR original_host_ex_style{0};
     bool original_placement_saved{false};
     bool windows_tiled{false};
+    int last_applied_host_w{0};
+    int last_applied_host_h{0};
+    int last_applied_guest_w{0};
+    int last_applied_guest_h{0};
     std::atomic<bool> pending_restore_host{false};
     std::atomic<bool> pending_tile_windows{false};
+    std::atomic<bool> pending_hdr_display_reinit{false};
     DWORD tick_thread_id{0};
 
-    // Temporary loading placeholder windows & full-monitor backing layer (Slice 1.4, Slice 1.9, Slice 6.1, Slice 6.2)
+    // Temporary loading placeholder windows & monitor identify overlay (Slice 1.4, Slice 6.1, Slice 6.2)
     HWND banner_window{nullptr};
     HWND banner_windows[3]{nullptr, nullptr, nullptr};
-    HWND backdrop_windows[4]{nullptr, nullptr, nullptr, nullptr};
-    HWND backdrop_window{nullptr};
-    HWND backdrop_window_secondary{nullptr};
     std::vector<HWND> identify_windows;
     std::uint64_t identify_until_ms{0};
     std::atomic<bool> pending_identify_monitors{false};
@@ -114,14 +116,13 @@ struct ServiceContext {
     std::string saved_sp_preset{};
     std::string saved_sp_target_framerate{};
     std::string saved_sp_options_str{};
+    std::string saved_sp_raw_options_str{};
     bool saved_sp_hdr{false};
     std::vector<std::string> discovered_presets;
     bool graphics_overridden{false};
     bool preset_apply_pending{false};
     std::atomic<bool> pending_preset_update{false};
     std::uint32_t fps_reapply_ticks{0};
-    std::vector<std::pair<std::string, std::string>> saved_graphics_settings;
-    std::string saved_tier_user_settings;
 
     // Performance & FPS counter
     bool show_fps{false};
@@ -165,13 +166,16 @@ extern std::atomic<std::uint32_t> g_p1_pad;
 extern std::atomic<std::uint32_t> g_guest_pad;
 extern std::atomic<HWND> g_host_window;
 extern std::atomic<HWND> g_child_window;
-extern std::atomic<HWND> g_backdrop_windows[4];
-extern std::atomic<HWND> g_backdrop_window;
-extern std::atomic<HWND> g_backdrop_window_secondary;
 extern std::atomic<HWND> g_banner_window;
 extern std::atomic<bool> g_splitscreen_active;
 extern std::atomic<std::uint32_t> g_active_guest_count;
 extern std::atomic<AudioMode> g_audio_mode;
+extern std::atomic<std::uint32_t> g_pacer_target_fps_x100;
+extern std::atomic<std::uint32_t> g_pacer_effective_fps_x100;
+extern std::atomic<std::uint32_t> g_pacer_slot_ordinal;
+extern std::atomic<std::uint32_t> g_pacer_active_players;
+extern std::atomic<std::int64_t> g_pacer_epoch_qpc;
+extern std::atomic<bool> g_shared_monitor_tile;
 
 inline void sync_legacy_child_fields(ServiceContext& c) noexcept {
     c.child_process = c.guests[0].process;
@@ -282,7 +286,6 @@ HWND get_effective_game_window() noexcept;
 void create_loading_banner_window(ServiceContext& c, const ViewportRect& vp, int monitor_left, int monitor_top, std::uint32_t slot = 1) noexcept;
 void destroy_loading_banner_for_slot(ServiceContext& c, std::uint32_t slot) noexcept;
 void destroy_loading_banner(ServiceContext& c) noexcept;
-void destroy_backdrop_window(ServiceContext& c) noexcept;
 void update_identify_windows(ServiceContext& c) noexcept;
 void destroy_identify_windows(ServiceContext& c) noexcept;
 
@@ -295,11 +298,36 @@ void partition_cpu(bool guest) noexcept;
 void restore_cpu() noexcept;
 void log_tick_rate() noexcept;
 
+// Performance telemetry helpers (splitscreen_perf.cpp)
+struct PerfContextSnapshot {
+    bool is_guest{false};
+    std::uint32_t guest_slot{0};
+    std::uint32_t active_players{1};
+    std::uintptr_t base{0};
+    HWND hwnd{nullptr};
+    std::string graphics_preset;
+    std::string target_framerate;
+    bool optimize_graphics{true};
+};
+void perf_tick(const PerfContextSnapshot& snap) noexcept;
+void perf_on_verbose_toggled(bool enabled) noexcept;
+void perf_emit_summary(std::string_view reason, bool flush_log = false) noexcept;
+void perf_record_present_timestamp_ns(std::uint64_t now_ns) noexcept;
+void perf_current_swapchain_size(std::uint32_t& out_w, std::uint32_t& out_h) noexcept;
+
+// Multi-instance engine resource scaling helpers (splitscreen_scaling.cpp)
+std::uint32_t query_logical_core_count_scaling() noexcept;
+std::uint64_t query_physical_vram_budget_mb() noexcept;
+void trim_process_working_set(std::string_view reason, bool is_transition) noexcept;
+void scaling_tick(bool is_guest, std::uint32_t active_players, bool ready) noexcept;
+void request_scaling_reapply() noexcept;
+
 // Graphics helpers (splitscreen_graphics.cpp)
 bool detect_system_hdr() noexcept;
+std::size_t resolve_target_monitor_index_for_slot(const ServiceContext& c, std::uint32_t slot) noexcept;
 std::size_t resolve_target_monitor_index(const ServiceContext& c, bool for_guest) noexcept;
+bool resolve_hdr_for_slot(const ServiceContext& c, std::uint32_t slot) noexcept;
 bool resolve_hdr_for_role(const ServiceContext& c, bool for_guest) noexcept;
-void apply_graphics_overrides(ServiceContext& c) noexcept;
 void restore_graphics_overrides(ServiceContext& c) noexcept;
 
 // Input helpers (splitscreen_input.cpp)
@@ -320,5 +348,14 @@ void apply_music_grab_on_host(std::uint32_t playlist_id) noexcept;
 HANDLE create_child_job_object() noexcept;
 void parse_command_line(ServiceContext& c) noexcept;
 bool is_singleplayer_freeskate() noexcept;
+void begin_guest_dropout_exit(unsigned next_state) noexcept;
+
+// Pacer equalization helpers (splitscreen_pacer.cpp)
+void pacer_update_equalization_ipc(
+    SplitscreenIPCState* ipc,
+    std::uint32_t my_slot,
+    const std::array<bool, 4>& active_slots,
+    bool ready,
+    std::string_view target_framerate) noexcept;
 
 } // namespace dingosdk::splitscreen::detail

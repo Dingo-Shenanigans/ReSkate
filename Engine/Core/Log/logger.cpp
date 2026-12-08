@@ -54,9 +54,7 @@ private:
     }
     // WriteFile already handed each message to Windows. Avoid durable disk
     // flushes in game hooks; crashes perform a final best-effort flush directly.
-    void flush_() override {
-        if (file_ != INVALID_HANDLE_VALUE) FlushFileBuffers(file_);
-    }
+    void flush_() override {}
     HANDLE file_{INVALID_HANDLE_VALUE};
 };
 class WindowConsole final : public spdlog::sinks::base_sink<std::mutex> {

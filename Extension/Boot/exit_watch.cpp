@@ -143,11 +143,26 @@ LONG CALLBACK vectored_exception_filter(PEXCEPTION_POINTERS ep) {
         code == EXCEPTION_STACK_OVERFLOW ||
         code == 0xc0000025 /* STATUS_NONCONTINUABLE_EXCEPTION */ ||
         code == 0xc0000374 /* STATUS_HEAP_CORRUPTION */ ||
+        code == 0xc0000409 /* STATUS_STACK_BUFFER_OVERRUN */ ||
         code == 0x40000015 /* STATUS_FATAL_APP_EXIT */) {
 
-        static std::atomic<bool> logged_exception{false};
-        if (!logged_exception.exchange(true)) {
-            const auto fault_addr = reinterpret_cast<std::uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
+        // Deduplicate by fault address (instead of a single process-wide bool) so an early
+        // SEH-handled exception during boot does not silence a real crash later in the session.
+        const auto fault_addr = reinterpret_cast<std::uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
+        const std::uintptr_t sig = fault_addr ^ (static_cast<std::uintptr_t>(code) << 48);
+        static std::array<std::atomic<std::uintptr_t>, 16> seen_sigs{};
+        bool should_log = false;
+        for (auto& slot : seen_sigs) {
+            std::uintptr_t expected = 0;
+            if (slot.compare_exchange_strong(expected, sig, std::memory_order_relaxed)) {
+                should_log = true;
+                break;
+            }
+            if (expected == sig) {
+                break;
+            }
+        }
+        if (should_log) {
             HMODULE mod{};
             std::string mod_str;
             if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(fault_addr), &mod)) {
@@ -160,6 +175,7 @@ LONG CALLBACK vectored_exception_filter(PEXCEPTION_POINTERS ep) {
             logging::log(logging::Level::critical, logging::Channel::runtime,
                 "[ExitDiagnostics] VEH caught fatal exception {:#x} at address {}", code, mod_str);
             log_exit_stack("VEH_FatalException", code);
+            logging::flush();
         }
     }
     return EXCEPTION_CONTINUE_SEARCH;

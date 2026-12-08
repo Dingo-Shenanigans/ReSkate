@@ -1,21 +1,72 @@
 -- Splitscreen Multiplayer Plugin for ReSkate
 -- Architecture: Multi-instance Couch Co-Op with Isolated Controller Routing & Dedicated Graphics Profile
 
-local is_guest = reskate.splitscreen.is_guest and reskate.splitscreen.is_guest() or false
-local my_guest_slot = (is_guest and reskate.splitscreen.guest_slot and reskate.splitscreen.guest_slot()) or 1
+local is_guest = reskate.process.is_guest and reskate.process.is_guest() or false
+local my_guest_slot = (is_guest and reskate.process.guest_slot and reskate.process.guest_slot()) or 1
 local my_player_index = is_guest and (my_guest_slot + 1) or 1
 local current_tab = 1
 local last_ss_active = nil
 local session_start_time = 0.0
-local opt_window_start = is_guest and os.clock() or 0.0
-local OPT_WINDOW_DURATION = 15.0
+local opt_phase = is_guest and "watching" or "idle" -- "idle" | "waiting_for_peers" | "stabilizing" | "dialing" | "watching" | "floor_limited"
+local opt_phase_start = 0.0
+local opt_hud_visible = false
+local OPT_WAIT_TIMEOUT_SEC = 45.0
+local opt_stabilize_duration = 6.0
+local OPT_CONVERGE_SEC = 12.0
+local OPT_WATCH_LAG_SEC = 12.0
+local OPT_FLOOR_CONFIRM_SEC = 20.0
+local OPT_FLOOR_RECOVER_SEC = 10.0
 local sustained_headroom_sec = 0.0
 local sustained_in_budget_sec = 0.0
-local guest_perf = {avg_ft = 16.6, low_ft = 16.6, last_seen = 0}
+local sustained_lag_sec = 0.0
+local sustained_floor_sec = 0.0
+local sustained_floor_met_sec = 0.0
+local step_down_cooldown_until = 0.0
+local opt_saved_this_session = false
+local opt_floor_reached = false
+local opt_floor_notified = false
+local opt_floor_live_fps = 0
+local pending_target_fps = nil
+local pending_target_fps_at = 0.0
+local TARGET_FPS_DEBOUNCE_SEC = 0.50
+
+local function get_stabilize_sec(player_count, is_manual_change)
+    if is_manual_change then
+        return 4.0
+    end
+    if (player_count or 2) >= 4 then
+        return 15.0
+    elseif (player_count or 2) == 3 then
+        return 10.0
+    end
+    return 6.0
+end
+local guest_perfs = {}
 local cfg_player_count = 2
-local selected_player_chip = 1
-local opt_window_expired_handled = false
 local last_active_player_count = 1
+
+local function is_splitscreen_host_active()
+    if reskate.process.is_active and reskate.process.is_active() then
+        return true
+    end
+    if reskate.process.is_p2_spawned and reskate.process.is_p2_spawned() then
+        return true
+    end
+    for s = 1, 3 do
+        if reskate.process.is_guest_spawned and reskate.process.is_guest_spawned(s) then
+            return true
+        end
+    end
+    return false
+end
+
+local function parse_target_fps_number(val)
+    local s = tostring(val or "")
+    local num = tonumber(s:match("(%d+)"))
+    if not num then return 60 end
+    if num < 30 then num = 30 elseif num > 240 then num = 240 end
+    return math.floor(num + 0.5)
+end
 
 -- Quad Player Color Palette (Decision 79, Slice 6.6)
 local quad_hex_colors = {
@@ -32,24 +83,20 @@ local quad_uint_colors = {
 }
 
 -- Synchronize guest rumble preference on startup (Slice 4.1)
-if is_guest and reskate.splitscreen.set_guest_rumble then
+if is_guest and reskate.input.set_guest_rumble then
     local cur_rumble = reskate.storage.get("guest_rumble") ~= false
-    reskate.splitscreen.set_guest_rumble(cur_rumble)
+    reskate.input.set_guest_rumble(cur_rumble)
 end
 
--- Synchronize host settings persistence on startup (Show FPS, Preserve 16:9, Verbose Logging)
+-- Synchronize host settings persistence on startup (Show FPS, Verbose Logging)
 if not is_guest then
-    if reskate.splitscreen.set_show_fps then
+    if reskate.graphics.set_show_fps then
         local s_fps = reskate.storage.get("show_fps")
-        if s_fps ~= nil then reskate.splitscreen.set_show_fps(s_fps) end
+        if s_fps ~= nil then reskate.graphics.set_show_fps(s_fps) end
     end
-    if reskate.splitscreen.set_preserve_aspect_ratio then
-        local s_pres = reskate.storage.get("preserve_aspect_ratio")
-        if s_pres ~= nil then reskate.splitscreen.set_preserve_aspect_ratio(s_pres) end
-    end
-    if reskate.splitscreen.set_verbose_logging then
+    if reskate.process.set_verbose_logging then
         local s_verb = reskate.storage.get("verbose_logging")
-        if s_verb ~= nil then reskate.splitscreen.set_verbose_logging(s_verb) end
+        if s_verb ~= nil then reskate.process.set_verbose_logging(s_verb) end
     end
 end
 
@@ -85,6 +132,14 @@ if is_guest and reskate.menu and reskate.menu.disable_option then
         "Credits",
         "ID_MENU_CREDITS"
     })
+    if reskate.menu.hide_tab then
+        reskate.menu.hide_tab("pause.social", {
+            "SERVER BROWSER", "FRIENDS", "HOST LOBBY", "CURRENT SESSION", "VOICE CHAT", "SESSION SETTINGS", "IGNORED PLAYERS"
+        })
+        reskate.menu.hide_tab("overlay.multiplayer", {
+            "SERVERS", "HOST", "SESSION", "VOICE", "BANS AND IGNORED", "PLAYERS AND CHAT"
+        })
+    end
 end
 
 -- ============================================================================
@@ -145,13 +200,10 @@ end
 -- Cross-Instance IPC Messaging (Slice 2.4, Decision 37)
 -- ============================================================================
 
-local my_last_pos = nil
-local my_last_speed = 0.0
-local my_last_state = "riding"
-local my_last_on_ground = true
+local cached_show_badge = (reskate.storage.get("show_badge") ~= false)
 
 local function log_verbose(msg)
-    if reskate.splitscreen.is_verbose_logging and reskate.splitscreen.is_verbose_logging() then
+    if reskate.process.is_verbose_logging and reskate.process.is_verbose_logging() then
         reskate.log(msg)
     end
 end
@@ -163,20 +215,102 @@ local function send_ipc(payload)
     if not ok then return end
     pcall(function()
         reskate.net.send("all", text)
-        if reskate.splitscreen.is_verbose_logging and reskate.splitscreen.is_verbose_logging() then
+        if reskate.process.is_verbose_logging and reskate.process.is_verbose_logging() then
             reskate.log(string.format("[Splitscreen IPC] Sent %s: %s", tostring(payload.type), text))
         end
     end)
 end
 
-local function trigger_optimization_window()
-    opt_window_start = os.clock()
-    opt_window_expired_handled = false
+local function is_slot_spawned(slot)
+    if reskate.process.is_guest_spawned then
+        return reskate.process.is_guest_spawned(slot)
+    end
+    return (slot == 1) and reskate.process.is_p2_spawned and reskate.process.is_p2_spawned() or false
+end
+
+local function prune_stale_guest_perfs()
+    for slot = 1, 3 do
+        if not is_slot_spawned(slot) then
+            guest_perfs[slot] = nil
+        end
+    end
+end
+
+local function all_spawned_guests_ready(now_clock)
+    local any_spawned = false
+    for slot = 1, 3 do
+        if is_slot_spawned(slot) then
+            any_spawned = true
+            local gp = guest_perfs[slot]
+            if not gp or (now_clock - gp.last_seen) >= 3.5 then
+                return false
+            end
+        end
+    end
+    return any_spawned
+end
+
+local function broadcast_opt_state(active, phase)
+    if not is_guest then
+        send_ipc({type = "opt_state", active = active, phase = phase})
+    end
+end
+
+local function trigger_optimization_window(force_dial)
+    local now_clock = os.clock()
     sustained_headroom_sec = 0.0
     sustained_in_budget_sec = 0.0
+    sustained_lag_sec = 0.0
+    sustained_floor_sec = 0.0
+    sustained_floor_met_sec = 0.0
     opt_saved_this_session = false
-    if not is_guest then
-        send_ipc({type = "opt_window"})
+    opt_floor_reached = false
+    opt_floor_notified = false
+    opt_floor_live_fps = 0
+    if is_guest then return end
+
+    local cur_count = reskate.process.active_player_count and reskate.process.active_player_count() or 2
+    opt_stabilize_duration = get_stabilize_sec(cur_count, force_dial == true)
+
+    prune_stale_guest_perfs()
+    local ms = reskate.process.get_map_switch_status and reskate.process.get_map_switch_status() or nil
+    if ms and ms.active then
+        opt_phase = "waiting_for_peers"
+    elseif force_dial or all_spawned_guests_ready(now_clock) then
+        opt_phase = "stabilizing"
+    else
+        opt_phase = "waiting_for_peers"
+    end
+    opt_phase_start = now_clock
+    opt_hud_visible = true
+    broadcast_opt_state(true, opt_phase)
+    log_verbose("[Auto-Optimizer] Phase -> " .. opt_phase)
+end
+
+local function flush_pending_target_fps(now_clock)
+    if is_guest or not pending_target_fps then return end
+    if (now_clock - pending_target_fps_at) < TARGET_FPS_DEBOUNCE_SEC then return end
+    local val = pending_target_fps
+    pending_target_fps = nil
+    local chosen_fps = string.format("%d FPS", val)
+    if reskate.graphics.set_target_framerate then
+        reskate.graphics.set_target_framerate(chosen_fps)
+    end
+    reskate.storage.set("target_fps", val)
+    send_ipc({
+        type = "graphics",
+        preset = reskate.graphics.get_graphics_preset(),
+        fps = chosen_fps,
+        show_fps = reskate.graphics.is_show_fps()
+    })
+    reskate.ui.toast(string.format("Target minimum frame rate set to %d FPS+", val), "info")
+    opt_floor_reached = false
+    opt_floor_notified = false
+    opt_floor_live_fps = 0
+    sustained_floor_sec = 0.0
+    sustained_floor_met_sec = 0.0
+    if is_splitscreen_host_active() and reskate.graphics.is_optimize_graphics and reskate.graphics.is_optimize_graphics() then
+        trigger_optimization_window(true)
     end
 end
 
@@ -187,22 +321,22 @@ end
 local cached_monitor_configs = {}
 
 local function get_primary_monitor_index()
-    if reskate.splitscreen.get_primary_monitor then
-        local p = reskate.splitscreen.get_primary_monitor()
+    if reskate.window.get_primary_monitor then
+        local p = reskate.window.get_primary_monitor()
         if type(p) == "number" and p >= 0 then
             return p
         end
     end
-    if reskate.splitscreen.get_monitors_info then
-        local mons = reskate.splitscreen.get_monitors_info()
+    if reskate.window.get_monitors_info then
+        local mons = reskate.window.get_monitors_info()
         for _, m in ipairs(mons) do
             if m.is_primary then
                 return m.index
             end
         end
     end
-    if reskate.splitscreen.get_player_monitor then
-        local p1_mon = reskate.splitscreen.get_player_monitor(0)
+    if reskate.window.get_player_monitor then
+        local p1_mon = reskate.window.get_player_monitor(0)
         if type(p1_mon) == "number" and p1_mon >= 0 then
             return p1_mon
         end
@@ -307,14 +441,30 @@ local function apply_monitor_config(player_count, cfg)
     local distinct_monitors = {}
     local first_mon = nil
     local is_multi_mon = false
-    local monitors = reskate.splitscreen.get_monitors_info()
+    local monitors = reskate.window.get_monitors_info()
     local max_mon = (#monitors > 0) and (#monitors - 1) or 0
 
+    -- Order slots by active player ordinal first (P1=0, then spawned guests 1..3, then inactive slots 1..3)
+    -- so out-of-order dropouts (e.g. P2 leaving a 4P session -> P1, P3, P4 remain) still map cleanly onto
+    -- the 3-Player display profile instead of leaving Monitor 1 empty while P3 & P4 stay split.
+    local ordered_slots = {0}
+    local inactive_slots = {}
+    for s = 1, 3 do
+        if is_slot_spawned(s) then
+            table.insert(ordered_slots, s)
+        else
+            table.insert(inactive_slots, s)
+        end
+    end
+    for _, s in ipairs(inactive_slots) do
+        table.insert(ordered_slots, s)
+    end
+
     for p = 1, player_count do
-        local slot_idx = p - 1
+        local slot_idx = ordered_slots[p] or (p - 1)
         local m = cfg.assignments[p] or 0
         if m > max_mon then m = max_mon end
-        reskate.splitscreen.set_player_monitor(slot_idx, m)
+        reskate.window.set_player_monitor(slot_idx, m)
         if first_mon == nil then
             first_mon = m
         elseif m ~= first_mon then
@@ -323,30 +473,47 @@ local function apply_monitor_config(player_count, cfg)
         distinct_monitors[m] = (distinct_monitors[m] or 0) + 1
     end
 
-    if cfg.monitor_layouts and reskate.splitscreen.set_monitor_layout then
+    -- Pre-seed the next-joining inactive slot from the (player_count + 1) profile so controller START
+    -- dynamic joins in C++ immediately resolve the right monitor, dimensions, and HDR flag on frame 0.
+    local next_cfg = nil
+    if player_count < 4 then
+        next_cfg = load_monitor_config(player_count + 1)
+        if next_cfg and next_cfg.assignments then
+            local next_slot = ordered_slots[player_count + 1]
+            local next_m = next_cfg.assignments[player_count + 1]
+            if type(next_slot) == "number" and type(next_m) == "number" then
+                if next_m > max_mon then next_m = max_mon end
+                reskate.window.set_player_monitor(next_slot, next_m)
+            end
+        end
+    end
+
+    if cfg.monitor_layouts and reskate.window.set_monitor_layout then
         for m = 0, 3 do
             local lay = cfg.monitor_layouts[tostring(m)] or cfg.monitor_layouts[m] or "horizontal"
-            reskate.splitscreen.set_monitor_layout(m, lay)
+            if (distinct_monitors[m] or 0) < 2 and next_cfg and next_cfg.monitor_layouts then
+                lay = next_cfg.monitor_layouts[tostring(m)] or next_cfg.monitor_layouts[m] or lay
+            end
+            reskate.window.set_monitor_layout(m, lay)
         end
     end
 
     if is_multi_mon and #monitors >= 2 then
-        reskate.splitscreen.set_layout("multi_monitor")
+        reskate.window.set_layout("multi_monitor")
     else
         local target_mon = first_mon or 0
         local count_on_mon = distinct_monitors[target_mon] or player_count
         if count_on_mon == 2 then
             local lay = cfg.monitor_layouts[tostring(target_mon)] or cfg.monitor_layouts[target_mon] or "horizontal"
-            reskate.splitscreen.set_layout(lay)
+            reskate.window.set_layout(lay)
         else
-            reskate.splitscreen.set_layout("horizontal")
+            reskate.window.set_layout("horizontal")
         end
     end
 
     send_ipc({
         type = "layout",
-        layout = reskate.splitscreen.get_layout(),
-        preserve_aspect = reskate.splitscreen.is_preserve_aspect_ratio()
+        layout = reskate.window.get_layout()
     })
 end
 
@@ -364,7 +531,7 @@ end
 
 -- Apply saved monitor config for current active player count on startup (Slice 6.3)
 if not is_guest then
-    local cur_count = reskate.splitscreen.active_player_count and reskate.splitscreen.active_player_count() or 2
+    local cur_count = reskate.process.active_player_count and reskate.process.active_player_count() or 2
     if cur_count < 2 then cur_count = 2 end
     if cur_count > 4 then cur_count = 4 end
     cfg_player_count = cur_count
@@ -376,59 +543,73 @@ reskate.on("message", function(from, text)
     local ok, msg = pcall(reskate.json.decode, text)
     if not ok or type(msg) ~= "table" or not msg.type then return end
     local sender = type(from) == "table" and (from.name or tostring(from.id)) or "peer"
-    if reskate.splitscreen.is_verbose_logging and reskate.splitscreen.is_verbose_logging() then
+    if reskate.process.is_verbose_logging and reskate.process.is_verbose_logging() then
         reskate.log(string.format("[Splitscreen IPC] Received %s from %s: %s", tostring(msg.type), sender, text))
     end
 
     if msg.type == "layout" then
         if is_guest then
-            if msg.layout then reskate.splitscreen.set_layout(msg.layout) end
-            if msg.preserve_aspect ~= nil then reskate.splitscreen.set_preserve_aspect_ratio(msg.preserve_aspect) end
+            if msg.layout then reskate.window.set_layout(msg.layout) end
         end
     elseif msg.type == "graphics" then
         if is_guest then
-            if msg.preset then reskate.splitscreen.set_graphics_preset(msg.preset) end
-            if msg.fps then reskate.splitscreen.set_target_framerate(msg.fps) end
-            if msg.show_fps ~= nil then reskate.splitscreen.set_show_fps(msg.show_fps) end
+            if msg.preset then reskate.graphics.set_graphics_preset(msg.preset) end
+            if msg.fps then reskate.graphics.set_target_framerate(msg.fps) end
+            if msg.show_fps ~= nil then reskate.graphics.set_show_fps(msg.show_fps) end
             if msg.tier_key and msg.tier_val then
-                reskate.splitscreen.apply_tier_setting(msg.tier_key, msg.tier_val)
+                reskate.graphics.apply_tier_setting(msg.tier_key, msg.tier_val)
             end
         end
     elseif msg.type == "perf" then
         if not is_guest then
-            guest_perf.avg_ft = msg.avg_ft or 16.6
-            guest_perf.low_ft = msg.low_ft or 16.6
-            guest_perf.last_seen = os.clock()
+            local slot = tonumber(msg.slot) or 1
+            local avg_ft = tonumber(msg.avg_ft) or 16.6
+            local low_ft = tonumber(msg.low_ft) or 16.6
+            guest_perfs[slot] = {
+                avg_ft = avg_ft,
+                low_ft = low_ft,
+                work_avg = tonumber(msg.work_avg) or avg_ft,
+                work_low = tonumber(msg.work_low) or low_ft,
+                last_seen = os.clock()
+            }
         end
     elseif msg.type == "audio" then
         if is_guest then
-            if msg.mode then reskate.splitscreen.set_audio_mode(msg.mode) end
-            if msg.inverted ~= nil and reskate.splitscreen.set_audio_inverted then
-                reskate.splitscreen.set_audio_inverted(msg.inverted)
+            if msg.mode then reskate.audio.set_mode(msg.mode) end
+            if msg.inverted ~= nil and reskate.audio.set_inverted then
+                reskate.audio.set_inverted(msg.inverted)
             end
         end
     elseif msg.type == "dropout" then
         if not is_guest then
             local slot = msg.slot or 1
+            guest_perfs[slot] = nil
             reskate.log(string.format("[Splitscreen IPC] Received dropout notification from Guest slot %d. Despawning Player %d.", slot, slot + 1))
-            if reskate.splitscreen.despawn_guest then
-                reskate.splitscreen.despawn_guest(slot)
-            elseif reskate.splitscreen.is_p2_spawned() then
-                reskate.splitscreen.despawn_p2()
+            if reskate.process.despawn_guest then
+                reskate.process.despawn_guest(slot)
+            elseif reskate.process.is_p2_spawned() then
+                reskate.process.despawn_p2()
             end
             reskate.ui.toast(string.format("Player %d dropped out", slot + 1), "info")
-            trigger_optimization_window()
-            local cur_count = reskate.splitscreen.active_player_count and reskate.splitscreen.active_player_count() or 1
+            trigger_optimization_window(false)
+            local cur_count = reskate.process.active_player_count and reskate.process.active_player_count() or 1
             if cur_count >= 2 and cur_count <= 4 then
                 cfg_player_count = cur_count
                 local cfg = load_monitor_config(cur_count)
                 apply_monitor_config(cur_count, cfg)
             end
         end
+    elseif msg.type == "opt_state" then
+        if is_guest then
+            opt_hud_visible = (msg.active == true)
+            if type(msg.phase) == "string" and msg.phase ~= "" then
+                opt_phase = msg.phase
+            end
+        end
     elseif msg.type == "opt_window" then
         if is_guest then
-            opt_window_start = os.clock()
-            opt_window_expired_handled = false
+            opt_hud_visible = true
+            opt_phase = "dialing"
         end
     elseif msg.type == "safe_spawn" then
         if is_guest and msg.pos then
@@ -445,10 +626,10 @@ reskate.on("message", function(from, text)
         end
     elseif msg.type == "pad_remap" then
         if is_guest and msg.slot == my_guest_slot and type(msg.pad) == "number" and msg.pad >= 1 and msg.pad <= 3 then
-            if reskate.splitscreen.set_guest_pad then
-                reskate.splitscreen.set_guest_pad(msg.pad)
-            elseif reskate.splitscreen.set_player_pad then
-                reskate.splitscreen.set_player_pad(msg.slot, msg.pad)
+            if reskate.input.set_guest_pad then
+                reskate.input.set_guest_pad(msg.pad)
+            elseif reskate.input.set_player_pad then
+                reskate.input.set_player_pad(msg.slot, msg.pad)
             end
             log_verbose(string.format("[Splitscreen] Remapped local guest pad to Pad %d", msg.pad))
         end
@@ -458,28 +639,27 @@ end)
 reskate.on("player_joined", function(player)
     local name = type(player) == "table" and (player.name or tostring(player.id)) or "player"
     log_verbose("[Splitscreen] player_joined event: " .. name)
-    if not is_guest and reskate.splitscreen.is_p2_spawned() then
+    if not is_guest and is_splitscreen_host_active() then
         session_start_time = os.clock()
-        trigger_optimization_window()
+        trigger_optimization_window(false)
 
-        local cur_count = reskate.splitscreen.active_player_count and reskate.splitscreen.active_player_count() or 2
+        local cur_count = reskate.process.active_player_count and reskate.process.active_player_count() or 2
         if cur_count >= 2 and cur_count <= 4 then
             cfg_player_count = cur_count
             local cfg = load_monitor_config(cur_count)
             apply_monitor_config(cur_count, cfg)
         end
         -- Sync current layout, graphics, and audio configuration to the joined guest
-        local lay = reskate.splitscreen.get_layout()
-        local preserve = reskate.splitscreen.is_preserve_aspect_ratio()
-        send_ipc({type = "layout", layout = lay, preserve_aspect = preserve})
+        local lay = reskate.window.get_layout()
+        send_ipc({type = "layout", layout = lay})
 
-        local preset = reskate.splitscreen.get_graphics_preset()
-        local fps = reskate.splitscreen.get_target_framerate()
-        local show_fps = reskate.splitscreen.is_show_fps()
+        local preset = reskate.graphics.get_graphics_preset()
+        local fps = reskate.graphics.get_target_framerate()
+        local show_fps = reskate.graphics.is_show_fps()
         send_ipc({type = "graphics", preset = preset, fps = fps, show_fps = show_fps})
 
-        local audio = reskate.splitscreen.get_audio_mode()
-        local inverted = reskate.splitscreen.is_audio_inverted and reskate.splitscreen.is_audio_inverted() or false
+        local audio = reskate.audio.get_mode()
+        local inverted = reskate.audio.is_inverted and reskate.audio.is_inverted() or false
         send_ipc({type = "audio", mode = audio, inverted = inverted})
 
         -- Trigger safe ground drop-in orientation sync (Slice 2.3)
@@ -497,45 +677,19 @@ end)
 reskate.on("level_loaded", function(name)
     log_verbose("[Splitscreen] level_loaded event: " .. tostring(name))
     session_start_time = os.clock()
-    trigger_optimization_window()
+    trigger_optimization_window(false)
 end)
 
 -- ============================================================================
 -- Options & Mapping Tables
 -- ============================================================================
 
-local function get_layout_choices()
-    local monitors = reskate.splitscreen.monitor_count()
-    if monitors >= 2 then
-        return {"Horizontal (Top / Bottom)", "Vertical (Left / Right)", "Multi-Monitor (Dual Screen)"}
-    end
-    return {"Horizontal (Top / Bottom)", "Vertical (Left / Right)"}
-end
-
-local function get_layout_index()
-    local lay = reskate.splitscreen.get_layout()
-    if lay == "multi_monitor" then return 3 end
-    if lay == "vertical" then return 2 end
-    return 1
-end
-
-local function set_layout_by_index(idx)
-    local lay_name = "horizontal"
-    if idx == 3 then
-        lay_name = "multi_monitor"
-    elseif idx == 2 then
-        lay_name = "vertical"
-    end
-    reskate.splitscreen.set_layout(lay_name)
-    send_ipc({type = "layout", layout = lay_name, preserve_aspect = reskate.splitscreen.is_preserve_aspect_ratio()})
-end
-
 local function get_audio_choices()
     return {"Combined (Full Stereo)", "Separated (Left / Right Split)", "Mute Guests"}
 end
 
 local function get_audio_index()
-    local mode = reskate.splitscreen.get_audio_mode()
+    local mode = reskate.audio.get_mode()
     if mode == "spatial_pan" then return 2 end
     if mode == "mute_guest" then return 3 end
     return 1
@@ -548,34 +702,13 @@ local function set_audio_by_index(idx)
     elseif idx == 3 then
         mode = "mute_guest"
     end
-    reskate.splitscreen.set_audio_mode(mode)
-    local inverted = reskate.splitscreen.is_audio_inverted and reskate.splitscreen.is_audio_inverted() or false
+    reskate.audio.set_mode(mode)
+    local inverted = reskate.audio.is_inverted and reskate.audio.is_inverted() or false
     send_ipc({type = "audio", mode = mode, inverted = inverted})
 end
 
 local function get_pad_choices()
     return {"Pad 0", "Pad 1", "Pad 2", "Pad 3"}
-end
-
-local function is_pad_in_use(target_player_slot, candidate_pad)
-    if target_player_slot ~= 0 then
-        local p1_pad = (reskate.splitscreen.get_player_pad and reskate.splitscreen.get_player_pad(0)) or 0
-        if p1_pad == candidate_pad then
-            return true, 1
-        end
-    end
-    for s = 1, 3 do
-        if target_player_slot ~= s then
-            local spawned = reskate.splitscreen.is_guest_spawned and reskate.splitscreen.is_guest_spawned(s) or (s == 1 and reskate.splitscreen.is_p2_spawned())
-            if spawned then
-                local g_pad = (reskate.splitscreen.get_player_pad and reskate.splitscreen.get_player_pad(s)) or s
-                if g_pad == candidate_pad then
-                    return true, s + 1
-                end
-            end
-        end
-    end
-    return false, 0
 end
 
 -- Preset mappings
@@ -585,13 +718,6 @@ local preset_tier_keys = {
     Medium = "global_graphics_quality_medium",
     High = "global_graphics_quality_high",
     Ultra = "global_graphics_quality_ultra"
-}
-
--- Frame rate mappings
-local fps_names = {"30 FPS", "60 FPS"}
-local fps_tier_keys = {
-    ["30 FPS"] = "target_30_present_tltr",
-    ["60 FPS"] = "target_60_present_tltr"
 }
 
 -- VSync mappings
@@ -685,12 +811,11 @@ local max_perf_samples = 90
 local last_draw_time = nil
 local last_eval_time = 0.0
 local last_step_time = 0.0
-local last_guest_report_time = 0.0
 local last_p2_spawned = false
 
 local function ensure_custom_preset()
-    if reskate.splitscreen.get_graphics_preset() ~= "Custom" then
-        reskate.splitscreen.set_graphics_preset("Custom")
+    if reskate.graphics.get_graphics_preset() ~= "Custom" then
+        reskate.graphics.set_graphics_preset("Custom")
     end
 end
 
@@ -716,8 +841,30 @@ local function compute_rolling_perf()
     return avg_ft, low_ft
 end
 
+local function get_local_present_perf()
+    if reskate.graphics.get_frame_present_ms then
+        local p_avg, p_low = reskate.graphics.get_frame_present_ms()
+        if type(p_avg) == "number" and p_avg > 0.1 then
+            local resolved_low = (type(p_low) == "number" and p_low > 0.1) and p_low or p_avg
+            return p_avg, resolved_low
+        end
+    end
+    return compute_rolling_perf()
+end
+
+local function get_local_work_perf(fallback_avg, fallback_low)
+    if reskate.graphics.get_frame_work_ms then
+        local w_avg, w_low = reskate.graphics.get_frame_work_ms()
+        if type(w_avg) == "number" and w_avg > 0.1 then
+            local resolved_low = (type(w_low) == "number" and w_low > 0.1) and w_low or w_avg
+            return w_avg, resolved_low
+        end
+    end
+    return fallback_avg, fallback_low
+end
+
 local function get_tier_level(setting_key, prefix)
-    local val = reskate.splitscreen.read_tier_setting(setting_key)
+    local val = reskate.graphics.read_tier_setting(setting_key)
     for idx, name in ipairs(std_quality_names) do
         if val == (prefix .. "_" .. string.lower(name)) then
             return idx, name
@@ -730,528 +877,750 @@ local function set_tier_level(setting_key, prefix, level_idx)
     if level_idx < 1 then level_idx = 1 elseif level_idx > 4 then level_idx = 4 end
     local name = std_quality_names[level_idx]
     local val = prefix .. "_" .. string.lower(name)
-    reskate.splitscreen.apply_tier_setting(setting_key, val)
+    reskate.graphics.apply_tier_setting(setting_key, val)
     send_ipc({type = "graphics", tier_key = setting_key, tier_val = val, preset = "Custom"})
     return name
 end
 
-local opt_saved_this_session = false
-
-local function save_optimized_graphics_config()
-    local saved_cfg = {
-        res_scale_enable = reskate.splitscreen.read_tier_setting("Resolution Scale Enable"),
-        resolution = reskate.splitscreen.read_tier_setting("Resolution"),
-        shadows = reskate.splitscreen.read_tier_setting("Shadows"),
-        ambient_occlusion = reskate.splitscreen.read_tier_setting("Ambient Occlusion"),
-        lighting = reskate.splitscreen.read_tier_setting("Lighting"),
-        effects_quality = reskate.splitscreen.read_tier_setting("Effects Quality"),
-        mesh_quality = reskate.splitscreen.read_tier_setting("Mesh Quality"),
-        post_process = reskate.splitscreen.read_tier_setting("Post Process"),
-        dof = reskate.splitscreen.read_tier_setting("Depth of Field"),
-        motion_blur = reskate.splitscreen.read_tier_setting("Motion Blur"),
-        gibs = reskate.splitscreen.read_tier_setting("GIBS"),
-        gi_grid = reskate.splitscreen.read_tier_setting("GI Grid"),
-        texture_filtering = reskate.splitscreen.read_tier_setting("Texture Filtering"),
-        texture_quality = reskate.splitscreen.read_tier_setting("Texture Quality"),
-        dlss_q = reskate.splitscreen.read_tier_setting("Frame Synthesis Quality DLSS"),
-        fsr_q = reskate.splitscreen.read_tier_setting("Frame Synthesis Quality FSR"),
-        xess_q = reskate.splitscreen.read_tier_setting("Frame Synthesis Quality XeSS"),
-        sharpness = reskate.storage.get("upscale_sharpness") or 50.0
-    }
-    reskate.storage.set("auto_opt_saved_config", saved_cfg)
-    log_verbose("[Auto-Optimizer] Saved optimized graphics profile to storage.")
+local function profile_storage_key(player_count)
+    local n = tonumber(player_count) or 2
+    if n < 2 then n = 2 elseif n > 4 then n = 4 end
+    return string.format("auto_opt_saved_config_%dp", n)
 end
 
-local function apply_saved_optimized_config()
-    local saved = reskate.storage.get("auto_opt_saved_config")
+local function save_optimized_graphics_config(player_count)
+    local key = profile_storage_key(player_count)
+    local saved_cfg = {
+        res_scale_enable = reskate.graphics.read_tier_setting("Resolution Scale Enable"),
+        resolution = reskate.graphics.read_tier_setting("Resolution"),
+        shadows = reskate.graphics.read_tier_setting("Shadows"),
+        ambient_occlusion = reskate.graphics.read_tier_setting("Ambient Occlusion"),
+        lighting = reskate.graphics.read_tier_setting("Lighting"),
+        effects_quality = reskate.graphics.read_tier_setting("Effects Quality"),
+        mesh_quality = reskate.graphics.read_tier_setting("Mesh Quality"),
+        post_process = reskate.graphics.read_tier_setting("Post Process"),
+        dof = reskate.graphics.read_tier_setting("Depth of Field"),
+        motion_blur = reskate.graphics.read_tier_setting("Motion Blur"),
+        gibs = reskate.graphics.read_tier_setting("GIBS"),
+        gi_grid = reskate.graphics.read_tier_setting("GI Grid"),
+        texture_filtering = reskate.graphics.read_tier_setting("Texture Filtering"),
+        texture_quality = reskate.graphics.read_tier_setting("Texture Quality"),
+        dlss_q = reskate.graphics.read_tier_setting("Frame Synthesis Quality DLSS"),
+        fsr_q = reskate.graphics.read_tier_setting("Frame Synthesis Quality FSR"),
+        xess_q = reskate.graphics.read_tier_setting("Frame Synthesis Quality XeSS"),
+        sharpness = reskate.storage.get("upscale_sharpness") or 50.0
+    }
+    reskate.storage.set(key, saved_cfg)
+    log_verbose(string.format("[Auto-Optimizer] Saved optimized graphics profile (%s) to storage.", key))
+end
+
+local function apply_saved_optimized_config(player_count)
+    local key = profile_storage_key(player_count)
+    local saved = reskate.storage.get(key)
     if type(saved) == "table" then
-        if saved.res_scale_enable then reskate.splitscreen.apply_tier_setting("Resolution Scale Enable", saved.res_scale_enable) end
-        if saved.resolution then reskate.splitscreen.apply_tier_setting("Resolution", saved.resolution) end
-        if saved.shadows then reskate.splitscreen.apply_tier_setting("Shadows", saved.shadows) end
-        if saved.ambient_occlusion then reskate.splitscreen.apply_tier_setting("Ambient Occlusion", saved.ambient_occlusion) end
-        if saved.lighting then reskate.splitscreen.apply_tier_setting("Lighting", saved.lighting) end
-        if saved.effects_quality then reskate.splitscreen.apply_tier_setting("Effects Quality", saved.effects_quality) end
-        if saved.mesh_quality then reskate.splitscreen.apply_tier_setting("Mesh Quality", saved.mesh_quality) end
-        if saved.post_process then reskate.splitscreen.apply_tier_setting("Post Process", saved.post_process) end
-        if saved.dof then reskate.splitscreen.apply_tier_setting("Depth of Field", saved.dof) end
-        if saved.motion_blur then reskate.splitscreen.apply_tier_setting("Motion Blur", saved.motion_blur) end
-        if saved.gibs then reskate.splitscreen.apply_tier_setting("GIBS", saved.gibs) end
-        if saved.gi_grid then reskate.splitscreen.apply_tier_setting("GI Grid", saved.gi_grid) end
-        if saved.texture_filtering then reskate.splitscreen.apply_tier_setting("Texture Filtering", saved.texture_filtering) end
-        if saved.texture_quality then reskate.splitscreen.apply_tier_setting("Texture Quality", saved.texture_quality) end
-        if saved.dlss_q then reskate.splitscreen.apply_tier_setting("Frame Synthesis Quality DLSS", saved.dlss_q) end
-        if saved.fsr_q then reskate.splitscreen.apply_tier_setting("Frame Synthesis Quality FSR", saved.fsr_q) end
-        if saved.xess_q then reskate.splitscreen.apply_tier_setting("Frame Synthesis Quality XeSS", saved.xess_q) end
-        if saved.sharpness then
-            reskate.storage.set("upscale_sharpness", saved.sharpness)
-            reskate.splitscreen.apply_tier_setting("Frame Synthesis Sharpness", string.format("%.2f", saved.sharpness / 100.0))
+        local changed = false
+        local function apply_if_diff(setting_name, target_val)
+            if target_val == nil then return end
+            if reskate.graphics.read_tier_setting(setting_name) ~= target_val then
+                reskate.graphics.apply_tier_setting(setting_name, target_val)
+                changed = true
+            end
         end
-        ensure_custom_preset()
-        log_verbose("[Auto-Optimizer] Restored previously saved optimized graphics profile.")
+        apply_if_diff("Resolution Scale Enable", saved.res_scale_enable)
+        apply_if_diff("Resolution", saved.resolution)
+        apply_if_diff("Shadows", saved.shadows)
+        apply_if_diff("Ambient Occlusion", saved.ambient_occlusion)
+        apply_if_diff("Lighting", saved.lighting)
+        apply_if_diff("Effects Quality", saved.effects_quality)
+        apply_if_diff("Mesh Quality", saved.mesh_quality)
+        apply_if_diff("Post Process", saved.post_process)
+        apply_if_diff("Depth of Field", saved.dof)
+        apply_if_diff("Motion Blur", saved.motion_blur)
+        apply_if_diff("GIBS", saved.gibs)
+        apply_if_diff("GI Grid", saved.gi_grid)
+        apply_if_diff("Texture Filtering", saved.texture_filtering)
+        apply_if_diff("Texture Quality", saved.texture_quality)
+        apply_if_diff("Frame Synthesis Quality DLSS", saved.dlss_q)
+        apply_if_diff("Frame Synthesis Quality FSR", saved.fsr_q)
+        apply_if_diff("Frame Synthesis Quality XeSS", saved.xess_q)
+        if saved.sharpness then
+            if reskate.storage.get("upscale_sharpness") ~= saved.sharpness then
+                reskate.storage.set("upscale_sharpness", saved.sharpness)
+            end
+            local sharp_str = string.format("%.2f", saved.sharpness / 100.0)
+            local cur_num = tonumber(reskate.graphics.read_tier_setting("Frame Synthesis Sharpness"))
+            local tgt_num = tonumber(sharp_str)
+            if not cur_num or not tgt_num or math.abs(cur_num - tgt_num) > 0.015 then
+                reskate.graphics.apply_tier_setting("Frame Synthesis Sharpness", sharp_str)
+                changed = true
+            end
+        end
+        if changed then
+            ensure_custom_preset()
+            if reskate.graphics.request_tier_rebuild then
+                reskate.graphics.request_tier_rebuild()
+            end
+            log_verbose(string.format("[Auto-Optimizer] Restored saved graphics profile (%s).", key))
+        else
+            log_verbose(string.format("[Auto-Optimizer] Saved graphics profile (%s) already active; skipped redundant tier rebuild.", key))
+        end
         return true
     end
     return false
 end
 
+local function try_step_down_graphics()
+    -- 1. If an upscaler is active, adjust its quality first (never changes the Upscaling method)
+    local cur_upscaler = reskate.graphics.read_tier_setting("Frame Synthesis Mode")
+    if cur_upscaler == "frame_synthesis_mode_dlss" then
+        local dlss_order = {"frame_synthesis_quality_dlss_dlaa", "frame_synthesis_quality_dlss_quality", "frame_synthesis_quality_dlss_balanced", "frame_synthesis_quality_dlss_performance", "frame_synthesis_quality_dlss_ultra_performance"}
+        local cur_dlss = reskate.graphics.read_tier_setting("Frame Synthesis Quality DLSS")
+        local cur_idx = 2
+        for idx, key in ipairs(dlss_order) do if key == cur_dlss then cur_idx = idx; break end end
+        if cur_idx < #dlss_order then
+            local next_q = dlss_order[cur_idx + 1]
+            reskate.graphics.apply_tier_setting("Frame Synthesis Quality DLSS", next_q)
+            ensure_custom_preset()
+            send_ipc({type = "graphics", tier_key = "Frame Synthesis Quality DLSS", tier_val = next_q, preset = "Custom"})
+            return true, "Reduced DLSS Quality to " .. next_q
+        end
+    elseif cur_upscaler == "frame_synthesis_mode_fsr" then
+        local fsr_order = {"frame_synthesis_quality_fsr3_native", "frame_synthesis_quality_fsr3_ultra_quality", "frame_synthesis_quality_fsr3_quality", "frame_synthesis_quality_fsr3_balanced", "frame_synthesis_quality_fsr3_performance"}
+        local cur_fsr = reskate.graphics.read_tier_setting("Frame Synthesis Quality FSR")
+        local cur_idx = 3
+        for idx, key in ipairs(fsr_order) do if key == cur_fsr then cur_idx = idx; break end end
+        if cur_idx < #fsr_order then
+            local next_q = fsr_order[cur_idx + 1]
+            reskate.graphics.apply_tier_setting("Frame Synthesis Quality FSR", next_q)
+            ensure_custom_preset()
+            send_ipc({type = "graphics", tier_key = "Frame Synthesis Quality FSR", tier_val = next_q, preset = "Custom"})
+            return true, "Reduced FSR Quality to " .. next_q
+        end
+    elseif cur_upscaler == "frame_synthesis_mode_xe_ss" then
+        local xess_order = {"frame_synthesis_quality_xe_ss_native", "frame_synthesis_quality_xe_ss_ultra_quality_plus", "frame_synthesis_quality_xe_ss_ultra_quality", "frame_synthesis_quality_xe_ss_quality", "frame_synthesis_quality_xe_ss_balanced", "frame_synthesis_quality_xe_ss_performance", "frame_synthesis_quality_xe_ss_ultra_performance"}
+        local cur_xess = reskate.graphics.read_tier_setting("Frame Synthesis Quality XeSS")
+        local cur_idx = 4
+        for idx, key in ipairs(xess_order) do if key == cur_xess then cur_idx = idx; break end end
+        if cur_idx < #xess_order then
+            local next_q = xess_order[cur_idx + 1]
+            reskate.graphics.apply_tier_setting("Frame Synthesis Quality XeSS", next_q)
+            ensure_custom_preset()
+            send_ipc({type = "graphics", tier_key = "Frame Synthesis Quality XeSS", tier_val = next_q, preset = "Custom"})
+            return true, "Reduced XeSS Quality to " .. next_q
+        end
+    end
+
+    -- 2. Dynamic resolution scaling engages (scales down toward minimum threshold)
+    local dyn_res_on = reskate.graphics.read_tier_setting("Resolution Scale Enable") == "resolution_scaling_on"
+    if not dyn_res_on then
+        reskate.graphics.apply_tier_setting("Resolution Scale Enable", "resolution_scaling_on")
+        reskate.graphics.apply_tier_setting("Resolution", "resolution_scale_0_9_to_1")
+        ensure_custom_preset()
+        send_ipc({type = "graphics", tier_key = "Resolution Scale Enable", tier_val = "resolution_scaling_on", preset = "Custom"})
+        send_ipc({type = "graphics", tier_key = "Resolution", tier_val = "resolution_scale_0_9_to_1", preset = "Custom"})
+        return true, "Engaged Dynamic Resolution Scaling (90%)"
+    end
+
+    local cur_scale = reskate.graphics.read_tier_setting("Resolution")
+    local scale_order = {"resolution_scale_1", "resolution_scale_0_9_to_1", "resolution_scale_0_8_to_1", "resolution_scale_0_7_to_1", "resolution_scale_0_6_to_1", "resolution_scale_0_5_to_1"}
+    local cur_s_idx = 1
+    for i, k in ipairs(scale_order) do
+        if cur_scale == k then cur_s_idx = i; break end
+    end
+    if cur_s_idx < #scale_order then
+        local next_s = scale_order[cur_s_idx + 1]
+        reskate.graphics.apply_tier_setting("Resolution", next_s)
+        ensure_custom_preset()
+        send_ipc({type = "graphics", tier_key = "Resolution", tier_val = next_s, preset = "Custom"})
+        return true, "Lowered Dynamic Resolution floor to " .. next_s
+    end
+
+    -- 3. Shadows and Ambient Occlusion step down (independently; AO stops at SSAO to match engine constraint)
+    local sh_lvl = get_tier_level("Shadows", "shadows")
+    if sh_lvl > 1 then
+        set_tier_level("Shadows", "shadows", sh_lvl - 1)
+        ensure_custom_preset()
+        return true, "Reduced Shadows"
+    end
+
+    local cur_ao = reskate.graphics.read_tier_setting("Ambient Occlusion")
+    if cur_ao == "ambient_occlusion_gtao_full" then
+        reskate.graphics.apply_tier_setting("Ambient Occlusion", "ambient_occlusion_gtao_half")
+        send_ipc({type = "graphics", tier_key = "Ambient Occlusion", tier_val = "ambient_occlusion_gtao_half", preset = "Custom"})
+        ensure_custom_preset()
+        return true, "Reduced Ambient Occlusion to GTAO Half"
+    elseif cur_ao == "ambient_occlusion_gtao_half" then
+        reskate.graphics.apply_tier_setting("Ambient Occlusion", "ambient_occlusion_ssao")
+        send_ipc({type = "graphics", tier_key = "Ambient Occlusion", tier_val = "ambient_occlusion_ssao", preset = "Custom"})
+        ensure_custom_preset()
+        return true, "Reduced Ambient Occlusion to SSAO"
+    end
+
+    -- 4. Volumetric lighting and effects quality step down
+    local lt_lvl = get_tier_level("Lighting", "lighting")
+    local fx_lvl = get_tier_level("Effects Quality", "effects_quality")
+    if lt_lvl > 1 or fx_lvl > 1 then
+        if lt_lvl > 1 then set_tier_level("Lighting", "lighting", lt_lvl - 1) end
+        if fx_lvl > 1 then set_tier_level("Effects Quality", "effects_quality", fx_lvl - 1) end
+        ensure_custom_preset()
+        return true, "Reduced Lighting and Effects Quality"
+    end
+
+    -- 5. Mesh LOD distances adjust
+    local mesh_lvl = get_tier_level("Mesh Quality", "mesh_quality")
+    if mesh_lvl > 1 then
+        set_tier_level("Mesh Quality", "mesh_quality", mesh_lvl - 1)
+        ensure_custom_preset()
+        return true, "Reduced Mesh Quality"
+    end
+
+    -- 6. Post-processing steps down
+    local pp_lvl = get_tier_level("Post Process", "post_process")
+    if pp_lvl > 1 then
+        set_tier_level("Post Process", "post_process", pp_lvl - 1)
+        ensure_custom_preset()
+        return true, "Reduced Post-Processing"
+    end
+
+    -- 7. Depth of Field and Motion Blur step down
+    local cur_dof = reskate.graphics.read_tier_setting("Depth of Field")
+    if cur_dof ~= "depth_of_field_off" then
+        reskate.graphics.apply_tier_setting("Depth of Field", "depth_of_field_off")
+        ensure_custom_preset()
+        send_ipc({type = "graphics", tier_key = "Depth of Field", tier_val = "depth_of_field_off", preset = "Custom"})
+        return true, "Disabled Depth of Field"
+    end
+
+    local cur_mb = reskate.graphics.read_tier_setting("Motion Blur")
+    if cur_mb ~= "motion_blur_off" then
+        reskate.graphics.apply_tier_setting("Motion Blur", "motion_blur_off")
+        ensure_custom_preset()
+        send_ipc({type = "graphics", tier_key = "Motion Blur", tier_val = "motion_blur_off", preset = "Custom"})
+        return true, "Disabled Motion Blur"
+    end
+
+    -- 8. GI Grid and GIBS (Ray Traced Indirect Lighting) step down
+    local cur_gibs = reskate.graphics.read_tier_setting("GIBS")
+    if cur_gibs == "gibs_on" then
+        reskate.graphics.apply_tier_setting("GIBS", "gibs_off")
+        ensure_custom_preset()
+        send_ipc({type = "graphics", tier_key = "GIBS", tier_val = "gibs_off", preset = "Custom"})
+        return true, "Disabled Ray-Traced GIBS"
+    end
+
+    local gi_lvl = get_tier_level("GI Grid", "gi_grid")
+    if gi_lvl > 1 then
+        set_tier_level("GI Grid", "gi_grid", gi_lvl - 1)
+        ensure_custom_preset()
+        return true, "Reduced GI Grid Detail"
+    end
+
+    -- 9. Texture Filtering steps down
+    local tf_lvl = get_tier_level("Texture Filtering", "texture_filtering")
+    if tf_lvl > 1 then
+        set_tier_level("Texture Filtering", "texture_filtering", tf_lvl - 1)
+        ensure_custom_preset()
+        return true, "Reduced Texture Filtering"
+    end
+
+    -- 10. Texture Quality steps down
+    local tq_lvl = get_tier_level("Texture Quality", "texture_quality")
+    if tq_lvl > 1 then
+        set_tier_level("Texture Quality", "texture_quality", tq_lvl - 1)
+        ensure_custom_preset()
+        return true, "Reduced Texture Quality"
+    end
+
+    return false, nil
+end
+
+local function is_at_graphics_floor()
+    local cur_upscaler = reskate.graphics.read_tier_setting("Frame Synthesis Mode")
+    if cur_upscaler == "frame_synthesis_mode_dlss" then
+        if reskate.graphics.read_tier_setting("Frame Synthesis Quality DLSS") ~= "frame_synthesis_quality_dlss_ultra_performance" then
+            return false
+        end
+    elseif cur_upscaler == "frame_synthesis_mode_fsr" then
+        if reskate.graphics.read_tier_setting("Frame Synthesis Quality FSR") ~= "frame_synthesis_quality_fsr3_performance" then
+            return false
+        end
+    elseif cur_upscaler == "frame_synthesis_mode_xe_ss" then
+        if reskate.graphics.read_tier_setting("Frame Synthesis Quality XeSS") ~= "frame_synthesis_quality_xe_ss_ultra_performance" then
+            return false
+        end
+    end
+
+    if reskate.graphics.read_tier_setting("Resolution Scale Enable") ~= "resolution_scaling_on" then
+        return false
+    end
+    if reskate.graphics.read_tier_setting("Resolution") ~= "resolution_scale_0_5_to_1" then
+        return false
+    end
+    if get_tier_level("Shadows", "shadows") > 1 then return false end
+    local cur_ao = reskate.graphics.read_tier_setting("Ambient Occlusion")
+    if cur_ao == "ambient_occlusion_gtao_full" or cur_ao == "ambient_occlusion_gtao_half" then
+        return false
+    end
+    if get_tier_level("Lighting", "lighting") > 1 then return false end
+    if get_tier_level("Effects Quality", "effects_quality") > 1 then return false end
+    if get_tier_level("Mesh Quality", "mesh_quality") > 1 then return false end
+    if get_tier_level("Post Process", "post_process") > 1 then return false end
+    if reskate.graphics.read_tier_setting("Depth of Field") ~= "depth_of_field_off" then return false end
+    if reskate.graphics.read_tier_setting("Motion Blur") ~= "motion_blur_off" then return false end
+    if reskate.graphics.read_tier_setting("GIBS") == "gibs_on" then return false end
+    if get_tier_level("GI Grid", "gi_grid") > 1 then return false end
+    if get_tier_level("Texture Filtering", "texture_filtering") > 1 then return false end
+    if get_tier_level("Texture Quality", "texture_quality") > 1 then return false end
+    return true
+end
+
+local function try_step_up_graphics()
+    -- 1. If an upscaler is active, step up upscaler quality first
+    local cur_upscaler = reskate.graphics.read_tier_setting("Frame Synthesis Mode")
+    if cur_upscaler == "frame_synthesis_mode_dlss" then
+        local dlss_order = {"frame_synthesis_quality_dlss_dlaa", "frame_synthesis_quality_dlss_quality", "frame_synthesis_quality_dlss_balanced", "frame_synthesis_quality_dlss_performance", "frame_synthesis_quality_dlss_ultra_performance"}
+        local cur_dlss = reskate.graphics.read_tier_setting("Frame Synthesis Quality DLSS")
+        local cur_idx = 2
+        for idx, key in ipairs(dlss_order) do if key == cur_dlss then cur_idx = idx; break end end
+        if cur_idx > 1 then
+            local next_q = dlss_order[cur_idx - 1]
+            reskate.graphics.apply_tier_setting("Frame Synthesis Quality DLSS", next_q)
+            ensure_custom_preset()
+            send_ipc({type = "graphics", tier_key = "Frame Synthesis Quality DLSS", tier_val = next_q, preset = "Custom"})
+            return true, "Increased DLSS Quality to " .. next_q
+        end
+    elseif cur_upscaler == "frame_synthesis_mode_fsr" then
+        local fsr_order = {"frame_synthesis_quality_fsr3_native", "frame_synthesis_quality_fsr3_ultra_quality", "frame_synthesis_quality_fsr3_quality", "frame_synthesis_quality_fsr3_balanced", "frame_synthesis_quality_fsr3_performance"}
+        local cur_fsr = reskate.graphics.read_tier_setting("Frame Synthesis Quality FSR")
+        local cur_idx = 3
+        for idx, key in ipairs(fsr_order) do if key == cur_fsr then cur_idx = idx; break end end
+        if cur_idx > 1 then
+            local next_q = fsr_order[cur_idx - 1]
+            reskate.graphics.apply_tier_setting("Frame Synthesis Quality FSR", next_q)
+            ensure_custom_preset()
+            send_ipc({type = "graphics", tier_key = "Frame Synthesis Quality FSR", tier_val = next_q, preset = "Custom"})
+            return true, "Increased FSR Quality to " .. next_q
+        end
+    elseif cur_upscaler == "frame_synthesis_mode_xe_ss" then
+        local xess_order = {"frame_synthesis_quality_xe_ss_native", "frame_synthesis_quality_xe_ss_ultra_quality_plus", "frame_synthesis_quality_xe_ss_ultra_quality", "frame_synthesis_quality_xe_ss_quality", "frame_synthesis_quality_xe_ss_balanced", "frame_synthesis_quality_xe_ss_performance", "frame_synthesis_quality_xe_ss_ultra_performance"}
+        local cur_xess = reskate.graphics.read_tier_setting("Frame Synthesis Quality XeSS")
+        local cur_idx = 4
+        for idx, key in ipairs(xess_order) do if key == cur_xess then cur_idx = idx; break end end
+        if cur_idx > 1 then
+            local next_q = xess_order[cur_idx - 1]
+            reskate.graphics.apply_tier_setting("Frame Synthesis Quality XeSS", next_q)
+            ensure_custom_preset()
+            send_ipc({type = "graphics", tier_key = "Frame Synthesis Quality XeSS", tier_val = next_q, preset = "Custom"})
+            return true, "Increased XeSS Quality to " .. next_q
+        end
+    end
+
+    -- 2. Dynamic resolution floor scales up or turns off before detail settings
+    local cur_scale = reskate.graphics.read_tier_setting("Resolution")
+    local scale_order = {"resolution_scale_1", "resolution_scale_0_9_to_1", "resolution_scale_0_8_to_1", "resolution_scale_0_7_to_1", "resolution_scale_0_6_to_1", "resolution_scale_0_5_to_1"}
+    local cur_s_idx = 1
+    for i, k in ipairs(scale_order) do
+        if cur_scale == k then cur_s_idx = i; break end
+    end
+    if cur_s_idx > 1 then
+        local next_s = scale_order[cur_s_idx - 1]
+        reskate.graphics.apply_tier_setting("Resolution", next_s)
+        ensure_custom_preset()
+        send_ipc({type = "graphics", tier_key = "Resolution", tier_val = next_s, preset = "Custom"})
+        return true, "Raised Dynamic Resolution floor to " .. next_s
+    else
+        local dyn_res_on = reskate.graphics.read_tier_setting("Resolution Scale Enable") == "resolution_scaling_on"
+        if dyn_res_on then
+            reskate.graphics.apply_tier_setting("Resolution Scale Enable", "resolution_scaling_off")
+            ensure_custom_preset()
+            send_ipc({type = "graphics", tier_key = "Resolution Scale Enable", tier_val = "resolution_scaling_off", preset = "Custom"})
+            return true, "Disabled Dynamic Resolution Scaling (native resolution attained)"
+        end
+    end
+
+    -- 3. Texture Quality & Texture Filtering step up
+    local tq_lvl = get_tier_level("Texture Quality", "texture_quality")
+    if tq_lvl < 4 then
+        set_tier_level("Texture Quality", "texture_quality", tq_lvl + 1)
+        ensure_custom_preset()
+        return true, "Increased Texture Quality"
+    end
+
+    local tf_lvl = get_tier_level("Texture Filtering", "texture_filtering")
+    if tf_lvl < 4 then
+        set_tier_level("Texture Filtering", "texture_filtering", tf_lvl + 1)
+        ensure_custom_preset()
+        return true, "Increased Texture Filtering"
+    end
+
+    -- 4. Depth of Field steps up
+    local cur_dof = reskate.graphics.read_tier_setting("Depth of Field")
+    if cur_dof == "depth_of_field_off" then
+        reskate.graphics.apply_tier_setting("Depth of Field", "depth_of_field_low")
+        ensure_custom_preset()
+        send_ipc({type = "graphics", tier_key = "Depth of Field", tier_val = "depth_of_field_low", preset = "Custom"})
+        return true, "Restored Depth of Field"
+    end
+
+    -- 5. Post-processing steps up
+    local pp_lvl = get_tier_level("Post Process", "post_process")
+    if pp_lvl < 4 then
+        set_tier_level("Post Process", "post_process", pp_lvl + 1)
+        ensure_custom_preset()
+        return true, "Increased Post-Processing"
+    end
+
+    -- 6. Mesh quality steps up
+    local mesh_lvl = get_tier_level("Mesh Quality", "mesh_quality")
+    if mesh_lvl < 4 then
+        set_tier_level("Mesh Quality", "mesh_quality", mesh_lvl + 1)
+        ensure_custom_preset()
+        return true, "Increased Mesh Quality"
+    end
+
+    -- 7. Volumetric lighting and effects quality step up
+    local lt_lvl = get_tier_level("Lighting", "lighting")
+    local fx_lvl = get_tier_level("Effects Quality", "effects_quality")
+    if lt_lvl < 4 or fx_lvl < 4 then
+        if lt_lvl < 4 then set_tier_level("Lighting", "lighting", lt_lvl + 1) end
+        if fx_lvl < 4 then set_tier_level("Effects Quality", "effects_quality", fx_lvl + 1) end
+        ensure_custom_preset()
+        return true, "Increased Lighting and Effects Quality"
+    end
+
+    -- 8. Shadows and Ambient Occlusion step up
+    local sh_lvl = get_tier_level("Shadows", "shadows")
+    if sh_lvl < 4 then
+        set_tier_level("Shadows", "shadows", sh_lvl + 1)
+        local cur_ao = reskate.graphics.read_tier_setting("Ambient Occlusion")
+        if cur_ao == "ambient_occlusion_off" then
+            reskate.graphics.apply_tier_setting("Ambient Occlusion", "ambient_occlusion_ssao")
+            send_ipc({type = "graphics", tier_key = "Ambient Occlusion", tier_val = "ambient_occlusion_ssao", preset = "Custom"})
+        elseif cur_ao == "ambient_occlusion_ssao" then
+            reskate.graphics.apply_tier_setting("Ambient Occlusion", "ambient_occlusion_gtao_half")
+            send_ipc({type = "graphics", tier_key = "Ambient Occlusion", tier_val = "ambient_occlusion_gtao_half", preset = "Custom"})
+        elseif cur_ao == "ambient_occlusion_gtao_half" then
+            reskate.graphics.apply_tier_setting("Ambient Occlusion", "ambient_occlusion_gtao_full")
+            send_ipc({type = "graphics", tier_key = "Ambient Occlusion", tier_val = "ambient_occlusion_gtao_full", preset = "Custom"})
+        end
+        ensure_custom_preset()
+        return true, "Increased Shadows and Ambient Occlusion"
+    end
+
+    -- 9. GI Grid steps up
+    local gi_lvl = get_tier_level("GI Grid", "gi_grid")
+    if gi_lvl < 4 then
+        set_tier_level("GI Grid", "gi_grid", gi_lvl + 1)
+        ensure_custom_preset()
+        return true, "Increased GI Grid Detail"
+    end
+
+    return false, nil
+end
+
 local function update_auto_optimizer(now_clock)
     if is_guest then return end
 
-    local is_spawned = reskate.splitscreen.is_p2_spawned and reskate.splitscreen.is_p2_spawned()
+    local is_spawned = is_splitscreen_host_active()
     if not is_spawned then
+        opt_phase = "idle"
+        opt_phase_start = 0.0
+        opt_hud_visible = false
         sustained_headroom_sec = 0.0
         sustained_in_budget_sec = 0.0
+        sustained_lag_sec = 0.0
+        sustained_floor_sec = 0.0
+        sustained_floor_met_sec = 0.0
+        step_down_cooldown_until = 0.0
         last_p2_spawned = false
-        opt_window_start = 0.0
         opt_saved_this_session = false
-        opt_window_expired_handled = false
+        opt_floor_reached = false
+        opt_floor_notified = false
+        opt_floor_live_fps = 0
         last_active_player_count = 1
+        guest_perfs = {}
         return
     end
 
-    local cur_active_count = reskate.splitscreen.active_player_count and reskate.splitscreen.active_player_count() or (is_spawned and 2 or 1)
-    if cur_active_count ~= last_active_player_count then
-        last_active_player_count = cur_active_count
-        trigger_optimization_window()
-    end
-
-    if not last_p2_spawned then
+    local cur_active_count = reskate.process.active_player_count and reskate.process.active_player_count() or 2
+    local count_changed = (cur_active_count ~= last_active_player_count)
+    if not last_p2_spawned or count_changed then
         last_p2_spawned = true
-        session_start_time = now_clock
-        trigger_optimization_window()
-        if reskate.splitscreen.is_optimize_graphics and reskate.splitscreen.is_optimize_graphics() then
-            apply_saved_optimized_config()
+        last_active_player_count = cur_active_count
+        if count_changed or session_start_time == 0.0 then
+            session_start_time = now_clock
+        end
+        if count_changed and cur_active_count >= 2 and cur_active_count <= 4 then
+            cfg_player_count = cur_active_count
+            local cfg = load_monitor_config(cur_active_count)
+            apply_monitor_config(cur_active_count, cfg)
+        end
+        if reskate.graphics.is_optimize_graphics and reskate.graphics.is_optimize_graphics() then
+            apply_saved_optimized_config(cur_active_count)
+            trigger_optimization_window(false)
         end
         return
     end
 
-    if not (reskate.splitscreen.is_optimize_graphics and reskate.splitscreen.is_optimize_graphics()) then
+    if not (reskate.graphics.is_optimize_graphics and reskate.graphics.is_optimize_graphics()) then
+        opt_phase = "idle"
+        opt_hud_visible = false
         sustained_headroom_sec = 0.0
         sustained_in_budget_sec = 0.0
+        sustained_lag_sec = 0.0
+        sustained_floor_sec = 0.0
+        sustained_floor_met_sec = 0.0
+        opt_floor_reached = false
+        opt_floor_notified = false
+        opt_floor_live_fps = 0
         return
     end
 
-    if opt_window_start == 0.0 then
-        trigger_optimization_window()
+    if opt_phase == "idle" then
+        trigger_optimization_window(false)
+        return
     end
 
-    local elapsed = now_clock - opt_window_start
-    -- Smart FPS Auto-Hide & 15-second dial-in window expiration (Decision 81, Slice 6.6)
-    if elapsed >= OPT_WINDOW_DURATION then
-        if not opt_window_expired_handled then
-            opt_window_expired_handled = true
-            local user_wants_fps = reskate.storage.get("show_fps") == true
-            if not user_wants_fps and reskate.splitscreen.is_show_fps and reskate.splitscreen.is_show_fps() then
-                reskate.splitscreen.set_show_fps(false)
-                send_ipc({type = "graphics", show_fps = false})
-                log_verbose("[Auto-Optimizer] 15-second dial-in window expired. Smart auto-hid FPS counter (user setting: OFF).")
-            else
-                log_verbose("[Auto-Optimizer] 15-second dial-in window expired. Preserved FPS counter (user setting: ON).")
-            end
+    prune_stale_guest_perfs()
+
+    -- Hold off on ALL graphics optimization phases while any player is still switching maps.
+    -- Prevents dialing / TierManager rebuilds from firing mid-load (which can blank P1's screen
+    -- during fade-in and skew frame-time readings before P2-P4 finish loading).
+    local ms = reskate.process.get_map_switch_status and reskate.process.get_map_switch_status() or nil
+    if ms and ms.active then
+        if opt_phase ~= "waiting_for_peers" then
+            opt_phase = "waiting_for_peers"
+            opt_hud_visible = true
+            broadcast_opt_state(true, "waiting_for_peers")
+            log_verbose("[Auto-Optimizer] Map switch in progress; holding graphics optimization until all players load.")
+        end
+        opt_phase_start = now_clock
+        return
+    end
+
+    if opt_phase == "waiting_for_peers" then
+        if (now_clock - last_eval_time) < 0.5 then return end
+        last_eval_time = now_clock
+        if all_spawned_guests_ready(now_clock) or (now_clock - opt_phase_start) >= OPT_WAIT_TIMEOUT_SEC then
+            opt_phase = "stabilizing"
+            opt_phase_start = now_clock
+            opt_stabilize_duration = get_stabilize_sec(cur_active_count, false)
+            opt_hud_visible = true
+            broadcast_opt_state(true, "stabilizing")
+            log_verbose(string.format("[Auto-Optimizer] Peers loaded (or wait timeout); stabilizing %.0fs before dial-in.", opt_stabilize_duration))
         end
         return
     end
 
-    -- Grace period: allow 2.5 seconds after P2 spawn or map load to stabilize frame measurements
-    if elapsed < 2.5 then
-        return
+    if opt_phase == "stabilizing" then
+        if (now_clock - opt_phase_start) < opt_stabilize_duration then
+            return
+        end
+        opt_phase = "dialing"
+        opt_phase_start = now_clock
+        sustained_headroom_sec = 0.0
+        sustained_in_budget_sec = 0.0
+        sustained_lag_sec = 0.0
+        sustained_floor_sec = 0.0
+        sustained_floor_met_sec = 0.0
+        broadcast_opt_state(true, "dialing")
+        log_verbose("[Auto-Optimizer] Stabilization complete; dialing graphics for " .. tostring(cur_active_count) .. "P.")
     end
 
     if (now_clock - last_eval_time) < 1.0 then return end
     last_eval_time = now_clock
 
-    local target_fps_str = reskate.splitscreen.get_target_framerate and reskate.splitscreen.get_target_framerate() or "60 FPS"
-    local target_fps = 60.0
-    if target_fps_str:find("30") then target_fps = 30.0
-    else target_fps = 60.0 end
-
+    local target_fps_str = reskate.graphics.get_target_framerate and reskate.graphics.get_target_framerate() or "60 FPS"
+    local target_fps = parse_target_fps_number(target_fps_str)
     local budget_ms = 1000.0 / target_fps
-    local step_down_thresh = budget_ms / 0.95
-    local headroom_thresh = budget_ms * 0.85
 
-    local host_avg, host_low = compute_rolling_perf()
+    local host_avg, host_low = get_local_present_perf()
+    local host_wavg, host_wlow = get_local_work_perf(host_avg, host_low)
     local effective_avg = host_avg
     local effective_low = host_low
+    local effective_work_avg = host_wavg
+    local effective_work_low = host_wlow
 
-    if reskate.splitscreen.is_p2_spawned() and (now_clock - guest_perf.last_seen) < 3.0 then
-        effective_avg = math.max(host_avg, guest_perf.avg_ft)
-        effective_low = math.max(host_low, guest_perf.low_ft)
+    for slot = 1, 3 do
+        local gp = guest_perfs[slot]
+        if gp and (now_clock - gp.last_seen) < 3.5 then
+            effective_avg = math.max(effective_avg, gp.avg_ft)
+            effective_low = math.max(effective_low, gp.low_ft)
+            effective_work_avg = math.max(effective_work_avg, gp.work_avg)
+            effective_work_low = math.max(effective_work_low, gp.work_low)
+        end
     end
 
-    local is_over_budget = (effective_avg > step_down_thresh) or (effective_low > (budget_ms * 1.30))
+    local is_over_budget = (effective_avg > (budget_ms / 0.95)) or (effective_low > (budget_ms * 1.45))
+    local work_over_budget = (effective_work_avg > (budget_ms / 0.95))
+    local has_headroom = (effective_work_avg < (budget_ms * 0.78)) and
+                         (effective_avg <= (budget_ms * 1.02)) and
+                         (effective_low <= (budget_ms * 1.25))
 
-    if is_over_budget then
+    local function enter_floor_limited()
+        save_optimized_graphics_config(cur_active_count)
+        opt_saved_this_session = true
+        opt_floor_reached = true
+        opt_floor_live_fps = math.floor(1000.0 / math.max(1.0, effective_avg) + 0.5)
+        opt_phase = "floor_limited"
+        opt_hud_visible = false
+        sustained_lag_sec = 0.0
         sustained_headroom_sec = 0.0
         sustained_in_budget_sec = 0.0
-        opt_saved_this_session = false
-        if (now_clock - last_step_time) < 2.0 then return end
+        sustained_floor_sec = 0.0
+        sustained_floor_met_sec = 0.0
+        broadcast_opt_state(false, "floor_limited")
+        local user_wants_fps = reskate.storage.get("show_fps") == true
+        if not user_wants_fps and reskate.graphics.is_show_fps and reskate.graphics.is_show_fps() then
+            reskate.graphics.set_show_fps(false)
+            send_ipc({type = "graphics", show_fps = false})
+        end
+        if not opt_floor_notified then
+            opt_floor_notified = true
+            reskate.ui.toast(
+                string.format("Cannot reach %d FPS with %d players at minimum graphics (~%d FPS). Try lowering Target Minimum Frame Rate in Splitscreen > Graphics.",
+                    target_fps, cur_active_count, opt_floor_live_fps),
+                "warn")
+        end
+        reskate.log(string.format("[Auto-Optimizer] Minimum graphics floor reached for %dP (~%d FPS < %d FPS target). Entered floor_limited watch.",
+            cur_active_count, opt_floor_live_fps, target_fps))
+    end
 
-        -- 1. If an upscaler is active, adjust its quality first (never changes the Upscaling method)
-        local cur_upscaler = reskate.splitscreen.read_tier_setting("Frame Synthesis Mode")
-        if cur_upscaler == "frame_synthesis_mode_dlss" then
-            local dlss_order = {"frame_synthesis_quality_dlss_dlaa", "frame_synthesis_quality_dlss_quality", "frame_synthesis_quality_dlss_balanced", "frame_synthesis_quality_dlss_performance", "frame_synthesis_quality_dlss_ultra_performance"}
-            local cur_dlss = reskate.splitscreen.read_tier_setting("Frame Synthesis Quality DLSS")
-            local cur_idx = 2
-            for idx, key in ipairs(dlss_order) do if key == cur_dlss then cur_idx = idx; break end end
-            if cur_idx < #dlss_order then
-                local next_q = dlss_order[cur_idx + 1]
-                reskate.splitscreen.apply_tier_setting("Frame Synthesis Quality DLSS", next_q)
-                ensure_custom_preset()
-                send_ipc({type = "graphics", tier_key = "Frame Synthesis Quality DLSS", tier_val = next_q, preset = "Custom"})
-                last_step_time = now_clock
-                log_verbose("[Auto-Optimizer] Step Down: Reduced DLSS Quality to " .. next_q)
-                return
+    if opt_phase == "floor_limited" then
+        if has_headroom then
+            sustained_floor_met_sec = 0.0
+            sustained_headroom_sec = sustained_headroom_sec + 1.0
+            if sustained_headroom_sec >= OPT_FLOOR_RECOVER_SEC then
+                opt_floor_reached = false
+                opt_floor_notified = false
+                opt_floor_live_fps = 0
+                sustained_headroom_sec = 0.0
+                sustained_floor_sec = 0.0
+                opt_phase = "dialing"
+                opt_phase_start = now_clock
+                opt_hud_visible = true
+                broadcast_opt_state(true, "dialing")
+                log_verbose("[Auto-Optimizer] Sustained headroom returned from floor_limited; resuming dialing.")
             end
-        elseif cur_upscaler == "frame_synthesis_mode_fsr" then
-            local fsr_order = {"frame_synthesis_quality_fsr3_native", "frame_synthesis_quality_fsr3_ultra_quality", "frame_synthesis_quality_fsr3_quality", "frame_synthesis_quality_fsr3_balanced", "frame_synthesis_quality_fsr3_performance"}
-            local cur_fsr = reskate.splitscreen.read_tier_setting("Frame Synthesis Quality FSR")
-            local cur_idx = 3
-            for idx, key in ipairs(fsr_order) do if key == cur_fsr then cur_idx = idx; break end end
-            if cur_idx < #fsr_order then
-                local next_q = fsr_order[cur_idx + 1]
-                reskate.splitscreen.apply_tier_setting("Frame Synthesis Quality FSR", next_q)
-                ensure_custom_preset()
-                send_ipc({type = "graphics", tier_key = "Frame Synthesis Quality FSR", tier_val = next_q, preset = "Custom"})
-                last_step_time = now_clock
-                log_verbose("[Auto-Optimizer] Step Down: Reduced FSR Quality to " .. next_q)
-                return
-            end
-        elseif cur_upscaler == "frame_synthesis_mode_xe_ss" then
-            local xess_order = {"frame_synthesis_quality_xe_ss_native", "frame_synthesis_quality_xe_ss_ultra_quality_plus", "frame_synthesis_quality_xe_ss_ultra_quality", "frame_synthesis_quality_xe_ss_quality", "frame_synthesis_quality_xe_ss_balanced", "frame_synthesis_quality_xe_ss_performance", "frame_synthesis_quality_xe_ss_ultra_performance"}
-            local cur_xess = reskate.splitscreen.read_tier_setting("Frame Synthesis Quality XeSS")
-            local cur_idx = 4
-            for idx, key in ipairs(xess_order) do if key == cur_xess then cur_idx = idx; break end end
-            if cur_idx < #xess_order then
-                local next_q = xess_order[cur_idx + 1]
-                reskate.splitscreen.apply_tier_setting("Frame Synthesis Quality XeSS", next_q)
-                ensure_custom_preset()
-                send_ipc({type = "graphics", tier_key = "Frame Synthesis Quality XeSS", tier_val = next_q, preset = "Custom"})
-                last_step_time = now_clock
-                log_verbose("[Auto-Optimizer] Step Down: Reduced XeSS Quality to " .. next_q)
-                return
-            end
-        end
-
-        -- 2. Dynamic resolution scaling engages (scales down toward minimum threshold)
-        local dyn_res_on = reskate.splitscreen.read_tier_setting("Resolution Scale Enable") == "resolution_scaling_on"
-        if not dyn_res_on then
-            reskate.splitscreen.apply_tier_setting("Resolution Scale Enable", "resolution_scaling_on")
-            reskate.splitscreen.apply_tier_setting("Resolution", "resolution_scale_0_9_to_1")
-            ensure_custom_preset()
-            send_ipc({type = "graphics", tier_key = "Resolution Scale Enable", tier_val = "resolution_scaling_on", preset = "Custom"})
-            send_ipc({type = "graphics", tier_key = "Resolution", tier_val = "resolution_scale_0_9_to_1", preset = "Custom"})
-            last_step_time = now_clock
-            log_verbose("[Auto-Optimizer] Step Down: Engaged Dynamic Resolution Scaling (90%)")
-            return
-        end
-
-        local cur_scale = reskate.splitscreen.read_tier_setting("Resolution")
-        local scale_order = {"resolution_scale_1", "resolution_scale_0_9_to_1", "resolution_scale_0_8_to_1", "resolution_scale_0_7_to_1", "resolution_scale_0_6_to_1", "resolution_scale_0_5_to_1"}
-        local cur_s_idx = 1
-        for i, k in ipairs(scale_order) do
-            if cur_scale == k then cur_s_idx = i; break end
-        end
-        if cur_s_idx < #scale_order then
-            local next_s = scale_order[cur_s_idx + 1]
-            reskate.splitscreen.apply_tier_setting("Resolution", next_s)
-            ensure_custom_preset()
-            send_ipc({type = "graphics", tier_key = "Resolution", tier_val = next_s, preset = "Custom"})
-            last_step_time = now_clock
-            log_verbose("[Auto-Optimizer] Step Down: Lowered Dynamic Resolution floor")
-            return
-        end
-
-        -- 3. Shadows and Ambient Occlusion step down
-        local sh_lvl = get_tier_level("Shadows", "shadows")
-        if sh_lvl > 1 then
-            set_tier_level("Shadows", "shadows", sh_lvl - 1)
-            local cur_ao = reskate.splitscreen.read_tier_setting("Ambient Occlusion")
-            if cur_ao == "ambient_occlusion_gtao_full" then
-                reskate.splitscreen.apply_tier_setting("Ambient Occlusion", "ambient_occlusion_gtao_half")
-                send_ipc({type = "graphics", tier_key = "Ambient Occlusion", tier_val = "ambient_occlusion_gtao_half", preset = "Custom"})
-            elseif cur_ao == "ambient_occlusion_gtao_half" then
-                reskate.splitscreen.apply_tier_setting("Ambient Occlusion", "ambient_occlusion_ssao")
-                send_ipc({type = "graphics", tier_key = "Ambient Occlusion", tier_val = "ambient_occlusion_ssao", preset = "Custom"})
-            elseif cur_ao == "ambient_occlusion_ssao" then
-                reskate.splitscreen.apply_tier_setting("Ambient Occlusion", "ambient_occlusion_off")
-                send_ipc({type = "graphics", tier_key = "Ambient Occlusion", tier_val = "ambient_occlusion_off", preset = "Custom"})
-            end
-            ensure_custom_preset()
-            last_step_time = now_clock
-            log_verbose("[Auto-Optimizer] Step Down: Reduced Shadows and Ambient Occlusion")
-            return
-        end
-
-        -- 4. Volumetric lighting and effects quality step down
-        local lt_lvl = get_tier_level("Lighting", "lighting")
-        local fx_lvl = get_tier_level("Effects Quality", "effects_quality")
-        if lt_lvl > 1 or fx_lvl > 1 then
-            if lt_lvl > 1 then set_tier_level("Lighting", "lighting", lt_lvl - 1) end
-            if fx_lvl > 1 then set_tier_level("Effects Quality", "effects_quality", fx_lvl - 1) end
-            ensure_custom_preset()
-            last_step_time = now_clock
-            log_verbose("[Auto-Optimizer] Step Down: Reduced Lighting and Effects Quality")
-            return
-        end
-
-        -- 5. Mesh LOD distances adjust
-        local mesh_lvl = get_tier_level("Mesh Quality", "mesh_quality")
-        if mesh_lvl > 1 then
-            set_tier_level("Mesh Quality", "mesh_quality", mesh_lvl - 1)
-            ensure_custom_preset()
-            last_step_time = now_clock
-            log_verbose("[Auto-Optimizer] Step Down: Reduced Mesh Quality")
-            return
-        end
-
-        -- 6. Post-processing steps down
-        local pp_lvl = get_tier_level("Post Process", "post_process")
-        if pp_lvl > 1 then
-            set_tier_level("Post Process", "post_process", pp_lvl - 1)
-            ensure_custom_preset()
-            last_step_time = now_clock
-            log_verbose("[Auto-Optimizer] Step Down: Reduced Post-Processing")
-            return
-        end
-
-        -- 7. Depth of Field and Motion Blur step down
-        local cur_dof = reskate.splitscreen.read_tier_setting("Depth of Field")
-        if cur_dof ~= "depth_of_field_off" then
-            reskate.splitscreen.apply_tier_setting("Depth of Field", "depth_of_field_off")
-            ensure_custom_preset()
-            send_ipc({type = "graphics", tier_key = "Depth of Field", tier_val = "depth_of_field_off", preset = "Custom"})
-            last_step_time = now_clock
-            log_verbose("[Auto-Optimizer] Step Down: Disabled Depth of Field")
-            return
-        end
-
-        local cur_mb = reskate.splitscreen.read_tier_setting("Motion Blur")
-        if cur_mb ~= "motion_blur_off" then
-            reskate.splitscreen.apply_tier_setting("Motion Blur", "motion_blur_off")
-            ensure_custom_preset()
-            send_ipc({type = "graphics", tier_key = "Motion Blur", tier_val = "motion_blur_off", preset = "Custom"})
-            last_step_time = now_clock
-            log_verbose("[Auto-Optimizer] Step Down: Disabled Motion Blur")
-            return
-        end
-
-        -- 8. GI Grid and GIBS (Ray Traced Indirect Lighting) step down
-        local cur_gibs = reskate.splitscreen.read_tier_setting("GIBS")
-        if cur_gibs == "gibs_on" then
-            reskate.splitscreen.apply_tier_setting("GIBS", "gibs_off")
-            ensure_custom_preset()
-            send_ipc({type = "graphics", tier_key = "GIBS", tier_val = "gibs_off", preset = "Custom"})
-            last_step_time = now_clock
-            log_verbose("[Auto-Optimizer] Step Down: Disabled Ray-Traced GIBS")
-            return
-        end
-
-        local gi_lvl = get_tier_level("GI Grid", "gi_grid")
-        if gi_lvl > 1 then
-            set_tier_level("GI Grid", "gi_grid", gi_lvl - 1)
-            ensure_custom_preset()
-            last_step_time = now_clock
-            log_verbose("[Auto-Optimizer] Step Down: Reduced GI Grid Detail")
-            return
-        end
-
-        -- 9. Texture Filtering steps down
-        local tf_lvl = get_tier_level("Texture Filtering", "texture_filtering")
-        if tf_lvl > 1 then
-            set_tier_level("Texture Filtering", "texture_filtering", tf_lvl - 1)
-            ensure_custom_preset()
-            last_step_time = now_clock
-            log_verbose("[Auto-Optimizer] Step Down: Reduced Texture Filtering")
-            return
-        end
-
-        -- 10. Texture Quality steps down
-        local tq_lvl = get_tier_level("Texture Quality", "texture_quality")
-        if tq_lvl > 1 then
-            set_tier_level("Texture Quality", "texture_quality", tq_lvl - 1)
-            ensure_custom_preset()
-            last_step_time = now_clock
-            log_verbose("[Auto-Optimizer] Step Down: Reduced Texture Quality")
-            return
-        end
-
-    elseif (effective_avg < headroom_thresh) and (effective_low <= (budget_ms * 1.05)) then
-        sustained_headroom_sec = sustained_headroom_sec + 1.0
-        if sustained_headroom_sec >= 5.0 then
+        elseif not is_over_budget then
             sustained_headroom_sec = 0.0
-            if (now_clock - last_step_time) < 3.0 then return end
+            sustained_floor_met_sec = sustained_floor_met_sec + 1.0
+            if sustained_floor_met_sec >= OPT_FLOOR_RECOVER_SEC then
+                opt_floor_reached = false
+                opt_floor_notified = false
+                opt_floor_live_fps = 0
+                sustained_floor_met_sec = 0.0
+                sustained_lag_sec = 0.0
+                opt_phase = "watching"
+                opt_hud_visible = false
+                broadcast_opt_state(false, "watching")
+                log_verbose("[Auto-Optimizer] Target FPS stabilized at minimum graphics; cleared floor_limited into watching.")
+            end
+        else
+            sustained_headroom_sec = 0.0
+            sustained_floor_met_sec = 0.0
+        end
+        return
+    end
 
-            -- 1. If an upscaler is active, step up upscaler quality if headroom permits
-            local cur_upscaler = reskate.splitscreen.read_tier_setting("Frame Synthesis Mode")
-            if cur_upscaler == "frame_synthesis_mode_dlss" then
-                local dlss_order = {"frame_synthesis_quality_dlss_dlaa", "frame_synthesis_quality_dlss_quality", "frame_synthesis_quality_dlss_balanced", "frame_synthesis_quality_dlss_performance", "frame_synthesis_quality_dlss_ultra_performance"}
-                local cur_dlss = reskate.splitscreen.read_tier_setting("Frame Synthesis Quality DLSS")
-                local cur_idx = 2
-                for idx, key in ipairs(dlss_order) do if key == cur_dlss then cur_idx = idx; break end end
-                if cur_idx > 1 then
-                    local next_q = dlss_order[cur_idx - 1]
-                    reskate.splitscreen.apply_tier_setting("Frame Synthesis Quality DLSS", next_q)
-                    ensure_custom_preset()
-                    send_ipc({type = "graphics", tier_key = "Frame Synthesis Quality DLSS", tier_val = next_q, preset = "Custom"})
-                    last_step_time = now_clock
-                    log_verbose("[Auto-Optimizer] Step Up: Increased DLSS Quality to " .. next_q)
-                    return
+    if opt_phase == "watching" then
+        if is_over_budget then
+            sustained_lag_sec = sustained_lag_sec + 1.0
+            if sustained_lag_sec >= OPT_WATCH_LAG_SEC then
+                opt_phase = "dialing"
+                opt_phase_start = now_clock
+                opt_hud_visible = not is_at_graphics_floor()
+                sustained_lag_sec = 0.0
+                sustained_in_budget_sec = 0.0
+                sustained_headroom_sec = 0.0
+                sustained_floor_sec = 0.0
+                opt_saved_this_session = false
+                broadcast_opt_state(opt_hud_visible, "dialing")
+                log_verbose("[Auto-Optimizer] Sustained lag detected in watch mode; re-entering dialing.")
+            end
+        else
+            sustained_lag_sec = 0.0
+        end
+        return
+    end
+
+    -- Phase: "dialing"
+    if is_over_budget then
+        sustained_headroom_sec = 0.0
+        if is_at_graphics_floor() then
+            if work_over_budget then
+                sustained_floor_sec = sustained_floor_sec + 1.0
+                if sustained_floor_sec >= OPT_FLOOR_CONFIRM_SEC then
+                    enter_floor_limited()
                 end
-            elseif cur_upscaler == "frame_synthesis_mode_fsr" then
-                local fsr_order = {"frame_synthesis_quality_fsr3_native", "frame_synthesis_quality_fsr3_ultra_quality", "frame_synthesis_quality_fsr3_quality", "frame_synthesis_quality_fsr3_balanced", "frame_synthesis_quality_fsr3_performance"}
-                local cur_fsr = reskate.splitscreen.read_tier_setting("Frame Synthesis Quality FSR")
-                local cur_idx = 3
-                for idx, key in ipairs(fsr_order) do if key == cur_fsr then cur_idx = idx; break end end
-                if cur_idx > 1 then
-                    local next_q = fsr_order[cur_idx - 1]
-                    reskate.splitscreen.apply_tier_setting("Frame Synthesis Quality FSR", next_q)
-                    ensure_custom_preset()
-                    send_ipc({type = "graphics", tier_key = "Frame Synthesis Quality FSR", tier_val = next_q, preset = "Custom"})
-                    last_step_time = now_clock
-                    log_verbose("[Auto-Optimizer] Step Up: Increased FSR Quality to " .. next_q)
-                    return
+            else
+                sustained_floor_sec = math.max(0.0, sustained_floor_sec - 1.0)
+            end
+            return
+        end
+        sustained_floor_sec = 0.0
+        if (now_clock - last_step_time) < 2.0 then
+            return
+        end
+        local stepped, desc = try_step_down_graphics()
+        if stepped then
+            last_step_time = now_clock
+            step_down_cooldown_until = now_clock + 15.0
+            sustained_in_budget_sec = 0.0
+            sustained_floor_sec = 0.0
+            opt_floor_reached = false
+            opt_saved_this_session = false
+            log_verbose("[Auto-Optimizer] Step Down: " .. desc)
+            return
+        else
+            if work_over_budget then
+                sustained_floor_sec = sustained_floor_sec + 1.0
+                if sustained_floor_sec >= OPT_FLOOR_CONFIRM_SEC then
+                    enter_floor_limited()
                 end
-            elseif cur_upscaler == "frame_synthesis_mode_xe_ss" then
-                local xess_order = {"frame_synthesis_quality_xe_ss_native", "frame_synthesis_quality_xe_ss_ultra_quality_plus", "frame_synthesis_quality_xe_ss_ultra_quality", "frame_synthesis_quality_xe_ss_quality", "frame_synthesis_quality_xe_ss_balanced", "frame_synthesis_quality_xe_ss_performance", "frame_synthesis_quality_xe_ss_ultra_performance"}
-                local cur_xess = reskate.splitscreen.read_tier_setting("Frame Synthesis Quality XeSS")
-                local cur_idx = 4
-                for idx, key in ipairs(xess_order) do if key == cur_xess then cur_idx = idx; break end end
-                if cur_idx > 1 then
-                    local next_q = xess_order[cur_idx - 1]
-                    reskate.splitscreen.apply_tier_setting("Frame Synthesis Quality XeSS", next_q)
-                    ensure_custom_preset()
-                    send_ipc({type = "graphics", tier_key = "Frame Synthesis Quality XeSS", tier_val = next_q, preset = "Custom"})
-                    last_step_time = now_clock
-                    log_verbose("[Auto-Optimizer] Step Up: Increased XeSS Quality to " .. next_q)
-                    return
-                end
+            else
+                sustained_floor_sec = math.max(0.0, sustained_floor_sec - 1.0)
             end
-
-            -- 2. Texture Quality & Texture Filtering step up
-            local tq_lvl = get_tier_level("Texture Quality", "texture_quality")
-            if tq_lvl < 4 then
-                set_tier_level("Texture Quality", "texture_quality", tq_lvl + 1)
-                ensure_custom_preset()
+            return
+        end
+    elseif has_headroom then
+        sustained_floor_sec = 0.0
+        sustained_headroom_sec = sustained_headroom_sec + 1.0
+        if sustained_headroom_sec >= 3.5 and now_clock >= step_down_cooldown_until and (now_clock - last_step_time) >= 3.0 then
+            sustained_headroom_sec = 0.0
+            local stepped, desc = try_step_up_graphics()
+            if stepped then
                 last_step_time = now_clock
-                log_verbose("[Auto-Optimizer] Step Up: Increased Texture Quality")
-                return
-            end
-
-            local tf_lvl = get_tier_level("Texture Filtering", "texture_filtering")
-            if tf_lvl < 4 then
-                set_tier_level("Texture Filtering", "texture_filtering", tf_lvl + 1)
-                ensure_custom_preset()
-                last_step_time = now_clock
-                log_verbose("[Auto-Optimizer] Step Up: Increased Texture Filtering")
-                return
-            end
-
-            -- 3. Depth of Field and Motion Blur step up
-            local cur_dof = reskate.splitscreen.read_tier_setting("Depth of Field")
-            if cur_dof == "depth_of_field_off" then
-                reskate.splitscreen.apply_tier_setting("Depth of Field", "depth_of_field_low")
-                ensure_custom_preset()
-                send_ipc({type = "graphics", tier_key = "Depth of Field", tier_val = "depth_of_field_low", preset = "Custom"})
-                last_step_time = now_clock
-                log_verbose("[Auto-Optimizer] Step Up: Restored Depth of Field")
-                return
-            end
-
-            -- 4. Post-processing steps up
-            local pp_lvl = get_tier_level("Post Process", "post_process")
-            if pp_lvl < 4 then
-                set_tier_level("Post Process", "post_process", pp_lvl + 1)
-                ensure_custom_preset()
-                last_step_time = now_clock
-                log_verbose("[Auto-Optimizer] Step Up: Increased Post-Processing")
-                return
-            end
-
-            -- 5. Mesh quality steps up
-            local mesh_lvl = get_tier_level("Mesh Quality", "mesh_quality")
-            if mesh_lvl < 4 then
-                set_tier_level("Mesh Quality", "mesh_quality", mesh_lvl + 1)
-                ensure_custom_preset()
-                last_step_time = now_clock
-                log_verbose("[Auto-Optimizer] Step Up: Increased Mesh Quality")
-                return
-            end
-
-            -- 6. Volumetric lighting and effects quality step up
-            local lt_lvl = get_tier_level("Lighting", "lighting")
-            local fx_lvl = get_tier_level("Effects Quality", "effects_quality")
-            if lt_lvl < 4 or fx_lvl < 4 then
-                if lt_lvl < 4 then set_tier_level("Lighting", "lighting", lt_lvl + 1) end
-                if fx_lvl < 4 then set_tier_level("Effects Quality", "effects_quality", fx_lvl + 1) end
-                ensure_custom_preset()
-                last_step_time = now_clock
-                log_verbose("[Auto-Optimizer] Step Up: Increased Lighting and Effects Quality")
-                return
-            end
-
-            -- 7. Shadows and Ambient Occlusion step up
-            local sh_lvl = get_tier_level("Shadows", "shadows")
-            if sh_lvl < 4 then
-                set_tier_level("Shadows", "shadows", sh_lvl + 1)
-                local cur_ao = reskate.splitscreen.read_tier_setting("Ambient Occlusion")
-                if cur_ao == "ambient_occlusion_off" then
-                    reskate.splitscreen.apply_tier_setting("Ambient Occlusion", "ambient_occlusion_ssao")
-                    send_ipc({type = "graphics", tier_key = "Ambient Occlusion", tier_val = "ambient_occlusion_ssao", preset = "Custom"})
-                elseif cur_ao == "ambient_occlusion_ssao" then
-                    reskate.splitscreen.apply_tier_setting("Ambient Occlusion", "ambient_occlusion_gtao_half")
-                    send_ipc({type = "graphics", tier_key = "Ambient Occlusion", tier_val = "ambient_occlusion_gtao_half", preset = "Custom"})
-                elseif cur_ao == "ambient_occlusion_gtao_half" then
-                    reskate.splitscreen.apply_tier_setting("Ambient Occlusion", "ambient_occlusion_gtao_full")
-                    send_ipc({type = "graphics", tier_key = "Ambient Occlusion", tier_val = "ambient_occlusion_gtao_full", preset = "Custom"})
-                end
-                ensure_custom_preset()
-                last_step_time = now_clock
-                log_verbose("[Auto-Optimizer] Step Up: Increased Shadows and Ambient Occlusion")
-                return
-            end
-
-            -- 8. GI Grid steps up
-            local gi_lvl = get_tier_level("GI Grid", "gi_grid")
-            if gi_lvl < 4 then
-                set_tier_level("GI Grid", "gi_grid", gi_lvl + 1)
-                ensure_custom_preset()
-                last_step_time = now_clock
-                log_verbose("[Auto-Optimizer] Step Up: Increased GI Grid Detail")
-                return
-            end
-
-            -- 6. Dynamic resolution floor scales up or turns off
-            local cur_scale = reskate.splitscreen.read_tier_setting("Resolution")
-            local scale_order = {"resolution_scale_1", "resolution_scale_0_9_to_1", "resolution_scale_0_8_to_1", "resolution_scale_0_7_to_1", "resolution_scale_0_6_to_1", "resolution_scale_0_5_to_1"}
-            local cur_s_idx = 1
-            for i, k in ipairs(scale_order) do
-                if cur_scale == k then cur_s_idx = i; break end
-            end
-            if cur_s_idx > 1 then
-                local next_s = scale_order[cur_s_idx - 1]
-                reskate.splitscreen.apply_tier_setting("Resolution", next_s)
-                ensure_custom_preset()
-                send_ipc({type = "graphics", tier_key = "Resolution", tier_val = next_s, preset = "Custom"})
-                last_step_time = now_clock
-                log_verbose("[Auto-Optimizer] Step Up: Raised Dynamic Resolution floor")
+                sustained_in_budget_sec = 0.0
+                opt_saved_this_session = false
+                log_verbose("[Auto-Optimizer] Step Up: " .. desc)
                 return
             else
-                local dyn_res_on = reskate.splitscreen.read_tier_setting("Resolution Scale Enable") == "resolution_scaling_on"
-                if dyn_res_on then
-                    reskate.splitscreen.apply_tier_setting("Resolution Scale Enable", "resolution_scaling_off")
-                    ensure_custom_preset()
-                    send_ipc({type = "graphics", tier_key = "Resolution Scale Enable", tier_val = "resolution_scaling_off", preset = "Custom"})
-                    last_step_time = now_clock
-                    log_verbose("[Auto-Optimizer] Step Up: Disabled Dynamic Resolution Scaling (native resolution attained)")
-                    return
-                end
+                sustained_in_budget_sec = sustained_in_budget_sec + 1.0
             end
+        else
+            sustained_in_budget_sec = sustained_in_budget_sec + 1.0
         end
     else
+        sustained_floor_sec = 0.0
         sustained_headroom_sec = 0.0
         sustained_in_budget_sec = sustained_in_budget_sec + 1.0
-        if sustained_in_budget_sec >= 4.0 and not opt_saved_this_session then
-            opt_saved_this_session = true
-            save_optimized_graphics_config()
+    end
+
+    if sustained_in_budget_sec >= OPT_CONVERGE_SEC then
+        save_optimized_graphics_config(cur_active_count)
+        opt_saved_this_session = true
+        opt_phase = "watching"
+        opt_hud_visible = false
+        sustained_lag_sec = 0.0
+        broadcast_opt_state(false, "watching")
+        local user_wants_fps = reskate.storage.get("show_fps") == true
+        if not user_wants_fps and reskate.graphics.is_show_fps and reskate.graphics.is_show_fps() then
+            reskate.graphics.set_show_fps(false)
+            send_ipc({type = "graphics", show_fps = false})
+            log_verbose("[Auto-Optimizer] Converged for " .. tostring(cur_active_count) .. "P. Smart auto-hid FPS counter (user setting: OFF).")
+        else
+            log_verbose("[Auto-Optimizer] Converged for " .. tostring(cur_active_count) .. "P. Entered watch mode.")
         end
     end
 end
@@ -1264,10 +1633,10 @@ local function find_choice_index(choices, val)
 end
 
 -- ============================================================================
--- Native Menu Page: SPLITSCREEN
+-- Native Menu & Overlay Tabs: SPLITSCREEN (Decision 92, Slice 8.3)
 -- ============================================================================
 
-reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
+local function build_splitscreen_menu(ui)
     if ui.columns then
         ui:columns(1)
     end
@@ -1277,16 +1646,16 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
 
         ui:card("Guest Actions")
         if ui:button("btn_tp", "Teleport to Player 1") then
-            if reskate.splitscreen.teleport_guest_to_p1 then
-                reskate.splitscreen.teleport_guest_to_p1(my_guest_slot)
+            if reskate.process.teleport_guest_to_p1 then
+                reskate.process.teleport_guest_to_p1(my_guest_slot)
             else
-                reskate.splitscreen.teleport_p2_to_p1()
+                reskate.process.teleport_p2_to_p1()
             end
             reskate.ui.toast("Teleported to Player 1", "info")
         end
         if ui:button("btn_dropout", "Drop Out") then
             send_ipc({type = "dropout", slot = my_guest_slot})
-            reskate.splitscreen.dropout()
+            reskate.process.dropout()
         end
 
         ui:card("Guest Settings")
@@ -1294,14 +1663,15 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
         local new_rumble = ui:toggle("guest_rumble", "Controller Vibration", cur_rumble)
         if new_rumble ~= cur_rumble then
             reskate.storage.set("guest_rumble", new_rumble)
-            if reskate.splitscreen.set_guest_rumble then
-                reskate.splitscreen.set_guest_rumble(new_rumble)
+            if reskate.input.set_guest_rumble then
+                reskate.input.set_guest_rumble(new_rumble)
             end
         end
 
-        local show_badge = reskate.storage.get("show_badge") ~= false
+        local show_badge = cached_show_badge
         local new_badge = ui:toggle("show_badge", "Show Viewport Badge", show_badge)
         if new_badge ~= show_badge then
+            cached_show_badge = new_badge
             reskate.storage.set("show_badge", new_badge)
         end
         ui:note("Display layout, audio mode, and graphics presets are governed strictly by Player 1.")
@@ -1317,14 +1687,14 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
     if current_tab == 1 then
         ui:card("Player Session Management", "Dynamic 1 to 4 Players Co-Op & Versus")
 
-        local active_count = reskate.splitscreen.active_player_count and reskate.splitscreen.active_player_count() or (reskate.splitscreen.is_p2_spawned() and 2 or 1)
+        local active_count = reskate.process.active_player_count and reskate.process.active_player_count() or (reskate.process.is_p2_spawned() and 2 or 1)
         ui:info("Active Players", string.format("%d of 4 Players Active", active_count))
         ui:info("Session Mode", is_guest and string.format("Guest View (Player %d)", my_player_index) or "Host Authority (127.0.0.1:25200)")
 
-        local is_enabled = reskate.splitscreen.is_enabled()
+        local is_enabled = reskate.process.is_enabled()
         local new_enabled = ui:toggle("ss_toggle", "Enable Splitscreen", is_enabled, "Turn splitscreen multi-instance system on or off")
         if new_enabled ~= is_enabled then
-            reskate.splitscreen.enable(new_enabled)
+            reskate.process.enable(new_enabled)
             reskate.ui.toast(new_enabled and "Splitscreen enabled" or "Splitscreen disabled", "info")
         end
 
@@ -1332,9 +1702,17 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
 
         local pad_choices_dyn = get_pad_choices()
 
+        local function pre_apply_monitor_config_for_spawn()
+            local cur_cnt = reskate.process.active_player_count and reskate.process.active_player_count() or 1
+            local planned_cnt = math.min(4, math.max(2, cur_cnt + 1))
+            cfg_player_count = planned_cnt
+            local planned_cfg = load_monitor_config(planned_cnt)
+            apply_monitor_config(planned_cnt, planned_cfg)
+        end
+
         -- Player 1 Card (Host)
-        local p1_pad = reskate.splitscreen.get_player_pad(0)
-        local p1_conn = (p1_pad < 4) and reskate.splitscreen.is_pad_connected(p1_pad) or false
+        local p1_pad = reskate.input.get_player_pad(0)
+        local p1_conn = (p1_pad < 4) and reskate.input.is_pad_connected(p1_pad) or false
         local p1_status = (p1_pad < 4 and p1_conn) and "[O] Connected" or "[X] Disconnected"
         local p1_pad_text = (p1_pad < 4) and string.format("Pad %d", p1_pad) or "Unassigned"
         ui:card("Player 1 (Host)", "Primary Instance / Session Host")
@@ -1345,7 +1723,7 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
         if (new_p1_pad - 1) ~= p1_pad then
             local chosen = new_p1_pad - 1
             local in_use, other_p = is_pad_in_use(0, chosen)
-            reskate.splitscreen.set_player_pad(0, chosen)
+            reskate.input.set_player_pad(0, chosen)
             if in_use then
                 reskate.ui.toast(string.format("Swapped: Player 1 -> Pad %d, Player %d -> %s", chosen, other_p, p1_pad < 4 and ("Pad " .. p1_pad) or "Unassigned"), "warn")
             else
@@ -1354,9 +1732,9 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
         end
 
         -- Player 2 Card
-        local p2_spawned = reskate.splitscreen.is_guest_spawned and reskate.splitscreen.is_guest_spawned(1) or reskate.splitscreen.is_p2_spawned()
-        local p2_pad = reskate.splitscreen.get_player_pad(1)
-        local p2_conn = (p2_pad < 4) and reskate.splitscreen.is_pad_connected(p2_pad) or false
+        local p2_spawned = reskate.process.is_guest_spawned and reskate.process.is_guest_spawned(1) or reskate.process.is_p2_spawned()
+        local p2_pad = reskate.input.get_player_pad(1)
+        local p2_conn = (p2_pad < 4) and reskate.input.is_pad_connected(p2_pad) or false
         local p2_status = (p2_pad < 4 and p2_conn) and "[O] Connected" or "[X] Disconnected"
         local p2_pad_text = (p2_pad < 4) and string.format("Pad %d", p2_pad) or "Unassigned"
         ui:card("Player 2", p2_spawned and "Active Guest (Slot 1)" or "Inactive")
@@ -1367,7 +1745,7 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
         if (new_p2_pad - 1) ~= p2_pad then
             local chosen = new_p2_pad - 1
             local in_use, other_p = is_pad_in_use(1, chosen)
-            reskate.splitscreen.set_player_pad(1, chosen)
+            reskate.input.set_player_pad(1, chosen)
             send_ipc({type = "pad_remap", slot = 1, pad = chosen})
             if in_use then
                 reskate.ui.toast(string.format("Swapped: Player 2 -> Pad %d, Player %d -> %s", chosen, other_p, p2_pad < 4 and ("Pad " .. p2_pad) or "Unassigned"), "warn")
@@ -1378,11 +1756,12 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
         if ui:button("btn_spawn_p2", p2_spawned and "Despawn Player 2" or "Spawn Player 2") then
             if p2_spawned then
                 trigger_optimization_window()
-                if reskate.splitscreen.despawn_guest then reskate.splitscreen.despawn_guest(1) else reskate.splitscreen.despawn_p2() end
+                if reskate.process.despawn_guest then reskate.process.despawn_guest(1) else reskate.process.despawn_p2() end
                 reskate.ui.toast("Player 2 despawned", "info")
             else
-                if reskate.splitscreen.spawn_guest then reskate.splitscreen.spawn_guest(1, reskate.splitscreen.get_pad(1)) else reskate.splitscreen.spawn_p2() end
-                local spawned = reskate.splitscreen.is_guest_spawned and reskate.splitscreen.is_guest_spawned(1) or reskate.splitscreen.is_p2_spawned()
+                pre_apply_monitor_config_for_spawn()
+                if reskate.process.spawn_guest then reskate.process.spawn_guest(1, reskate.input.get_pad(1)) else reskate.process.spawn_p2() end
+                local spawned = reskate.process.is_guest_spawned and reskate.process.is_guest_spawned(1) or reskate.process.is_p2_spawned()
                 if spawned then
                     trigger_optimization_window()
                     reskate.ui.toast("Player 2 spawned!", "info")
@@ -1390,14 +1769,14 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
             end
         end
         if p2_spawned and ui:button("btn_tp_p2", "Teleport Player 2 to P1") then
-            if reskate.splitscreen.teleport_guest_to_p1 then reskate.splitscreen.teleport_guest_to_p1(1) else reskate.splitscreen.teleport_p2_to_p1() end
+            if reskate.process.teleport_guest_to_p1 then reskate.process.teleport_guest_to_p1(1) else reskate.process.teleport_p2_to_p1() end
             reskate.ui.toast("Player 2 teleported to Player 1", "info")
         end
 
         -- Player 3 Card
-        local p3_spawned = reskate.splitscreen.is_guest_spawned and reskate.splitscreen.is_guest_spawned(2) or false
-        local p3_pad = reskate.splitscreen.get_player_pad(2)
-        local p3_conn = (p3_pad < 4) and reskate.splitscreen.is_pad_connected(p3_pad) or false
+        local p3_spawned = reskate.process.is_guest_spawned and reskate.process.is_guest_spawned(2) or false
+        local p3_pad = reskate.input.get_player_pad(2)
+        local p3_conn = (p3_pad < 4) and reskate.input.is_pad_connected(p3_pad) or false
         local p3_status = (p3_pad < 4 and p3_conn) and "[O] Connected" or "[X] Disconnected"
         local p3_pad_text = (p3_pad < 4) and string.format("Pad %d", p3_pad) or "Unassigned"
         ui:card("Player 3", p3_spawned and "Active Guest (Slot 2)" or "Inactive")
@@ -1408,7 +1787,7 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
         if (new_p3_pad - 1) ~= p3_pad then
             local chosen = new_p3_pad - 1
             local in_use, other_p = is_pad_in_use(2, chosen)
-            reskate.splitscreen.set_player_pad(2, chosen)
+            reskate.input.set_player_pad(2, chosen)
             send_ipc({type = "pad_remap", slot = 2, pad = chosen})
             if in_use then
                 reskate.ui.toast(string.format("Swapped: Player 3 -> Pad %d, Player %d -> %s", chosen, other_p, p3_pad < 4 and ("Pad " .. p3_pad) or "Unassigned"), "warn")
@@ -1419,25 +1798,26 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
         if ui:button("btn_spawn_p3", p3_spawned and "Despawn Player 3" or "Spawn Player 3") then
             if p3_spawned then
                 trigger_optimization_window()
-                reskate.splitscreen.despawn_guest(2)
+                reskate.process.despawn_guest(2)
                 reskate.ui.toast("Player 3 despawned", "info")
             else
-                reskate.splitscreen.spawn_guest(2, reskate.splitscreen.get_pad(2))
-                if reskate.splitscreen.is_guest_spawned and reskate.splitscreen.is_guest_spawned(2) then
+                pre_apply_monitor_config_for_spawn()
+                reskate.process.spawn_guest(2, reskate.input.get_pad(2))
+                if reskate.process.is_guest_spawned and reskate.process.is_guest_spawned(2) then
                     trigger_optimization_window()
                     reskate.ui.toast("Player 3 spawned!", "info")
                 end
             end
         end
         if p3_spawned and ui:button("btn_tp_p3", "Teleport Player 3 to P1") then
-            reskate.splitscreen.teleport_guest_to_p1(2)
+            reskate.process.teleport_guest_to_p1(2)
             reskate.ui.toast("Player 3 teleported to Player 1", "info")
         end
 
         -- Player 4 Card
-        local p4_spawned = reskate.splitscreen.is_guest_spawned and reskate.splitscreen.is_guest_spawned(3) or false
-        local p4_pad = reskate.splitscreen.get_player_pad(3)
-        local p4_conn = (p4_pad < 4) and reskate.splitscreen.is_pad_connected(p4_pad) or false
+        local p4_spawned = reskate.process.is_guest_spawned and reskate.process.is_guest_spawned(3) or false
+        local p4_pad = reskate.input.get_player_pad(3)
+        local p4_conn = (p4_pad < 4) and reskate.input.is_pad_connected(p4_pad) or false
         local p4_status = (p4_pad < 4 and p4_conn) and "[O] Connected" or "[X] Disconnected"
         local p4_pad_text = (p4_pad < 4) and string.format("Pad %d", p4_pad) or "Unassigned"
         ui:card("Player 4", p4_spawned and "Active Guest (Slot 3)" or "Inactive")
@@ -1448,7 +1828,7 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
         if (new_p4_pad - 1) ~= p4_pad then
             local chosen = new_p4_pad - 1
             local in_use, other_p = is_pad_in_use(3, chosen)
-            reskate.splitscreen.set_player_pad(3, chosen)
+            reskate.input.set_player_pad(3, chosen)
             send_ipc({type = "pad_remap", slot = 3, pad = chosen})
             if in_use then
                 reskate.ui.toast(string.format("Swapped: Player 4 -> Pad %d, Player %d -> %s", chosen, other_p, p4_pad < 4 and ("Pad " .. p4_pad) or "Unassigned"), "warn")
@@ -1459,18 +1839,19 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
         if ui:button("btn_spawn_p4", p4_spawned and "Despawn Player 4" or "Spawn Player 4") then
             if p4_spawned then
                 trigger_optimization_window()
-                reskate.splitscreen.despawn_guest(3)
+                reskate.process.despawn_guest(3)
                 reskate.ui.toast("Player 4 despawned", "info")
             else
-                reskate.splitscreen.spawn_guest(3, reskate.splitscreen.get_pad(3))
-                if reskate.splitscreen.is_guest_spawned and reskate.splitscreen.is_guest_spawned(3) then
+                pre_apply_monitor_config_for_spawn()
+                reskate.process.spawn_guest(3, reskate.input.get_pad(3))
+                if reskate.process.is_guest_spawned and reskate.process.is_guest_spawned(3) then
                     trigger_optimization_window()
                     reskate.ui.toast("Player 4 spawned!", "info")
                 end
             end
         end
         if p4_spawned and ui:button("btn_tp_p4", "Teleport Player 4 to P1") then
-            reskate.splitscreen.teleport_guest_to_p1(3)
+            reskate.process.teleport_guest_to_p1(3)
             reskate.ui.toast("Player 4 teleported to Player 1", "info")
         end
 
@@ -1480,8 +1861,8 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
             ui:card("Session Actions", "Multiplayer co-op management")
             if ui:button("btn_teleport_all", "Teleport All Guests to P1") then
                 for slot = 1, 3 do
-                    if reskate.splitscreen.is_guest_spawned and reskate.splitscreen.is_guest_spawned(slot) then
-                        reskate.splitscreen.teleport_guest_to_p1(slot)
+                    if reskate.process.is_guest_spawned and reskate.process.is_guest_spawned(slot) then
+                        reskate.process.teleport_guest_to_p1(slot)
                     end
                 end
                 reskate.ui.toast("All active guests teleported to Player 1", "info")
@@ -1489,10 +1870,10 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
 
             if ui:button("btn_despawn_all", "Despawn All Guests") then
                 trigger_optimization_window()
-                if reskate.splitscreen.despawn_all_guests then
-                    reskate.splitscreen.despawn_all_guests()
+                if reskate.process.despawn_all_guests then
+                    reskate.process.despawn_all_guests()
                 else
-                    reskate.splitscreen.despawn_p2()
+                    reskate.process.despawn_p2()
                 end
                 reskate.ui.toast("All guests despawned", "info")
             end
@@ -1503,7 +1884,7 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
     -- ------------------------------------------------------------------------
     elseif current_tab == 2 then
         -- Subsection 1: Configuration Manager
-        ui:card("Configuration Manager", "Layout profiles & aspect ratio preservation")
+        ui:card("Configuration Manager", "Layout profiles & display assignments")
         local cfg_choices = {"2 Players", "3 Players", "4 Players"}
         local cur_choice_idx = math.max(1, math.min(3, cfg_player_count - 1))
         local new_choice_idx = ui:dropdown("ss_edit_layout_for", "Edit Display Layout For", cfg_choices, cur_choice_idx, "Select player count configuration to view and modify")
@@ -1511,20 +1892,11 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
             cfg_player_count = new_choice_idx + 1
         end
 
-        local is_preserve = reskate.splitscreen.is_preserve_aspect_ratio()
-        local new_preserve = ui:toggle("ss_preserve_aspect", "Preserve 16:9 Aspect Ratio (Undistorted)", is_preserve, "Enables 16:9 pillarboxing/letterboxing instead of edge-to-edge stretching")
-        if new_preserve ~= is_preserve then
-            reskate.splitscreen.set_preserve_aspect_ratio(new_preserve)
-            reskate.storage.set("preserve_aspect_ratio", new_preserve)
-            reskate.ui.toast(new_preserve and "16:9 aspect ratio preserved" or "Edge-to-edge full width enabled", "info")
-            send_ipc({type = "layout", layout = reskate.splitscreen.get_layout(), preserve_aspect = new_preserve})
-        end
-
 
         ui:separator()
 
         local cfg = load_monitor_config(cfg_player_count)
-        local monitors = reskate.splitscreen.get_monitors_info()
+        local monitors = reskate.window.get_monitors_info()
         if #monitors == 0 then
             monitors = {{index = 0, name = "Primary Display", width = 1920, height = 1080, is_primary = true}}
         end
@@ -1532,7 +1904,7 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
         -- Subsection 2: Player Assignment
         ui:card("Player Assignment", string.format("Assign players to displays (%d-Player Layout)", cfg_player_count))
         if ui:button("btn_identify_mon", "Identify Displays") then
-            reskate.splitscreen.identify_monitors()
+            reskate.window.identify_monitors()
         end
 
         local p_labels = {"Player 1 (Host / Cyan)", "Player 2 (Guest 1 / Orange)", "Player 3 (Guest 2 / Lime)", "Player 4 (Guest 3 / Magenta)"}
@@ -1541,7 +1913,7 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
             table.insert(disp_names, string.format("Display %d", m.index + 1))
         end
 
-        local active_count = reskate.splitscreen.active_player_count and reskate.splitscreen.active_player_count() or 2
+        local active_count = reskate.process.active_player_count and reskate.process.active_player_count() or 2
         if active_count < 2 then active_count = 2 end
 
         for p = 1, cfg_player_count do
@@ -1585,8 +1957,8 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
             ui:info("Assigned Players", assigned_str)
 
             -- Per-Monitor HDR Toggle
-            local win_hdr = reskate.splitscreen.is_monitor_windows_hdr_enabled(m.index)
-            local mon_hdr = reskate.splitscreen.is_monitor_hdr_enabled(m.index)
+            local win_hdr = reskate.graphics.is_monitor_windows_hdr_enabled(m.index)
+            local mon_hdr = reskate.graphics.is_monitor_hdr_enabled(m.index)
             local toggle_label = string.format("Display %d HDR (%s)", m.index + 1, win_hdr and "Supported" or "Disabled in Windows")
             local toggle_tip = win_hdr and "Enable High Dynamic Range (HDR10) rendering for this display" or "Windows HDR is disabled in Windows Settings for this display"
             local new_hdr = ui:toggle("mon_" .. m.index .. "_hdr", toggle_label, mon_hdr, toggle_tip)
@@ -1594,7 +1966,7 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
                 if not win_hdr and new_hdr then
                     reskate.ui.toast(string.format("Windows HDR is disabled for %s! Turn on HDR in Windows Settings first.", m.name or "this display"), "warn")
                 else
-                    reskate.splitscreen.set_monitor_hdr_enabled(m.index, new_hdr)
+                    reskate.graphics.set_monitor_hdr_enabled(m.index, new_hdr)
                     reskate.ui.toast(string.format("Display %d HDR %s", m.index + 1, new_hdr and "enabled" or "disabled"), "info")
                 end
             end
@@ -1638,12 +2010,12 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
             set_audio_by_index(new_audio_idx)
         end
 
-        if current_audio_idx == 2 and reskate.splitscreen.is_audio_inverted and reskate.splitscreen.set_audio_inverted then
-            local is_inverted = reskate.splitscreen.is_audio_inverted()
+        if current_audio_idx == 2 and reskate.audio.is_inverted and reskate.audio.set_inverted then
+            local is_inverted = reskate.audio.is_inverted()
             local new_inverted = ui:toggle("ss_audio_invert", "Invert Left / Right Channels", is_inverted, "Swap left and right channels between players")
             if new_inverted ~= is_inverted then
-                reskate.splitscreen.set_audio_inverted(new_inverted)
-                local cur_mode = reskate.splitscreen.get_audio_mode()
+                reskate.audio.set_inverted(new_inverted)
+                local cur_mode = reskate.audio.get_mode()
                 send_ipc({type = "audio", mode = cur_mode, inverted = new_inverted})
                 reskate.ui.toast(new_inverted and "Audio inverted (P1 Right, P2 Left)" or "Audio normal (P1 Left, P2 Right)", "info")
             end
@@ -1661,7 +2033,7 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
     -- TAB 4: Dedicated Splitscreen Graphics Page (splitscreen.T)
     -- ------------------------------------------------------------------------
     elseif current_tab == 4 then
-        local is_spawned = reskate.splitscreen.is_p2_spawned() or (reskate.splitscreen.active_player_count and reskate.splitscreen.active_player_count() > 1)
+        local is_spawned = is_splitscreen_host_active()
         ui:card("Splitscreen Graphics", "Independent Graphics Profile (splitscreen.T)")
         ui:info("Profile Status", is_spawned and "Active (Couch Co-Op Mode)" or "Configuring (Applied during Splitscreen)")
         ui:note("Settings configured here are saved independently to splitscreen.T and will not alter your singleplayer graphics preferences.")
@@ -1670,61 +2042,63 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
 
         -- Preset, Frame Rate & Performance (Slice 1.13, Slice 1.16)
         ui:card("Performance & Presets")
-        local is_opt = reskate.splitscreen.is_optimize_graphics and reskate.splitscreen.is_optimize_graphics() or false
+        local is_opt = reskate.graphics.is_optimize_graphics and reskate.graphics.is_optimize_graphics() or false
 
         if not is_opt then
-            local cur_preset = reskate.splitscreen.get_graphics_preset()
+            local cur_preset = reskate.graphics.get_graphics_preset()
             local cur_preset_idx = find_choice_index(preset_names, cur_preset)
             local new_preset_idx = ui:dropdown("ss_gfx_preset", "Graphics Preset", preset_names, cur_preset_idx, "Overall visual fidelity target")
             if new_preset_idx ~= cur_preset_idx then
                 local chosen_preset = preset_names[new_preset_idx]
-                reskate.splitscreen.set_graphics_preset(chosen_preset)
+                reskate.graphics.set_graphics_preset(chosen_preset)
                 if chosen_preset ~= "Custom" and preset_tier_keys[chosen_preset] then
-                    reskate.splitscreen.apply_tier_setting("Global Graphics Quality", preset_tier_keys[chosen_preset])
-                    reskate.splitscreen.request_tier_rebuild()
+                    reskate.graphics.apply_tier_setting("Global Graphics Quality", preset_tier_keys[chosen_preset])
+                    reskate.graphics.request_tier_rebuild()
                 end
                 reskate.ui.toast(string.format("Preset set to %s", chosen_preset), "info")
                 send_ipc({
                     type = "graphics",
                     preset = chosen_preset,
-                    fps = reskate.splitscreen.get_target_framerate and reskate.splitscreen.get_target_framerate() or "60 FPS",
-                    show_fps = reskate.splitscreen.is_show_fps()
+                    fps = reskate.graphics.get_target_framerate and reskate.graphics.get_target_framerate() or "60 FPS",
+                    show_fps = reskate.graphics.is_show_fps()
                 })
             end
         end
 
-        -- Target Framerate (Budget & Cap)
-        local cur_tf = reskate.splitscreen.get_target_framerate and reskate.splitscreen.get_target_framerate() or "60 FPS"
-        if cur_tf == "Uncapped" or cur_tf == "Unlimited" then cur_tf = "60 FPS" end
-        local cur_fps_idx = find_choice_index(fps_names, cur_tf)
-        local new_fps_idx = ui:dropdown("ss_target_fps", "Target Frame Rate", fps_names, cur_fps_idx, "Select target frame rate cap and auto-optimization budget")
-        if new_fps_idx ~= cur_fps_idx then
-            local chosen_fps = fps_names[new_fps_idx]
-            if reskate.splitscreen.set_target_framerate then
-                reskate.splitscreen.set_target_framerate(chosen_fps)
+        -- Target Minimum Framerate Stepper (30..240 FPS in 5 FPS steps)
+        local cur_tf = reskate.graphics.get_target_framerate and reskate.graphics.get_target_framerate() or "60 FPS"
+        local committed_fps = parse_target_fps_number(cur_tf)
+        local shown_fps = pending_target_fps or committed_fps
+        ui:info("Target Minimum Frame Rate", string.format("%d FPS+", shown_fps))
+        local fps_btn = ui:buttons("ss_target_fps_btns", {"-", string.format("%d FPS", shown_fps), "+"}, 2)
+        if fps_btn == 1 then
+            local next_fps = math.max(30, math.floor((shown_fps - 1) / 5) * 5)
+            if next_fps ~= shown_fps then
+                pending_target_fps = next_fps
+                pending_target_fps_at = os.clock()
             end
-            reskate.ui.toast(string.format("Target frame rate set to %s", chosen_fps), "info")
-            send_ipc({
-                type = "graphics",
-                preset = reskate.splitscreen.get_graphics_preset(),
-                fps = chosen_fps,
-                show_fps = reskate.splitscreen.is_show_fps()
-            })
+        elseif fps_btn == 3 then
+            local next_fps = math.min(240, math.floor(shown_fps / 5) * 5 + 5)
+            if next_fps ~= shown_fps then
+                pending_target_fps = next_fps
+                pending_target_fps_at = os.clock()
+            end
         end
+        ui:note("Minimum target FPS (30-240, +/- 5 FPS). All instances stay equalized at or above this target when headroom allows.")
 
         -- Dynamic Auto-Optimization Toggle (Slice 1.16, Decision 66)
-        local new_opt = ui:toggle("ss_auto_opt", "Automatically Optimize Graphics", is_opt, "Dynamically adjust graphics settings in real time to lock target frame rate")
+        local new_opt = ui:toggle("ss_auto_opt", "Automatically Optimize Graphics", is_opt, "Continuously tune graphics quality to hit target frame rate+ cleanly")
         if new_opt ~= is_opt then
-            reskate.splitscreen.set_optimize_graphics(new_opt)
+            reskate.graphics.set_optimize_graphics(new_opt)
             if new_opt then
-                trigger_optimization_window()
+                trigger_optimization_window(true)
                 last_step_time = 0.0
             end
             reskate.ui.toast(new_opt and "Auto-optimizer enabled" or "Auto-optimizer disabled", "info")
         end
 
         -- Upscaling Method (Reconstruction technology - always accessible)
-        local cur_upscaler = reskate.splitscreen.read_tier_setting("Frame Synthesis Mode")
+        local cur_upscaler = reskate.graphics.read_tier_setting("Frame Synthesis Mode")
         local cur_upscaler_name = "Off"
         for name, key in pairs(upscaler_tier_keys) do
             if key == cur_upscaler then cur_upscaler_name = name; break end
@@ -1733,14 +2107,14 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
         local new_up_idx = ui:dropdown("ss_upscaler", "Upscaling Method", upscaler_names, cur_up_idx, "Reconstruction and upscaling technology")
         if new_up_idx ~= cur_up_idx then
             local chosen_up = upscaler_names[new_up_idx]
-            reskate.splitscreen.apply_tier_setting("Frame Synthesis Mode", upscaler_tier_keys[chosen_up])
-            reskate.splitscreen.request_tier_rebuild()
-            send_ipc({type = "graphics", tier_key = "Frame Synthesis Mode", tier_val = upscaler_tier_keys[chosen_up], preset = reskate.splitscreen.get_graphics_preset()})
+            reskate.graphics.apply_tier_setting("Frame Synthesis Mode", upscaler_tier_keys[chosen_up])
+            reskate.graphics.request_tier_rebuild()
+            send_ipc({type = "graphics", tier_key = "Frame Synthesis Mode", tier_val = upscaler_tier_keys[chosen_up], preset = reskate.graphics.get_graphics_preset()})
             cur_upscaler_name = chosen_up
         end
 
         -- VSync (Always accessible)
-        local cur_vsync = reskate.splitscreen.read_tier_setting("VSync")
+        local cur_vsync = reskate.graphics.read_tier_setting("VSync")
         local cur_vsync_name = "Off"
         for name, key in pairs(vsync_tier_keys) do
             if key == cur_vsync then cur_vsync_name = name; break end
@@ -1749,55 +2123,68 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
         local new_vsync_idx = ui:dropdown("ss_vsync", "Vertical Sync (VSync)", vsync_names, cur_vsync_idx, "Prevent screen tearing by synchronizing with monitor refresh rate")
         if new_vsync_idx ~= cur_vsync_idx then
             local chosen_vsync = vsync_names[new_vsync_idx]
-            reskate.splitscreen.apply_tier_setting("VSync", vsync_tier_keys[chosen_vsync])
-            reskate.splitscreen.request_tier_rebuild()
-            send_ipc({type = "graphics", tier_key = "VSync", tier_val = vsync_tier_keys[chosen_vsync], preset = reskate.splitscreen.get_graphics_preset()})
+            reskate.graphics.apply_tier_setting("VSync", vsync_tier_keys[chosen_vsync])
+            reskate.graphics.request_tier_rebuild()
+            send_ipc({type = "graphics", tier_key = "VSync", tier_val = vsync_tier_keys[chosen_vsync], preset = reskate.graphics.get_graphics_preset()})
         end
 
         -- FPS Counter (Always accessible)
-        local cur_show_fps = reskate.splitscreen.is_show_fps()
+        local cur_show_fps = reskate.graphics.is_show_fps()
         local new_show_fps = ui:toggle("ss_show_fps", "Show FPS Counter", cur_show_fps, "Display real-time performance overlay")
         if new_show_fps ~= cur_show_fps then
-            reskate.splitscreen.set_show_fps(new_show_fps)
+            reskate.graphics.set_show_fps(new_show_fps)
             reskate.storage.set("show_fps", new_show_fps)
             send_ipc({
                 type = "graphics",
-                preset = reskate.splitscreen.get_graphics_preset(),
-                fps = reskate.splitscreen.get_target_framerate and reskate.splitscreen.get_target_framerate() or "60 FPS",
+                preset = reskate.graphics.get_graphics_preset(),
+                fps = reskate.graphics.get_target_framerate and reskate.graphics.get_target_framerate() or "60 FPS",
                 show_fps = new_show_fps
             })
         end
 
         if is_opt then
-            local avg_ft, low_ft = compute_rolling_perf()
+            local avg_ft, low_ft = get_local_present_perf()
             local cur_live_fps = avg_ft > 0 and (1000.0 / avg_ft) or 60.0
             local cur_live_low = low_ft > 0 and (1000.0 / low_ft) or 60.0
             local opt_status = "Idle"
-            if reskate.splitscreen.is_p2_spawned() then
-                if not opt_saved_this_session then
+            local cur_active_n = reskate.process.active_player_count and reskate.process.active_player_count() or 2
+            if is_spawned then
+                if opt_phase == "waiting_for_peers" then
+                    opt_status = "Waiting for players..."
+                elseif opt_phase == "stabilizing" or opt_phase == "dialing" then
                     opt_status = "Optimizing live..."
+                elseif opt_phase == "floor_limited" then
+                    opt_status = string.format("Min Graphics Floor (~%d FPS < %d FPS target)",
+                        (opt_floor_live_fps > 0) and opt_floor_live_fps or math.floor(cur_live_fps + 0.5),
+                        committed_fps)
+                elseif opt_phase == "watching" then
+                    opt_status = "Dialed In (Saved & Watching)"
                 else
-                    opt_status = "Dialed In (Saved & Monitoring)"
+                    opt_status = opt_saved_this_session and "Dialed In (Saved & Watching)" or "Optimizing live..."
                 end
             end
-            ui:info("Auto-Optimizer", string.format("%s | Target: %s | Live: %.1f FPS (1%% Low: %.1f FPS)", opt_status, cur_tf, cur_live_fps, cur_live_low))
-            ui:note("Auto-Optimizer actively tunes presets, dynamic resolution, and detail levels to lock your target frame rate.")
+            ui:info("Auto-Optimizer", string.format("%s | Target: %d FPS+ | Live: %.1f FPS (1%% Low: %.1f FPS)", opt_status, committed_fps, cur_live_fps, cur_live_low))
+            if opt_phase == "floor_limited" then
+                ui:note(string.format("Target %d FPS could not be reached with %d players even at minimum graphics. Try lowering Target Minimum Frame Rate above (or disable Display HDR in Displays for extra GPU headroom).", committed_fps, cur_active_n))
+            else
+                ui:note("Auto-Optimizer converges graphics to keep all players equalized at or above target frame rate.")
+            end
             ui:note("Managed settings are hidden to keep the menu clutter-free. Turn off Auto-Optimizer to adjust them manually.")
         else
             ui:separator()
 
             -- Resolution Scaling (Slice 1.13)
             ui:card("Resolution Scaling")
-            local cur_scaling = reskate.splitscreen.read_tier_setting("Resolution Scale Enable") == "resolution_scaling_on"
+            local cur_scaling = reskate.graphics.read_tier_setting("Resolution Scale Enable") == "resolution_scaling_on"
             local new_scaling = ui:toggle("ss_scale_enable", "Dynamic Resolution Scaling", cur_scaling, "Dynamically adjust internal render resolution to maintain target framerate")
             if new_scaling ~= cur_scaling then
                 local scale_val = new_scaling and "resolution_scaling_on" or "resolution_scaling_off"
-                reskate.splitscreen.apply_tier_setting("Resolution Scale Enable", scale_val)
-                reskate.splitscreen.request_tier_rebuild()
-                send_ipc({type = "graphics", tier_key = "Resolution Scale Enable", tier_val = scale_val, preset = reskate.splitscreen.get_graphics_preset()})
+                reskate.graphics.apply_tier_setting("Resolution Scale Enable", scale_val)
+                reskate.graphics.request_tier_rebuild()
+                send_ipc({type = "graphics", tier_key = "Resolution Scale Enable", tier_val = scale_val, preset = reskate.graphics.get_graphics_preset()})
             end
 
-            local cur_res = reskate.splitscreen.read_tier_setting("Resolution")
+            local cur_res = reskate.graphics.read_tier_setting("Resolution")
             local cur_res_name = "100%"
             for name, key in pairs(scale_tier_keys) do
                 if key == cur_res then cur_res_name = name; break end
@@ -1806,9 +2193,9 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
             local new_res_idx = ui:dropdown("ss_scale_range", "Lowest Resolution Scale", scale_names, cur_res_idx, "Minimum scaling floor when dynamic resolution is active (50% to 100%)")
             if new_res_idx ~= cur_res_idx then
                 local chosen_scale = scale_names[new_res_idx]
-                reskate.splitscreen.apply_tier_setting("Resolution", scale_tier_keys[chosen_scale])
-                reskate.splitscreen.request_tier_rebuild()
-                send_ipc({type = "graphics", tier_key = "Resolution", tier_val = scale_tier_keys[chosen_scale], preset = reskate.splitscreen.get_graphics_preset()})
+                reskate.graphics.apply_tier_setting("Resolution", scale_tier_keys[chosen_scale])
+                reskate.graphics.request_tier_rebuild()
+                send_ipc({type = "graphics", tier_key = "Resolution", tier_val = scale_tier_keys[chosen_scale], preset = reskate.graphics.get_graphics_preset()})
             end
 
             ui:separator()
@@ -1822,12 +2209,12 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
             if math.abs(new_sharp - cur_sharp) >= 1.0 then
                 reskate.storage.set("upscale_sharpness", new_sharp)
                 local sharp_val = string.format("%.2f", new_sharp / 100.0)
-                reskate.splitscreen.apply_tier_setting("Frame Synthesis Sharpness", sharp_val)
-                send_ipc({type = "graphics", tier_key = "Frame Synthesis Sharpness", tier_val = sharp_val, preset = reskate.splitscreen.get_graphics_preset()})
+                reskate.graphics.apply_tier_setting("Frame Synthesis Sharpness", sharp_val)
+                send_ipc({type = "graphics", tier_key = "Frame Synthesis Sharpness", tier_val = sharp_val, preset = reskate.graphics.get_graphics_preset()})
             end
 
             if cur_upscaler_name == "NVIDIA DLSS" then
-                local cur_dlss = reskate.splitscreen.read_tier_setting("Frame Synthesis Quality DLSS")
+                local cur_dlss = reskate.graphics.read_tier_setting("Frame Synthesis Quality DLSS")
                 local cur_dlss_name = "Balanced"
                 for name, key in pairs(dlss_tier_keys) do
                     if key == cur_dlss then cur_dlss_name = name; break end
@@ -1836,12 +2223,12 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
                 local new_dlss_idx = ui:dropdown("ss_dlss_q", "DLSS Quality", dlss_names, cur_dlss_idx)
                 if new_dlss_idx ~= cur_dlss_idx then
                     local val = dlss_tier_keys[dlss_names[new_dlss_idx]]
-                    reskate.splitscreen.apply_tier_setting("Frame Synthesis Quality DLSS", val)
-                    reskate.splitscreen.request_tier_rebuild()
-                    send_ipc({type = "graphics", tier_key = "Frame Synthesis Quality DLSS", tier_val = val, preset = reskate.splitscreen.get_graphics_preset()})
+                    reskate.graphics.apply_tier_setting("Frame Synthesis Quality DLSS", val)
+                    reskate.graphics.request_tier_rebuild()
+                    send_ipc({type = "graphics", tier_key = "Frame Synthesis Quality DLSS", tier_val = val, preset = reskate.graphics.get_graphics_preset()})
                 end
             elseif cur_upscaler_name == "AMD FSR" then
-                local cur_fsr = reskate.splitscreen.read_tier_setting("Frame Synthesis Quality FSR")
+                local cur_fsr = reskate.graphics.read_tier_setting("Frame Synthesis Quality FSR")
                 local cur_fsr_name = "Balanced"
                 for name, key in pairs(fsr_tier_keys) do
                     if key == cur_fsr then cur_fsr_name = name; break end
@@ -1850,12 +2237,12 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
                 local new_fsr_idx = ui:dropdown("ss_fsr_q", "FSR Quality", fsr_names, cur_fsr_idx)
                 if new_fsr_idx ~= cur_fsr_idx then
                     local val = fsr_tier_keys[fsr_names[new_fsr_idx]]
-                    reskate.splitscreen.apply_tier_setting("Frame Synthesis Quality FSR", val)
-                    reskate.splitscreen.request_tier_rebuild()
-                    send_ipc({type = "graphics", tier_key = "Frame Synthesis Quality FSR", tier_val = val, preset = reskate.splitscreen.get_graphics_preset()})
+                    reskate.graphics.apply_tier_setting("Frame Synthesis Quality FSR", val)
+                    reskate.graphics.request_tier_rebuild()
+                    send_ipc({type = "graphics", tier_key = "Frame Synthesis Quality FSR", tier_val = val, preset = reskate.graphics.get_graphics_preset()})
                 end
             elseif cur_upscaler_name == "Intel XeSS" then
-                local cur_xess = reskate.splitscreen.read_tier_setting("Frame Synthesis Quality XeSS")
+                local cur_xess = reskate.graphics.read_tier_setting("Frame Synthesis Quality XeSS")
                 local cur_xess_name = "Balanced"
                 for name, key in pairs(xess_tier_keys) do
                     if key == cur_xess then cur_xess_name = name; break end
@@ -1864,13 +2251,13 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
                 local new_xess_idx = ui:dropdown("ss_xess_q", "XeSS Quality", xess_names, cur_xess_idx)
                 if new_xess_idx ~= cur_xess_idx then
                     local val = xess_tier_keys[xess_names[new_xess_idx]]
-                    reskate.splitscreen.apply_tier_setting("Frame Synthesis Quality XeSS", val)
-                    reskate.splitscreen.request_tier_rebuild()
-                    send_ipc({type = "graphics", tier_key = "Frame Synthesis Quality XeSS", tier_val = val, preset = reskate.splitscreen.get_graphics_preset()})
+                    reskate.graphics.apply_tier_setting("Frame Synthesis Quality XeSS", val)
+                    reskate.graphics.request_tier_rebuild()
+                    send_ipc({type = "graphics", tier_key = "Frame Synthesis Quality XeSS", tier_val = val, preset = reskate.graphics.get_graphics_preset()})
                 end
             else
                 -- Native Anti-aliasing (when Upscaler is Off)
-                local cur_aa = reskate.splitscreen.read_tier_setting("Antialiasing")
+                local cur_aa = reskate.graphics.read_tier_setting("Antialiasing")
                 local cur_aa_name = "TAA"
                 for name, key in pairs(aa_tier_keys) do
                     if key == cur_aa then cur_aa_name = name; break end
@@ -1880,9 +2267,9 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
                 if new_aa_idx ~= cur_aa_idx then
                     local chosen_aa = aa_names[new_aa_idx]
                     local val = aa_tier_keys[chosen_aa]
-                    reskate.splitscreen.apply_tier_setting("Antialiasing", val)
-                    reskate.splitscreen.request_tier_rebuild()
-                    send_ipc({type = "graphics", tier_key = "Antialiasing", tier_val = val, preset = reskate.splitscreen.get_graphics_preset()})
+                    reskate.graphics.apply_tier_setting("Antialiasing", val)
+                    reskate.graphics.request_tier_rebuild()
+                    send_ipc({type = "graphics", tier_key = "Antialiasing", tier_val = val, preset = reskate.graphics.get_graphics_preset()})
                 end
             end
 
@@ -1892,7 +2279,7 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
             ui:card("Individual Quality Details", "Fine-tune individual graphics options (automatically switches preset to Custom)")
 
             local function quality_dropdown(ui_id, label, setting_key, prefix)
-                local cur_val = reskate.splitscreen.read_tier_setting(setting_key)
+                local cur_val = reskate.graphics.read_tier_setting(setting_key)
                 local cur_name = "Low"
                 for _, q in ipairs(std_quality_names) do
                     if cur_val == (prefix .. "_" .. string.lower(q)) then
@@ -1906,8 +2293,8 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
                     local chosen = std_quality_names[new_idx]
                     local val = prefix .. "_" .. string.lower(chosen)
                     ensure_custom_preset()
-                    reskate.splitscreen.apply_tier_setting(setting_key, val)
-                    reskate.splitscreen.request_tier_rebuild()
+                    reskate.graphics.apply_tier_setting(setting_key, val)
+                    reskate.graphics.request_tier_rebuild()
                     send_ipc({type = "graphics", tier_key = setting_key, tier_val = val, preset = "Custom"})
                 end
             end
@@ -1919,7 +2306,7 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
             quality_dropdown("ss_tex_filt", "Texture Filtering", "Texture Filtering", "texture_filtering")
 
             -- 3. Ray-traced Global Illumination (GIBS)
-            local cur_gibs = reskate.splitscreen.read_tier_setting("GIBS")
+            local cur_gibs = reskate.graphics.read_tier_setting("GIBS")
             local cur_gibs_name = (cur_gibs == "gibs_on") and "On" or "Off"
             local cur_gibs_idx = find_choice_index(gibs_names, cur_gibs_name)
             local new_gibs_idx = ui:dropdown("ss_gibs", "Ray-traced Global Illumination", gibs_names, cur_gibs_idx, "Hardware-accelerated ray traced bounce lighting")
@@ -1927,8 +2314,8 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
                 local chosen = gibs_names[new_gibs_idx]
                 local val = gibs_tier_keys[chosen]
                 ensure_custom_preset()
-                reskate.splitscreen.apply_tier_setting("GIBS", val)
-                reskate.splitscreen.request_tier_rebuild()
+                reskate.graphics.apply_tier_setting("GIBS", val)
+                reskate.graphics.request_tier_rebuild()
                 send_ipc({type = "graphics", tier_key = "GIBS", tier_val = val, preset = "Custom"})
             end
 
@@ -1958,7 +2345,7 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
                 ["GTAO (Half)"] = "ambient_occlusion_gtao_half",
                 ["GTAO (Full)"] = "ambient_occlusion_gtao_full"
             }
-            local cur_ao = reskate.splitscreen.read_tier_setting("Ambient Occlusion")
+            local cur_ao = reskate.graphics.read_tier_setting("Ambient Occlusion")
             local cur_ao_name = "SSAO"
             for name, key in pairs(ao_keys) do
                 if key == cur_ao then cur_ao_name = name; break end
@@ -1969,14 +2356,14 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
                 local chosen = ao_choices[new_ao_idx]
                 local val = ao_keys[chosen]
                 ensure_custom_preset()
-                reskate.splitscreen.apply_tier_setting("Ambient Occlusion", val)
-                reskate.splitscreen.request_tier_rebuild()
+                reskate.graphics.apply_tier_setting("Ambient Occlusion", val)
+                reskate.graphics.request_tier_rebuild()
                 send_ipc({type = "graphics", tier_key = "Ambient Occlusion", tier_val = val, preset = "Custom"})
             end
 
             -- 11. Depth of Field
             local dof_choices = {"Off", "Low", "Medium", "High"}
-            local cur_dof = reskate.splitscreen.read_tier_setting("Depth of Field")
+            local cur_dof = reskate.graphics.read_tier_setting("Depth of Field")
             local cur_dof_name = "Low"
             for _, name in ipairs(dof_choices) do
                 if cur_dof == ("depth_of_field_" .. string.lower(name)) then cur_dof_name = name; break end
@@ -1987,14 +2374,14 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
                 local chosen = dof_choices[new_dof_idx]
                 local val = "depth_of_field_" .. string.lower(chosen)
                 ensure_custom_preset()
-                reskate.splitscreen.apply_tier_setting("Depth of Field", val)
-                reskate.splitscreen.request_tier_rebuild()
+                reskate.graphics.apply_tier_setting("Depth of Field", val)
+                reskate.graphics.request_tier_rebuild()
                 send_ipc({type = "graphics", tier_key = "Depth of Field", tier_val = val, preset = "Custom"})
             end
 
             -- 12. Motion Blur
             local mb_choices = {"Off", "Low", "Medium", "High", "Ultra"}
-            local cur_mb = reskate.splitscreen.read_tier_setting("Motion Blur")
+            local cur_mb = reskate.graphics.read_tier_setting("Motion Blur")
             local cur_mb_name = "Off"
             for _, name in ipairs(mb_choices) do
                 if cur_mb == ("motion_blur_" .. string.lower(name)) then cur_mb_name = name; break end
@@ -2005,8 +2392,8 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
                 local chosen = mb_choices[new_mb_idx]
                 local val = "motion_blur_" .. string.lower(chosen)
                 ensure_custom_preset()
-                reskate.splitscreen.apply_tier_setting("Motion Blur", val)
-                reskate.splitscreen.request_tier_rebuild()
+                reskate.graphics.apply_tier_setting("Motion Blur", val)
+                reskate.graphics.request_tier_rebuild()
                 send_ipc({type = "graphics", tier_key = "Motion Blur", tier_val = val, preset = "Custom"})
             end
         end
@@ -2017,9 +2404,10 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
     elseif current_tab == 5 then
         ui:card("Gameplay Preferences & HUD")
 
-        local show_badge = reskate.storage.get("show_badge") ~= false
+        local show_badge = cached_show_badge
         local new_badge = ui:toggle("ss_show_badge", "Show Viewport Badges", show_badge, "Render color-coded player number indicators in corner of each window")
         if new_badge ~= show_badge then
+            cached_show_badge = new_badge
             reskate.storage.set("show_badge", new_badge)
             reskate.ui.toast(new_badge and "Viewport badges shown" or "Viewport badges hidden", "info")
         end
@@ -2039,35 +2427,43 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
             reskate.storage.set("monitor_config_3p", nil)
             reskate.storage.set("monitor_config_4p", nil)
             reskate.storage.set("auto_opt_saved_config", nil)
+            reskate.storage.set("auto_opt_saved_config_2p", nil)
+            reskate.storage.set("auto_opt_saved_config_3p", nil)
+            reskate.storage.set("auto_opt_saved_config_4p", nil)
             reskate.storage.set("host_rumble", true)
             reskate.storage.set("guest_rumble", true)
             reskate.storage.set("show_badge", true)
+            cached_show_badge = true
             reskate.storage.set("upscale_sharpness", 50.0)
+            reskate.storage.set("target_fps", 60)
+            pending_target_fps = nil
+            opt_floor_reached = false
+            opt_floor_notified = false
+            opt_floor_live_fps = 0
+            sustained_floor_sec = 0.0
             reskate.storage.set("show_fps", false)
-            reskate.storage.set("preserve_aspect_ratio", false)
             reskate.storage.set("verbose_logging", false)
 
             -- Reset engine state to defaults
-            reskate.splitscreen.set_layout("horizontal")
-            reskate.splitscreen.set_preserve_aspect_ratio(false)
-            if reskate.splitscreen.set_show_fps then
-                reskate.splitscreen.set_show_fps(false)
+            reskate.window.set_layout("horizontal")
+            if reskate.graphics.set_show_fps then
+                reskate.graphics.set_show_fps(false)
             end
-            reskate.splitscreen.set_audio_mode("full_both")
-            if reskate.splitscreen.set_audio_inverted then
-                reskate.splitscreen.set_audio_inverted(false)
+            reskate.audio.set_mode("full_both")
+            if reskate.audio.set_inverted then
+                reskate.audio.set_inverted(false)
             end
-            if reskate.splitscreen.set_graphics_preset then
-                reskate.splitscreen.set_graphics_preset("Low")
+            if reskate.graphics.set_graphics_preset then
+                reskate.graphics.set_graphics_preset("Low")
             end
-            if reskate.splitscreen.set_target_framerate then
-                reskate.splitscreen.set_target_framerate("60 FPS")
+            if reskate.graphics.set_target_framerate then
+                reskate.graphics.set_target_framerate("60 FPS")
             end
-            if reskate.splitscreen.set_optimize_graphics then
-                reskate.splitscreen.set_optimize_graphics(true)
+            if reskate.graphics.set_optimize_graphics then
+                reskate.graphics.set_optimize_graphics(true)
             end
-            if reskate.splitscreen.set_verbose_logging then
-                reskate.splitscreen.set_verbose_logging(false)
+            if reskate.process.set_verbose_logging then
+                reskate.process.set_verbose_logging(false)
             end
 
             cached_monitor_configs = {}
@@ -2085,15 +2481,15 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
 
         -- Diagnostics
         ui:card("Diagnostics")
-        local verbose_log = reskate.splitscreen.is_verbose_logging()
+        local verbose_log = reskate.process.is_verbose_logging()
         local new_verbose_log = ui:toggle("ss_verbose_log", "Verbose Diagnostic Logging", verbose_log, "Write detailed Player 1..4 and PadManager diagnostics to ReSkate.log")
         if new_verbose_log ~= verbose_log then
-            reskate.splitscreen.set_verbose_logging(new_verbose_log)
+            reskate.process.set_verbose_logging(new_verbose_log)
             reskate.storage.set("verbose_logging", new_verbose_log)
             reskate.ui.toast(new_verbose_log and "Verbose logging enabled" or "Verbose logging disabled", "info")
         end
 
-        ui:info("Status", reskate.splitscreen.status_string())
+        ui:info("Status", reskate.process.status_string())
         ui:note("Controller Isolation: Each instance polls only its assigned XInput gamepad slot via engine virtualization, preventing input bleed.")
     end
     end)
@@ -2102,7 +2498,14 @@ reskate.menu.page("Splitscreen", {columns = 1}, function(ui)
         ui:note(string.format("Details: %s", tostring(page_err)))
         log_verbose(string.format("[Menu Page Error] %s", tostring(page_err)))
     end
-end)
+end
+
+if reskate.menu.tab then
+    reskate.menu.tab("pause.social", "Splitscreen", {columns = 1, order = 10}, build_splitscreen_menu)
+    reskate.menu.tab("overlay.multiplayer", "Splitscreen", {columns = 1, order = 10}, build_splitscreen_menu)
+else
+    reskate.menu.page("Splitscreen", {columns = 1}, build_splitscreen_menu)
+end
 
 -- ============================================================================
 -- Chat Slash Commands (/splitscreen, /ss, /tp, /dropout)
@@ -2111,17 +2514,17 @@ end)
 local function handle_splitscreen_command(_text, words)
     local sub = words and words[1] and string.lower(words[1]) or ""
     if sub == "spawn" then
-        if not reskate.splitscreen.is_p2_spawned() then
-            reskate.splitscreen.spawn_p2()
-            if reskate.splitscreen.is_p2_spawned() then
+        if not reskate.process.is_p2_spawned() then
+            reskate.process.spawn_p2()
+            if reskate.process.is_p2_spawned() then
                 reskate.ui.toast("Splitscreen Player 2 spawned!", "info")
             end
         else
             reskate.ui.toast("Player 2 is already spawned", "warn")
         end
     elseif sub == "despawn" or sub == "stop" then
-        if reskate.splitscreen.is_p2_spawned() then
-            reskate.splitscreen.despawn_p2()
+        if reskate.process.is_p2_spawned() then
+            reskate.process.despawn_p2()
             reskate.ui.toast("Player 2 despawned", "info")
         else
             reskate.ui.toast("No Player 2 currently spawned", "warn")
@@ -2129,13 +2532,13 @@ local function handle_splitscreen_command(_text, words)
     elseif sub == "layout" then
         local mode = words and words[2] and string.lower(words[2]) or ""
         if mode == "horizontal" or mode == "horiz" or mode == "h" then
-            reskate.splitscreen.set_layout("horizontal")
+            reskate.window.set_layout("horizontal")
             reskate.ui.toast("Layout set to Horizontal (Top/Bottom)", "info")
         elseif mode == "vertical" or mode == "vert" or mode == "v" then
-            reskate.splitscreen.set_layout("vertical")
+            reskate.window.set_layout("vertical")
             reskate.ui.toast("Layout set to Vertical (Left/Right)", "info")
         elseif mode == "multi" or mode == "dual" or mode == "monitors" then
-            reskate.splitscreen.set_layout("multi_monitor")
+            reskate.window.set_layout("multi_monitor")
             reskate.ui.toast("Layout set to Multi-Monitor", "info")
         else
             reskate.ui.toast("Usage: /ss layout [horizontal|vertical|multi]", "info")
@@ -2143,25 +2546,25 @@ local function handle_splitscreen_command(_text, words)
     elseif sub == "audio" then
         local mode = words and words[2] and string.lower(words[2]) or ""
         if mode == "both" or mode == "combined" or mode == "full" then
-            reskate.splitscreen.set_audio_mode("full_both")
-            local inv = reskate.splitscreen.is_audio_inverted and reskate.splitscreen.is_audio_inverted() or false
+            reskate.audio.set_mode("full_both")
+            local inv = reskate.audio.is_inverted and reskate.audio.is_inverted() or false
             send_ipc({type = "audio", mode = "full_both", inverted = inv})
             reskate.ui.toast("Audio set to Combined (Stereo Mix)", "info")
         elseif mode == "pan" or mode == "separated" or mode == "split" or mode == "spatial" then
-            reskate.splitscreen.set_audio_mode("spatial_pan")
-            local inv = reskate.splitscreen.is_audio_inverted and reskate.splitscreen.is_audio_inverted() or false
+            reskate.audio.set_mode("spatial_pan")
+            local inv = reskate.audio.is_inverted and reskate.audio.is_inverted() or false
             send_ipc({type = "audio", mode = "spatial_pan", inverted = inv})
             reskate.ui.toast("Audio set to Separated (Left/Right Split)", "info")
         elseif mode == "mute" or mode == "p2" or mode == "guest" or mode == "p1" then
-            reskate.splitscreen.set_audio_mode("mute_guest")
-            local inv = reskate.splitscreen.is_audio_inverted and reskate.splitscreen.is_audio_inverted() or false
+            reskate.audio.set_mode("mute_guest")
+            local inv = reskate.audio.is_inverted and reskate.audio.is_inverted() or false
             send_ipc({type = "audio", mode = "mute_guest", inverted = inv})
             reskate.ui.toast("Audio set to Mute Player 2", "info")
         elseif mode == "invert" or mode == "flip" then
-            if reskate.splitscreen.is_audio_inverted and reskate.splitscreen.set_audio_inverted then
-                local new_inv = not reskate.splitscreen.is_audio_inverted()
-                reskate.splitscreen.set_audio_inverted(new_inv)
-                local cur_mode = reskate.splitscreen.get_audio_mode()
+            if reskate.audio.is_inverted and reskate.audio.set_inverted then
+                local new_inv = not reskate.audio.is_inverted()
+                reskate.audio.set_inverted(new_inv)
+                local cur_mode = reskate.audio.get_mode()
                 send_ipc({type = "audio", mode = cur_mode, inverted = new_inv})
                 reskate.ui.toast(new_inv and "Audio inverted (P1 Right, P2 Left)" or "Audio normal (P1 Left, P2 Right)", "info")
             end
@@ -2169,8 +2572,8 @@ local function handle_splitscreen_command(_text, words)
             reskate.ui.toast("Usage: /ss audio [combined|separated|mute|invert]", "info")
         end
     elseif sub == "tp" then
-        if reskate.splitscreen.is_p2_spawned() or is_guest then
-            reskate.splitscreen.teleport_p2_to_p1()
+        if reskate.process.is_p2_spawned() or is_guest then
+            reskate.process.teleport_p2_to_p1()
             reskate.ui.toast("Teleported Player 2 to Player 1", "info")
         else
             reskate.ui.toast("Splitscreen is not active", "warn")
@@ -2178,18 +2581,18 @@ local function handle_splitscreen_command(_text, words)
     elseif sub == "dropout" then
         if is_guest then
             send_ipc({type = "dropout"})
-            reskate.splitscreen.dropout()
-        elseif reskate.splitscreen.is_p2_spawned() then
-            reskate.splitscreen.despawn_p2()
+            reskate.process.dropout()
+        elseif reskate.process.is_p2_spawned() then
+            reskate.process.despawn_p2()
             reskate.ui.toast("Player 2 despawned", "info")
         else
             reskate.ui.toast("No splitscreen session active", "warn")
         end
     else
         -- Default: toggle or report status
-        if not reskate.splitscreen.is_p2_spawned() then
-            reskate.splitscreen.spawn_p2()
-            if reskate.splitscreen.is_p2_spawned() then
+        if not reskate.process.is_p2_spawned() then
+            reskate.process.spawn_p2()
+            if reskate.process.is_p2_spawned() then
                 reskate.ui.toast("Splitscreen Player 2 spawned!", "info")
             end
         else
@@ -2205,7 +2608,7 @@ if reskate.chat and reskate.chat.command then
     reskate.chat.command("dropout", "Despawn guests or drop out of co-op session", function(_text, words)
         if is_guest then
             send_ipc({type = "dropout", slot = my_guest_slot})
-            reskate.splitscreen.dropout()
+            reskate.process.dropout()
         else
             local target_slot = 1
             if words and words[1] then
@@ -2214,11 +2617,11 @@ if reskate.chat and reskate.chat.command then
                     target_slot = parsed - 1
                 end
             end
-            if reskate.splitscreen.despawn_guest and reskate.splitscreen.is_guest_spawned and reskate.splitscreen.is_guest_spawned(target_slot) then
-                reskate.splitscreen.despawn_guest(target_slot)
+            if reskate.process.despawn_guest and reskate.process.is_guest_spawned and reskate.process.is_guest_spawned(target_slot) then
+                reskate.process.despawn_guest(target_slot)
                 reskate.ui.toast(string.format("Player %d despawned", target_slot + 1), "info")
-            elseif reskate.splitscreen.is_p2_spawned() then
-                reskate.splitscreen.despawn_p2()
+            elseif reskate.process.is_p2_spawned() then
+                reskate.process.despawn_p2()
                 reskate.ui.toast("Player 2 despawned", "info")
             else
                 reskate.ui.toast("No active guest to despawn", "warn")
@@ -2234,11 +2637,15 @@ end
 reskate.time.every(1000, function()
     local now_clock = os.clock()
     if is_guest then
-        if reskate.splitscreen.is_guest() then
-            local g_avg, g_low = compute_rolling_perf()
-            send_ipc({type = "perf", avg_ft = g_avg, low_ft = g_low})
+        if reskate.process.is_guest and reskate.process.is_guest() then
+            local g_avg, g_low = get_local_present_perf()
+            if g_avg > 0.1 then
+                local g_wavg, g_wlow = get_local_work_perf(g_avg, g_low)
+                send_ipc({type = "perf", slot = my_guest_slot, avg_ft = g_avg, low_ft = g_low, work_avg = g_wavg, work_low = g_wlow})
+            end
         end
     else
+        flush_pending_target_fps(now_clock)
         update_auto_optimizer(now_clock)
     end
 end)
@@ -2253,6 +2660,9 @@ reskate.on("draw", function(d)
 
     -- Frame render time monitoring (strictly lightweight sampling only)
     local now_clock = os.clock()
+    if not is_guest and pending_target_fps then
+        flush_pending_target_fps(now_clock)
+    end
     if last_draw_time then
         local dt_ms = (now_clock - last_draw_time) * 1000.0
         if dt_ms > 0.0 and dt_ms < 500.0 then
@@ -2261,28 +2671,8 @@ reskate.on("draw", function(d)
     end
     last_draw_time = now_clock
 
-    local is_spawned = reskate.splitscreen.is_p2_spawned()
+    local is_spawned = is_splitscreen_host_active()
     local is_active = is_spawned or is_guest
-
-    -- Real-time local skater telemetry tracking
-    if reskate.skater then
-        if reskate.skater.position then
-            local p = reskate.skater.position()
-            if p then my_last_pos = p end
-        end
-        if reskate.skater.speed then
-            local s = reskate.skater.speed()
-            if s then my_last_speed = s end
-        end
-        if reskate.skater.state then
-            local st = reskate.skater.state()
-            if st then my_last_state = st end
-        end
-        if reskate.skater.on_ground then
-            local og = reskate.skater.on_ground()
-            if og ~= nil then my_last_on_ground = og end
-        end
-    end
 
     -- Synchronize native menu title string overrides with splitscreen active state
     if is_active ~= last_ss_active then
@@ -2293,7 +2683,7 @@ reskate.on("draw", function(d)
     -- CASE 1: Splitscreen Active (Host or Guest Viewport)
     if is_active then
         -- Viewport badge (number "1" for Host, "2" for P2, "3" for P3, "4" for P4)
-        if reskate.storage.get("show_badge") ~= false then
+        if cached_show_badge then
             local badge_text = tostring(my_player_index)
             local badge_color = quad_hex_colors[my_player_index] or "#ff9900"
 
@@ -2313,75 +2703,72 @@ reskate.on("draw", function(d)
             })
         end
 
-        -- Real-Time Auto-Optimization HUD Widget (Decision 81, Slice 6.6)
-        if is_active and reskate.splitscreen.is_optimize_graphics and reskate.splitscreen.is_optimize_graphics() then
-            local opt_elapsed = now_clock - opt_window_start
-            if opt_window_start > 0.0 and opt_elapsed < OPT_WINDOW_DURATION then
-                local avg_ft, _ = compute_rolling_perf()
+        -- Combined Bottom-Center Status Pill: Queued Map Change + Real-Time Auto-Optimization HUD
+        local ms_status = reskate.process.get_map_switch_status and reskate.process.get_map_switch_status() or nil
+        local show_queued_pill = is_guest and ms_status and ms_status.active and ms_status.active_slot >= 0 and my_guest_slot > ms_status.active_slot
+        local show_opt_pill = reskate.graphics.is_optimize_graphics and reskate.graphics.is_optimize_graphics() and opt_hud_visible
+        if is_active and (show_queued_pill or show_opt_pill) then
+            local hud_text = nil
+            if show_queued_pill then
+                local map_name = (ms_status.map and ms_status.map ~= "") and ms_status.map or "the new map"
+                hud_text = string.format("Queued to move to %s (Waiting for Player %d...)", map_name, ms_status.active_slot + 1)
+            else
+                local avg_ft, _ = get_local_present_perf()
                 local live_fps = avg_ft > 0.0 and math.floor(1000.0 / avg_ft + 0.5) or 60
-                local target_fps_str = reskate.splitscreen.get_target_framerate and reskate.splitscreen.get_target_framerate() or "60 FPS"
-                local hud_text = string.format("Optimizing Graphics...  %d FPS (Target: %s)", live_fps, target_fps_str)
-
-                local pill_w = 340
-                local pill_h = 28
-                local text_w = 0
-
-                if d.measure then
-                    local ok_m, m_res = pcall(function() return d:measure(hud_text, {size = 13, font = "bold"}) end)
-                    if ok_m and m_res and m_res.x then
-                        text_w = m_res.x
-                        pill_w = math.max(280, math.floor(text_w + 32))
-                    end
-                end
-
-                -- Bottom-center of the instance viewport
-                local pill_x = math.floor((screen.x - pill_w) / 2)
-                local pill_y = math.floor(screen.y - pill_h - 24)
-
-                local text_x = (text_w > 0) and math.floor(pill_x + (pill_w - text_w) / 2) or (pill_x + 16)
-                local text_y = pill_y + 6
-
-                local player_hex = quad_hex_colors[my_player_index] or "#00d2ff"
-                local player_uint = quad_uint_colors[my_player_index] or 0x00d2ffbb
-
-                -- Translucent high-tech dark background
-                d:rect(vector.create(pill_x, pill_y, 0), vector.create(pill_x + pill_w, pill_y + pill_h, 0), {
-                    colour = 0x0a0c14e0,
-                    rounding = 6,
-                    fill = true
-                })
-                -- Player quad color border accent
-                d:rect(vector.create(pill_x, pill_y, 0), vector.create(pill_x + pill_w, pill_y + pill_h, 0), {
-                    colour = player_uint,
-                    rounding = 6,
-                    fill = false,
-                    thickness = 1
-                })
-                -- Pill text
-                d:text(vector.create(text_x, text_y, 0), hud_text, {
-                    colour = player_hex,
-                    size = 13,
-                    font = "bold",
-                    shadow = true
-                })
+                local target_fps_str = reskate.graphics.get_target_framerate and reskate.graphics.get_target_framerate() or "60 FPS"
+                hud_text = (opt_phase == "waiting_for_peers")
+                    and string.format("Waiting for players to load... (%s+)", target_fps_str)
+                    or string.format("Optimizing Graphics...  %d FPS (Target: %s+)", live_fps, target_fps_str)
             end
-        end
 
-        -- Smart FPS Auto-Hide for guest instances upon dial-in expiration (Decision 81)
-        if is_guest and opt_window_start > 0.0 and (now_clock - opt_window_start) >= OPT_WINDOW_DURATION then
-            if not opt_window_expired_handled then
-                opt_window_expired_handled = true
-                local user_wants_fps = reskate.storage.get("show_fps") == true
-                if not user_wants_fps and reskate.splitscreen.is_show_fps and reskate.splitscreen.is_show_fps() then
-                    reskate.splitscreen.set_show_fps(false)
+            local pill_w = 360
+            local pill_h = 28
+            local text_w = 0
+
+            if d.measure then
+                local ok_m, m_res = pcall(function() return d:measure(hud_text, {size = 13, font = "bold"}) end)
+                if ok_m and m_res and m_res.x then
+                    text_w = m_res.x
+                    pill_w = math.max(280, math.floor(text_w + 32))
                 end
             end
+
+            -- Bottom-center of the instance viewport
+            local pill_x = math.floor((screen.x - pill_w) / 2)
+            local pill_y = math.floor(screen.y - pill_h - 24)
+
+            local text_x = (text_w > 0) and math.floor(pill_x + (pill_w - text_w) / 2) or (pill_x + 16)
+            local text_y = pill_y + 6
+
+            local player_hex = quad_hex_colors[my_player_index] or "#00d2ff"
+            local player_uint = quad_uint_colors[my_player_index] or 0x00d2ffbb
+
+            -- Translucent high-tech dark background
+            d:rect(vector.create(pill_x, pill_y, 0), vector.create(pill_x + pill_w, pill_y + pill_h, 0), {
+                colour = 0x0a0c14e0,
+                rounding = 6,
+                fill = true
+            })
+            -- Player quad color border accent
+            d:rect(vector.create(pill_x, pill_y, 0), vector.create(pill_x + pill_w, pill_y + pill_h, 0), {
+                colour = player_uint,
+                rounding = 6,
+                fill = false,
+                thickness = 1
+            })
+            -- Pill text
+            d:text(vector.create(text_x, text_y, 0), hud_text, {
+                colour = player_hex,
+                size = 13,
+                font = "bold",
+                shadow = true
+            })
         end
 
         -- Gamepad Disconnect Viewport Notice & Recovery (Slice 5.3, Decision 47, Slice 6.4)
         local my_slot = is_guest and my_guest_slot or 0
-        local my_pad = (reskate.splitscreen.get_player_pad and reskate.splitscreen.get_player_pad(my_slot)) or (is_guest and reskate.splitscreen.get_pad and reskate.splitscreen.get_pad(my_guest_slot)) or my_slot
-        local pad_connected = (my_pad < 4) and reskate.splitscreen.is_pad_connected(my_pad) or false
+        local my_pad = (reskate.input.get_player_pad and reskate.input.get_player_pad(my_slot)) or (is_guest and reskate.input.get_pad and reskate.input.get_pad(my_guest_slot)) or my_slot
+        local pad_connected = (my_pad < 4) and reskate.input.is_pad_connected(my_pad) or false
 
         if not pad_connected then
             local banner_w = 460
@@ -2435,7 +2822,7 @@ reskate.on("draw", function(d)
         end
 
         -- Visual dividing borders along window edges where instances meet
-        local lay = reskate.splitscreen.get_layout()
+        local lay = reskate.window.get_layout()
         if lay == "horizontal" then
             if not is_guest then
                 -- Host is top window: draw 2px border along bottom edge
@@ -2457,8 +2844,8 @@ reskate.on("draw", function(d)
     -- CASE 2: Singleplayer Freeskate Join Prompt (Slice 1.7, Decision 55)
     else
         -- Only display the on-screen prompt during the two-step confirm window after first START
-        if reskate.splitscreen.is_enabled() then
-            local status = reskate.splitscreen.status_string()
+        if reskate.process.is_enabled() then
+            local status = reskate.process.status_string()
             local is_armed = status:find("Armed") ~= nil
 
             if is_armed then
@@ -2508,15 +2895,22 @@ end)
 -- ============================================================================
 
 reskate.on("unload", function()
-    if reskate.splitscreen.is_p2_spawned() then
-        reskate.splitscreen.despawn_p2()
+    if not is_guest and is_splitscreen_host_active() then
+        if reskate.process.despawn_all_guests then
+            reskate.process.despawn_all_guests()
+        else
+            reskate.process.despawn_p2()
+        end
     end
-    if reskate.splitscreen.is_splitscreen_profile_active() then
-        reskate.splitscreen.set_splitscreen_profile_active(false)
+    if reskate.graphics.is_splitscreen_profile_active() then
+        reskate.graphics.set_splitscreen_profile_active(false)
     end
     update_graphics_strings(false)
     if reskate.menu and reskate.menu.clear_disabled_options then
         reskate.menu.clear_disabled_options()
+    end
+    if reskate.menu and reskate.menu.clear_hidden_tabs then
+        reskate.menu.clear_hidden_tabs()
     end
 end)
 

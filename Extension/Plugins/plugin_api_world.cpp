@@ -6,6 +6,7 @@
 #include "Extension/Multiplayer/Remote/stand_ins.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/native_audio.h"
+#include "Engine/Game/Skater/skater_body.h"
 #include "lua.h"
 #include "lualib.h"
 #include <algorithm>
@@ -103,18 +104,69 @@ struct WorldApi {
         if (!within(plugin.services_.now_ms(), plugin.control_second_, plugin.controls_, Plugin::control_budget)) return result(L, "asked more than 20 times in a second");
         return result(L, game_of(plugin).freeze(plugin.id(), lua_toboolean(L, 1)));
     }
-    // wipeout(force): the skater bails as from a slam of that force (0.5 to 3); four a second at most.
-    // (A wipeout asked for stands for a quarter of a second, until the game next picks the skater's
-    // state: asked for while the skater is held or being moved, it lapses. One every 2 s left a plugin
-    // no way to ask again in time, so the limit is the request's own life: one can be kept standing.)
+    static std::uint8_t wipeout_bone_of(lua_State* L, int idx) {
+        using B = skater_body::Bone;
+        std::string key = luaL_checkstring(L, idx);
+        for (auto& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (key == "head" || key == "neck1") return static_cast<std::uint8_t>(B::neck1);
+        if (key == "neck") return static_cast<std::uint8_t>(B::neck);
+        if (key == "chest" || key == "body" || key == "spine2") return static_cast<std::uint8_t>(B::spine2);
+        if (key == "upper_chest" || key == "spine3") return static_cast<std::uint8_t>(B::spine3);
+        if (key == "lower_back" || key == "spine1") return static_cast<std::uint8_t>(B::spine1);
+        if (key == "spine") return static_cast<std::uint8_t>(B::spine);
+        if (key == "hips" || key == "pelvis" || key == "board") return static_cast<std::uint8_t>(B::hips);
+        if (key == "left_hand") return static_cast<std::uint8_t>(B::left_hand);
+        if (key == "left_forearm") return static_cast<std::uint8_t>(B::left_forearm);
+        if (key == "left_arm" || key == "left_upper_arm") return static_cast<std::uint8_t>(B::left_arm);
+        if (key == "left_shoulder" || key == "left_collarbone") return static_cast<std::uint8_t>(B::left_shoulder);
+        if (key == "right_hand") return static_cast<std::uint8_t>(B::right_hand);
+        if (key == "right_forearm") return static_cast<std::uint8_t>(B::right_forearm);
+        if (key == "right_arm" || key == "right_upper_arm") return static_cast<std::uint8_t>(B::right_arm);
+        if (key == "right_shoulder" || key == "right_collarbone") return static_cast<std::uint8_t>(B::right_shoulder);
+        if (key == "left_toes" || key == "left_toe") return static_cast<std::uint8_t>(B::left_toe);
+        if (key == "left_foot") return static_cast<std::uint8_t>(B::left_foot);
+        if (key == "left_leg" || key == "left_shin") return static_cast<std::uint8_t>(B::left_leg);
+        if (key == "left_upleg" || key == "left_thigh") return static_cast<std::uint8_t>(B::left_upleg);
+        if (key == "right_toes" || key == "right_toe") return static_cast<std::uint8_t>(B::right_toe);
+        if (key == "right_foot") return static_cast<std::uint8_t>(B::right_foot);
+        if (key == "right_leg" || key == "right_shin") return static_cast<std::uint8_t>(B::right_leg);
+        if (key == "right_upleg" || key == "right_thigh") return static_cast<std::uint8_t>(B::right_upleg);
+        luaL_argerror(L, idx, "unknown wipeout impact body part");
+        return 0;
+    }
+    // wipeout(force [, {part, speed, vehicle}]): the skater bails as from a slam of that force (0.5 to 3);
+    // four a second at most. Optional second table injects a bone impact so Hall of Meat registers the hit.
     static int wipeout(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "skater.control", "reskate.skater.wipeout");
         const double force = luaL_optnumber(L, 1, 2.5);
         if (!(force >= 0.5 && force <= 3)) luaL_argerror(L, 1, "a wipeout's force is 0.5 to 3");
+        std::optional<Game::WipeoutImpact> impact;
+        if (!lua_isnoneornil(L, 2)) {
+            luaL_checktype(L, 2, LUA_TTABLE);
+            Game::WipeoutImpact parsed;
+            parsed.bone = static_cast<std::uint8_t>(skater_body::Bone::spine2);
+            parsed.impact_speed = 10.0f;
+            lua_getfield(L, 2, "part");
+            if (!lua_isnil(L, -1)) parsed.bone = wipeout_bone_of(L, lua_gettop(L));
+            lua_pop(L, 1);
+            lua_getfield(L, 2, "speed");
+            if (!lua_isnil(L, -1)) {
+                const double speed = luaL_checknumber(L, -1);
+                if (!std::isfinite(speed) || speed < 0.0 || speed > 40.0)
+                    luaL_error(L, "a wipeout impact's speed is 0 to 40 m/s");
+                parsed.impact_speed = static_cast<float>(speed);
+            }
+            lua_pop(L, 1);
+            lua_getfield(L, 2, "vehicle");
+            if (!lua_isnil(L, -1)) parsed.vehicle = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
+            impact = parsed;
+        }
         const double now = plugin.services_.now_ms();
         if (now - plugin.wipeout_at_ < 250) return result(L, "four wipeouts a second at most");
         plugin.wipeout_at_ = now;
+        if (impact) return result(L, game_of(plugin).wipeout(static_cast<float>(force), *impact));
         return result(L, game_of(plugin).wipeout(static_cast<float>(force)));
     }
     // skydive(): the game's own skydive for a skater falling on foot, which otherwise stays in a plain
@@ -2264,6 +2316,15 @@ struct WorldApi {
         lua_setfield(L, -2, "distance");
         return 1;
     }
+    // session.collision(on): forces multi-part physical body + board collision with remote players
+    // while active; returns whether any plugin lease is active.
+    static int session_collision(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "session.skaters", "reskate.session.collision");
+        const bool on = lua_isnone(L, 1) || lua_toboolean(L, 1) != 0;
+        lua_pushboolean(L, game_of(plugin).session_collision(plugin.id(), on));
+        return 1;
+    }
     // skater.hand(side): {position, rotation} of that hand joint in the world as last drawn, or nil.
     static int hand(lua_State* L) {
         auto& plugin = plugin_of(L);
@@ -2355,10 +2416,17 @@ struct WorldApi {
         if (!lua_isnil(L, -1)) mount.rotation = quaternion_at(L, lua_gettop(L));
         lua_pop(L, 1);
         lua_getfield(L, 1, "relative_to");
-        const std::string frame = lua_isnil(L, -1) ? "world" : luaL_checkstring(L, -1);
+        if (lua_isnil(L, -1)) {
+            mount.with_skater = false;
+        } else if (lua_type(L, -1) == LUA_TSTRING && std::string_view(lua_tostring(L, -1)) == "world") {
+            mount.with_skater = false;
+        } else if (lua_type(L, -1) == LUA_TSTRING && std::string_view(lua_tostring(L, -1)) == "skater") {
+            mount.with_skater = true;
+        } else {
+            mount.with_skater = true;
+            mount.anchor_joint = joint_of(L, lua_gettop(L));
+        }
         lua_pop(L, 1);
-        if (frame != "world" && frame != "skater") luaL_argerror(L, 1, "relative_to is \"world\" or \"skater\"");
-        mount.with_skater = frame == "skater";
         // (Under the skater it is a place about his body; in the world, anywhere a board's bone may be.)
         const double reach = std::sqrt(double{mount.position[0]} * mount.position[0] + double{mount.position[1]} * mount.position[1] +
                                      double{mount.position[2]} * mount.position[2]);
@@ -4471,7 +4539,7 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
     add_functions(L, "session", {{"skaters", skaters}, {"tag", tag}, {"nametags", nametags}, {"joint", session_joint}, {"touch", session_touch},
                                  {"touching", session_touching}, {"hide", session_hide}, {"hidden", session_hidden}, {"place", session_place},
                                  {"outfit", session_outfit}, {"hide_items", session_hide_items},
-                                 {"raycast", session_raycast}});
+                                 {"raycast", session_raycast}, {"collision", session_collision}});
     add_functions(L, "voice", {{"set_volume", voice_volume}});
     add_functions(L, "chat", {{"send", chat_send}, {"notice", chat_local}, {"command", chat_command}});
     add_functions(L, "animation", {{"play", animation_play}, {"stop", animation_stop}, {"playing", animation_playing}, {"replace", animation_replace},

@@ -179,7 +179,7 @@ void stop(Session &s, std::string reason) {
     s.travelling = false;
     s.local_reload = s.local_reload_started = s.reload_ready_due = false;
     s.host_world_ready = true;
-    s.travel_started = s.last_world_state = s.last_world_ready = 0;
+    s.travel_started = s.last_world_state = s.last_world_ready = s.host_unready_since = s.host_ready_since = 0;
     s.world_state_sequence = 0;
     s.direct_upload = {};
     s.distances = {};
@@ -816,9 +816,11 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                 const auto &at = p.render_pose.root.position, &me = local.pose.root.position;
                 const float reach2 = (at[0] - me[0]) * (at[0] - me[0]) + (at[1] - me[1]) * (at[1] - me[1]) +
                                      (at[2] - me[2]) * (at[2] - me[2]);
+                const bool allow_collision = remote_collision_lease_active() ||
+                                             (s.local_player_collision && p.player_collision);
                 update_remote_collision(s.base, local.context, p.render_pose,
-                                        p.visible && !hidden && !elsewhere && s.mode != Mode::echo && s.local_player_collision &&
-                                            p.player_collision && reach2 < 40.f * 40.f,
+                                        p.visible && !hidden && !elsewhere && s.mode != Mode::echo &&
+                                            allow_collision && reach2 < 40.f * 40.f,
                                         now);
                 if (p.visible && hidden) {
                     // Keeps the actor and its cosmetics; no sound, nametag or spectate position.
@@ -1025,6 +1027,12 @@ void host_map_change(std::string_view destination) {
     if (s.mode != Mode::host || s.local_reload || (!s.started_map && !s.travelling)) return;
     try {
         begin_host_world(s, destination, now_us());
+        if (splitscreen::active_guest_count() > 0) {
+            const auto label = s.map_label.empty()
+                ? world_level_name(world_destination_asset(s.map_name))
+                : s.map_label;
+            splitscreen::update_map_switch_state(true, 0, s.world, label);
+        }
         publish(s);
     } catch (const std::exception &e) {
         stop(s, e.what());
@@ -1112,8 +1120,20 @@ bool observe_local_world(Session &s, const NativeFrame &local, std::string_view 
     const bool changed = s.started_map &&
         (!local.ready || s.map != map || s.context != local.context || s.parent != local.parent);
     if (s.mode == Mode::host) {
-        if (changed && !s.travelling)
+        if (local.ready) {
+            s.host_unready_since = 0;
+        } else if (s.started_map && !s.travelling && !s.host_unready_since) {
+            s.host_unready_since = now;
+        }
+        // Only treat an unready state as a native map change if it is a genuinely different map/context
+        // when ready, or if !local.ready persists past a full Park/display-reload stall (15s).
+        const bool unready_persisted = !local.ready && s.host_unready_since && (now - s.host_unready_since >= 15000000);
+        const bool host_world_changed = s.started_map &&
+            (unready_persisted || (local.ready && (s.map != map || s.context != local.context || s.parent != local.parent)));
+        if (host_world_changed && !s.travelling) {
+            s.host_unready_since = 0;
             begin_host_world(s, local.ready ? current : std::string_view{}, now);
+        }
         if (s.travelling && local.ready) {
             // A failed native load may leave the old map active. Publish that
             // destination with a fresh generation so guests recover with us.
@@ -1122,9 +1142,32 @@ bool observe_local_world(Session &s, const NativeFrame &local, std::string_view 
             s.map_name = current;
             s.travelling = false;
             s.host_world_ready = true;
+            s.host_unready_since = 0;
             s.last_world_state = 0;
             for (auto &peer : active_peers(s)) peer.last_packet = now;
             s.status = "Host map loaded. Waiting for players to finish loading...";
+        }
+        // Publish strict one-at-a-time splitscreen map switch queue (P1 -> P2 -> P3 -> P4) to IPC.
+        if (splitscreen::active_guest_count() > 0 && (s.travelling || s.world > 1)) {
+            std::array<bool, 4> slot_present{true, false, false, false};
+            std::array<bool, 4> slot_ready{s.host_world_ready, false, false, false};
+            for (const auto &peer : active_peers(s)) {
+                if (!peer.handshaken) continue;
+                for (std::uint32_t slot = 1; slot <= 3; ++slot) {
+                    if (peer.member.id == (0x0110000100000001ull + slot)) {
+                        slot_present[slot] = true;
+                        slot_ready[slot] = peer.world_ready;
+                    }
+                }
+            }
+            const std::int32_t active_slot = splitscreen::next_sequential_map_switch_slot(
+                s.host_world_ready, slot_present, slot_ready);
+            const auto label = s.map_label.empty()
+                ? world_level_name(world_destination_asset(s.map_name))
+                : s.map_label;
+            splitscreen::update_map_switch_state(active_slot >= 0, active_slot, s.world, label);
+        } else {
+            splitscreen::update_map_switch_state(false, -1, 0, {});
         }
     } else if (s.travelling) {
         if (local.ready && !s.awaiting_map && s.host_world_ready) {
@@ -1188,6 +1231,20 @@ bool prepare_join_map(Session &s, bool ready, std::string_view current, MapLoade
     }
     if (!loader) {
         stop(s, "The native map loader is unavailable. Restart ReSkate and try joining again.");
+        return false;
+    }
+    const auto ipc_ms = splitscreen::get_map_switch_status();
+    if (splitscreen::should_defer_guest_map_switch(
+            splitscreen::is_guest(), s.travelling, s.map_load_submitted, splitscreen::guest_slot(),
+            ipc_ms.active, ipc_ms.active_slot, ipc_ms.world, s.world,
+            s.host_world_ready, now, s.travel_started)) {
+        // Keep the load timeout from expiring while queued behind P1/P2/P3.
+        s.join_started = now;
+        const std::string dest_name = !ipc_ms.map_label.empty()
+            ? ipc_ms.map_label
+            : (s.map_label.empty() ? world_level_name(world_destination_asset(s.join_destination)) : s.map_label);
+        const int waiting_player = (ipc_ms.active_slot >= 0) ? (ipc_ms.active_slot + 1) : 1;
+        s.status = "Queued to move to " + dest_name + " (waiting for Player " + std::to_string(waiting_player) + "...)";
         return false;
     }
     if (!s.last_map_load_check || now - s.last_map_load_check >= 500000) {

@@ -235,6 +235,7 @@ enum class State { loading, running, stopped };
 
 class Plugin {
     friend struct ObjectPhysicsApi;
+    friend struct NpcsApi;
 public:
     // `directory` is the mod folder; `id` its folder name.
     Plugin(std::string id, std::filesystem::path directory, Manifest manifest, Services& services, Limits limits,
@@ -264,6 +265,8 @@ public:
     // Its name in the menu's PLUGINS section: its page's title, its id when it only has panels, or
     // empty for none.
     std::string page_name() const;
+    // Its currently visible injected tabs (reskate.menu.tab).
+    std::vector<plugin_ui::TabEntry> tab_entries();
     // session.read: players who came and went.
     void session_changed(const std::vector<SessionPlayer>& joined, const std::vector<SessionPlayer>& left);
     // net.session: a message from the same plugin on another player's game.
@@ -537,8 +540,19 @@ private:
     int wave_starts_{};
     int draw_table_{}, ui_table_{};
     struct PanelEntry { std::string title; int function{}; int dock{}; float width{}; int columns{}; };
+    struct TabSpec {
+        std::string target, title;
+        int function{};
+        int columns{};
+        int order{};
+        std::string after;
+        bool visible{true};
+        int visible_fn{};
+    };
     std::vector<PanelEntry> panels_;
     std::optional<PanelEntry> page_;        // reskate.menu.page
+    std::vector<TabSpec> tabs_;             // reskate.menu.tab
+    bool tab_is_visible(const TabSpec& tab);
     plugin_ui::Panel* building_{};          // the panel a build is filling
     std::vector<plugin_ui::Action> pending_; // what the player did, for the build going on
     std::vector<double> toasts_;

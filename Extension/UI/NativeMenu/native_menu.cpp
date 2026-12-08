@@ -12,7 +12,7 @@
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/launcher_support.h"
 #include "Extension/Profile/local_profile_runtime.h"
-#include "Extension/Splitscreen/splitscreen_service.h"
+#include "Extension/Plugins/plugin_ui.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/engine.h"
 #include "Engine/Game/Build/20260929/native_menu.h"
@@ -325,9 +325,15 @@ void insert(const Context& context) {
     }
     bool has_tools{};
     { std::lock_guard callbacks_lock(callbacks_mutex); has_tools = tools_callbacks.read_model != nullptr; }
-    const bool offline = launcher::offline_mode() && !splitscreen::is_guest();
+    const bool has_social_plugin_tabs = [&] {
+        const auto tabs = plugin_ui::latest_tabs();
+        return tabs && std::any_of(tabs->begin(), tabs->end(), [](const plugin_ui::TabEntry& t) {
+            return t.target == "pause.social" && !plugin_ui::is_host_tab_hidden("pause.social", t.title);
+        });
+    }();
+    const bool offline = launcher::offline_mode() && !has_social_plugin_tabs;
     const bool allow_mp = !is_native_menu_option_disabled("Multiplayer") && !is_native_menu_option_disabled("Splitscreen");
-    const auto missing = menu_view::missing_tabs(keys, our_key, has_tools, !offline && allow_mp, splitscreen::is_guest());
+    const auto missing = menu_view::missing_tabs(keys, our_key, has_tools, !offline && allow_mp);
     // Offline, the Multiplayer tab whose key ends the scan above never exists.
     if (offline && missing.empty()) return;
     // Prepare both pages before exposing either. Their initial insertion is
@@ -375,120 +381,40 @@ void insert(const Context& context) {
         const auto selected = read<int>(context.address(context.path(s.core, {content, 0x18f8355b})));
         store_last = missing.size() == 1 && selected >= static_cast<int>(*store);
     }
-    if (splitscreen::is_guest()) {
-        std::vector<std::byte> guest_values;
-        unsigned guest_count = 0;
-
-        for (unsigned i = 0; i < count; ++i) {
-            std::string label_str;
-            try {
-                const auto item = context.element(list, i);
-                const auto tab = context.field(item, tab_data);
-                label_str = context.text(context.path(tab, {label, text_field}), 64);
-            } catch (...) {}
-            logging::printf(logging::Level::info, logging::Channel::ui,
-                "[Splitscreen] Native pause tab %u: '%s'", i, label_str.c_str());
+    std::vector<std::byte> filtered_values;
+    unsigned filtered_count = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        std::string label_str;
+        try {
+            const auto item = context.element(list, i);
+            const auto tab = context.field(item, tab_data);
+            label_str = context.text(context.path(tab, {label, text_field}), 64);
+        } catch (...) {}
+        if (!is_native_menu_option_disabled(label_str)) {
+            const auto item_begin = values.begin() + static_cast<std::ptrdiff_t>(i * stride);
+            filtered_values.insert(filtered_values.end(), item_begin, item_begin + stride);
+            ++filtered_count;
         }
-
-        // 1. Native Tab 0: Map
-        if (count > 0) {
-            std::string label_str;
-            try {
-                const auto item = context.element(list, 0);
-                const auto tab = context.field(item, tab_data);
-                label_str = context.text(context.path(tab, {label, text_field}), 64);
-            } catch (...) {}
-            if (!is_native_menu_option_disabled(label_str) && !is_native_menu_option_disabled("Map")) {
-                const auto item_begin = values.begin();
-                guest_values.insert(guest_values.end(), item_begin, item_begin + stride);
-                ++guest_count;
-            }
-        }
-
-        // 2. Splitscreen Tab (slot 0)
-        for (const auto slot : missing) {
-            if (is_native_menu_option_disabled("Splitscreen") || is_native_menu_option_disabled("Multiplayer")) continue;
-            auto& owned = page_state(slot);
-            const auto old_size = guest_values.size();
-            guest_values.resize(old_size + stride);
-            require(memory::read_bytes(context.address(owned.menu_item), guest_values.data() + old_size, stride),
-                    "Native menu item is unavailable.");
-            ++guest_count;
-        }
-
-        // 3. Native Tab: Skater Customization
-        // Native tab 2 in Skate is Skater Customization (CAS).
-        unsigned skater_idx = 2;
-        for (unsigned i = 1; i < count; ++i) {
-            std::string label_str;
-            try {
-                const auto item = context.element(list, i);
-                const auto tab = context.field(item, tab_data);
-                label_str = context.text(context.path(tab, {label, text_field}), 64);
-            } catch (...) {}
-            if (splitscreen::is_tab_allowed_for_guest(label_str) &&
-                !is_native_menu_option_disabled(label_str) &&
-                label_str.find("Map") == std::string::npos &&
-                label_str.find("MAP") == std::string::npos &&
-                label_str.find("World") == std::string::npos) {
-                skater_idx = i;
-                break;
-            }
-        }
-
-        if (skater_idx < count) {
-            std::string label_str;
-            try {
-                const auto item = context.element(list, skater_idx);
-                const auto tab = context.field(item, tab_data);
-                label_str = context.text(context.path(tab, {label, text_field}), 64);
-            } catch (...) {}
-            if (!is_native_menu_option_disabled(label_str) && !is_native_menu_option_disabled("Skater Customization")) {
-                const auto item_begin = values.begin() + static_cast<std::ptrdiff_t>(skater_idx * stride);
-                guest_values.insert(guest_values.end(), item_begin, item_begin + stride);
-                ++guest_count;
-            }
-        }
-
-        values = std::move(guest_values);
-        count = guest_count;
-        context.array(list, values, count);
-    } else {
-        std::vector<std::byte> filtered_values;
-        unsigned filtered_count = 0;
-        for (unsigned i = 0; i < count; ++i) {
-            std::string label_str;
-            try {
-                const auto item = context.element(list, i);
-                const auto tab = context.field(item, tab_data);
-                label_str = context.text(context.path(tab, {label, text_field}), 64);
-            } catch (...) {}
-            if (!is_native_menu_option_disabled(label_str)) {
-                const auto item_begin = values.begin() + static_cast<std::ptrdiff_t>(i * stride);
-                filtered_values.insert(filtered_values.end(), item_begin, item_begin + stride);
-                ++filtered_count;
-            }
-        }
-        values = std::move(filtered_values);
-        count = filtered_count;
-
-        static constexpr std::array<const char*, page_count> page_tab_names{"Multiplayer", "Mod Options", "Mod Manager"};
-        for (const auto slot : missing) {
-            if (slot < page_tab_names.size() && is_native_menu_option_disabled(page_tab_names[slot])) continue;
-            auto& owned = page_state(slot);
-            const auto old_size = values.size(); values.resize(old_size + stride);
-            require(memory::read_bytes(context.address(owned.menu_item), values.data() + old_size, stride),
-                    "Native menu item is unavailable.");
-            ++count;
-        }
-        if (store_last && !is_native_menu_option_disabled("Store")) {
-            const auto retained=removed_store_bytes(context);
-            values.insert(values.end(), retained.begin(), retained.end());
-            ++count;
-            store_last_since = GetTickCount64();
-        }
-        context.array(list, values, count);
     }
+    values = std::move(filtered_values);
+    count = filtered_count;
+
+    static constexpr std::array<const char*, page_count> page_tab_names{"Multiplayer", "Mod Options", "Mod Manager"};
+    for (const auto slot : missing) {
+        if (slot < page_tab_names.size() && is_native_menu_option_disabled(page_tab_names[slot])) continue;
+        auto& owned = page_state(slot);
+        const auto old_size = values.size(); values.resize(old_size + stride);
+        require(memory::read_bytes(context.address(owned.menu_item), values.data() + old_size, stride),
+                "Native menu item is unavailable.");
+        ++count;
+    }
+    if (store_last && !is_native_menu_option_disabled("Store")) {
+        const auto retained=removed_store_bytes(context);
+        values.insert(values.end(), retained.begin(), retained.end());
+        ++count;
+        store_last_since = GetTickCount64();
+    }
+    context.array(list, values, count);
     // The menu was reopened (our tabs had gone): refresh every page's Back.
     for (unsigned slot = 0; slot < page_count; ++slot) {
         auto& page_owner = page_state(slot);
@@ -670,8 +596,7 @@ void initialize(const Context& context, Root root, const MultiplayerModel& model
     context.set(context.field(s.menu_item, key_field), menu_key());
     context.copy(context.field(s.menu_item, 0xd78d240b),
                  context.address(context.path(s.core, {content, 0x54c9abee})));
-    const std::string tab_name_to_use = (s.slot == 0 && splitscreen::is_guest()) ? "Splitscreen" : tab_names[s.slot];
-    tab_label(context, s.menu_item, tab_name_to_use, menu_key());
+    tab_label(context, s.menu_item, tab_names[s.slot], menu_key());
     // Seed every state with an already-live native fallback: Social for
     // Multiplayer, Hub for ReSkate, and the Store's own art for the Mod Manager
     // (the Store tab ReSkate takes out; Hub's when it is gone already). Optional
@@ -817,7 +742,7 @@ void tick_page(std::uintptr_t base, bool loading) noexcept {
             update_mod_backdrop(context, ours && shown_slot == menu_view::mods_page, game_in_menu.load(std::memory_order_relaxed));
             page_seen.store(on_screen || hub ? now : 0, std::memory_order_relaxed);
         }
-        if (s.slot == menu_view::mods_page && active.model.handle == s.core.handle && s.page.handle &&
+        if (active.model.handle == s.core.handle && s.page.handle &&
             context.type_of(s.page.handle) == s.page.type && back_wanted.load(std::memory_order_relaxed) != s.back_held)
             hold_back(context, s, !s.back_held);
         bool pending{};
@@ -1015,18 +940,18 @@ bool is_native_menu_option_disabled(std::string_view name) noexcept {
         lower == "confirm" || lower == "cancel" || lower == "togglemenu") {
         return false;
     }
-    std::lock_guard lock(s_disabled_options_mutex);
+    std::vector<std::string> combined = disabled_native_menu_options();
     if (lower.find("skatepedia") != std::string::npos) {
-        return std::find(s_disabled_options.begin(), s_disabled_options.end(), "skatepedia") != s_disabled_options.end();
+        return std::find(combined.begin(), combined.end(), "skatepedia") != combined.end();
     }
     if (lower.find("quit") != std::string::npos || lower.find("drop out") != std::string::npos ||
         lower.find("dropout") != std::string::npos || lower.find("logout") != std::string::npos ||
         lower.find("log out") != std::string::npos) {
-        return std::find(s_disabled_options.begin(), s_disabled_options.end(), "quit") != s_disabled_options.end() ||
-               std::find(s_disabled_options.begin(), s_disabled_options.end(), "drop out") != s_disabled_options.end() ||
-               std::find(s_disabled_options.begin(), s_disabled_options.end(), "dropout") != s_disabled_options.end() ||
-               std::find(s_disabled_options.begin(), s_disabled_options.end(), "logout") != s_disabled_options.end() ||
-               std::find(s_disabled_options.begin(), s_disabled_options.end(), "log out") != s_disabled_options.end();
+        return std::find(combined.begin(), combined.end(), "quit") != combined.end() ||
+               std::find(combined.begin(), combined.end(), "drop out") != combined.end() ||
+               std::find(combined.begin(), combined.end(), "dropout") != combined.end() ||
+               std::find(combined.begin(), combined.end(), "logout") != combined.end() ||
+               std::find(combined.begin(), combined.end(), "log out") != combined.end();
     }
     const bool allow_substring =
         !lower.starts_with("id_settings_") &&
@@ -1041,7 +966,7 @@ bool is_native_menu_option_disabled(std::string_view name) noexcept {
         !lower.starts_with("replay_") &&
         !lower.starts_with("replay)_") &&
         lower != "game_gesture_settings";
-    for (const auto& disabled : s_disabled_options) {
+    for (const auto& disabled : combined) {
         if (disabled.empty()) continue;
         if (lower == disabled) return true;
         if (allow_substring && lower.find(disabled) != std::string::npos) return true;
@@ -1050,8 +975,17 @@ bool is_native_menu_option_disabled(std::string_view name) noexcept {
 }
 
 std::vector<std::string> disabled_native_menu_options() {
-    std::lock_guard lock(s_disabled_options_mutex);
-    return s_disabled_options;
+    std::vector<std::string> out;
+    {
+        std::lock_guard lock(s_disabled_options_mutex);
+        out = s_disabled_options;
+    }
+    for (auto& plugin_hidden : plugin_ui::hidden_host_tabs("pause")) {
+        if (std::find(out.begin(), out.end(), plugin_hidden) == out.end()) {
+            out.push_back(std::move(plugin_hidden));
+        }
+    }
+    return out;
 }
 namespace {
 Value resolve_handle(const Context& context, Handle raw_handle) {
@@ -1685,7 +1619,8 @@ void tick_native_menu(std::uintptr_t base, bool loading) noexcept {
         s_last_filter_ms = 0;
         s_menu_open_scans = 0;
     } else if (!disabled_native_menu_options().empty()) {
-        const auto cur_gen = s_disabled_options_generation.load(std::memory_order_relaxed);
+        const auto cur_gen = s_disabled_options_generation.load(std::memory_order_relaxed) +
+                             (plugin_ui::hidden_host_tabs_generation() << 32);
         if (cur_gen != s_last_disabled_gen) {
             s_last_disabled_gen = cur_gen;
             s_filtered_list_counts.clear();

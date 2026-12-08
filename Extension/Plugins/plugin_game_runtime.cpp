@@ -29,6 +29,9 @@
 #include "Extension/AnimationStudio/game_clips.h"
 #include "Extension/Plugins/plugin_joystick.h"
 #include "plugin_sound.h"
+#include "Extension/Multiplayer/Remote/cosmetics.h"
+#include "Extension/Multiplayer/Remote/remote_collision.h"
+#include "Extension/Skater/no_bail.h"
 #include "Extension/Skater/skater_events.h"
 #include "Extension/Skater/outfit_overlay.h"
 #include "Extension/Skater/board_pose.h"
@@ -601,6 +604,10 @@ public:
         return plugin_feed::hide(std::string(plugin), player, hidden) ? std::string{} : "at most 256 players are hidden";
     }
     std::vector<std::uint64_t> hidden_players(std::string_view plugin) override { return plugin_feed::hidden_by(std::string(plugin)); }
+    bool session_collision(std::string_view plugin, bool on) override {
+        multiplayer::set_remote_collision_lease(plugin, on);
+        return multiplayer::remote_collision_lease_active();
+    }
     std::string place_player(std::string_view plugin, std::uint64_t player, std::optional<SkaterPlacement> placement) override {
         std::optional<plugin_feed::Placement> wanted;
         if (placement) wanted = plugin_feed::Placement{placement->position, placement->rotation, placement->joint, placement->board};
@@ -830,6 +837,7 @@ public:
         out.place.position = mount->position;
         out.place.rotation = mount->rotation;
         out.with_skater = mount->with_skater;
+        out.anchor_joint = mount->anchor_joint;
         out.weight = mount->weight;
         for (const auto& bone : mount->bones) out.bones.push_back({static_cast<std::uint8_t>(bone.bone), bone.position, bone.rotation});
         skater_animation::board_mount(out);
@@ -1429,6 +1437,13 @@ public:
     std::string wipeout(float force) override {
         if (multiplayer::local_throwdown_active()) return "not while a throwdown runs";
         no_bail_request_wipeout(std::clamp(force, 0.5f, 3.0f));
+        return {};
+    }
+    std::string wipeout(float force, WipeoutImpact impact) override {
+        if (multiplayer::local_throwdown_active()) return "not while a throwdown runs";
+        no_bail_request_wipeout(
+            std::clamp(force, 0.5f, 3.0f),
+            dingosdk::WipeoutImpact{impact.bone, impact.impact_speed, impact.vehicle});
         return {};
     }
     // ---- audio ---------------------------------------------------------------------------------------
@@ -2657,6 +2672,7 @@ public:
         plugin_feed::release_placements(std::string(plugin));
         plugin_feed::release_hidden_items(std::string(plugin));
         world_entities::clear(plugin);
+        multiplayer::set_remote_collision_lease(plugin, false);
         throwdown_flag_leave(plugin);
         dialog_close(plugin, {});
         tricks::feed::ask(std::string(plugin), false);
@@ -2979,6 +2995,10 @@ private:
     std::uint32_t splitscreen_active_player_count() override { return splitscreen::active_player_count(); }
     std::uint32_t splitscreen_guest_slot() override { return splitscreen::guest_slot(); }
     bool splitscreen_is_active() override { return splitscreen::is_splitscreen_active(); }
+    SplitscreenMapSwitchInfo splitscreen_get_map_switch_status() override {
+        const auto st = splitscreen::get_map_switch_status();
+        return {st.active, st.active_slot, st.map_label};
+    }
     void splitscreen_teleport_p2_to_p1() override { splitscreen::teleport_p2_to_p1(); }
     void splitscreen_teleport_guest_to_p1(std::uint32_t slot) override { splitscreen::teleport_guest_to_p1(slot); }
     void splitscreen_set_pad(std::uint32_t player, std::uint32_t pad) override { splitscreen::set_player_pad(player, pad); }
@@ -3002,9 +3022,6 @@ private:
     bool splitscreen_is_splitscreen_profile_active() override { return splitscreen::is_splitscreen_profile_active(); }
     void splitscreen_set_splitscreen_profile_active(bool active) override {
         splitscreen::set_splitscreen_profile_active(active);
-        if (!splitscreen::is_p2_spawned()) {
-            splitscreen::set_editing_splitscreen_profile_in_sp(active);
-        }
     }
     std::vector<PluginMonitorInfo> splitscreen_get_monitors_info() override {
         const auto mons = splitscreen::get_monitors_info();
@@ -3054,20 +3071,19 @@ private:
     bool splitscreen_is_in_cas() override {
         return splitscreen::is_in_cas();
     }
-    bool splitscreen_is_cas_maximized() override {
-        return splitscreen::is_cas_maximized();
-    }
-    void splitscreen_set_cas_maximized(bool maximize) override {
-        splitscreen::set_cas_maximized(maximize);
-    }
-    bool splitscreen_toggle_cas_maximized() override {
-        return splitscreen::toggle_cas_maximized();
-    }
     bool splitscreen_is_guest_rumble() override {
         return splitscreen::is_guest_rumble();
     }
     void splitscreen_set_guest_rumble(bool rumble) override {
         splitscreen::set_guest_rumble(rumble);
+    }
+    SplitscreenFrameWorkStats splitscreen_get_frame_work_ms() override {
+        const auto stats = splitscreen::get_frame_work_stats();
+        return {stats.avg_ms, stats.p99_ms, stats.valid};
+    }
+    SplitscreenFrameWorkStats splitscreen_get_frame_present_ms() override {
+        const auto stats = splitscreen::get_frame_present_stats();
+        return {stats.avg_ms, stats.p99_ms, stats.valid};
     }
     void menu_disable_option(std::string_view name) override {
         multiplayer::disable_native_menu_option(name);

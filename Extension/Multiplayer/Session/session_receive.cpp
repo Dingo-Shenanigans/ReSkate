@@ -492,7 +492,8 @@ void networking(Session &s, const NativeFrame &local, std::uint64_t now) {
             continue;
         }
         auto *p = find_peer(s, link.id);
-        if (!p && s.mode == Mode::host && s.join_backoff.waiting(link.id, now)) {
+        const bool is_virtual_guest = (link.id >= 0x0110000100000001ull && link.id <= 0x011000010000000full);
+        if (!p && s.mode == Mode::host && !is_virtual_guest && s.join_backoff.waiting(link.id, now)) {
             s.transport.disconnect(link.id, "Too many failed attempts to join. Wait a little and try again.");
             continue;
         }
@@ -672,6 +673,11 @@ void networking(Session &s, const NativeFrame &local, std::uint64_t now) {
                 s.map_label = p.map_label;
                 s.map_package = p.map_package;
                 s.map = p.map;
+            }
+            if (p.world_ready) {
+                if (!s.host_world_ready || !s.host_ready_since) s.host_ready_since = now;
+            } else {
+                s.host_ready_since = 0;
             }
             s.host_world_ready = p.world_ready;
             link->world_ready = p.world_ready;

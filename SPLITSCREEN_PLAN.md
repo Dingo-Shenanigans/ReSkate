@@ -23,7 +23,7 @@ Rather than struggling against Frostbite's internal singletons within a single p
   - 4-slot pad routing (`0..3`), 4-way audio matrix routing, 4-instance profile isolation (`GuestProfile_1`, `GuestProfile_2`, `GuestProfile_3`), and multi-guest join orchestration.
 - **Version 3 (Safety Guardrail)**: Multiplayer Session Isolation & Safety Lockout [Internal Dev Build].
   - Hard isolation between local splitscreen loopback sessions (`127.0.0.1:25200`) and external online multiplayer: when 1+ guests are active, P1 is blocked from hosting or joining external games, with clean dynamic restoration when all guests drop out.
-- **Version 4 (Final Public Release & SDK Future-Proofing)**: SDK Streamlining, Modular Engine Refactoring & Public Packaging.
+- **Version 4 (Performance, SDK Streamlining & Final Public Release)**: Telemetry-Driven Optimization, Modular Refactoring, Hardening & Public Packaging.
   - Comprehensive audit of all C++ modifications in `ReSkate.dll` and launcher to strictly minimize C++ to what cannot be done in Luau.
   - Decompose monolithic splitscreen C++ bindings into modular, reusable engine subsystems (`reskate.process`, `reskate.window`, `reskate.input`, `reskate.audio`) that any future modder can utilize.
   - Future-proof multi-build compatibility with Skate.exe address tables and byte signatures.
@@ -66,7 +66,8 @@ flowchart TD
 | **Version 2: Party & Native Event Suite** | **SUPERSEDED & ELIMINATED** | Inherently handled out-of-the-box by ReSkate's native loopback multiplayer session architecture. Both local instances participate as genuine session peers across all party fast-travels and game events without custom SDK wrappers. |
 | **Phase 6: Version 2 - 3-4 Player Multi-Instance Expansion** | **COMPLETED & VERIFIED (Slices 6.1-6.7)** | 4-slot pad routing (`0..3`), dynamic START-to-join / dropout, 2x2 grid & Top Host T-split, Unified Monitor Management UI with per-player-count configuration storage, 4-way spatial audio matrix with center-mix music, auto-optimizer re-trigger on join, CAS `[R3]` maximize with grid restore, and quad color palette (Cyan, Orange, Lime Green, Magenta). |
 | **Phase 7: Version 3 - Multiplayer Session Isolation & Safety Lockout** | **PLANNED** | Hard isolation between local splitscreen (`127.0.0.1:25200`) and online multiplayer. When 1+ guests are active, disables external `host`/`join` actions (tabs remain browsable with disabled action buttons and tooltips), suppresses Steam Rich Presence / invites with a toast, blocks splitscreen launch while online, and lifts all locks immediately when all guests drop out. |
-| **Phase 8: Version 4 - SDK Streamlining, Multi-Instance Performance & Public Release** | **PLANNED (FINAL MILESTONE)** | Multi-instance performance & RAM optimization (thread pool worker clamping, texture streaming budget scaling, DXGI/DWM present unblocking, working set trimming); full audit of DLL/Launcher modifications; modularize C++ engine primitives (`reskate.process`, `reskate.window`, `reskate.input`, `reskate.audio`); relocate all layout/business logic into pure Luau; prepare clean upstream PR for `ReSkate.dll`; publish standalone Thunderstore release. |
+| **Phase 8: Version 4 - Performance Telemetry, Engine Scaling & SDK Streamlining** | **PLANNED** | Per-instance verbose performance logging (`[Splitscreen Perf]` FPS, 1% lows, Working Set/Commit RAM, VRAM, CPU/thread stats); multi-instance RAM/CPU/GPU optimization (`RESKATE_MESH_POOL_MB`, thread pool clamping, DXGI tearing); universal plugin tab-injection & tab-filtering API (`reskate.menu.tab` across Pause & Overlay pages); C++/Luau minimization; modular primitives (`reskate.process`, `reskate.window`, `reskate.input`, `reskate.audio`); multi-build address proofing. |
+| **Phase 9: Version 4 - Playtesting, Bug-Fix Hardening & Public Release** | **PLANNED (FINAL MILESTONE)** | Multi-round couch co-op testing & bug fixes across 1P–4P and multi-monitor rigs on `D:\Test Reskate`; regression test lock-in; surgical upstream PR for `Dingo-Shenanigans/ReSkate`; standalone Thunderstore release package (`Mods/splitscreen/`). |
 
 
 ---
@@ -88,7 +89,8 @@ flowchart TD
     Phase4 --> Phase5["Phase 5: Gameplay Systems & Sandbox Polish [DONE]"]
     Phase5 --> Phase6["Phase 6: Version 2 - 3-4 Player Multi-Instance Expansion [DONE]"]
     Phase6 --> Phase7["Phase 7: Version 3 - Multiplayer Isolation & Safety Lockout"]
-    Phase7 --> Phase8["Phase 8: Version 4 - SDK Streamlining, Modular Refactoring & Public Release"]
+    Phase7 --> Phase8["Phase 8: Version 4 - Telemetry, Performance & SDK Streamlining"]
+    Phase8 --> Phase9["Phase 9: Version 4 - Playtesting, Bug Fixes & Public Release"]
 ```
 
 ### Phase 1: Process Spawning, Window Tiling, Input Virtualization & Multiplayer Menu UI
@@ -383,26 +385,28 @@ flowchart TD
 
 ---
 
-### Phase 8: Version 4 - SDK Streamlining, Multi-Instance Performance & Public Release
-- **Goal**: Deliver major multi-instance performance improvements (slashing 3-4 player RAM footprint from 24+ GB to 8-12 GB, eliminating thread contention and presentation stalls to unlock higher framerates on underutilized hardware), perform an exhaustive audit of all `ReSkate.dll` and launcher modifications, separate necessary C++ engine primitives from Luau mod logic, decompose C++ into clean, modular building blocks (`reskate.window`, `reskate.input`, `reskate.audio`, `reskate.process`) that future modders can leverage, future-proof multi-build game addresses, and assemble the final public release (upstream ReSkate PR and standalone Thunderstore mod package).
+### Phase 8: Version 4 - Performance Telemetry, Engine Scaling & SDK Streamlining
+- **Goal**: Instrument structured per-instance performance telemetry via verbose logging (`Slice 8.1`) to benchmark every optimization, slash 3–4 player RAM/VRAM footprint (from 24+ GB down to ~8–12 GB) and eliminate CPU/GPU contention stalls (`Slice 8.2`), minimize `ReSkate.dll` C++ code to general modular engine primitives (`reskate.window`, `reskate.input`, `reskate.audio`, `reskate.process`) that future modders can leverage, and future-proof multi-build game addresses.
 - **Assigned Worker Role**: Principal SDK Architect & Performance Systems Engineer.
 - **Iterative Micro-Slices**:
-  - **Slice 8.1: C++ / Luau Boundary Audit & Codebase Minimization**:
-    - Scrutinize every line added to `Extension/Splitscreen/`, `Extension/Boot/`, and `Extension/Plugins/`.
-    - Move all non-engine logic (window layout calculations, margin offsets, resolution aspect math, optimization heuristics, menu state machines, and IPC coordination) strictly into Luau in `Mods/splitscreen/`.
-    - Evaluate leveraging new upstream `reskate.files`, `reskate.picture`, `reskate.screen.shader`, and `reskate.ui` primitives where applicable to further shrink C++ helper surface.
-    - Strip dead code, redundant helpers, and prototype scaffolding from `ReSkate.dll`.
+  - **Slice 8.1: Per-Instance Performance Telemetry & Verbose Logging Instrumentation (Decisions 54, 91)**:
+    - Expand ReSkate's existing `is_verbose_logging()` / `log_verbose(...)` pipeline (`Extension/Splitscreen/`) so each active `Skate.exe` instance (P1 Host and Guests P2–P4) periodically emits structured, machine-parseable `[Splitscreen Perf]` snapshots into its own instance log file (e.g., every 3 seconds while verbose logging is enabled, plus a final session summary on despawn):
+      - **Frametime & FPS**: Average FPS, 1% low FPS, mean frame time (ms), and max frame-time spike (ms) across the reporting interval.
+      - **Memory Footprint**: Per-instance Working Set (MB) and Private Commit Charge (MB) queried via Win32 `GetProcessMemoryInfo` (`psapi`), DXGI local VRAM usage & budget (MB) via `IDXGIAdapter3::QueryVideoMemoryInfo`, and active `RESKATE_MESH_POOL_MB` / texture pool cap.
+      - **CPU & Thread Metrics**: Instance identity (`P1`..`P4`), active couch player count, process CPU %, active OS thread count, configured `JobManager` worker thread count, and process affinity mask.
+      - **Render Context**: Window/swapchain dimensions, active graphics preset, target FPS lock, and Auto-Optimizer state.
+    - Enables exact, reproducible before-and-after benchmarks across all instances when tuning Slice 8.2 optimizations.
   - **Slice 8.2: Multi-Instance Engine Resource Scaling & Contention Elimination (Decisions 82, 88)**:
     - **Frostbite Worker Thread Pool Clamping (Resolving ~70% CPU Contention)**:
-      - Frostbite by default queries system CPU core counts and spawns 16-24 worker threads per instance. 4 instances create 64-96 high-priority threads fighting over 12-16 logical cores, causing explosive context-switch overhead, L3 cache thrashing, and internal spinlock stalls.
+      - Frostbite by default queries system CPU core counts and spawns 16–24 worker threads per instance. 4 instances create 64–96 high-priority threads fighting over 12–16 logical cores, causing explosive context-switch overhead, L3 cache thrashing, and internal spinlock stalls.
       - Solution: Dynamically clamp guest thread pools at launch in `splitscreen_spawn.cpp`:
         `-JobManager.MaxWorkerThreads <n> -JobManager.ConcurrentWorkerThreadCount <n>` (budgeted as `max(2, num_logical_cores / total_instances)`).
-      - On a 12-thread or 16-thread CPU, each instance operates with 3-4 dedicated worker threads, eliminating context-switch storms and keeping hot worker loops resident in CPU cache.
-    - **Aggressive RAM & Texture Streaming Pool Scaling (Resolving 24+ GB RAM Bloat)**:
-      - Each Frostbite instance allocates 2-4 GB dedicated texture streaming and geometry caches.
+      - On a 12-thread or 16-thread CPU, each instance operates with 3–4 dedicated worker threads, eliminating context-switch storms and keeping hot worker loops resident in CPU cache.
+    - **Aggressive RAM, VRAM & Mesh/Texture Pool Scaling (Resolving 24+ GB RAM Bloat)**:
+      - Each Frostbite instance allocates 2–4 GB dedicated texture streaming and geometry caches.
       - Solution: Pass scaled streaming memory parameters to guest instances:
-        `-TextureStreaming.PoolSizeMB 512 -RenderDevice.TextureStreamingMemoryBudgetMB 512 -RenderDevice.RenderAheadLimit 1 -RenderDevice.TripleBufferingEnable 0`, and set ReSkate's native `RESKATE_MESH_POOL_MB=520` environment override (from upstream `aaab4f00`) in the guest process environment block to cap Frostbite's per-guest mesh streaming pool without custom hooks.
-      - Host (P1) preserves full visual fidelity, while guest instances use compact texture & mesh pools, dropping total system RAM/VRAM footprint by 50-60% (from 24+ GB down to ~8-12 GB for all 4 instances combined).
+        `-TextureStreaming.PoolSizeMB 512 -RenderDevice.TextureStreamingMemoryBudgetMB 512 -RenderDevice.RenderAheadLimit 1 -RenderDevice.TripleBufferingEnable 0`, building on ReSkate's native `RESKATE_MESH_POOL_MB=520` environment override (already wired into `splitscreen_spawn.cpp` during the Decision 90 rebase) to cap both texture and mesh pools on guest instances without custom hooks.
+      - Host (P1) preserves full visual fidelity, while guest instances use compact texture & mesh pools, dropping total system RAM/VRAM footprint by 50–60% (from 24+ GB down to ~8–12 GB for all 4 instances combined).
       - Leverage upstream PR #459 (`Extension/Boot/descriptor_heap_size.cpp` single-heap GI fix) and PR #452 (`Extension/Settings/engine_tweaks.cpp` job worker wait-state guards) to eliminate multi-instance GPU/CPU stalls.
       - Hook Win32 `SetProcessWorkingSetSizeEx` or periodic working set trimming during map loads to purge stale unreferenced physical pages.
     - **DXGI / DWM Presentation Contention & Queue Latency Decoupling (Resolving ~60% GPU Stall)**:
@@ -413,27 +417,72 @@ flowchart TD
         - Hook / wrap `IDXGISwapChain::Present` to prevent blocking waits in DWM composition locks, allowing the GPU to push full framerate to all active viewports.
     - **Disk I/O & Archive File Cache Optimization**:
       - Add caching optimization flags to Win32 file hooks (`FILE_FLAG_RANDOM_ACCESS`) so the Windows file cache efficiently serves shared `.cas` / `.toc` chunk data without storage bottleneck stalls.
-  - **Slice 8.3: Modular Engine Primitives for Future Modders (Decisions 70, 73)**:
+  - **Slice 8.3: Universal Plugin Tab-Injection & Tab-Filtering UI API (`reskate.menu.tab`, Decision 92)**:
+    - Add a clean, plug-and-play C++ plugin UI system (`Extension/Plugins/plugin_api_ui.cpp`, `plugin_ui.h`, `Extension/UI/Overlay/hub_page.cpp`, `skate_menu.cpp`, `multiplayer_menu.cpp`, `Extension/UI/NativeMenu/native_menu.cpp`) guarded by the existing `"menu"` permission:
+      - **Unified Page Targeting (`reskate.menu.tab(target, title, [opts,] build)`)**: Supports injecting a custom tab into **both** ReSkate Pause Menu pages (`"pause.social"` / `"pause.multiplayer"`, `"pause.mod_options"`, `"pause.mod_manager"`) and `Insert` Overlay pages (`"overlay.multiplayer"`, `"overlay.skater"`, `"overlay.world"`, `"overlay.settings"`, `"overlay.hub"`).
+      - **Standard `ui` Builder & Auto-Theming**: Passes the exact same `ui` widget builder used by `reskate.menu.page` (`ui:button`, `ui:toggle`, `ui:choice`, `ui:slider`, `ui:section`, `ui:columns`, `ui:note`, `ui:warn`, `ui:info`, `ui:tabs`). The renderer automatically styles and adapts those widgets to the host surface (3840x2160 dark tile + blue-focus D-pad navigation in `hub_page.cpp`, or card kit in `skate_menu.cpp`).
+      - **Nested Sub-Tabs (`ui:tabs`)**: When a plugin calls `ui:tabs(...)` inside an injected tab, it renders cleanly as a secondary sub-tab bar inside the body (D-pad/click navigable without colliding with the outer host page tab strip), enabling Splitscreen's 5 category tabs (`Players | Displays | Audio | Graphics | Gameplay`) inside the Social/Multiplayer page directly from Luau.
+      - **Ordering, Overflow & Zero-Duplication**: Appends to the end of the host strip by default with optional `opts.order` / `opts.after`; supports horizontal scrolling / overflow chevrons (`<` / `>`) if injected tabs exceed strip width; plugins calling `reskate.menu.tab(...)` appear only at their injected tab(s) unless they also explicitly call `reskate.menu.page(...)`.
+      - **General Tab-Filtering API**: Expose general C++ tab visibility & filtering primitives to Luau (under `"menu"`)—supporting per-tab `opts.visible` predicates and general tab/host filter rules—so any future plugin can hide/restrict host page tabs contextually (replacing Splitscreen's bespoke guest tab filtering in `native_menu.cpp` / `hub_page.cpp` cleanly).
+    - **Security Tests**: Add unit tests in `Extension/Plugins/Test/plugin_tests.cpp` verifying tab injection/filtering behavior and confirming that a plugin without the `"menu"` permission cannot call `reskate.menu.tab` or tab-filtering helpers.
+  - **Slice 8.4: C++ / Luau Boundary Audit, Minimization & Dead-Code Cleanup** (Completed):
+    - Audit all C++ modifications across `Extension/Splitscreen/`, `Extension/Boot/`, `Extension/Plugins/`, `Extension/UI/`, and launcher/session touchpoints, doing our best to **minimize and cleanly organize** the C++ footprint (keeping low-level Win32/hooks/native primitives compact and well-structured).
+    - Move **whatever logic can cleanly live in Lua** into `Mods/splitscreen/plugin/`—including migrating Splitscreen's menu & guest tab filtering onto the general `reskate.menu.tab` / tab-filtering API (Slice 8.3) and leveraging existing `reskate.*` APIs (`reskate.files`, `reskate.picture`, `reskate.font`, `reskate.screen.shader`, `reskate.ui`, etc.) wherever they eliminate custom C++.
+    - **Strip dead code**: remove unused functions, orphaned helpers, redundant wrappers, obsolete flags, and leftover prototype scaffolding across both C++ and Luau.
+  - **Slice 8.5: Modular Engine Primitives for Future Modders (Decisions 70, 73)** (Completed):
     - Replace monolithic `reskate.splitscreen.*` APIs with reusable, general engine namespaces adhering strictly to `AGENTS.md` ("The SDK offers general APIs, not modes"):
       - `reskate.process.*`: Win32 child process spawning with Job Object lifecycle management, inheritance controls, and command-line propagation.
       - `reskate.window.*`: Borderless window positioning, rect calculations, multi-display enumeration with friendly monitor names (`GetMonitorInfoW` / `QueryDisplayConfig`), display identification overlay triggers, and ProtoInput-style background fake focus.
       - `reskate.input.*`: Low-level XInput pad routing, per-instance virtualization slot filtering, and rumble pass-through controls.
       - `reskate.audio.*`: Master WASAPI session volume matrix manipulation, per-instance stereo pan coefficients, and music stream tap downmixing.
+      - `reskate.menu.tab.*`: Document the universal tab-injection and tab-filtering API alongside clean examples for future ReSkate mod developers.
     - Document each API with clean type annotations and example Luau scripts for future ReSkate mod developers.
-  - **Slice 8.4: Future-Proofing & Multi-Build Compatibility**:
+  - **Slice 8.6: Future-Proofing & Multi-Build Compatibility**:
     - Verify that every game address, offset, and patch lives cleanly under `Engine/Game/Build/<build>/` with prefix byte verification guards.
     - Confirm zero hardcoded memory addresses exist in feature code.
-    - Ensure new Skate.exe builds can be supported simply by populating new build address headers.
-  - **Slice 8.5: Upstream ReSkate Pull Request Assembly & Thunderstore Release Packaging**:
+    - Ensure new `Skate.exe` builds can be supported simply by populating new build address headers.
+- **Verification Gate**:
+  - Verbose `[Splitscreen Perf]` logs clearly measure per-instance FPS, 1% lows, RAM, VRAM, and CPU/thread metrics across all active instances.
+  - 3–4 player RAM/VRAM footprint drops substantially (below 12 GB total); CPU context switching and GPU presentation stalls eliminated, yielding smooth high framerates on multi-core PCs.
+  - Any plugin with `"menu"` permission can plug-and-play inject custom tabs (with nested `ui:tabs` sub-tabs and general tab filtering) into Pause Menu (`pause.social`, `pause.mod_options`) or `Insert` Overlay pages (`overlay.*`), with Splitscreen cleanly hosted as a Social tab via pure Luau.
+  - `ReSkate.dll` contains zero hardcoded splitscreen game modes — only general, reusable engine primitives; splitscreen operates 100% via the Luau plugin.
+  - Clean `/W4 /WX` build and full unit tests pass; deployed to `D:\Test Reskate`.
+
+---
+
+### Phase 9: Version 4 - Playtesting, Bug-Fix Hardening, Upstream PR & Public Release
+- **Goal**: Execute multiple structured rounds of real-world couch co-op testing on `D:\Test Reskate`, resolve all edge-case bugs uncovered during stress testing, lock in regression tests, assemble a clean upstream pull request for `Dingo-Shenanigans/ReSkate`, and package the official Thunderstore release.
+- **Assigned Worker Role**: QA Hardening & Release Engineering Lead.
+- **Iterative Micro-Slices**:
+  - **Slice 9.1: Multi-Round Playtesting & Bug-Fix Hardening**:
+    - **Strict One-Bug-at-a-Time Root-Cause Workflow**:
+      1. Pick **one** open `BUG-###` item from the Tracked Bugs Backlog below at a time.
+      2. Perform deep code analysis of the affected subsystem(s), and **before locking in or concluding the fix**, ask the user to test specific targeted scenarios, variations, or edge cases in-game to confirm the true root cause and uncover any hidden related failure modes.
+      3. Implement the clean root-cause fix, add targeted unit/regression tests in `Extension/Splitscreen/Test/splitscreen_tests.cpp`, verify zero warnings under `/W4 /WX`, deploy to `D:\Test Reskate`, and obtain manual user verification (checking off `[x]`) before advancing to the next `BUG-###`.
+    - Conduct systematic playtest rounds across 1P, 2P, 3P (T-Split), and 4P (2x2 Grid) sessions, including mixed multi-monitor HDR/SDR configurations.
+    - Validate verbose `[Splitscreen Perf]` metrics, stability across rapid join/dropout sequences, controller hot-swap/reconnects, map transitions, CAS customization, separated/combined audio modes, and Phase 7 online lockouts.
+    - **Tracked Bugs Backlog (Playtest Triage List)**:
+      - [x] **BUG-001** [Severity: Medium] (3P -> 2P / Single-Monitor): **2P Vertical split config not restored after P3 dropout** — **Repro:** Set 2P layout to Vertical (Left/Right), have P3 join (switches to 3P T-split), then have P3 drop out. | **Actual:** P1 and P2 revert to a Horizontal split instead of Vertical. | **Expected:** P1 and P2 should restore to the saved 2P Vertical split configuration. | **Area:** `Mods/splitscreen/plugin/main.lua` (`monitor_config_2p` / dropout re-tiling), `Extension/Splitscreen/splitscreen_windows.cpp` *(Verified resolved in-game)*
+      - [x] **BUG-002** [Severity: Medium] (3P–4P / START Join): **START-to-join blocked while another guest is still loading** — **Repro:** Press START on an unassigned controller to join a guest; while that guest's game is still loading, press START on another unassigned controller to join a third/fourth player. | **Actual:** Must wait for the joining guest's game to finish fully loading before another guest can join via START. | **Expected:** Another guest should be able to join via START without waiting for the previous joining guest to finish loading. | **Area:** `Extension/Splitscreen/splitscreen_service.cpp` / `splitscreen_spawn.cpp` (`JoinPromptStateMachine`) *(Fixed & verified in-game)*
+      - [x] **BUG-003** [Severity: Medium] (P1 / Graphics Profile Restore): **Singleplayer DLSS quality (DLAA) not restored after exiting splitscreen** — **Repro:** Set singleplayer graphics DLSS quality to DLAA, start splitscreen, then despawn/return back to singleplayer. | **Actual:** DLSS quality is set to Performance instead of DLAA upon returning to singleplayer. | **Expected:** Singleplayer DLSS quality should be restored to DLAA (pre-splitscreen `skate.T` setting). | **Area:** `Extension/Boot/user_data_redirect.cpp`, `Extension/Rendering/graphics_labels.cpp` (`TierManager` / `skate.T` profile restore) *(Fixed & verified in-game)*
+      - [x] **BUG-004** [Severity: Low] (Pause Menu / UI Navigation): **Extra Back press required on blank pause menu screen when exiting Plugin → Splitscreen menu** — **Repro:** Open Pause Menu → Plugins → Splitscreen menu, then press Back to exit. | **Actual:** Lands on a blank pause menu screen, requiring 1 extra Back press to close. | **Expected:** Exiting from the Splitscreen menu should return cleanly to the parent menu or close the pause menu without an intermediate blank screen. | **Area:** `Extension/UI/Overlay/hub_page.cpp`, `Mods/splitscreen/plugin/main.lua` *(Verified no longer reproducible in-game)*
+      - [x] **BUG-005** [Severity: Medium] (All Instances / Auto-Optimizer): **Auto-optimizer runs during map load before all players finish loading** — **Repro:** With splitscreen active and Automatically Optimize enabled, load into a new map. | **Actual:** Graphics auto-optimization starts before all active instances have finished loading into the map. | **Expected:** Hold off starting the auto-optimizer dial-in window until P1 and all active guests have finished loading in. | **Area:** `Extension/Splitscreen/splitscreen_service.cpp`, `Mods/splitscreen/plugin/main.lua` (`trigger_optimization_window`) *(Verified no longer reproducible in-game)*
+      - [ ] **BUG-006** [Severity: High] (4P / Map Switch): **Instances hang on infinite loading screen when switching maps with guests** — **Repro:** With splitscreen guests connected (4P), use ReSkate's map switcher to change maps (e.g. San Vansterdam → modded map `dingolevel_reskate_tokyo_2026`, or modded map → San Vansterdam). Note: guests load into the modded map fine if they start there. | **Actual:** Switching maps leaves `P2`–`P4` (or all instances) stuck on the loading screen indefinitely; guest logs (`ReSkate_Guest.log`) show `SteamNetworkingSockets shutdown` (`reason=2999`) and `Native party: disconnected` during the transition. | **Expected:** P1 and all guests should transition cleanly to the new map and stay connected in the loopback session. | **Area:** `Extension/Multiplayer/Session/` (map transition / `SteamNetworkingSockets`), `Extension/Splitscreen/splitscreen_service.cpp`
+      - [ ] **BUG-007** [Severity: High] (4P / P1 Menu Input): **P1 menu navigation drops inputs and requires repeated button presses with 4 players** — **Repro:** Have 3 guests joined (4P session), then navigate pause/in-game menus on P1 with a controller. | **Actual:** Menu navigation on P1 is very unresponsive; buttons must be pressed several times to register. | **Expected:** P1 menu navigation should respond reliably on the first button press without dropped inputs. | **Area:** `Extension/Splitscreen/splitscreen_input.cpp`, `Extension/UI/Overlay/` (focus / XInput polling / frame pacing)
+      - [ ] **BUG-008** [Severity: High] (2P / ReSkate Launcher Offline Mode): **Guest spawns but fails to join host loopback session when Offline Mode is enabled** — **Repro:** Toggle Offline Mode ON in ReSkate Launcher, launch the game, and have P2 join splitscreen. | **Actual:** P2 guest instance spawns, but does not join P1 host's local loopback session. | **Expected:** P2 should connect to P1's local loopback session (`127.0.0.1:25200`) normally even when Offline Mode is toggled on in the launcher. | **Area:** `Extension/Splitscreen/splitscreen_spawn.cpp`, `Extension/Multiplayer/Session/` (offline mode vs. loopback session)
+      - [ ] **BUG-009** [Severity: Medium] (3P–4P / P3 & P4 Join Placement): **P3 and P4 do not teleport near P1 upon joining** — **Repro:** Have P2, P3, and P4 join a splitscreen session. | **Actual:** Upon joining, P2 is teleported to P1's left, but P3 and P4 are not teleported to P1. | **Expected:** Upon joining, P2 should teleport to P1's left, P3 to P1's right, and P4 behind P1. | **Area:** `Mods/splitscreen/plugin/main.lua`, `Extension/Splitscreen/splitscreen_service.cpp` (safe drop-in placement / teleport on join)
+      - [ ] **BUG-010** [Severity: Medium] (Graphics / World Detail): **World Detail keeps getting reset to Low** — **Repro:** Set World Detail above Low and play / apply graphics settings or transition states. | **Actual:** World Detail keeps getting reset to Low. | **Expected:** World Detail should persist at the user's configured setting without resetting to Low. | **Area:** `Extension/Rendering/graphics_labels.cpp`, `Extension/Splitscreen/splitscreen_graphics.cpp`, `Extension/Boot/user_data_redirect.cpp`
+      - [ ] **BUG-011** [Severity: Medium] (Graphics Menu / Keyboard Input): **ALT key acts stuck down when opening the Graphics menu** — **Repro:** Open the Graphics menu in-game. | **Actual:** The `ALT` key behaves as if it is being held down until `ALT` is physically pressed on the keyboard. | **Expected:** Opening the Graphics menu should not leave `ALT` stuck in a pressed state. | **Area:** `Extension/Splitscreen/splitscreen_input.cpp`, `Extension/Rendering/graphics_labels.cpp`, `Extension/Splitscreen/splitscreen_graphics.cpp`
+      - [ ] **BUG-012** [Severity: Low] (Settings / Auto-Optimizer): **Splitscreen target minimum FPS does not save between launches** — **Repro:** Change the Splitscreen target minimum FPS setting, exit the game, and relaunch. | **Actual:** The target minimum FPS reverts to its default value instead of persisting. | **Expected:** The configured target minimum FPS should be saved and restored across game launches. | **Area:** `Mods/splitscreen/plugin/main.lua`, `Extension/Splitscreen/splitscreen_service.cpp` (persisted plugin/splitscreen settings)
+  - **Slice 9.2: Upstream ReSkate Pull Request Assembly & Thunderstore Release Packaging** *(moved from former Slice 8.5)*:
     - Verify the core engine PR compiles cleanly with `/W4 /WX` across all presets (`vs2022-x64` and `vs2022-x64-dev`).
-    - Run the complete automated test suite (`dingosdk_splitscreen_tests`, `dingosdk_plugin_tests`, etc.).
+    - Run the complete automated test suite (`dingosdk_splitscreen_tests`, `dingosdk_plugin_tests`, `dingosdk_multiplayer_*_tests`).
     - Package the standalone splitscreen Thunderstore mod in `Mods/splitscreen/` with `manifest.json`, high-res `icon.png`, and comprehensive `README.md`.
     - Prepare a surgical, clean pull request for `Dingo-Shenanigans/ReSkate`.
 - **Verification Gate**:
-  - 3-4 player RAM footprint drops substantially (below 12 GB total); CPU context switching and GPU presentation stalls eliminated, yielding smooth high framerates on multi-core PCs.
-  - `ReSkate.dll` contains zero hardcoded splitscreen game modes -- only general, reusable engine primitives.
-  - Splitscreen operates 100% via the Luau plugin using the new modular APIs.
-  - All unit tests pass with zero warnings; clean upstream PR ready; Thunderstore package ready for upload.
+  - Zero known crashes or regressions after multi-round playtesting.
+  - All automated tests pass with zero warnings under `/W4 /WX`.
+  - Upstream PR ready and Thunderstore zip verified cleanly.
 
 ---
 
@@ -1405,3 +1454,28 @@ flowchart TD
   - **Multi-Instance Engine & GPU Stall Fixes (`8597e1bc`, `67593a1e`, `7aa2c6ed`)**: Integrated single-heap GI descriptor heap layout (`descriptor_heap_size.cpp`), macOS Wine job worker wait-state guards (`engine_tweaks.cpp`), and DLSS frame generation resource retention (`frame_generation_retain.cpp`).
   - **Host Menu Lobby Limit Clamping (`e4b7eacd`, `multiplayer_menu.cpp`)**: Phase 7 host lockout UI seamlessly preserves `ImGuiSliderFlags_AlwaysClamp` on `multiplayer_lobby_player_limit` (32 players).
   - **Permissions Registry (`plugin_manifest.cpp`, `plugin_approval.cpp`)**: Merged all 6 new upstream capabilities (`effects.game`, `screen.shader`, `world.shader`, `world.sets`, `skater.copy`, `files.folders`) with `"splitscreen"` for 71 total recognized permissions.
+
+### Decision 91: Per-Instance Verbose Performance Telemetry & Phased Release Separation (Phase 9)
+- **Structured Performance Logging Before Optimization (Slice 8.1)**:
+  - Before applying aggressive thread-pool clamping, `RESKATE_MESH_POOL_MB` caps, or DXGI tearing changes in Slice 8.2, every `Skate.exe` instance must be able to emit quantitative telemetry.
+  - When `is_verbose_logging()` is enabled, each instance logs periodic `[Splitscreen Perf]` snapshots containing: instance slot (`P1`..`P4`), active player count, Avg FPS / 1% low FPS / frame time (ms), Working Set & Private Commit MB (`GetProcessMemoryInfo`), DXGI local VRAM usage/budget (`IDXGIAdapter3::QueryVideoMemoryInfo`), process CPU %, thread count, and active render/pool limits.
+  - Allows empirical side-by-side comparison across each Phase 8 optimization slice without guesswork.
+- **Dedicated Hardening & Release Gate (Phase 9)**:
+  - Separating **Phase 8** (performance & modular refactoring) from **Phase 9** (multi-round testing, bug fixing, upstream PR, and Thunderstore packaging) ensures multiple real-world playtest passes and regression fixes occur before anything is packaged as release-ready.
+
+### Decision 92: Universal Plugin Tab-Injection & Tab-Filtering API (`reskate.menu.tab`, Slice 8.3)
+- **Unified Target Model (`Pause Menu` & `Insert Overlay`)**:
+  - `reskate.menu.tab(target, title, [opts,] build)` accepts normalized target identifiers spanning both ReSkate's native Pause Menu pages (`"pause.social"` / `"pause.multiplayer"`, `"pause.mod_options"`, `"pause.mod_manager"`) and `Insert` Overlay pages (`"overlay.multiplayer"`, `"overlay.skater"`, `"overlay.world"`, `"overlay.settings"`, `"overlay.hub"`).
+- **Plug-n-Play Builder & Theme Adaptation**:
+  - Passes the exact standard `ui` builder (`reskate.menu.page` widget set) to `build(ui)`.
+  - The host renderer automatically adapts styles, controller navigation, and layout proportions to match either `hub_page.cpp` (Pause Menu 3840x2160 dark tiles & blue focus) or `skate_menu.cpp` (`Insert` overlay card kit), so plugin authors write UI logic once.
+- **Nested Sub-Tabs Support**:
+  - `ui:tabs(...)` invoked inside an injected tab renders as a secondary sub-tab bar inside the tab body (independent from the outer page tab strip), enabling multi-category plugin tabs such as Splitscreen's `Players | Displays | Audio | Graphics | Gameplay`.
+- **Ordering, Scrolling Overflow & Zero Duplication**:
+  - Tabs append at the end of the host strip by default, with optional `opts.order` / `opts.after` placement hints.
+  - Exceeding strip width triggers clean horizontal scrolling / `<` `>` overflow controls.
+  - Plugins using `reskate.menu.tab(...)` render exclusively inside their injected tab(s) without forcing an extra entry in the `PLUGINS` rail unless they also call `reskate.menu.page(...)`.
+- **General C++ Tab-Filtering API**:
+  - Exposes general C++ tab-visibility / filtering primitives under the `"menu"` permission (per-tab `opts.visible` predicates plus general host tab filtering APIs), replacing bespoke Splitscreen guest tab filtering in `native_menu.cpp` / `hub_page.cpp` with a general SDK tool any plugin can use.
+- **Permission Gate**:
+  - Reuses the existing `"menu"` manifest permission in `plugin_manifest.cpp` and includes unit tests in `Extension/Plugins/Test/plugin_tests.cpp` verifying plugins without `"menu"` permission are refused.

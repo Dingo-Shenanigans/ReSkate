@@ -259,8 +259,10 @@ void log_xinput_poll(const char* src, unsigned long query_slot, unsigned long ph
     static std::atomic<std::uint64_t> last_log_tick{0};
     static std::atomic<unsigned short> last_logged_buttons{0};
     const auto now = GetTickCount64();
+    const auto prev_tick = last_log_tick.load(std::memory_order_relaxed);
+    const auto elapsed = (now >= prev_tick) ? (now - prev_tick) : 0;
     const bool changed = (buttons != last_logged_buttons.exchange(buttons));
-    if (changed || sticks_active || (now - last_log_tick.load(std::memory_order_relaxed) > 3000)) {
+    if ((changed && elapsed >= 100) || (sticks_active && elapsed >= 1000) || (elapsed > 3000)) {
         last_log_tick.store(now, std::memory_order_relaxed);
         try {
             logging::log(logging::Level::info, logging::Channel::input,
@@ -342,20 +344,6 @@ void set_guest_pad(std::uint32_t pad_slot) noexcept {
     if (pad_slot >= 4) return;
     c.guest_pad_slot = pad_slot;
     sync_atomics(c);
-}
-
-std::uint32_t next_connected_pad(std::uint32_t current_pad) noexcept {
-    for (std::uint32_t offset = 1; offset <= 4; ++offset) {
-        const std::uint32_t candidate = (current_pad + offset) % 4;
-        if (is_pad_connected(candidate)) return candidate;
-    }
-    return current_pad;
-}
-
-JoinPromptState get_join_prompt_state() noexcept {
-    auto& c = ctx();
-    std::lock_guard lock(c.mutex);
-    return c.join_prompt.state();
 }
 
 } // namespace dingosdk::splitscreen

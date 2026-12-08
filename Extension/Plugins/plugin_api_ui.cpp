@@ -107,12 +107,16 @@ plugin_ui::Style style_of(lua_State* L, int index) {
     lua_pop(L, 1);
     return style;
 }
-const plugin_ui::Action* pending(Plugin& plugin, const std::vector<plugin_ui::Action>& actions, const std::string& panel,
+const plugin_ui::Action* pending(Plugin& plugin, std::vector<plugin_ui::Action>& actions, const std::string& panel,
                                  const std::string& widget) {
     (void)plugin;
     const auto found = std::find_if(actions.rbegin(), actions.rend(),
         [&](const auto& action) { return action.panel == panel && action.widget == widget; });
-    return found == actions.rend() ? nullptr : &*found;
+    if (found == actions.rend()) return nullptr;
+    thread_local plugin_ui::Action consumed;
+    consumed = *found;
+    actions.erase(std::next(found).base());
+    return &consumed;
 }
 }
 
@@ -619,6 +623,162 @@ struct UiApi {
         lua_pushvalue(L, 2);
         plugin.panels_.push_back({title, lua_ref(L, -1)});
         lua_pop(L, 1);
+        return 0;
+    }
+    // menu.tab(target, title, [opts,] build): injects a custom tab into a Pause Menu or Insert Overlay page strip.
+    static int tab(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "menu", "reskate.menu.tab");
+        const auto raw_target = checked_text(L, 1, 40, "a tab's target");
+        const auto target = plugin_ui::normalize_tab_target(raw_target);
+        if (target.empty())
+            luaL_argerror(L, 1, "target is \"pause.social\", \"pause.mod_options\", \"pause.mod_manager\", \"overlay.multiplayer\", \"overlay.skater\", \"overlay.world\", \"overlay.build\", \"overlay.settings\" or \"overlay.hub\"");
+        const auto title = checked_text(L, 2, 24, "a tab's title");
+        if (title.empty()) luaL_argerror(L, 2, "a tab needs a title");
+        int fn_idx = 3;
+        int cols = 0;
+        int order = 0;
+        std::string after;
+        bool visible = true;
+        int visible_fn = 0;
+        if (lua_istable(L, 3)) {
+            fn_idx = 4;
+            lua_getfield(L, 3, "columns");
+            if (lua_isnumber(L, -1)) cols = std::clamp(static_cast<int>(lua_tointeger(L, -1)), 1, 2);
+            lua_pop(L, 1);
+            lua_getfield(L, 3, "order");
+            if (lua_isnumber(L, -1)) order = std::clamp(static_cast<int>(lua_tointeger(L, -1)), -1000, 1000);
+            lua_pop(L, 1);
+            lua_getfield(L, 3, "after");
+            if (!lua_isnil(L, -1)) after = checked_text(L, -1, 40, "opts.after");
+            lua_pop(L, 1);
+            lua_getfield(L, 3, "visible");
+            if (lua_isfunction(L, -1)) {
+                lua_pushvalue(L, -1);
+                visible_fn = lua_ref(L, -1);
+                lua_pop(L, 1);
+            } else if (!lua_isnil(L, -1)) {
+                visible = lua_toboolean(L, -1) != 0;
+            }
+            lua_pop(L, 1);
+        }
+        if (!lua_isfunction(L, fn_idx)) {
+            if (visible_fn) lua_unref(L, visible_fn);
+            luaL_checktype(L, fn_idx, LUA_TFUNCTION);
+        }
+        for (auto& existing : plugin.tabs_) {
+            if (existing.target == target && existing.title == title) {
+                if (existing.function) lua_unref(L, existing.function);
+                if (existing.visible_fn) lua_unref(L, existing.visible_fn);
+                lua_pushvalue(L, fn_idx);
+                existing.function = lua_ref(L, -1);
+                lua_pop(L, 1);
+                existing.columns = cols;
+                existing.order = order;
+                existing.after = std::move(after);
+                existing.visible = visible;
+                existing.visible_fn = visible_fn;
+                return 0;
+            }
+        }
+        if (plugin.tabs_.size() >= plugin.limits_.panels) {
+            if (visible_fn) lua_unref(L, visible_fn);
+            luaL_error(L, "more than %d tabs", static_cast<int>(plugin.limits_.panels));
+        }
+        lua_pushvalue(L, fn_idx);
+        const int fn_ref = lua_ref(L, -1);
+        lua_pop(L, 1);
+        plugin.tabs_.push_back({target, title, fn_ref, cols, order, std::move(after), visible, visible_fn});
+        return 0;
+    }
+    static void apply_tab_visibility(lua_State* L, Plugin& plugin, const std::string& target, const std::string& name, bool visible) {
+        for (auto& t : plugin.tabs_) {
+            if ((target == "*" || t.target == target) && _stricmp(t.title.c_str(), name.c_str()) == 0) {
+                t.visible = visible;
+            }
+        }
+        plugin_ui::set_host_tab_hidden(target, name, !visible);
+        if (target == "pause" || target == "*") {
+            if (visible) game_of(plugin).menu_enable_option(name);
+            else game_of(plugin).menu_disable_option(name);
+        }
+        (void)L;
+    }
+    static int set_tab_visible_impl(lua_State* L, bool visible, const char* api_name) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "menu", api_name);
+        const auto raw_target = checked_text(L, 1, 40, "a tab target");
+        const auto target = plugin_ui::normalize_filter_target(raw_target);
+        if (target.empty())
+            luaL_argerror(L, 1, "target is \"*\", \"pause\", \"overlay\", \"pause.social\", \"pause.mod_options\", \"pause.mod_manager\", \"overlay.multiplayer\", \"overlay.skater\", \"overlay.world\", \"overlay.build\", \"overlay.settings\" or \"overlay.hub\"");
+        if (lua_istable(L, 2)) {
+            const int len = static_cast<int>(lua_objlen(L, 2));
+            for (int i = 1; i <= len; ++i) {
+                lua_rawgeti(L, 2, i);
+                if (lua_isstring(L, -1)) {
+                    apply_tab_visibility(L, plugin, target, lua_tostring(L, -1), visible);
+                }
+                lua_pop(L, 1);
+            }
+        } else {
+            const auto name = checked_text(L, 2, 64, "a tab title");
+            if (name.empty()) luaL_argerror(L, 2, "a tab needs a title");
+            apply_tab_visibility(L, plugin, target, name, visible);
+        }
+        return 0;
+    }
+    static int hide_tab(lua_State* L) { return set_tab_visible_impl(L, false, "reskate.menu.hide_tab"); }
+    static int show_tab(lua_State* L) { return set_tab_visible_impl(L, true, "reskate.menu.show_tab"); }
+    static int set_tab_visible(lua_State* L) {
+        const bool vis = lua_toboolean(L, 3) != 0;
+        return set_tab_visible_impl(L, vis, "reskate.menu.set_tab_visible");
+    }
+    static int is_tab_hidden(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "menu", "reskate.menu.is_tab_hidden");
+        const auto raw_target = checked_text(L, 1, 40, "a tab target");
+        const auto target = plugin_ui::normalize_filter_target(raw_target);
+        if (target.empty()) luaL_argerror(L, 1, "unknown tab target");
+        const auto name = checked_text(L, 2, 64, "a tab title");
+        bool hidden = plugin_ui::is_host_tab_hidden(target, name);
+        if (!hidden) {
+            for (const auto& t : plugin.tabs_) {
+                if ((target == "*" || t.target == target) && _stricmp(t.title.c_str(), name.c_str()) == 0) {
+                    if (!t.visible) hidden = true;
+                }
+            }
+        }
+        lua_pushboolean(L, hidden ? 1 : 0);
+        return 1;
+    }
+    static int hidden_tabs(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "menu", "reskate.menu.hidden_tabs");
+        std::string target;
+        if (!lua_isnoneornil(L, 1)) {
+            target = plugin_ui::normalize_filter_target(checked_text(L, 1, 40, "a tab target"));
+            if (target.empty()) luaL_argerror(L, 1, "unknown tab target");
+        }
+        const auto list = plugin_ui::hidden_host_tabs(target);
+        lua_createtable(L, static_cast<int>(list.size()), 0);
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            lua_pushlstring(L, list[i].data(), list[i].size());
+            lua_rawseti(L, -2, static_cast<int>(i + 1));
+        }
+        return 1;
+    }
+    static int clear_hidden_tabs(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "menu", "reskate.menu.clear_hidden_tabs");
+        std::string target;
+        if (!lua_isnoneornil(L, 1)) {
+            target = plugin_ui::normalize_filter_target(checked_text(L, 1, 40, "a tab target"));
+            if (target.empty()) luaL_argerror(L, 1, "unknown tab target");
+        }
+        for (auto& t : plugin.tabs_) {
+            if (target.empty() || target == "*" || t.target == target) t.visible = true;
+        }
+        plugin_ui::clear_hidden_host_tabs(target);
         return 0;
     }
     static int disable_option(lua_State* L) {
@@ -1208,6 +1368,13 @@ void UiApi::install(Plugin& plugin, lua_State* L) {
     add_functions(L, "ui", {{"toast", F::toast}});
     add_functions(L, "menu", {{"panel", F::panel},
                               {"page", F::page},
+                              {"tab", F::tab},
+                              {"hide_tab", F::hide_tab},
+                              {"show_tab", F::show_tab},
+                              {"set_tab_visible", F::set_tab_visible},
+                              {"is_tab_hidden", F::is_tab_hidden},
+                              {"hidden_tabs", F::hidden_tabs},
+                              {"clear_hidden_tabs", F::clear_hidden_tabs},
                               {"disable_option", F::disable_option},
                               {"enable_option", F::enable_option},
                               {"clear_disabled_options", F::clear_disabled_options},

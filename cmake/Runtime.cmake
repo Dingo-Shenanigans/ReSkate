@@ -210,6 +210,9 @@ add_library(dingosdk_runtime SHARED
     Extension/Skater/no_bail.cpp
     Extension/Splitscreen/splitscreen_state.cpp
     Extension/Splitscreen/splitscreen_cpu.cpp
+    Extension/Splitscreen/splitscreen_perf.cpp
+    Extension/Splitscreen/splitscreen_pacer.cpp
+    Extension/Splitscreen/splitscreen_scaling.cpp
     Extension/Splitscreen/splitscreen_graphics.cpp
     Extension/Splitscreen/splitscreen_windows.cpp
     Extension/Splitscreen/splitscreen_focus.cpp

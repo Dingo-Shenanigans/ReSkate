@@ -1,4 +1,5 @@
 #include "remote_collision.h"
+#include "Extension/AnimationStudio/anim_core.h"
 #include "Extension/Multiplayer/Session/peer_slots.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/memory.h"
@@ -12,6 +13,8 @@
 #include <atomic>
 #include <cmath>
 #include <format>
+#include <mutex>
+#include <set>
 
 namespace dingosdk::multiplayer {
 namespace {
@@ -92,7 +95,7 @@ bool resolve(std::uintptr_t base) noexcept {
     return true;
 }
 
-// One keyframed capsule: the skater's, or the one along their skateboard.
+// Articulated keyframed capsules: torso, head, legs, and skateboard.
 struct Part {
     Handle body, shape;
     std::array<float, 3> last{};
@@ -101,12 +104,52 @@ struct Part {
 };
 struct Slot {
     std::uintptr_t world{}, context{};
-    Part skater, board;
+    Part torso, head, legs, board;
     std::uint64_t updated_at{}, retry_at{};
 };
 PeerStorage<Slot> &slots() { static auto *value = new PeerStorage<Slot>; return *value; }
 std::atomic<bool> enabled{true};
 std::uint64_t failures{};
+
+struct LeaseBook {
+    std::mutex mutex;
+    std::set<std::string, std::less<>> plugins;
+    std::atomic<bool> active{false};
+    std::uintptr_t saved_core{0};
+    std::uint8_t saved_byte{0};
+    bool has_saved{false};
+};
+LeaseBook &lease_book() {
+    static auto *value = new LeaseBook;
+    return *value;
+}
+
+std::array<float, 4> quat_from_two_vectors(const std::array<float, 3> &from_in, const std::array<float, 3> &to_in) noexcept {
+    const auto norm = [](const std::array<float, 3> &v, const std::array<float, 3> &fb) -> std::array<float, 3> {
+        const float l2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+        if (!(l2 > 1e-10f) || !std::isfinite(l2)) return fb;
+        const float inv = 1.0f / std::sqrt(l2);
+        return {v[0] * inv, v[1] * inv, v[2] * inv};
+    };
+    const auto a = norm(from_in, {0, 1, 0});
+    const auto b = norm(to_in, {0, 1, 0});
+    const float d = std::clamp(a[0] * b[0] + a[1] * b[1] + a[2] * b[2], -1.0f, 1.0f);
+    if (d < -0.9995f) {
+        std::array<float, 3> ortho{b[2], 0.0f, -b[0]};
+        if (ortho[0] * ortho[0] + ortho[2] * ortho[2] < 1e-6f) ortho = {1.0f, 0.0f, 0.0f};
+        ortho = norm(ortho, {1, 0, 0});
+        return {ortho[0], ortho[1], ortho[2], 0.0f};
+    }
+    const std::array<float, 3> c{
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    };
+    const float w = 1.0f + d;
+    const float n = std::sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2] + w * w);
+    if (!(n > 1e-8f) || !std::isfinite(n)) return {0, 0, 0, 1};
+    return {c[0] / n, c[1] / n, c[2] / n, w / n};
+}
 
 std::uintptr_t current_world(const Natives &n) noexcept {
     __try {
@@ -212,16 +255,72 @@ std::uintptr_t pointer(std::uintptr_t object, std::uintptr_t offset = 0) noexcep
 }
 } // namespace
 
+bool poke_byte(std::uintptr_t address, std::uint8_t value) noexcept {
+    __try {
+        std::memcpy(reinterpret_cast<void *>(address), &value, 1);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 bool local_allows_player_collision(std::uintptr_t base, std::uintptr_t entity) noexcept {
     if (!entity || pointer(entity) != base + addr::engine::skater_entity_vtable) return false;
     const auto component = pointer(entity, 0x628); // the skater component (entity init 0x53fe80)
     const auto core = pointer(component, 0x70);
     std::uint8_t on{};
-    const bool allows = component && pointer(component) == base + addr::engine::skater_component_vtable && core &&
-                        pointer(core) == base + addr::no_bail::bail_core_vtable &&
-                        memory::peek(core + core_party_collision, on) && on;
+    const bool valid_core = component && pointer(component) == base + addr::engine::skater_component_vtable && core &&
+                            pointer(core) == base + addr::no_bail::bail_core_vtable &&
+                            memory::peek(core + core_party_collision, on);
+    if (!valid_core) {
+        local_on.store(false, std::memory_order_relaxed);
+        return false;
+    }
+
+    auto &lb = lease_book();
+    const bool leased = lb.active.load(std::memory_order_acquire);
+    if (leased) {
+        std::lock_guard lock(lb.mutex);
+        if (lb.active.load(std::memory_order_relaxed)) {
+            if (!lb.has_saved || lb.saved_core != core) {
+                lb.saved_core = core;
+                lb.saved_byte = on;
+                lb.has_saved = true;
+            }
+            if (!on && poke_byte(core + core_party_collision, 1)) on = 1;
+        }
+    } else if (lb.has_saved) {
+        std::lock_guard lock(lb.mutex);
+        if (lb.has_saved && !lb.active.load(std::memory_order_relaxed) && lb.saved_core == core) {
+            const std::uint8_t restore = lb.saved_byte;
+            lb.has_saved = false;
+            lb.saved_core = 0;
+            if (poke_byte(core + core_party_collision, restore)) on = restore;
+        }
+    }
+
+    const bool allows = on != 0;
     local_on.store(allows, std::memory_order_relaxed);
     return allows;
+}
+
+void set_remote_collision_lease(std::string_view plugin_id, bool active) {
+    if (plugin_id.empty()) return;
+    auto &lb = lease_book();
+    std::lock_guard lock(lb.mutex);
+    if (active) lb.plugins.emplace(plugin_id);
+    else lb.plugins.erase(std::string(plugin_id));
+    lb.active.store(!lb.plugins.empty(), std::memory_order_release);
+}
+
+bool remote_collision_lease_active() noexcept {
+    return lease_book().active.load(std::memory_order_acquire);
+}
+
+void release_remote_collision_leases() {
+    auto &lb = lease_book();
+    std::lock_guard lock(lb.mutex);
+    lb.plugins.clear();
+    lb.active.store(false, std::memory_order_release);
 }
 
 void update_remote_collision(std::uintptr_t base, std::uintptr_t context, const Pose &pose, bool solid,
@@ -229,16 +328,17 @@ void update_remote_collision(std::uintptr_t base, std::uintptr_t context, const 
     try {
         auto &s = slots().current();
         solid = solid && enabled.load(std::memory_order_relaxed);
-        if (!solid && !s.skater.solid && !s.board.solid) return; // nothing to do for players out of reach
+        const bool any_solid = s.torso.solid || s.head.solid || s.legs.solid || s.board.solid;
+        if (!solid && !any_solid) return; // nothing to do for players out of reach
         if (!resolve(base)) return;
         const auto &n = natives();
         const auto world = current_world(n);
         if (!world) return; // kept as they are until the physics is back or replaced
         if (s.world != world || s.context != context) {
-            // Another world (a level load): the old handles belong to it, never touch them. The
-            // same world under another context: switch the old ones off first (guarded).
             if (s.world == world) {
-                switch_off(n, s.skater);
+                switch_off(n, s.torso);
+                switch_off(n, s.head);
+                switch_off(n, s.legs);
                 switch_off(n, s.board);
             }
             s = {};
@@ -247,33 +347,90 @@ void update_remote_collision(std::uintptr_t base, std::uintptr_t context, const 
         }
         s.updated_at = now;
         if (!solid) {
-            switch_off(n, s.skater);
+            switch_off(n, s.torso);
+            switch_off(n, s.head);
+            switch_off(n, s.legs);
             switch_off(n, s.board);
             return;
         }
-        if ((!s.skater.created || !s.board.created) && now >= s.retry_at) {
-            alignas(16) const float bottom[4]{0, proxy_bottom + proxy_radius, 0, 0}, top[4]{0, proxy_top - proxy_radius, 0, 0};
-            // Along the deck: the skateboard's length is its local Z (the truck positions' axis).
-            alignas(16) const float back[4]{0, 0.08f, -0.3f, 0}, front[4]{0, 0.08f, 0.3f, 0};
-            if ((!s.skater.created && !create_part(n, world, s.skater, bottom, top, proxy_radius)) ||
-                (!s.board.created && !create_part(n, world, s.board, back, front, 0.12f))) {
+        if ((!s.torso.created || !s.head.created || !s.legs.created || !s.board.created) && now >= s.retry_at) {
+            alignas(16) const float torso_a[4]{0, -0.25f, 0, 0}, torso_b[4]{0, 0.30f, 0, 0};
+            alignas(16) const float head_a[4]{0, -0.05f, 0, 0}, head_b[4]{0, 0.10f, 0, 0};
+            alignas(16) const float legs_a[4]{0, 0.10f, 0, 0}, legs_b[4]{0, 0.78f, 0, 0};
+            alignas(16) const float back[4]{0, 0.06f, -0.38f, 0}, front[4]{0, 0.06f, 0.38f, 0};
+            if ((!s.torso.created && !create_part(n, world, s.torso, torso_a, torso_b, 0.24f)) ||
+                (!s.head.created && !create_part(n, world, s.head, head_a, head_b, 0.15f)) ||
+                (!s.legs.created && !create_part(n, world, s.legs, legs_a, legs_b, 0.22f)) ||
+                (!s.board.created && !create_part(n, world, s.board, back, front, 0.11f))) {
                 s.retry_at = now + 5000000;
                 if (failures++ < 5)
                     logging::log(logging::Level::warning, logging::Channel::runtime,
                                  "Player collision: a collision capsule could not be created; trying again in 5 s.");
             }
         }
-        // Upright at the skater's root, as retail's proxy stands.
-        if (s.skater.created) move_part(n, s.skater, pose.root.position, {0, 0, 0, 1}, now);
+
+        // Compute articulated torso, head, and legs world transforms from live Pose::skater when available.
+        std::array<float, 3> torso_pos{pose.root.position[0], pose.root.position[1] + 1.10f, pose.root.position[2]};
+        std::array<float, 4> torso_rot{0, 0, 0, 1};
+        std::array<float, 3> head_pos{pose.root.position[0], pose.root.position[1] + 1.62f, pose.root.position[2]};
+        std::array<float, 4> head_rot{0, 0, 0, 1};
+        std::array<float, 3> legs_pos = pose.root.position;
+        std::array<float, 4> legs_rot{0, 0, 0, 1};
+
+        if (pose.skater.size() > 103) {
+            thread_local std::vector<anim_studio::Joint> sk;
+            sk.clear();
+            sk.reserve(pose.skater.size());
+            for (const auto &t : pose.skater) sk.push_back({t.scale, t.rotation, t.position});
+            const auto hips = anim_studio::world(sk, 7);
+            const auto chest = anim_studio::world(sk, 44);
+            const auto head = anim_studio::world(sk, 103);
+            if (anim_studio::finite(hips) && anim_studio::finite(chest)) {
+                torso_pos = {
+                    0.5f * (hips.position[0] + chest.position[0]),
+                    0.5f * (hips.position[1] + chest.position[1]),
+                    0.5f * (hips.position[2] + chest.position[2]),
+                };
+                torso_rot = quat_from_two_vectors({0, 1, 0}, {
+                    chest.position[0] - hips.position[0],
+                    chest.position[1] - hips.position[1],
+                    chest.position[2] - hips.position[2],
+                });
+                if (pose.skater.size() > 343) {
+                    const auto rfoot = anim_studio::world(sk, 10);
+                    const auto lfoot = anim_studio::world(sk, 343);
+                    if (anim_studio::finite(rfoot) && anim_studio::finite(lfoot)) {
+                        legs_pos = {
+                            0.5f * (rfoot.position[0] + lfoot.position[0]),
+                            0.5f * (rfoot.position[1] + lfoot.position[1]),
+                            0.5f * (rfoot.position[2] + lfoot.position[2]),
+                        };
+                        legs_rot = quat_from_two_vectors({0, 1, 0}, {
+                            hips.position[0] - legs_pos[0],
+                            hips.position[1] - legs_pos[1],
+                            hips.position[2] - legs_pos[2],
+                        });
+                    }
+                }
+            }
+            if (anim_studio::finite(head)) {
+                head_pos = head.position;
+                head_rot = head.rotation;
+            }
+        }
+
+        if (s.torso.created) move_part(n, s.torso, torso_pos, torso_rot, now);
+        if (s.head.created) move_part(n, s.head, head_pos, head_rot, now);
+        if (s.legs.created) move_part(n, s.legs, legs_pos, legs_rot, now);
         if (s.board.created) {
-            // Solid under and beside its skater only (board_solid_reach).
+            // Solid while near its skater (within 12 m covers riding, carrying, swings, and bails).
             float apart{};
             if (!pose.board.empty())
                 for (unsigned i = 0; i < 3; ++i) {
                     const float d = pose.board.front().position[i] - pose.root.position[i];
                     apart += d * d;
                 }
-            if (pose.board.empty() || !(apart <= board_solid_reach * board_solid_reach)) switch_off(n, s.board);
+            if (pose.board.empty() || !(apart <= 12.0f * 12.0f)) switch_off(n, s.board);
             else move_part(n, s.board, pose.board.front().position, pose.board.front().rotation, now);
         }
     } catch (...) {}
@@ -281,37 +438,39 @@ void update_remote_collision(std::uintptr_t base, std::uintptr_t context, const 
 
 void clear_remote_collision(std::uintptr_t base) noexcept {
     auto &s = slots().current();
-    if ((!s.skater.solid && !s.board.solid) || !resolve(base)) return;
+    if ((!s.torso.solid && !s.head.solid && !s.legs.solid && !s.board.solid) || !resolve(base)) return;
     const auto &n = natives();
-    // No physics right now: expire_remote_collision switches them off once it is back.
     if (const auto world = current_world(n); !world) return;
     else if (world != s.world) {
         s = {};
         return;
     }
-    switch_off(n, s.skater);
+    switch_off(n, s.torso);
+    switch_off(n, s.head);
+    switch_off(n, s.legs);
     switch_off(n, s.board);
 }
 
 void expire_remote_collision(std::uintptr_t base, std::uint64_t now) noexcept {
-    // Only while some capsule is solid: the natives are resolved then.
     auto &n = natives();
     if (n.state != 1 || n.base != base) return;
     std::uintptr_t world = 0;
     bool looked = false;
     unsigned solid{}, allocated{};
     for (auto &s : slots().slots) {
-        allocated += s.skater.created || s.board.created;
-        if (!s.skater.solid && !s.board.solid) continue;
+        allocated += s.torso.created || s.head.created || s.legs.created || s.board.created;
+        if (!s.torso.solid && !s.head.solid && !s.legs.solid && !s.board.solid) continue;
         ++solid;
         if (now - s.updated_at < 250000) continue;
         if (!looked) { world = current_world(n); looked = true; }
-        if (!world) continue; // kept until the physics is back, or replaced
+        if (!world) continue;
         if (world != s.world) {
             s = {};
             continue;
         }
-        switch_off(n, s.skater);
+        switch_off(n, s.torso);
+        switch_off(n, s.head);
+        switch_off(n, s.legs);
         switch_off(n, s.board);
     }
     solid_players.store(solid, std::memory_order_relaxed);

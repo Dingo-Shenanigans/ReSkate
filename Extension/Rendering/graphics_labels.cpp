@@ -9,12 +9,17 @@
 #include "Extension/Splitscreen/splitscreen_service.h"
 
 #include <Windows.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <map>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace dingosdk {
@@ -141,7 +146,63 @@ struct State {
     EraseUserSetting erase_user_setting{};
     bool active{};
     std::atomic<std::uintptr_t> last_manager{};
+    std::mutex recorded_mutex;
+    std::map<std::string, std::string> recorded_sp_settings;
 } state;
+
+thread_local bool t_in_sdk_tier_apply{false};
+
+bool is_printable_ascii(std::string_view text) noexcept {
+    if (text.empty()) return false;
+    for (const unsigned char ch : text) {
+        if (ch < 0x20 || ch >= 0x7f) return false;
+    }
+    return true;
+}
+
+bool read_eastl_sso_string(const void* address_ptr, std::string& out) noexcept {
+    out.clear();
+    const auto address = reinterpret_cast<std::uintptr_t>(address_ptr);
+    if (address < 0x10000) return false;
+    std::array<unsigned char, sizeof(EastlSsoString)> raw{};
+    if (!read(address, raw)) return false;
+    if ((raw[15] & 0x80u) != 0u) {
+        std::uintptr_t data_ptr{};
+        std::uint32_t len{};
+        std::memcpy(&data_ptr, raw.data(), sizeof(data_ptr));
+        std::memcpy(&len, raw.data() + 8, sizeof(len));
+        if (data_ptr < 0x10000 || len == 0 || len >= 512) return false;
+        char buf[512]{};
+        const auto peeked = memory::peek_cstring(data_ptr, buf, sizeof(buf));
+        if (peeked <= 0) return false;
+        const std::size_t actual = std::min<std::size_t>(static_cast<std::size_t>(peeked), static_cast<std::size_t>(len));
+        out.assign(buf, actual);
+    } else {
+        std::size_t len = 0;
+        while (len < 15 && raw[len] != 0) ++len;
+        if (len == 0) return false;
+        out.assign(reinterpret_cast<const char*>(raw.data()), len);
+    }
+    if (!is_printable_ascii(out)) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+void hooked_set_user_setting(std::uintptr_t manager, const void* key_ptr, const void* val_ptr, bool unused, bool mark_dirty) {
+    state.set_user_setting(manager, key_ptr, val_ptr, unused, mark_dirty);
+    if (t_in_sdk_tier_apply || splitscreen::is_splitscreen_profile_active()) return;
+    const auto last_error = GetLastError();
+    try {
+        std::string key, value;
+        if (read_eastl_sso_string(key_ptr, key) && read_eastl_sso_string(val_ptr, value)) {
+            std::lock_guard lock(state.recorded_mutex);
+            state.recorded_sp_settings[key] = value;
+        }
+    } catch (...) {}
+    SetLastError(last_error);
+}
 
 bool read_string(std::uintptr_t address, std::string& value) {
     value.clear();
@@ -272,9 +333,13 @@ void rebuild(std::uintptr_t manager) {
 }
 
 static std::atomic<bool> s_pending_tier_rebuild{false};
+static std::atomic<bool> s_urgent_tier_rebuild{false};
 static std::atomic<std::uint64_t> s_last_tier_rebuild_ms{0};
 
-void request_tier_rebuild() noexcept {
+void request_tier_rebuild(bool urgent) noexcept {
+    if (urgent) {
+        s_urgent_tier_rebuild.store(true, std::memory_order_relaxed);
+    }
     s_pending_tier_rebuild.store(true, std::memory_order_relaxed);
 }
 
@@ -283,14 +348,17 @@ void consume_pending_tier_rebuild() noexcept {
     const auto mgr = state.last_manager.load(std::memory_order_relaxed);
     if (!mgr) return;
 
-    // Rate-limit full tier updates so Frostbite rendering pipeline is never repeatedly frozen
+    // Rate-limit full tier updates so Frostbite rendering pipeline is never repeatedly frozen,
+    // except for urgent transitions (e.g. HDR <-> SDR monitor reassignment).
+    const bool urgent = s_urgent_tier_rebuild.load(std::memory_order_relaxed);
     const auto now_ms = GetTickCount64();
-    if (now_ms - s_last_tier_rebuild_ms.load(std::memory_order_relaxed) < 3000) {
+    if (!urgent && (now_ms - s_last_tier_rebuild_ms.load(std::memory_order_relaxed) < 3000)) {
         return;
     }
     s_last_tier_rebuild_ms.store(now_ms, std::memory_order_relaxed);
 
     s_pending_tier_rebuild.store(false, std::memory_order_relaxed);
+    s_urgent_tier_rebuild.store(false, std::memory_order_relaxed);
     *reinterpret_cast<std::uint8_t*>(mgr + 0x91) = 1;
     logging::log(logging::Level::info, logging::Channel::graphics,
         "[TierManager] Consuming pending rebuild: triggering tier_update on manager=0x{:x}", mgr);
@@ -299,6 +367,7 @@ void consume_pending_tier_rebuild() noexcept {
     } else if (state.original) {
         rebuild(mgr);
     }
+    dingosdk::splitscreen::notify_tier_rebuilt();
 }
 
 bool apply_tier_user_setting(std::string_view key, std::string_view value) noexcept {
@@ -325,6 +394,11 @@ bool apply_tier_user_setting(std::string_view key, std::string_view value) noexc
 
         // Erase any existing entry in activeUserSettings (mgr + 0x1a0) so set_user_setting
         // never early-outs when switching back to a preset that was previously serialized in DATA.
+        struct ScopedSdkApply {
+            bool prev;
+            ScopedSdkApply() noexcept : prev(t_in_sdk_tier_apply) { t_in_sdk_tier_apply = true; }
+            ~ScopedSdkApply() noexcept { t_in_sdk_tier_apply = prev; }
+        } sdk_guard;
         state.erase_user_setting(mgr + 0x1a0, &k_sso);
         state.set_user_setting(mgr, &k_sso, &v_sso, false, true);
         logging::log(logging::Level::info, logging::Channel::graphics,
@@ -363,6 +437,18 @@ std::string read_tier_user_setting(std::string_view target_key) noexcept {
     return {};
 }
 
+std::vector<std::pair<std::string, std::string>> recorded_singleplayer_tier_settings() noexcept {
+    std::vector<std::pair<std::string, std::string>> out;
+    try {
+        std::lock_guard lock(state.recorded_mutex);
+        out.reserve(state.recorded_sp_settings.size());
+        for (const auto& [k, v] : state.recorded_sp_settings) {
+            out.emplace_back(k, v);
+        }
+    } catch (...) {}
+    return out;
+}
+
 bool initialize_graphics_labels(std::uintptr_t base, bool authored_offline) {
     if (!authored_offline) return false;
     if (state.active) return state.base == base;
@@ -392,6 +478,18 @@ bool initialize_graphics_labels(std::uintptr_t base, bool authored_offline) {
         if (hook_prepare(target, reinterpret_cast<void*>(&rebuild), &original) != HookOk) return false;
         state.original = reinterpret_cast<Rebuild>(original);
         if (hook_enable(target) != HookOk) { hook_remove(target); return false; }
+
+        // Hook TierManager::set_user_setting so live singleplayer edits made in Settings -> Graphics
+        // are captured even before Frostbite flushes skate.T to disk.
+        auto* set_target = reinterpret_cast<void*>(base + labels::tier_set_user_setting);
+        void* set_original{};
+        if (hook_prepare(set_target, reinterpret_cast<void*>(&hooked_set_user_setting), &set_original) == HookOk) {
+            state.set_user_setting = reinterpret_cast<SetUserSetting>(set_original);
+            if (hook_enable(set_target) != HookOk) {
+                hook_remove(set_target);
+                state.set_user_setting = reinterpret_cast<SetUserSetting>(base + labels::tier_set_user_setting);
+            }
+        }
         state.active = true;
         return true;
     } catch (...) { return false; }

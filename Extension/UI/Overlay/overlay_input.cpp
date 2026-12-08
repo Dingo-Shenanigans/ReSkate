@@ -172,6 +172,11 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                         : DefWindowProcW(window, message, wp, lp);
     // The player closing the game: it is ended if it does not finish by itself.
     dingosdk::exit_watch::note_window_message(window, message, wp);
+    if (message == WM_CLOSE || message == WM_DESTROY ||
+        (message == WM_SYSCOMMAND && (wp & 0xfff0) == SC_CLOSE) ||
+        (message == WM_ENDSESSION && wp)) {
+        dingosdk::splitscreen::on_window_closing();
+    }
     struct ReleaseOnOpen {
         HWND window; WNDPROC previous; bool was_visible;
         ~ReleaseOnOpen() {

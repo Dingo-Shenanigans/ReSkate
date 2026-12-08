@@ -528,6 +528,8 @@ public:
     // any plugin hides them (at most 256 between them).
     virtual std::string hide_player(std::string_view /*plugin*/, std::uint64_t, bool /*hidden*/) { return unavailable; }
     virtual std::vector<std::uint64_t> hidden_players(std::string_view /*plugin*/) { return {}; }
+    // Forces multi-part physical body + board collision with remote players while any plugin holds a lease.
+    virtual bool session_collision(std::string_view /*plugin*/, bool /*on*/) { return false; }
     // Another player's skater drawn somewhere else on this screen: the whole skater and its board
     // turned to `rotation` (left out: as it is) and moved so that `joint` (left out: where it stands)
     // is at `position`; nothing: where their game has it again. Only what is drawn here changes (at
@@ -1217,6 +1219,7 @@ public:
         Vec3 position{};
         std::array<float, 4> rotation{0, 0, 0, 1};
         bool with_skater{};
+        std::optional<std::uint16_t> anchor_joint;
         float weight{1};
         // Bones under the deck's mount (3 to 15) placed in their parent's frame while the board is mounted;
         // the others ride the deck as they stood when the board was taken.
@@ -1391,7 +1394,13 @@ public:
     virtual std::string screen_slap(std::string_view /*plugin*/) { return unavailable; }
     // The skater bails as from a slam of `force` (0.5 to 3); not in a throwdown. While No Bail protects
     // the skater the wipeout is dropped, as any other is.
+    struct WipeoutImpact {
+        std::uint8_t bone{};    // skater_body::Bone (1..23); 0 = none
+        float impact_speed{};   // m/s along normal (>= 7 bruises, >= 12 breaks in Hall of Meat)
+        bool vehicle{};
+    };
     virtual std::string wipeout(float /*force*/) { return unavailable; }
+    virtual std::string wipeout(float force, WipeoutImpact /*impact*/) { return wipeout(force); }
     // The game's skydive for a skater falling on foot; asked every tick.
     virtual std::string skydive() { return unavailable; }
     // ---- audio: plugins' own sounds, in a level ---------------------------------------------------------
@@ -1545,6 +1554,12 @@ public:
     virtual std::uint32_t splitscreen_active_player_count() { return 1; }
     virtual std::uint32_t splitscreen_guest_slot() { return 0; }
     virtual bool splitscreen_is_active() { return false; }
+    struct SplitscreenMapSwitchInfo {
+        bool active{false};
+        std::int32_t active_slot{-1};
+        std::string map;
+    };
+    virtual SplitscreenMapSwitchInfo splitscreen_get_map_switch_status() { return {}; }
     virtual void splitscreen_teleport_p2_to_p1() {}
     virtual void splitscreen_teleport_guest_to_p1(std::uint32_t /*slot*/) {}
     virtual void splitscreen_set_pad(std::uint32_t /*player*/, std::uint32_t /*pad*/) {}
@@ -1587,11 +1602,15 @@ public:
     virtual std::string splitscreen_read_tier_setting(std::string_view /*key*/) { return {}; }
     virtual void splitscreen_request_tier_rebuild() {}
     virtual bool splitscreen_is_in_cas() { return false; }
-    virtual bool splitscreen_is_cas_maximized() { return false; }
-    virtual void splitscreen_set_cas_maximized(bool /*maximize*/) {}
-    virtual bool splitscreen_toggle_cas_maximized() { return false; }
     virtual bool splitscreen_is_guest_rumble() { return true; }
     virtual void splitscreen_set_guest_rumble(bool /*rumble*/) {}
+    struct SplitscreenFrameWorkStats {
+        float avg_ms{0.0f};
+        float p99_ms{0.0f};
+        bool valid{false};
+    };
+    virtual SplitscreenFrameWorkStats splitscreen_get_frame_work_ms() { return {}; }
+    virtual SplitscreenFrameWorkStats splitscreen_get_frame_present_ms() { return {}; }
 
     // ---- menu options -------------------------------------------------------------------------------
     virtual void menu_disable_option(std::string_view /*name*/) {}

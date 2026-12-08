@@ -21,8 +21,7 @@ inline constexpr unsigned page_count = 3, tools_page = 1, mods_page = 2;
 // appended before it.
 inline std::vector<unsigned> missing_tabs(const std::vector<std::uint32_t>& keys,
                                           std::uint32_t multiplayer_key, bool has_tools,
-                                          bool has_multiplayer = true, bool is_guest = false) {
-    if (is_guest) { return {}; }
+                                          bool has_multiplayer = true) {
     std::vector<unsigned> result;
     for (unsigned slot = 0; slot < page_count; ++slot)
         if ((has_tools || (slot != tools_page && slot != mods_page)) && (has_multiplayer || slot != 0) &&

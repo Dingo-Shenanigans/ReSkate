@@ -85,7 +85,8 @@ inline constexpr unsigned category_character = 2, category_ragdoll = 3, category
 // while party collision is on) meets it under either pair rule.
 inline constexpr std::uint32_t remote_proxy_categories = 1u << category_remote_character_proxy;
 inline constexpr std::uint32_t remote_proxy_collides_with =
-    (1u << category_character_proxy) | (1u << category_local_skater);
+    (1u << category_character_proxy) | (1u << category_local_skater) |
+    (1u << category_skateboard) | (1u << category_ragdoll) | (1u << category_character);
 // ProxySkater defaults (ctor 0x10371c0): height 1.8, radius 0.5, step 0.5; the capsule spans
 // 0.15..1.45 m above the skater's root.
 inline constexpr float proxy_radius = 0.5f, proxy_bottom = 0.15f, proxy_top = 1.45f;

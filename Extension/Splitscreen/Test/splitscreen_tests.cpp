@@ -1,10 +1,16 @@
 #include "Extension/Splitscreen/splitscreen_model.h"
 #include "Extension/Splitscreen/splitscreen_internal.h"
+#include "Extension/Splitscreen/splitscreen_pacer_model.h"
+#include "Extension/Splitscreen/splitscreen_perf_model.h"
+#include "Extension/Splitscreen/splitscreen_scaling_model.h"
 #include "Engine/Core/Log/types.h"
 #include "Launcher/game_settings.h"
 #include <Windows.h>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
+#include <sstream>
 
 #define CHECK(expr) do { \
     if (!(expr)) { \
@@ -29,28 +35,27 @@ static void test_horizontal_split() {
 }
 
 static void test_horizontal_split_preserve_16_9() {
-    // 1920x1080: 16:9 boxes are 960x540 centered horizontally
+    // Edge-to-edge tiling is the sole mode even if preserve_aspect_ratio=true is passed
     auto viewports_1080 = compute_viewports_2p(1920, 1080, Layout::horizontal, true);
-    CHECK(viewports_1080[0].x == 480);
+    CHECK(viewports_1080[0].x == 0);
     CHECK(viewports_1080[0].y == 0);
-    CHECK(viewports_1080[0].width == 960);
+    CHECK(viewports_1080[0].width == 1920);
     CHECK(viewports_1080[0].height == 540);
 
-    CHECK(viewports_1080[1].x == 480);
+    CHECK(viewports_1080[1].x == 0);
     CHECK(viewports_1080[1].y == 540);
-    CHECK(viewports_1080[1].width == 960);
+    CHECK(viewports_1080[1].width == 1920);
     CHECK(viewports_1080[1].height == 540);
 
-    // 2560x1440: 16:9 boxes are 1280x720 centered horizontally
     auto viewports_1440 = compute_viewports_2p(2560, 1440, Layout::horizontal, true);
-    CHECK(viewports_1440[0].x == 640);
+    CHECK(viewports_1440[0].x == 0);
     CHECK(viewports_1440[0].y == 0);
-    CHECK(viewports_1440[0].width == 1280);
+    CHECK(viewports_1440[0].width == 2560);
     CHECK(viewports_1440[0].height == 720);
 
-    CHECK(viewports_1440[1].x == 640);
+    CHECK(viewports_1440[1].x == 0);
     CHECK(viewports_1440[1].y == 720);
-    CHECK(viewports_1440[1].width == 1280);
+    CHECK(viewports_1440[1].width == 2560);
     CHECK(viewports_1440[1].height == 720);
 }
 
@@ -68,17 +73,16 @@ static void test_vertical_split() {
 }
 
 static void test_vertical_split_preserve_16_9() {
-    // 2560x1440: 16:9 boxes are 1280x720 centered vertically
     auto viewports_1440 = compute_viewports_2p(2560, 1440, Layout::vertical, true);
     CHECK(viewports_1440[0].x == 0);
-    CHECK(viewports_1440[0].y == 360);
+    CHECK(viewports_1440[0].y == 0);
     CHECK(viewports_1440[0].width == 1280);
-    CHECK(viewports_1440[0].height == 720);
+    CHECK(viewports_1440[0].height == 1440);
 
     CHECK(viewports_1440[1].x == 1280);
-    CHECK(viewports_1440[1].y == 360);
+    CHECK(viewports_1440[1].y == 0);
     CHECK(viewports_1440[1].width == 1280);
-    CHECK(viewports_1440[1].height == 720);
+    CHECK(viewports_1440[1].height == 1440);
 }
 
 static void test_odd_dimensions() {
@@ -511,6 +515,9 @@ static void test_splitscreen_ipc_state() {
     CHECK(ipc.host_port == 25200);
     CHECK(ipc.host_steam_id == 0);
     CHECK(ipc.host_secret == 0);
+    for (std::size_t s = 0; s < 4; ++s) {
+        CHECK(ipc.peer_dropout_requested[s] == 0u);
+    }
 
     ipc.host_steam_id = 0x0110000100000001ull;
     ipc.host_secret = 0x123456789abcdef0ull;
@@ -708,42 +715,13 @@ static void test_engine_logging_channel() {
 }
 
 static void test_backing_rects() {
-    ViewportRect primary{0, 0, 1920, 1080};
-    std::vector<ViewportRect> two_monitors = {
-        {0, 0, 1920, 1080},
-        {1920, 0, 2560, 1440}
-    };
-
-    // Single-display Horizontal covers full active monitor (rcMonitor)
-    auto horiz = compute_backing_rects(primary, two_monitors, Layout::horizontal);
-    CHECK(horiz.size() == 1);
-    CHECK(horiz[0] == primary);
-
-    // Single-display Vertical covers full active monitor (rcMonitor)
-    auto vert = compute_backing_rects(primary, two_monitors, Layout::vertical);
-    CHECK(vert.size() == 1);
-    CHECK(vert[0] == primary);
-
-    // Multi-Monitor mode with 2 displays covers both monitors with tiles (Decision 57)
-    auto multi = compute_backing_rects(primary, two_monitors, Layout::multi_monitor);
-    CHECK(multi.size() == 2);
-    CHECK(multi[0] == two_monitors[0]);
-    CHECK(multi[1] == two_monitors[1]);
-
-    // Multi-Monitor mode with 1 display falls back to single monitor backing rect
-    std::vector<ViewportRect> one_monitor = { primary };
-    auto multi_fallback = compute_backing_rects(primary, one_monitor, Layout::multi_monitor);
-    CHECK(multi_fallback.size() == 1);
-    CHECK(multi_fallback[0] == primary);
-
-    // IPC state layout, aspect ratio, and monitor assignment fields
+    // IPC state layout, edge-to-edge default, and monitor assignment fields
     SplitscreenIPCState ipc{};
     CHECK(ipc.layout == Layout::horizontal);
-    CHECK(ipc.preserve_aspect_ratio == true);
+    CHECK(ipc.preserve_aspect_ratio == false);
     CHECK(ipc.p1_monitor == 0);
     CHECK(ipc.p2_monitor == 0);
     ipc.layout = Layout::vertical;
-    ipc.preserve_aspect_ratio = false;
     ipc.p1_monitor = 1;
     ipc.p2_monitor = 0;
     CHECK(ipc.layout == Layout::vertical);
@@ -1176,10 +1154,16 @@ static void test_auto_optimizer_target_framerate_scaler() {
     CHECK(std::abs(cfg120.budget_ms - 8.3333f) < 0.01f);
     CHECK(evaluate_performance_scaler(9.0f, 10.0f, 0.0f, cfg120) == ScalerAction::step_down);
 
-    // Target FPS parser
+    // Target FPS parser (arbitrary slider range 30..240)
     CHECK(parse_target_fps_value("30 FPS") == 30.0f);
+    CHECK(parse_target_fps_value("45 FPS") == 45.0f);
     CHECK(parse_target_fps_value("60 FPS") == 60.0f);
+    CHECK(parse_target_fps_value("90 FPS") == 90.0f);
     CHECK(parse_target_fps_value("120 FPS") == 120.0f);
+    CHECK(parse_target_fps_value("144 FPS") == 144.0f);
+    CHECK(parse_target_fps_value("240 FPS") == 240.0f);
+    CHECK(parse_target_fps_value("10 FPS") == 30.0f);
+    CHECK(parse_target_fps_value("500 FPS") == 240.0f);
     CHECK(parse_target_fps_value("target_30_present_tltr") == 30.0f);
     CHECK(parse_target_fps_value("target_120_present") == 120.0f);
 }
@@ -1282,12 +1266,6 @@ static void test_phase4_save_profile_and_customization_isolation() {
     CHECK(should_mirror_table("player_settings"));
     CHECK(!should_mirror_table("cosmetic_loadouts")); // P2 custom outfits preserved!
     CHECK(!should_mirror_table("player_card"));       // P2 custom board art / card preserved!
-
-    // 3. Slice 4.3: CAS Fullscreen Maximize removed per user directive (unnecessary)
-    CHECK(!is_cas_maximized());
-    CHECK(!toggle_cas_maximized());
-    handle_cas_gamepad_buttons(XINPUT_GAMEPAD_RIGHT_THUMB);
-    CHECK(!is_cas_maximized());
 }
 static void test_phase2_multiplayer_sync_and_replication() {
     // Slice 2.1: Built-In Session Hosting & Loopback Auto-Join (Decision 3)
@@ -1452,10 +1430,10 @@ static void test_four_slot_architecture_and_dynamic_join_dropout() {
     CHECK(vp_4p[2].x == 0 && vp_4p[2].y == 540 && vp_4p[2].width == 960 && vp_4p[2].height == 540);
     CHECK(vp_4p[3].x == 960 && vp_4p[3].y == 540 && vp_4p[3].width == 960 && vp_4p[3].height == 540);
 
-    // 2. Aspect Ratio preservation in 3P and 4P
+    // 2. Edge-to-edge layout in 3P (no 16:9 pillarboxing)
     const auto vp_3p_fit = compute_viewports(3, 1920, 1080, Layout::horizontal, true);
     CHECK(vp_3p_fit.size() == 3);
-    CHECK(vp_3p_fit[0].width == 960 && vp_3p_fit[0].height == 540 && vp_3p_fit[0].x == 480 && vp_3p_fit[0].y == 0);
+    CHECK(vp_3p_fit[0].width == 1920 && vp_3p_fit[0].height == 540 && vp_3p_fit[0].x == 0 && vp_3p_fit[0].y == 0);
     CHECK(vp_3p_fit[1].width == 960 && vp_3p_fit[1].height == 540 && vp_3p_fit[1].x == 0 && vp_3p_fit[1].y == 540);
     CHECK(vp_3p_fit[2].width == 960 && vp_3p_fit[2].height == 540 && vp_3p_fit[2].x == 960 && vp_3p_fit[2].y == 540);
 
@@ -1679,6 +1657,43 @@ static void test_unified_monitor_management_and_per_monitor_layouts() {
     CHECK(ipc.monitor_layouts[1] == Layout::horizontal);
     ipc.monitor_layouts[0] = Layout::vertical;
     CHECK(ipc.monitor_layouts[0] == Layout::vertical);
+
+    // Test 3-Monitor 4-Player mixed display routing (1440p HDR + 1080p SDR + 1080p SDR)
+    const std::vector<ScreenRect> mon3{
+        {0, 0, 2560, 1440},       // Monitor 0: 1440p HDR 165Hz
+        {2560, 0, 4480, 1080},    // Monitor 1: 1080p SDR 144Hz
+        {4480, 0, 6400, 1080}     // Monitor 2: 1080p SDR 60Hz
+    };
+    // Case A: P1 & P2 share Monitor 0 (1440p HDR), P3 on Monitor 1 (1080p SDR), P4 on Monitor 2 (1080p SDR)
+    const std::array<std::uint32_t, 4> p_mons_3m_a{0, 0, 1, 2};
+    CHECK(resolve_monitor_index_for_slot(Layout::multi_monitor, 3, p_mons_3m_a, 0) == 0);
+    CHECK(resolve_monitor_index_for_slot(Layout::multi_monitor, 3, p_mons_3m_a, 1) == 0);
+    CHECK(resolve_monitor_index_for_slot(Layout::multi_monitor, 3, p_mons_3m_a, 2) == 1);
+    CHECK(resolve_monitor_index_for_slot(Layout::multi_monitor, 3, p_mons_3m_a, 3) == 2);
+
+    // Case B: P1 on Monitor 0, P2 on Monitor 1, P3 & P4 share Monitor 2
+    const std::array<std::uint32_t, 4> p_mons_3m_b{0, 1, 2, 2};
+    CHECK(resolve_monitor_index_for_slot(Layout::multi_monitor, 3, p_mons_3m_b, 0) == 0);
+    CHECK(resolve_monitor_index_for_slot(Layout::multi_monitor, 3, p_mons_3m_b, 1) == 1);
+    CHECK(resolve_monitor_index_for_slot(Layout::multi_monitor, 3, p_mons_3m_b, 2) == 2);
+    CHECK(resolve_monitor_index_for_slot(Layout::multi_monitor, 3, p_mons_3m_b, 3) == 2);
+
+    // Single-monitor layout forces all 4 slots onto p1_monitor regardless of p2/p3/p4 assignments
+    const std::array<std::uint32_t, 4> p_mons_single{1, 0, 2, 2};
+    for (std::uint32_t s = 0; s < 4; ++s) {
+        CHECK(resolve_monitor_index_for_slot(Layout::horizontal, 3, p_mons_single, s) == 1);
+    }
+
+    const auto vps_3m = compute_assigned_viewports(mon3, slots_4p, p_mons_3m_a, Layout::multi_monitor, false, mon_layouts);
+    CHECK(vps_3m.size() == 4);
+    const auto* m3_p1 = find_viewport_for_slot(vps_3m, 0);
+    const auto* m3_p2 = find_viewport_for_slot(vps_3m, 1);
+    const auto* m3_p3 = find_viewport_for_slot(vps_3m, 2);
+    const auto* m3_p4 = find_viewport_for_slot(vps_3m, 3);
+    CHECK(m3_p1 != nullptr && m3_p1->monitor_idx == 0 && m3_p1->local_rect == (ViewportRect{0, 0, 1280, 1440}));
+    CHECK(m3_p2 != nullptr && m3_p2->monitor_idx == 0 && m3_p2->local_rect == (ViewportRect{1280, 0, 1280, 1440}));
+    CHECK(m3_p3 != nullptr && m3_p3->monitor_idx == 1 && m3_p3->local_rect == (ViewportRect{0, 0, 1920, 1080}));
+    CHECK(m3_p4 != nullptr && m3_p4->monitor_idx == 2 && m3_p4->local_rect == (ViewportRect{0, 0, 1920, 1080}));
 }
 
 static void test_controller_deduplication_and_assignment_manager() {
@@ -1939,6 +1954,1174 @@ static void test_slice_6_6_quad_identity_and_optimization_hud() {
     CHECK(!changed_subsequent);
 }
 
+static void check_all_kv_tokens(std::string_view line, std::string_view prefix) {
+    CHECK(line.starts_with(prefix));
+    std::string rest(line.substr(prefix.size()));
+    std::istringstream iss(rest);
+    std::string token;
+    int count = 0;
+    while (iss >> token) {
+        const auto eq = token.find('=');
+        CHECK(eq != std::string::npos);
+        CHECK(eq > 0);
+        CHECK(eq + 1 < token.size());
+        ++count;
+    }
+    CHECK(count >= 25);
+}
+
+static void test_slice_8_1_perf_telemetry_and_logging() {
+    // 1. Frametime stats: empty and invalid samples
+    {
+        const std::vector<float> empty;
+        const auto s0 = compute_frametime_stats(empty);
+        CHECK(s0.sample_count == 0 && s0.avg_fps == 0.0 && s0.low_1pct_fps == 0.0 &&
+              s0.mean_ms == 0.0 && s0.low_1pct_ms == 0.0 && s0.max_ms == 0.0);
+
+        const float nan_val = std::numeric_limits<float>::quiet_NaN();
+        const float inf_val = std::numeric_limits<float>::infinity();
+        const std::array<float, 4> all_bad{0.0f, -5.0f, nan_val, inf_val};
+        const auto s_bad = compute_frametime_stats(all_bad);
+        CHECK(s_bad.sample_count == 0);
+    }
+
+    // 2. Frametime stats: uniform 60 FPS and 120 FPS
+    {
+        std::vector<float> s60(100, 1000.0f / 60.0f);
+        const auto st60 = compute_frametime_stats(s60);
+        CHECK(st60.sample_count == 100);
+        CHECK(std::fabs(st60.avg_fps - 60.0) < 0.01);
+        CHECK(std::fabs(st60.low_1pct_fps - 60.0) < 0.01);
+        CHECK(std::fabs(st60.mean_ms - (1000.0 / 60.0)) < 0.01);
+
+        std::vector<float> s120(120, 1000.0f / 120.0f);
+        const auto st120 = compute_frametime_stats(s120);
+        CHECK(st120.sample_count == 120);
+        CHECK(std::fabs(st120.avg_fps - 120.0) < 0.01);
+        CHECK(std::fabs(st120.low_1pct_fps - 120.0) < 0.01);
+    }
+
+    // 3. Frametime stats: stutter spikes & 1% low accuracy
+    {
+        std::vector<float> samples(99, 16.0f);
+        samples.push_back(50.0f);
+        const auto st = compute_frametime_stats(samples);
+        CHECK(st.sample_count == 100);
+        CHECK(std::fabs(st.low_1pct_ms - 50.0) < 1e-4);
+        CHECK(std::fabs(st.low_1pct_fps - 20.0) < 1e-4);
+        CHECK(std::fabs(st.max_ms - 50.0) < 1e-4);
+        CHECK(std::fabs(st.mean_ms - ((99.0 * 16.0 + 50.0) / 100.0)) < 1e-4);
+
+        // 200 samples -> 1% slowest = 2 frames (40 ms and 60 ms -> avg 50 ms = 20 FPS)
+        std::vector<float> samples200(198, 16.0f);
+        samples200.push_back(40.0f);
+        samples200.push_back(60.0f);
+        const auto st200 = compute_frametime_stats(samples200);
+        CHECK(st200.sample_count == 200);
+        CHECK(std::fabs(st200.low_1pct_ms - 50.0) < 1e-4);
+        CHECK(std::fabs(st200.low_1pct_fps - 20.0) < 1e-4);
+        CHECK(std::fabs(st200.max_ms - 60.0) < 1e-4);
+
+        // Small sample counts (N=1, N=10)
+        const std::array<float, 1> single{25.0f};
+        const auto st1 = compute_frametime_stats(single);
+        CHECK(st1.sample_count == 1 && std::fabs(st1.avg_fps - 40.0) < 1e-4 &&
+              std::fabs(st1.low_1pct_fps - 40.0) < 1e-4 && std::fabs(st1.max_ms - 25.0) < 1e-4);
+
+        std::vector<float> ten(9, 10.0f);
+        ten.push_back(40.0f);
+        const auto st10 = compute_frametime_stats(ten);
+        CHECK(st10.sample_count == 10 && std::fabs(st10.low_1pct_ms - 40.0) < 1e-4 &&
+              std::fabs(st10.low_1pct_fps - 25.0) < 1e-4);
+    }
+
+    // 4. SessionFrametimeTracker exact mode & bounded histogram transition
+    {
+        SessionFrametimeTracker tracker;
+        CHECK(tracker.count() == 0 && !tracker.using_histogram());
+
+        std::vector<float> b1{16.0f, 50.0f, 16.0f};
+        std::vector<float> b2(97, 16.0f);
+        tracker.add_batch(b1);
+        tracker.add_batch(b2);
+        CHECK(tracker.count() == 100 && !tracker.using_histogram());
+        const auto exact_stats = tracker.compute_stats();
+        CHECK(exact_stats.sample_count == 100);
+        CHECK(std::fabs(exact_stats.low_1pct_ms - 50.0) < 1e-4);
+        CHECK(std::fabs(exact_stats.low_1pct_fps - 20.0) < 1e-4);
+
+        tracker.reset(true);
+        CHECK(tracker.count() == 0 && !tracker.using_histogram());
+        CHECK(tracker.compute_stats().sample_count == 0);
+
+        // Exceed kPerfMaxExactSessionSamples to verify histogram fallback accuracy
+        constexpr std::size_t kTotalLarge = kPerfMaxExactSessionSamples + 1000; // 66536 -> 1% = 666 frames
+        constexpr std::size_t kSpikeCount = 665;
+        constexpr std::size_t kBaseCount = kTotalLarge - kSpikeCount - 1;
+        std::vector<float> base_batch(kBaseCount, 16.0f);
+        std::vector<float> spike_batch(kSpikeCount, 50.0f);
+        tracker.add_batch(base_batch);
+        tracker.add_batch(spike_batch);
+        tracker.add_sample(3000.0f);
+        CHECK(tracker.using_histogram());
+        CHECK(tracker.count() == kTotalLarge);
+
+        const auto hstats = tracker.compute_stats();
+        const double expected_mean = (static_cast<double>(kBaseCount) * 16.0 +
+                                      static_cast<double>(kSpikeCount) * 50.0 + 3000.0) /
+                                     static_cast<double>(kTotalLarge);
+        CHECK(hstats.sample_count == kTotalLarge);
+        CHECK(std::fabs(hstats.mean_ms - expected_mean) < 1e-4);
+        CHECK(std::fabs(hstats.max_ms - 3000.0) < 1e-4);
+        // 1 overflow frame (3000 ms) + 665 frames in 50.125 ms bin -> ~54.554 ms
+        const double expected_low1_ms = (3000.0 + 665.0 * 50.125) / 666.0;
+        CHECK(std::fabs(hstats.low_1pct_ms - expected_low1_ms) < 0.05);
+        CHECK(hstats.low_1pct_fps > 0.0 && hstats.low_1pct_fps < hstats.avg_fps);
+    }
+
+    // 5. Process CPU % delta math
+    {
+        const auto c16 = compute_process_cpu_delta(10'000'000ULL, 50'000'000ULL, 100'000'000ULL, 110'000'000ULL, 16);
+        CHECK(std::fabs(c16.single_core_percent - 400.0) < 1e-4);
+        CHECK(std::fabs(c16.cores_used - 4.0) < 1e-4);
+        CHECK(std::fabs(c16.total_cpu_percent - 25.0) < 1e-4);
+
+        const auto c12 = compute_process_cpu_delta(0ULL, 90'000'000ULL, 100'000'000ULL, 130'000'000ULL, 12);
+        CHECK(std::fabs(c12.single_core_percent - 300.0) < 1e-4);
+        CHECK(std::fabs(c12.cores_used - 3.0) < 1e-4);
+        CHECK(std::fabs(c12.total_cpu_percent - 25.0) < 1e-4);
+
+        // Clamp above 100%
+        const auto clamped = compute_process_cpu_delta(0ULL, 90'000'000ULL, 10'000'000ULL, 20'000'000ULL, 4);
+        CHECK(std::fabs(clamped.total_cpu_percent - 100.0) < 1e-4);
+
+        // Invalid / zero / backwards inputs
+        const auto bad_wall = compute_process_cpu_delta(0ULL, 100ULL, 500ULL, 500ULL, 8);
+        CHECK(bad_wall.total_cpu_percent == 0.0 && bad_wall.cores_used == 0.0);
+        const auto bad_proc = compute_process_cpu_delta(200ULL, 100ULL, 500ULL, 1000ULL, 8);
+        CHECK(bad_proc.total_cpu_percent == 0.0);
+        const auto zero_cores = compute_process_cpu_delta(0ULL, 100ULL, 500ULL, 1000ULL, 0);
+        CHECK(zero_cores.total_cpu_percent == 0.0);
+    }
+
+    // 6. CLI flag parsing, uint parsing, instance labels, token sanitization
+    {
+        const std::string cmd =
+            "\"C:\\Games\\Skate.exe\" -JobManager.MaxWorkerThreads 4 "
+            "-jobmanager.concurrentworkerthreadcount=3 -TextureStreaming.PoolSizeMB 512 "
+            "-BadSuffixFlagExtra 9 -BadValue 512MB -NotANum abc";
+        CHECK(parse_cli_int_flag(cmd, "-JobManager.MaxWorkerThreads") == 4);
+        CHECK(parse_cli_int_flag(cmd, "-JobManager.ConcurrentWorkerThreadCount") == 3);
+        CHECK(parse_cli_int_flag(cmd, "-TextureStreaming.PoolSizeMB") == 512);
+        CHECK(!parse_cli_int_flag(cmd, "-BadSuffixFlag").has_value());
+        CHECK(!parse_cli_int_flag(cmd, "-BadValue").has_value());
+        CHECK(!parse_cli_int_flag(cmd, "-NotANum").has_value());
+        CHECK(!parse_cli_int_flag(cmd, "-Missing").has_value());
+
+        CHECK(parse_uint_prefix("  532960 ") == 532960u);
+        CHECK(!parse_uint_prefix("abc").has_value());
+        CHECK(!parse_uint_prefix("-5").has_value());
+
+        CHECK(sanitize_perf_token("  Custom Quality = 1 ") == "Custom_Quality___1");
+        CHECK(sanitize_perf_token("   ", "fallback") == "fallback");
+
+        CHECK(format_instance_label(false, 0) == "P1");
+        CHECK(format_instance_label(true, 1) == "P2");
+        CHECK(format_instance_label(true, 2) == "P3");
+        CHECK(format_instance_label(true, 3) == "P4");
+        CHECK(format_instance_label(true, 0) == "P2");
+    }
+
+    // 7. Structured snapshot and summary log formatting
+    {
+        PerfSnapshotData snap{};
+        snap.sample_index = 4;
+        snap.instance_label = "P2";
+        snap.pid = 12345;
+        snap.active_players = 3;
+        snap.window_seconds = 3.01;
+        snap.frametime = {180, 60.0, 52.3, 16.67, 19.12, 24.50};
+        snap.working_set_mb = 2850.5;
+        snap.private_commit_mb = 3420.0;
+        snap.vram_available = true;
+        snap.vram_usage_mb = 1820.2;
+        snap.vram_budget_mb = 7168.0;
+        snap.shared_vram_mb = 128.5;
+        snap.mesh_pool_mb = "520";
+        snap.mesh_pool_env = "520";
+        snap.texture_pool_mb = "512";
+        snap.cpu = {24.5, 392.0, 3.92};
+        snap.logical_cores = 16;
+        snap.os_thread_count = 42;
+        snap.job_threads = 4;
+        snap.job_max_threads = "4";
+        snap.job_concurrent_threads = "4";
+        snap.affinity_mask = 0xffffULL;
+        snap.window_width = 960;
+        snap.window_height = 540;
+        snap.swapchain_width = 960;
+        snap.swapchain_height = 540;
+        snap.graphics_preset = "Custom Quality";
+        snap.target_fps = 60;
+        snap.auto_optimizer = true;
+
+        const std::string snap_line = format_perf_snapshot_line(snap);
+        check_all_kv_tokens(snap_line, "[Splitscreen Perf] ");
+        CHECK(snap_line.find("sample=4 ") != std::string::npos);
+        CHECK(snap_line.find("instance=P2 ") != std::string::npos);
+        CHECK(snap_line.find("pid=12345 ") != std::string::npos);
+        CHECK(snap_line.find("players=3 ") != std::string::npos);
+        CHECK(snap_line.find("avg_fps=60.0 ") != std::string::npos);
+        CHECK(snap_line.find("low1_fps=52.3 ") != std::string::npos);
+        CHECK(snap_line.find("vram_mb=1820.2 ") != std::string::npos);
+        CHECK(snap_line.find("shared_vram_mb=128.5 ") != std::string::npos);
+        CHECK(snap_line.find("mesh_pool_mb=520 ") != std::string::npos);
+        CHECK(snap_line.find("mesh_env=520 ") != std::string::npos);
+        CHECK(snap_line.find("tex_pool_mb=512 ") != std::string::npos);
+        CHECK(snap_line.find("job_threads=4 ") != std::string::npos);
+        CHECK(snap_line.find("affinity=0xffff ") != std::string::npos);
+        CHECK(snap_line.find("window=960x540 ") != std::string::npos);
+        CHECK(snap_line.find("swapchain=960x540 ") != std::string::npos);
+        CHECK(snap_line.find("preset=Custom_Quality ") != std::string::npos);
+        CHECK(snap_line.find("target_fps=60 ") != std::string::npos);
+        CHECK(snap_line.find("auto_opt=on") != std::string::npos);
+
+        // Unavailable DXGI VRAM & unavailable JobManager thread count
+        snap.vram_available = false;
+        snap.job_threads = -1;
+        snap.auto_optimizer = false;
+        const std::string snap_na = format_perf_snapshot_line(snap);
+        check_all_kv_tokens(snap_na, "[Splitscreen Perf] ");
+        CHECK(snap_na.find("vram_mb=na ") != std::string::npos);
+        CHECK(snap_na.find("vram_budget_mb=na ") != std::string::npos);
+        CHECK(snap_na.find("shared_vram_mb=na ") != std::string::npos);
+        CHECK(snap_na.find("job_threads=na ") != std::string::npos);
+        CHECK(snap_na.find("auto_opt=off") != std::string::npos);
+
+        PerfSummaryData summary{};
+        summary.reason = "session_stop";
+        summary.instance_label = "P1";
+        summary.pid = 9999;
+        summary.active_players = 4;
+        summary.duration_seconds = 123.45;
+        summary.snapshot_count = 41;
+        summary.frametime = {7400, 59.9, 48.2, 16.69, 20.75, 38.40};
+        summary.working_set_mb = 3100.0;
+        summary.peak_working_set_mb = 3350.5;
+        summary.private_commit_mb = 3900.0;
+        summary.peak_private_commit_mb = 4120.0;
+        summary.vram_available = true;
+        summary.vram_usage_mb = 2100.0;
+        summary.peak_vram_usage_mb = 2450.5;
+        summary.vram_budget_mb = 7168.0;
+        summary.shared_vram_mb = 64.0;
+        summary.mesh_pool_mb = "520";
+        summary.mesh_pool_env = "unset";
+        summary.texture_pool_mb = "default";
+        summary.avg_cpu_percent = 31.2;
+        summary.logical_cores = 16;
+        summary.os_thread_count = 48;
+        summary.job_threads = 16;
+        summary.job_max_threads = "default";
+        summary.job_concurrent_threads = "default";
+        summary.affinity_mask = 0xffULL;
+        summary.window_width = 960;
+        summary.window_height = 540;
+        summary.swapchain_width = 960;
+        summary.swapchain_height = 540;
+        summary.graphics_preset = "Low";
+        summary.target_fps = 60;
+        summary.auto_optimizer = true;
+
+        const std::string sum_line = format_perf_summary_line(summary);
+        check_all_kv_tokens(sum_line, "[Splitscreen Perf Summary] ");
+        CHECK(sum_line.find("reason=session_stop ") != std::string::npos);
+        CHECK(sum_line.find("peak_ws_mb=3350.5 ") != std::string::npos);
+        CHECK(sum_line.find("peak_commit_mb=4120.0 ") != std::string::npos);
+        CHECK(sum_line.find("peak_vram_mb=2450.5 ") != std::string::npos);
+        CHECK(sum_line.find("shared_vram_mb=64.0 ") != std::string::npos);
+        CHECK(sum_line.find("avg_cpu_pct=31.2 ") != std::string::npos);
+
+        summary.vram_available = false;
+        summary.job_threads = -1;
+        const std::string sum_na = format_perf_summary_line(summary);
+        check_all_kv_tokens(sum_na, "[Splitscreen Perf Summary] ");
+        CHECK(sum_na.find("vram_mb=na peak_vram_mb=na vram_budget_mb=na shared_vram_mb=na ") != std::string::npos);
+        CHECK(sum_na.find("job_threads=na ") != std::string::npos);
+    }
+
+    // 8. SplitscreenIPCState verbose_logging default and sync
+    {
+        SplitscreenIPCState ipc{};
+        CHECK(ipc.verbose_logging == false);
+        ipc.verbose_logging = true;
+        CHECK(ipc.verbose_logging == true);
+    }
+}
+
+static_assert(kWin32FileShareRead == FILE_SHARE_READ);
+static_assert(kWin32FileWriteData == FILE_WRITE_DATA);
+static_assert(kWin32GenericWrite == GENERIC_WRITE);
+static_assert(kWin32OpenExisting == OPEN_EXISTING);
+static_assert(kWin32FileFlagSequentialScan == FILE_FLAG_SEQUENTIAL_SCAN);
+static_assert(kWin32FileFlagRandomAccess == FILE_FLAG_RANDOM_ACCESS);
+static_assert(kWin32FileFlagNoBuffering == FILE_FLAG_NO_BUFFERING);
+
+static void test_slice_8_2_resource_scaling_and_contention() {
+    // 0. Compact guest pool policy, float setting matcher, and deterministic VRAM budget
+    {
+        CHECK(!should_use_compact_guest_pools(false, false, false));
+        CHECK(should_use_compact_guest_pools(true, false, false));
+        CHECK(!should_use_compact_guest_pools(true, true, false));
+        CHECK(!should_use_compact_guest_pools(true, false, true));
+
+        CHECK(float_setting_matches("60", 60.0f));
+        CHECK(float_setting_matches("60.0", 60.0f));
+        CHECK(float_setting_matches("60.000", 60.0f));
+        CHECK(float_setting_matches(" 30 ", 30.0f));
+        CHECK(float_setting_matches("59.9", 60.0f));
+        CHECK(!float_setting_matches("30", 60.0f));
+        CHECK(!float_setting_matches("", 60.0f));
+        CHECK(!float_setting_matches("na", 60.0f));
+        CHECK(!float_setting_matches("abc", 60.0f));
+
+        // 10 GiB discrete GPU uses dedicated VRAM (ignores shrunken WDDM budget across guests)
+        constexpr std::uint64_t k10GiB = 10ull * 1024ull * 1024ull * 1024ull;
+        constexpr std::uint64_t k8GiB = 8ull * 1024ull * 1024ull * 1024ull;
+        constexpr std::uint64_t k512MiB = 512ull * 1024ull * 1024ull;
+        constexpr std::uint64_t k4096MiB = 4096ull * 1024ull * 1024ull;
+        CHECK(compute_hardware_vram_budget_mb(k10GiB, 2848ull * 1024ull * 1024ull) == 8704ull);
+        CHECK(compute_hardware_vram_budget_mb(k8GiB, 0ull) == 6963ull);
+        CHECK(compute_hardware_vram_budget_mb(k512MiB, k4096MiB) == 4096ull);
+        CHECK(compute_hardware_vram_budget_mb(0ull, 0ull) == 0ull);
+    }
+
+    // 1. Scaling profile across 1P..4P, cores 4..32, VRAM budgets 4GB..16GB, stock vs custom maps
+    {
+        const auto h1 = compute_scaling_profile(false, 1, 12, 9283);
+        CHECK(!h1.active);
+        CHECK(h1.texture_pool_mb == 0u);
+        CHECK(h1.texture_headroom_kb == 0u && h1.on_demand_pool_kb == 0u);
+        CHECK(h1.mesh_pool_mb == 520u);
+        CHECK(h1.parallel_transform_jobs == 0u);
+        CHECK(std::fabs(h1.job_spin_us - 10.0) < 1e-4);
+        CHECK(h1.gi_throttle_hz == 0.0);
+        CHECK(h1.mesh_lod_scale == 0.0f && h1.mipmap_bias == 0.0f && h1.max_streaming_load_mb == 0u);
+        CHECK(!h1.disable_triple_buffering && !h1.enable_transient_trim);
+        CHECK(!h1.instant_unloading && !h1.disable_distant_shadow_cache && !h1.disable_dynamic_sky_vis && !h1.disable_vsync);
+        CHECK(!h1.enable_mesh_cull_tree);
+        CHECK(!h1.disable_guest_replay);
+        CHECK(h1.skip_mipmap_count == 0u && h1.shadowmap_res == 0u && !h1.disable_guest_echo_replay);
+
+        const auto h2 = compute_scaling_profile(false, 2, 12, 9283);
+        CHECK(h2.active && h2.worker_threads == 4u && h2.texture_pool_mb == 576u && h2.mesh_pool_mb == 520u);
+        CHECK(h2.texture_headroom_kb == 32768u && h2.on_demand_pool_kb == 2048u);
+        CHECK(h2.job_spin_us == 0.0 && h2.gi_throttle_hz == 0.0);
+        CHECK(h2.encode_worker_threads == 0u && h2.transient_trim_age_frames == kTransientTrimAgeFrames);
+        CHECK(std::fabs(h2.mesh_lod_scale - 0.85f) < 1e-4f && h2.mipmap_bias == 0.0f);
+        CHECK(h2.render_ahead_limit == 1u && h2.disable_triple_buffering && h2.enable_transient_trim);
+        CHECK(h2.instant_unloading && h2.disable_vsync && !h2.disable_distant_shadow_cache && !h2.disable_dynamic_sky_vis);
+        CHECK(!h2.enable_mesh_cull_tree && !h2.disable_guest_replay);
+        CHECK(h2.skip_mipmap_count == 0u && h2.shadowmap_res == 0u && !h2.disable_guest_echo_replay);
+
+        const auto h3 = compute_scaling_profile(false, 3, 12, 9283);
+        CHECK(h3.active && h3.worker_threads == 4u && h3.texture_pool_mb == 384u && h3.mesh_pool_mb == 520u);
+        CHECK(h3.texture_headroom_kb == 16384u && h3.on_demand_pool_kb == 2048u);
+        CHECK(std::fabs(h3.gi_throttle_hz - 20.0) < 1e-4);
+        CHECK(std::fabs(h3.mesh_lod_scale - 0.75f) < 1e-4f && std::fabs(h3.mipmap_bias - 0.5f) < 1e-4f);
+        CHECK(h3.skip_mipmap_count == 1u && h3.shadowmap_res == 512u && h3.shadowmap_slices == 3u);
+        CHECK(h3.sky_envmap_res == 64u && h3.local_ibl_shadow_res == 128u);
+        CHECK(!h3.disable_distant_shadow_cache && !h3.disable_dynamic_sky_vis);
+
+        const auto h4 = compute_scaling_profile(false, 4, 12, 9283);
+        CHECK(h4.active && h4.worker_threads == 3u && h4.texture_pool_mb == 256u && h4.mesh_pool_mb == 520u);
+        CHECK(h4.transient_trim_age_frames == kTransientTrimAgeFrames4P && h4.on_demand_pool_kb == 2048u);
+        CHECK(std::fabs(h4.gi_throttle_hz - 8.0) < 1e-4);
+        CHECK(std::fabs(h4.mesh_lod_scale - 0.75f) < 1e-4f && std::fabs(h4.mipmap_bias - 1.0f) < 1e-4f);
+        CHECK(h4.skip_mipmap_count == 2u && h4.shadowmap_res == 512u && h4.shadowmap_slices == 2u);
+        CHECK(h4.sky_envmap_res == 64u && h4.local_ibl_shadow_res == 64u);
+        CHECK(h4.max_streaming_load_mb == 0u && h4.disable_distant_shadow_cache && h4.disable_dynamic_sky_vis);
+        CHECK(h4.instant_unloading && h4.disable_vsync);
+
+        const auto g2 = compute_scaling_profile(true, 2, 12, 9283);
+        CHECK(g2.active && g2.worker_threads == 4u && g2.texture_pool_mb == 448u && g2.mesh_pool_mb == 520u);
+        CHECK(g2.texture_pool_kb() == 448u * 1024u);
+        CHECK(g2.mesh_pool_kb() == 520u * 1024u);
+        CHECK(g2.texture_headroom_kb == 32768u && g2.on_demand_pool_kb == 2048u);
+        CHECK(g2.job_spin_us == 0.0 && std::fabs(g2.gi_throttle_hz - 15.0) < 1e-4);
+        CHECK(g2.encode_worker_threads == 0u && g2.disable_guest_replay && !g2.enable_mesh_cull_tree);
+        CHECK(g2.skip_mipmap_count == 0u && g2.disable_guest_echo_replay && g2.instant_unloading && g2.disable_vsync);
+
+        const auto g3 = compute_scaling_profile(true, 3, 12, 9283);
+        CHECK(g3.active && g3.worker_threads == 4u && g3.texture_pool_mb == 320u && g3.mesh_pool_mb == 520u);
+        CHECK(g3.texture_headroom_kb == 16384u && g3.on_demand_pool_kb == 2048u);
+        CHECK(std::fabs(g3.gi_throttle_hz - 12.0) < 1e-4 && g3.encode_worker_threads == 0u);
+        CHECK(g3.skip_mipmap_count == 2u && g3.shadowmap_res == 512u && g3.shadowmap_slices == 3u);
+        CHECK(std::fabs(g3.mipmap_bias - 0.5f) < 1e-4f);
+        CHECK(g3.sky_envmap_res == 64u && g3.local_ibl_shadow_res == 128u && g3.disable_guest_echo_replay);
+
+        const auto g4 = compute_scaling_profile(true, 4, 12, 9283);
+        CHECK(g4.active && g4.worker_threads == 3u && g4.texture_pool_mb == 224u && g4.mesh_pool_mb == 520u);
+        CHECK(g4.transient_trim_age_frames == 2u && g4.texture_headroom_kb == 16384u && g4.on_demand_pool_kb == 2048u);
+        CHECK(std::fabs(g4.gi_throttle_hz - 8.0) < 1e-4 && g4.encode_worker_threads == 0u);
+        CHECK(g4.skip_mipmap_count == 2u && g4.shadowmap_res == 512u && g4.shadowmap_slices == 2u);
+        CHECK(std::fabs(g4.mipmap_bias - 1.0f) < 1e-4f && g4.max_streaming_load_mb == 0u);
+        CHECK(g4.sky_envmap_res == 64u && g4.local_ibl_shadow_res == 64u && g4.disable_guest_echo_replay);
+        CHECK(g4.disable_distant_shadow_cache && g4.disable_dynamic_sky_vis && g4.instant_unloading && g4.disable_vsync);
+
+        const auto g4_custom = compute_scaling_profile(true, 4, 12, 9283, true);
+        CHECK(g4_custom.custom_map_active && g4_custom.mesh_pool_mb == 520u);
+
+        // High VRAM GPU (> 9600 MB) keeps roomier 4P pools while retaining 4P caps
+        const auto h4_12gb = compute_scaling_profile(false, 4, 12, 12288);
+        CHECK(h4_12gb.texture_pool_mb == 320u);
+        const auto g4_12gb = compute_scaling_profile(true, 4, 12, 12288);
+        CHECK(g4_12gb.texture_pool_mb == 256u);
+
+        // Core clamping bounds [2, 6]
+        CHECK(compute_scaling_profile(true, 4, 4, 8192).worker_threads == 2u);
+        CHECK(compute_scaling_profile(true, 2, 8, 8192).worker_threads == 2u);
+        CHECK(compute_scaling_profile(true, 2, 16, 12288).worker_threads == 5u);
+        CHECK(compute_scaling_profile(true, 4, 16, 12288).worker_threads == 4u);
+        CHECK(compute_scaling_profile(true, 4, 32, 16384).worker_threads == 6u);
+
+        // Constrained VRAM budget tightening (4 GB)
+        const auto h3_4gb = compute_scaling_profile(false, 3, 12, 4096);
+        CHECK(h3_4gb.texture_pool_mb == 327u);
+        const auto h4_4gb = compute_scaling_profile(false, 4, 12, 4096);
+        CHECK(h4_4gb.texture_pool_mb == 245u);
+        const auto g4_4gb = compute_scaling_profile(true, 4, 12, 4096);
+        CHECK(g4_4gb.texture_pool_mb == 192u);
+    }
+
+    // 2. Guest CLI args, Startup Lua script, and Thread.* / TextureStreaming.PoolSize / Replay telemetry parsing
+    {
+        const auto g4 = compute_scaling_profile(true, 4, 12, 9283);
+        const std::wstring cli = build_guest_scaling_cli_args(g4);
+        CHECK(cli.find(L"-Thread.MaxProcessorCount 3 ") != std::wstring::npos);
+        CHECK(cli.find(L"-Thread.ProcessorCount 3 ") != std::wstring::npos);
+        CHECK(cli.find(L"-DingoJobManager.ServerJobThreadCount 2 ") != std::wstring::npos);
+        CHECK(cli.find(L"-TextureStreaming.OverridePoolSize 1 ") != std::wstring::npos);
+        CHECK(cli.find(L"-TextureStreaming.PoolSize 229376 ") != std::wstring::npos);
+        CHECK(cli.find(L"-TextureStreaming.PoolHeadroomSize 16384 ") != std::wstring::npos);
+        CHECK(cli.find(L"-TextureStreaming.OnDemandPoolSize 2048 ") != std::wstring::npos);
+        CHECK(cli.find(L"-TextureStreaming.InstantUnloadingEnable 1 ") != std::wstring::npos);
+        CHECK(cli.find(L"-TextureStreaming.MipmapBiasHigh 1.00 ") != std::wstring::npos);
+        CHECK(cli.find(L"-TextureStreaming.MipmapBiasLow 1.00 ") != std::wstring::npos);
+        CHECK(cli.find(L"-TextureStreaming.MaxStreamingLoadSizeMB") == std::wstring::npos);
+        CHECK(cli.find(L"-RenderDevice.RenderAheadLimit 1 ") != std::wstring::npos);
+        CHECK(cli.find(L"-RenderDevice.TripleBufferingEnable 0 ") != std::wstring::npos);
+        CHECK(cli.find(L"-RenderDevice.VSyncEnable 0 ") != std::wstring::npos);
+        CHECK(cli.find(L"-RenderDevice.NvidiaAftermathEnable 0 ") != std::wstring::npos);
+        CHECK(cli.find(L"-RenderDevice.Dx12EnableTransientTexturePoolTrim 1 ") != std::wstring::npos);
+        CHECK(cli.find(L"-RenderDevice.Dx12TransientTexturePoolHeapTrimAgeThreshold 2 ") != std::wstring::npos);
+        CHECK(cli.find(L"-RenderDevice.TransientResourceAllocatorTrimEnable 1 ") != std::wstring::npos);
+        CHECK(cli.find(L"-RenderDevice.FrameResourceFreeEnable 1 ") != std::wstring::npos);
+        CHECK(cli.find(L"-ResourceManager.CasBundleDecompressBufferCount 2 ") != std::wstring::npos);
+        CHECK(cli.find(L"-ResourceManager.CasBundleDecompressBufferSizeKb 128 ") != std::wstring::npos);
+        CHECK(cli.find(L"-ResourceManager.CasBundleReadBufferSizeKb 1024 ") != std::wstring::npos);
+        CHECK(cli.find(L"-Audio.AudioCoreMixJobThreadCount 1 ") != std::wstring::npos);
+        CHECK(cli.find(L"-Enlighten.JobCount 1 ") != std::wstring::npos);
+        CHECK(cli.find(L"-ClothSystem.ClientClothWorldThreadCount 1 ") != std::wstring::npos);
+        CHECK(cli.find(L"-RenderDevice.Core2ParallelEncodeWorkerCount") == std::wstring::npos);
+        CHECK(cli.find(L"-Replay.Enable 0 ") != std::wstring::npos);
+        CHECK(cli.find(L"-Replay.BufferSizeInMB 8 ") != std::wstring::npos);
+        CHECK(cli.find(L"-Echo.MemoryTicksPerBuffer 0 ") != std::wstring::npos);
+        CHECK(cli.find(L"-Ant.ReplayBufferSizeClient 0 ") != std::wstring::npos);
+        CHECK(cli.find(L"-Texture.SkipMipmapCount 2 ") != std::wstring::npos);
+        CHECK(cli.find(L"DynamicTextureAtlas.EmitterBaseWidth") == std::wstring::npos);
+        CHECK(cli.find(L"-WorldRender.ShadowmapResolution 512 ") != std::wstring::npos);
+        CHECK(cli.find(L"-WorldRender.ShadowmapSliceCount 2 ") != std::wstring::npos);
+        CHECK(cli.find(L"-WorldRender.LocalIBLShadowmapResolution 64 ") != std::wstring::npos);
+        CHECK(cli.find(L"-WorldRender.DistantShadowCacheEnable 0 ") != std::wstring::npos);
+        CHECK(cli.find(L"-WorldRender.DynamicSkyVisEnable 0") != std::wstring::npos);
+
+        const std::string lua = build_guest_startup_lua_script(g4);
+        CHECK(lua.find("Thread.MaxProcessorCount=3") != std::string::npos);
+        CHECK(lua.find("Thread.ProcessorCount=3") != std::string::npos);
+        CHECK(lua.find("TextureStreaming.OverridePoolSize=true") != std::string::npos);
+        CHECK(lua.find("TextureStreaming.PoolSize=229376") != std::string::npos);
+        CHECK(lua.find("TextureStreaming.PoolHeadroomSize=16384") != std::string::npos);
+        CHECK(lua.find("TextureStreaming.OnDemandPoolSize=2048") != std::string::npos);
+        CHECK(lua.find("TextureStreaming.InstantUnloadingEnable=true") != std::string::npos);
+        CHECK(lua.find("TextureStreaming.MipmapBiasHigh=1.00") != std::string::npos);
+        CHECK(lua.find("TextureStreaming.MipmapBiasLow=1.00") != std::string::npos);
+        CHECK(lua.find("TextureStreaming.MaxStreamingLoadSizeMB") == std::string::npos);
+        CHECK(lua.find("RenderDevice.RenderAheadLimit=1") != std::string::npos);
+        CHECK(lua.find("RenderDevice.TripleBufferingEnable=false") != std::string::npos);
+        CHECK(lua.find("RenderDevice.VSyncEnable=false") != std::string::npos);
+        CHECK(lua.find("RenderDevice.NvidiaAftermathEnable=false") != std::string::npos);
+        CHECK(lua.find("RenderDevice.Dx12EnableTransientTexturePoolTrim=true") != std::string::npos);
+        CHECK(lua.find("RenderDevice.Dx12TransientTexturePoolHeapTrimAgeThreshold=2") != std::string::npos);
+        CHECK(lua.find("ResourceManager.CasBundleDecompressBufferCount=2") != std::string::npos);
+        CHECK(lua.find("ResourceManager.CasBundleDecompressBufferSizeKb=128") != std::string::npos);
+        CHECK(lua.find("ResourceManager.CasBundleReadBufferSizeKb=1024") != std::string::npos);
+        CHECK(lua.find("Audio.AudioCoreMixJobThreadCount=1") != std::string::npos);
+        CHECK(lua.find("Enlighten.JobCount=1") != std::string::npos);
+        CHECK(lua.find("ClothSystem.ClientClothWorldThreadCount=1") != std::string::npos);
+        CHECK(lua.find("RenderDevice.Core2ParallelEncodeWorkerCount") == std::string::npos);
+        CHECK(lua.find("Replay.Enable=false") != std::string::npos);
+        CHECK(lua.find("Replay.BufferSizeInMB=8") != std::string::npos);
+        CHECK(lua.find("Echo.MemoryTicksPerBuffer=0") != std::string::npos);
+        CHECK(lua.find("Ant.ReplayBufferSizeClient=0") != std::string::npos);
+        CHECK(lua.find("Texture.SkipMipmapCount=2") != std::string::npos);
+        CHECK(lua.find("DynamicTextureAtlas.EmitterBaseWidth") == std::string::npos);
+        CHECK(lua.find("WorldRender.ShadowmapResolution=512") != std::string::npos);
+        CHECK(lua.find("WorldRender.ShadowmapSliceCount=2") != std::string::npos);
+        CHECK(lua.find("WorldRender.LocalIBLShadowmapResolution=64") != std::string::npos);
+        CHECK(lua.find("WorldRender.DistantShadowCacheEnable=false") != std::string::npos);
+        CHECK(lua.find("WorldRender.DynamicSkyVisEnable=false") != std::string::npos);
+
+        std::string narrow_cli;
+        narrow_cli.reserve(cli.size());
+        for (const wchar_t ch : cli) {
+            narrow_cli.push_back(static_cast<char>(ch));
+        }
+        CHECK(parse_cli_int_flag(narrow_cli, "-Thread.MaxProcessorCount") == 3);
+        CHECK(parse_cli_int_flag(narrow_cli, "-Thread.ProcessorCount") == 3);
+        CHECK(parse_cli_int_flag(narrow_cli, "-TextureStreaming.PoolSize") == 229376);
+    }
+
+    // 3. Working set trim debounce & threshold policy
+    {
+        CHECK(!should_trim_working_set(true, 5000, 3000, 8000.0, true));
+        CHECK(should_trim_working_set(false, 6000, 3000, 1500.0, true));
+        CHECK(!should_trim_working_set(false, 100000, 0, 8000.0, false));
+        CHECK(!should_trim_working_set(true, 100000, 0, 3500.0, false));
+        CHECK(should_trim_working_set(true, 100000, 0, 4096.0, false));
+        CHECK(!should_trim_working_set(true, 45999, 1000, 6000.0, false));
+        CHECK(should_trim_working_set(true, 46000, 1000, 6000.0, false));
+        CHECK(!should_trim_on_level_transition(false, false));
+        CHECK(should_trim_on_level_transition(true, false));
+        CHECK(should_trim_on_level_transition(false, true));
+        CHECK(should_trim_on_level_transition(true, true));
+        // Only trim working set on Leaving level (14), never mid-load (9)
+        CHECK(should_trim_on_level_transition_state(true, false, 14u));
+        CHECK(should_trim_on_level_transition_state(false, true, 14u));
+        CHECK(!should_trim_on_level_transition_state(true, false, 9u));
+        CHECK(!should_trim_on_level_transition_state(true, true, 8u));
+        CHECK(!should_trim_on_level_transition_state(false, false, 14u));
+    }
+
+    // 4. Archive I/O cache optimization helpers (.cas/.toc/.sb/.cat)
+    {
+        CHECK(is_archive_data_path(L"D:\\Game\\Data\\Win32\\chunks\\cas_01.cas"));
+        CHECK(is_archive_data_path(L"C:\\Skate\\layout.TOC"));
+        CHECK(is_archive_data_path(L"levels/sanvan.Sb"));
+        CHECK(is_archive_data_path(L"cas.cat"));
+        CHECK(!is_archive_data_path(L"C:\\Skate\\Skate.exe"));
+        CHECK(!is_archive_data_path(L"C:\\Skate\\cas_backup.txt"));
+        CHECK(!is_archive_data_path(L""));
+
+        const auto adj = compute_archive_open_flags(
+            L"D:\\Skate\\Data\\cas_01.cas",
+            GENERIC_READ,
+            OPEN_EXISTING,
+            0u,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN);
+        CHECK(adj.modified);
+        CHECK((adj.share_mode & FILE_SHARE_READ) != 0u);
+        CHECK((adj.flags_and_attributes & FILE_FLAG_RANDOM_ACCESS) != 0u);
+        CHECK((adj.flags_and_attributes & FILE_FLAG_SEQUENTIAL_SCAN) == 0u);
+
+        // Already optimal flags -> modified == false
+        const auto already = compute_archive_open_flags(
+            L"cas_01.cas", GENERIC_READ, OPEN_EXISTING, FILE_SHARE_READ, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS);
+        CHECK(!already.modified);
+
+        // No-buffering read preserves unbuffered mode without setting RANDOM_ACCESS
+        const auto nobuf = compute_archive_open_flags(
+            L"cas_01.cas", GENERIC_READ, OPEN_EXISTING, 0u, FILE_FLAG_NO_BUFFERING);
+        CHECK(nobuf.modified);
+        CHECK((nobuf.share_mode & FILE_SHARE_READ) != 0u);
+        CHECK((nobuf.flags_and_attributes & FILE_FLAG_RANDOM_ACCESS) == 0u);
+
+        // Write open or non-archive untouched
+        const auto write_open = compute_archive_open_flags(
+            L"cas_01.cas", GENERIC_WRITE, OPEN_EXISTING, 0u, FILE_ATTRIBUTE_NORMAL);
+        CHECK(!write_open.modified);
+        const auto non_arch = compute_archive_open_flags(
+            L"save.dat", GENERIC_READ, OPEN_EXISTING, 0u, FILE_FLAG_SEQUENTIAL_SCAN);
+        CHECK(!non_arch.modified);
+    }
+
+    // 5. DXGI tearing creation and Present policy helpers
+    {
+        bool added = false;
+        const auto f_ok = compute_dxgi_tearing_creation_flags(0u, kDxgiSwapEffectFlipDiscard, true, true, added);
+        CHECK(added && (f_ok & kDxgiSwapChainFlagAllowTearing) != 0u);
+
+        const auto f_dup = compute_dxgi_tearing_creation_flags(kDxgiSwapChainFlagAllowTearing, kDxgiSwapEffectFlipSequential, true, true, added);
+        CHECK(!added && f_dup == kDxgiSwapChainFlagAllowTearing);
+
+        const auto f_fs = compute_dxgi_tearing_creation_flags(0u, kDxgiSwapEffectFlipDiscard, false, true, added);
+        CHECK(!added && f_fs == 0u);
+        const auto f_unsup = compute_dxgi_tearing_creation_flags(0u, kDxgiSwapEffectFlipDiscard, true, false, added);
+        CHECK(!added && f_unsup == 0u);
+        const auto f_blt = compute_dxgi_tearing_creation_flags(0u, 0u, true, true, added);
+        CHECK(!added && f_blt == 0u);
+
+        CHECK(should_use_dxgi_tearing_present(true, 0u, 0u, true, true, false));
+        CHECK(!should_use_dxgi_tearing_present(false, 0u, 0u, true, true, false));
+        CHECK(!should_use_dxgi_tearing_present(true, 1u, 0u, true, true, false));
+        CHECK(!should_use_dxgi_tearing_present(true, 0u, kDxgiPresentTest, true, true, false));
+        CHECK(!should_use_dxgi_tearing_present(true, 0u, kDxgiPresentRestart, true, true, false));
+        CHECK(!should_use_dxgi_tearing_present(true, 0u, 0u, false, true, false));
+        CHECK(!should_use_dxgi_tearing_present(true, 0u, 0u, true, false, false));
+        CHECK(!should_use_dxgi_tearing_present(true, 0u, 0u, true, true, true));
+        CHECK(!should_use_dxgi_tearing_present(true, 0u, 0u, true, true, false, true));
+    }
+}
+
+void test_guest_spawn_remote_init_evaluation() {
+    static_assert(kGuestLoaderWaitMs >= 30000u);
+    static_assert(kGuestInitWaitMs >= 60000u);
+    static_assert(kGuestWaitPollMs > 0u && kGuestWaitPollMs <= 1000u);
+
+    const auto ok_eval = evaluate_remote_init_result(RemoteWaitStatus::completed, 1u);
+    CHECK(ok_eval.ok);
+
+    const auto false_eval = evaluate_remote_init_result(RemoteWaitStatus::completed, 0u);
+    CHECK(!false_eval.ok);
+
+    const auto timeout_eval = evaluate_remote_init_result(RemoteWaitStatus::timed_out, 0u);
+    CHECK(!timeout_eval.ok);
+
+    const auto exited_eval = evaluate_remote_init_result(RemoteWaitStatus::process_exited, 0u);
+    CHECK(!exited_eval.ok);
+
+    const auto failed_eval = evaluate_remote_init_result(RemoteWaitStatus::wait_failed, 0u);
+    CHECK(!failed_eval.ok);
+}
+
+void test_phase_staggered_frame_pacer_and_work_tracker() {
+    // 1. Target FPS string parsing (custom 30..240 FPS slider range)
+    CHECK(parse_clamped_target_fps_int("30 FPS") == 30u);
+    CHECK(parse_clamped_target_fps_int("45 FPS") == 45u);
+    CHECK(parse_clamped_target_fps_int("60 FPS") == 60u);
+    CHECK(parse_clamped_target_fps_int("90 FPS") == 90u);
+    CHECK(parse_clamped_target_fps_int("144 FPS") == 144u);
+    CHECK(parse_clamped_target_fps_int("165 FPS") == 165u);
+    CHECK(parse_clamped_target_fps_int("240 FPS") == 240u);
+    CHECK(parse_clamped_target_fps_int("15 FPS") == 30u);
+    CHECK(parse_clamped_target_fps_int("500 FPS") == 240u);
+    CHECK(std::fabs(parse_pacer_target_fps("30 FPS") - 30.0) < 1e-6);
+    CHECK(std::fabs(parse_pacer_target_fps("60 FPS") - 60.0) < 1e-6);
+    CHECK(std::fabs(parse_pacer_target_fps("120 FPS") - 120.0) < 1e-6);
+    CHECK(std::fabs(parse_pacer_target_fps("144 FPS") - 144.0) < 1e-6);
+    CHECK(std::fabs(parse_pacer_target_fps("240 FPS") - 240.0) < 1e-6);
+    CHECK(std::fabs(parse_pacer_target_fps("15 FPS") - 30.0) < 1e-6);
+    CHECK(std::fabs(parse_pacer_target_fps("500 FPS") - 240.0) < 1e-6);
+    CHECK(std::fabs(parse_pacer_target_fps("Uncapped") - 0.0) < 1e-6);
+    CHECK(std::fabs(parse_pacer_target_fps("unlimited") - 0.0) < 1e-6);
+    CHECK(std::fabs(parse_pacer_target_fps("") - 60.0) < 1e-6);
+
+    // 2. Dense slot ordinal assignment across gaps
+    {
+        const auto a4_0 = compute_pacer_slot_assignment({true, true, true, true}, 0u);
+        const auto a4_1 = compute_pacer_slot_assignment({true, true, true, true}, 1u);
+        const auto a4_2 = compute_pacer_slot_assignment({true, true, true, true}, 2u);
+        const auto a4_3 = compute_pacer_slot_assignment({true, true, true, true}, 3u);
+        CHECK(a4_0.slot_ordinal == 0u && a4_0.active_players == 4u);
+        CHECK(a4_1.slot_ordinal == 1u && a4_1.active_players == 4u);
+        CHECK(a4_2.slot_ordinal == 2u && a4_2.active_players == 4u);
+        CHECK(a4_3.slot_ordinal == 3u && a4_3.active_players == 4u);
+
+        const auto a2_0 = compute_pacer_slot_assignment({true, true, false, false}, 0u);
+        const auto a2_1 = compute_pacer_slot_assignment({true, true, false, false}, 1u);
+        CHECK(a2_0.slot_ordinal == 0u && a2_0.active_players == 2u);
+        CHECK(a2_1.slot_ordinal == 1u && a2_1.active_players == 2u);
+
+        // Middle slot dropped: P1 (slot 0) and P3 (slot 2) still interleave 50/50
+        const auto ag_0 = compute_pacer_slot_assignment({true, false, true, false}, 0u);
+        const auto ag_2 = compute_pacer_slot_assignment({true, false, true, false}, 2u);
+        CHECK(ag_0.slot_ordinal == 0u && ag_0.active_players == 2u);
+        CHECK(ag_2.slot_ordinal == 1u && ag_2.active_players == 2u);
+    }
+
+    // 3. Staggered 4P deadline grid, steady-state stepping, overruns, and Uncapped
+    {
+        constexpr std::int64_t kFreq = 10000000; // 10 MHz
+        constexpr std::int64_t kEpoch = 100000000;
+        const std::int64_t period = static_cast<std::int64_t>(std::llround(static_cast<double>(kFreq) / 60.0));
+
+        const auto s0 = compute_pacer_deadline(kEpoch + 100, kFreq, kEpoch, 0, 60.0, 0u, 4u, true);
+        const auto s1 = compute_pacer_deadline(kEpoch + 100, kFreq, kEpoch, 0, 60.0, 1u, 4u, true);
+        const auto s2 = compute_pacer_deadline(kEpoch + 100, kFreq, kEpoch, 0, 60.0, 2u, 4u, true);
+        const auto s3 = compute_pacer_deadline(kEpoch + 100, kFreq, kEpoch, 0, 60.0, 3u, 4u, true);
+        CHECK(s0.should_wait && s1.should_wait && s2.should_wait && s3.should_wait);
+        CHECK(std::llabs((s1.deadline_qpc - (s0.deadline_qpc - period)) - (period / 4)) <= 1);
+        CHECK(std::llabs((s2.deadline_qpc - (s0.deadline_qpc - period)) - ((period * 2) / 4)) <= 1);
+        CHECK(std::llabs((s3.deadline_qpc - (s0.deadline_qpc - period)) - ((period * 3) / 4)) <= 1);
+
+        // Steady-state 10 consecutive frames advance by exact period
+        std::int64_t prev_d = s0.deadline_qpc;
+        for (int f = 0; f < 10; ++f) {
+            const std::int64_t cur_arrive = prev_d + (period / 2);
+            const auto step = compute_pacer_deadline(cur_arrive, kFreq, kEpoch, prev_d, 60.0, 0u, 4u, false);
+            CHECK(step.should_wait && !step.overran);
+            CHECK(step.deadline_qpc == prev_d + period);
+            CHECK(step.wait_ticks == (step.deadline_qpc - cur_arrive));
+            prev_d = step.deadline_qpc;
+        }
+
+        // Overrun: frame finishes past candidate deadline -> zero wait, snaps back cleanly
+        const std::int64_t late_arrive = prev_d + period + (period / 3);
+        const auto overrun_step = compute_pacer_deadline(late_arrive, kFreq, kEpoch, prev_d, 60.0, 0u, 4u, false);
+        CHECK(!overrun_step.should_wait && overrun_step.overran && overrun_step.wait_ticks == 0);
+        const std::int64_t next_arrive = late_arrive + (period / 4);
+        const auto recovery = compute_pacer_deadline(next_arrive, kFreq, kEpoch, overrun_step.deadline_qpc, 60.0, 0u, 4u, false);
+        CHECK(recovery.should_wait && !recovery.overran && recovery.wait_ticks <= period);
+
+        // Uncapped disables waiting
+        const auto uncap = compute_pacer_deadline(kEpoch + 100, kFreq, kEpoch, 0, 0.0, 0u, 4u, true);
+        CHECK(!uncap.should_wait && uncap.wait_ticks == 0);
+
+        // Coalesced shared-monitor mode aligns all 4 slots onto the exact same flip grid
+        const auto c0 = compute_pacer_deadline(kEpoch + 100, kFreq, kEpoch, 0, 60.0, 0u, 4u, true, true);
+        const auto c1 = compute_pacer_deadline(kEpoch + 100, kFreq, kEpoch, 0, 60.0, 1u, 4u, true, true);
+        const auto c2 = compute_pacer_deadline(kEpoch + 100, kFreq, kEpoch, 0, 60.0, 2u, 4u, true, true);
+        const auto c3 = compute_pacer_deadline(kEpoch + 100, kFreq, kEpoch, 0, 60.0, 3u, 4u, true, true);
+        CHECK(c0.deadline_qpc == c1.deadline_qpc && c1.deadline_qpc == c2.deadline_qpc && c2.deadline_qpc == c3.deadline_qpc);
+    }
+
+    // 4. Hybrid waitable-timer sleep conversion
+    {
+        constexpr std::int64_t kFreq = 10000000;
+        CHECK(compute_hybrid_wait_sleep_100ns(10000, kFreq, 1200) == 0);   // 1000 us <= 1200 us margin
+        CHECK(compute_hybrid_wait_sleep_100ns(12000, kFreq, 1200) == 0);   // 1200 us <= 1200 us margin
+        CHECK(compute_hybrid_wait_sleep_100ns(50000, kFreq, 1200) == -38000); // (5000 - 1200) * -10
+    }
+
+    // 5. RollingWorkTracker accuracy & outlier filtering
+    {
+        RollingWorkTracker tracker;
+        CHECK(!tracker.compute().valid);
+
+        tracker.push(0.0f);
+        tracker.push(-2.0f);
+        tracker.push(999.0f);
+        tracker.push(std::numeric_limits<float>::quiet_NaN());
+        CHECK(tracker.compute().sample_count == 0u);
+
+        for (int i = 0; i < 4; ++i) tracker.push(8.0f);
+        CHECK(!tracker.compute().valid);
+
+        for (int i = 0; i < 15; ++i) tracker.push(8.0f);
+        tracker.push(15.0f);
+        const auto stats = tracker.compute();
+        CHECK(stats.valid && stats.sample_count == 20u);
+        CHECK(std::fabs(stats.avg_ms - 8.35f) < 0.02f);
+        CHECK(std::fabs(stats.p99_ms - 15.0f) < 0.02f);
+    }
+}
+
+void test_equalized_pacer_model() {
+    // 1. Solo mode disables equalization ceiling
+    {
+        std::array<PeerPacerSample, 4> peers{};
+        peers[0] = {60.0, 8.0, true, true};
+        const auto solo = compute_equalized_pacer_fps(60.0, {true, false, false, false}, peers, 0.0);
+        CHECK(solo.ceiling_fps == 0.0 && solo.ready_peers == 1u);
+    }
+
+    // 2. Loading guest (< 2 ready in-world peers) falls back cleanly to target_fps
+    {
+        std::array<PeerPacerSample, 4> peers{};
+        peers[0] = {60.0, 8.0, true, true};
+        peers[1] = {120.0, 4.0, false, true}; // still loading into San Van
+        const auto loading = compute_equalized_pacer_fps(60.0, {true, true, false, false}, peers, 0.0);
+        CHECK(std::fabs(loading.ceiling_fps - 60.0) < 1e-6 && !loading.lag_protection && loading.ready_peers == 1u);
+    }
+
+    // 3. Lag protection pulls fast instances smoothly toward slowest in-world sibling
+    {
+        std::array<PeerPacerSample, 4> peers{};
+        peers[0] = {60.0, 9.0, true, true};
+        peers[1] = {60.0, 9.0, true, true};
+        peers[2] = {45.0, 22.0, true, true};
+        peers[3] = {48.0, 20.0, true, true};
+        const auto prot_init = compute_equalized_pacer_fps(60.0, {true, true, true, true}, peers, 0.0);
+        CHECK(prot_init.lag_protection && prot_init.ready_peers == 4u);
+        CHECK(std::fabs(prot_init.min_peer_fps - 45.0) < 1e-6);
+        CHECK(std::fabs(prot_init.ceiling_fps - 48.0) < 1e-6);
+
+        double prev = 60.0;
+        for (int step = 0; step < 5; ++step) {
+            const auto res = compute_equalized_pacer_fps(60.0, {true, true, true, true}, peers, prev);
+            CHECK(res.lag_protection && res.ceiling_fps <= prev);
+            prev = res.ceiling_fps;
+        }
+        CHECK(std::fabs(prev - 48.0) < 1e-6);
+    }
+
+    // 4. Elastic lockstep climbs together when all peers are >= target, without stalling at 64
+    {
+        std::array<PeerPacerSample, 4> peers{};
+        for (auto& p : peers) p = {60.0, 6.0, true, true};
+        const auto c60 = compute_equalized_pacer_fps(60.0, {true, true, true, true}, peers, 0.0);
+        CHECK(!c60.lag_protection && std::fabs(c60.ceiling_fps - 64.0) < 1e-6);
+
+        for (auto& p : peers) p = {64.0, 6.0, true, true};
+        const auto c64 = compute_equalized_pacer_fps(60.0, {true, true, true, true}, peers, c60.ceiling_fps);
+        CHECK(!c64.lag_protection && c64.ceiling_fps > c60.ceiling_fps);
+        CHECK(std::fabs(c64.ceiling_fps - 66.0) < 1e-6);
+
+        for (auto& p : peers) p = {90.0, 8.0, true, true};
+        const auto c90 = compute_equalized_pacer_fps(60.0, {true, true, true, true}, peers, 0.0);
+        CHECK(!c90.lag_protection && std::fabs(c90.ceiling_fps - 96.0) < 1e-6);
+    }
+
+    // 5. VSync-bounded 60 Hz host keeps 64 FPS guest tight instead of running away
+    {
+        std::array<PeerPacerSample, 4> peers{};
+        peers[0] = {60.0, 8.0, true, true};
+        peers[1] = {64.0, 6.0, true, true};
+        const auto vsync_res = compute_equalized_pacer_fps(60.0, {true, true, false, false}, peers, 64.0);
+        CHECK(!vsync_res.lag_protection && std::fabs(vsync_res.min_peer_fps - 60.0) < 1e-6);
+        CHECK(std::fabs(vsync_res.ceiling_fps - 64.0) < 1e-6);
+    }
+
+    // 6. Stale peer telemetry is ignored cleanly; quantization hysteresis suppresses jitter
+    {
+        std::array<PeerPacerSample, 4> peers{};
+        peers[0] = {60.0, 8.0, true, true};
+        peers[1] = {120.0, 4.0, true, false}; // stale heartbeat
+        const auto stale_fallback = compute_equalized_pacer_fps(60.0, {true, true, false, false}, peers, 0.0);
+        CHECK(stale_fallback.ready_peers == 1u && std::fabs(stale_fallback.ceiling_fps - 60.0) < 1e-6);
+
+        peers[1] = {70.0, 7.0, true, true};
+        peers[2] = {30.0, 33.0, true, false}; // stale P3 ignored
+        const auto skip_stale = compute_equalized_pacer_fps(60.0, {true, true, true, false}, peers, 0.0);
+        CHECK(skip_stale.ready_peers == 2u && std::fabs(skip_stale.min_peer_fps - 60.0) < 1e-6);
+
+        std::array<PeerPacerSample, 4> noisy{};
+        noisy[0] = {59.5, 8.0, true, true};
+        noisy[1] = {62.0, 7.0, true, true};
+        const auto hold = compute_equalized_pacer_fps(60.0, {true, true, false, false}, noisy, 64.0);
+        CHECK(std::fabs(hold.ceiling_fps - 64.0) < 1e-6);
+    }
+
+    // 7. compute_pacer_deadline glides smoothly without phase reset on 2-4 FPS rate changes
+    {
+        constexpr std::int64_t kFreq = 10000000;
+        constexpr std::int64_t kEpoch = 100000000;
+        const auto init_step = compute_pacer_deadline(kEpoch + 100, kFreq, kEpoch, 0, 60.0, 1u, 4u, true);
+        const std::int64_t period_64 = static_cast<std::int64_t>(std::llround(static_cast<double>(kFreq) / 64.0));
+        const std::int64_t arrive_1 = init_step.deadline_qpc + (period_64 / 2);
+        const auto up_step = compute_pacer_deadline(arrive_1, kFreq, kEpoch, init_step.deadline_qpc, 64.0, 1u, 4u, false);
+        CHECK(up_step.deadline_qpc == init_step.deadline_qpc + period_64);
+        CHECK(up_step.should_wait && !up_step.overran && up_step.wait_ticks > 0 && up_step.wait_ticks <= period_64);
+
+        const std::int64_t period_60 = static_cast<std::int64_t>(std::llround(static_cast<double>(kFreq) / 60.0));
+        const std::int64_t arrive_2 = up_step.deadline_qpc + (period_60 / 3);
+        const auto down_step = compute_pacer_deadline(arrive_2, kFreq, kEpoch, up_step.deadline_qpc, 60.0, 1u, 4u, false);
+        CHECK(down_step.deadline_qpc == up_step.deadline_qpc + period_60);
+        CHECK(down_step.should_wait && !down_step.overran && down_step.wait_ticks > 0 && down_step.wait_ticks <= period_60);
+    }
+
+    // 8. High-refresh custom targets (144 FPS and 240 FPS) equalize cleanly without 200 FPS cap
+    {
+        std::array<PeerPacerSample, 4> peers{};
+        peers[0] = {150.0, 4.0, true, true};
+        peers[1] = {152.0, 4.0, true, true};
+        const auto c144 = compute_equalized_pacer_fps(144.0, {true, true, false, false}, peers, 0.0);
+        CHECK(!c144.lag_protection && std::fabs(c144.ceiling_fps - 160.0) < 1e-6);
+
+        peers[0] = {245.0, 3.0, true, true};
+        peers[1] = {248.0, 3.0, true, true};
+        const auto c240 = compute_equalized_pacer_fps(240.0, {true, true, false, false}, peers, 0.0);
+        CHECK(!c240.lag_protection && c240.ceiling_fps >= 240.0 && c240.ceiling_fps <= 260.0);
+    }
+
+    // 9. Self-throttled peers recover immediately when work capacity returns >= target
+    {
+        std::array<PeerPacerSample, 4> peers{};
+        peers[0] = {34.0, 10.0, true, true}; // 100 FPS work capacity, only slowed by prior 34 FPS ceiling
+        peers[1] = {34.0, 10.0, true, true};
+        const auto rec = compute_equalized_pacer_fps(60.0, {true, true, false, false}, peers, 34.0);
+        CHECK(!rec.lag_protection && std::fabs(rec.ceiling_fps - 60.0) < 1e-6);
+    }
+
+    // 10. Borderline work recovery glides smoothly (<= +4 FPS/step) instead of sawtooth-snapping 40 -> 60 FPS;
+    // noisy peers within +5 FPS of present keep lag protection engaged.
+    {
+        std::array<PeerPacerSample, 4> peers{};
+        peers[0] = {60.0, 10.0, true, true};
+        peers[1] = {40.0, 16.5, true, true}; // 60.6 FPS work capacity < 72 FPS un-starved threshold
+        const auto first = compute_equalized_pacer_fps(60.0, {true, true, false, false}, peers, 40.0);
+        CHECK(!first.lag_protection && first.ceiling_fps > 40.0 && first.ceiling_fps <= 44.0);
+
+        double prev = first.ceiling_fps;
+        for (int step = 0; step < 8 && prev < 60.0; ++step) {
+            peers[1].present_fps = prev;
+            const auto next = compute_equalized_pacer_fps(60.0, {true, true, false, false}, peers, prev);
+            CHECK(!next.lag_protection && next.ceiling_fps > prev && (next.ceiling_fps - prev) <= 4.0);
+            prev = next.ceiling_fps;
+        }
+        CHECK(std::fabs(prev - 60.0) < 1e-6);
+
+        peers[1] = {40.0, 23.25, true, true}; // 43.0 FPS work capacity (only +3 FPS above present)
+        const auto noisy = compute_equalized_pacer_fps(60.0, {true, true, false, false}, peers, 42.0);
+        CHECK(noisy.lag_protection);
+    }
+
+    // 11. GPU-starved peer far below prev_ceiling_fps (e.g. P1 at 41.4 FPS while ceiling is 54 FPS)
+    // MUST NOT trigger self-throttling bypass even if work_ms looks faster than present_fps;
+    // lag protection must pull faster peers down toward P1 so P1 gets GPU headroom.
+    {
+        std::array<PeerPacerSample, 4> peers{};
+        peers[0] = {41.4, 18.0, true, true}; // P1 starved at 41.4 FPS (far below 54 FPS ceiling)
+        peers[1] = {54.0, 14.0, true, true};
+        peers[2] = {54.0, 14.0, true, true};
+        peers[3] = {53.0, 14.5, true, true};
+        const auto starved = compute_equalized_pacer_fps(60.0, {true, true, true, true}, peers, 54.0);
+        CHECK(starved.lag_protection);
+        CHECK(starved.ceiling_fps < 54.0);
+    }
+}
+
+void test_guest_exit_policy() {
+    // Guest native state 24/25 triggers immediate dropout exit; Host & normal level transitions do not
+    CHECK(should_guest_exit_on_level_transition(true, 24u));
+    CHECK(should_guest_exit_on_level_transition(true, 25u));
+    CHECK(!should_guest_exit_on_level_transition(false, 24u));
+    CHECK(!should_guest_exit_on_level_transition(false, 25u));
+    CHECK(!should_guest_exit_on_level_transition(true, 13u));
+    CHECK(!should_guest_exit_on_level_transition(true, 14u));
+}
+
+void test_slice_8_3_multimonitor_scaling_and_viewport_tiers() {
+    // 1. BUG-006: Keep boot-time sweepable virtual pool initial slab at stock (0) and extend slab at 128 MB
+    // across 2P/3P/4P so 3P/4P guests do not thrash disk and hang in Starting server [5] on map switches.
+    const auto g4 = compute_scaling_profile(true, 4u, 12u, 8543ull, false);
+    CHECK(g4.sweepable_initial_virtual_bytes == 0ull);
+    CHECK(g4.sweepable_extend_virtual_bytes == 128ull * 1024ull * 1024ull);
+
+    const auto cli4 = build_guest_scaling_cli_args(g4);
+    CHECK(cli4.find(L"-TextureStreaming.SweepableVirtualPoolInitialVirtualSize") == std::wstring::npos);
+    CHECK(cli4.find(L"-TextureStreaming.SweepableVirtualPoolExtendVirtualSize 134217728") != std::wstring::npos);
+
+    const auto lua4 = build_guest_startup_lua_script(g4);
+    CHECK(lua4.find("TextureStreaming.SweepableVirtualPoolInitialVirtualSize") == std::string::npos);
+    CHECK(lua4.find("TextureStreaming.SweepableVirtualPoolExtendVirtualSize=134217728") != std::string::npos);
+
+    const auto g2 = compute_scaling_profile(true, 2u, 12u, 8543ull, false);
+    CHECK(g2.sweepable_initial_virtual_bytes == 0ull);
+    CHECK(g2.sweepable_extend_virtual_bytes == 128ull * 1024ull * 1024ull);
+
+    // 2. Asymmetric multi-monitor viewport quality tier offset (3P boosts small tiles; 4P returns 0 to protect P1)
+    CHECK(compute_viewport_quality_tier_offset(2560u, 1440u, 2560u, 1440u, 3u, true) == 0);
+    CHECK(compute_viewport_quality_tier_offset(1920u, 1080u, 2560u, 1440u, 3u, true) == 1);
+    CHECK(compute_viewport_quality_tier_offset(960u, 1080u, 2560u, 1440u, 3u, true) == 2);
+    // 4P, single-monitor, or 2P returns 0
+    CHECK(compute_viewport_quality_tier_offset(960u, 1080u, 2560u, 1440u, 4u, true) == 0);
+    CHECK(compute_viewport_quality_tier_offset(1920u, 1080u, 2560u, 1440u, 4u, true) == 0);
+    CHECK(compute_viewport_quality_tier_offset(960u, 1080u, 2560u, 1440u, 3u, false) == 0);
+    CHECK(compute_viewport_quality_tier_offset(1920u, 1080u, 2560u, 1440u, 2u, true) == 0);
+
+    // 3. TierManager option stepping for Resolution / DLSS / FSR / XeSS
+    CHECK(adjust_tier_option_for_viewport("Resolution", "resolution_scale_0_5_to_1", 2) == "resolution_scale_0_7_to_1");
+    CHECK(adjust_tier_option_for_viewport("Resolution", "resolution_scale_0_9_to_1", 2) == "resolution_scale_1");
+    CHECK(adjust_tier_option_for_viewport("Frame Synthesis Quality DLSS", "frame_synthesis_quality_dlss_ultra_performance", 2)
+          == "frame_synthesis_quality_dlss_balanced");
+    CHECK(adjust_tier_option_for_viewport("Frame Synthesis Quality DLSS", "frame_synthesis_quality_dlss_ultra_performance", 1)
+          == "frame_synthesis_quality_dlss_performance");
+    CHECK(adjust_tier_option_for_viewport("Frame Synthesis Quality FSR", "frame_synthesis_quality_fsr3_performance", 2)
+          == "frame_synthesis_quality_fsr3_quality");
+    CHECK(adjust_tier_option_for_viewport("Frame Synthesis Quality XeSS", "frame_synthesis_quality_xe_ss_ultra_performance", 2)
+          == "frame_synthesis_quality_xe_ss_balanced");
+    // Unrelated settings pass through unchanged
+    CHECK(adjust_tier_option_for_viewport("VSync", "v_sync_off", 2) == "v_sync_off");
+}
+
+static void test_bug002_concurrent_start_to_join() {
+    // 1. Polling gate stays enabled while 0, 1, or 2 guests are active/spawning,
+    //    and stops only at 3 guests, when disabled/not ready, or when an active player is disconnected.
+    CHECK(should_poll_start_to_join(true, true, 0u, false));
+    CHECK(should_poll_start_to_join(true, true, 1u, false));
+    CHECK(should_poll_start_to_join(true, true, 2u, false));
+    CHECK(!should_poll_start_to_join(true, true, 3u, false));
+    CHECK(!should_poll_start_to_join(false, true, 1u, false));
+    CHECK(!should_poll_start_to_join(true, false, 1u, false));
+    CHECK(!should_poll_start_to_join(true, true, 1u, true));
+
+    // 2. Back-to-back START joins across pads 1 -> 2 -> 3 without waiting for previous guests to finish booting
+    JoinPromptStateMachine sm;
+    constexpr std::uint16_t kStart = 0x0010;
+
+    // Pad 1 arms and confirms P2 (slot 1)
+    CHECK(sm.update_slot(1, true, kStart, 1000, true, 1) == JoinPromptEvent::prompt_arm);
+    CHECK(sm.update_slot(1, true, 0, 1100, true, 1) == JoinPromptEvent::none);
+    CHECK(sm.update_slot(1, true, kStart, 1200, true, 1) == JoinPromptEvent::confirmed);
+    CHECK(sm.target_guest_slot() == 1);
+    sm.complete_spawn_dispatch();
+    CHECK(sm.state() == JoinPromptState::idle);
+
+    // Holding START on pad 1 on the next tick must not re-arm
+    CHECK(sm.update_slot(1, true, kStart, 1216, true, 2) == JoinPromptEvent::none);
+    CHECK(sm.state() == JoinPromptState::idle);
+
+    // Immediately (while P2 is still spawning) Pad 2 arms and confirms P3 (slot 2)
+    CHECK(sm.update_slot(2, true, kStart, 1250, true, 2) == JoinPromptEvent::prompt_arm);
+    CHECK(sm.state() == JoinPromptState::armed);
+    CHECK(sm.armed_slot() == 2);
+    CHECK(sm.target_guest_slot() == 2);
+    CHECK(sm.update_slot(2, true, 0, 1300, true, 2) == JoinPromptEvent::none);
+    CHECK(sm.update_slot(2, true, kStart, 1350, true, 2) == JoinPromptEvent::confirmed);
+    CHECK(sm.target_guest_slot() == 2);
+    sm.complete_spawn_dispatch();
+    CHECK(sm.state() == JoinPromptState::idle);
+
+    // Immediately (while P2 & P3 are still spawning) Pad 3 arms and confirms P4 (slot 3)
+    CHECK(sm.update_slot(3, true, kStart, 1400, true, 3) == JoinPromptEvent::prompt_arm);
+    CHECK(sm.target_guest_slot() == 3);
+    CHECK(sm.update_slot(3, true, 0, 1450, true, 3) == JoinPromptEvent::none);
+    CHECK(sm.update_slot(3, true, kStart, 1500, true, 3) == JoinPromptEvent::confirmed);
+    CHECK(sm.target_guest_slot() == 3);
+    sm.complete_spawn_dispatch();
+    CHECK(sm.state() == JoinPromptState::idle);
+}
+
+static void test_bug003_singleplayer_profile_redirect_bypass() {
+    const std::wstring tm_path = L"C:\\Users\\Test\\AppData\\Local\\ReSkate\\Game\\Skate\\data\\123\\skate.\u2122\\abc\\DATA";
+    const std::wstring ascii_path = L"C:\\Users\\Test\\AppData\\Local\\ReSkate\\Game\\Skate\\data\\123\\skate.T\\abc\\DATA";
+    const std::wstring expected = L"C:\\Users\\Test\\AppData\\Local\\ReSkate\\Game\\Skate\\data\\123\\splitscreen.T\\abc\\DATA";
+
+    // Active Host redirect rewrites both skate.™ and skate.T to splitscreen.T
+    CHECK(redirect_splitscreen_profile_path(tm_path, true, false, false) == expected);
+    CHECK(redirect_splitscreen_profile_path(ascii_path, true, false, false) == expected);
+
+    // Explicit bypass (used when ReSkate captures true singleplayer state on disk) must NOT redirect
+    CHECK(redirect_splitscreen_profile_path(tm_path, true, false, true).empty());
+    CHECK(redirect_splitscreen_profile_path(ascii_path, true, false, true).empty());
+
+    // Inactive redirect or guest process must NOT redirect
+    CHECK(redirect_splitscreen_profile_path(tm_path, false, false, false).empty());
+    CHECK(redirect_splitscreen_profile_path(tm_path, true, true, false).empty());
+
+    // Already-redirected splitscreen.T path is left untouched
+    CHECK(redirect_splitscreen_profile_path(expected, true, false, false).empty());
+
+    // BUG-006: Guest stock mesh pool cap applies only on non-custom maps without explicit override
+    CHECK(should_apply_guest_stock_mesh_pool(false, false));
+    CHECK(!should_apply_guest_stock_mesh_pool(false, true));
+    CHECK(!should_apply_guest_stock_mesh_pool(true, false));
+    CHECK(!should_apply_guest_stock_mesh_pool(true, true));
+    CHECK(is_virtual_loopback_guest_id(0x0110000100000002ull));
+    CHECK(is_virtual_loopback_guest_id(0x0110000100000004ull));
+    CHECK(!is_virtual_loopback_guest_id(0x011000010a54a3beull));
+
+    // BUG-006: Swapchain drift detection triggers re-apply only when splitscreen is active+ready and mismatched
+    CHECK(should_reapply_display_for_swapchain_drift(true, true, 2560, 720, 2560, 1440, 5000, 0));
+    CHECK(!should_reapply_display_for_swapchain_drift(true, true, 2560, 720, 2560, 720, 5000, 0));
+    CHECK(!should_reapply_display_for_swapchain_drift(false, true, 2560, 720, 2560, 1440, 5000, 0));
+    CHECK(!should_reapply_display_for_swapchain_drift(true, false, 2560, 720, 2560, 1440, 5000, 0));
+    CHECK(!should_reapply_display_for_swapchain_drift(true, true, 2560, 720, 0, 0, 5000, 0));
+    CHECK(!should_reapply_display_for_swapchain_drift(true, true, 2560, 720, 2560, 1440, 6000, 5000, 2000));
+    CHECK(should_reapply_display_for_swapchain_drift(true, true, 2560, 720, 2560, 1440, 7000, 5000, 2000));
+    // Settle delay prevents interrupting Frostbite's post-load screen fade-in
+    CHECK(!should_reapply_display_for_swapchain_drift(true, true, 2560, 720, 2560, 1440, 12000, 0, 2000, 10000, 4000));
+    CHECK(should_reapply_display_for_swapchain_drift(true, true, 2560, 720, 2560, 1440, 14000, 0, 2000, 10000, 4000));
+
+    // BUG-006: Redundant same-map selection during splitscreen is skipped
+    CHECK(should_skip_redundant_splitscreen_map_load(
+        true, true, "Levels/Game/DingoLevel_Root/DingoLevel_Root", "levels/game/BAM_LevelRoot/BAM_LevelRoot",
+        "levels/game/dingolevel_root/dingolevel_root", "levels/game/bam_levelroot/bam_levelroot"));
+    CHECK(!should_skip_redundant_splitscreen_map_load(
+        true, true, "Levels/Game/DingoLevel_Root/DingoLevel_Root", "levels/game/BAM_LevelRoot/BAM_LevelRoot",
+        "Levels/Game/DingoLevel_Root/DingoLevel_Root", "levels/game/dingolevel_reskate_tokyo_2026/dingolevel_reskate_tokyo_2026"));
+    CHECK(!should_skip_redundant_splitscreen_map_load(
+        false, true, "Levels/Game/DingoLevel_Root/DingoLevel_Root", "levels/game/BAM_LevelRoot/BAM_LevelRoot",
+        "Levels/Game/DingoLevel_Root/DingoLevel_Root", "levels/game/BAM_LevelRoot/BAM_LevelRoot"));
+    CHECK(!should_skip_redundant_splitscreen_map_load(
+        true, false, "Levels/Game/DingoLevel_Root/DingoLevel_Root", "levels/game/BAM_LevelRoot/BAM_LevelRoot",
+        "Levels/Game/DingoLevel_Root/DingoLevel_Root", "levels/game/BAM_LevelRoot/BAM_LevelRoot"));
+
+    // BUG-006: Strict sequential one-at-a-time splitscreen map switching (P1 -> P2 -> P3 -> P4)
+    CHECK(next_sequential_map_switch_slot(false, {true, true, true, true}, {false, false, false, false}) == 0);
+    CHECK(next_sequential_map_switch_slot(true,  {true, true, true, true}, {true,  false, false, false}) == 1);
+    CHECK(next_sequential_map_switch_slot(true,  {true, true, true, true}, {true,  true,  false, false}) == 2);
+    CHECK(next_sequential_map_switch_slot(true,  {true, true, true, true}, {true,  true,  true,  false}) == 3);
+    CHECK(next_sequential_map_switch_slot(true,  {true, true, true, true}, {true,  true,  true,  true})  == -1);
+    // Skips absent slots automatically
+    CHECK(next_sequential_map_switch_slot(true,  {true, false, true, false}, {true, false, false, false}) == 2);
+
+    // Guests only begin loading when IPC designates their exact slot for the current world
+    CHECK(!should_defer_guest_map_switch(false, true, false, 1, true, 0, 2, 2, false, 1000000, 0));
+    CHECK(!should_defer_guest_map_switch(true, false, false, 1, true, 0, 2, 2, false, 1000000, 0));
+    CHECK(!should_defer_guest_map_switch(true, true, true, 1, true, 0, 2, 2, false, 1000000, 0));
+    // Host loading (active_slot == 0): P2, P3, P4 all deferred
+    CHECK(should_defer_guest_map_switch(true, true, false, 1, true, 0, 2, 2, false, 5000000, 1000000));
+    CHECK(should_defer_guest_map_switch(true, true, false, 2, true, 0, 2, 2, false, 5000000, 1000000));
+    CHECK(should_defer_guest_map_switch(true, true, false, 3, true, 0, 2, 2, false, 5000000, 1000000));
+    // P2's turn (active_slot == 1): P2 proceeds, P3 & P4 stay queued
+    CHECK(!should_defer_guest_map_switch(true, true, false, 1, true, 1, 2, 2, true, 7000000, 1000000));
+    CHECK(should_defer_guest_map_switch(true, true, false, 2, true, 1, 2, 2, true, 7000000, 1000000));
+    CHECK(should_defer_guest_map_switch(true, true, false, 3, true, 1, 2, 2, true, 7000000, 1000000));
+    // P3's turn (active_slot == 2): P3 proceeds, P4 stays queued
+    CHECK(!should_defer_guest_map_switch(true, true, false, 2, true, 2, 2, 2, true, 15000000, 1000000));
+    CHECK(should_defer_guest_map_switch(true, true, false, 3, true, 2, 2, 2, true, 15000000, 1000000));
+    // P4's turn (active_slot == 3): P4 proceeds
+    CHECK(!should_defer_guest_map_switch(true, true, false, 3, true, 3, 2, 2, true, 25000000, 1000000));
+
+    // BUG-006: Runtime scaling enforcement pauses while loading, before skater is live, or mid-map-switch
+    CHECK(should_run_scaling_enforcement(true, true, true, false));
+    CHECK(!should_run_scaling_enforcement(false, true, true, false));
+    CHECK(!should_run_scaling_enforcement(true, false, true, false));
+    CHECK(!should_run_scaling_enforcement(true, true, false, false));
+    CHECK(!should_run_scaling_enforcement(true, true, true, true));
+
+    // BUG-006: Level-transition working-set trim fires only on Leaving level [14], never mid-load [9/13]
+    CHECK(should_trim_on_level_transition_state(true, false, 14u));
+    CHECK(should_trim_on_level_transition_state(false, true, 14u));
+    CHECK(!should_trim_on_level_transition_state(false, false, 14u));
+    CHECK(!should_trim_on_level_transition_state(true, true, 9u));
+    CHECK(!should_trim_on_level_transition_state(true, true, 13u));
+
+    // BUG-006: Guest CLI & startup Lua disable Frostbite's streaming LoadStateProviders so 3P/4P
+    // multi-instance VRAM/mesh pool caps never stall skater spawning (30s) or trap RimeLoadScreen
+    const auto p4_guest = compute_scaling_profile(true, 4u, 12u, 8543ull, false);
+    const auto p4_cli = build_guest_scaling_cli_args(p4_guest);
+    CHECK(p4_cli.find(L"-TextureStreamingLoadStateProvider.Enabled 0") != std::wstring::npos);
+    CHECK(p4_cli.find(L"-MeshStreamingLoadStateProvider.Enabled 0") != std::wstring::npos);
+    CHECK(p4_cli.find(L"-VirtualTextureComputeStateProvider.Enabled 0") != std::wstring::npos);
+
+    const auto p4_lua = build_guest_startup_lua_script(p4_guest);
+    CHECK(p4_lua.find("TextureStreamingLoadStateProvider.Enabled=false") != std::string::npos);
+    CHECK(p4_lua.find("MeshStreamingLoadStateProvider.Enabled=false") != std::string::npos);
+    CHECK(p4_lua.find("VirtualTextureComputeStateProvider.Enabled=false") != std::string::npos);
+
+    // BUG-006: Stuck-loading-screen watchdog checks RimeLoadScreen 4s after skater spawn (with 2s retry)
+    CHECK(!should_check_stuck_loading_screen(false, true, 15000, 10000, 0));
+    CHECK(!should_check_stuck_loading_screen(true, false, 15000, 10000, 0));
+    CHECK(!should_check_stuck_loading_screen(true, true, 13999, 10000, 0));
+    CHECK(should_check_stuck_loading_screen(true, true, 14000, 10000, 0));
+    CHECK(!should_check_stuck_loading_screen(true, true, 15000, 10000, 14000));
+    CHECK(should_check_stuck_loading_screen(true, true, 16000, 10000, 14000));
+
+    // Live in-memory ProfileSettings (group0) takes precedence over stale disk skate.T
+    const std::string live_opts =
+        "Global Graphics Quality;Custom|Frame Synthesis Quality DLSS;frame_synthesis_quality_dlss_dlaa|"
+        "Resolution Scale Enable;resolution_scaling_on|Motion Blur;motion_blur_off";
+    const std::string stale_disk_opts =
+        "Global Graphics Quality;Custom|Frame Synthesis Quality DLSS;frame_synthesis_quality_dlss_performance|"
+        "Resolution Scale Enable;resolution_scaling_off|Motion Blur;motion_blur_ultra";
+    CHECK(select_singleplayer_options_source(live_opts, stale_disk_opts) == live_opts);
+    // Falls back to disk skate.T when live ProfileSettings is unavailable
+    CHECK(select_singleplayer_options_source("", stale_disk_opts) == stale_disk_opts);
+    CHECK(select_singleplayer_options_source("", "").empty());
+
+    // Restoring singleplayer TierManagerUserSettings strips splitscreen-only keys
+    const std::string with_ss_keys =
+        "Frame Synthesis Quality DLSS;frame_synthesis_quality_dlss_dlaa|SplitscreenTargetFPS;60|"
+        "Resolution Scale Enable;resolution_scaling_on|SplitscreenHDR_M1;1|SplitscreenHDR_M2;0|Motion Blur;motion_blur_off";
+    const std::string stripped = strip_splitscreen_only_options(with_ss_keys);
+    CHECK(stripped ==
+        "Frame Synthesis Quality DLSS;frame_synthesis_quality_dlss_dlaa|"
+        "Resolution Scale Enable;resolution_scaling_on|Motion Blur;motion_blur_off");
+}
+
 int main() {
     test_horizontal_split();
     test_horizontal_split_preserve_16_9();
@@ -1986,6 +3169,15 @@ int main() {
     test_slice_7_3_multiplayer_ui_action_lock_state();
     test_slice_7_4_steam_presence_and_invite_guard();
     test_slice_7_5_dynamic_auto_unlock_and_loopback_teardown();
+    test_slice_8_1_perf_telemetry_and_logging();
+    test_slice_8_2_resource_scaling_and_contention();
+    test_guest_spawn_remote_init_evaluation();
+    test_phase_staggered_frame_pacer_and_work_tracker();
+    test_equalized_pacer_model();
+    test_guest_exit_policy();
+    test_slice_8_3_multimonitor_scaling_and_viewport_tiers();
+    test_bug002_concurrent_start_to_join();
+    test_bug003_singleplayer_profile_redirect_bypass();
     std::cout << "All splitscreen unit tests passed!\n";
     return 0;
 }

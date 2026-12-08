@@ -158,169 +158,6 @@ void destroy_loading_banner_for_slot(ServiceContext& c, std::uint32_t slot) noex
 
 namespace {
 
-// Stylized backdrop window matching Skate's pause menu aesthetic (rich dark slate) to frame viewports
-// and occlude the Windows taskbar and any uncovered monitor areas (Slice 1.9, Decision 57).
-LRESULT CALLBACK backdrop_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_CLOSE) {
-        DestroyWindow(hwnd);
-        return 0;
-    }
-    if (msg == WM_MOUSEACTIVATE) {
-        return MA_NOACTIVATEANDEAT;
-    }
-    if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
-        return 0;
-    }
-    if (msg == WM_PAINT) {
-        PAINTSTRUCT ps;
-        HDC hdc = BeginPaint(hwnd, &ps);
-        RECT r;
-        GetClientRect(hwnd, &r);
-        // Skate pause menu background: deep rich charcoal/navy (#0e1218 / RGB(14, 18, 24))
-        HBRUSH bg = CreateSolidBrush(RGB(14, 18, 24));
-        FillRect(hdc, &r, bg);
-        DeleteObject(bg);
-
-        // Subtle sleek divider framing along the active split axis (Decision 57, 75)
-        const auto& c = ctx();
-        const auto mon_idx = static_cast<std::size_t>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-
-        // Determine how many active players are assigned to this monitor
-        std::size_t players_on_this_mon = 0;
-        if (c.layout != Layout::multi_monitor) {
-            // In single-display layout, all active players share c.p1_monitor
-            if (mon_idx == c.p1_monitor) {
-                players_on_this_mon = total_active_players(c);
-            }
-        } else {
-            // In multi-monitor layout, count players whose assigned monitor is mon_idx
-            const std::array<std::uint32_t, 4> p_mons{c.p1_monitor, c.p2_monitor, c.p3_monitor, c.p4_monitor};
-            if (c.ipc_state) {
-                for (std::size_t s = 0; s < 4; ++s) {
-                    if (c.ipc_state->active_slots[s] && p_mons[s] == mon_idx) {
-                        ++players_on_this_mon;
-                    }
-                }
-            } else {
-                if (c.p1_monitor == mon_idx) ++players_on_this_mon;
-                for (std::size_t i = 0; i < 3; ++i) {
-                    if ((c.guests[i].process || c.guests[i].is_spawning.load()) && p_mons[i + 1] == mon_idx) {
-                        ++players_on_this_mon;
-                    }
-                }
-            }
-        }
-
-        if (players_on_this_mon == 3) {
-            // Top Host T-Split: full horizontal line at H/2, vertical divider from H/2 to bottom at W/2
-            HPEN border_pen = CreatePen(PS_SOLID, 1, RGB(28, 36, 48));
-            HGDIOBJ old_pen = SelectObject(hdc, border_pen);
-            MoveToEx(hdc, r.left, (r.top + r.bottom) / 2, nullptr);
-            LineTo(hdc, r.right, (r.top + r.bottom) / 2);
-            MoveToEx(hdc, (r.left + r.right) / 2, (r.top + r.bottom) / 2, nullptr);
-            LineTo(hdc, (r.left + r.right) / 2, r.bottom);
-            SelectObject(hdc, old_pen);
-            DeleteObject(border_pen);
-        } else if (players_on_this_mon >= 4) {
-            // 2x2 Quadrant Grid: crosshair lines
-            HPEN border_pen = CreatePen(PS_SOLID, 1, RGB(28, 36, 48));
-            HGDIOBJ old_pen = SelectObject(hdc, border_pen);
-            MoveToEx(hdc, r.left, (r.top + r.bottom) / 2, nullptr);
-            LineTo(hdc, r.right, (r.top + r.bottom) / 2);
-            MoveToEx(hdc, (r.left + r.right) / 2, r.top, nullptr);
-            LineTo(hdc, (r.left + r.right) / 2, r.bottom);
-            SelectObject(hdc, old_pen);
-            DeleteObject(border_pen);
-        } else if (players_on_this_mon == 2) {
-            const Layout lay = c.layout;
-            const bool draw_vert = (lay == Layout::vertical);
-            const bool draw_horiz = !draw_vert; // Horizontal or Multi-Monitor
-            if (draw_horiz || draw_vert) {
-                HPEN border_pen = CreatePen(PS_SOLID, 1, RGB(28, 36, 48));
-                HGDIOBJ old_pen = SelectObject(hdc, border_pen);
-                if (draw_horiz) {
-                    MoveToEx(hdc, r.left, (r.top + r.bottom) / 2, nullptr);
-                    LineTo(hdc, r.right, (r.top + r.bottom) / 2);
-                }
-                if (draw_vert) {
-                    MoveToEx(hdc, (r.left + r.right) / 2, r.top, nullptr);
-                    LineTo(hdc, (r.left + r.right) / 2, r.bottom);
-                }
-                SelectObject(hdc, old_pen);
-                DeleteObject(border_pen);
-            }
-        }
-
-        EndPaint(hwnd, &ps);
-        return 0;
-    }
-    if (msg == WM_ERASEBKGND) return 1;
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-void register_backdrop_class() noexcept {
-    static bool registered = false;
-    if (registered) return;
-    WNDCLASSEXW wc{sizeof(WNDCLASSEXW)};
-    wc.lpfnWndProc = backdrop_wnd_proc;
-    wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"ReSkateSplitscreenBackdrop";
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = CreateSolidBrush(RGB(14, 18, 24));
-    RegisterClassExW(&wc);
-    registered = true;
-}
-
-void create_or_update_backdrop_window(HWND& backdrop_hwnd, std::atomic<HWND>& atomic_slot, const RECT& mon_rect, std::size_t mon_idx = 0) noexcept {
-    register_backdrop_class();
-    const int w = mon_rect.right - mon_rect.left;
-    const int h = mon_rect.bottom - mon_rect.top;
-    if (!backdrop_hwnd || !IsWindow(backdrop_hwnd)) {
-        backdrop_hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            L"ReSkateSplitscreenBackdrop",
-            L"",
-            WS_POPUP,
-            mon_rect.left,
-            mon_rect.top,
-            w,
-            h,
-            nullptr,
-            nullptr,
-            GetModuleHandleW(nullptr),
-            nullptr);
-        atomic_slot.store(backdrop_hwnd, std::memory_order_relaxed);
-    }
-    if (backdrop_hwnd) {
-        SetWindowLongPtrW(backdrop_hwnd, GWLP_USERDATA, static_cast<LONG_PTR>(mon_idx));
-        SetWindowPos(
-            backdrop_hwnd,
-            HWND_TOPMOST,
-            mon_rect.left,
-            mon_rect.top,
-            w,
-            h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        InvalidateRect(backdrop_hwnd, nullptr, TRUE);
-        UpdateWindow(backdrop_hwnd);
-    }
-}
-
-void destroy_single_backdrop_window(HWND& backdrop_hwnd, std::atomic<HWND>& atomic_slot) noexcept {
-    if (backdrop_hwnd) {
-        if (IsWindow(backdrop_hwnd)) {
-            ShowWindow(backdrop_hwnd, SW_HIDE);
-            if (GetWindowThreadProcessId(backdrop_hwnd, nullptr) == GetCurrentThreadId()) {
-                DestroyWindow(backdrop_hwnd);
-            } else {
-                PostMessageW(backdrop_hwnd, WM_CLOSE, 0, 0);
-            }
-        }
-        backdrop_hwnd = nullptr;
-        atomic_slot.store(nullptr, std::memory_order_relaxed);
-    }
-}
-
 // Topmost monitor identification card rendered on each connected display for 4 seconds
 LRESULT CALLBACK identify_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_CLOSE) {
@@ -419,26 +256,17 @@ void register_identify_class() noexcept {
 
 bool is_aux_splitscreen_window(HWND hwnd) noexcept {
     if (!hwnd) return false;
-    for (std::size_t m = 0; m < 4; ++m) {
-        if (hwnd == g_backdrop_windows[m].load(std::memory_order_relaxed)) return true;
-    }
-    if (hwnd == g_backdrop_window.load(std::memory_order_relaxed) ||
-        hwnd == g_backdrop_window_secondary.load(std::memory_order_relaxed) ||
-        hwnd == g_banner_window.load(std::memory_order_relaxed)) {
+    if (hwnd == g_banner_window.load(std::memory_order_relaxed)) {
         return true;
     }
     const auto& c = ctx();
-    for (std::size_t m = 0; m < 4; ++m) {
-        if (hwnd == c.backdrop_windows[m]) return true;
-    }
     for (std::size_t s = 0; s < 3; ++s) {
         if (hwnd == c.banner_windows[s]) return true;
     }
     wchar_t class_name[64]{};
     if (GetClassNameW(hwnd, class_name, 64) > 0 &&
         (wcscmp(class_name, L"ReSkateMonitorIdentify") == 0 ||
-         wcscmp(class_name, L"ReSkateSplitscreenBanner") == 0 ||
-         wcscmp(class_name, L"ReSkateSplitscreenBackdrop") == 0)) {
+         wcscmp(class_name, L"ReSkateSplitscreenBanner") == 0)) {
         return true;
     }
     return false;
@@ -523,16 +351,6 @@ void destroy_loading_banner(ServiceContext& c) noexcept {
     }
 }
 
-void destroy_backdrop_window(ServiceContext& c) noexcept {
-    for (std::size_t m = 0; m < 4; ++m) {
-        destroy_single_backdrop_window(c.backdrop_windows[m], g_backdrop_windows[m]);
-    }
-    c.backdrop_window = nullptr;
-    c.backdrop_window_secondary = nullptr;
-    g_backdrop_window.store(nullptr, std::memory_order_relaxed);
-    g_backdrop_window_secondary.store(nullptr, std::memory_order_relaxed);
-}
-
 // Finds the top-level main window belonging to the current process
 HWND find_current_process_window() noexcept {
     auto& c = ctx();
@@ -564,7 +382,6 @@ HWND find_current_process_window() noexcept {
             wchar_t class_name[256]{};
             GetClassNameW(hwnd, class_name, 256);
             if (wcscmp(class_name, L"ReSkateSplitscreenBanner") == 0 ||
-                wcscmp(class_name, L"ReSkateSplitscreenBackdrop") == 0 ||
                 wcscmp(class_name, L"ReSkateMonitorIdentify") == 0) return TRUE;
 
             if (wcscmp(class_name, L"Skate") == 0) {
@@ -593,19 +410,23 @@ HWND find_current_process_window() noexcept {
 HWND find_child_process_window(DWORD child_pid) noexcept {
     if (!child_pid) return nullptr;
     auto& c = ctx();
-    DWORD wnd_pid = 0;
-    if (c.child_window && IsWindow(c.child_window)) {
-        GetWindowThreadProcessId(c.child_window, &wnd_pid);
-        if (wnd_pid == child_pid) return c.child_window;
-    }
-    for (const auto& g : c.guests) {
-        if (g.window && IsWindow(g.window)) {
-            GetWindowThreadProcessId(g.window, &wnd_pid);
-            if (wnd_pid == child_pid) return g.window;
+    bool verbose = false;
+    {
+        std::lock_guard lock(c.mutex);
+        DWORD wnd_pid = 0;
+        if (c.child_window && IsWindow(c.child_window)) {
+            GetWindowThreadProcessId(c.child_window, &wnd_pid);
+            if (wnd_pid == child_pid) return c.child_window;
         }
+        for (const auto& g : c.guests) {
+            if (g.window && IsWindow(g.window)) {
+                GetWindowThreadProcessId(g.window, &wnd_pid);
+                if (wnd_pid == child_pid) return g.window;
+            }
+        }
+        verbose = c.verbose_logging;
     }
 
-    const bool verbose = c.verbose_logging;
     struct EnumData {
         DWORD target_pid;
         HWND result_hwnd;
@@ -631,7 +452,6 @@ HWND find_child_process_window(DWORD child_pid) noexcept {
                     r.left, r.top, r.right - r.left, r.bottom - r.top);
             }
             if (wcscmp(class_name, L"ReSkateSplitscreenBanner") == 0 ||
-                wcscmp(class_name, L"ReSkateSplitscreenBackdrop") == 0 ||
                 wcscmp(class_name, L"ReSkateMonitorIdentify") == 0) return TRUE;
 
             if (wcscmp(class_name, L"Skate") == 0 && visible) {
@@ -648,6 +468,7 @@ HWND find_child_process_window(DWORD child_pid) noexcept {
     }, reinterpret_cast<LPARAM>(&data));
 
     if (data.result_hwnd) {
+        std::lock_guard lock(c.mutex);
         for (auto& g : c.guests) {
             if (g.pid == child_pid) {
                 g.window = data.result_hwnd;
@@ -696,8 +517,15 @@ std::size_t get_window_monitor_index(HWND hwnd) noexcept {
 
 void make_borderless(HWND hwnd) noexcept {
     if (!hwnd) return;
+    DWORD wnd_pid = 0;
+    GetWindowThreadProcessId(hwnd, &wnd_pid);
+    const bool cross_process = (wnd_pid != 0 && wnd_pid != GetCurrentProcessId());
     if (IsZoomed(hwnd)) {
-        ShowWindow(hwnd, SW_RESTORE);
+        if (cross_process) {
+            ShowWindowAsync(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
     }
     LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -715,7 +543,8 @@ void make_borderless(HWND hwnd) noexcept {
     }
     if (changed) {
         SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE);
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE |
+            (cross_process ? SWP_ASYNCWINDOWPOS : 0u));
     }
 }
 
@@ -745,29 +574,7 @@ void tile_windows_edge_to_edge(ServiceContext& c) noexcept {
 
     const std::uint32_t p_mons[4]{c.p1_monitor, c.p2_monitor, c.p3_monitor, c.p4_monitor};
     const auto assigned_vps = compute_assigned_viewports_win32(
-        monitors, active_slots, p_mons, c.layout, c.preserve_aspect_ratio, c.monitor_layouts.data());
-
-    // Update backdrop windows for occupied monitors
-    for (std::size_t m = 0; m < 4; ++m) {
-        bool monitor_occupied = false;
-        if (m < monitors.size()) {
-            for (const auto& avp : assigned_vps) {
-                if (avp.monitor_idx == m) {
-                    monitor_occupied = true;
-                    break;
-                }
-            }
-        }
-        if (monitor_occupied) {
-            create_or_update_backdrop_window(c.backdrop_windows[m], g_backdrop_windows[m], monitors[m], m);
-        } else {
-            destroy_single_backdrop_window(c.backdrop_windows[m], g_backdrop_windows[m]);
-        }
-    }
-    c.backdrop_window = c.backdrop_windows[0];
-    c.backdrop_window_secondary = c.backdrop_windows[1];
-    g_backdrop_window.store(c.backdrop_windows[0], std::memory_order_relaxed);
-    g_backdrop_window_secondary.store(c.backdrop_windows[1], std::memory_order_relaxed);
+        monitors, active_slots, p_mons, c.layout, false, c.monitor_layouts.data());
 
     // Position Host (Player 1 / Slot 0)
     const auto* vp0 = find_viewport_for_slot(assigned_vps, 0);
@@ -776,6 +583,10 @@ void tile_windows_edge_to_edge(ServiceContext& c) noexcept {
         c.p1_monitor = static_cast<std::uint32_t>(vp0->monitor_idx);
         const int host_w = vp0->global_rect.right - vp0->global_rect.left;
         const int host_h = vp0->global_rect.bottom - vp0->global_rect.top;
+        RECT rgn_box{};
+        if (GetWindowRgnBox(c.host_window, &rgn_box) != ERROR) {
+            SetWindowRgn(c.host_window, nullptr, TRUE);
+        }
         SetWindowPos(
             c.host_window,
             HWND_TOPMOST,
@@ -785,12 +596,11 @@ void tile_windows_edge_to_edge(ServiceContext& c) noexcept {
             host_h,
             SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
-        static int s_last_host_w = 0;
-        static int s_last_host_h = 0;
-        if (host_w > 0 && host_h > 0 && (host_w != s_last_host_w || host_h != s_last_host_h)) {
-            s_last_host_w = host_w;
-            s_last_host_h = host_h;
+        if (host_w > 0 && host_h > 0 && (host_w != c.last_applied_host_w || host_h != c.last_applied_host_h)) {
+            c.last_applied_host_w = host_w;
+            c.last_applied_host_h = host_h;
             (void)lua_startup::apply_runtime_display_resolution(static_cast<unsigned>(host_w), static_cast<unsigned>(host_h));
+            request_scaling_reapply();
         }
 
         logging::log(logging::Level::info, logging::Channel::runtime,
@@ -830,7 +640,7 @@ void tile_windows_edge_to_edge(ServiceContext& c) noexcept {
                     vpk->global_rect.top,
                     vpk->global_rect.right - vpk->global_rect.left,
                     vpk->global_rect.bottom - vpk->global_rect.top,
-                    SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
 
                 logging::log(logging::Level::info, logging::Channel::runtime,
                     "[Splitscreen] tile_windows: Guest P{} (slot {}) HWND {} positioned on Monitor {} at ({}, {}, {}x{})",
@@ -891,105 +701,60 @@ void ensure_splitscreen_z_order(ServiceContext& c) noexcept {
     const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
     const HWND sec_tray = FindWindowW(L"Shell_SecondaryTrayWnd", nullptr);
 
-    std::vector<HWND> top_guest_windows;
+    std::vector<HWND> active_windows;
+    active_windows.reserve(4);
+    active_windows.push_back(c.host_window);
     for (std::size_t i = 0; i < 3; ++i) {
         if (c.guests[i].window && IsWindow(c.guests[i].window)) {
-            top_guest_windows.push_back(c.guests[i].window);
+            active_windows.push_back(c.guests[i].window);
         } else if (c.banner_windows[i] && IsWindow(c.banner_windows[i])) {
-            top_guest_windows.push_back(c.banner_windows[i]);
+            active_windows.push_back(c.banner_windows[i]);
         }
     }
 
-    auto check_stack = [&](HWND backdrop, HWND expected_above_1, const std::vector<HWND>& guests_above) -> bool {
-        if (!backdrop || !IsWindow(backdrop)) return true;
-        if ((GetWindowLongPtrW(backdrop, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) return false;
-        if (expected_above_1 && (GetWindowLongPtrW(expected_above_1, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) return false;
-        for (HWND g_wnd : guests_above) {
-            if (g_wnd && (GetWindowLongPtrW(g_wnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) return false;
-        }
-
-        bool seen_1 = (expected_above_1 == nullptr);
-        std::vector<bool> seen_guests(guests_above.size(), false);
-        for (HWND cur = GetWindow(backdrop, GW_HWNDPREV); cur != nullptr; cur = GetWindow(cur, GW_HWNDPREV)) {
-            if (cur == expected_above_1) seen_1 = true;
-            for (std::size_t idx = 0; idx < guests_above.size(); ++idx) {
-                if (cur == guests_above[idx]) seen_guests[idx] = true;
-            }
-            bool all_guests_seen = true;
-            for (bool sg : seen_guests) {
-                if (!sg) { all_guests_seen = false; break; }
-            }
-            if (seen_1 && all_guests_seen && ((tray && cur == tray) || (sec_tray && cur == sec_tray))) {
+    const auto window_above_taskbars = [&](HWND hwnd) noexcept -> bool {
+        if (!hwnd || !IsWindow(hwnd)) return true;
+        if ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) return false;
+        for (HWND cur = GetWindow(hwnd, GW_HWNDPREV); cur != nullptr; cur = GetWindow(cur, GW_HWNDPREV)) {
+            if ((tray && cur == tray) || (sec_tray && cur == sec_tray)) {
                 return false;
             }
         }
-        bool all_seen = seen_1;
-        for (bool sg : seen_guests) {
-            if (!sg) { all_seen = false; break; }
-        }
-        return all_seen;
+        return true;
     };
 
     bool z_ok = true;
-    for (std::size_t m = 0; m < 4; ++m) {
-        if (c.backdrop_windows[m] && IsWindow(c.backdrop_windows[m])) {
-            HWND exp_h = (c.p1_monitor == m) ? c.host_window : nullptr;
-            std::vector<HWND> exp_g;
-            for (std::size_t i = 0; i < 3; ++i) {
-                const std::uint32_t g_mon = (i == 0) ? c.p2_monitor : ((i == 1) ? c.p3_monitor : c.p4_monitor);
-                if (g_mon == m) {
-                    if (c.guests[i].window && IsWindow(c.guests[i].window)) {
-                        exp_g.push_back(c.guests[i].window);
-                    } else if (c.banner_windows[i] && IsWindow(c.banner_windows[i])) {
-                        exp_g.push_back(c.banner_windows[i]);
-                    }
-                }
-            }
-            if (!check_stack(c.backdrop_windows[m], exp_h, exp_g)) {
-                z_ok = false;
-                break;
-            }
+    for (HWND hwnd : active_windows) {
+        if (!window_above_taskbars(hwnd)) {
+            z_ok = false;
+            break;
         }
     }
 
     if (!z_ok) {
         log_verbose("[Splitscreen] [Verbose] Restoring topmost Z-order above taskbar across monitors");
-        int count_windows = 1 + static_cast<int>(top_guest_windows.size());
-        for (std::size_t m = 0; m < 4; ++m) {
-            if (c.backdrop_windows[m] && IsWindow(c.backdrop_windows[m])) ++count_windows;
-        }
-        HDWP hdwp = BeginDeferWindowPos(count_windows);
-        if (hdwp && c.host_window) {
-            hdwp = DeferWindowPos(hdwp, c.host_window, HWND_TOPMOST, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
-        }
-        for (HWND g_wnd : top_guest_windows) {
-            if (hdwp && g_wnd) {
-                hdwp = DeferWindowPos(hdwp, g_wnd, HWND_TOPMOST, 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
+        const DWORD self_pid = GetCurrentProcessId();
+        for (HWND hwnd : active_windows) {
+            if (hwnd && IsWindow(hwnd)) {
+                DWORD wnd_pid = 0;
+                GetWindowThreadProcessId(hwnd, &wnd_pid);
+                const UINT async_flag = (wnd_pid != 0 && wnd_pid != self_pid) ? SWP_ASYNCWINDOWPOS : 0u;
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW | async_flag);
             }
-        }
-        for (std::size_t m = 0; m < 4; ++m) {
-            if (hdwp && c.backdrop_windows[m] && IsWindow(c.backdrop_windows[m])) {
-                HWND insert_after = !top_guest_windows.empty() ? top_guest_windows[0] : (c.host_window ? c.host_window : HWND_NOTOPMOST);
-                hdwp = DeferWindowPos(hdwp, c.backdrop_windows[m], insert_after, 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
-            }
-        }
-        if (hdwp) {
-            EndDeferWindowPos(hdwp);
         }
     }
 }
 
 void restore_host_window(ServiceContext& c) noexcept {
-    destroy_backdrop_window(c);
     destroy_loading_banner(c);
     c.child_window = nullptr;
     for (auto& g : c.guests) {
         g.window = nullptr;
     }
     sync_legacy_child_fields(c);
+    c.last_applied_host_w = 0;
+    c.last_applied_host_h = 0;
     if (!c.host_window) {
         c.host_window = find_current_process_window();
     }
@@ -1000,17 +765,30 @@ void restore_host_window(ServiceContext& c) noexcept {
         if (c.original_host_ex_style != 0) {
             SetWindowLongPtrW(c.host_window, GWL_EXSTYLE, c.original_host_ex_style);
         }
+        RECT rgn_box{};
+        if (GetWindowRgnBox(c.host_window, &rgn_box) != ERROR) {
+            SetWindowRgn(c.host_window, nullptr, TRUE);
+        }
+        RECT target_rect = c.original_host_rect;
+        if ((target_rect.right - target_rect.left) < 640 || (target_rect.bottom - target_rect.top) < 480) {
+            const HMONITOR mon = MonitorFromWindow(c.host_window, MONITOR_DEFAULTTOPRIMARY);
+            MONITORINFO mi{sizeof(MONITORINFO)};
+            if (GetMonitorInfoW(mon, &mi)) {
+                target_rect = mi.rcMonitor;
+            }
+        }
         const HWND insert_after = (c.original_host_ex_style & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST;
-        const int w = c.original_host_rect.right - c.original_host_rect.left;
-        const int h = c.original_host_rect.bottom - c.original_host_rect.top;
+        const int w = target_rect.right - target_rect.left;
+        const int h = target_rect.bottom - target_rect.top;
         SetWindowPos(
             c.host_window,
             insert_after,
-            c.original_host_rect.left,
-            c.original_host_rect.top,
+            target_rect.left,
+            target_rect.top,
             w,
             h,
             SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        RedrawWindow(c.host_window, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
         if (w > 0 && h > 0) {
             (void)lua_startup::apply_runtime_display_resolution(static_cast<unsigned>(w), static_cast<unsigned>(h));
         }

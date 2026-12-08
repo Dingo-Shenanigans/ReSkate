@@ -155,11 +155,47 @@ void prepare(Address client, std::string_view root, std::string_view detached) n
         std::lock_guard lock(s.mutex);
         s.pending.clear();
         if (read<Address>(client) != s.base + addr::engine::client_vtable) return;
-        const auto owner = read<Address>(client + 0x558);
-        const auto screen = read<Address>(owner + 0x20);
+        const auto owner = read<Address>(client + addr::loading_screen::client_owner_offset);
+        const auto screen = read<Address>(owner + addr::loading_screen::owner_screen_offset);
         if (read<Address>(screen) != s.base + addr::loading_screen::screen_vtable) return;
         s.pending = {screen, GetTickCount64() + 10000, std::string(detached.empty() ? root : detached)};
     } catch (...) { }
+}
+bool dismiss_if_visible(Address base, Address client) noexcept {
+    if (!base || !client) return false;
+    try {
+        if (read<Address>(client) != base + addr::engine::client_vtable) return false;
+        const auto owner = read<Address>(client + addr::loading_screen::client_owner_offset);
+        const auto screen = read<Address>(owner + addr::loading_screen::owner_screen_offset);
+        if (read<Address>(screen) != base + addr::loading_screen::screen_vtable) return false;
+
+        const auto iface = screen + addr::loading_screen::control_interface_offset;
+        const auto control_vtbl = read<Address>(iface);
+        if (control_vtbl != base + addr::loading_screen::control_vtable) return false;
+
+        const auto entries_begin = read<Address>(screen + addr::loading_screen::entries_begin_offset);
+        const auto entries_end = read<Address>(screen + addr::loading_screen::entries_end_offset);
+        if (!entries_begin || entries_end <= entries_begin) return false;
+
+        const auto entry_state = read<std::uint32_t>(entries_end - addr::loading_screen::entry_tail_state_back_offset);
+        if (entry_state != addr::loading_screen::entry_state_active) return false;
+
+        if (read<std::uint8_t>(screen + addr::loading_screen::fading_out_offset) != 0u) return false;
+
+        const auto& contract = addr::loading_screen::hide_contract;
+        const auto hide_addr = base + contract.rva;
+        if (read<Address>(control_vtbl + addr::loading_screen::control_hide_slot_offset) != hide_addr) return false;
+
+        std::array<unsigned char, 32> bytes{};
+        if (!memory::read(hide_addr, bytes) || bytes != contract.bytes) return false;
+
+        using HideFn = void (*)(Address, std::uint32_t, bool);
+        const auto hide = reinterpret_cast<HideFn>(hide_addr);
+        hide(iface, addr::loading_screen::hide_reason_gameplay, false);
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 void set_live_screens(std::vector<LiveScreen> screens) {
     auto &s = state();

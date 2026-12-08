@@ -435,11 +435,13 @@ extern "C" __declspec(dllexport) BOOL WINAPI DingoSDKDebugInitialize() {
         dingosdk::console::start_memory_trace_from_environment();
         (void)dingosdk::music_inject::install(r.base);
         (void)dingosdk::spotify_rows::install(r.base);
-        dingosdk::spotify_device::start(); // (the game as a device in the player's Spotify app)
-        dingosdk::spotify_web::start();
-        dingosdk::plex_web::start();
-        dingosdk::youtube_music::start(); // (the player's YouTube playlists, read before the music screen is built)
-        dingosdk::spotify_dashboard::start(); // (the page in the browser that sets Spotify up) // (the player's playlists, fetched before the music screen is built)
+        if (!is_splitscreen_guest) {
+            dingosdk::spotify_device::start(); // (the game as a device in the player's Spotify app)
+            dingosdk::spotify_web::start();
+            dingosdk::plex_web::start();
+            dingosdk::youtube_music::start(); // (the player's YouTube playlists, read before the music screen is built)
+            dingosdk::spotify_dashboard::start(); // (the page in the browser that sets Spotify up) // (the player's playlists, fetched before the music screen is built)
+        }
         const bool fixed_stop_provider = (global_offline_hook && progression_guard_armed) &&
             dingosdk::prepare_fixed_stop_entitlement_provider(r.base);
         record("{\"event\":\"fixed_stop_entitlement_provider_initialized\",\"prepared\":" +
@@ -595,6 +597,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI DingoSDKDebugInitialize() {
         }
         r.native_loading_logging = dingosdk::start_level_loading_logging(r.base,
             [](std::uintptr_t base, unsigned next) noexcept {
+                dingosdk::splitscreen::before_level_transition(base, next);
                 dingosdk::effects::before_level_transition(next);
                 dingosdk::skater_events::before_level_transition(next);
                 dingosdk::local_profile_before_level_transition(next);

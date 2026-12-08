@@ -17,6 +17,17 @@ bool user_data_redirect_ready() noexcept;
 
 void set_splitscreen_profile_redirect(bool active) noexcept;
 bool is_splitscreen_profile_redirect() noexcept;
+
+// Thread-local RAII bypass so internal ReSkate reads of singleplayer skate.™/skate.T
+// (which route CreateFileW through ucrtbase.dll rather than ReSkate.dll) are never
+// redirected to splitscreen.T while splitscreen profile redirection is active.
+struct ScopedSplitscreenRedirectBypass {
+    ScopedSplitscreenRedirectBypass() noexcept;
+    ~ScopedSplitscreenRedirectBypass() noexcept;
+    ScopedSplitscreenRedirectBypass(const ScopedSplitscreenRedirectBypass&) = delete;
+    ScopedSplitscreenRedirectBypass& operator=(const ScopedSplitscreenRedirectBypass&) = delete;
+};
+
 void ensure_splitscreen_profile_container() noexcept;
 bool copy_container_directory(const std::filesystem::path& src, const std::filesystem::path& dst) noexcept;
 std::filesystem::path singleplayer_profile_container_path() noexcept;

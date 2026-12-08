@@ -68,6 +68,7 @@ public:
     virtual std::string shown_page() { return {}; }
     virtual void publish_panels(std::vector<plugin_ui::Panel>) {}
     virtual void publish_pages(std::vector<plugin_ui::PageEntry>) {}
+    virtual void publish_tabs(std::vector<plugin_ui::TabEntry>) {}
     virtual std::vector<plugin_ui::Action> take_actions() { return {}; }
     // net.http, made off the client thread: false when it cannot start; answers come back later.
     virtual bool http_request(HttpRequest) { return false; }
@@ -194,6 +195,7 @@ private:
     SessionState session_;
     double next_panels_{};
     std::vector<plugin_ui::PageEntry> pages_; // as last published
+    std::vector<plugin_ui::TabEntry> tabs_;   // as last published
     std::vector<plugin_ui::Action> actions_; // waiting for the next panel build
     struct Emitted {
         std::string source, event;

@@ -1006,6 +1006,17 @@ struct FakeGame final : Game {
         calls.push_back(std::format("wipeout {:.1f}", force));
         return {};
     }
+    std::string wipeout(float force, WipeoutImpact impact) override {
+        calls.push_back(std::format("wipeout {:.1f} bone={} speed={:.1f}", force, impact.bone, impact.impact_speed));
+        return {};
+    }
+    std::set<std::string, std::less<>> collision_leases;
+    bool session_collision(std::string_view plugin, bool on) override {
+        if (on) collision_leases.emplace(plugin);
+        else collision_leases.erase(std::string(plugin));
+        calls.push_back(std::format("session_collision {} {}", plugin, on ? 1 : 0));
+        return !collision_leases.empty();
+    }
     std::string skydive() override {
         calls.push_back("skydive");
         return {};
@@ -1909,6 +1920,8 @@ struct TestEnvironment final : Environment {
     std::string shown_page() override { return shown; }
     std::vector<plugin_ui::PageEntry> pages;
     void publish_pages(std::vector<plugin_ui::PageEntry> value) override { pages = std::move(value); }
+    std::vector<plugin_ui::TabEntry> tabs;
+    void publish_tabs(std::vector<plugin_ui::TabEntry> value) override { tabs = std::move(value); }
     void publish_panels(std::vector<plugin_ui::Panel> value) override { panels = std::move(value); }
     std::vector<plugin_ui::Action> take_actions() override { return std::exchange(actions, {}); }
     std::vector<HttpRequest> requests;
@@ -4376,45 +4389,75 @@ void splitscreen_plugin_runs_with_permission() {
     TestEnvironment environment;
     Host host(environment, Side::client);
     host.apply({script("ss_test", R"(
-        assert(reskate.splitscreen ~= nil, "splitscreen api exists")
-        assert(type(reskate.splitscreen.apply_tier_setting) == "function")
-        assert(type(reskate.splitscreen.read_tier_setting) == "function")
-        assert(type(reskate.splitscreen.request_tier_rebuild) == "function")
-        assert(type(reskate.splitscreen.get_monitors_info) == "function")
-        assert(type(reskate.splitscreen.identify_monitors) == "function")
-        assert(type(reskate.splitscreen.get_primary_monitor) == "function")
-        assert(type(reskate.splitscreen.get_player_monitor) == "function")
-        assert(type(reskate.splitscreen.set_player_monitor) == "function")
-        assert(type(reskate.splitscreen.is_monitor_windows_hdr_enabled) == "function")
-        assert(type(reskate.splitscreen.is_monitor_hdr_enabled) == "function")
-        assert(type(reskate.splitscreen.set_monitor_hdr_enabled) == "function")
-        assert(type(reskate.splitscreen.get_player_pad) == "function")
-        assert(type(reskate.splitscreen.set_player_pad) == "function")
-        assert(type(reskate.splitscreen.is_preserve_aspect_ratio) == "function")
-        assert(type(reskate.splitscreen.set_preserve_aspect_ratio) == "function")
-        assert(type(reskate.splitscreen.status_string) == "function")
-        assert(type(reskate.splitscreen.get_target_framerate) == "function")
-        assert(type(reskate.splitscreen.set_target_framerate) == "function")
-        assert(type(reskate.splitscreen.is_optimize_graphics) == "function")
-        assert(type(reskate.splitscreen.set_optimize_graphics) == "function")
+        assert(reskate.splitscreen == nil, "monolithic splitscreen api removed in favor of modular namespaces")
+        assert(reskate.process ~= nil and reskate.window ~= nil and reskate.graphics ~= nil and reskate.input ~= nil and reskate.audio ~= nil)
+        assert(type(reskate.graphics.apply_tier_setting) == "function")
+        assert(type(reskate.graphics.read_tier_setting) == "function")
+        assert(type(reskate.graphics.request_tier_rebuild) == "function")
+        assert(type(reskate.window.get_monitors_info) == "function")
+        assert(type(reskate.window.identify_monitors) == "function")
+        assert(type(reskate.window.get_primary_monitor) == "function")
+        assert(type(reskate.window.get_player_monitor) == "function")
+        assert(type(reskate.window.set_player_monitor) == "function")
+        assert(type(reskate.graphics.is_monitor_windows_hdr_enabled) == "function")
+        assert(type(reskate.graphics.is_monitor_hdr_enabled) == "function")
+        assert(type(reskate.graphics.set_monitor_hdr_enabled) == "function")
+        assert(type(reskate.input.get_player_pad) == "function")
+        assert(type(reskate.input.set_player_pad) == "function")
+        assert(type(reskate.window.is_preserve_aspect_ratio) == "function")
+        assert(type(reskate.window.set_preserve_aspect_ratio) == "function")
+        assert(type(reskate.process.status_string) == "function")
+        assert(type(reskate.graphics.get_target_framerate) == "function")
+        assert(type(reskate.graphics.set_target_framerate) == "function")
+        assert(type(reskate.graphics.is_optimize_graphics) == "function")
+        assert(type(reskate.graphics.set_optimize_graphics) == "function")
+        assert(type(reskate.graphics.get_frame_work_ms) == "function")
+        assert(type(reskate.graphics.get_frame_present_ms) == "function")
+        assert(type(reskate.audio.get_mode) == "function")
+        assert(type(reskate.audio.set_mode) == "function")
+        assert(type(reskate.audio.is_inverted) == "function")
+        assert(type(reskate.audio.set_inverted) == "function")
 
-        reskate.splitscreen.enable(true)
-        assert(reskate.splitscreen.is_enabled() == false)
-        reskate.splitscreen.set_preserve_aspect(true)
-        assert(reskate.splitscreen.is_preserve_aspect_ratio() == false)
-        reskate.splitscreen.apply_tier_setting("Global Graphics Quality", "global_graphics_quality_low")
-        reskate.splitscreen.apply_tier_setting("Resolution Scale Enable", "resolution_scaling_on")
-        assert(reskate.splitscreen.read_tier_setting("Resolution Scale Enable") == "resolution_scaling_on", "read_tier_setting returns applied value")
-        reskate.splitscreen.apply_tier_setting("Shadows", "shadows_medium")
-        assert(reskate.splitscreen.read_tier_setting("Shadows") == "shadows_medium", "read_tier_setting returns applied shadows")
-        reskate.splitscreen.request_tier_rebuild()
-        local mons = reskate.splitscreen.get_monitors_info()
+        local w_avg, w_low = reskate.graphics.get_frame_work_ms()
+        assert(type(w_avg) == "number" and type(w_low) == "number" and w_avg >= 0 and w_low >= 0)
+        local p_avg, p_low = reskate.graphics.get_frame_present_ms()
+        assert(type(p_avg) == "number" and type(p_low) == "number" and p_avg >= 0 and p_low >= 0)
+
+        reskate.process.enable(true)
+        assert(reskate.process.is_enabled() == false)
+        reskate.window.set_preserve_aspect(true)
+        assert(reskate.window.is_preserve_aspect_ratio() == false)
+        reskate.graphics.apply_tier_setting("Global Graphics Quality", "global_graphics_quality_low")
+        reskate.graphics.apply_tier_setting("Resolution Scale Enable", "resolution_scaling_on")
+        assert(reskate.graphics.read_tier_setting("Resolution Scale Enable") == "resolution_scaling_on", "read_tier_setting returns applied value")
+        reskate.graphics.apply_tier_setting("Shadows", "shadows_medium")
+        assert(reskate.graphics.read_tier_setting("Shadows") == "shadows_medium", "read_tier_setting returns applied shadows")
+        reskate.graphics.request_tier_rebuild()
+        local mons = reskate.window.get_monitors_info()
         assert(type(mons) == "table")
-        reskate.splitscreen.identify_monitors()
-        reskate.log("splitscreen api fine")
-    )", R"("splitscreen")")});
+        reskate.window.identify_monitors()
+        reskate.audio.set_mode("spatial_pan")
+        assert(reskate.audio.get_mode() == "full_both")
+        reskate.log("modular engine apis fine")
+    )", R"("process", "window", "graphics", "input", "audio")"), script("ss_denied", R"(
+        local ok, err = pcall(reskate.graphics.get_frame_work_ms)
+        assert(not ok and err:find('needs the "graphics" permission'), err)
+        local ok2, err2 = pcall(reskate.graphics.get_frame_present_ms)
+        assert(not ok2 and err2:find('needs the "graphics" permission'), err2)
+        local ok3, err3 = pcall(reskate.process.spawn_p2)
+        assert(not ok3 and err3:find('needs the "process" permission'), err3)
+        local ok4, err4 = pcall(reskate.window.get_monitors_info)
+        assert(not ok4 and err4:find('needs the "window" permission'), err4)
+        local ok5, err5 = pcall(reskate.input.get_player_pad, 0)
+        assert(not ok5 and err5:find('needs the "input" permission'), err5)
+        local ok6, err6 = pcall(reskate.audio.set_mode, "spatial_pan")
+        assert(not ok6 and err6:find('needs the "audio" permission'), err6)
+        reskate.log("modular engine apis denied")
+    )", R"("chat.local")")});
     running(host, "ss_test", environment);
-    check(environment.logged("splitscreen api fine"), "Splitscreen API works with permission\n" + environment.all());
+    running(host, "ss_denied", environment);
+    check(environment.logged("modular engine apis fine") && environment.logged("modular engine apis denied"),
+          "Modular engine APIs work with granular permissions and refuse without permission\n" + environment.all());
 }
 
 void splitscreen_menu_survives_player_joining() {
@@ -4427,7 +4470,8 @@ void splitscreen_menu_survives_player_joining() {
     environment.panels_open = true;
     environment.shown = "splitscreen";
     ticks(host, environment, 5);
-    check(!environment.pages.empty(), "Splitscreen page published");
+    check(environment.tabs.size() == 2 && environment.pages.empty(),
+          "Splitscreen tabs published to pause.social and overlay.multiplayer without duplicate PLUGINS page");
     // Simulate player joining session
     environment.session_now = {true, false, {{1, "Player 1", true, true}, {2, "Player 2", false, false}}};
     ticks(host, environment, 2);
@@ -4438,9 +4482,10 @@ void splitscreen_menu_survives_player_joining() {
     }
     // Print logs
     for (const auto& l : environment.logs) std::cout << "LOG: " << l << "\n";
-    check(!environment.pages.empty(), "Splitscreen page still published after player joined\n" + environment.all());
-    check(!environment.panels.empty() && environment.panels[0].columns == 1,
-          "Splitscreen menu page uses 1-column layout\n" + environment.all());
+    check(environment.tabs.size() == 2 && environment.pages.empty(),
+          "Splitscreen tabs still published after player joined\n" + environment.all());
+    check(environment.panels.size() == 2 && environment.panels[0].columns == 1 && environment.panels[1].columns == 1,
+          "Splitscreen menu tabs use 1-column layout\n" + environment.all());
 }
 
 void plugins_can_disable_and_enable_menu_options() {
@@ -4520,18 +4565,20 @@ void a_permission_must_be_declared() {
         assert(not ok and err:find("needs the \"mods.read\" permission"), err)
         ok, err = pcall(reskate.board.set_parameter, "grip", "graphic", {r = 1, g = 0, b = 0})
         assert(not ok and err:find("needs the \"board\" permission"), err)
-        ok, err = pcall(reskate.splitscreen.enable, true)
-        assert(not ok and err:find("needs the \"splitscreen\" permission"), err)
-        ok, err = pcall(reskate.splitscreen.set_preserve_aspect, true)
-        assert(not ok and err:find("needs the \"splitscreen\" permission"), err)
-        ok, err = pcall(reskate.splitscreen.is_preserve_aspect)
-        assert(not ok and err:find("needs the \"splitscreen\" permission"), err)
-        ok, err = pcall(reskate.splitscreen.apply_tier_setting, "Global Graphics Quality", "global_graphics_quality_low")
-        assert(not ok and err:find("needs the \"splitscreen\" permission"), err)
-        ok, err = pcall(reskate.splitscreen.get_monitors_info)
-        assert(not ok and err:find("needs the \"splitscreen\" permission"), err)
-        ok, err = pcall(reskate.splitscreen.get_primary_monitor)
-        assert(not ok and err:find("needs the \"splitscreen\" permission"), err)
+        ok, err = pcall(reskate.process.enable, true)
+        assert(not ok and err:find("needs the \"process\" permission"), err)
+        ok, err = pcall(reskate.process.get_map_switch_status)
+        assert(not ok and err:find("needs the \"process\" permission"), err)
+        ok, err = pcall(reskate.window.set_preserve_aspect, true)
+        assert(not ok and err:find("needs the \"window\" permission"), err)
+        ok, err = pcall(reskate.window.is_preserve_aspect)
+        assert(not ok and err:find("needs the \"window\" permission"), err)
+        ok, err = pcall(reskate.graphics.apply_tier_setting, "Global Graphics Quality", "global_graphics_quality_low")
+        assert(not ok and err:find("needs the \"graphics\" permission"), err)
+        ok, err = pcall(reskate.window.get_monitors_info)
+        assert(not ok and err:find("needs the \"window\" permission"), err)
+        ok, err = pcall(reskate.window.get_primary_monitor)
+        assert(not ok and err:find("needs the \"window\" permission"), err)
         ok, err = pcall(reskate.board.parameters, "deck")
         assert(not ok and err:find("needs the \"board\" permission"), err)
         ok, err = pcall(reskate.strings.set, "ID_MENU_PLAY", "Play")
@@ -8783,6 +8830,142 @@ void plugins_have_pages() {
           "What the player did on it reaches the plugin, the stepper on its steps\n" + environment.all());
 }
 
+void plugins_inject_and_filter_menu_tabs() {
+    plugin_ui::clear_hidden_host_tabs();
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({
+        script("tabber", R"(
+            local sub_tab = 1
+            local split_on = false
+            local show_extra = true
+            reskate.menu.tab("pause.multiplayer", "Splitscreen", {columns = 1, order = 5, after = "HOST LOBBY"}, function(ui)
+                sub_tab = ui:tabs("sub", {"Players", "Displays", "Audio", "Graphics", "Gameplay"}, sub_tab)
+                ui:card("COUCH CO-OP", "Multi-instance local splitscreen")
+                split_on = ui:toggle("split_on", "Enable splitscreen", split_on, "Launch guest instances")
+            end)
+            reskate.menu.tab("pause.social", "Extra Tab", {
+                order = 20,
+                visible = function() return show_extra end
+            }, function(ui)
+                ui:note("Conditional tab")
+            end)
+            reskate.menu.tab("overlay.multiplayer", "Splitscreen", function(ui)
+                ui:info("Role", "Host")
+            end)
+            reskate.console.command("tab_state", "x", function()
+                reskate.log(string.format("tab_state %d %s", sub_tab, tostring(split_on)))
+            end)
+            reskate.console.command("toggle_extra", "x", function()
+                show_extra = not show_extra
+            end)
+            reskate.console.command("filter_ops", "x", function()
+                assert(not pcall(reskate.menu.tab, "unknown.page", "Bad", function() end), "invalid target is refused")
+                reskate.menu.hide_tab("pause.social", {"FRIENDS", "IGNORED PLAYERS"})
+                assert(reskate.menu.is_tab_hidden("pause.multiplayer", "friends"), "normalized target and case-insensitive title")
+                assert(reskate.menu.is_tab_hidden("pause.social", "IGNORED PLAYERS"))
+                assert(#reskate.menu.hidden_tabs("pause.social") == 2)
+                reskate.menu.show_tab("pause.social", "FRIENDS")
+                assert(not reskate.menu.is_tab_hidden("pause.social", "FRIENDS"))
+                reskate.menu.set_tab_visible("pause.social", "SERVER BROWSER", false)
+                assert(reskate.menu.is_tab_hidden("pause.social", "server browser"))
+                reskate.menu.set_tab_visible("pause.social", "SERVER BROWSER", true)
+                assert(not reskate.menu.is_tab_hidden("pause.social", "server browser"))
+                reskate.log("filter_ops_ok")
+            end)
+        )", R"("console", "menu")"),
+        script("no_menu_perm", R"(
+            reskate.console.command("try_tabs", "x", function()
+                for _, fn in ipairs({
+                    function() reskate.menu.tab("pause.social", "Hack", function() end) end,
+                    function() reskate.menu.hide_tab("pause.social", "FRIENDS") end,
+                    function() reskate.menu.show_tab("pause.social", "FRIENDS") end,
+                    function() reskate.menu.set_tab_visible("pause.social", "FRIENDS", false) end,
+                    function() reskate.menu.is_tab_hidden("pause.social", "FRIENDS") end,
+                    function() reskate.menu.hidden_tabs("pause.social") end,
+                    function() reskate.menu.clear_hidden_tabs("pause.social") end,
+                }) do
+                    local ok, err = pcall(fn)
+                    assert(not ok and tostring(err):find("needs the \"menu\" permission"), tostring(err))
+                end
+                reskate.log("no_menu_perm_blocked")
+            end)
+        )", R"("console")")
+    });
+    running(host, "tabber", environment);
+    running(host, "no_menu_perm", environment);
+    ticks(host, environment, 5);
+
+    // 1. Permission gate check
+    check(host.run_console("try_tabs") && environment.logged("no_menu_perm_blocked"),
+          "A plugin without the \"menu\" permission cannot inject or filter tabs\n" + environment.all());
+
+    // 2. Zero duplication in PLUGINS rail when only reskate.menu.tab is used
+    check(environment.pages.empty(),
+          "A plugin calling only reskate.menu.tab does not create a duplicate entry in the PLUGINS rail");
+
+    // 3. Published tabs and normalized targets
+    check(environment.tabs.size() == 3 &&
+              environment.tabs[0].target == "overlay.multiplayer" && environment.tabs[0].title == "Splitscreen" &&
+              environment.tabs[1].target == "pause.social" && environment.tabs[1].title == "Splitscreen" &&
+              environment.tabs[1].order == 5 && environment.tabs[1].after == "HOST LOBBY" && environment.tabs[1].columns == 1 &&
+              environment.tabs[2].target == "pause.social" && environment.tabs[2].title == "Extra Tab" && environment.tabs[2].order == 20,
+          "Injected tabs are published with normalized targets and sorted by order");
+
+    // 4. Merging host tabs + injected tabs (opts.after + opts.order) and filtering
+    const std::array<std::pair<int, const char*>, 4> social_host{{
+        {0, "SERVER BROWSER"}, {1, "FRIENDS"}, {2, "HOST LOBBY"}, {3, "IGNORED PLAYERS"}
+    }};
+    auto merged = plugin_ui::merge_tabs_for_target("pause.social", social_host, &environment.tabs);
+    check(merged.size() == 6 &&
+              merged[0].label == "SERVER BROWSER" &&
+              merged[1].label == "FRIENDS" &&
+              merged[2].label == "HOST LOBBY" &&
+              merged[3].label == "SPLITSCREEN" && merged[3].plugin != nullptr &&
+              merged[4].label == "IGNORED PLAYERS" &&
+              merged[5].label == "EXTRA TAB" && merged[5].plugin != nullptr,
+          "merge_tabs_for_target inserts opts.after tabs after the named host tab and appends the rest in order");
+
+    // 5. General tab filtering API + opts.visible predicate
+    check(host.run_console("filter_ops") && environment.logged("filter_ops_ok"),
+          "General tab filtering APIs hide, show, and query host tabs\n" + environment.all());
+    host.run_console("toggle_extra");
+    ticks(host, environment, 5);
+    check(environment.tabs.size() == 2, "opts.visible predicate dynamically hides an injected tab when it returns false");
+    merged = plugin_ui::merge_tabs_for_target("pause.social", social_host, &environment.tabs);
+    check(merged.size() == 4 &&
+              merged[0].label == "SERVER BROWSER" &&
+              merged[1].label == "FRIENDS" &&
+              merged[2].label == "HOST LOBBY" &&
+              merged[3].label == "SPLITSCREEN",
+          "Hidden host tab (IGNORED PLAYERS) and false opts.visible tab (EXTRA TAB) are filtered out of the strip");
+
+    // 6. Building tab widgets (including nested ui:tabs) and routing actions
+    environment.panels_open = true;
+    environment.shown = "tabber";
+    ticks(host, environment, 5);
+    check(environment.panels.size() == 2 &&
+              environment.panels[0].target == "pause.social" && environment.panels[0].title == "Splitscreen" &&
+              environment.panels[0].columns == 1 &&
+              environment.panels[1].target == "overlay.multiplayer" && environment.panels[1].title == "Splitscreen",
+          "Visible injected tabs build their widget panels when shown\n" + environment.all());
+    using K = plugin_ui::Widget::Kind;
+    const auto& tw = environment.panels[0].widgets;
+    check(tw.size() == 3 && tw[0].kind == K::tabs && tw[0].choices.size() == 5 && tw[0].chosen == 1 &&
+              tw[1].kind == K::card && tw[2].kind == K::toggle && !tw[2].on,
+          "Nested ui:tabs and standard widgets build inside an injected tab");
+    using A = plugin_ui::Action;
+    environment.actions = {
+        A{"tabber", "Splitscreen", "sub", false, 0, 4},
+        A{"tabber", "Splitscreen", "split_on", true}
+    };
+    ticks(host, environment, 5);
+    host.run_console("tab_state");
+    check(environment.logged("tab_state 4 true"),
+          "Actions from nested sub-tabs and widgets inside an injected tab reach the plugin\n" + environment.all());
+    plugin_ui::clear_hidden_host_tabs();
+}
+
 // A 16-bit mono WAVE file of `samples` at `rate`.
 std::string wave_file(unsigned rate, std::size_t samples) {
     std::string out = "RIFF";
@@ -11194,6 +11377,7 @@ int main() {
         run(plugins_stream_packaged_music);
         run(plugins_have_menu_panels);
         run(plugins_have_pages);
+        run(plugins_inject_and_filter_menu_tabs);
         run(plugins_spatialize_the_station);
         run(plugins_read_where_the_song_is);
         run(plugins_play_sounds_and_read_the_mods);
@@ -11221,6 +11405,23 @@ int main() {
         run(content_is_read_from_the_mod_folders);
         run(plugins_drive_the_throwdown_kit);
         run(the_throwdowns_page_lists_the_stock_cards_and_plugin_modes);
+        {
+            TestEnvironment environment;
+            Host host(environment, Side::client);
+            host.apply({script("combat", R"(
+                assert(reskate.session.collision(true) == true, "collision lease turns on")
+                assert(reskate.skater.wipeout(2.0, { part = "head", speed = 13.5 }), "wipeout with impact table succeeds")
+                assert(not pcall(reskate.skater.wipeout, 2.0, { part = "bogus_bone", speed = 10 }), "unknown part rejected")
+                assert(not pcall(reskate.skater.wipeout, 2.0, { part = "head", speed = 99 }), "out-of-range speed rejected")
+                assert(reskate.session.collision(false) == false, "collision lease turns off")
+            )", R"("skater.control", "session.skaters")")});
+            running(host, "combat", environment);
+            auto& game = environment.fake;
+            check(game.called("session_collision combat 1") && game.called("session_collision combat 0") &&
+                      game.called("wipeout 2.0 bone=1 speed=13.5"),
+                  "wipeout impact and session.collision reach the game");
+            host.apply({});
+        }
         std::filesystem::remove_all(scratch);
         std::cout << "plugin tests passed\n";
         return 0;

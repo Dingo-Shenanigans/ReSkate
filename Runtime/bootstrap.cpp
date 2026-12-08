@@ -21,6 +21,7 @@
 #include "Extension/Assets/morph_memory_pool.h"
 #include "Extension/Assets/native_render_resource_pool.h"
 #include "Extension/Rendering/display_startup.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 #include "Extension/World/native_route_lookahead.h"
 #include "Extension/World/native_entity_pages.h"
 #include "Extension/World/world_pool_usage.h"
@@ -93,31 +94,48 @@ bool initialize_bootstrap(std::uintptr_t base, std::string& failure) {
     if (!stage(Channel::assets, "Lua kept to Lua (no DLLs, programs, file writes or bytecode)", ready, error)) return false;
     error.clear(); ready = start_loose_files(base, error);
     if (!stage(Channel::assets, "Loose Lua/config files", ready, error)) return false;
-    error.clear(); ready = start_morph_memory_pool(base, error);
-    if (!stage(Channel::assets, "Morph memory pools", ready, error)) return false;
-    error.clear(); ready = start_native_render_resource_pool(base, error);
-    if (!stage(Channel::assets, "Native render-resource pools", ready, error)) return false;
-    error.clear(); ready = start_native_entity_pages(base, error);
-    if (!stage(Channel::world, "Native entity pages (524288 entity/update slots, 1048576 render slots, 16384 spatial blocks/bucket, 128 MiB arena minimum)", ready, error)) return false;
-    error.clear(); ready = start_spatial_cull_ids(base, error);
-    if (!stage(Channel::world, "Spatial cull IDs (262144 a queue)", ready, error)) return false;
-    // (Diagnostics only: how full those pools get. A mismatch leaves the game as it is.)
-    error.clear(); ready = start_world_pool_usage(base, error);
-    (void)stage(Channel::world, "World pool usage watch", ready, error);
-    error.clear(); ready = start_physics_world_size(base, error);
-    if (!stage(Channel::world, "Physics world pools (65000 static bodies)", ready, error)) return false;
+    const bool compact_guest_pools = dingosdk::splitscreen::should_use_compact_guest_pools_env();
+    error.clear();
+    ready = start_morph_memory_pool(
+        base,
+        error,
+        compact_guest_pools ? morph_render_heap_bytes_compact : morph_render_heap_bytes);
+    if (!stage(Channel::assets, compact_guest_pools ? "Morph memory pools (compact 64 MiB)" : "Morph memory pools", ready, error)) return false;
+    if (compact_guest_pools) {
+        logging::write(logging::Level::info, Channel::runtime,
+            "[Splitscreen] [Scaling] Compact guest pools active (stock map): Morph=64 MiB x2; keeping native Render-Resource, Entity Pages, Spatial Cull, and Physics World sizes (set RESKATE_SPLITSCREEN_FULL_POOLS=1 to override).");
+    } else {
+        error.clear(); ready = start_native_render_resource_pool(base, error);
+        if (!stage(Channel::assets, "Native render-resource pools", ready, error)) return false;
+        error.clear(); ready = start_native_entity_pages(base, error);
+        if (!stage(Channel::world, "Native entity pages (524288 entity/update slots, 1048576 render slots, 16384 spatial blocks/bucket, 128 MiB arena minimum)", ready, error)) return false;
+        error.clear(); ready = start_spatial_cull_ids(base, error);
+        if (!stage(Channel::world, "Spatial cull IDs (262144 a queue)", ready, error)) return false;
+        // (Diagnostics only: how full those pools get. A mismatch leaves the game as it is.)
+        error.clear(); ready = start_world_pool_usage(base, error);
+        (void)stage(Channel::world, "World pool usage watch", ready, error);
+        error.clear(); ready = start_physics_world_size(base, error);
+        if (!stage(Channel::world, "Physics world pools (65000 static bodies)", ready, error)) return false;
+    }
     error.clear(); ready = start_native_route_lookahead(base, error);
     if (!stage(Channel::world, "NPC route cycle and endpoint guards", ready, error)) return false;
     if (!stage(Channel::graphics, "Display startup settings", start_display_settings(base), {})) return false;
-    // (Not needed for the game to run: a mismatch leaves the heaps at the game's size, and only
-    // the densest levels outgrow them.)
-    error.clear(); ready = start_descriptor_heap_size(base, error);
-    (void)stage(Channel::graphics, "Descriptor heaps: 1,000,000, with 524,288 a frame", ready, error);
+    const bool ss_scaling = dingosdk::splitscreen::install_startup_scaling(base);
+    (void)stage(Channel::runtime, "Splitscreen startup resource scaling", ss_scaling, {});
+    if (compact_guest_pools) {
+        logging::write(logging::Level::info, Channel::runtime,
+            "[Splitscreen] [Scaling] Compact guest pools active: keeping native descriptor heap size.");
+    } else {
+        // (Not needed for the game to run: a mismatch leaves the heaps at the game's size, and only
+        // the densest levels outgrow them.)
+        error.clear(); ready = start_descriptor_heap_size(base, error);
+        (void)stage(Channel::graphics, "Descriptor heaps: 1,000,000, with 524,288 a frame", ready, error);
+    }
     // (Not needed for the game to run: a mismatch leaves frame generation remaking its resources at
     // each of the game's one-frame offs, the stalls it had before.)
     error.clear(); ready = start_frame_generation_retain(base, error);
     (void)stage(Channel::graphics, "Frame generation keeps its resources through one-frame offs", ready, error);
-    {
+    if (!compact_guest_pools) {
         const auto single_frame = std::min(frame_descriptor_cap, (heap_descriptor_total - persistent_descriptors) / frames_in_flight);
         const auto line = single_heap_layout
             ? std::format("Descriptor heaps: one heap of {}, with {} a frame", heap_descriptor_total, single_frame)

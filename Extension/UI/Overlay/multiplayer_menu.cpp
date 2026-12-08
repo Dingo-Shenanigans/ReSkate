@@ -302,30 +302,34 @@ void multiplayer_page(SkateMenu &menu, const Model &model, const CallbacksV3 &ca
     if (has_session && !menu.multiplayer_session_seen) menu.multiplayer_tab = multiplayer_session_tab;
     menu.multiplayer_session_seen = has_session;
     // A player's tag and item colours are on the Skater page's STYLE tab (skate_menu_skater.cpp).
-    menu.multiplayer_tab = std::clamp(menu.multiplayer_tab, 0, multiplayer_chat_tab);
-    category_tabs(menu, menu.multiplayer_tab, {"SERVERS", has_session ? "SESSION" : "HOST", "VOICE", "BANS AND IGNORED", "PLAYERS AND CHAT"},
-                  "multiplayer-categories");
+    const auto *plugin_tab = category_tabs_with_plugins(
+        menu, menu.multiplayer_tab, {"SERVERS", has_session ? "SESSION" : "HOST", "VOICE", "BANS AND IGNORED", "PLAYERS AND CHAT"},
+        "overlay.multiplayer", "multiplayer-categories");
     if (menu.multiplayer_tab != multiplayer_voice_tab) menu.voice_bind_capture = 0;
     ImGui::PushID(menu.multiplayer_tab);
     ImGui::BeginChild("multiplayer-category", ImVec2(0, page_body_height(menu)), ImGuiChildFlags_NavFlattened);
-    switch (menu.multiplayer_tab) {
-    case 0:
-        join_page(menu, model, callbacks);
-        break;
-    case multiplayer_session_tab:
-        // Hosting or joining turns the host form into the session it started.
-        if (has_session) session_page(menu, model);
-        else host_page(menu, model, callbacks);
-        break;
-    case multiplayer_voice_tab:
-        voice_controls(menu, mp);
-        break;
-    case multiplayer_bans_tab:
-        bans_page(menu, model);
-        break;
-    default:
-        menu::multiplayer_display_settings(menu, model);
-        break;
+    if (plugin_tab) {
+        draw_plugin_tab(menu, *plugin_tab);
+    } else {
+        switch (menu.multiplayer_tab) {
+        case 0:
+            join_page(menu, model, callbacks);
+            break;
+        case multiplayer_session_tab:
+            // Hosting or joining turns the host form into the session it started.
+            if (has_session) session_page(menu, model);
+            else host_page(menu, model, callbacks);
+            break;
+        case multiplayer_voice_tab:
+            voice_controls(menu, mp);
+            break;
+        case multiplayer_bans_tab:
+            bans_page(menu, model);
+            break;
+        default:
+            menu::multiplayer_display_settings(menu, model);
+            break;
+        }
     }
     ImGui::EndChild();
     ImGui::PopID();

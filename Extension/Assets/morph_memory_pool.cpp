@@ -6,6 +6,7 @@
 #include <Windows.h>
 #include "Engine/Core/Hooks/hooks.h"
 #include <intrin.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -29,11 +30,13 @@ static_assert(sizeof(MorphHeapDescriptor) == 32);
 static_assert(offsetof(MorphHeapDescriptor, capacity) == 0x10);
 static_assert(morph_render_heap_bytes == 0x10000000);
 static_assert(morph_render_heap_bytes % 0x10000 == 0);
+static_assert(morph_render_heap_bytes_compact % 0x10000 == 0);
 using MorphHeapConstructor = void* (*)(void*, const MorphHeapDescriptor*);
 namespace morph = addr::morph_memory_pool;
 std::atomic<MorphHeapConstructor> original_constructor{};
 std::atomic<std::uintptr_t> temporary_return_address{};
 std::atomic<std::uintptr_t> permanent_return_address{};
+std::atomic<std::uint64_t> target_capacity_bytes{morph_render_heap_bytes};
 std::uintptr_t installed_base{};
 std::mutex install_mutex;
 
@@ -75,11 +78,12 @@ void* construct_for_caller(void* self, const MorphHeapDescriptor* descriptor, st
     alignas(32) MorphHeapDescriptor local{};
     const auto temporary_caller = temporary_return_address.load(std::memory_order_acquire);
     const auto permanent_caller = permanent_return_address.load(std::memory_order_acquire);
+    const auto target_capacity = target_capacity_bytes.load(std::memory_order_acquire);
     if (((temporary_caller && caller == temporary_caller) || (permanent_caller && caller == permanent_caller)) &&
         read_memory(descriptor, &local, sizeof(local)) && local.backing_allocator &&
         local.alignment == 0x10000 && local.flags_and_padding[0] == 1 &&
-        local.capacity > 0 && local.capacity < morph_render_heap_bytes) {
-        local.capacity = morph_render_heap_bytes;
+        local.capacity > 0 && local.capacity < target_capacity) {
+        local.capacity = target_capacity;
         SetLastError(incoming_error);
         return original(self, &local);
     }
@@ -94,7 +98,7 @@ __declspec(noinline) void* construct_morph_heap(void* self, const MorphHeapDescr
 }
 } // namespace
 
-bool start_morph_memory_pool(std::uintptr_t base, std::string& error) {
+bool start_morph_memory_pool(std::uintptr_t base, std::string& error, std::uint64_t capacity_bytes) {
     std::lock_guard lock(install_mutex);
     error.clear();
     if (installed_base) {
@@ -130,6 +134,10 @@ bool start_morph_memory_pool(std::uintptr_t base, std::string& error) {
         error = "Morph allocators were constructed before hook installation";
         return false;
     }
+    constexpr std::uint64_t min_capacity_bytes = 0x01000000ull; // 16 MiB
+    const std::uint64_t clamped = std::clamp(capacity_bytes, min_capacity_bytes, morph_render_heap_bytes);
+    const std::uint64_t aligned = (clamped + 0xffffull) & ~0xffffull;
+    target_capacity_bytes.store(aligned, std::memory_order_release);
     temporary_return_address.store(base + morph::temporary_return, std::memory_order_release);
     permanent_return_address.store(base + morph::permanent_return, std::memory_order_release);
     original_constructor.store(original, std::memory_order_release);
@@ -139,6 +147,7 @@ bool start_morph_memory_pool(std::uintptr_t base, std::string& error) {
         original_constructor.store(nullptr, std::memory_order_release);
         temporary_return_address.store(0, std::memory_order_release);
         permanent_return_address.store(0, std::memory_order_release);
+        target_capacity_bytes.store(morph_render_heap_bytes, std::memory_order_release);
         error = "Cannot enable morph allocator hook (Detours hook service status " + std::to_string(enabled) + ")";
         return false;
     }

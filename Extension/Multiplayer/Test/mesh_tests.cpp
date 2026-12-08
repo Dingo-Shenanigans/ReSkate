@@ -65,9 +65,15 @@ std::uint32_t guest_slot() noexcept { return simulated_is_guest ? 1u : 0u; }
 bool is_splitscreen_active() noexcept { return simulated_active_guests > 0 || simulated_is_guest; }
 std::uint32_t active_guest_count() noexcept { return simulated_active_guests; }
 inline bool simulated_host_session_active = false;
-void record_host_session(std::uint64_t, std::uint64_t, std::uint16_t) noexcept { simulated_host_session_active = true; }
-void clear_host_session() noexcept { simulated_host_session_active = false; }
+void record_host_session(std::uint64_t, std::uint64_t, std::uint16_t) noexcept {
+    if (!simulated_is_guest) simulated_host_session_active = true;
+}
+void clear_host_session() noexcept {
+    if (!simulated_is_guest) simulated_host_session_active = false;
+}
 void get_host_session_info(std::uint64_t&, std::uint64_t&) noexcept {}
+void update_map_switch_state(bool, std::int32_t, std::uint64_t, std::string_view) noexcept {}
+MapSwitchStatus get_map_switch_status() noexcept { return {}; }
 }
 namespace offline_steam {
 std::uint64_t guest_steam_id(std::uint32_t slot) noexcept { return 0x0110000100000100ull + slot; }
@@ -78,6 +84,7 @@ namespace dingosdk::multiplayer {
 std::set<std::pair<std::uint64_t, IdentityList>> simulated_identities;
 bool identity_listed(std::uint64_t id, IdentityList list) noexcept { return simulated_identities.contains({id, list}); }
 bool local_allows_player_collision(std::uintptr_t, std::uintptr_t) noexcept { return false; }
+bool remote_collision_lease_active() noexcept { return false; }
 void update_remote_collision(std::uintptr_t, std::uintptr_t, const Pose &, bool, std::uint64_t) noexcept {}
 void expire_remote_collision(std::uintptr_t, std::uint64_t) noexcept {}
 }
@@ -2604,13 +2611,17 @@ void splitscreen_session_guard_checks() {
     check(queue_command("join", "localhost:25200", ""), "Localhost loopback join must remain allowed in queue_command");
     s.requests.clear();
 
-    // Guest instances must also block external commands and non-loopback/host actions.
+    // Guest instances must also block external commands and non-loopback/host actions,
+    // and joining loopback must never wipe the host's shared IPC session info for P3/P4.
     splitscreen::simulated_active_guests = 0;
     splitscreen::simulated_is_guest = true;
     check(!queue_command("host", "25200 4", ""), "Splitscreen guest must not host even on loopback port");
     check(command("host", "25200 4", "") == expected_error, "Splitscreen guest host must abort with error");
     check(!queue_command("join", "76561198000000123-7b", ""), "Splitscreen guest external join must be rejected");
     check(queue_command("join", "127.0.0.1:25200", ""), "Splitscreen guest loopback join must be allowed");
+    stop(s, "Guest starting loopback join");
+    check(splitscreen::simulated_host_session_active,
+          "Guest stop/join must not clear host IPC session info needed by P3 and P4");
     s.requests.clear();
 
     // Once guests drop to 0 on host, stopping clears host session state and external hosting/joining is allowed again.

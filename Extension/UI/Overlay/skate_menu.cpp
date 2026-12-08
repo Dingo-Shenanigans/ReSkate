@@ -105,6 +105,7 @@ bool tab_switched = false; // a page or tab changed this frame (the menu's tab s
 // pages opened lately (SkateMenu::recent). -1: the page has none.
 int primary_tab = -1;
 std::string primary_tab_name;
+int stepped_frame = -1;
 // What A, X and Y do on the page drawn this frame (page_prompts), for the footer; null for the usual.
 const char* prompt_a = nullptr;
 const char* prompt_x = nullptr;
@@ -943,7 +944,6 @@ void category_tabs(SkateMenu& menu, int& selected, std::span<const char* const> 
     selected = std::clamp(selected, 0, count - 1);
     // LT / RT on a controller step the page's first row of tabs (the one drawn first each frame),
     // not one nested in it.
-    static int stepped_frame = -1;
     const bool primary = stepped_frame != ImGui::GetFrameCount();
     if (primary) {
         stepped_frame = ImGui::GetFrameCount();
@@ -969,12 +969,53 @@ void category_tabs(SkateMenu& menu, int& selected, std::span<const char* const> 
     if (primary && shown_layout == menu_layout_hub) {
         // The window: the names in a row on a thin rule, the open one white over a blue brush stroke.
         const float size = px(18), height = px(36), gap = px(26);
-        float x = start.x, y = start.y;
-        ImVec2 open_at{}, open_end{};
+        std::vector<float> widths(static_cast<std::size_t>(count));
+        float total_w = 0.0f;
         for (int i = 0; i < count; ++i) {
+            widths[static_cast<std::size_t>(i)] = menu.bold->CalcTextSizeA(size, FLT_MAX, 0, tabs[static_cast<std::size_t>(i)]).x;
+            total_w += widths[static_cast<std::size_t>(i)] + (i > 0 ? gap : 0.0f);
+        }
+        int first_vis = 0, last_vis = count;
+        const float arrow_w = px(24);
+        if (total_w > avail && count > 1) {
+            first_vis = selected;
+            last_vis = selected + 1;
+            const float budget = std::max(px(80), avail - (arrow_w + gap) * 2.0f);
+            float used = widths[static_cast<std::size_t>(selected)];
+            while (first_vis > 0 || last_vis < count) {
+                bool grew = false;
+                if (first_vis > 0) {
+                    const float next_w = widths[static_cast<std::size_t>(first_vis - 1)] + gap;
+                    if (used + next_w <= budget) {
+                        --first_vis;
+                        used += next_w;
+                        grew = true;
+                    }
+                }
+                if (last_vis < count) {
+                    const float next_w = widths[static_cast<std::size_t>(last_vis)] + gap;
+                    if (used + next_w <= budget) {
+                        ++last_vis;
+                        used += next_w;
+                        grew = true;
+                    }
+                }
+                if (!grew) break;
+            }
+        }
+        float x = start.x;
+        const float y = start.y;
+        ImVec2 open_at{}, open_end{};
+        if (first_vis > 0) {
+            ImGui::SetCursorScreenPos(ImVec2(x - px(4), y));
+            if (ImGui::InvisibleButton("##tab-prev", ImVec2(arrow_w, height))) pick(std::max(0, selected - 1));
+            const bool hovered = ImGui::IsItemHovered();
+            draw->AddText(menu.bold, size, ImVec2(x, y + (height - px(7) - size) * .5f), hovered ? paper : quiet_ink, "<");
+            x += arrow_w + gap * 0.6f;
+        }
+        for (int i = first_vis; i < last_vis; ++i) {
             const char* label = tabs[static_cast<std::size_t>(i)];
-            const float w = menu.bold->CalcTextSizeA(size, FLT_MAX, 0, label).x;
-            if (i && x + w > start.x + avail) x = start.x, y += height + px(4);
+            const float w = widths[static_cast<std::size_t>(i)];
             ImGui::SetCursorScreenPos(ImVec2(x - px(6), y));
             ImGui::PushID(i);
             if (ImGui::InvisibleButton("##tab", ImVec2(w + px(12), height), ImGuiButtonFlags_EnableNav)) pick(i);
@@ -986,6 +1027,12 @@ void category_tabs(SkateMenu& menu, int& selected, std::span<const char* const> 
             draw->AddText(menu.bold, size, ImVec2(x, y + (height - px(7) - size) * .5f), lit ? focus_ink : on || hovered ? paper : quiet_ink, label);
             if (on) open_at = ImVec2(x - px(4), y + height - px(5)), open_end = ImVec2(x + w + px(4), y + height);
             x += w + gap;
+        }
+        if (last_vis < count) {
+            ImGui::SetCursorScreenPos(ImVec2(x - px(4), y));
+            if (ImGui::InvisibleButton("##tab-next", ImVec2(arrow_w, height))) pick(std::min(count - 1, selected + 1));
+            const bool hovered = ImGui::IsItemHovered();
+            draw->AddText(menu.bold, size, ImVec2(x, y + (height - px(7) - size) * .5f), hovered ? paper : quiet_ink, ">");
         }
         const float bottom = y + height;
         draw->AddRectFilled(ImVec2(start.x, bottom - px(2)), ImVec2(start.x + avail, bottom), rule_ink);
@@ -1032,6 +1079,38 @@ void category_tabs(SkateMenu& menu, int& selected, std::span<const char* const> 
     ImGui::SetCursorScreenPos(ImVec2(start.x, start.y + static_cast<float>(rows) * height + static_cast<float>(rows - 1) * gap));
     ImGui::Dummy(ImVec2(0, px(4)));
     ImGui::PopID();
+}
+
+const plugin_ui::TabEntry* category_tabs_with_plugins(
+    SkateMenu& menu, int& selected, std::span<const char* const> host_tabs, std::string_view target, const char* id) {
+    static std::shared_ptr<const std::vector<plugin_ui::TabEntry>> held_tabs;
+    held_tabs = plugin_ui::latest_tabs();
+    std::vector<std::pair<int, const char*>> indexed_host;
+    indexed_host.reserve(host_tabs.size());
+    for (std::size_t i = 0; i < host_tabs.size(); ++i) {
+        indexed_host.emplace_back(static_cast<int>(i), host_tabs[i]);
+    }
+    static std::vector<plugin_ui::MergedTab> merged;
+    merged = plugin_ui::merge_tabs_for_target(target, indexed_host, held_tabs.get());
+    if (merged.empty()) return nullptr;
+    int pos = 0;
+    for (std::size_t i = 0; i < merged.size(); ++i) {
+        if (merged[i].id == selected) {
+            pos = static_cast<int>(i);
+            break;
+        }
+    }
+    std::vector<const char*> labels;
+    labels.reserve(merged.size());
+    for (const auto& item : merged) labels.push_back(item.label.c_str());
+    category_tabs(menu, pos, labels, id);
+    pos = std::clamp(pos, 0, static_cast<int>(merged.size()) - 1);
+    selected = merged[static_cast<std::size_t>(pos)].id;
+    if (primary_tab >= 0) {
+        primary_tab = selected;
+        primary_tab_name = merged[static_cast<std::size_t>(pos)].label;
+    }
+    return merged[static_cast<std::size_t>(pos)].plugin;
 }
 
 // ---------------------------------------------------------------- rows whose actions open under them
@@ -1433,8 +1512,18 @@ bool on_plugin_page(const SkateMenu& menu, const std::string& plugin) {
     return menu.page == page_plugins && menu.plugin_page == plugin;
 }
 bool page_hidden(const Model& model, int page) {
-    // Offline there is no Online.
-    return model.steam_offline && page == page_online;
+    if (page >= 0 && page < page_count && plugin_ui::is_host_tab_hidden("overlay", page_names[static_cast<std::size_t>(page)])) {
+        return true;
+    }
+    // Offline there is no Online unless a plugin injected a tab into overlay.multiplayer.
+    if (model.steam_offline && page == page_online) {
+        const auto tabs = plugin_ui::latest_tabs();
+        const bool has_injected = tabs && std::ranges::any_of(*tabs, [](const plugin_ui::TabEntry& t) {
+            return t.target == "overlay.multiplayer" && !plugin_ui::is_host_tab_hidden("overlay.multiplayer", t.title);
+        });
+        return !has_injected;
+    }
+    return false;
 }
 // A plugin's page opened from the PLUGINS list takes its plugin's name for the title.
 const plugin_ui::PageEntry* drilled_plugin_page(SkateMenu& menu) {
@@ -2161,7 +2250,7 @@ void draw_in_kit(SkateMenu& menu, float scale, const std::function<void()>& body
     // What the menu's own frame set, put back after: it may have drawn earlier this frame, and its
     // footer and its record of the pages lately opened read these.
     const float kept_scale = ui_scale;
-    const int kept_layout = shown_layout, kept_primary_tab = primary_tab;
+    const int kept_layout = shown_layout, kept_primary_tab = primary_tab, kept_stepped_frame = stepped_frame;
     const bool kept_tab_switched = tab_switched;
     ImFont* const kept_control_font = control_font;
     const std::string kept_focus_hint = focus_hint, kept_pending_hint = pending_hint, kept_primary_name = primary_tab_name;
@@ -2169,6 +2258,7 @@ void draw_in_kit(SkateMenu& menu, float scale, const std::function<void()>& body
     // The wide layout's cards, two columns of them in a box wide enough, as on the menu's own window.
     ui_scale = scale;
     shown_layout = menu_layout_hub;
+    stepped_frame = ImGui::GetFrameCount();
     auto& io = ImGui::GetIO();
     const bool large = ui_scale > 1.25f && menu.body_large && menu.bold_large && menu.heading_large && menu.title_large;
     const std::array<ImFont*, 4> small_fonts{menu.body, menu.bold, menu.heading, menu.title};
@@ -2200,6 +2290,7 @@ void draw_in_kit(SkateMenu& menu, float scale, const std::function<void()>& body
     ui_scale = kept_scale;
     shown_layout = kept_layout;
     primary_tab = kept_primary_tab;
+    stepped_frame = kept_stepped_frame;
     tab_switched = kept_tab_switched;
     control_font = kept_control_font;
     focus_hint = kept_focus_hint;

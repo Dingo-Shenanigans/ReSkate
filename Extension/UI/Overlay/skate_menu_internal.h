@@ -37,6 +37,12 @@ void category_tabs(SkateMenu& menu, int& selected, std::span<const char* const> 
 inline void category_tabs(SkateMenu& menu, int& selected, std::initializer_list<const char*> tabs, const char* id) {
     category_tabs(menu, selected, std::span<const char* const>(tabs.begin(), tabs.size()), id);
 }
+const plugin_ui::TabEntry* category_tabs_with_plugins(
+    SkateMenu& menu, int& selected, std::span<const char* const> host_tabs, std::string_view target, const char* id);
+inline const plugin_ui::TabEntry* category_tabs_with_plugins(
+    SkateMenu& menu, int& selected, std::initializer_list<const char*> host_tabs, std::string_view target, const char* id) {
+    return category_tabs_with_plugins(menu, selected, std::span<const char* const>(host_tabs.begin(), host_tabs.size()), target, id);
+}
 
 // Page layout kit, so every page reads the same way in both layouts (the side sheet and the window),
 // with a mouse or a controller. A control under the controller's or the keyboard's focus is white
@@ -217,6 +223,8 @@ struct PausePluginPage {
     bool moved = false;  // ImGui's focus went to another control this frame
 };
 PausePluginPage pause_menu_plugin_page(SkateMenu& menu, const std::string& plugin, ImVec2 a, ImVec2 b, float scale, bool input, bool take_focus);
+void draw_plugin_tab(SkateMenu& menu, const plugin_ui::TabEntry& tab);
+PausePluginPage pause_menu_plugin_tab(SkateMenu& menu, const plugin_ui::TabEntry& tab, ImVec2 a, ImVec2 b, float scale, bool input, bool take_focus);
 // The menu's first page (skate_menu_addons.cpp): where the player is, the quick switches, and the pages
 // to pick up again.
 void home_page(SkateMenu&, const Model&, const CallbacksV3&);

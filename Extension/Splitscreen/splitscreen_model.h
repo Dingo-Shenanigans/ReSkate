@@ -187,25 +187,6 @@ inline Layout parse_layout(std::string_view text) noexcept {
     return Layout::horizontal;
 }
 
-// Fits a 16:9 viewport inside an allocated bounding box [box_x, box_y, box_w, box_h]
-inline ViewportRect fit_aspect_ratio_16_9(
-    std::uint32_t box_x,
-    std::uint32_t box_y,
-    std::uint32_t box_w,
-    std::uint32_t box_h) noexcept
-{
-    if (box_w == 0 || box_h == 0) return {box_x, box_y, 0, 0};
-    std::uint32_t w = (box_h * 16) / 9;
-    std::uint32_t h = box_h;
-    if (w > box_w) {
-        w = box_w;
-        h = (w * 9) / 16;
-    }
-    const std::uint32_t offset_x = (box_w - w) / 2;
-    const std::uint32_t offset_y = (box_h - h) / 2;
-    return {box_x + offset_x, box_y + offset_y, w, h};
-}
-
 // Computes viewports for any count of players (1..4) inside (total_w, total_h) (Decisions 1, 75)
 // - 1 Player: Fullscreen (0, 0, W, H)
 // - 2 Players: Horizontal (Top/Bottom) or Vertical (Left/Right)
@@ -216,39 +197,25 @@ inline std::vector<ViewportRect> compute_viewports(
     std::uint32_t total_w,
     std::uint32_t total_h,
     Layout lay,
-    bool preserve_aspect_ratio = true) noexcept
+    [[maybe_unused]] bool preserve_aspect_ratio = false) noexcept
 {
     std::vector<ViewportRect> rects;
     if (total_w == 0 || total_h == 0 || player_count == 0) return rects;
 
     if (player_count == 1) {
-        if (preserve_aspect_ratio) {
-            rects.push_back(fit_aspect_ratio_16_9(0, 0, total_w, total_h));
-        } else {
-            rects.push_back({0, 0, total_w, total_h});
-        }
+        rects.push_back({0, 0, total_w, total_h});
         return rects;
     }
 
     if (player_count == 2) {
         if (lay == Layout::horizontal || lay == Layout::multi_monitor) {
             const std::uint32_t half_h = total_h / 2;
-            if (preserve_aspect_ratio) {
-                rects.push_back(fit_aspect_ratio_16_9(0, 0, total_w, half_h));
-                rects.push_back(fit_aspect_ratio_16_9(0, half_h, total_w, total_h - half_h));
-            } else {
-                rects.push_back({0, 0, total_w, half_h});
-                rects.push_back({0, half_h, total_w, total_h - half_h});
-            }
+            rects.push_back({0, 0, total_w, half_h});
+            rects.push_back({0, half_h, total_w, total_h - half_h});
         } else { // Layout::vertical
             const std::uint32_t half_w = total_w / 2;
-            if (preserve_aspect_ratio) {
-                rects.push_back(fit_aspect_ratio_16_9(0, 0, half_w, total_h));
-                rects.push_back(fit_aspect_ratio_16_9(half_w, 0, total_w - half_w, total_h));
-            } else {
-                rects.push_back({0, 0, half_w, total_h});
-                rects.push_back({half_w, 0, total_w - half_w, total_h});
-            }
+            rects.push_back({0, 0, half_w, total_h});
+            rects.push_back({half_w, 0, total_w - half_w, total_h});
         }
         return rects;
     }
@@ -263,15 +230,9 @@ inline std::vector<ViewportRect> compute_viewports(
         const std::uint32_t rem_w = total_w - half_w;
         const std::uint32_t rem_h = total_h - half_h;
 
-        if (preserve_aspect_ratio) {
-            rects.push_back(fit_aspect_ratio_16_9(0, 0, total_w, half_h));
-            rects.push_back(fit_aspect_ratio_16_9(0, half_h, half_w, rem_h));
-            rects.push_back(fit_aspect_ratio_16_9(half_w, half_h, rem_w, rem_h));
-        } else {
-            rects.push_back({0, 0, total_w, half_h});
-            rects.push_back({0, half_h, half_w, rem_h});
-            rects.push_back({half_w, half_h, rem_w, rem_h});
-        }
+        rects.push_back({0, 0, total_w, half_h});
+        rects.push_back({0, half_h, half_w, rem_h});
+        rects.push_back({half_w, half_h, rem_w, rem_h});
         return rects;
     }
 
@@ -285,17 +246,10 @@ inline std::vector<ViewportRect> compute_viewports(
     const std::uint32_t rem_w = total_w - half_w;
     const std::uint32_t rem_h = total_h - half_h;
 
-    if (preserve_aspect_ratio) {
-        rects.push_back(fit_aspect_ratio_16_9(0, 0, half_w, half_h));
-        rects.push_back(fit_aspect_ratio_16_9(half_w, 0, rem_w, half_h));
-        rects.push_back(fit_aspect_ratio_16_9(0, half_h, half_w, rem_h));
-        rects.push_back(fit_aspect_ratio_16_9(half_w, half_h, rem_w, rem_h));
-    } else {
-        rects.push_back({0, 0, half_w, half_h});
-        rects.push_back({half_w, 0, rem_w, half_h});
-        rects.push_back({0, half_h, half_w, rem_h});
-        rects.push_back({half_w, half_h, rem_w, rem_h});
-    }
+    rects.push_back({0, 0, half_w, half_h});
+    rects.push_back({half_w, 0, rem_w, half_h});
+    rects.push_back({0, half_h, half_w, rem_h});
+    rects.push_back({half_w, half_h, rem_w, rem_h});
     return rects;
 }
 
@@ -304,7 +258,7 @@ inline std::array<ViewportRect, 2> compute_viewports_2p(
     std::uint32_t total_w,
     std::uint32_t total_h,
     Layout lay,
-    bool preserve_aspect_ratio = true) noexcept
+    bool preserve_aspect_ratio = false) noexcept
 {
     const auto v = compute_viewports(2, total_w, total_h, lay, preserve_aspect_ratio);
     if (v.size() >= 2) {
@@ -328,32 +282,6 @@ inline std::array<ViewportRect, 2> compute_multi_monitor_viewports(
         const std::uint32_t half_h = m.height / 2;
         rects[0] = {m.x, m.y, m.width, half_h};
         rects[1] = {m.x, m.y + half_h, m.width, m.height - half_h};
-    }
-    return rects;
-}
-
-// Computes the full-monitor backing layer rectangles for active splitscreen (Slice 1.9, Decision 57).
-// - In Multi-Monitor mode with 2+ displays, each monitor with a tile (monitors 0 and 1) is covered.
-// - In Single-Display mode (Horizontal, Vertical, or Multi-Monitor fallback), the active monitor is covered.
-inline std::vector<ViewportRect> compute_backing_rects(
-    const ViewportRect& active_monitor,
-    const std::vector<ViewportRect>& all_monitors,
-    Layout lay) noexcept
-{
-    std::vector<ViewportRect> rects;
-    if (lay == Layout::multi_monitor && all_monitors.size() >= 2) {
-        if (all_monitors[0].width > 0 && all_monitors[0].height > 0) {
-            rects.push_back(all_monitors[0]);
-        }
-        if (all_monitors[1].width > 0 && all_monitors[1].height > 0) {
-            rects.push_back(all_monitors[1]);
-        }
-        return rects;
-    }
-    if (active_monitor.width > 0 && active_monitor.height > 0) {
-        rects.push_back(active_monitor);
-    } else if (!all_monitors.empty() && all_monitors[0].width > 0 && all_monitors[0].height > 0) {
-        rects.push_back(all_monitors[0]);
     }
     return rects;
 }
@@ -410,7 +338,7 @@ inline std::vector<AssignedPlayerViewport> compute_assigned_viewports(
     const std::array<bool, 4>& active_slots,
     const std::array<std::uint32_t, 4>& player_monitors,
     Layout layout,
-    bool preserve_aspect_ratio = true,
+    bool preserve_aspect_ratio = false,
     const std::array<Layout, 4>& monitor_layouts = {Layout::horizontal, Layout::horizontal, Layout::horizontal, Layout::horizontal}) noexcept
 {
     std::vector<AssignedPlayerViewport> result;
@@ -495,7 +423,7 @@ inline std::vector<AssignedPlayerViewport> compute_assigned_viewports_win32(
     const bool active_slots[4],
     const std::uint32_t player_monitors[4],
     Layout layout,
-    bool preserve_aspect_ratio = true,
+    bool preserve_aspect_ratio = false,
     const Layout monitor_layouts[4] = nullptr) noexcept
 {
     std::vector<ScreenRect> monitors;
@@ -863,6 +791,33 @@ inline std::string guest_options_to_write(std::string_view host_options, std::st
     return std::string(host_options.empty() ? fallback : host_options);
 }
 
+// Resolves which physical monitor index (0..kMaxMonitors-1) a player slot (0..3) occupies
+// for a given layout, total monitor count, and per-player monitor assignments.
+// - In Multi-Monitor mode with 2+ displays: slot k occupies player_monitors[k].
+// - In Horizontal or Vertical splitscreen (or single-display fallback): all slots occupy player_monitors[0].
+inline std::size_t resolve_monitor_index_for_slot(
+    Layout lay,
+    std::size_t monitor_count,
+    const std::array<std::uint32_t, 4>& player_monitors,
+    std::uint32_t slot) noexcept
+{
+    if (monitor_count == 0) return 0;
+    const std::size_t max_idx = std::min<std::size_t>(monitor_count - 1, kMaxMonitors - 1);
+    const std::uint32_t safe_slot = (slot < 4u) ? slot : 0u;
+    if (lay == Layout::multi_monitor && monitor_count >= 2) {
+        const std::size_t target = player_monitors[safe_slot];
+        if (target < monitor_count) {
+            return std::min<std::size_t>(target, max_idx);
+        }
+        return (safe_slot > 0u) ? std::min<std::size_t>(safe_slot, max_idx) : 0u;
+    }
+    const std::size_t p1_mon = player_monitors[0];
+    if (p1_mon < monitor_count) {
+        return std::min<std::size_t>(p1_mon, max_idx);
+    }
+    return 0;
+}
+
 // Resolves which physical monitor index (0..kMaxMonitors-1) an instance occupies
 // for a given layout, total monitor count, and per-player monitor indices.
 // - In Multi-Monitor mode with 2+ displays: Host occupies p1_monitor, Guest occupies p2_monitor.
@@ -979,7 +934,7 @@ struct SplitscreenIPCState {
     bool show_fps{false};
     bool splitscreen_profile_active{false};
     Layout layout{Layout::horizontal};
-    bool preserve_aspect_ratio{true};
+    bool preserve_aspect_ratio{false};
     AudioMode audio_mode{AudioMode::full_both};
     bool audio_inverted{false};
     float master_volume{1.0f};
@@ -1016,6 +971,26 @@ struct SplitscreenIPCState {
     // Environmental Music Grab Synchronization (Phase 6, Slice 6.5)
     std::uint32_t grab_playlist_id{0};
     std::uint32_t grab_sequence{0};
+
+    // Performance Telemetry & Verbose Logging Sync (Phase 8, Slice 8.1)
+    bool verbose_logging{false};
+
+    // Phase-staggered DXGI frame pacer shared QPC clock epoch (Phase 8, Slice 8.2)
+    std::int64_t pacer_epoch_qpc{0};
+
+    // Sequential one-at-a-time splitscreen map switch coordination (BUG-006)
+    bool map_switch_active{false};
+    std::int32_t map_switch_active_slot{-1}; // 0=P1 (host), 1=P2, 2=P3, 3=P4, -1=idle/complete
+    std::uint64_t map_switch_world{0};
+    char map_switch_destination[128]{};
+
+    // Dynamic Fair-Share Equalization Pacer telemetry (Phase 8, Slice 8.2)
+    // Single-writer per slot (0=P1, 1=P2, 2=P3, 3=P4).
+    std::uint32_t peer_present_fps_x100[4]{0, 0, 0, 0};
+    std::uint32_t peer_work_ms_x100[4]{0, 0, 0, 0};
+    std::uint32_t peer_in_world[4]{0, 0, 0, 0};
+    std::uint64_t peer_heartbeat_ms[4]{0, 0, 0, 0};
+    std::uint8_t peer_dropout_requested[4]{0, 0, 0, 0};
 };
 
 struct LateralOffset {
@@ -1274,6 +1249,16 @@ public:
         }
     }
 
+    // Returns to idle immediately after dispatching a guest spawn so another unassigned
+    // controller can press START while the previous guest is still launching, while
+    // preserving slot_start_down_ so a held START button does not re-arm on the next tick.
+    void complete_spawn_dispatch() noexcept {
+        state_ = JoinPromptState::idle;
+        armed_slot_ = 0;
+        target_guest_slot_ = 1;
+        arm_time_ms_ = 0;
+    }
+
     JoinPromptEvent check_timeout(std::uint64_t now_ms) noexcept {
         if (state_ == JoinPromptState::armed) {
             if (now_ms >= arm_time_ms_ && (now_ms - arm_time_ms_) > kConfirmWindowMs) {
@@ -1377,6 +1362,46 @@ private:
     std::uint64_t arm_time_ms_{0};
     std::array<bool, 4> slot_start_down_{false, false, false, false};
 };
+
+// Determines whether the Host should poll unassigned controllers for START-to-join.
+// Intentionally independent of whether another guest is currently launching so P3/P4
+// can arm and join while an earlier guest is still booting.
+inline bool should_poll_start_to_join(
+    bool enabled,
+    bool ready,
+    std::size_t active_guests,
+    bool any_active_disconnected) noexcept
+{
+    return enabled && ready && !any_active_disconnected && (active_guests < 3u);
+}
+
+// Redirects a singleplayer profile container path (\skate.™ or \skate.T) to \splitscreen.T
+// when splitscreen profile redirection is active on the Host, unless explicitly bypassed
+// (e.g. when ReSkate itself reads the true singleplayer container via std::ifstream / ucrtbase).
+inline std::wstring redirect_splitscreen_profile_path(
+    std::wstring_view path,
+    bool redirect_active,
+    bool is_guest,
+    bool bypass_active)
+{
+    if (path.empty() || is_guest || !redirect_active || bypass_active) {
+        return {};
+    }
+    constexpr std::wstring_view kSkateTm = L"\\skate.\u2122";
+    constexpr std::wstring_view kSkateT = L"\\skate.T";
+    std::size_t pos = path.find(kSkateTm);
+    std::size_t len = kSkateTm.size();
+    if (pos == std::wstring_view::npos) {
+        pos = path.find(kSkateT);
+        len = kSkateT.size();
+    }
+    if (pos == std::wstring_view::npos) {
+        return {};
+    }
+    std::wstring result(path);
+    result.replace(pos, len, L"\\splitscreen.T");
+    return result;
+}
 
 // Verifies that the resolved executable filename matches Skate.exe
 inline bool is_expected_game_executable(std::wstring_view exe_path) noexcept {
@@ -1585,9 +1610,31 @@ inline ScalerAction evaluate_performance_scaler(
 }
 
 inline float parse_target_fps_value(std::string_view fps_str) noexcept {
-    if (fps_str.find("30") != std::string_view::npos) return 30.0f;
-    if (fps_str.find("120") != std::string_view::npos) return 120.0f;
-    return 60.0f;
+    std::size_t pos = 0;
+    while (pos < fps_str.size() && (fps_str[pos] < '0' || fps_str[pos] > '9')) {
+        ++pos;
+    }
+    if (pos >= fps_str.size()) return 60.0f;
+    std::size_t end = pos;
+    while (end < fps_str.size() && fps_str[end] >= '0' && fps_str[end] <= '9') {
+        ++end;
+    }
+    std::uint32_t parsed = 0u;
+    const auto res = std::from_chars(fps_str.data() + pos, fps_str.data() + end, parsed);
+    if (res.ec != std::errc{} || res.ptr == fps_str.data() + pos) {
+        return 60.0f;
+    }
+    return static_cast<float>(std::clamp(parsed, 30u, 240u));
+}
+
+// Frostbite state 24 (ShuttingDown) and 25 (Shutdown) are entered exclusively on native
+// Quit / Pause -> Drop Out (normal level loads transition 13 -> 14). Guests sometimes stall
+// in state 24 waiting on frontend teardown, so they must immediately trigger dropout cleanup.
+[[nodiscard]] constexpr bool should_guest_exit_on_level_transition(
+    bool is_guest,
+    unsigned next_state) noexcept
+{
+    return is_guest && (next_state == 24u || next_state == 25u);
 }
 
 // Two Frostbite instances each start a job worker per core and the workers spin, so on a shared
@@ -1609,8 +1656,208 @@ inline std::uintptr_t half_affinity_mask(std::uintptr_t system_mask, bool upper_
     return mask;
 }
 
+enum class RemoteWaitStatus : std::uint8_t {
+    completed = 0,
+    timed_out = 1,
+    process_exited = 2,
+    wait_failed = 3
+};
+
+inline constexpr std::uint32_t kGuestLoaderWaitMs = 60000u;
+inline constexpr std::uint32_t kGuestInitWaitMs = 120000u;
+inline constexpr std::uint32_t kGuestWaitPollMs = 250u;
+
+struct RemoteInitEvaluation {
+    bool ok{false};
+    const char* failure_reason{""};
+};
+
+inline RemoteInitEvaluation evaluate_remote_init_result(
+    RemoteWaitStatus status,
+    std::uint32_t thread_exit_code) noexcept
+{
+    switch (status) {
+    case RemoteWaitStatus::completed:
+        if (thread_exit_code != 0u) {
+            return {true, ""};
+        }
+        return {false, "DingoSDKDebugInitialize returned FALSE"};
+    case RemoteWaitStatus::timed_out:
+        return {false, "DingoSDKDebugInitialize timed out"};
+    case RemoteWaitStatus::process_exited:
+        return {false, "Guest process exited during DingoSDKDebugInitialize"};
+    case RemoteWaitStatus::wait_failed:
+    default:
+        return {false, "Waiting on DingoSDKDebugInitialize failed"};
+    }
+}
+
+inline std::string_view select_singleplayer_options_source(
+    std::string_view live_profile_options,
+    std::string_view disk_profile_options) noexcept
+{
+    if (!live_profile_options.empty()) {
+        return live_profile_options;
+    }
+    return disk_profile_options;
+}
+
+inline std::string strip_splitscreen_only_options(std::string_view options_str) {
+    std::string out;
+    std::size_t at = 0;
+    while (at <= options_str.size()) {
+        const std::size_t sep = options_str.find('|', at);
+        const std::size_t end = (sep == std::string_view::npos) ? options_str.size() : sep;
+        const std::string_view part = options_str.substr(at, end - at);
+        at = end + 1;
+        if (part.empty()) continue;
+        const std::size_t semi = part.find(';');
+        const std::string_view name = (semi == std::string_view::npos) ? part : part.substr(0, semi);
+        if (name == "SplitscreenTargetFPS" || name.starts_with("SplitscreenHDR_")) {
+            continue;
+        }
+        if (!out.empty()) out.push_back('|');
+        out.append(part);
+    }
+    return out;
+}
+
+[[nodiscard]] constexpr bool should_apply_guest_stock_mesh_pool(
+    bool has_explicit_mesh_override,
+    bool is_custom_map) noexcept
+{
+    return !has_explicit_mesh_override && !is_custom_map;
+}
+
+[[nodiscard]] constexpr bool is_virtual_loopback_guest_id(std::uint64_t steam_id) noexcept {
+    return steam_id >= 0x0110000100000001ull && steam_id <= 0x011000010000000full;
+}
+
+[[nodiscard]] constexpr bool should_reapply_display_for_swapchain_drift(
+    bool splitscreen_active,
+    bool ready,
+    std::uint32_t target_w,
+    std::uint32_t target_h,
+    std::uint32_t swapchain_w,
+    std::uint32_t swapchain_h,
+    std::uint64_t now_ms,
+    std::uint64_t last_attempt_ms,
+    std::uint64_t cooldown_ms = 2000u,
+    std::uint64_t ready_since_ms = 0u,
+    std::uint64_t settle_ms = 4000u) noexcept
+{
+    if (!splitscreen_active || !ready) return false;
+    if (ready_since_ms != 0u && now_ms < ready_since_ms + settle_ms) return false;
+    if (target_w == 0u || target_h == 0u) return false;
+    if (swapchain_w == 0u || swapchain_h == 0u) return false;
+    if (swapchain_w == target_w && swapchain_h == target_h) return false;
+    if (last_attempt_ms != 0u && now_ms < last_attempt_ms + cooldown_ms) return false;
+    return true;
+}
+
+// Prevents P1 from triggering a redundant full native reload when selecting the map already
+// loaded during an active splitscreen session (which otherwise loops/stalls travel state).
+[[nodiscard]] inline bool should_skip_redundant_splitscreen_map_load(
+    bool splitscreen_active,
+    bool current_ready,
+    std::string_view current_level,
+    std::string_view current_lm_level,
+    std::string_view req_level,
+    std::string_view req_lm_level) noexcept
+{
+    if (!splitscreen_active || !current_ready) return false;
+    auto eq_ci = [](std::string_view a, std::string_view b) noexcept {
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
+            const char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] - 'A' + 'a') : b[i];
+            if (ca != cb) return false;
+        }
+        return true;
+    };
+    return !current_level.empty() && eq_ci(current_level, req_level) && eq_ci(current_lm_level, req_lm_level);
+}
+
+// Selects the next single player slot (0=Host P1, 1=P2, 2=P3, 3=P4) that should load during
+// a splitscreen map switch, or -1 once the host and all connected splitscreen guests are ready.
+[[nodiscard]] constexpr std::int32_t next_sequential_map_switch_slot(
+    bool host_world_ready,
+    const std::array<bool, 4>& slot_present,
+    const std::array<bool, 4>& slot_world_ready) noexcept
+{
+    if (!host_world_ready) return 0;
+    for (std::int32_t slot = 1; slot < 4; ++slot) {
+        if (slot_present[static_cast<std::size_t>(slot)] &&
+            !slot_world_ready[static_cast<std::size_t>(slot)]) {
+            return slot;
+        }
+    }
+    return -1;
+}
+
+// Serializes splitscreen guest map switches strictly one player at a time (P1 -> P2 -> P3 -> P4)
+// using the host-published active slot in SplitscreenIPCState, so no two Skate.exe instances
+// ever unload a live world and enter Frostbite's Starting server [5] concurrently.
+[[nodiscard]] constexpr bool should_defer_guest_map_switch(
+    bool is_guest,
+    bool travelling,
+    bool map_load_submitted,
+    std::uint32_t guest_slot,
+    bool ipc_map_switch_active,
+    std::int32_t ipc_active_slot,
+    std::uint64_t ipc_world,
+    std::uint64_t session_world,
+    bool host_world_ready,
+    std::uint64_t now_us,
+    std::uint64_t travel_started_us) noexcept
+{
+    if (!is_guest || !travelling || map_load_submitted) return false;
+    if (ipc_map_switch_active && ipc_world == session_world) {
+        if (ipc_active_slot < 0) return false;
+        return static_cast<std::uint32_t>(ipc_active_slot) != guest_slot;
+    }
+    if (!host_world_ready) {
+        const std::uint64_t since_travel = (travel_started_us && now_us >= travel_started_us)
+            ? (now_us - travel_started_us) : 0ull;
+        return since_travel < 45000000ull;
+    }
+    return false;
+}
+
+// Evaluates whether splitscreen's stuck-loading-screen safety net should inspect RimeLoadScreen
+// once the local skater entity has been continuously live for `settle_ms` (default 4s).
+[[nodiscard]] constexpr bool should_check_stuck_loading_screen(
+    bool splitscreen_active,
+    bool world_live,
+    std::uint64_t now_ms,
+    std::uint64_t skater_live_since_ms,
+    std::uint64_t last_check_ms,
+    std::uint64_t settle_ms = 4000u,
+    std::uint64_t retry_interval_ms = 2000u) noexcept
+{
+    if (!splitscreen_active || !world_live || skater_live_since_ms == 0) return false;
+    if (now_ms < skater_live_since_ms || (now_ms - skater_live_since_ms) < settle_ms) return false;
+    if (last_check_ms != 0 && now_ms >= last_check_ms && (now_ms - last_check_ms) < retry_interval_ms) return false;
+    return true;
+}
+
 namespace detail {
     using dingosdk::splitscreen::half_affinity_mask;
+    using dingosdk::splitscreen::RemoteWaitStatus;
+    using dingosdk::splitscreen::kGuestLoaderWaitMs;
+    using dingosdk::splitscreen::kGuestInitWaitMs;
+    using dingosdk::splitscreen::kGuestWaitPollMs;
+    using dingosdk::splitscreen::RemoteInitEvaluation;
+    using dingosdk::splitscreen::evaluate_remote_init_result;
+    using dingosdk::splitscreen::select_singleplayer_options_source;
+    using dingosdk::splitscreen::strip_splitscreen_only_options;
+    using dingosdk::splitscreen::should_apply_guest_stock_mesh_pool;
+    using dingosdk::splitscreen::is_virtual_loopback_guest_id;
+    using dingosdk::splitscreen::should_reapply_display_for_swapchain_drift;
+    using dingosdk::splitscreen::should_skip_redundant_splitscreen_map_load;
+    using dingosdk::splitscreen::next_sequential_map_switch_slot;
+    using dingosdk::splitscreen::should_defer_guest_map_switch;
+    using dingosdk::splitscreen::should_check_stuck_loading_screen;
 }
 
 } // namespace dingosdk::splitscreen

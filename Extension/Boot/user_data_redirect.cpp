@@ -4,6 +4,8 @@
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/user_data_paths.h"
 #include "Extension/Splitscreen/splitscreen_service.h"
+#include "Extension/Splitscreen/splitscreen_model.h"
+#include "Extension/Splitscreen/splitscreen_scaling_model.h"
 #include "Launcher/game_settings.h"
 
 #include <Windows.h>
@@ -67,6 +69,7 @@ static bool from_reskate(const void* return_address) noexcept {
 }
 
 thread_local bool t_in_redirect_hook{false};
+thread_local int t_redirect_bypass_depth{0};
 
 struct ScopedRedirectGuard {
     ScopedRedirectGuard() noexcept { t_in_redirect_hook = true; }
@@ -88,26 +91,11 @@ static bool is_guest_process() noexcept {
 
 static std::wstring redirect_if_splitscreen(LPCWSTR path) {
     if (!path) return {};
-    if (is_guest_process()) {
-        // Guest process uses its own isolated save directory structure; do not collide with Host
-        return {};
-    }
-    if (!g_splitscreen_profile_redirect.load(std::memory_order_relaxed)) {
-        return {};
-    }
-
-    const wchar_t* found_skate = wcsstr(path, L"\\skate.\u2122");
-    std::size_t skate_len = 8;
-    if (!found_skate) {
-        found_skate = wcsstr(path, L"\\skate.T");
-    }
-
-    if (!found_skate) return {};
-
-    std::wstring result = path;
-    const auto pos = static_cast<std::size_t>(found_skate - path);
-    result.replace(pos, skate_len, L"\\splitscreen.T");
-    return result;
+    return splitscreen::redirect_splitscreen_profile_path(
+        std::wstring_view(path),
+        g_splitscreen_profile_redirect.load(std::memory_order_relaxed),
+        is_guest_process(),
+        t_redirect_bypass_depth > 0);
 }
 
 static std::string narrow_path(LPCWSTR wstr) {
@@ -122,7 +110,7 @@ static std::string narrow_path(LPCWSTR wstr) {
 HANDLE WINAPI hooked_create_file_w(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
     LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition,
     DWORD dwFlagsAndAttributes, HANDLE hTemplateFile) {
-    if (t_in_redirect_hook || from_reskate(_ReturnAddress())) {
+    if (t_in_redirect_hook || t_redirect_bypass_depth > 0 || from_reskate(_ReturnAddress())) {
         return original_create_file_w.load()(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
             dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
     }
@@ -143,6 +131,26 @@ HANDLE WINAPI hooked_create_file_w(LPCWSTR lpFileName, DWORD dwDesiredAccess, DW
     if (is_save_or_profile) {
         dwShareMode |= (FILE_SHARE_READ | FILE_SHARE_WRITE);
     }
+    const DWORD orig_share_mode = dwShareMode;
+    const DWORD orig_flags = dwFlagsAndAttributes;
+    const auto archive_adj = splitscreen::compute_archive_open_flags(
+        path ? std::wstring_view(path) : std::wstring_view{},
+        dwDesiredAccess,
+        dwCreationDisposition,
+        dwShareMode,
+        dwFlagsAndAttributes);
+    if (archive_adj.modified) {
+        dwShareMode = archive_adj.share_mode;
+        dwFlagsAndAttributes = archive_adj.flags_and_attributes;
+        if (splitscreen::is_verbose_logging()) {
+            static std::atomic<unsigned> s_archive_flag_logs{0};
+            if (s_archive_flag_logs.fetch_add(1, std::memory_order_relaxed) < 5u) {
+                logging::log(logging::Level::info, logging::Channel::runtime,
+                    "[Splitscreen] [Scaling] Archive CreateFileW cache hint: {} (share 0x{:x}->0x{:x}, flags 0x{:x}->0x{:x})",
+                    narrow_path(path), orig_share_mode, dwShareMode, orig_flags, dwFlagsAndAttributes);
+            }
+        }
+    }
     const auto handle = original_create_file_w.load()(path, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
         dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
     if (is_save_or_profile && splitscreen::is_verbose_logging()) {
@@ -157,7 +165,7 @@ HANDLE WINAPI hooked_create_file_w(LPCWSTR lpFileName, DWORD dwDesiredAccess, DW
 }
 
 DWORD WINAPI hooked_get_file_attributes_w(LPCWSTR lpFileName) {
-    if (t_in_redirect_hook || from_reskate(_ReturnAddress())) {
+    if (t_in_redirect_hook || t_redirect_bypass_depth > 0 || from_reskate(_ReturnAddress())) {
         return original_get_file_attributes_w.load()(lpFileName);
     }
     ScopedRedirectGuard guard;
@@ -167,7 +175,7 @@ DWORD WINAPI hooked_get_file_attributes_w(LPCWSTR lpFileName) {
 }
 
 BOOL WINAPI hooked_get_file_attributes_ex_w(LPCWSTR lpFileName, GET_FILEEX_INFO_LEVELS fInfoLevelId, LPVOID lpFileInformation) {
-    if (t_in_redirect_hook || from_reskate(_ReturnAddress())) {
+    if (t_in_redirect_hook || t_redirect_bypass_depth > 0 || from_reskate(_ReturnAddress())) {
         return original_get_file_attributes_ex_w.load()(lpFileName, fInfoLevelId, lpFileInformation);
     }
     ScopedRedirectGuard guard;
@@ -177,7 +185,7 @@ BOOL WINAPI hooked_get_file_attributes_ex_w(LPCWSTR lpFileName, GET_FILEEX_INFO_
 }
 
 BOOL WINAPI hooked_create_directory_w(LPCWSTR lpPathName, LPSECURITY_ATTRIBUTES lpSecurityAttributes) {
-    if (t_in_redirect_hook || from_reskate(_ReturnAddress())) {
+    if (t_in_redirect_hook || t_redirect_bypass_depth > 0 || from_reskate(_ReturnAddress())) {
         return original_create_directory_w.load()(lpPathName, lpSecurityAttributes);
     }
     ScopedRedirectGuard guard;
@@ -395,6 +403,7 @@ bool copy_container_directory(const fs::path& src, const fs::path& dst) noexcept
 }
 
 void ensure_splitscreen_profile_container() noexcept {
+    ScopedSplitscreenRedirectBypass bypass;
     try {
         const auto local = local_app_data();
         const auto host_data = local / L"ReSkate" / L"Game" / L"Skate" / L"data";
@@ -447,7 +456,18 @@ void ensure_splitscreen_profile_container() noexcept {
     } catch (...) {}
 }
 
+ScopedSplitscreenRedirectBypass::ScopedSplitscreenRedirectBypass() noexcept {
+    ++t_redirect_bypass_depth;
+}
+
+ScopedSplitscreenRedirectBypass::~ScopedSplitscreenRedirectBypass() noexcept {
+    if (t_redirect_bypass_depth > 0) {
+        --t_redirect_bypass_depth;
+    }
+}
+
 fs::path singleplayer_profile_container_path() noexcept {
+    ScopedSplitscreenRedirectBypass bypass;
     try {
         const auto local = local_app_data();
         const auto host_data = local / L"ReSkate" / L"Game" / L"Skate" / L"data";

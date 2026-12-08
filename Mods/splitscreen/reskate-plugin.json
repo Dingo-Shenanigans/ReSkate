@@ -3,8 +3,11 @@
   "entry": "plugin/main.lua",
   "side": "client",
   "permissions": [
-    "splitscreen",
+    "process",
+    "window",
+    "graphics",
     "input",
+    "audio",
     "menu",
     "storage",
     "hud",

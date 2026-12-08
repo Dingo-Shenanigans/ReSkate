@@ -1,21 +1,24 @@
 #include "splitscreen_service.h"
 #include "splitscreen_model.h"
+#include "splitscreen_pacer_model.h"
 #include "splitscreen_internal.h"
+#include "splitscreen_scaling_model.h"
 #include "Extension/Boot/user_data_redirect.h"
 #include "Extension/Rendering/graphics_labels.h"
 #include <filesystem>
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/memory.h"
 #include "Engine/Core/Platform/path_text.h"
-#include "Engine/Game/Build/20260929/localization.h"
-#include "Extension/Localization/text_overrides.h"
 #include "Extension/Settings/named_settings.h"
+#include "Extension/Scripting/lua_startup.h"
 #include "Extension/UI/Overlay/overlay.h"
+
+#include <cstdlib>
 #include "Extension/UI/Overlay/input_capture.h"
-#include "Extension/UI/NativeMenu/native_menu.h"
 #include "Extension/Multiplayer/Hud/game_ui_state.h"
 #include "Engine/Game/Multiplayer/session_tools.h"
 #include "Extension/Multiplayer/Session/session.h"
+#include "Extension/World/loading_screen.h"
 
 #include <Windows.h>
 #include <XInput.h>
@@ -43,49 +46,6 @@ typedef struct _PROCESS_POWER_THROTTLING_STATE {
 namespace dingosdk::splitscreen {
 using namespace detail;
 
-namespace detail {
-
-void apply_guest_strings(std::uintptr_t base, bool ready) noexcept {
-    if (!base || !ready) return;
-    static bool s_strings_applied = false;
-    if (s_strings_applied) return;
-
-    static const std::vector<std::pair<std::string, std::string>> quit_texts = {
-        {"ID_QUIT_GAME", "Dropout"},
-        {"ID_MENU_QUIT", "Dropout"},
-        {"ID_MENU_QUIT_GAME", "Dropout"},
-        {"ID_MENU_QUITGAME", "Dropout"},
-        {"ID_PAUSE_QUIT", "Dropout"},
-        {"ID_PAUSE_QUIT_GAME", "Dropout"},
-        {"ID_PAUSE_QUITGAME", "Dropout"},
-        {"ID_QUIT", "Dropout"},
-        {"ID_UI_PAUSE_QUIT", "Dropout"},
-        {"ID_UI_PAUSE_QUIT_GAME", "Dropout"},
-        {"ID_UI_QUIT_GAME", "Dropout"},
-        {"ID_UI_QUIT", "Dropout"},
-        {"ID_LEAVE_GAME", "Dropout"},
-        {"ID_EXIT_GAME", "Dropout"},
-        {"ID_PAUSE_MENU_QUIT", "Dropout"},
-        {"ID_PAUSE_MENU_QUIT_GAME", "Dropout"},
-        {"ID_OPTIONS_QUIT", "Dropout"},
-        {"ID_COMMON_QUIT", "Dropout"},
-        {"ID_COMMON_QUIT_GAME", "Dropout"},
-        {"ID_GLOBAL_QUIT", "Dropout"},
-        {"ID_GLOBAL_QUIT_GAME", "Dropout"},
-        {"ID_MAINMENU_QUIT", "Dropout"},
-        {"ID_MAINMENU_QUIT_GAME", "Dropout"},
-        {"ID_GENERIC_QUIT", "Dropout"}
-    };
-
-    const auto err = dingosdk::text_overrides::set("splitscreen_guest", quit_texts);
-    if (err.empty()) {
-        s_strings_applied = true;
-        logging::log(logging::Level::info, logging::Channel::runtime,
-            "[Splitscreen] Applied guest localization: 'Quit Game' -> 'Dropout' via text_overrides.");
-    }
-}
-} // namespace detail
-
 bool init(std::uintptr_t base) noexcept {
     auto& c = ctx();
     std::lock_guard lock(c.mutex);
@@ -108,26 +68,45 @@ bool init(std::uintptr_t base) noexcept {
     }
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     if (c.is_guest) {
-        partition_cpu(true);
-        for (const auto& opt : {
-            "Store", "ID_MENU_STORE",
-            "Social", "ID_MENU_SOCIAL",
-            "Multiplayer", "Splitscreen",
-            "Hub", "ID_MENU_HUB",
-            "Mod Options", "Mod Manager",
-            "Settings", "ID_MENU_SETTINGS",
-            "Experimental Settings", "Experimental", "ID_MENU_EXPERIMENTAL",
-            "Report", "ID_MENU_REPORT",
-            "Feedback", "ID_MENU_FEEDBACK",
-            "Credits", "ID_MENU_CREDITS"
-        }) {
-            multiplayer::disable_native_menu_option(opt);
+        const auto read_env_dim = [](const wchar_t* name) noexcept -> int {
+            wchar_t buf[32]{};
+            const DWORD len = GetEnvironmentVariableW(name, buf, 32);
+            if (len == 0 || len >= 32) return 0;
+            const unsigned long v = std::wcstoul(buf, nullptr, 10);
+            return (v > 0 && v <= 16384UL) ? static_cast<int>(v) : 0;
+        };
+        const int init_w = read_env_dim(L"RESKATE_WINDOW_WIDTH");
+        const int init_h = read_env_dim(L"RESKATE_WINDOW_HEIGHT");
+        if (init_w > 0 && init_h > 0) {
+            c.last_applied_guest_w = init_w;
+            c.last_applied_guest_h = init_h;
         }
+        partition_cpu(true);
     }
 
     // If host process, set up Win32 Job Object for clean process containment (Decision 39)
     if (!c.is_guest) {
         c.job_object = create_child_job_object();
+
+        // Reset ReSkate_Guest.log once per Host launch so guest logs stay scoped
+        // to the current session rather than growing unboundedly across runs.
+        try {
+            const auto log_status = logging::status();
+            if (!log_status.directory.empty()) {
+                const auto guest_log = log_status.directory / L"ReSkate_Guest.log";
+                const HANDLE reset = CreateFileW(
+                    guest_log.c_str(),
+                    GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr,
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    nullptr);
+                if (reset != INVALID_HANDLE_VALUE) {
+                    CloseHandle(reset);
+                }
+            }
+        } catch (...) {}
     }
 
     // Initialize IPC shared memory block (Slice 1.8 refinement, Decision 56)
@@ -160,16 +139,24 @@ bool init(std::uintptr_t base) noexcept {
                 c.ipc_state->optimize_graphics = c.optimize_graphics;
                 for (std::size_t m = 0; m < kMaxMonitors; ++m) {
                     c.ipc_state->monitor_hdr[m] = c.monitor_hdr[m];
+                    c.ipc_state->monitor_layouts[m] = c.monitor_layouts[m];
                 }
                 c.ipc_state->host_monitor_index = c.host_monitor_index;
                 c.ipc_state->p1_monitor = c.p1_monitor;
                 c.ipc_state->p2_monitor = c.p2_monitor;
+                c.ipc_state->p3_monitor = c.p3_monitor;
+                c.ipc_state->p4_monitor = c.p4_monitor;
                 c.ipc_state->show_fps = c.show_fps;
                 c.ipc_state->layout = c.layout;
-                c.ipc_state->preserve_aspect_ratio = c.preserve_aspect_ratio;
+                c.ipc_state->preserve_aspect_ratio = false;
                 c.ipc_state->audio_mode = c.audio_mode;
                 c.ipc_state->audio_inverted = c.audio_inverted;
                 c.ipc_state->master_volume = 1.0f;
+                c.ipc_state->verbose_logging = c.verbose_logging;
+                LARGE_INTEGER pacer_epoch{};
+                QueryPerformanceCounter(&pacer_epoch);
+                c.ipc_state->pacer_epoch_qpc = pacer_epoch.QuadPart;
+                g_pacer_epoch_qpc.store(pacer_epoch.QuadPart, std::memory_order_relaxed);
                 log_verbose("[Splitscreen] [Host] IPC mapped and initialized: seq={}, Preset='{}', TargetFPS='{}'",
                     c.ipc_state->sequence, c.ipc_state->graphics_preset, c.ipc_state->target_framerate);
             }
@@ -189,14 +176,18 @@ bool init(std::uintptr_t base) noexcept {
                 c.optimize_graphics = c.ipc_state->optimize_graphics;
                 for (std::size_t m = 0; m < kMaxMonitors; ++m) {
                     c.monitor_hdr[m] = c.ipc_state->monitor_hdr[m];
+                    c.monitor_layouts[m] = c.ipc_state->monitor_layouts[m];
                 }
                 c.host_monitor_index = c.ipc_state->host_monitor_index;
                 c.layout = c.ipc_state->layout;
                 c.p1_monitor = c.ipc_state->p1_monitor;
                 c.p2_monitor = (c.layout == Layout::multi_monitor) ? c.ipc_state->p2_monitor : c.p1_monitor;
+                c.p3_monitor = (c.layout == Layout::multi_monitor) ? c.ipc_state->p3_monitor : c.p1_monitor;
+                c.p4_monitor = (c.layout == Layout::multi_monitor) ? c.ipc_state->p4_monitor : c.p1_monitor;
                 c.hdr_initialized = true;
                 c.show_fps = c.ipc_state->show_fps;
-                c.preserve_aspect_ratio = c.ipc_state->preserve_aspect_ratio;
+                c.preserve_aspect_ratio = false;
+                c.verbose_logging = c.verbose_logging || c.ipc_state->verbose_logging;
                 g_show_fps.store(c.show_fps, std::memory_order_relaxed);
                 c.pending_preset_update.store(true, std::memory_order_relaxed);
                 c.pending_fps_update.store(true, std::memory_order_relaxed);
@@ -227,14 +218,13 @@ bool init(std::uintptr_t base) noexcept {
     return true;
 }
 
-void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t client, [[maybe_unused]] bool ready) noexcept {
+void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t client, [[maybe_unused]] bool ready, bool skater_live) noexcept {
     if (!original_get_foreground_window) {
         install_focus_hooks();
     }
     if (!g_is_guest.load(std::memory_order_relaxed)) {
         poll_host_xinput_authoritative();
     }
-    bool should_spawn_p2 = false;
     std::uint32_t spawn_target_slot = 0;
     std::uint32_t spawn_target_pad = 0;
     bool do_restore_host = false;
@@ -243,6 +233,9 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
     HWND guest_retile_wnd = nullptr;
     bool guest_retile_dirty_style = false;
     RECT guest_target_r{};
+    bool guest_apply_res = false;
+    int guest_res_w = 0;
+    int guest_res_h = 0;
     struct SnapItem {
         HWND wnd{nullptr};
         bool dirty_style{false};
@@ -252,6 +245,18 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
     HWND snap_host_wnd = nullptr;
     bool snap_host_dirty_style = false;
     RECT snap_host_rect{};
+    bool verbose_changed = false;
+    bool new_verbose_val = false;
+    bool scaling_is_guest = false;
+    std::uint32_t scaling_active_players = 1;
+    bool do_check_stuck_loading_screen = false;
+    bool do_perf_tick = false;
+    PerfContextSnapshot perf_snap{};
+    SplitscreenIPCState* eq_ipc = nullptr;
+    std::uint32_t eq_slot = 0;
+    std::array<bool, 4> eq_active_slots{true, false, false, false};
+    std::string eq_target_fps;
+    std::vector<std::uint32_t> requested_dropout_slots;
 
     {
         auto& c = ctx();
@@ -261,9 +266,65 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
         c.tick_thread_id = GetCurrentThreadId();
         ++c.tick_count;
 
+        static bool s_was_skater_live = false;
+        static std::uint64_t s_skater_live_since_ms = 0;
+        static std::uint64_t s_last_stuck_loadscreen_check_ms = 0;
+        const bool world_live = ready && skater_live;
+        const bool became_live = !s_was_skater_live && world_live;
+        s_was_skater_live = world_live;
+        if (became_live) {
+            s_skater_live_since_ms = GetTickCount64();
+            s_last_stuck_loadscreen_check_ms = 0;
+        } else if (!world_live) {
+            s_skater_live_since_ms = 0;
+            s_last_stuck_loadscreen_check_ms = 0;
+        } else {
+            const std::uint64_t check_now_ms = GetTickCount64();
+            if (should_check_stuck_loading_screen(
+                    is_splitscreen_active_ctx(c), world_live, check_now_ms,
+                    s_skater_live_since_ms, s_last_stuck_loadscreen_check_ms)) {
+                s_last_stuck_loadscreen_check_ms = check_now_ms;
+                do_check_stuck_loading_screen = true;
+            }
+        }
+
+        // Self-heal DX12 swapchain aspect ratio drift (e.g. Frostbite recreating the swapchain
+        // at full monitor resolution after a map switch or TierManager graphics rebuild), waiting
+        // until 2s AFTER Local skater entity available so we never interrupt Frostbite's loading
+        // screen dismissal or Park manager wait.
+        static std::uint64_t s_last_swapchain_drift_fix_ms = 0;
+        const bool has_applied_tile = c.is_guest
+            ? (c.last_applied_guest_w > 0 && c.last_applied_guest_h > 0)
+            : ((c.windows_tiled || active_guest_count(c) > 0) && c.last_applied_host_w > 0 && c.last_applied_host_h > 0);
+        if (has_applied_tile && is_splitscreen_active_ctx(c)) {
+            std::uint32_t sc_w = 0;
+            std::uint32_t sc_h = 0;
+            detail::perf_current_swapchain_size(sc_w, sc_h);
+            const std::uint32_t target_w = static_cast<std::uint32_t>(
+                c.is_guest ? c.last_applied_guest_w : c.last_applied_host_w);
+            const std::uint32_t target_h = static_cast<std::uint32_t>(
+                c.is_guest ? c.last_applied_guest_h : c.last_applied_host_h);
+            const std::uint64_t now_ms = GetTickCount64();
+            if (should_reapply_display_for_swapchain_drift(
+                    true, world_live, target_w, target_h, sc_w, sc_h, now_ms, s_last_swapchain_drift_fix_ms,
+                    2000u, s_skater_live_since_ms, 2000u)) {
+                s_last_swapchain_drift_fix_ms = now_ms;
+                logging::log(logging::Level::info, logging::Channel::runtime,
+                    "[Splitscreen] Swapchain drift detected ({}x{} != expected {}x{}); re-applying tiled display resolution.",
+                    sc_w, sc_h, target_w, target_h);
+                if (c.is_guest) {
+                    c.last_applied_guest_w = 0;
+                    c.last_applied_guest_h = 0;
+                } else {
+                    c.last_applied_host_w = 0;
+                    c.last_applied_host_h = 0;
+                    c.pending_tile_windows.store(true, std::memory_order_relaxed);
+                }
+            }
+        }
+
         // Guest process operation
         if (c.is_guest) {
-            apply_guest_strings(base, ready);
             // Check IPC state from Host first so window placement always uses up-to-date layout and monitor indices
             if (!c.ipc_state) {
                 if (!c.ipc_file) {
@@ -286,14 +347,29 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
                     c.show_fps = c.ipc_state->show_fps;
                     c.audio_mode = c.ipc_state->audio_mode;
                     c.audio_inverted = c.ipc_state->audio_inverted;
+                    const bool prev_v = c.verbose_logging;
+                    c.verbose_logging = c.ipc_state->verbose_logging;
+                    if (c.verbose_logging != prev_v) {
+                        verbose_changed = true;
+                        new_verbose_val = c.verbose_logging;
+                    }
                     const std::uint32_t ipc_p2_mon = (c.ipc_state->layout == Layout::multi_monitor)
                         ? c.ipc_state->p2_monitor : c.ipc_state->p1_monitor;
-                    if (c.layout != c.ipc_state->layout || c.preserve_aspect_ratio != c.ipc_state->preserve_aspect_ratio ||
-                        c.p1_monitor != c.ipc_state->p1_monitor || c.p2_monitor != ipc_p2_mon) {
+                    const std::uint32_t ipc_p3_mon = (c.ipc_state->layout == Layout::multi_monitor)
+                        ? c.ipc_state->p3_monitor : c.ipc_state->p1_monitor;
+                    const std::uint32_t ipc_p4_mon = (c.ipc_state->layout == Layout::multi_monitor)
+                        ? c.ipc_state->p4_monitor : c.ipc_state->p1_monitor;
+                    if (c.layout != c.ipc_state->layout ||
+                        c.p1_monitor != c.ipc_state->p1_monitor ||
+                        c.p2_monitor != ipc_p2_mon ||
+                        c.p3_monitor != ipc_p3_mon ||
+                        c.p4_monitor != ipc_p4_mon) {
                         c.layout = c.ipc_state->layout;
-                        c.preserve_aspect_ratio = c.ipc_state->preserve_aspect_ratio;
+                        c.preserve_aspect_ratio = false;
                         c.p1_monitor = c.ipc_state->p1_monitor;
                         c.p2_monitor = ipc_p2_mon;
+                        c.p3_monitor = ipc_p3_mon;
+                        c.p4_monitor = ipc_p4_mon;
                         c.windows_tiled = false;
                     }
                     if (c.ipc_state->xinput_authoritative) {
@@ -324,6 +400,33 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
                     log_verbose("[Splitscreen] [Guest] IPC sequence change: {} -> {} (Preset='{}', TargetFPS='{}', ShowFPS={})",
                         c.last_ipc_sequence, c.ipc_state->sequence, c.ipc_state->graphics_preset, c.ipc_state->target_framerate,
                         c.ipc_state->show_fps ? "true" : "false");
+                    const auto monitor_for_slot = [](std::uint32_t slot, std::uint32_t p1, std::uint32_t p2, std::uint32_t p3, std::uint32_t p4) noexcept -> std::uint32_t {
+                        switch (slot) {
+                        case 1u: return p2;
+                        case 2u: return p3;
+                        case 3u: return p4;
+                        default: return p1;
+                        }
+                    };
+                    const std::uint32_t my_old_mon = monitor_for_slot(
+                        c.guest_slot, c.p1_monitor, c.p2_monitor, c.p3_monitor, c.p4_monitor);
+                    const std::uint32_t my_new_mon = monitor_for_slot(
+                        c.guest_slot, c.ipc_state->p1_monitor, c.ipc_state->p2_monitor, c.ipc_state->p3_monitor, c.ipc_state->p4_monitor);
+                    bool hdr_changed = !c.hdr_initialized || (my_old_mon != my_new_mon) ||
+                                       (c.layout != c.ipc_state->layout) ||
+                                       (c.host_monitor_index != c.ipc_state->host_monitor_index);
+                    for (std::size_t m = 0; m < kMaxMonitors; ++m) {
+                        if (c.monitor_hdr[m] != c.ipc_state->monitor_hdr[m]) {
+                            hdr_changed = true;
+                        }
+                    }
+                    const bool graphics_changed = hdr_changed ||
+                        (c.graphics_preset != c.ipc_state->graphics_preset) ||
+                        (c.target_framerate != c.ipc_state->target_framerate) ||
+                        (c.options_str != c.ipc_state->options_str) ||
+                        (c.optimize_graphics != c.ipc_state->optimize_graphics);
+                    const bool show_fps_changed = (c.show_fps != c.ipc_state->show_fps);
+
                     c.last_ipc_sequence = c.ipc_state->sequence;
                     c.graphics_preset = c.ipc_state->graphics_preset;
                     c.target_framerate = c.ipc_state->target_framerate;
@@ -339,14 +442,27 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
                     const bool prev_inverted = c.audio_inverted;
                     c.audio_mode = c.ipc_state->audio_mode;
                     c.audio_inverted = c.ipc_state->audio_inverted;
-                    if (c.layout != c.ipc_state->layout ||
-                        c.preserve_aspect_ratio != c.ipc_state->preserve_aspect_ratio ||
+                    const bool prev_v = c.verbose_logging;
+                    c.verbose_logging = c.ipc_state->verbose_logging;
+                    if (c.verbose_logging != prev_v) {
+                        verbose_changed = true;
+                        new_verbose_val = c.verbose_logging;
+                    }
+                    bool mon_layouts_changed = false;
+                    for (std::size_t m = 0; m < kMaxMonitors; ++m) {
+                        if (c.monitor_layouts[m] != c.ipc_state->monitor_layouts[m]) {
+                            c.monitor_layouts[m] = c.ipc_state->monitor_layouts[m];
+                            mon_layouts_changed = true;
+                        }
+                    }
+                    if (mon_layouts_changed ||
+                        c.layout != c.ipc_state->layout ||
                         c.p1_monitor != c.ipc_state->p1_monitor ||
                         c.p2_monitor != c.ipc_state->p2_monitor ||
                         c.p3_monitor != c.ipc_state->p3_monitor ||
                         c.p4_monitor != c.ipc_state->p4_monitor) {
                         c.layout = c.ipc_state->layout;
-                        c.preserve_aspect_ratio = c.ipc_state->preserve_aspect_ratio;
+                        c.preserve_aspect_ratio = false;
                         c.p1_monitor = c.ipc_state->p1_monitor;
                         c.p2_monitor = c.ipc_state->p2_monitor;
                         c.p3_monitor = c.ipc_state->p3_monitor;
@@ -354,58 +470,73 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
                         c.windows_tiled = false;
                     }
                     g_show_fps.store(c.show_fps, std::memory_order_relaxed);
-                    c.pending_preset_update.store(true, std::memory_order_relaxed);
-                    c.pending_fps_update.store(true, std::memory_order_relaxed);
+                    if (graphics_changed) {
+                        c.pending_preset_update.store(true, std::memory_order_relaxed);
+                    }
+                    if (show_fps_changed) {
+                        c.pending_fps_update.store(true, std::memory_order_relaxed);
+                    }
                     sync_atomics(c);
                     const auto cur_active_mask = active_players_mask(c);
                     const bool active_mask_changed = (cur_active_mask != c.last_active_slots);
                     c.last_active_slots = cur_active_mask;
+                    if (active_mask_changed) {
+                        c.windows_tiled = false;
+                    }
                     if (prev_audio_mode != c.audio_mode || prev_inverted != c.audio_inverted || active_mask_changed) {
                         update_audio_routing(c, true);
                     }
                 }
             }
 
-            const HWND my_wnd = find_current_process_window();
-            if (my_wnd) {
-                RECT target_r{};
-                const auto monitors = enumerate_monitors();
-                if (!monitors.empty()) {
-                    bool active_slots[4]{true, false, false, false};
-                    std::uint32_t p_mons[4]{c.p1_monitor, c.p2_monitor, c.p3_monitor, c.p4_monitor};
-                    Layout mon_lays[4]{c.monitor_layouts[0], c.monitor_layouts[1], c.monitor_layouts[2], c.monitor_layouts[3]};
-                    if (c.ipc_state) {
-                        for (std::size_t s = 0; s < 4; ++s) active_slots[s] = c.ipc_state->active_slots[s];
-                        p_mons[0] = c.ipc_state->p1_monitor;
-                        p_mons[1] = c.ipc_state->p2_monitor;
-                        p_mons[2] = c.ipc_state->p3_monitor;
-                        p_mons[3] = c.ipc_state->p4_monitor;
-                        for (std::size_t m = 0; m < 4; ++m) mon_lays[m] = c.ipc_state->monitor_layouts[m];
-                    }
-                    active_slots[c.guest_slot] = true;
+            if (!c.windows_tiled || (c.tick_count % 60 == 0)) {
+                const HWND my_wnd = find_current_process_window();
+                if (my_wnd) {
+                    RECT target_r{};
+                    const auto monitors = enumerate_monitors();
+                    if (!monitors.empty()) {
+                        bool active_slots[4]{true, false, false, false};
+                        std::uint32_t p_mons[4]{c.p1_monitor, c.p2_monitor, c.p3_monitor, c.p4_monitor};
+                        Layout mon_lays[4]{c.monitor_layouts[0], c.monitor_layouts[1], c.monitor_layouts[2], c.monitor_layouts[3]};
+                        if (c.ipc_state) {
+                            for (std::size_t s = 0; s < 4; ++s) active_slots[s] = c.ipc_state->active_slots[s];
+                            p_mons[0] = c.ipc_state->p1_monitor;
+                            p_mons[1] = c.ipc_state->p2_monitor;
+                            p_mons[2] = c.ipc_state->p3_monitor;
+                            p_mons[3] = c.ipc_state->p4_monitor;
+                            for (std::size_t m = 0; m < 4; ++m) mon_lays[m] = c.ipc_state->monitor_layouts[m];
+                        }
+                        active_slots[c.guest_slot] = true;
 
-                    const auto vps = compute_assigned_viewports_win32(
-                        monitors, active_slots, p_mons, c.layout, c.preserve_aspect_ratio, mon_lays);
-                    const auto* my_vp = find_viewport_for_slot(vps, c.guest_slot);
-                    if (my_vp) {
-                        target_r.left = my_vp->global_rect.left;
-                        target_r.top = my_vp->global_rect.top;
-                        target_r.right = my_vp->global_rect.right;
-                        target_r.bottom = my_vp->global_rect.bottom;
+                        const auto vps = compute_assigned_viewports_win32(
+                            monitors, active_slots, p_mons, c.layout, false, mon_lays);
+                        const auto* my_vp = find_viewport_for_slot(vps, c.guest_slot);
+                        if (my_vp) {
+                            target_r.left = my_vp->global_rect.left;
+                            target_r.top = my_vp->global_rect.top;
+                            target_r.right = my_vp->global_rect.right;
+                            target_r.bottom = my_vp->global_rect.bottom;
+                        }
                     }
-                }
 
-                if (target_r.right > target_r.left) {
-                    RECT cur{};
-                    GetWindowRect(my_wnd, &cur);
-                    if (!c.windows_tiled || (c.tick_count % 15 == 0)) {
+                    if (target_r.right > target_r.left) {
+                        const int target_w = target_r.right - target_r.left;
+                        const int target_h = target_r.bottom - target_r.top;
+                        if (ready && target_w > 0 && target_h > 0 &&
+                            (target_w != c.last_applied_guest_w || target_h != c.last_applied_guest_h)) {
+                            guest_apply_res = true;
+                            guest_res_w = target_w;
+                            guest_res_h = target_h;
+                        }
+                        RECT cur{};
+                        GetWindowRect(my_wnd, &cur);
                         const bool style_dirty = (GetWindowLongPtrW(my_wnd, GWL_STYLE) & WS_CAPTION) != 0 ||
                                                  (GetWindowLongPtrW(my_wnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0;
                         if (!c.windows_tiled || style_dirty ||
                             std::abs(cur.left - target_r.left) > 4 ||
                             std::abs(cur.top - target_r.top) > 4 ||
-                            std::abs((cur.right - cur.left) - (target_r.right - target_r.left)) > 4 ||
-                            std::abs((cur.bottom - cur.top) - (target_r.bottom - target_r.top)) > 4)
+                            std::abs((cur.right - cur.left) - target_w) > 4 ||
+                            std::abs((cur.bottom - cur.top) - target_h) > 4)
                         {
                             guest_retile_wnd = my_wnd;
                             guest_retile_dirty_style = style_dirty || !c.windows_tiled;
@@ -432,25 +563,23 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
             if (c.fps_reapply_ticks > 0) {
                 --c.fps_reapply_ticks;
                 const std::string& want_fps = c.target_framerate.empty() ? "60 FPS" : c.target_framerate;
-                const char* tf_key = (want_fps == "30 FPS") ? "target_30_present_tltr" : "target_60_present_tltr";
-                const char* sim_key = (want_fps == "30 FPS") ? "target_30_sim" : "target_60_sim";
-                (void)apply_tier_user_setting("Target Simulation", sim_key);
-                (void)apply_tier_user_setting("Target Framerate", tf_key);
-                if (want_fps == "30 FPS") {
-                    (void)change_named_setting("ThreeLaneTimeRegulator.DefaultRenderFrequency", "30.0", false);
-                } else {
-                    (void)change_named_setting("ThreeLaneTimeRegulator.DefaultRenderFrequency", "60.0", false);
+                const std::uint32_t fps_int = parse_clamped_target_fps_int(want_fps);
+                const char* sim_key = (fps_int < 45u) ? "target_30_sim" : "target_60_sim";
+                bool touched_tier = false;
+                if (c.fps_reapply_ticks == 2u) {
+                    if (read_tier_user_setting("Target Simulation") != sim_key) {
+                        touched_tier |= apply_tier_user_setting("Target Simulation", sim_key);
+                    }
+                    if (read_tier_user_setting("Target Framerate") != "target_uncapped_present_tltr") {
+                        touched_tier |= apply_tier_user_setting("Target Framerate", "target_uncapped_present_tltr");
+                    }
                 }
-            }
-            // Continuous frame rate clamp enforcement for Guest to prevent unconstrained render loops
-            if (ready && (c.tick_count % 30 == 0)) {
-                const std::string& want_fps = c.target_framerate.empty() ? "60 FPS" : c.target_framerate;
-                const char* expected_freq = (want_fps == "30 FPS") ? "30.0" : "60.0";
                 const auto cur_freq = named_setting_value("ThreeLaneTimeRegulator.DefaultRenderFrequency");
-                if (!cur_freq.has_value() || !cur_freq->starts_with(expected_freq)) {
-                    (void)change_named_setting("ThreeLaneTimeRegulator.DefaultRenderFrequency", expected_freq, false);
-                    const char* tf_key = (want_fps == "30 FPS") ? "target_30_present_tltr" : "target_60_present_tltr";
-                    (void)apply_tier_user_setting("Target Framerate", tf_key);
+                if (!cur_freq.has_value() || !float_setting_matches(*cur_freq, 300.0f)) {
+                    (void)change_named_setting("ThreeLaneTimeRegulator.DefaultRenderFrequency", "300.0", false);
+                }
+                if (touched_tier || c.fps_reapply_ticks == 0) {
+                    request_scaling_reapply();
                 }
             }
             if (c.pending_fps_update.exchange(false)) {
@@ -497,25 +626,37 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
             }
             if (c.fps_reapply_ticks > 0) {
                 --c.fps_reapply_ticks;
-                const std::string& want_fps = (!c.target_framerate.empty() && c.target_framerate == "30 FPS") ? "30 FPS" : "60 FPS";
-                const char* tf_key = (want_fps == "30 FPS") ? "target_30_present_tltr" : "target_60_present_tltr";
-                const char* sim_key = (want_fps == "30 FPS") ? "target_30_sim" : "target_60_sim";
-                (void)apply_tier_user_setting("Target Simulation", sim_key);
-                (void)apply_tier_user_setting("Target Framerate", tf_key);
-                if (want_fps == "30 FPS") {
-                    (void)change_named_setting("ThreeLaneTimeRegulator.DefaultRenderFrequency", "30.0", false);
-                } else {
-                    (void)change_named_setting("ThreeLaneTimeRegulator.DefaultRenderFrequency", "60.0", false);
+                const bool ss_active = is_splitscreen_active_ctx(c);
+                const std::string want_fps = ss_active
+                    ? (c.target_framerate.empty() ? std::string("60 FPS") : c.target_framerate)
+                    : (c.saved_sp_target_framerate.empty() ? std::string("60 FPS") : c.saved_sp_target_framerate);
+                const std::uint32_t fps_int = parse_clamped_target_fps_int(want_fps);
+                const char* sim_key = (fps_int < 45u) ? "target_30_sim" : "target_60_sim";
+                const char* tf_key = ss_active
+                    ? "target_uncapped_present_tltr"
+                    : ((fps_int < 45u) ? "target_30_present_tltr"
+                        : ((fps_int <= 60u) ? "target_60_present_tltr" : "target_uncapped_present_tltr"));
+                const char* expected_freq = ss_active
+                    ? "300.0"
+                    : ((fps_int < 45u) ? "30.0" : ((fps_int <= 60u) ? "60.0" : "300.0"));
+                const float expected_hz = ss_active
+                    ? 300.0f
+                    : ((fps_int < 45u) ? 30.0f : ((fps_int <= 60u) ? 60.0f : 300.0f));
+                bool touched_tier = false;
+                if (c.fps_reapply_ticks == 2u) {
+                    if (read_tier_user_setting("Target Simulation") != sim_key) {
+                        touched_tier |= apply_tier_user_setting("Target Simulation", sim_key);
+                    }
+                    if (read_tier_user_setting("Target Framerate") != tf_key) {
+                        touched_tier |= apply_tier_user_setting("Target Framerate", tf_key);
+                    }
                 }
-            }
-            if (ready && (c.tick_count % 60 == 0)) {
-                const std::string& want_fps = !c.target_framerate.empty() ? c.target_framerate : "60 FPS";
-                const char* expected_freq = (want_fps == "30 FPS") ? "30.0" : "60.0";
                 const auto cur_freq = named_setting_value("ThreeLaneTimeRegulator.DefaultRenderFrequency");
-                if (!cur_freq.has_value() || !cur_freq->starts_with(expected_freq)) {
+                if (!cur_freq.has_value() || !float_setting_matches(*cur_freq, expected_hz)) {
                     (void)change_named_setting("ThreeLaneTimeRegulator.DefaultRenderFrequency", expected_freq, false);
-                    const char* tf_key = (want_fps == "30 FPS") ? "target_30_present_tltr" : "target_60_present_tltr";
-                    (void)apply_tier_user_setting("Target Framerate", tf_key);
+                }
+                if (touched_tier || c.fps_reapply_ticks == 0) {
+                    request_scaling_reapply();
                 }
             }
             if (c.pending_fps_update.exchange(false)) {
@@ -542,21 +683,11 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
                 }
             }
             update_identify_windows(c);
-            // 0. Pump message queue for loading placeholder and backdrop windows if active on this thread
+            // 0. Pump message queue for loading placeholder windows if active on this thread
             for (std::size_t s = 0; s < 3; ++s) {
                 if (c.banner_windows[s] && IsWindow(c.banner_windows[s])) {
                     MSG msg;
                     while (PeekMessageW(&msg, c.banner_windows[s], 0, 0, PM_REMOVE)) {
-                        TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                }
-            }
-            for (std::size_t m = 0; m < 4; ++m) {
-                HWND b_hwnd = c.backdrop_windows[m];
-                if (b_hwnd && IsWindow(b_hwnd)) {
-                    MSG msg;
-                    while (PeekMessageW(&msg, b_hwnd, 0, 0, PM_REMOVE)) {
                         TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
@@ -603,7 +734,19 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
                 } catch (...) {}
             }
 
-            // 1. Check if any child process has terminated
+            // 1. Collect immediate guest dropout signals requested via IPC and check exited child processes
+            if (c.ipc_state) {
+                for (std::uint32_t slot = 1u; slot <= 3u; ++slot) {
+                    if (c.ipc_state->peer_dropout_requested[slot] != 0u) {
+                        c.ipc_state->peer_dropout_requested[slot] = 0u;
+                        const auto& g = c.guests[slot - 1u];
+                        if (g.process != nullptr || g.is_spawning.load(std::memory_order_relaxed)) {
+                            requested_dropout_slots.push_back(slot);
+                        }
+                    }
+                }
+            }
+
             bool any_child_terminated = false;
             for (std::size_t i = 0; i < 3; ++i) {
                 if (c.guests[i].process) {
@@ -632,6 +775,13 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
                     const auto mask = active_players_mask(c);
                     for (std::size_t s = 0; s < 4; ++s) {
                         c.ipc_state->active_slots[s] = mask[s];
+                        if (!mask[s]) {
+                            c.ipc_state->peer_present_fps_x100[s] = 0;
+                            c.ipc_state->peer_work_ms_x100[s] = 0;
+                            c.ipc_state->peer_in_world[s] = 0;
+                            c.ipc_state->peer_heartbeat_ms[s] = 0;
+                            c.ipc_state->peer_dropout_requested[s] = 0;
+                        }
                     }
                     ++c.ipc_state->sequence;
                 }
@@ -664,7 +814,7 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
                 }
             }
 
-            if (!do_restore_host && c.windows_tiled && (active_guest_count(c) > 0 || is_any_guest_spawning(c)) && (c.tick_count % 15 == 0)) {
+            if (!do_restore_host && c.windows_tiled && (active_guest_count(c) > 0 || is_any_guest_spawning(c)) && (c.tick_count % 60 == 0)) {
                 do_check_z_order = true;
 
                 // Verify child and host window rects and styles periodically to snap back if Frostbite resize occurred
@@ -676,7 +826,7 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
                     }
                     const std::uint32_t p_mons[4]{c.p1_monitor, c.p2_monitor, c.p3_monitor, c.p4_monitor};
                     const auto vps = compute_assigned_viewports_win32(
-                        monitors, active_slots, p_mons, c.layout, c.preserve_aspect_ratio, c.monitor_layouts.data());
+                        monitors, active_slots, p_mons, c.layout, false, c.monitor_layouts.data());
 
                     const auto* vp0 = find_viewport_for_slot(vps, 0);
                     if (vp0 && c.host_window && IsWindow(c.host_window)) {
@@ -724,11 +874,13 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
 
             // 2. Multi-Guest Two-Step "Press START to Join" trigger (Slice 1.7, Slice 6.1)
             const bool any_active_disconnected = !c.controller_mgr.all_active_players_connected(active_players_mask(c));
+            const std::size_t cur_active_guests = active_guest_count(c);
             if (any_active_disconnected) {
                 c.join_prompt.reset();
-            } else if (c.enabled && ready && (active_guest_count(c) < 3) && !is_any_guest_spawning(c)) {
+            } else if (should_poll_start_to_join(c.enabled, ready, cur_active_guests, any_active_disconnected)) {
                 const auto xinput_fn = get_xinput_fn();
-                if (xinput_fn) {
+                const std::uint32_t avail_slot = find_first_available_guest_slot(c);
+                if (xinput_fn && avail_slot != 0) {
                     const auto now_ms = current_time_ms();
 
                     const auto timeout_evt = c.join_prompt.check_timeout(now_ms);
@@ -739,7 +891,6 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
 
                     const bool online_blocked = is_online_session_blocking_splitscreen();
                     const bool singleplayer_ok = !online_blocked && is_singleplayer_freeskate();
-                    const std::uint32_t avail_slot = find_first_available_guest_slot(c);
 
                     for (std::uint32_t pad = 0; pad < 4; ++pad) {
                         if (is_pad_assigned_to_active_player(c, pad)) continue; // Skip pads already assigned
@@ -791,6 +942,7 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
                                     pad, target_slot + 1, target_slot);
                                 spawn_target_slot = target_slot;
                                 spawn_target_pad = pad;
+                                c.join_prompt.complete_spawn_dispatch();
                                 break;
                             }
                             case JoinPromptEvent::cancelled: {
@@ -817,13 +969,46 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
                         }
                     }
                 }
-            } else if (active_guest_count(c) >= 3 || is_any_guest_spawning(c)) {
+            } else if (cur_active_guests >= 3) {
                 c.join_prompt.reset();
             }
         }
 
         update_audio_routing(c);
+
+        scaling_is_guest = c.is_guest;
+        scaling_active_players = static_cast<std::uint32_t>(total_active_players(c));
+
+        if (is_splitscreen_active_ctx(c) && c.ipc_state) {
+            eq_ipc = c.ipc_state;
+            eq_slot = c.is_guest ? c.guest_slot : 0u;
+            eq_active_slots = active_players_mask(c);
+            eq_target_fps = c.target_framerate;
+        }
+
+        if (c.verbose_logging) {
+            perf_snap.is_guest = c.is_guest;
+            perf_snap.guest_slot = c.guest_slot;
+            perf_snap.active_players = scaling_active_players;
+            perf_snap.base = c.base;
+            perf_snap.hwnd = c.is_guest
+                ? find_current_process_window()
+                : (c.host_window ? c.host_window : find_current_process_window());
+            perf_snap.graphics_preset = c.graphics_preset;
+            perf_snap.target_framerate = c.target_framerate;
+            perf_snap.optimize_graphics = c.optimize_graphics;
+            do_perf_tick = true;
+        }
     } // End of c.mutex lock
+
+    for (const std::uint32_t slot : requested_dropout_slots) {
+        logging::log(logging::Level::info, logging::Channel::runtime,
+            "[Splitscreen] Guest slot {} signaled native dropout via IPC; despawning immediately.", slot);
+        despawn_guest(slot);
+        auto& c = ctx();
+        if (c.pending_restore_host.exchange(false)) do_restore_host = true;
+        if (c.pending_tile_windows.exchange(false)) do_tile_windows = true;
+    }
 
     if (guest_retile_wnd) {
         if (guest_retile_dirty_style) {
@@ -835,6 +1020,18 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
             guest_target_r.right - guest_target_r.left,
             guest_target_r.bottom - guest_target_r.top,
             (guest_retile_dirty_style ? SWP_FRAMECHANGED : 0) | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+
+    if (guest_apply_res) {
+        if (lua_startup::apply_runtime_display_resolution(
+                static_cast<unsigned>(guest_res_w), static_cast<unsigned>(guest_res_h))) {
+            auto& c = ctx();
+            std::lock_guard lock(c.mutex);
+            c.last_applied_guest_w = guest_res_w;
+            c.last_applied_guest_h = guest_res_h;
+            c.windows_tiled = false;
+        }
+        request_scaling_reapply();
     }
 
     if (do_restore_host) {
@@ -864,11 +1061,11 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
         set_splitscreen_profile_active(false);
         (void)change_named_setting("PerfOverlay.DrawFps", "0", false);
         restore_cpu();
-        destroy_backdrop_window(c);
         destroy_loading_banner(c);
         restore_host_window(c);
         restore_graphics_overrides(c);
         reset_audio_routing();
+        perf_emit_summary("session_stop", false);
     }
     if (do_tile_windows) {
         auto& c = ctx();
@@ -893,7 +1090,7 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
                 item.rect.left, item.rect.top,
                 item.rect.right - item.rect.left,
                 item.rect.bottom - item.rect.top,
-                (item.dirty_style ? SWP_FRAMECHANGED : 0) | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                (item.dirty_style ? SWP_FRAMECHANGED : 0) | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
         }
     }
     if (do_check_z_order) {
@@ -902,29 +1099,38 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
     }
     if (spawn_target_slot != 0) {
         spawn_guest(spawn_target_slot, spawn_target_pad);
-    } else if (should_spawn_p2) {
-        spawn_p2();
     }
 
     consume_pending_tier_rebuild();
 
     log_tick_rate();
+
+    if (eq_ipc) {
+        pacer_update_equalization_ipc(eq_ipc, eq_slot, eq_active_slots, ready, eq_target_fps);
+    }
+
+    if (do_check_stuck_loading_screen && loading_screen::dismiss_if_visible(base, client)) {
+        logging::write(logging::Level::info, logging::Channel::runtime,
+            "[Splitscreen] Dismissed stuck loading screen after skater spawn.");
+    }
+
+    scaling_tick(scaling_is_guest, scaling_active_players, ready && skater_live);
+
+    if (verbose_changed) {
+        perf_on_verbose_toggled(new_verbose_val);
+    }
+    if (do_perf_tick) {
+        perf_tick(perf_snap);
+    } else if (!g_verbose_logging.load(std::memory_order_relaxed)) {
+        perf_on_verbose_toggled(false);
+    }
 }
 
 namespace {
-std::string s_guest_stance = "Regular";
-bool s_guest_invert_y = false;
 bool s_guest_rumble = true;
-bool s_guest_show_badge = true;
 }
 
-std::string get_guest_stance() noexcept { return s_guest_stance; }
-void set_guest_stance(std::string_view stance) noexcept { s_guest_stance = std::string(stance); }
-bool is_guest_invert_y() noexcept { return s_guest_invert_y; }
-void set_guest_invert_y(bool invert) noexcept { s_guest_invert_y = invert; }
 bool is_guest_rumble() noexcept { return s_guest_rumble; }
 void set_guest_rumble(bool rumble) noexcept { s_guest_rumble = rumble; }
-bool is_guest_show_badge() noexcept { return s_guest_show_badge; }
-void set_guest_show_badge(bool show) noexcept { s_guest_show_badge = show; }
 
 } // namespace dingosdk::splitscreen
