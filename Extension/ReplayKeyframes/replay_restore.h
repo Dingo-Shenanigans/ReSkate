@@ -5,6 +5,8 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 // Putting a copy of the replay editor's camera keyframes back (replay_editor.h put_keys), apart from the game: which of the
@@ -84,4 +86,17 @@ inline constexpr double same_key_time = 1.0 / 40.0;
 // editor makes its sessions anew each time it opens).
 RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, std::vector<double>>& present, std::uint64_t editor,
                       RestoreHistory& history, const RestoreGame& game);
+
+// The replay a copy of the keys was taken from (replay_editor copy_keys): its footage on the replay's clock, and its
+// chunks' clock ranges. A key's value holds the replay's own targets, so a copy goes back only into the replay it came
+// from: another replay open when it is put back (the editor opened on other footage, or the same footage grown by more
+// skating) has other footage or other chunks, and the copy is refused with `another_replay` (the review, 2026-12-08).
+struct ReplayIdentity {
+    double from{}, to{};
+    std::vector<std::pair<double, double>> chunks; // each chunk's clock from and to, in the replay's order
+};
+// Whether `now` is the replay `copied` was taken from: the same footage and the same chunks, each time within half a frame
+// (the replay's clock is in whole frames of 1/60 s). A copy taken of no footage (from and to both 0) fits no replay.
+bool same_replay(const ReplayIdentity& copied, const ReplayIdentity& now) noexcept;
+inline constexpr std::string_view another_replay = "this copy is of another replay";
 } // namespace dingosdk::replay_keyframes

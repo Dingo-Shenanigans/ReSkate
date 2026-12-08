@@ -12,6 +12,7 @@
 #include "Extension/Plugins/plugin_session_feed.h"
 #include "Extension/Plugins/plugin_wire.h"
 #include "Extension/Throwdowns/challenge_registry.h"
+#include "Extension/ReplayKeyframes/replay_restore.h" // (the words a copy of another replay is refused with)
 #include "Extension/Throwdowns/custom_modes.h"
 #include "Extension/Throwdowns/throwdown_kit.h"
 #include "Engine/Vfs/mod_list.h"
@@ -1667,6 +1668,7 @@ struct FakeGame final : Game {
             unfinished = true;
             return "1 of its 2 key(s) could not be written (1 went back; calling put_keys again with this copy finishes it)";
         }
+        if (copy == 11) return std::string(dingosdk::replay_keyframes::another_replay); // a copy of another replay (replay_editor refuses it so)
         if (copy != 7) return "no such copy of this plugin's";
         put = 2;
         return {};
@@ -7980,6 +7982,8 @@ void plugins_read_the_replay_editor() {
         assert(select("#", reskate.replay.put_keys(8)) == 2, "a refusal is nil and why")
         local part, said, unfinished = reskate.replay.put_keys(9)
         assert(part == nil and string.find(said, "calling put_keys again", 1, true) and unfinished == true, "a copy that went back in part")
+        local other, other_why = reskate.replay.put_keys(11)
+        assert(other == nil and other_why == "this copy is of another replay", "a copy of another replay is refused with why: " .. tostring(other_why))
         assert(not pcall(reskate.replay.put_keys, 0), "a copy's number is 1 on")
         assert(not pcall(reskate.replay.put_keys, 1.5), "and whole")
         local skater = reskate.replay.skater()
@@ -8000,6 +8004,7 @@ void plugins_read_the_replay_editor() {
     check(environment.logged("[reader] put false") && game.called("replay copy reader") && !game.called("replay put reader"),
           "Putting keys back needs replay.write: replay alone reads and copies\n" + environment.all());
     check(game.called("replay put cam 9"), "The call with a copy that went back in part reached the game");
+    check(game.called("replay put cam 11"), "and the one with a copy of another replay, which the game refused with why");
     // Outside the editor: nil and empty.
     game.replay_now.reset();
     host.apply({package("later", {{manifest_file, manifest(R"("replay")")}, {"plugin/main.lua", R"(

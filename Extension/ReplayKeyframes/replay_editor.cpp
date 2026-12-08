@@ -108,6 +108,7 @@ struct Reader {
             std::array<std::uint8_t, kf::value_bytes> value{};
         };
         std::vector<Kept> keys;
+        replay_keyframes::ReplayIdentity replay; // the replay it was taken from: it goes back into no other
         // The sessions a put_keys of it began and did not finish, what it left of each key there, and the editor session
         // that was in (replay_restore.h).
         replay_keyframes::RestoreHistory history;
@@ -219,6 +220,19 @@ std::vector<Chunk> read_chunks(Address replay) {
 Address editor_replay(Address base) {
     const auto client = peek_pointer(base + activity::client);
     return client ? peek_pointer(client + activity::manager) : 0;
+}
+// The replay the editor has now, as a copy of the keys remembers it (replay_restore.h ReplayIdentity): its footage on
+// the clock and its chunks. None when either cannot be read: a copy is taken of no replay it cannot tell apart.
+std::optional<replay_keyframes::ReplayIdentity> replay_identity(Address base) {
+    const auto replay = editor_replay(base);
+    replay_keyframes::ReplayIdentity id;
+    if (!replay || !memory::peek(replay + activity::replay_from, id.from) || !memory::peek(replay + activity::replay_to, id.to) ||
+        !std::isfinite(id.from) || !std::isfinite(id.to) || !(id.to > id.from))
+        return std::nullopt;
+    const auto chunks = read_chunks(replay);
+    if (chunks.empty()) return std::nullopt;
+    for (const auto& c : chunks) id.chunks.emplace_back(c.clock_from, c.clock_to);
+    return id;
 }
 
 // ---- The camera's keyframes ----------------------------------------------------------------------------------------------
@@ -450,7 +464,10 @@ std::uint64_t copy_keys(Address base, std::string_view owner) noexcept {
         if (!open_now(base)) return 0;
         const auto manager = keyframe_manager(base);
         if (!manager) return 0;
+        const auto identity = replay_identity(base);
+        if (!identity) return 0;
         Reader::Copy copy;
+        copy.replay = *identity;
         const bool ok = walk_keys(manager, [&](std::int32_t session, Address at) {
             Reader::Copy::Kept kept;
             kept.session = session;
@@ -490,6 +507,7 @@ PutResult put_keys(Address base, std::string_view owner, std::uint64_t id) noexc
         const auto manager = keyframe_manager(base);
         if (!manager) return {0, "this game build's keyframes are not the ones known"};
         std::vector<Reader::Copy::Kept> kept;
+        replay_keyframes::ReplayIdentity copied;
         {
             auto& r = reader();
             std::lock_guard lock(r.mutex);
@@ -499,10 +517,14 @@ PutResult put_keys(Address base, std::string_view owner, std::uint64_t id) noexc
                 for (const auto& copy : found->second)
                     if (copy.id == id) {
                         kept = copy.keys;
+                        copied = copy.replay;
                         history = copy.history;
                     }
         }
         if (kept.empty()) return {0, "no such copy of this plugin's"};
+        // Only into the replay it was taken from (replay_restore.h ReplayIdentity).
+        const auto now_replay = replay_identity(base);
+        if (!now_replay || !replay_keyframes::same_replay(copied, *now_replay)) return {0, std::string(replay_keyframes::another_replay)};
         // The times of the keys each session has now (a session with none is not among them).
         std::map<int, std::vector<double>> present;
         if (!walk_keys(manager, [&](std::int32_t session, Address at) {
