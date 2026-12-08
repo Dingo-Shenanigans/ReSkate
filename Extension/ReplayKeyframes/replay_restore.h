@@ -89,14 +89,18 @@ RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, s
 
 // The replay a copy of the keys was taken from (replay_editor copy_keys): its footage on the replay's clock, and its
 // chunks' clock ranges. A key's value holds the replay's own targets, so a copy goes back only into the replay it came
-// from: another replay open when it is put back (the editor opened on other footage, or the same footage grown by more
-// skating) has other footage or other chunks, and the copy is refused with `another_replay` (the review, 2026-12-08).
+// from: another replay open when it is put back (the editor opened on other footage) has another start or other chunks,
+// and the copy is refused with `another_replay` (the review, 2026-12-08). The game goes on recording while the editor is
+// closed, so on the next visit the same replay has more footage (its last chunk longer, or chunks after it: seen in the
+// game, 142 s to 234 s between two visits); that is still the replay the copy came from, its keys on footage it still has.
 struct ReplayIdentity {
     double from{}, to{};
     std::vector<std::pair<double, double>> chunks; // each chunk's clock from and to, in the replay's order
 };
-// Whether `now` is the replay `copied` was taken from: the same footage and the same chunks, each time within half a frame
-// (the replay's clock is in whole frames of 1/60 s). A copy taken of no footage (from and to both 0) fits no replay.
+// Whether `now` is the replay `copied` was taken from, with or without more footage recorded since: the same start, and
+// the copy's chunks are the first of now's, each with the same start and end, except the copy's last, which now's may go
+// on past; each time within half a frame (the replay's clock is in whole frames of 1/60 s). Footage cut short, another
+// start or other chunks is another replay. A copy taken of no footage (from and to both 0) fits no replay.
 bool same_replay(const ReplayIdentity& copied, const ReplayIdentity& now) noexcept;
 inline constexpr std::string_view another_replay = "this copy is of another replay";
 } // namespace dingosdk::replay_keyframes
