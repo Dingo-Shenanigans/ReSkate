@@ -6792,6 +6792,82 @@ void windows_reads_a_fonts_metrics_and_glyphs() {
     check(again && again != m && again->advance[of('i')] == again->advance[of('W')] && font::known_metrics(file) == again,
           "A font file written again is read again");
 }
+
+// A font file's bytes, for the fonts held in memory below.
+std::shared_ptr<const std::string> font_bytes(const std::filesystem::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    return std::make_shared<const std::string>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+// A font held in memory (plugin_font.h's memory fonts, as the game's faces are): measured and drawn from its
+// key as a file is from its path, and read again when it is held again. Where there are font files to copy.
+void windows_reads_a_font_held_in_memory() {
+    namespace font = dingosdk::plugins::font;
+    const std::filesystem::path arial = "C:/Windows/Fonts/arial.ttf", mono = "C:/Windows/Fonts/consola.ttf";
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(arial, error) || !std::filesystem::is_regular_file(mono, error)) return;
+    const std::string key = "reskate-memory:held_face";
+    const std::filesystem::path file(key);
+    check(font::memory_key(file) && !font::memory_key(scratch / "held_face.ttf"), "A key of the scheme is a memory key, a path is not");
+    check(!font::memory_font(key) && !font::memory_font_generation(key) && !font::metrics(file), "Nothing is held under a key not given yet");
+    font::hold_memory_font("held_face", font_bytes(arial));
+    check(!font::memory_font("held_face"), "and nothing under a key not of the scheme");
+    const auto bytes = font_bytes(arial);
+    font::hold_memory_font(key, bytes);
+    const auto first = font::memory_font_generation(key);
+    check(first && font::memory_font(key) == bytes, "A font's bytes are held under its key, as they were given");
+    const auto m = font::metrics(file);
+    const auto of = [](char c) { return static_cast<std::size_t>(c - 32); };
+    check(m && m->own && m->size == 1 && m->ascent > 0.6f && m->ascent < 1 && !m->lacks[of('H')] && m->advance[of('i')] < m->advance[of('W')],
+          "A font held in memory has its metrics");
+    check(font::known_metrics(file) == m && font::metrics(file) == m, "read once");
+    std::vector<font::Coverage> glyphs;
+    const std::uint32_t capital[] = {'H'};
+    check(font::rasterise(file, 100, capital, 1022, glyphs) && glyphs.size() == 1 && glyphs[0].kind == font::Coverage::Kind::drawn && glyphs[0].height > 50,
+          "and its glyphs are drawn");
+    font::hold_memory_font(key, font_bytes(mono));
+    check(font::memory_font_generation(key) > first, "Held again, it is another holding");
+    const auto again = font::metrics(file);
+    check(again && again != m && again->advance[of('i')] == again->advance[of('W')] && font::known_metrics(file) == again, "and read again as the font it is now");
+}
+
+// A memory key never reaches the filesystem. Windows reads "reskate-memory:x" as the stream x of a file
+// "reskate-memory" in the current folder, so a key can name a real file: here it names a font file, which must
+// not be read, and the font held under the key (another one) is what is measured.
+void a_memory_key_is_never_read_from_disk() {
+    namespace font = dingosdk::plugins::font;
+    const std::filesystem::path arial = "C:/Windows/Fonts/arial.ttf", mono = "C:/Windows/Fonts/consola.ttf";
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(arial, error) || !std::filesystem::is_regular_file(mono, error)) return;
+    const auto folder = scratch / "memory-keys";
+    std::filesystem::create_directories(folder);
+    const auto was = std::filesystem::current_path();
+    std::filesystem::current_path(folder);
+    struct Back {
+        std::filesystem::path folder;
+        ~Back() {
+            std::error_code ignored;
+            std::filesystem::current_path(folder, ignored);
+        }
+    } back{was};
+    const std::string key = "reskate-memory:on_disk";
+    const std::filesystem::path file(key);
+    {
+        const auto bytes = font_bytes(arial);
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out.write(bytes->data(), static_cast<std::streamsize>(bytes->size()));
+    }
+    check(std::filesystem::is_regular_file(file, error) && std::filesystem::file_size(file, error) == std::filesystem::file_size(arial),
+          "The key names a real font file here");
+    check(!font::metrics(file) && !font::known_metrics(file), "Nothing held under it: no metrics, though a font file of that name is there");
+    std::vector<font::Coverage> glyphs;
+    const std::uint32_t capital[] = {'H'};
+    check(!font::rasterise(file, 100, capital, 1022, glyphs) && glyphs.empty(), "and no glyphs");
+    font::hold_memory_font(key, font_bytes(mono));
+    const auto m = font::metrics(file);
+    const auto of = [](char c) { return static_cast<std::size_t>(c - 32); };
+    check(m && m->advance[of('i')] == m->advance[of('W')], "Held, it is the font held that is measured (monospaced), not the file (Arial)");
+}
 #endif
 
 // Web requests with what a plugin that talks to a service needs: its own headers, the other methods,
@@ -11103,6 +11179,8 @@ int main() {
 #ifdef _WIN32
         run(the_picture_renderer_draws_what_it_is_told);
         run(windows_reads_a_fonts_metrics_and_glyphs);
+        run(windows_reads_a_font_held_in_memory);
+        run(a_memory_key_is_never_read_from_disk);
 #endif
         run(plugins_make_richer_web_requests);
         run(plugins_draw_the_games_map);

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 
@@ -45,6 +46,18 @@ private:
     std::atomic<ULONG> references_{1};
 };
 
+// What a font is read again by when it changes: a file's time and size, or the generation and size of
+// a font held in memory (plugin_font.h's memory_scheme).
+struct Stamp {
+    std::filesystem::file_time_type written{};
+    std::uintmax_t size{};
+    std::uint64_t generation{};
+    bool operator==(const Stamp&) const = default;
+};
+// A file's stamp, or a memory key's (never looked for on disk); false when there is no file, or nothing
+// held under the key.
+bool stamp_of(const std::filesystem::path& file, Stamp& stamp);
+
 // A font file as DirectWrite has it: its one family, and the face in it to ask for.
 struct Font {
     std::uint64_t id{};
@@ -57,15 +70,14 @@ struct Font {
     // DirectWrite could not make it: the family still lays text out).
     ComPtr<IDWriteFontFace> face;
     DWRITE_FONT_METRICS metrics{};
-    std::filesystem::file_time_type written{};
-    std::uintmax_t size{};
+    Stamp stamp;
     std::chrono::steady_clock::time_point looked{};
     std::uint64_t used{};
 };
 
 // DirectWrite as one user has it, made at the first use and kept: its factory, our loaders, and the
-// fonts read so far by their file (which names the plugin, being in its package), read again when the
-// file's time or size changes. A file is looked at again at most twice a second, so asking for a font
+// fonts read so far by their file (which names the plugin, being in its package) or memory key, read
+// again when its stamp changes. A file is looked at again at most twice a second, so asking for a font
 // is a lookup. One call at a time, under `mutex`, which the caller takes: DirectWrite does not promise
 // more for fonts given from memory. Users that must not wait for each other have a library each.
 class Library {
@@ -100,6 +112,7 @@ private:
     std::size_t most_fonts_;
 };
 
-// A file's bytes, or nothing for one that is not there, empty, or larger than `most`.
+// A file's bytes, or nothing for one that is not there, empty, or larger than `most`. A memory key's are
+// not read here: plugin_font.h's memory_font.
 std::string read_file(const std::filesystem::path& file, std::size_t most);
 }

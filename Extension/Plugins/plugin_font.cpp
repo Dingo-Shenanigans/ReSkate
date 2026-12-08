@@ -11,9 +11,69 @@
 // (reskate.picture's texts and the overlay's share them), a font's metrics for the texts plugins
 // measure, and its glyphs as grey coverage for the overlay's glyph pages.
 namespace dingosdk::plugins::font {
+namespace {
+// The fonts held in memory by their key, each with its generation: the store's own count, so a font held
+// again (or another under the key) is never taken for the one before.
+struct Held {
+    std::shared_ptr<const std::string> bytes;
+    std::uint64_t generation{};
+};
+struct MemoryFonts {
+    std::mutex mutex;
+    std::map<std::string, Held, std::less<>> held;
+    std::uint64_t generations{};
+};
+MemoryFonts& memory() {
+    static auto* value = new MemoryFonts; // (kept for the process: a font's bytes may be asked for while it ends)
+    return *value;
+}
+Held held_font(std::string_view key) {
+    auto& m = memory();
+    std::lock_guard lock(m.mutex);
+    const auto found = m.held.find(key);
+    return found == m.held.end() ? Held{} : found->second;
+}
+std::string key_of(const std::filesystem::path& file) {
+    const auto utf8 = file.u8string();
+    return std::string(utf8.begin(), utf8.end());
+}
+}
+
+bool memory_key(const std::filesystem::path& file) noexcept {
+    const auto& name = file.native();
+    if (name.size() < memory_scheme.size()) return false;
+    for (std::size_t i = 0; i < memory_scheme.size(); ++i)
+        if (name[i] != static_cast<std::filesystem::path::value_type>(memory_scheme[i])) return false;
+    return true;
+}
+void hold_memory_font(std::string_view key, std::shared_ptr<const std::string> bytes) {
+    if (!key.starts_with(memory_scheme) || !bytes) return;
+    auto& m = memory();
+    std::lock_guard lock(m.mutex);
+    m.held.insert_or_assign(std::string(key), Held{std::move(bytes), ++m.generations});
+}
+std::shared_ptr<const std::string> memory_font(std::string_view key) { return held_font(key).bytes; }
+std::uint64_t memory_font_generation(std::string_view key) { return held_font(key).generation; }
+
+bool stamp_of(const std::filesystem::path& file, Stamp& stamp) {
+    stamp = {};
+    if (memory_key(file)) {
+        const auto held = held_font(key_of(file));
+        if (!held.bytes) return false;
+        stamp.generation = held.generation;
+        stamp.size = held.bytes->size();
+        return true;
+    }
+    std::error_code error;
+    stamp.written = std::filesystem::last_write_time(file, error);
+    if (!error) stamp.size = std::filesystem::file_size(file, error);
+    if (error) stamp = {};
+    return !error;
+}
+
 std::string read_file(const std::filesystem::path& file, std::size_t most) {
     std::error_code error;
-    if (file.empty() || !std::filesystem::is_regular_file(file, error)) return {};
+    if (file.empty() || memory_key(file) || !std::filesystem::is_regular_file(file, error)) return {};
     const auto size = std::filesystem::file_size(file, error);
     if (error || !size || size > most) return {};
     std::ifstream in(file, std::ios::binary);
@@ -144,9 +204,10 @@ void Library::read(Font& font, const std::filesystem::path& file) {
     font.metrics = {};
     font.family.clear();
     font.id = next_id_++;
-    auto bytes = read_file(file, maximum_font_bytes);
-    if (bytes.empty()) return;
-    static_cast<FontLoader*>(loader_.Get())->hold(font.id, std::make_shared<const std::string>(std::move(bytes)));
+    // A memory key's bytes are the store's, shared as they are; a file's are read from it.
+    FontBytes bytes = memory_key(file) ? memory_font(key_of(file)) : std::make_shared<const std::string>(read_file(file, maximum_font_bytes));
+    if (!bytes || bytes->empty() || bytes->size() > maximum_font_bytes) return;
+    static_cast<FontLoader*>(loader_.Get())->hold(font.id, std::move(bytes));
     ComPtr<IDWriteFontCollection> collection;
     ComPtr<IDWriteFontFamily> family;
     ComPtr<IDWriteLocalizedStrings> names;
@@ -190,12 +251,10 @@ Font* Library::font_of(const std::filesystem::path& file, bool look) {
         return found->second.collection ? &found->second : nullptr;
     }
     auto& font = found->second;
-    std::error_code error;
-    const auto written = std::filesystem::last_write_time(file, error);
-    const auto size = error ? 0 : std::filesystem::file_size(file, error);
-    if (!font.id || error || written != font.written || size != font.size) {
-        font.written = error ? std::filesystem::file_time_type{} : written;
-        font.size = error ? 0 : size;
+    Stamp stamp;
+    const bool there = stamp_of(file, stamp);
+    if (!font.id || !there || stamp != font.stamp) {
+        font.stamp = stamp;
         read(font, file);
     }
     font.looked = now;
@@ -302,11 +361,10 @@ std::shared_ptr<const Metrics> read_metrics(const Font& font) {
     return m;
 }
 
-// The metrics read so far by their file, each with the file's time and size when it was read. A file
+// The metrics read so far by their file or memory key, each with its stamp when it was read. A file
 // that is not a font is kept too, with none, so it is read once and not at every question.
 struct Known {
-    std::filesystem::file_time_type written{};
-    std::uintmax_t size{};
+    Stamp stamp;
     std::shared_ptr<const Metrics> metrics;
     std::uint64_t used{};
 };
@@ -324,14 +382,13 @@ Cache& cache() {
 
 std::shared_ptr<const plugin_ui::detail::FontMetrics> metrics(const std::filesystem::path& file) {
     try {
-        std::error_code error;
-        const auto written = std::filesystem::last_write_time(file, error);
-        const auto size = error ? 0 : std::filesystem::file_size(file, error);
-        if (error) return nullptr;
+        // (A memory key's stamp is its generation and size: it is never looked for on disk.)
+        Stamp stamp;
+        if (!stamp_of(file, stamp)) return nullptr;
         auto& c = cache();
         {
             std::lock_guard lock(c.mutex);
-            if (const auto found = c.known.find(file.native()); found != c.known.end() && found->second.written == written && found->second.size == size) {
+            if (const auto found = c.known.find(file.native()); found != c.known.end() && found->second.stamp == stamp) {
                 found->second.used = ++c.uses;
                 return found->second.metrics;
             }
@@ -350,7 +407,7 @@ std::shared_ptr<const plugin_ui::detail::FontMetrics> metrics(const std::filesys
                 if (it->second.used < oldest->second.used) oldest = it;
             c.known.erase(oldest);
         }
-        c.known[file.native()] = Known{written, size, read, ++c.uses};
+        c.known[file.native()] = Known{stamp, read, ++c.uses};
         return read;
     } catch (const std::exception&) {
         return nullptr;
