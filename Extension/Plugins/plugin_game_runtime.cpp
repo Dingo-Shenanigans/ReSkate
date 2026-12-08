@@ -43,6 +43,7 @@
 #include "Extension/Multiplayer/Hud/custom_nametags.h"
 #include "Extension/Skater/xray.h"
 #include "Extension/UI/hud_corner.h"
+#include "Extension/Rendering/picture_shape.h"
 #include "Extension/UI/score_line_hud.h"
 #include "Extension/Progression/challenge_attempts.h"
 #include "Extension/Throwdowns/custom_modes.h"
@@ -2555,6 +2556,12 @@ public:
         camera_releasing_ = true;
         camera_status_.clear();
     }
+    std::string screen_shape(std::string_view plugin, std::optional<float> aspect) override { return picture_shape::set(plugin, aspect); }
+    std::optional<GraphicsMemory> graphics_memory() override {
+        const auto m = picture_shape::memory();
+        if (!m) return std::nullopt;
+        return GraphicsMemory{m->budget, m->usage, m->commit_free};
+    }
     std::string camera_status(std::string_view plugin) override {
         if (follower_ == plugin) return multiplayer::party_spectating() ? std::string{} : "Spectate is starting";
         if (camera_holder_ != plugin) return "it does not hold the camera";
@@ -2566,6 +2573,7 @@ public:
         const bool replay = base && multiplayer::replay_editor_open(base);
         const bool in_menu = base && multiplayer::sample_game_ui_state(base).in_menu;
         world_shader::allow(base && ((ready && !in_menu) || replay), in_menu && !replay);
+        picture_shape::tick();
         if (multiplayer::party_spectating()) {
             // Spectate has the lease now, and gives the game's camera back itself.
             camera_shown_ = camera_releasing_ = false;
@@ -2710,6 +2718,7 @@ public:
         }
         screen_shader::clear(plugin);
         world_shader::clear(plugin);
+        picture_shape::clear(plugin);
         if (viewmodeler_ == plugin) {
             stop_rumble();
             input_scene_until_ = 0;

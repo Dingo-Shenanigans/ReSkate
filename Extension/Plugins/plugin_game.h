@@ -931,6 +931,14 @@ public:
     virtual void release_camera(std::string_view /*plugin*/) {}
     // "" while the plugin's view is the one shown, otherwise why not.
     virtual std::string camera_status(std::string_view /*plugin*/) { return unavailable; }
+    // ---- the picture's shape (reskate.screen.shape; Extension/Rendering/picture_shape.h) ----------------------------------
+    // Width over height, or none (the screen's own back). One plugin's at a time.
+    virtual std::string screen_shape(std::string_view /*plugin*/, std::optional<float> /*aspect*/) { return unavailable; }
+    // The graphics card's memory Windows gives the game now and what it uses, and what the PC can still commit: bytes.
+    struct GraphicsMemory {
+        std::uint64_t budget{}, used{}, commit_free{};
+    };
+    virtual std::optional<GraphicsMemory> graphics_memory() { return std::nullopt; }
     // The plugin's camera as a step of the game's camera height button cycle (Engine/Game/Skater/
     // first_person_cycle.h): out of it, in it and off (ready to start), or in it and on. Held 300 ms,
     // so said every tick; one plugin at a time. The steps the button asks for come back from

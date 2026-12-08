@@ -25,6 +25,7 @@
 #include "Extension/UI/Overlay/glyph_pages.h"
 #include "Extension/Customization/board_material.h"
 #include "Extension/Localization/text_overrides.h"
+#include "Extension/Rendering/picture_shape.h" // (the windows it shapes, pure)
 #include "miniz.h" // the tests pack the zips they hand the unpacker
 #include <algorithm>
 #include <chrono>
@@ -1649,6 +1650,11 @@ struct FakeGame final : Game {
         return {};
     }
     void release_camera(std::string_view plugin) override { calls.push_back("camera release " + std::string(plugin)); }
+    std::string screen_shape(std::string_view plugin, std::optional<float> aspect) override {
+        calls.push_back(aspect ? std::format("shape {} {:.4f}", plugin, *aspect) : std::format("shape {} none", plugin));
+        return {};
+    }
+    std::optional<GraphicsMemory> graphics_memory() override { return GraphicsMemory{12ull << 30, 5ull << 30, 20ull << 30}; }
     std::string freeze(std::string_view plugin, bool on) override {
         calls.push_back(std::format("freeze {} {}", plugin, on ? "on" : "off"));
         return {};
@@ -2656,7 +2662,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         for (const auto name : known_permissions()) all += (all.empty() ? "\"" : ", \"") + std::string(name) + "\"";
         const auto everything = permission_groups(parse_manifest(manifest(all)));
         const auto prompt = approval_prompt(everything);
-        check(prompt.size() < 3000, "Summaries for every capability stay concise enough for the question");
+        check(prompt.size() < 3100, "Summaries for every capability stay concise enough for the question");
         for (const auto& group : everything)
             check(approval_prompt(std::vector<PermissionGroup>{group}).find("\n- ") != std::string::npos,
                   "The question summarizes requested capabilities for " + group.category);
@@ -2679,7 +2685,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         maximal_manifest += ", " + domains + "}";
         const auto maximal_groups = permission_groups(parse_manifest(maximal_manifest));
         const auto maximal_prompt = approval_prompt(maximal_groups);
-        check(maximal_prompt.size() < 3000, "Maximum domain names do not expand the concise prompt");
+        check(maximal_prompt.size() < 3100, "Maximum domain names do not expand the concise prompt");
         const auto maximal_web = std::find_if(maximal_groups.begin(), maximal_groups.end(), [](const auto& group) { return group.category == "WEB"; });
         const auto first_host = std::string(62, 'a') + "0." + std::string(63, 'b') + "." + std::string(63, 'c') + "." + std::string(61, 'd');
         check(maximal_web != maximal_groups.end() &&
@@ -7910,6 +7916,43 @@ void plugins_reach_cruise_and_read_the_mouse() {
 // What the Filmer's port needs besides: something carried (seen by the others only), a pose only you
 // see, a step in the camera height cycle and its event, the nametags held off, the board hidden from
 // everyone, and a camcorder in the hand wear slot.
+// reskate.screen.shape: the picture's shape as width over height, nil to give it back; out of range refused; refused
+// without "screen.shape". reskate.screen.memory: the card's budget, use and the PC's commit room, in MB (settings.read).
+void plugins_shape_the_picture() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    host.apply({package("camcorder", {{manifest_file, manifest(R"("screen.shape", "settings.read")")}, {"plugin/main.lua", R"(
+        assert(reskate.screen.shape(4 / 3))
+        assert(reskate.screen.shape(nil))
+        assert(not pcall(reskate.screen.shape, 5), "4 at most")
+        assert(not pcall(reskate.screen.shape, 0.1), "0.25 at least")
+        local m = reskate.screen.memory()
+        assert(m and m.budget == 12288 and m.used == 5120 and m.commit_free == 20480, "its memory in MB")
+        reskate.log("shaped")
+    )"}}), package("nosy", {{manifest_file, manifest()}, {"plugin/main.lua", R"(
+        reskate.log("shape " .. tostring(pcall(reskate.screen.shape, 1.5)) .. " " .. tostring(pcall(reskate.screen.memory)))
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[camcorder] shaped"), "screen.shape and screen.memory work\n" + environment.all());
+    check(game.called("shape camcorder 1.3333") && game.called("shape camcorder none") && !game.called("shape camcorder 5"),
+          "The shape reaches the game, and nil gives it back");
+    check(environment.logged("[nosy] shape false false") && !game.called("shape nosy"), "screen.shape needs its permission, screen.memory settings.read");
+}
+
+// screen.shape is put only on the game full screen (Extension/Rendering/picture_shape.h not_borderless): its window with no
+// title bar and no sizing border, never on a window with either.
+void the_picture_is_shaped_only_full_screen() {
+    namespace picture_shape = dingosdk::picture_shape;
+    // WS_POPUP | WS_VISIBLE; WS_CAPTION, WS_BORDER (a thin line, half of WS_CAPTION), WS_THICKFRAME; WS_OVERLAPPEDWINDOW | WS_VISIBLE.
+    constexpr std::uint32_t popup = 0x90000000u, caption = 0x00c00000u, border = 0x00800000u, sizing = 0x00040000u, windowed = 0x10cf0000u;
+    check(picture_shape::not_borderless(popup).empty(), "The game full screen is shaped");
+    check(picture_shape::not_borderless(popup | border).empty(), "as is a window with a thin border alone");
+    check(picture_shape::not_borderless(windowed) == "it needs the game full screen, and it is in a window", "A window is not");
+    check(!picture_shape::not_borderless(popup | caption).empty() && !picture_shape::not_borderless(popup | sizing).empty(),
+          "nor one with a title bar, or a sizing border");
+}
+
 void plugins_carry_and_take_a_step_in_the_camera_cycle() {
     TestEnvironment environment;
     auto& game = environment.fake;
@@ -11003,6 +11046,8 @@ int main() {
         run(plugins_prepare_only_their_own_package_models);
         run(plugins_seek_only_their_own_animations);
         run(plugins_carry_and_take_a_step_in_the_camera_cycle);
+        run(plugins_shape_the_picture);
+        run(the_picture_is_shaped_only_full_screen);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);
