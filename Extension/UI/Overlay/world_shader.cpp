@@ -3565,9 +3565,14 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
             }
             auto& n = s.notes[list];
             if (b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE) n.unsafe = true;
-            n.depth_state_known = true;
-            n.depth_state = b.Transition.StateAfter;
-            n.depth_frame = xray::view_frame();
+            // The depth plane (subresource 0) where the barrier takes it: one on the stencil plane alone leaves the depth's
+            // state as it was. Taken from any barrier on the buffer, the stencil made readable while the depth was still
+            // being written counted the depth as done, and it could be read in the wrong state.
+            if (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || b.Transition.Subresource == 0) {
+                n.depth_state_known = true;
+                n.depth_state = b.Transition.StateAfter;
+                n.depth_frame = xray::view_frame();
+            }
             // The stencil plane (subresource 1: one mip, no array) where the barrier takes it.
             if (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || b.Transition.Subresource == 1) {
                 n.stencil_state_known = true;
