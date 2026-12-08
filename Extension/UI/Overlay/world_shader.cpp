@@ -107,11 +107,7 @@ constexpr UINT measure_columns = 32; // the near distance's (ps_measure)
 constexpr UINT light_columns = 32;
 constexpr UINT measure_width = measure_columns + light_columns;
 constexpr UINT measure_pitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
-// Each slot's place in the readback buffer: a placed footprint's offset is 512-byte aligned
-// (D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) unless the device has OPTIONS13's unrestricted copies, so a slot is 512 bytes
-// for its row of 256 (at 256 a slot, every other one's copy went to an offset D3D12 does not allow).
-constexpr UINT64 measure_slice = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
-static_assert(measure_slice >= measure_pitch && measure_slice % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT == 0);
+constexpr UINT64 measure_slice = UINT64{measure_pitch};
 // Command allocators: the depth's copy and the shader each take one a frame, and the GPU runs frames
 // behind; with eight a frame now and then found none free and went without the snow (2026-11-11).
 constexpr std::size_t allocator_count = 16;
@@ -2295,42 +2291,6 @@ std::atomic<bool> tracking{}; // a world shader is on: the game's lists are foll
 // thread has no known state there).
 thread_local std::unordered_map<ID3D12GraphicsCommandList*, ListState> list_states;
 thread_local bool drawing_inside{}; // our own calls on a game's list: not the game's state
-// Each list's render target and depth views as it bound them, copied (ListState::targets and depth point at these). D3D12
-// reads the views a list binds at the moment it binds them, and the game may write others into the same places after: put
-// back from where the game had them, a draw inside could have bound whatever was there by then. Made once a list, kept past
-// its resets (a reset puts its ListState back to new).
-struct TargetCopies {
-    ComPtr<ID3D12Device> device;
-    ComPtr<ID3D12DescriptorHeap> targets, depth;
-    UINT target_step{};
-    bool failed{}; // they could not be made: not tried again for this list (its state is never known)
-};
-thread_local std::unordered_map<ID3D12GraphicsCommandList*, TargetCopies> target_copies;
-TargetCopies* copies_of(ID3D12GraphicsCommandList* list) {
-    auto& c = target_copies[list];
-    if (c.targets && c.depth) return &c;
-    if (c.failed) return nullptr;
-    c.failed = true;
-    if (!c.device && FAILED(list->GetDevice(IID_PPV_ARGS(&c.device)))) return nullptr;
-    D3D12_DESCRIPTOR_HEAP_DESC heap{};
-    heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    heap.NumDescriptors = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT;
-    if (!c.targets && FAILED(c.device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&c.targets)))) return nullptr;
-    heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
-    heap.NumDescriptors = 1;
-    if (!c.depth && FAILED(c.device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&c.depth)))) return nullptr;
-    c.target_step = c.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    c.failed = false;
-    return &c;
-}
-// A list's copies kept only while it is of the same device: checked as it is reset (a list made anew at the same address,
-// after the device was, would have taken heaps of the old one).
-void check_copies(ID3D12GraphicsCommandList* list) {
-    const auto found = target_copies.find(list);
-    if (found == target_copies.end()) return;
-    ComPtr<ID3D12Device> device;
-    if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))) || device != found->second.device) target_copies.erase(found);
-}
 // Each list's latest Reset, on whatever thread: what a thread followed of a list since reset on another is not its state.
 std::mutex list_resets_mutex;
 std::unordered_map<ID3D12GraphicsCommandList*, std::uint64_t> list_resets;
@@ -2421,7 +2381,6 @@ HRESULT STDMETHODCALLTYPE hooked_reset(ID3D12GraphicsCommandList* list, ID3D12Co
     const HRESULT result = original_reset.load()(list, allocator, pipeline);
     if (thrown.any) inside_list_reset(list, thrown, SUCCEEDED(result));
     if (following()) {
-        check_copies(list);
         auto& st = state_of(list);
         followed_calls.fetch_add(st.calls, std::memory_order_relaxed);
         st = ListState{};
@@ -2540,30 +2499,11 @@ void STDMETHODCALLTYPE hooked_targets(ID3D12GraphicsCommandList* list, UINT coun
         st.has_targets = true;
         st.target_count = std::min<UINT>(count, static_cast<UINT>(st.targets.size()));
         st.single = single;
+        // One handle and a range from it, or a handle each.
+        const UINT handles = single ? std::min<UINT>(st.target_count, 1) : st.target_count;
+        if (targets) std::copy_n(targets, handles, st.targets.begin());
         st.has_depth = depth != nullptr;
-        // Copied now, as D3D12 read them (TargetCopies): one handle and a range from it, or a handle each, into a range of
-        // ours. Without a copy the list's state is not known, and nothing is drawn inside it.
-        const bool any = (st.target_count && targets) || depth;
-        auto* const c = any ? copies_of(list) : nullptr;
-        if (any && !c) {
-            st.complete = false;
-            return;
-        }
-        if (st.target_count && targets) {
-            const auto own = c->targets->GetCPUDescriptorHandleForHeapStart();
-            if (single) {
-                c->device->CopyDescriptorsSimple(st.target_count, own, targets[0], D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-            } else {
-                for (UINT i = 0; i < st.target_count; ++i)
-                    c->device->CopyDescriptorsSimple(1, {own.ptr + SIZE_T{c->target_step} * i}, targets[i], D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-            }
-            st.targets[0] = own;
-            for (UINT i = 1; i < st.target_count; ++i) st.targets[i] = {own.ptr + SIZE_T{c->target_step} * i};
-        }
-        if (depth) {
-            st.depth = c->depth->GetCPUDescriptorHandleForHeapStart();
-            c->device->CopyDescriptorsSimple(1, st.depth, *depth, D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
-        }
+        if (depth) st.depth = *depth;
     }
 }
 
@@ -3621,14 +3561,9 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
             }
             auto& n = s.notes[list];
             if (b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE) n.unsafe = true;
-            // The depth plane (subresource 0) where the barrier takes it: one on the stencil plane alone leaves the depth's
-            // state as it was. Taken from any barrier on the buffer, the stencil made readable while the depth was still
-            // being written counted the depth as done, and it could be read in the wrong state.
-            if (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || b.Transition.Subresource == 0) {
-                n.depth_state_known = true;
-                n.depth_state = b.Transition.StateAfter;
-                n.depth_frame = xray::view_frame();
-            }
+            n.depth_state_known = true;
+            n.depth_state = b.Transition.StateAfter;
+            n.depth_frame = xray::view_frame();
             // The stencil plane (subresource 1: one mip, no array) where the barrier takes it.
             if (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || b.Transition.Subresource == 1) {
                 n.stencil_state_known = true;
