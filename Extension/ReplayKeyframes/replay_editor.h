@@ -12,8 +12,9 @@
 // trim, the camera's keyframes (read, and copied to be put back on a later visit: the game wipes them when the editor
 // closes), and where the replay has the skater. Read from the game on the client thread (the game's UI model under its
 // lock, the replay's chunks, the keyframe manager), with one hook of the game's: its keyframe player, whose time goes as
-// the keys' playback speed has it (slow motion and all), installed the first time the state is asked for. Exports are
-// followed by the frames their encoder takes (Extension/Rendering/replay_export.h).
+// the keys' playback speed has it (slow motion and all), installed the first time the state is asked for and kept for the
+// rest of the run (it is never unhooked: what it costs is a store a call, and taking a hook out of a function the game may
+// be in is the greater risk). Exports are followed by the frames their encoder takes (Extension/Rendering/replay_export.h).
 namespace dingosdk::replay_editor {
 using Chunk = replay_keyframes::Chunk;
 struct State {
@@ -48,11 +49,13 @@ struct Key {
 };
 std::vector<Key> keys(std::uintptr_t base) noexcept;
 // A copy of every camera keyframe as the game keeps it, kept here for `owner` (a plugin holds only its number, never the
-// game's bytes): its number (from 1), or 0 when there are none to copy (or no editor). At most 8 kept for an owner; the
-// oldest goes.
+// game's bytes), with the replay it was taken from (its footage and chunks: replay_restore.h ReplayIdentity): its number
+// (from 1), or 0 when there are none to copy (or no editor, or the replay cannot be told). At most 8 kept for an owner;
+// the oldest goes.
 std::uint64_t copy_keys(std::uintptr_t base, std::string_view owner) noexcept;
-// That copy put back (replay_restore.h): each key made by the game's own add (its node, its place in the map), then given
-// its kept value byte for byte and read back; only into sessions with no keys of their own (or ones an earlier call with
+// That copy put back (replay_restore.h): only into the replay it was taken from (the same footage and chunks; of another
+// replay it is refused: replay_keyframes::another_replay), each key made by the game's own add (its node, its place in
+// the map), then given its kept value byte for byte and read back; only into sessions with no keys of their own (or ones an earlier call with
 // this copy began, while all their keys are at the copy's times), only those on footage the replay still has and within
 // what the editor shows; each session written into rebuilt by the game. How many went back, or why not, and whether part
 // of it went back that calling again with the same copy finishes: nothing is taken back, and a call that finishes writes

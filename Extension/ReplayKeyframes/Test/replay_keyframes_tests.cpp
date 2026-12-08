@@ -502,6 +502,22 @@ void a_retry_looks_before_it_writes() {
     check(fake.value(1, 1.0) == 100 && fake.value(1, 2.0) == 101 && fake.value(1, 3.0) == 102, "(each as the copy has it)");
 }
 
+// A copy of the keys goes back only into the replay it came from (replay_restore.h same_replay): the same footage and
+// the same chunks, each within half a frame; other footage, footage grown by more skating, or another string of chunks is
+// another replay, and a copy of no footage fits none.
+void a_copy_is_of_one_replay() {
+    const ReplayIdentity taken{10.0, 56.5, {{10.0, 30.0}, {31.0, 56.5}}};
+    check(same_replay(taken, taken), "The replay it was taken from");
+    const ReplayIdentity jitter{10.0 + 1.0 / 240.0, 56.5 - 1.0 / 240.0, {{10.0, 30.0 + 1.0 / 240.0}, {31.0 - 1.0 / 240.0, 56.5}}};
+    check(same_replay(taken, jitter), "read a quarter of a frame off, still the same");
+    check(!same_replay(taken, {10.0, 60.0, {{10.0, 30.0}, {31.0, 60.0}}}), "Footage grown by more skating is another replay");
+    check(!same_replay(taken, {12.0, 58.5, {{12.0, 32.0}, {33.0, 58.5}}}), "as is other footage");
+    check(!same_replay(taken, {10.0, 56.5, {{10.0, 56.5}}}), "or the same footage in other chunks");
+    check(!same_replay(taken, {10.0, 56.5, {{10.0, 30.0}, {31.5, 56.5}}}), "or a chunk's clock moved by half a second");
+    check(!same_replay({}, {}), "A copy of no footage fits no replay");
+    check(!same_replay(taken, {}), "and a replay that cannot be read takes none");
+}
+
 int main() {
     try {
         blends_run_from_the_games_tangent_to_the_smooth_one();
@@ -514,6 +530,7 @@ int main() {
         an_edit_between_calls_stays();
         a_retry_looks_before_it_writes();
         a_deleted_key_stays_deleted();
+        a_copy_is_of_one_replay();
         std::cout << "replay keyframes tests passed\n";
         return 0;
     } catch (const std::exception& error) {
