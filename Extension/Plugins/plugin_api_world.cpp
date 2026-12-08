@@ -3458,6 +3458,153 @@ struct WorldApi {
         return result(L, game_of(plugin).game_music("next"));
     }
     static int previous(lua_State* L) { return music(L, "previous"); }
+    // ---- music.listen ------------------------------------------------------------------------------------
+    // The music as the game plays it, analysed once for every plugin that asks: the station's sound while
+    // it goes through the game, else the game's own songs; nil while neither is heard. Each one asked keeps
+    // the analysis running for 2 s.
+    static int music_levels(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "music.listen", "reskate.music.levels");
+        const auto levels = game_of(plugin).music_levels();
+        if (!levels) {
+            lua_pushnil(L);
+            return 1;
+        }
+        lua_createtable(L, 0, 4);
+        lua_pushnumber(L, levels->left);
+        lua_setfield(L, -2, "left");
+        lua_pushnumber(L, levels->right);
+        lua_setfield(L, -2, "right");
+        lua_pushnumber(L, levels->peak);
+        lua_setfield(L, -2, "peak");
+        lua_pushnumber(L, levels->rms);
+        lua_setfield(L, -2, "rms");
+        return 1;
+    }
+    static int music_spectrum(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "music.listen", "reskate.music.spectrum");
+        const auto bands = luaL_optinteger(L, 1, 32);
+        if (bands < 8 || bands > 64) luaL_error(L, "reskate.music.spectrum takes 8 to 64 bands");
+        const auto spectrum = game_of(plugin).music_spectrum(static_cast<int>(bands));
+        if (spectrum.empty()) {
+            lua_pushnil(L);
+            return 1;
+        }
+        lua_createtable(L, static_cast<int>(spectrum.size()), 0);
+        for (std::size_t i = 0; i < spectrum.size(); ++i) {
+            lua_pushnumber(L, spectrum[i]);
+            lua_rawseti(L, -2, static_cast<int>(i + 1));
+        }
+        return 1;
+    }
+    static int music_beat(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "music.listen", "reskate.music.beat");
+        const auto beat = game_of(plugin).music_beat();
+        if (!beat) {
+            lua_pushnil(L);
+            return 1;
+        }
+        lua_createtable(L, 0, 4);
+        if (beat->bpm) {
+            lua_pushnumber(L, *beat->bpm);
+            lua_setfield(L, -2, "bpm");
+        }
+        lua_pushnumber(L, beat->confidence);
+        lua_setfield(L, -2, "confidence");
+        lua_pushnumber(L, beat->phase);
+        lua_setfield(L, -2, "phase");
+        if (beat->since) {
+            lua_pushnumber(L, *beat->since);
+            lua_setfield(L, -2, "since");
+        }
+        return 1;
+    }
+    // The sound's newest frames (-1 to 1) as a buffer of float32s: `count` points spread across the
+    // newest `frames` frames (all of them when the two are the same), mono, or with "stereo" each point
+    // as left then right (2 * count float32s).
+    static int music_samples(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "music.listen", "reskate.music.samples");
+        const auto count = luaL_optinteger(L, 1, 256);
+        if (count < 16 || count > 2048) luaL_error(L, "reskate.music.samples takes 16 to 2048 points");
+        const auto frames = luaL_optinteger(L, 2, std::max<lua_Integer>(count, 1024));
+        if (frames < count || frames > 2048) luaL_error(L, "reskate.music.samples spreads them across count to 2048 frames");
+        const std::string_view channels = luaL_optstring(L, 3, "mono");
+        if (channels != "mono" && channels != "stereo") luaL_error(L, "reskate.music.samples gives \"mono\" or \"stereo\"");
+        const auto samples = game_of(plugin).music_samples(static_cast<int>(count), static_cast<int>(frames), channels == "stereo");
+        if (samples.empty()) {
+            lua_pushnil(L);
+            return 1;
+        }
+        void* out = lua_newbuffer(L, samples.size() * sizeof(float));
+        std::memcpy(out, samples.data(), samples.size() * sizeof(float));
+        return 1;
+    }
+    // ---- game.listen -------------------------------------------------------------------------------------
+    // All of the game's sound as it is played, voice chat included, analysed apart from the music: the
+    // same as music.listen's, but never the sound itself (no samples), and a coarse spectrum. Each one
+    // asked keeps the capture running for 2 s.
+    static int audio_levels(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "game.listen", "reskate.audio.levels");
+        const auto levels = game_of(plugin).game_audio_levels();
+        if (!levels) {
+            lua_pushnil(L);
+            return 1;
+        }
+        lua_createtable(L, 0, 4);
+        lua_pushnumber(L, levels->left);
+        lua_setfield(L, -2, "left");
+        lua_pushnumber(L, levels->right);
+        lua_setfield(L, -2, "right");
+        lua_pushnumber(L, levels->peak);
+        lua_setfield(L, -2, "peak");
+        lua_pushnumber(L, levels->rms);
+        lua_setfield(L, -2, "rms");
+        return 1;
+    }
+    static int audio_spectrum(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "game.listen", "reskate.audio.spectrum");
+        const auto bands = luaL_optinteger(L, 1, 16);
+        if (bands < 8 || bands > 16) luaL_error(L, "reskate.audio.spectrum takes 8 to 16 bands");
+        const auto spectrum = game_of(plugin).game_audio_spectrum(static_cast<int>(bands));
+        if (spectrum.empty()) {
+            lua_pushnil(L);
+            return 1;
+        }
+        lua_createtable(L, static_cast<int>(spectrum.size()), 0);
+        for (std::size_t i = 0; i < spectrum.size(); ++i) {
+            lua_pushnumber(L, spectrum[i]);
+            lua_rawseti(L, -2, static_cast<int>(i + 1));
+        }
+        return 1;
+    }
+    static int audio_beat(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "game.listen", "reskate.audio.beat");
+        const auto beat = game_of(plugin).game_audio_beat();
+        if (!beat) {
+            lua_pushnil(L);
+            return 1;
+        }
+        lua_createtable(L, 0, 4);
+        if (beat->bpm) {
+            lua_pushnumber(L, *beat->bpm);
+            lua_setfield(L, -2, "bpm");
+        }
+        lua_pushnumber(L, beat->confidence);
+        lua_setfield(L, -2, "confidence");
+        lua_pushnumber(L, beat->phase);
+        lua_setfield(L, -2, "phase");
+        if (beat->since) {
+            lua_pushnumber(L, *beat->since);
+            lua_setfield(L, -2, "since");
+        }
+        return 1;
+    }
     // ---- progression.read / settings.read -------------------------------------------------------------
     static int progress(lua_State* L) {
         auto& plugin = plugin_of(L);
@@ -4325,7 +4472,8 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
                                    {"save", animation_save}, {"game_clips", animation_game_clips},
                                    {"mirror", animation_mirror}, {"preload", animation_preload}});
     add_functions(L, "outfit", {{"set", outfit_set}, {"clear", outfit_clear}, {"find", outfit_find}, {"slots", outfit_slots}, {"status", outfit_status}, {"stand_ins", outfit_stand_ins}});
-    add_functions(L, "audio", {{"play", audio_play}, {"set", audio_set}, {"stop", audio_stop}, {"playing", audio_playing}, {"preload", audio_preload}});
+    add_functions(L, "audio", {{"play", audio_play}, {"set", audio_set}, {"stop", audio_stop}, {"playing", audio_playing}, {"preload", audio_preload},
+                               {"levels", audio_levels}, {"spectrum", audio_spectrum}, {"beat", audio_beat}});
     add_functions(L, "server", {{"kick", server_kick}, {"say", server_say}, {"tell", server_tell}, {"move", server_move},
                                 {"ban", server_ban}, {"unban", server_unban}, {"parks", server_parks}, {"park_spawn", server_park_spawn},
                                 {"park_remove", server_park_remove}, {"card", server_card}, {"poll", server_poll}, {"poll_close", server_poll_close},
@@ -4333,7 +4481,8 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
     add_functions(L, "throwdowns", {{"state", throwdown_state}, {"host", throwdown_host}, {"cancel", throwdown_cancel}, {"hosting", throwdown_hosting},
                                     {"mode", throwdown_mode}, {"remove_mode", throwdown_remove_mode}});
     add_functions(L, "music", {{"current", current}, {"play", play}, {"pause", pause}, {"next", next}, {"previous", previous},
-                               {"game", game_current}, {"game_next", game_next}});
+                               {"game", game_current}, {"game_next", game_next}, {"levels", music_levels}, {"spectrum", music_spectrum},
+                               {"beat", music_beat}, {"samples", music_samples}});
     add_functions(L, "progression", {{"get", progress}});
     add_functions(L, "settings", {{"game", setting}, {"names", setting_names}, {"set", setting_set}});
     add_functions(L, "input", {{"bind", bind}, {"flight", input_flight}, {"gamepad", input_gamepad}, {"joystick", input_joystick}, {"joysticks", input_joysticks}, {"capture", input_capture}, {"rumble", input_rumble},

@@ -438,6 +438,18 @@ struct FakeGame final : Game {
     std::vector<ChatCommandInfo> chat_command_list; // as the plugins last gave it
     std::vector<ChatCommandCall> typed_commands;    // waiting for the next tick
     Track now_playing;
+    // The music analysis (music.listen): what it hears, none while nothing is going through the game.
+    std::optional<MusicLevels> heard_levels;
+    std::vector<float> heard_spectrum, heard_samples;
+    std::optional<MusicBeat> heard_beat;
+    std::vector<MusicHit> heard_hits; // given to the next look for them
+    int hit_looks{};
+    // All of the game's sound (game.listen), the same way.
+    std::optional<MusicLevels> game_levels;
+    std::vector<float> game_spectrum;
+    std::optional<MusicBeat> game_beat;
+    std::vector<MusicHit> game_hits;
+    int game_hit_looks{};
     ThrowdownState throwdown;
     std::vector<std::pair<std::string, std::string>> presses;
     std::map<std::string, std::uint32_t> binds;
@@ -1632,6 +1644,30 @@ struct FakeGame final : Game {
         else calls.push_back(std::format("spatial {:.2f} {:.2f} {:.2f} {:.2f} {} {:.2f} {}", spatial->left, spatial->right, spatial->lpf_left, spatial->lpf_right,
                                          spatial->itd, spatial->env, spatial->mute_loops));
         return spatial.has_value();
+    }
+    std::optional<MusicLevels> music_levels() override { return heard_levels; }
+    std::vector<float> music_spectrum(int bands) override {
+        calls.push_back(std::format("spectrum {}", bands));
+        return heard_spectrum;
+    }
+    std::optional<MusicBeat> music_beat() override { return heard_beat; }
+    std::vector<float> music_samples(int count, int frames, bool stereo) override {
+        calls.push_back(std::format("samples {} {}{}", count, frames, stereo ? " stereo" : ""));
+        return heard_samples;
+    }
+    std::vector<MusicHit> music_hits() override {
+        ++hit_looks;
+        return std::exchange(heard_hits, {});
+    }
+    std::optional<MusicLevels> game_audio_levels() override { return game_levels; }
+    std::vector<float> game_audio_spectrum(int bands) override {
+        calls.push_back(std::format("game spectrum {}", bands));
+        return game_spectrum;
+    }
+    std::optional<MusicBeat> game_audio_beat() override { return game_beat; }
+    std::vector<MusicHit> game_audio_hits() override {
+        ++game_hit_looks;
+        return std::exchange(game_hits, {});
     }
     Progress progress() override { return {true, {{"historic", "Historic", 4}}, {{"c1", "line", "historic", 2, 1, 3}}, 1500, 9000, 2}; }
     std::optional<std::string> setting(std::string_view name) override {
@@ -8663,6 +8699,157 @@ void plugins_play_sounds_and_read_the_mods() {
     check(environment.logged("mods on on off nil 2"), "Mods by folder or title, on or off\n" + environment.all());
 }
 
+void plugins_listen_to_the_music() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("ears", R"(
+        reskate.console.command("quiet", "x", function()
+            assert(reskate.music.levels() == nil and reskate.music.spectrum() == nil and reskate.music.beat() == nil and
+                   reskate.music.samples() == nil, "nothing heard")
+            reskate.log("quiet fine")
+        end)
+        reskate.console.command("hear", "x", function()
+            local l = reskate.music.levels()
+            assert(l.left == 0.5 and l.right == 0.25 and l.peak == 0.5 and l.rms == 0.125, "the levels")
+            local s = reskate.music.spectrum(8)
+            assert(#s == 3 and s[1] == 1 and s[3] == 0.25, "the spectrum")
+            assert(#reskate.music.spectrum() == 3, "32 bands unless asked")
+            assert(not pcall(reskate.music.spectrum, 4) and not pcall(reskate.music.spectrum, 65), "8 to 64 bands")
+            local b = reskate.music.beat()
+            assert(b.bpm == 120 and b.confidence == 0.75 and b.phase == 0.5 and b.since == 0.25, "the beat")
+            local w = reskate.music.samples()
+            assert(buffer.len(w) == 8 and buffer.readf32(w, 0) == 0.5 and buffer.readf32(w, 4) == -0.5, "the samples, as float32")
+            assert(not pcall(reskate.music.samples, 8) and not pcall(reskate.music.samples, 4096), "16 to 2048 points")
+            assert(reskate.music.samples(2048) and reskate.music.samples(64, 64) and reskate.music.samples(16, 2048), "across count to 2048 frames")
+            assert(not pcall(reskate.music.samples, 64, 32) and not pcall(reskate.music.samples, 64, 4096), "no fewer frames than points, nor more than 2048")
+            assert(reskate.music.samples(64, 64, "stereo") and reskate.music.samples(32, 1024, "mono"), "mono or stereo")
+            assert(not pcall(reskate.music.samples, 64, 64, "left"), "nothing else")
+            reskate.log("hear fine")
+        end)
+        reskate.console.command("unsure", "x", function()
+            local b = reskate.music.beat()
+            assert(b.bpm == nil and b.since == nil and b.confidence == 0.125, "no tempo yet")
+            reskate.log("unsure fine")
+        end)
+        reskate.console.command("tap", "x", function()
+            reskate.on("beat", function(e) reskate.log("beat " .. e.bpm .. " " .. e.strength) end)
+            reskate.on("onset", function(e) reskate.log("onset " .. e.band .. " " .. e.strength) end)
+        end)
+    )", R"("console", "music.listen")"),
+                script("deaf", R"(
+        local refused = 0
+        for _, f in {reskate.music.levels, reskate.music.spectrum, reskate.music.beat, reskate.music.samples} do
+            local ok, why = pcall(f)
+            if not ok and tostring(why):find("permission") then refused += 1 end
+        end
+        local ok, why = pcall(reskate.on, "beat", function() end)
+        if not ok and tostring(why):find("permission") then refused += 1 end
+        ok, why = pcall(reskate.on, "onset", function() end)
+        if not ok and tostring(why):find("permission") then refused += 1 end
+        reskate.log("refused " .. refused)
+    )", R"("console")")});
+    running(host, "ears", environment);
+    check(environment.logged("[deaf] refused 6"), "A plugin without music.listen cannot listen\n" + environment.all());
+
+    host.run_console("quiet");
+    check(environment.logged("[ears] quiet fine"), "Nothing while the music is not heard\n" + environment.all());
+
+    environment.fake.heard_levels = MusicLevels{0.5, 0.25, 0.5, 0.125};
+    environment.fake.heard_spectrum = {1.0f, 0.5f, 0.25f};
+    environment.fake.heard_beat = MusicBeat{120.0, 0.75, 0.5, 0.25};
+    environment.fake.heard_samples = {0.5f, -0.5f};
+    host.run_console("hear");
+    check(environment.logged("[ears] hear fine"), "A plugin with music.listen reads the analysis\n" + environment.all());
+    for (const auto* call : {"spectrum 8", "spectrum 32", "samples 256 1024", "samples 2048 2048", "samples 64 64", "samples 16 2048", "samples 64 64 stereo",
+                             "samples 32 1024"})
+        check(environment.fake.called(call), std::string("The game was asked: ") + call + "\n" + environment.all());
+    environment.fake.heard_beat = MusicBeat{std::nullopt, 0.125, 0.0, std::nullopt};
+    host.run_console("unsure");
+    check(environment.logged("[ears] unsure fine"), "No tempo until it is sure\n" + environment.all());
+
+    // Beats and onsets are looked for only while a plugin listens for them.
+    environment.fake.heard_hits = {MusicHit{true, 0.75, 120.0, 0}, MusicHit{false, 0.5, 0.0, 0}, MusicHit{false, 1.0, 0.0, 2}};
+    ticks(host, environment, 3);
+    check(environment.fake.hit_looks == 0 && !environment.logged("[ears] beat"), "No one listening, no looking\n" + environment.all());
+    host.run_console("tap");
+    ticks(host, environment, 3);
+    check(environment.fake.hit_looks > 0, "Looked for while a plugin listens\n" + environment.all());
+    check(environment.logged("[ears] beat 120 0.75") && environment.logged("[ears] onset low 0.5") && environment.logged("[ears] onset high 1"),
+          "The beats and onsets reach it as events\n" + environment.all());
+}
+
+void plugins_listen_to_the_game() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("ears", R"(
+        reskate.console.command("quiet", "x", function()
+            assert(reskate.audio.levels() == nil and reskate.audio.spectrum() == nil and reskate.audio.beat() == nil, "nothing heard")
+            reskate.log("quiet fine")
+        end)
+        reskate.console.command("hear", "x", function()
+            local l = reskate.audio.levels()
+            assert(l.left == 0.5 and l.right == 0.25 and l.peak == 0.5 and l.rms == 0.125, "the levels")
+            local s = reskate.audio.spectrum(8)
+            assert(#s == 3 and s[1] == 1 and s[3] == 0.25, "the spectrum")
+            assert(#reskate.audio.spectrum() == 3, "16 bands unless asked")
+            assert(not pcall(reskate.audio.spectrum, 4) and not pcall(reskate.audio.spectrum, 17), "8 to 16 bands")
+            local b = reskate.audio.beat()
+            assert(b.bpm == 120 and b.confidence == 0.75 and b.phase == 0.5 and b.since == 0.25, "the beat")
+            assert(reskate.audio.samples == nil, "never the sound itself")
+            assert(reskate.music.levels == nil or not pcall(reskate.music.levels), "and not the music's analysis")
+            reskate.log("hear fine")
+        end)
+        reskate.console.command("tap", "x", function()
+            reskate.on("audio_beat", function(e) reskate.log("audio beat " .. e.bpm .. " " .. e.strength) end)
+            reskate.on("audio_onset", function(e) reskate.log("audio onset " .. e.band .. " " .. e.strength) end)
+        end)
+    )", R"("console", "game.listen")"),
+                script("deaf", R"(
+        local refused = 0
+        for _, f in {reskate.audio.levels, reskate.audio.spectrum, reskate.audio.beat} do
+            local ok, why = pcall(f)
+            if not ok and tostring(why):find("permission") then refused += 1 end
+        end
+        local ok, why = pcall(reskate.on, "audio_beat", function() end)
+        if not ok and tostring(why):find("permission") then refused += 1 end
+        ok, why = pcall(reskate.on, "audio_onset", function() end)
+        if not ok and tostring(why):find("permission") then refused += 1 end
+        reskate.log("refused " .. refused)
+    )", R"("console", "audio", "music.listen")")});
+    running(host, "ears", environment);
+    check(environment.logged("[deaf] refused 5"), "A plugin without game.listen cannot listen to the game, with audio or music.listen\n" + environment.all());
+
+    host.run_console("quiet");
+    check(environment.logged("[ears] quiet fine"), "Nothing while the game is not heard\n" + environment.all());
+
+    environment.fake.game_levels = MusicLevels{0.5, 0.25, 0.5, 0.125};
+    environment.fake.game_spectrum = {1.0f, 0.5f, 0.25f};
+    environment.fake.game_beat = MusicBeat{120.0, 0.75, 0.5, 0.25};
+    environment.fake.heard_levels = MusicLevels{1.0, 1.0, 1.0, 1.0};
+    host.run_console("hear");
+    check(environment.logged("[ears] hear fine"), "A plugin with game.listen reads the game's analysis\n" + environment.all());
+    check(environment.fake.called("game spectrum 8") && environment.fake.called("game spectrum 16"), "The game was asked for 8 and 16 bands\n" + environment.all());
+
+    // Beats and onsets are looked for only while a plugin listens for them, apart from the music's.
+    environment.fake.game_hits = {MusicHit{true, 0.75, 120.0, 0}, MusicHit{false, 0.5, 0.0, 1}};
+    environment.fake.heard_hits = {MusicHit{true, 1.0, 90.0, 0}};
+    ticks(host, environment, 3);
+    check(environment.fake.game_hit_looks == 0 && environment.fake.hit_looks == 0 && !environment.logged("[ears] audio"), "No one listening, no looking\n" + environment.all());
+    host.run_console("tap");
+    ticks(host, environment, 3);
+    check(environment.fake.game_hit_looks > 0 && environment.fake.hit_looks == 0, "Only the game's are looked for\n" + environment.all());
+    check(environment.logged("[ears] audio beat 120 0.75") && environment.logged("[ears] audio onset mid 0.5"), "They reach it as events\n" + environment.all());
+
+    // The question says voice chat is in it, whichever line it shares.
+    const auto ask = [](std::string_view permissions) {
+        return approval_prompt(permission_groups(parse_manifest(manifest(std::string(permissions)))));
+    };
+    check(ask(R"("game.listen")").find("ear the game's loudness and beat, voice chat included") != std::string::npos, "game.listen alone\n" + ask(R"("game.listen")"));
+    check(ask(R"("music.listen", "game.listen")").find("ear your music's and the game's loudness and beat, voice chat included") != std::string::npos, "with music.listen");
+    check(ask(R"("music", "music.listen", "game.listen")").find("ontrol and hear music, game, voice chat") != std::string::npos, "with music and music.listen");
+    check(ask(R"("music", "game.listen")").find("voice chat included") != std::string::npos, "with music only");
+}
+
 void plugins_read_item_origins_and_favorites() {
     TestEnvironment environment;
     environment.mod_list = {{"Author_Pack", "Author Pack", true, "Ada", "1.4.2"}, {"Bare", "Bare", false}};
@@ -10557,6 +10744,8 @@ int main() {
         run(plugins_spatialize_the_station);
         run(plugins_play_sounds_and_read_the_mods);
         run(plugins_read_item_origins_and_favorites);
+        run(plugins_listen_to_the_music);
+        run(plugins_listen_to_the_game);
         run(plugins_follow_the_session_and_message_each_other);
         run(plugins_call_and_hear_each_other);
         run(web_requests_go_only_to_listed_domains);

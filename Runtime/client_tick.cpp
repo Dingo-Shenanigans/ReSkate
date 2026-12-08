@@ -11,6 +11,8 @@
 #include "Extension/Music/spotify_station.h"
 #include "Extension/Multiplayer/Hud/game_ui_state.h"
 #include "Extension/Music/music_inject.h"
+#include "Extension/Music/music_listen_runtime.h"
+#include "Extension/Music/game_listen_runtime.h"
 #include "Extension/World/texture_handle_limit.h"
 #include "Extension/World/time_of_day_lighting.h"
 #include "Extension/UI/Overlay/world_shader.h"
@@ -1721,6 +1723,8 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
     }
     dingosdk::spotify_station::tick();
     dingosdk::music_inject::tick();
+    dingosdk::music_listen::tick();
+    dingosdk::game_listen::tick();
         }
         dingosdk::multiplayer::refresh_identity_lists();
         // How much memory the game holds, beside what a session adds to it: said when it has

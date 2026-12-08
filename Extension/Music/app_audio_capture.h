@@ -2,6 +2,8 @@
 #include <cstdint>
 #include <string>
 
+struct IAudioClient;
+
 // The sound one application is playing, taken from Windows as it is played (an application
 // loopback capture, Windows 10 version 2004 and later), for the game's radio to play in the
 // place of a song (music_inject.h). The application's own sound to the speakers can be turned
@@ -47,4 +49,20 @@ void push(const float* interleaved, unsigned frames) noexcept;
 // How far what was last pushed or captured is ahead of the reader that has read the most (in
 // frames), or a great many when nothing has read for a second: how much there is yet to hear.
 std::uint64_t ahead_frames() noexcept;
+// A look at what was put in the buffer, without being one of its readers (the readers' places,
+// their count in state() and ahead_frames() are left as they are): the frames after frame
+// `since` (counted as State::frames counts them) up to the newest, at most `most` of them and at
+// most the last half second, copied to `interleaved` (two floats a frame). Any thread.
+struct Look {
+    unsigned frames{};      // copied: the newest frames, oldest first
+    std::uint64_t end{};    // the newest frame's count (State::frames): `since` for the next look
+    unsigned rate{};        // their rate, in Hz
+    bool skipped{};         // frames after `since` were left out (more than `most`, or too old)
+};
+Look look(std::uint64_t since, float* interleaved, unsigned most) noexcept;
+// A loopback capture of what `process` and the processes it started are playing (game_listen_runtime.h
+// captures the game's own this way): not yet initialized, for the caller to Initialize (shared, with
+// AUDCLNT_STREAMFLAGS_LOOPBACK), start and Release. Null when Windows refuses, and `result` says why.
+// Not on the game's audio threads: it waits up to 5 s for Windows.
+IAudioClient* open_loopback(unsigned long process, long& result);
 }

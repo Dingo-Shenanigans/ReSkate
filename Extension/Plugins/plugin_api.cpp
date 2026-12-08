@@ -20,7 +20,7 @@ namespace {
 struct Event {
     std::string_view name, permission;
 };
-constexpr std::array<Event, 33> events{{
+constexpr auto events = std::to_array<Event>({
     {"load", {}}, {"unload", {}}, {"tick", {}}, {"level_loaded", {}}, {"level_unloading", {}},
     {"trick_started", "events.tricks"}, {"trick_landed", "events.tricks"}, {"line_broken", "events.tricks"},
     {"draw", "overlay"}, {"player_joined", "session.read"}, {"player_left", "session.read"}, {"message", "net.session"},
@@ -28,9 +28,10 @@ constexpr std::array<Event, 33> events{{
     {"throwdown", "throwdowns"}, {"action", "input"}, {"screen_closed", "ui.screen"},
     {"board_landed", "events.skater"}, {"body_hit", "events.skater"}, {"bail_end", "events.skater"},
     {"physics_step", "events.physics"}, {"launch", "events.skater"}, {"trick_notes", "events.tricks"},
+    {"beat", "music.listen"}, {"onset", "music.listen"}, {"audio_beat", "game.listen"}, {"audio_onset", "game.listen"},
     {"throwdown_ui", "throwdowns"}, {"touch", "session.skaters"}, {"touch_end", "session.skaters"}, {"camera_cycle", "camera"},
     {"poll_answer", "server"}, {"poll_closed", "server"}, {"favorites_changed", "menu"}, {"menu_changed", "menu"},
-}};
+});
 constexpr std::size_t maximum_key = 128;
 constexpr std::size_t maximum_command = 48;
 constexpr std::size_t maximum_listing = 1000;

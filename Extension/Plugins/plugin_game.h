@@ -242,6 +242,23 @@ struct MusicSpatial {
     float env{};
     bool mute_loops{true};
 };
+// reskate.music.levels, beat and the beat and onset events (music.listen): the music as the game plays
+// it, analysed once for every plugin (Extension/Music/music_listen.h).
+struct MusicLevels {
+    double left{}, right{}, peak{}, rms{}; // 0 to 1
+};
+struct MusicBeat {
+    std::optional<double> bpm;   // none while no steady beat is heard
+    double confidence{};         // 0 to 1
+    double phase{};              // 0 at a beat, to 1 at the next
+    std::optional<double> since; // seconds since the last beat
+};
+struct MusicHit {
+    bool beat{};       // a beat reached, or else an onset (a sharp hit)
+    double strength{}; // 0 to 1
+    double bpm{};      // a beat's tempo
+    int band{};        // an onset's: 0 low, 1 mid, 2 high
+};
 struct ThrowdownState {
     bool active{}, host{};
     struct Player {
@@ -864,6 +881,24 @@ public:
     // then the outside player's song is the one heard), and "next" for it.
     virtual std::optional<Track> game_track() { return std::nullopt; }
     virtual std::string game_music(std::string_view) { return unavailable; }
+    // The music as the game plays it, analysed (music.listen): the station's sound while it goes
+    // through the game, else the game's own songs; none (or empty) while neither is heard. Each one
+    // asked keeps the analysis running for 2 s. The spectrum in
+    // `bands` (8 to 64) log-spaced bands, lowest first; the samples, `count` (16 to 2048) points across
+    // the newest `frames` (count to 2048) frames as they are heard now (mono, or with `stereo` each
+    // point as left then right); the beats and onsets heard since last asked.
+    virtual std::optional<MusicLevels> music_levels() { return std::nullopt; }
+    virtual std::vector<float> music_spectrum(int /*bands*/) { return {}; }
+    virtual std::optional<MusicBeat> music_beat() { return std::nullopt; }
+    virtual std::vector<float> music_samples(int /*count*/, int /*frames*/, bool /*stereo*/) { return {}; }
+    virtual std::vector<MusicHit> music_hits() { return {}; }
+    // All of the game's sound as it is played, voice chat included, analysed apart from the music
+    // (game.listen; Extension/Music/game_listen_runtime.h): the same, but never the sound itself, and
+    // the spectrum in 8 to 16 bands. None (or empty) while nothing is heard.
+    virtual std::optional<MusicLevels> game_audio_levels() { return std::nullopt; }
+    virtual std::vector<float> game_audio_spectrum(int /*bands*/) { return {}; }
+    virtual std::optional<MusicBeat> game_audio_beat() { return std::nullopt; }
+    virtual std::vector<MusicHit> game_audio_hits() { return {}; }
     // The station's song spatialized for about 2 s (a plugin renews it each tick), or off for none;
     // whether it is on now.
     virtual bool spatialize_music(std::optional<MusicSpatial>) { return false; }
