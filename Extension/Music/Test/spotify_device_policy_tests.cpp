@@ -1,4 +1,5 @@
 #include "Extension/Music/spotify_device_policy.h"
+#include <array>
 #include <cstdio>
 #include <string>
 #include <string_view>
@@ -35,7 +36,7 @@ int main() {
         const std::string loading = "INFO: Loading <song> with Spotify URI <" + std::string(uri) + ">";
         bool gave_up = refusals.heard("LOG", loading);
         gave_up = refusals.heard("LOG", refused) || gave_up;
-        gave_up = refusals.heard("NO_KEY", uri) || gave_up;
+        gave_up = refusals.heard("NO_KEY", uri, "answered") || gave_up;
         return refusals.heard("LOG", warning) || gave_up;
     };
 
@@ -61,8 +62,8 @@ int main() {
         refusals.heard("LOG", "INFO: Loading <A> with Spotify URI <spotify:track:a>");
         refusals.heard("LOG", "INFO: Loading <B> with Spotify URI <spotify:track:b>");
         check(!refusals.heard("LOG", refused) && !refusals.heard("LOG", refused), "the two refusals alone name no song");
-        check(!refusals.heard("NO_KEY", "spotify:track:a") && refusals.in_a_row == 1, "A's refusal is counted for A");
-        check(!refusals.heard("NO_KEY", "spotify:track:b") && refusals.in_a_row == 2, "B's for B: two songs, not one");
+        check(!refusals.heard("NO_KEY", "spotify:track:a", "answered") && refusals.in_a_row == 1, "A's refusal is counted for A");
+        check(!refusals.heard("NO_KEY", "spotify:track:b", "answered") && refusals.in_a_row == 2, "B's for B: two songs, not one");
         refusals.heard("LOG", warning);
         check(refuse(refusals, "spotify:track:c"), "C refused as well: three songs, given up on");
     }
@@ -75,7 +76,7 @@ int main() {
             gave_up = refusals.heard("LOG", "INFO: Loading <A> with Spotify URI <spotify:track:a>") || gave_up;
             gave_up = refusals.heard("LOG", "INFO: Loading <B> with Spotify URI <spotify:track:b>") || gave_up;
             gave_up = refusals.heard("LOG", refused) || gave_up;
-            gave_up = refusals.heard("NO_KEY", "spotify:track:a") || gave_up;
+            gave_up = refusals.heard("NO_KEY", "spotify:track:a", "answered") || gave_up;
             gave_up = refusals.heard("LOG", warning) || gave_up;
         }
         check(!gave_up && refusals.in_a_row == 1, "A retried three times counts once, not against B");
@@ -84,16 +85,58 @@ int main() {
         check(refuse(refusals, "spotify:track:c"), "a third song refused gives up");
     }
     {
-        // Spotify asking for fewer requests (code 2) for one song while another's key is refused:
-        // each load is paired with its own error, oldest first, and only the refusal counts.
+        // The review (2026-12-08): A and B already refused. A is retried and refused again (code 1)
+        // while C is only asked to wait (code 2), and their NO_KEYs come either way round. Which
+        // error is whose is not known, so neither is counted: two songs were refused, not three.
+        for (const bool c_first : {true, false}) {
+            policy::Refusals refusals;
+            refuse(refusals, "spotify:track:a");
+            refuse(refusals, "spotify:track:b");
+            refusals.heard("LOG", refused); // A's retry
+            refusals.heard("LOG", fewer);   // C's
+            bool gave_up = false;
+            for (const std::string_view song : c_first ? std::array{"spotify:track:c", "spotify:track:a"} : std::array{"spotify:track:a", "spotify:track:c"})
+                gave_up = refusals.heard("NO_KEY", song, "answered") || gave_up;
+            check(!gave_up && refusals.in_a_row == 2, c_first ? "C only asked to wait, its NO_KEY first: not a third refusal"
+                                                              : "the same with A's NO_KEY first: not a third refusal either");
+            check(refuse(refusals, "spotify:track:d"), "once all are answered for, a third song refused still gives up");
+        }
+    }
+    {
+        // Only codes 2 waiting: none counted. Only codes 1, in either order: each counted.
         policy::Refusals refusals;
         refusals.heard("LOG", fewer);
+        refusals.heard("LOG", fewer);
+        check(!refusals.heard("NO_KEY", "spotify:track:a", "answered") && !refusals.heard("NO_KEY", "spotify:track:b", "answered") && refusals.in_a_row == 0,
+              "songs only asked to wait are not counted");
         refusals.heard("LOG", refused);
-        refusals.heard("NO_KEY", "spotify:track:a");
-        check(refusals.in_a_row == 0, "the song asked again too soon is not counted");
-        refusals.heard("NO_KEY", "spotify:track:b");
-        check(refusals.in_a_row == 1, "the song refused is");
-        check(!refusals.heard("NO_KEY", "spotify:track:c") && refusals.in_a_row == 1, "a key not given with no error said is not counted");
+        refusals.heard("LOG", refused);
+        refusals.heard("NO_KEY", "spotify:track:b", "answered");
+        refusals.heard("NO_KEY", "spotify:track:a", "answered");
+        check(refusals.in_a_row == 2, "two refusals said the other way round: both counted");
+    }
+    {
+        // Mixed codes: those waiting then, and any that come before they are all answered for, are
+        // not counted; after that, counting goes on.
+        policy::Refusals refusals;
+        refusals.heard("LOG", refused);
+        refusals.heard("LOG", fewer);
+        refusals.heard("NO_KEY", "spotify:track:a", "answered");
+        refusals.heard("LOG", refused); // B's, while C's is still waiting
+        refusals.heard("NO_KEY", "spotify:track:b", "answered");
+        refusals.heard("NO_KEY", "spotify:track:c", "answered");
+        check(refusals.in_a_row == 0 && refusals.keys_unsure == 0, "none of the mixed ones counted, and none left waiting");
+        check(!refuse(refusals, "spotify:track:d") && refusals.in_a_row == 1, "then counted again");
+    }
+    {
+        // A key that got no answer (a timeout) is not paired with another song's error, and no error
+        // said at all is not counted.
+        policy::Refusals refusals;
+        refusals.heard("LOG", refused); // A's
+        check(!refusals.heard("NO_KEY", "spotify:track:b", "unanswered") && refusals.in_a_row == 0, "B timed out: not counted");
+        check(!refusals.heard("NO_KEY", "spotify:track:a", "answered") && refusals.in_a_row == 1, "A's refusal is still A's");
+        check(!refusals.heard("NO_KEY", "spotify:track:c", "answered") && refusals.in_a_row == 1, "a key not given with no error said is not counted");
+        check(!refusals.heard("NO_KEY", "spotify:track:c") && refusals.in_a_row == 1, "nor one with no reason told");
     }
     {
         // One account handed over to another, as the device tells the game (SpotifyHelper/src/lib.rs):
@@ -121,7 +164,7 @@ int main() {
         policy::Refusals refusals;
         refusals.heard("LOG", refused);
         refusals.heard("CONNECTED", "account-b");
-        check(!refusals.heard("NO_KEY", "spotify:track:a") && refusals.in_a_row == 0, "an error from the last session pairs with nothing");
+        check(!refusals.heard("NO_KEY", "spotify:track:a", "answered") && refusals.in_a_row == 0, "an error from the last session pairs with nothing");
     }
     {
         // The lines that are not a refusal count for nothing; a song that loads starts it again.
@@ -137,8 +180,12 @@ int main() {
     {
         // Key errors whose song is never said are not kept for ever.
         policy::Refusals refusals;
-        for (std::size_t i = 0; i < policy::most_unpaired_keys + 4; ++i) refusals.heard("LOG", fewer);
-        check(refusals.keys.size() == policy::most_unpaired_keys, "at most most_unpaired_keys are kept");
+        for (int i = 0; i < policy::most_unpaired_keys; ++i) refusals.heard("LOG", fewer);
+        refusals.heard("LOG", refused);
+        check(!refusals.heard("NO_KEY", "spotify:track:a", "answered") && refusals.in_a_row == 0,
+              "past most_unpaired_keys waiting, one was lost: none is counted");
+        refusals.heard("TRACK", "spotify:track:x");
+        check(!refuse(refusals, "spotify:track:a") && refusals.in_a_row == 1, "a song that plays starts again");
     }
     {
         // Once for each pick: the player picks song A, refused on the first try and both retries,

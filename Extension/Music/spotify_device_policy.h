@@ -1,7 +1,5 @@
 #pragma once
 #include <algorithm>
-#include <cstddef>
-#include <deque>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -43,9 +41,9 @@ constexpr bool key_refused(std::string_view line) noexcept { return key_error(li
 // another (the game asks twice for one pick at times).
 inline constexpr double same_pick_seconds = 2.0;
 
-// Key errors kept waiting for their song at the most (each is paired as its load says so; this
-// only keeps a lost one from being kept for ever).
-inline constexpr std::size_t most_unpaired_keys = 8;
+// Key errors kept waiting for their song at the most (each is paired as its load says so; past
+// this, one was lost, and none waiting is counted until a song plays).
+inline constexpr int most_unpaired_keys = 8;
 
 // Counts the songs refused since a song last played, on the Spotify session that is on the device
 // now. Each song once for each pick: the device asks again for a song the game picked when its key
@@ -57,14 +55,20 @@ inline constexpr std::size_t most_unpaired_keys = 8;
 // Which song a refusal belongs to: librespot logs "error audio key 0 1" with no song in it, and
 // can be loading two songs at once (the one asked for, and the next one ahead of time), so the
 // song last logged as loading is not always the one refused (the review, 2026-12-07). The device
-// says `NO_KEY <uri>` from the thread that was loading that song, when its key did not come
-// (SpotifyHelper/src/lib.rs's `Log`), and each one is paired with the oldest key error not yet
-// paired: counted if that one was a refusal (code 1), not if Spotify only asked for fewer
-// requests (code 2).
+// says `NO_KEY <uri> answered` from the thread that was loading that song when Spotify answered
+// its ask for the key with an error (`unanswered` when no answer came: not counted), and the
+// error's line comes before it (SpotifyHelper/src/lib.rs's `Log`). The code is not in that
+// answer (librespot logs it where the song is not known), and two songs' NO_KEY can come in the
+// other order from their errors. So a NO_KEY is counted only when every error waiting for its song
+// has the same code, when which one is its own does not matter: all refusals (code 1), counted;
+// all Spotify asking for fewer requests (code 2), not. Once the codes waiting are mixed, none of
+// them is counted, nor any after them, until all have been answered for or a song plays: a pairing
+// is not let go of on a guess (the review, 2026-12-08).
 struct Refusals {
     int in_a_row{};
-    std::deque<bool> keys;             // keys not given and not yet paired with their song, oldest
-                                       // first: whether each was refused (code 1)
+    int keys_refused{};                // key errors waiting for their song's NO_KEY: refusals (code 1),
+    int keys_other{};                  // other codes,
+    int keys_unsure{};                 // and ones whose code is no longer known (those mixed)
     std::vector<std::string> songs;    // the songs refused since one last played, in this pick
     std::string pick;                  // the game's last pick (its line to the device)
     double pick_at{-1e9};              // when, in seconds
@@ -92,26 +96,42 @@ struct Refusals {
     void played() noexcept {
         in_a_row = 0;
         songs.clear();
-        keys.clear();
+        keys_refused = keys_other = keys_unsure = 0;
     }
     // The session changed (an account came on, or went): what the last one was refused is not
     // counted against the next, which may be another account.
     void session_changed() noexcept { played(); }
-    // A line the device told the game (SpotifyHelper/src/lib.rs: its first part and the second,
-    // or empty): whether it makes enough refusals in a row to give up.
-    bool heard(std::string_view kind, std::string_view text) {
+    // A line the device told the game (SpotifyHelper/src/lib.rs: its first part, the second and
+    // the third, or empty): whether it makes enough refusals in a row to give up.
+    bool heard(std::string_view kind, std::string_view text, std::string_view more = {}) {
         if (kind == "LOG") {
             if (const int code = key_error(text); code >= 0) {
-                if (keys.size() >= most_unpaired_keys) keys.pop_front();
-                keys.push_back(code == 1);
+                if (const int waiting = keys_refused + keys_other + keys_unsure; keys_unsure > 0 || waiting >= most_unpaired_keys) {
+                    keys_unsure = waiting + 1;
+                    keys_refused = keys_other = 0;
+                } else {
+                    ++(code == 1 ? keys_refused : keys_other);
+                }
             }
             return false;
         }
         if (kind == "NO_KEY") {
-            if (keys.empty()) return false; // not given for another reason (no error said)
-            const bool was_refused = keys.front();
-            keys.pop_front();
-            return was_refused && refused(text);
+            if (more != "answered") return false; // no answer came (its error is not one of those waiting)
+            if (keys_unsure > 0) {
+                --keys_unsure;
+                return false;
+            }
+            if (keys_refused > 0 && keys_other > 0) {
+                keys_unsure = keys_refused + keys_other - 1;
+                keys_refused = keys_other = 0;
+                return false;
+            }
+            if (keys_refused > 0) {
+                --keys_refused;
+                return refused(text);
+            }
+            if (keys_other > 0) --keys_other;
+            return false;
         }
         if (kind == "TRACK") played();
         else if (kind == "CONNECTED" || kind == "DISCONNECTED") session_changed();

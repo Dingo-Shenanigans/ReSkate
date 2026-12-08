@@ -178,7 +178,8 @@ void told(const char* text) {
         bool give_up{};
         {
             std::lock_guard lock(mutex);
-            give_up = refusals.heard(parts[0], parts.size() > 1 ? std::string_view(parts[1]) : std::string_view());
+            give_up = refusals.heard(parts[0], parts.size() > 1 ? std::string_view(parts[1]) : std::string_view(),
+                                     parts.size() > 2 ? std::string_view(parts[2]) : std::string_view());
         }
         if (give_up) give_up_refused_keys();
     } catch (...) {}

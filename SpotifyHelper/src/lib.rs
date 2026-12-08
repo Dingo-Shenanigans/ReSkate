@@ -13,8 +13,9 @@
 //!              STATE playing|paused|stopped [<milliseconds>]   and where in the song it is
 //!              AT <milliseconds>          the song was moved to there (a seek)
 //!              LOG <text>                 this library's own log
-//!              NO_KEY <uri>               the key to this song did not come (said from the thread
-//!                                         loading it, after librespot's "error audio key" line)
+//!              NO_KEY <uri> answered|unanswered     the key to this song did not come (said from
+//!                                         the thread loading it): Spotify answered with an error
+//!                                         (after librespot's "error audio key" line), or no answer
 //!              ENDED                      it has stopped for good
 //!   `reskate_spotify_ask` takes a line for each thing the game asks:
 //!              activate                   play here, taking over from wherever Spotify plays
@@ -99,6 +100,13 @@ fn loading_uri(text: &str) -> Option<&str> {
     rest[at + "> with Spotify URI <".len()..].strip_suffix('>')
 }
 
+/// For librespot's "Unable to load key, continuing without decryption: <error>": "answered" when
+/// Spotify answered the ask for the key with an error ("Service unavailable { audio key error }",
+/// after its "error audio key" line), "unanswered" for none (a timeout, the session gone).
+fn key_answered(text: &str) -> &'static str {
+    if text.ends_with("{ audio key error }") { "answered" } else { "unanswered" }
+}
+
 /// This library's own log, told to the game as well.
 struct Log;
 impl log::Log for Log {
@@ -123,8 +131,10 @@ impl log::Log for Log {
             let uri = LOADING.with(|loading| loading.borrow().clone());
             if !uri.is_empty() {
                 // Which song this key was for: librespot's own error line names none, and two songs
-                // can be loading at once (spotify_device_policy.h pairs the two).
-                tell(&["NO_KEY", &uri]);
+                // can be loading at once (spotify_device_policy.h pairs the two). Whether Spotify
+                // answered with an error (its code is only in that line: librespot does not hand it
+                // to the song's load) or no answer came.
+                tell(&["NO_KEY", &uri, key_answered(&text)]);
                 if let Some(ask) = ASK.get() {
                     let _ = ask.send(format!("retry {uri}"));
                 }
@@ -574,6 +584,15 @@ mod tests {
         assert_eq!(loading_uri("Loading <a> with Spotify URI <b>> with Spotify URI <spotify:track:x>"), Some("spotify:track:x"));
         assert_eq!(loading_uri("<Hello Juliet> (128948 ms) loaded"), None);
         assert_eq!(loading_uri("Loading <Hello Juliet>"), None);
+    }
+
+    #[test]
+    fn whether_spotify_answered_the_ask_for_a_key() {
+        // (librespot-core 0.8's error.rs and audio_key.rs: Error::unavailable(AudioKeyError::AesKey),
+        // and the timeout.)
+        assert_eq!(key_answered("Unable to load key, continuing without decryption: Service unavailable { audio key error }"), "answered");
+        assert_eq!(key_answered("Unable to load key, continuing without decryption: Aborted { audio key response timeout }"), "unanswered");
+        assert_eq!(key_answered("Unable to load key, continuing without decryption: Aborted { other end of channel disconnected }"), "unanswered");
     }
 
     #[test]
