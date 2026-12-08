@@ -73,7 +73,9 @@ namespace {
 // Extension/Multiplayer/Session/skater_copy.h): this game's alone, never in a session, nothing sent.
 // "replay" grants nothing yet: no API checks it. It stays known so a manifest that lists it still
 // loads (an unknown permission refuses the whole manifest).
-constexpr std::array<std::string_view, 75> permissions{
+// "world.lights" makes lights of the plugin's own in the game's world (reskate.world.light; Extension/World/plugin_lights.h):
+// spot lights made through the game's own light renderer, for this game alone, at most 8; nothing else of the game's.
+constexpr std::array<std::string_view, 76> permissions{
     "console", "storage", "overlay", "menu", "ui.screen", "input", "input.lease", "input.capture", "input.write", "hud", "events.tricks", "events.skater",
     "skater.read", "skater.teleport", "skater.control", "skater.animation", "trainer", "camera",
     "world.raycast", "world.vehicles", "world.physics", "world.physics.observe", "world.physics.reuse", "world.physics.follow", "world.objects", "world.entities", "world.environment", "world.ai", "travel", "session.read",
@@ -81,7 +83,7 @@ constexpr std::array<std::string_view, 75> permissions{
     "chat.send", "chat.local", "chat.commands", "server", "server.parks", "throwdowns", "replay", "music", "progression.read", "settings.read", "audio.ui", "audio", "outfit", "board", "mods.read",
     "events.physics", "game.speed", "files", "variants", "settings.write", "room", "capture", "effects", "events.physics.geometry", "viewmodel", "strings", "outfit.stand_ins",
     "objects.physics", "marker.read", "ui.models", "hud.score", "effects.game", "screen.shader", "world.shader", "world.sets", "skater.copy",
-    "files.folders", "music.listen", "game.listen"};
+    "files.folders", "music.listen", "game.listen", "world.lights"};
 // "files.folders" reads and writes files in folders beside the game that the manifest's "folders" names
 // (reskate.files with "<folder>:<path>"): for files a player keeps, shares or brings from another tool,
 // where a data folder under Mods would hide them. Never one of the game's or ReSkate's own folders.

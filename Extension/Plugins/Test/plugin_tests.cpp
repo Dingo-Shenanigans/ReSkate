@@ -1649,6 +1649,19 @@ struct FakeGame final : Game {
         return {};
     }
     void release_camera(std::string_view plugin) override { calls.push_back("camera release " + std::string(plugin)); }
+    std::vector<std::array<float, 16>> light_transforms; // every light made or moved, as it came
+    std::string world_light(std::string_view plugin, std::string_view name, std::optional<WorldLight> light) override {
+        if (!light) {
+            calls.push_back(std::format("light {} {} none", plugin, name));
+            return {};
+        }
+        light_transforms.push_back(light->transform);
+        calls.push_back(std::format("light {} {} at {:.1f} {:.1f} {:.1f} back {:.2f} {:.2f} {:.2f} lumens {:.0f} range {:.1f} beam {:.0f} core {:.0f} colour {:.2f} {:.2f} {:.2f}{}",
+                                    plugin, name, light->transform[12], light->transform[13], light->transform[14], light->transform[8], light->transform[9],
+                                    light->transform[10], light->lumens, light->range, light->beam, light->core, light->colour[0], light->colour[1],
+                                    light->colour[2], light->shadows ? " shadows" : ""));
+        return {};
+    }
     std::string freeze(std::string_view plugin, bool on) override {
         calls.push_back(std::format("freeze {} {}", plugin, on ? "on" : "off"));
         return {};
@@ -2656,7 +2669,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         for (const auto name : known_permissions()) all += (all.empty() ? "\"" : ", \"") + std::string(name) + "\"";
         const auto everything = permission_groups(parse_manifest(manifest(all)));
         const auto prompt = approval_prompt(everything);
-        check(prompt.size() < 3000, "Summaries for every capability stay concise enough for the question");
+        check(prompt.size() < 3100, "Summaries for every capability stay concise enough for the question");
         for (const auto& group : everything)
             check(approval_prompt(std::vector<PermissionGroup>{group}).find("\n- ") != std::string::npos,
                   "The question summarizes requested capabilities for " + group.category);
@@ -2679,7 +2692,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         maximal_manifest += ", " + domains + "}";
         const auto maximal_groups = permission_groups(parse_manifest(maximal_manifest));
         const auto maximal_prompt = approval_prompt(maximal_groups);
-        check(maximal_prompt.size() < 3000, "Maximum domain names do not expand the concise prompt");
+        check(maximal_prompt.size() < 3100, "Maximum domain names do not expand the concise prompt");
         const auto maximal_web = std::find_if(maximal_groups.begin(), maximal_groups.end(), [](const auto& group) { return group.category == "WEB"; });
         const auto first_host = std::string(62, 'a') + "0." + std::string(63, 'b') + "." + std::string(63, 'c') + "." + std::string(61, 'd');
         check(maximal_web != maximal_groups.end() &&
@@ -7910,6 +7923,56 @@ void plugins_reach_cruise_and_read_the_mouse() {
 // What the Filmer's port needs besides: something carried (seen by the others only), a pose only you
 // see, a step in the camera height cycle and its event, the nametags held off, the board hidden from
 // everyone, and a camcorder in the hand wear slot.
+// reskate.world.light: a spot light of the plugin's own, shining from its position along its direction (the transform's
+// back is the other way), its brightness, reach, beam and colour as given or as they come; numbers out of range refused;
+// nil takes it away; refused without "world.lights".
+void plugins_make_lights() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    host.apply({package("lamp", {{manifest_file, manifest(R"("world.lights")")}, {"plugin/main.lua", R"(
+        assert(reskate.world.light("camera", {position = vector.create(1, 2, 3), direction = vector.create(0, 0, 2), lumens = 24000, range = 15,
+            beam = 60, core = 20, colour = vector.create(1, 0.9, 0.75), shadows = false}))
+        assert(reskate.world.light("lamp", {position = vector.create(0, 5, 0), direction = vector.create(0, -1, 0)}))
+        assert(reskate.world.light("camera", nil))
+        -- Along z, with an up along it too or of no length: a light all the same (any roll).
+        assert(reskate.world.light("along z", {position = vector.create(0, 1, 0), direction = vector.create(0, 0, 1), up = vector.create(0, 0, 1)}))
+        assert(reskate.world.light("against z", {position = vector.create(0, 1, 0), direction = vector.create(0, 0, -3), up = vector.create(0, 0, 0)}))
+        assert(not pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0)}), "a direction")
+        assert(not pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0), direction = vector.create(0, 0, 0)}), "of some length")
+        assert(not pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0), beam = 200}), "beam 1 to 179")
+        assert(not pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0), beam = 30, core = 40}), "core within the beam")
+        assert(not pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0), colour = vector.create(-1, 0, 0)}), "colour 0 to 10")
+        assert(not pcall(reskate.world.light, "", nil), "a name")
+        reskate.log("lit")
+    )"}}), package("nosy", {{manifest_file, manifest(R"("world.sets")")}, {"plugin/main.lua", R"(
+        reskate.log("light " .. tostring(pcall(reskate.world.light, "a", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0)})))
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[lamp] lit"), "world.light's calls work\n" + environment.all());
+    check(game.called("light lamp camera at 1.0 2.0 3.0 back 0.00 0.00 -1.00 lumens 24000 range 15.0 beam 60 core 20 colour 1.00 0.90 0.75") &&
+              !game.called("colour 1.00 0.90 0.75 shadows"),
+          "A light as given: shining along its direction, its numbers, no shadows\n" + environment.all());
+    check(game.called("light lamp lamp at 0.0 5.0 0.0 back 0.00 1.00 0.00 lumens 12000 range 10.0 beam 70 core 35 colour 1.00 1.00 1.00 shadows"),
+          "and as it comes: straight down, white, with shadows\n" + environment.all());
+    check(game.called("light lamp camera none"), "nil takes it away");
+    check(game.called("light lamp along z at 0.0 1.0 0.0 back 0.00 0.00 -1.00") && game.called("light lamp against z at 0.0 1.0 0.0 back 0.00 0.00 1.00"),
+          "A light along z, its up along it or of no length, shines along its direction\n" + environment.all());
+    check(game.light_transforms.size() == 4, "Four lights reached the game");
+    for (const auto& t : game.light_transforms) {
+        // Rows right, up and back: finite, each of length 1 and square to the others.
+        bool square = std::all_of(t.begin(), t.end(), [](float v) { return std::isfinite(v); });
+        for (std::size_t a = 0; a < 3; ++a)
+            for (std::size_t b = 0; b < 3; ++b) {
+                const float dot = t[a * 4] * t[b * 4] + t[a * 4 + 1] * t[b * 4 + 1] + t[a * 4 + 2] * t[b * 4 + 2];
+                square = square && std::abs(dot - (a == b ? 1.0f : 0.0f)) < 1e-4f;
+            }
+        check(square, std::format("A light's transform is finite and its rows square ({} {} {} / {} {} {} / {} {} {})", t[0], t[1], t[2], t[4], t[5], t[6],
+                                  t[8], t[9], t[10]));
+    }
+    check(environment.logged("[nosy] light false") && !game.called("light nosy"), "world.light needs world.lights");
+}
+
 void plugins_carry_and_take_a_step_in_the_camera_cycle() {
     TestEnvironment environment;
     auto& game = environment.fake;
@@ -11003,6 +11066,7 @@ int main() {
         run(plugins_prepare_only_their_own_package_models);
         run(plugins_seek_only_their_own_animations);
         run(plugins_carry_and_take_a_step_in_the_camera_cycle);
+        run(plugins_make_lights);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);

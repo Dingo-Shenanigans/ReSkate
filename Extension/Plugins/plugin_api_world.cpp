@@ -320,6 +320,76 @@ struct WorldApi {
         lua_setfield(L, -2, "free");
         return 1;
     }
+    // world.light(name, {position = vector, direction = vector, up = vector, lumens = n, range = metres, beam = degrees,
+    // core = degrees, colour = vector(r, g, b), shadows = true} | nil): a spot light of the plugin's own, `name` its own (1 to
+    // 48 bytes), made through the game's own light renderer: the game lights the world with it as with its own lights,
+    // shadows too, in the replay editor's exported videos as on the screen. It shines from position along direction (`up`
+    // gives its roll; the world's up when none); lumens is its brightness (0 to 25,000,000; 12,000 when none), range how
+    // far it reaches (0.5 to 200 m; 10), beam and core how wide its beam and its bright core are (1 to 179 degrees; 70 and
+    // 35), colour its colour (each 0 to 10; white), shadows whether it casts them (true). Called again it moves and changes;
+    // nil takes it away, as does the plugin stopping or the level going. At most 8 a plugin. True, or false and why not.
+    static int world_light(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "world.lights", "reskate.world.light");
+        const auto name = checked_text(L, 1, 48, "a light's name");
+        if (name.empty()) luaL_argerror(L, 1, "a light needs a name");
+        if (lua_isnoneornil(L, 2)) return result(L, game_of(plugin).world_light(plugin.id(), name, std::nullopt));
+        luaL_checktype(L, 2, LUA_TTABLE);
+        const auto vector_field = [&](const char* field, bool required, Vec3 fallback) {
+            lua_getfield(L, 2, field);
+            Vec3 v = fallback;
+            if (lua_isnil(L, -1)) {
+                if (required) luaL_error(L, "a light needs its %s", field);
+            } else {
+                v = position_of(L, -1, field);
+            }
+            lua_pop(L, 1);
+            return v;
+        };
+        const auto position = vector_field("position", true, {});
+        const auto direction = vector_field("direction", true, {});
+        const auto up_hint = vector_field("up", false, {0, 1, 0});
+        const auto length = [](const Vec3& v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); };
+        const auto cross = [](const Vec3& a, const Vec3& b) { return Vec3{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]}; };
+        Vec3 back{0.0f - direction[0], 0.0f - direction[1], 0.0f - direction[2]}; // (0 - x: no -0 from a 0)
+        const float lb = length(back);
+        if (!(lb > 1e-4f)) luaL_error(L, "a light's direction has no length");
+        for (auto& v : back) v /= lb;
+        // Its right, square to its back and to `up`. An `up` along the direction (or of no length) gives way to the world's
+        // z, and that to its x when the light shines along z (any roll then): of two square axes one is always at least 45
+        // degrees off the direction, so the last always makes one.
+        Vec3 right{};
+        float lr = 0;
+        for (const Vec3& hint : {up_hint, Vec3{0, 0, 1}, Vec3{1, 0, 0}}) {
+            right = cross(hint, back);
+            lr = length(right);
+            if (lr > 1e-4f * length(hint)) break;
+        }
+        for (auto& v : right) v /= lr;
+        const auto up = cross(back, right);
+        Game::WorldLight light;
+        light.transform = {right[0], right[1], right[2], 0, up[0], up[1], up[2], 0, back[0], back[1], back[2], 0, position[0], position[1], position[2], 1};
+        // (Nothing but finite numbers reaches the game's renderer.)
+        for (const float v : light.transform)
+            if (!std::isfinite(v)) luaL_error(L, "a light's position and direction make no transform");
+        light.lumens = static_cast<float>(number_option(L, 2, "lumens", 12000, 0, 25000000, "lumens is 0 to 25,000,000"));
+        light.range = static_cast<float>(number_option(L, 2, "range", 10, 0.5, 200, "range is 0.5 to 200 metres"));
+        light.beam = static_cast<float>(number_option(L, 2, "beam", 70, 1, 179, "beam is 1 to 179 degrees"));
+        light.core = static_cast<float>(number_option(L, 2, "core", std::min(35.0, static_cast<double>(light.beam)), 0, 179, "core is 0 to 179 degrees"));
+        if (light.core > light.beam) luaL_error(L, "a light's core is no wider than its beam");
+        lua_getfield(L, 2, "colour");
+        if (!lua_isnil(L, -1)) {
+            if (!lua_isvector(L, -1)) luaL_error(L, "colour is a vector of red, green and blue");
+            const float* c = lua_tovector(L, -1);
+            for (std::size_t i = 0; i < 3; ++i) {
+                if (!std::isfinite(c[i]) || c[i] < 0 || c[i] > 10) luaL_error(L, "a light's colour is 0 to 10 for each of red, green and blue");
+                light.colour[i] = c[i];
+            }
+        }
+        lua_pop(L, 1);
+        light.shadows = flag_option(L, 2, "shadows", true);
+        return result(L, game_of(plugin).world_light(plugin.id(), name, light));
+    }
     // ---- trainer: one save point of the plugin's own -------------------------------------------
     static int set_point(lua_State* L) {
         auto& plugin = plugin_of(L);
@@ -4465,7 +4535,7 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
     add_functions(L, "world", {{"set_time", set_time}, {"time", time_now}, {"set_control", set_control}, {"set_park", set_park}, {"controls", controls},
                                {"controls_text", controls_text}, {"set_atmosphere", set_atmosphere}, {"pick", world_pick}, {"probe", world_probe}, {"trace", world_trace}, {"map", world_map},
                                {"shader", world_shader_set}, {"shaders", world_shaders}, {"shader_data", world_shader_data}, {"shader_anchor", world_shader_anchor},
-                               {"shader_cost", world_shader_cost}, {"shader_clock", world_shader_clock}});
+                               {"shader_cost", world_shader_cost}, {"shader_clock", world_shader_clock}, {"light", world_light}});
     add_functions(L, "travel", {{"locations", locations}, {"levels", levels}, {"go", go}, {"load", load}});
     add_functions(L, "ai", {{"spawn", ai_spawn}, {"clear", ai_clear}, {"count", ai_count}});
     add_functions(L, "session", {{"skaters", skaters}, {"tag", tag}, {"nametags", nametags}, {"joint", session_joint}, {"touch", session_touch},
