@@ -115,6 +115,9 @@ Plugin& plugin_of(lua_State* L);
 void need(lua_State* L, Plugin& plugin, const char* permission, const char* what);
 // plugin_of and need in one: the plugin calling, which has `permission`.
 Plugin& permitted(lua_State* L, const char* permission, const char* what);
+// permitted, for a plugin that runs only on the player's game (its manifest's side "client"): a Lua error for a plugin
+// of side "server" or "both", whose copies run on a lobby's host and on dedicated servers too.
+Plugin& client_permitted(lua_State* L, const char* permission, const char* what);
 // The wider set's game (plugin_game.h) the plugin's host gives it.
 Game& game_of(Plugin& plugin);
 // A per-second budget: `second` is when the second began and `count` the calls in it. False once

@@ -8026,6 +8026,24 @@ void plugins_move_exported_videos() {
               game.called("forget editor"),
           "Each reaches the game");
     check(environment.logged("[nosy] videos false false") && !game.called("pick nosy"), "reskate.videos needs its permission");
+    // A plugin of side "both" or "server" has copies on a lobby's host, whose game() is real there (plugin_runtime.cpp):
+    // refused at the API, for every function.
+    TestEnvironment server_environment;
+    server_environment.fake.videos = game.videos;
+    Host server(server_environment, Side::server, {}, "@server");
+    server.apply({package("both", {{manifest_file, manifest(R"("videos")", "both")}, {"plugin/main.lua", R"(
+        local ok, why = pcall(reskate.videos.list)
+        assert(not ok and why:find("reskate.videos.list requires a client%-only plugin"), tostring(why))
+        for _, name in {"folder", "pick_folder", "forget_folder", "open_folder", "moved"} do
+            assert(not pcall(reskate.videos[name]), name)
+        end
+        assert(not pcall(reskate.videos.move, "replay 1.mp4"))
+        reskate.log("refused")
+    )"}})});
+    running(server, "both", server_environment);
+    check(server_environment.logged("[both@server] refused") && !server_environment.fake.called("pick both@server") &&
+              !server_environment.fake.called("open both@server") && !server_environment.fake.called("move both@server replay 1.mp4"),
+          "A server copy gets none of reskate.videos\n" + server_environment.all());
 }
 
 // The windows reskate.videos opens over the game, paced (Extension/Rendering/export_videos.h WindowPace): File Explorer
