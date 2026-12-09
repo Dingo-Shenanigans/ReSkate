@@ -7989,6 +7989,11 @@ void plugins_make_lights() {
         assert(not pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0), beam = 30, core = 40}), "core within the beam")
         assert(not pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0), colour = vector.create(-1, 0, 0)}), "colour 0 to 10")
         assert(not pcall(reskate.world.light, "", nil), "a name")
+        -- A name is 1 to 48 bytes.
+        assert(reskate.world.light(string.rep("n", 48), {position = vector.create(0, 1, 0), direction = vector.create(1, 0, 0)}))
+        assert(not pcall(reskate.world.light, string.rep("n", 49), {position = vector.create(0, 1, 0), direction = vector.create(1, 0, 0)}), "a name of 48 bytes at most")
+        -- A beam under 35 degrees and no core: the core is the whole beam (no wider than it).
+        assert(reskate.world.light("narrow", {position = vector.create(0, 1, 0), direction = vector.create(1, 0, 0), beam = 20}))
         reskate.log("lit")
     )"}}), package("nosy", {{manifest_file, manifest(R"("world.sets")")}, {"plugin/main.lua", R"(
         reskate.log("light " .. tostring(pcall(reskate.world.light, "a", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0)})))
@@ -8003,7 +8008,10 @@ void plugins_make_lights() {
     check(game.called("light lamp camera none"), "nil takes it away");
     check(game.called("light lamp along z at 0.0 1.0 0.0 back 0.00 0.00 -1.00") && game.called("light lamp against z at 0.0 1.0 0.0 back 0.00 0.00 1.00"),
           "A light along z, its up along it or of no length, shines along its direction\n" + environment.all());
-    check(game.light_transforms.size() == 4, "Four lights reached the game");
+    check(game.called("light lamp " + std::string(48, 'n') + " at") && !game.called(std::string(49, 'n')), "A name is 1 to 48 bytes\n" + environment.all());
+    check(game.called("light lamp narrow at 0.0 1.0 0.0 back -1.00 0.00 0.00 lumens 12000 range 10.0 beam 20 core 20 colour"),
+          "A beam under 35 degrees with no core given is all core\n" + environment.all());
+    check(game.light_transforms.size() == 6, "Six lights reached the game");
     for (const auto& t : game.light_transforms) {
         // Rows right, up and back: finite, each of length 1 and square to the others.
         bool square = std::all_of(t.begin(), t.end(), [](float v) { return std::isfinite(v); });
