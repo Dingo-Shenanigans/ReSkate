@@ -274,6 +274,29 @@ DWORD move_unpacked(const fs::path& from, const fs::path& to) {
     }
 }
 
+// A package's folder name is cut to mods::maximum_mod_name, so two packages whose names start alike
+// share a folder: Valhalla_Industries' Street_Fighter_6_Skateboard_Deck_Collection_Vol1 and _Vol2 both
+// go into "Valhalla_Industries-Street_Fighter_6_Skateboard_Deck_Collection_", and installing one
+// replaced the other without a word. So a copy for a folder at the limit whose manifest.json names
+// a different package from the one there is refused. A folder under the limit holds the whole name, and
+// a mod without a manifest naming it is replaced as before. A copy is checked when it is installed
+// (commit), when it is put aside for the next start (install_later), and again at that start, right
+// before it goes in (apply_pending): by then the folder can hold another package.
+void refuse_other_package(const fs::path& installed, const fs::path& incoming, const std::string& name) {
+    if (name.size() < mods::maximum_mod_name) return;
+    const auto have = read_manifest(installed / mods::manifest_file);
+    const auto coming = read_manifest(incoming / mods::manifest_file);
+    const auto named = [](const std::optional<Json>& json) {
+        return json && json->contains("name") && json->at("name").is_string() && !json->at("name").string().empty();
+    };
+    if (!named(have) || !named(coming)) return;
+    const auto& have_name = have->at("name").string();
+    const auto& coming_name = coming->at("name").string();
+    if (lower(have_name) == lower(coming_name)) return;
+    throw OtherPackageInstalled(coming_name + " was not installed: its folder, " + name + " (a name cut to " +
+        std::to_string(mods::maximum_mod_name) + " characters), holds " + have_name + ". Nothing was replaced.");
+}
+
 // Moves the finished staging folder into place, replacing only when asked. The copy it
 // replaces (an update, mostly) is deleted for good rather than recycled: it is moved aside
 // into the staging folder first, so a new copy that cannot go in leaves the old one where it was.
@@ -283,6 +306,7 @@ void commit(const fs::path& mods, const Staging& staging, const std::string& nam
     fs::path aside;
     if (fs::exists(target, error)) {
         if (!replace) throw AlreadyInstalled(name);
+        refuse_other_package(target, staging.path(), name);
         aside = staging.path().parent_path() / (from_utf8(name).wstring() + L".replaced");
         fs::remove_all(aside, error);
         if (!MoveFileExW(target.c_str(), aside.c_str(), MOVEFILE_WRITE_THROUGH))
@@ -948,11 +972,43 @@ void write_removals(const fs::path& mods, const std::vector<std::string>& names)
     if (!MoveFileExW(temporary.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         fail("Could not note the mod to uninstall.");
 }
+
+// A waiting copy that is refused (OtherPackageInstalled) leaves the queue whole before any of it is deleted.
+// Deleted where it waited, it was cut short at a file still open, often with its manifest.json gone already, and
+// the next start took what was left for a copy that names no package and moved it over the package installed.
+// So it is moved into this dot folder of the pending folder, which pending() passes by, and deleted there; what
+// cannot be deleted yet is deleted at the next start. A copy that cannot be moved (Windows will not rename a folder
+// while a file in it is open) stays as it is, manifest and all, and is refused again at the next start.
+constexpr wchar_t refused_folder[] = L".refused";
+// Returns 0 once the copy is out of the queue, or the Windows error that kept it there.
+DWORD drop_refused(const fs::path& mods, const std::string& name) {
+    const auto refused = pending_root(mods) / refused_folder;
+    const auto out = refused / from_utf8(name);
+    std::error_code error;
+    fs::remove_all(out, error);
+    fs::create_directories(refused, error);
+    const DWORD kept = MoveFileExW((pending_root(mods) / from_utf8(name)).c_str(), out.c_str(), MOVEFILE_WRITE_THROUGH) ? ERROR_SUCCESS : GetLastError();
+    if (!kept) fs::remove_all(out, error);
+    if (fs::is_empty(refused, error)) fs::remove(refused, error);
+    return kept;
+}
 } // namespace
 
 std::string install_later(const fs::path& mods, const fs::path& source, const Progress& progress,
                           const std::atomic<bool>& cancel, const InstallOptions& options) {
     const auto name = install(pending_root(mods), source, true, progress, cancel, options);
+    // The waiting copy goes over the installed one at the next start, so it is held to the same check
+    // now, and apply_pending checks it again then.
+    const auto copy = pending_root(mods) / from_utf8(name);
+    try {
+        refuse_other_package(mods / from_utf8(name), copy, name);
+    } catch (const OtherPackageInstalled&) {
+        // (If it cannot leave the queue, the next start refuses it.)
+        drop_refused(mods, name);
+        std::error_code error;
+        if (fs::is_empty(pending_root(mods), error)) fs::remove(pending_root(mods), error);
+        throw;
+    }
     auto removals = read_removals(mods);
     if (std::erase(removals, name)) write_removals(mods, removals);
     return name;
@@ -984,17 +1040,42 @@ Pending pending(const fs::path& mods) noexcept {
 std::vector<std::string> apply_pending(const fs::path& mods) noexcept {
     std::vector<std::string> lines;
     try {
-        const auto waiting = pending(mods);
-        if (waiting.updates.empty() && waiting.removals.empty()) return lines;
         const auto root = pending_root(mods);
+        {
+            // What was left of copies refused at an earlier start: out of the queue already, so only deleted.
+            std::error_code error;
+            fs::remove_all(root / refused_folder, error);
+        }
+        const auto waiting = pending(mods);
+        if (waiting.updates.empty() && waiting.removals.empty()) {
+            std::error_code error;
+            if (fs::is_empty(root, error)) fs::remove(root, error);
+            return lines;
+        }
         for (const auto& name : waiting.updates) {
             const auto target = mods / from_utf8(name), copy = root / from_utf8(name);
             const auto aside = root / (from_utf8(name).wstring() + L".replaced");
             std::error_code error;
             fs::remove_all(aside, error);
-            if (fs::exists(target, error) && !MoveFileExW(target.c_str(), aside.c_str(), MOVEFILE_WRITE_THROUGH)) {
-                lines.push_back("The update of " + name + " waits: its folder is in use (Windows error " + std::to_string(GetLastError()) + ").");
-                continue;
+            if (fs::exists(target, error)) {
+                // install_later checked the copy against the package installed when it was put aside, but the
+                // folder can hold another package by now: the installed one moved out of Mods and one whose name
+                // is cut to the same folder installed in its place. A copy put aside by an older build was never
+                // checked. The installed package stays, and the copy is dropped rather than refused again at
+                // every start (drop_refused: out of the queue first, then deleted).
+                try {
+                    refuse_other_package(target, copy, name);
+                } catch (const OtherPackageInstalled& other) {
+                    const auto kept = drop_refused(mods, name);
+                    lines.push_back(kept ? "The update of " + name + " is refused, and its copy waits whole to be refused again at the next start: it is in use (Windows error " +
+                                               std::to_string(kept) + "). " + other.what()
+                                         : "The update of " + name + " was dropped: " + other.what());
+                    continue;
+                }
+                if (!MoveFileExW(target.c_str(), aside.c_str(), MOVEFILE_WRITE_THROUGH)) {
+                    lines.push_back("The update of " + name + " waits: its folder is in use (Windows error " + std::to_string(GetLastError()) + ").");
+                    continue;
+                }
             }
             if (!MoveFileExW(copy.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) {
                 const auto code = GetLastError();
