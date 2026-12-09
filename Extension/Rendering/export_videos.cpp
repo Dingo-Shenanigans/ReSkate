@@ -320,7 +320,10 @@ std::string open_folder(std::string_view plugin) {
             try {
                 std::error_code error;
                 fs::create_directories(path, error);
+                // (COM up on this thread first: ShellExecuteW's verbs may use it)
+                const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
                 ShellExecuteW(nullptr, L"explore", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                if (SUCCEEDED(com)) CoUninitialize();
             } catch (...) {
             }
         }).detach();
