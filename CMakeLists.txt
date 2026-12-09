@@ -363,6 +363,10 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS AND WIN32)
     add_executable(dingosdk_inside_slots_tests Extension/UI/Overlay/Test/inside_slots_tests.cpp)
     target_include_directories(dingosdk_inside_slots_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME world_shader_inside_slots COMMAND dingosdk_inside_slots_tests)
+    # The world's depth not copied from a batch that reused its memory after finishing it (depth_reuse.h).
+    add_executable(dingosdk_depth_reuse_tests Extension/UI/Overlay/Test/depth_reuse_tests.cpp)
+    target_include_directories(dingosdk_depth_reuse_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME world_shader_depth_reuse COMMAND dingosdk_depth_reuse_tests)
     # The camera a world shader's picture is found with (picture_camera.h): the renderer's own view while it is this picture's.
     add_executable(dingosdk_picture_camera_tests Extension/UI/Overlay/Test/picture_camera_tests.cpp)
     target_include_directories(dingosdk_picture_camera_tests PRIVATE "${PROJECT_SOURCE_DIR}")
