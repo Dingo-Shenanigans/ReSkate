@@ -429,6 +429,16 @@ struct FakeGame final : Game {
         atmosphere_set.insert(atmosphere_set.end(), values.begin(), values.end());
         return {};
     }
+    std::vector<bool> foot_sounds_set;
+    std::string skater_foot_sounds(std::string_view, bool on) override {
+        foot_sounds_set.push_back(on);
+        return {};
+    }
+    std::vector<std::pair<bool, bool>> air_sounds_set; // on, flicks
+    std::string skater_air_sounds(std::string_view, bool on, bool flicks) override {
+        air_sounds_set.emplace_back(on, flicks);
+        return {};
+    }
     std::optional<std::uint32_t> surface_set;
     std::uint32_t surface_fields{};
     std::string skater_surface_sound(std::string_view, std::optional<std::uint32_t> word, std::uint32_t fields) override {
@@ -2030,6 +2040,35 @@ void the_skater_surface_sound_is_set_for_some_fields() {
     )")});
     running(denied, "surface-denied", denied_environment);
     check(!denied_environment.fake.surface_set, "a plugin without skater.control set no surface sound");
+}
+
+void the_skater_air_and_foot_sounds_are_kept_quiet_and_given_back() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("air-sounds", R"(
+        assert(reskate.skater.air_sounds(false))
+        assert(reskate.skater.air_sounds(false, true))
+        assert(not pcall(reskate.skater.air_sounds, 0), "on is a boolean")
+        assert(not pcall(reskate.skater.air_sounds, false, 1), "flicks is a boolean")
+        assert(not pcall(reskate.skater.air_sounds), "on is needed")
+        assert(reskate.skater.air_sounds(true))
+        assert(reskate.skater.foot_sounds(false))
+        assert(not pcall(reskate.skater.foot_sounds, "no"), "on is a boolean")
+        assert(reskate.skater.foot_sounds(true))
+    )", R"("skater.control")")});
+    running(host, "air-sounds", environment);
+    check(environment.fake.air_sounds_set == std::vector<std::pair<bool, bool>>{{false, false}, {false, true}, {true, false}},
+          "air_sounds passes quiet, quiet but for flicks, then the game's own, on");
+    check(environment.fake.foot_sounds_set == std::vector<bool>{false, true}, "foot_sounds passes quiet, then the game's own, on");
+    TestEnvironment denied_environment;
+    Host denied(denied_environment, Side::client);
+    denied.apply({script("air-sounds-denied", R"(
+        assert(not pcall(reskate.skater.air_sounds, false), "needs skater.control")
+        assert(not pcall(reskate.skater.foot_sounds, false), "needs skater.control")
+    )")});
+    running(denied, "air-sounds-denied", denied_environment);
+    check(denied_environment.fake.air_sounds_set.empty() && denied_environment.fake.foot_sounds_set.empty(),
+          "a plugin without skater.control kept no sound quiet");
 }
 
 void a_variant_can_wait_for_the_next_launch() {
@@ -11009,6 +11048,7 @@ int main() {
         run(a_plugin_holds_a_trainer_preset);
         run(a_plugin_reads_the_replay_time);
         run(the_skater_surface_sound_is_set_for_some_fields);
+        run(the_skater_air_and_foot_sounds_are_kept_quiet_and_given_back);
         run(the_time_of_day_and_world_controls_are_read);
         run(ui_value_reservations_enforce_limits_and_collisions);
         run(plugins_publish_only_their_own_ui_values);
