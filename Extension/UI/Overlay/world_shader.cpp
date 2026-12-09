@@ -1112,8 +1112,8 @@ cbuffer ReSkateWorld : register(b0) {
 Texture2D<float4> picture : register(t0);
 Texture2D<float> depth : register(t1);
 Texture2D<uint2> stencil : register(t4); // (the game's own stencil plane here: its stencil in .g)
-Texture3D<float4> reskate_shown_table : register(t11);
-Texture3D<float4> reskate_unshown_table : register(t12);
+Texture3D<float4> reskate_shown_table : register(t12);
+Texture3D<float4> reskate_unshown_table : register(t13);
 SamplerState reskate_linear : register(s0);
 struct Interpolated { float4 position : SV_Position; float2 uv : TEXCOORD0; };
 Interpolated vs_main(uint id : SV_VertexID) {
