@@ -65,6 +65,9 @@ struct State {
     // has ever stored one plus one. The bound grows before the component is stored.
     std::array<std::atomic<Address>, max_remote_players> components{};
     std::atomic<std::size_t> bound{};
+    // The board quiet in the air (and whether flicks still sound), the feet quiet; and the game's own flags to be put back
+    // once, as one of them goes (set_air_sounds_quiet, set_foot_sounds_quiet).
+    std::atomic<bool> air_quiet{}, air_flicks{}, feet_quiet{}, flags_restore{};
 };
 State &state() {
     static auto *s = new State;
@@ -152,9 +155,9 @@ void submit_hook(Address handle, const NativeAudioFrame *frame) {
         s.submit(handle, frame); // Every other skater's sound goes on unchanged.
         return;
     }
-    // The local skater's. Until a plugin first sets a surface sound (surface_used), it goes on as the game
-    // gave it and is only read afterwards, for a session's capture, as before. From then on it is read
-    // first, its surface sound put in while one is set, and passed on.
+    // The local skater's. Until a plugin first changes it (surface_used: a surface sound, or the air or foot
+    // sounds kept quiet), it goes on as the game gave it and is only read afterwards, for a session's capture,
+    // as before. From then on it is read first, what is asked for put in, and passed on.
     const bool shaping = s.surface_used.load(std::memory_order_acquire);
     NativeAudioFrame snapshot, given, full;
     bool read = false, send_full = false;
@@ -199,6 +202,27 @@ void submit_hook(Address handle, const NativeAudioFrame *frame) {
                     full = *s.as_given;
                     copy(&full, &given, masks.data());
                     send_full = true;
+                }
+                // The board quiet in the air, or the feet: their flags put into every update, the whole state sent (a value
+                // the game did not mark as changed is not read); and the game's own put back once as they go, or a step or
+                // a jump would be heard wrong until the game next changed one.
+                const bool air = s.air_quiet.load(std::memory_order_acquire), feet = s.feet_quiet.load(std::memory_order_acquire);
+                if (air || feet || s.flags_restore.exchange(false, std::memory_order_acq_rel)) {
+                    if (!send_full) {
+                        full = *s.accumulated;
+                        copy(&full, &snapshot, masks.data());
+                        if (sound_word) put_surface_sound(s, full, sound_word);
+                        send_full = true;
+                    }
+                    NativeAudioFrame game = *s.as_given; // the game's own state as it now is: as given, with this update's changes
+                    copy(&game, &given, masks.data());
+                    const auto own = [&](std::size_t at) { return audio_value<std::uint8_t>(game, at); };
+                    // In the air: 0, but the game's own while the board is being flicked when flicks are kept.
+                    const bool flicked = s.air_flicks.load(std::memory_order_acquire) && own(audio_unflicked_flag) == 0;
+                    audio_put(full, audio_airborne_flag, air && !flicked ? std::uint8_t{0} : own(audio_airborne_flag));
+                    // The feet held at 0: either value quiets the steps, and 0 is what both are while riding, so riding's
+                    // sounds are as the game has them.
+                    for (const auto foot : audio_foot_flags) audio_put(full, foot, feet ? std::uint8_t{0} : own(foot));
                 }
                 if (send_full) {
                     for (const auto off : {0x164, 0x130, 0x124})
@@ -328,15 +352,29 @@ void prepare_audio_capture(Address base, const NativeFrame &local) noexcept {
         s.capture_issue = e.what();
     }
 }
+// The local sound followed from now on (read, changed and passed on): what the game has sent so far kept as it gave it
+// (nothing was changed until now), given back when what changed it goes.
+void follow_local_sound() noexcept {
+    auto &s = state();
+    if (s.surface_used.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(s.mutex);
+    *s.as_given = *s.accumulated;
+    s.surface_used.store(true, std::memory_order_release);
+}
+void set_air_sounds_quiet(bool quiet, bool flicks) noexcept {
+    auto &s = state();
+    if (quiet) follow_local_sound();
+    s.air_flicks.store(quiet && flicks, std::memory_order_release);
+    if (s.air_quiet.exchange(quiet, std::memory_order_acq_rel) && !quiet) s.flags_restore.store(true, std::memory_order_release);
+}
+void set_foot_sounds_quiet(bool quiet) noexcept {
+    auto &s = state();
+    if (quiet) follow_local_sound();
+    if (s.feet_quiet.exchange(quiet, std::memory_order_acq_rel) && !quiet) s.flags_restore.store(true, std::memory_order_release);
+}
 void set_surface_sound(std::uint32_t word, std::uint32_t fields) noexcept {
     auto &s = state();
-    if (word && !s.surface_used.load(std::memory_order_acquire)) {
-        // What the game has sent so far, as it gave it (nothing was changed until now): given back when the
-        // surface sound goes.
-        std::lock_guard lock(s.mutex);
-        *s.as_given = *s.accumulated;
-        s.surface_used.store(true, std::memory_order_release);
-    }
+    if (word) follow_local_sound();
     s.surface_sound.store(0, std::memory_order_release);
     s.surface_fields.store(fields, std::memory_order_release);
     s.surface_sound.store(word, std::memory_order_release);
