@@ -415,6 +415,7 @@ std::string last_level_destination() noexcept {
     }
 }
 std::uint64_t level_changes() noexcept { return observer().level_changes.load(std::memory_order_acquire); }
+bool level_transitions_followed() noexcept { return observer().active.load(std::memory_order_acquire); }
 bool level_content_active() noexcept {
     try {
         auto& o = observer();

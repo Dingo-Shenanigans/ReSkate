@@ -185,6 +185,8 @@ std::string set(std::uintptr_t base, std::string_view owner, std::string_view na
         auto& s = state();
         std::lock_guard lock(s.mutex);
         if (light && (!base || !check(s, base))) return "this game build's light renderer is not the one known";
+        // (Without the hook the ledger is never told a level started either, and makes none.)
+        if (light && !level_transitions_followed()) return "the game's level changes are not followed (no transition hook), so no lights are made";
         GameRenderer game(base);
         return s.ledger.set(game, now(base), owner, name, light);
     } catch (...) {
