@@ -8131,6 +8131,18 @@ void videos_are_moved_on_a_folder_of_the_tests() {
     // A source that is not there.
     moved = export_videos::move_file(game / "skate-2026-11-20_17-50-06.mp4", clips);
     check(moved.to.empty() && moved.why == "Windows could not move it (error 2)", "A video that is not there is said so: " + moved.why);
+    // Whether the game has let a video go: one it writes is not, one others read is.
+    const auto writing = video("five");
+    {
+        std::ofstream writer(writing, std::ios::binary | std::ios::app);
+        check(!export_videos::let_go(writing), "A video open for writing is the game's still");
+    }
+    check(export_videos::let_go(writing), "and let go once closed");
+    {
+        std::ifstream reader(writing, std::ios::binary);
+        check(export_videos::let_go(writing), "A video open for reading is let go: the check shares reading");
+    }
+    check(!export_videos::let_go(game / "skate-2026-11-20_17-50-06.mp4"), "One that is not there is not");
 }
 #endif
 

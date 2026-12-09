@@ -137,7 +137,8 @@ void forget(std::string_view plugin);
 // A name in `folder` not taken yet: "name.mp4", else "name (2).mp4", "name (3).mp4", ... (a name whose ".part" is there is
 // taken too: a copy of it may be under way, or left).
 std::filesystem::path free_name(const std::filesystem::path& folder, const std::filesystem::path& name);
-// The game still has a video while it cannot be opened alone (it is writing or finishing it).
+// The game still has a video while it cannot be opened for reading beside its other readers (the game is writing or
+// finishing it): a handle open for writing refuses it, one open for reading does not.
 bool let_go(const std::filesystem::path& path);
 // `source` moved into `folder` under a name not taken yet (free_name). Blocking: for a thread of its own. On the same
 // drive it is renamed, which is atomic: the file is whole under its real name or not there at all. To another drive (or
