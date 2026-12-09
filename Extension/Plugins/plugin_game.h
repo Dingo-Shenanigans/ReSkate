@@ -948,7 +948,8 @@ public:
     virtual void forget_video_folder(std::string_view /*plugin*/) {}
     virtual std::string open_video_folder(std::string_view /*plugin*/) { return unavailable; }
     // One of them moved into that folder on a thread of its own ("" started, or why not), and how the moves ended since
-    // the plugin last asked: `to` its name in the folder, else `why` it stays where the game put it.
+    // the plugin last asked: `to` its name in the folder, `why` what went wrong, or both when it was copied there but the
+    // game's file could not be deleted (export_videos::Moved).
     virtual std::string move_video(std::string_view /*plugin*/, std::string_view /*name*/) { return unavailable; }
     struct VideoMove {
         std::string name, to, why;

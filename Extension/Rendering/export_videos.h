@@ -94,7 +94,9 @@ inline bool left_part_name(std::string_view name) {
     return true;
 }
 struct Moved {
-    std::string name, to, why; // `to`: its name in the folder; `why`: "" moved, else why it stays where the game put it
+    // `to`: its name in the folder ("" it is not there); `why`: "" moved, else what went wrong. Both at once: it was copied
+    // there, but the game's file could not be deleted, so the game lists it still.
+    std::string name, to, why;
 };
 // How the plugin's moves have ended since it last asked.
 std::vector<Moved> moved(std::string_view plugin);

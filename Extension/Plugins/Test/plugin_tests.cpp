@@ -1684,7 +1684,9 @@ struct FakeGame final : Game {
     std::string move_video(std::string_view plugin, std::string_view name) override {
         if (video_folder(plugin).empty()) return "the player has picked no folder for its videos";
         calls.push_back(std::format("move {} {}", plugin, name));
-        video_moves_made[std::string(plugin)].push_back({std::string(name), std::string(name), {}});
+        // (The second one is copied, but the game's file stays: `to` and `why` both.)
+        video_moves_made[std::string(plugin)].push_back(
+            {std::string(name), std::string(name), name.starts_with("locked") ? "it was copied there, but the game's file could not be deleted (error 32)" : ""});
         return {};
     }
     std::vector<VideoMove> video_moves(std::string_view plugin) override {
@@ -8003,6 +8005,9 @@ void plugins_move_exported_videos() {
         local moves = reskate.videos.moved()
         assert(#moves == 1 and moves[1].name == "replay 1.mp4" and moves[1].to == "replay 1.mp4" and moves[1].why == nil, "how it ended")
         assert(#reskate.videos.moved() == 0, "said once")
+        assert(reskate.videos.move("locked.mp4"))
+        moves = reskate.videos.moved()
+        assert(#moves == 1 and moves[1].to == "locked.mp4" and moves[1].why:find("could not be deleted"), "copied, but the game's file stays: both said")
         assert(not pcall(reskate.videos.move, string.rep("x", 300)), "a name is a file's")
         assert(reskate.videos.open_folder())
         reskate.videos.forget_folder()

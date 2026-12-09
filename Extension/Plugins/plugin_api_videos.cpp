@@ -82,8 +82,9 @@ int videos_move(lua_State* L) {
     lua_pushlstring(L, why.data(), why.size());
     return 2;
 }
-// videos.moved(): how the plugin's moves have ended since it last asked: {{name, to (its name in the folder) or why
-// (it stays where the game put it)}, ...}.
+// videos.moved(): how the plugin's moves have ended since it last asked: {{name, to (its name in the folder), why (what
+// went wrong)}, ...}: one of the two, or both when it was copied there but the game's file could not be deleted (the game
+// lists it still, and moving it again would make a " (2)" copy).
 int videos_moved(lua_State* L) {
     auto& plugin = permitted(L, "videos", "reskate.videos.moved");
     const auto moves = game_of(plugin).video_moves(plugin.id());
@@ -93,10 +94,11 @@ int videos_moved(lua_State* L) {
         lua_createtable(L, 0, 2);
         lua_pushlstring(L, move.name.data(), move.name.size());
         lua_setfield(L, -2, "name");
-        if (move.why.empty()) {
+        if (!move.to.empty()) {
             lua_pushlstring(L, move.to.data(), move.to.size());
             lua_setfield(L, -2, "to");
-        } else {
+        }
+        if (!move.why.empty()) {
             lua_pushlstring(L, move.why.data(), move.why.size());
             lua_setfield(L, -2, "why");
         }

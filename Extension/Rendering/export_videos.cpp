@@ -358,8 +358,12 @@ std::string move(std::string_view plugin, std::string_view name) {
                         }
                         if (MoveFileExW(part.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) { // (never over a file)
                             done = true;
-                            if (!DeleteFileW(source.c_str()))
+                            if (!DeleteFileW(source.c_str())) {
+                                // The plugin is told too (`to` and `why` both): the game still lists the video, and a
+                                // second move of it would make a " (2)" copy.
+                                result.why = std::format("it was copied there, but the game's file could not be deleted (error {})", GetLastError());
                                 logging::log(logging::Level::warning, logging::Channel::plugins, "Plugin {}: the video {} was copied but the game's file could not be deleted (error {}).", owner, video, GetLastError());
+                            }
                         } else {
                             code = GetLastError();
                             DeleteFileW(part.c_str());
