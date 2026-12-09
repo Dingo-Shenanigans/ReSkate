@@ -345,13 +345,15 @@ struct WorldApi {
     }
     // world.light(name, {position = vector, direction = vector, up = vector, lumens = n, range = metres, beam = degrees,
     // core = degrees, colour = vector(r, g, b), shadows = false} | nil): a spot light of the plugin's own, `name` its own (1 to
-    // 48 bytes), made through the game's own light renderer: the game lights the world with it as with its own lights,
-    // shadows too, in the replay editor's exported videos as on the screen. It shines from position along direction (`up`
-    // gives its roll; the world's up when none); lumens is its brightness (0 to 25,000,000; 12,000 when none), range how
-    // far it reaches (0.5 to 200 m; 10), beam and core how wide its beam and its bright core are (1 to 179 degrees; 70 and
-    // 35), colour its colour (each 0 to 10; white), shadows whether it casts them (false: at most 4 lights cast shadows at
-    // once, all plugins together, each a shadow map drawn every frame). Called again it moves and changes;
-    // nil takes it away, as does the plugin stopping or the level going. At most 8 a plugin. True, or false and why not.
+    // 48 bytes, no control characters), made through the game's own light renderer: the game lights the world with it as
+    // with its own lights, shadows too, in the replay editor's exported videos as on the screen. It shines from position
+    // along direction (`up` gives its roll; the world's up when none); lumens is its brightness (0 to 25,000,000; 12,000 when
+    // none), range how far it reaches (0.5 to 200 m; 10), beam how wide its beam is (1 to 179 degrees across; 70), core how
+    // wide the bright core inside it is (0 degrees to the beam; 35, or the whole beam when that is narrower), colour its
+    // colour (each 0 to 10; white), shadows whether it casts them (false: at most 4 lights cast shadows at once, all plugins
+    // together, each a shadow map drawn every frame). No other field. Called again it moves and changes; nil takes it away,
+    // as does the plugin stopping or the client leaving the level. Made only while a level is active; at most 8 lights a
+    // plugin and 32 for all plugins together. True, or false and why not.
     static int world_light(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "world.lights", "reskate.world.light");
