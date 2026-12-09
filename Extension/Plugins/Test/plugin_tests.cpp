@@ -8211,6 +8211,22 @@ void a_failed_light_change_or_move_is_said_and_counted() {
     check(ledger.set(game, now, "lamp", "a", std::nullopt).empty() && game.called("destroy 0x1000 0x60000001"), "a light is still taken away\n" + game.all());
 }
 
+// A light the renderer makes of another kind (an ID whose top three bits are not a PBR spot light's) is destroyed again
+// before the failure is said, not left behind; no ID at all destroys nothing.
+void a_light_of_another_kind_is_destroyed_again() {
+    FakeLights game;
+    plugin_lights::Ledger ledger;
+    const plugin_lights::Now now{0x1000, 1};
+    (void)ledger.before_transition(game, now, 13);
+    game.next = 0x40000007; // kind 2
+    check(ledger.set(game, now, "lamp", "a", lamp_at(0)) == "the game's renderer would not make it" && ledger.size() == 0, "a light of another kind is a failure");
+    check(game.called("destroy 0x1000 0x40000007") && game.count("destroy") == 1, "and is destroyed again\n" + game.all());
+    check(game.warnings.size() == 1 && game.warnings[0].find("(0x40000007)") != std::string::npos, "and said in the log");
+    game.next = 0; // none made
+    check(ledger.set(game, now, "lamp", "a", lamp_at(0)) == "the game's renderer would not make it" && game.count("destroy") == 1,
+          "no light made, none destroyed\n" + game.all());
+}
+
 // The level count (level_loading.h level_changes()) moves on exactly where a world ends for the world's objects
 // (world_entities_contract.h WorldObjectLifetime): Leaving sublevel (22) too, the way from one custom map to another.
 void the_level_count_ends_a_world_where_its_objects_do() {
@@ -11364,6 +11380,7 @@ int main() {
         run(lights_are_destroyed_when_their_world_ends);
         run(a_light_is_never_destroyed_by_an_old_id);
         run(a_failed_light_change_or_move_is_said_and_counted);
+        run(a_light_of_another_kind_is_destroyed_again);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);

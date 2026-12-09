@@ -58,6 +58,8 @@ std::string Ledger::set(Renderer& game, Now now, std::string_view owner, std::st
         const auto id = game.make(now.renderer, *light);
         if (!id || (id >> 29) != lights::kind_pbr_spot) {
             ++failures_;
+            // A light of another kind may have been made all the same: it is taken away again, not left behind.
+            if (id) (void)game.destroy(now.renderer, id);
             game.warn(std::format("the renderer would not make {}'s light {} (0x{:08x}).", owner, name, id));
             return "the game's renderer would not make it";
         }
