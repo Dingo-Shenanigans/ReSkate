@@ -1,4 +1,5 @@
 #include "plugin_game_runtime.h"
+#include "plugin_runtime.h" // (a plugin's fingerprint and developer mode, for its video folder)
 #include "Extension/Input/native_input_source.h"
 #include "Extension/Input/native_input_capture.h"
 #include "Extension/Input/pad_output_publication.h"
@@ -2561,11 +2562,16 @@ public:
         for (auto& video : export_videos::list()) result.push_back({std::move(video.name), video.bytes, video.written, video.ready});
         return result;
     }
-    std::string video_folder(std::string_view plugin) override { return export_videos::folder_shown(plugin); }
-    std::string pick_video_folder(std::string_view plugin, std::string_view title) override { return export_videos::pick_folder(plugin, title); }
+    // Whose video folder (export_videos::Owner): the plugin, by its id and the fingerprint of its files as its approval is
+    // kept by, followed as they change in developer mode.
+    static export_videos::Owner video_owner(std::string_view plugin) { return {std::string(plugin), fingerprint_of(plugin), developer_mode()}; }
+    std::string video_folder(std::string_view plugin) override { return export_videos::folder_shown(video_owner(plugin)); }
+    std::string pick_video_folder(std::string_view plugin, std::string_view title) override {
+        return export_videos::pick_folder(video_owner(plugin), title);
+    }
     void forget_video_folder(std::string_view plugin) override { export_videos::forget_folder(plugin); }
-    std::string open_video_folder(std::string_view plugin) override { return export_videos::open_folder(plugin); }
-    std::string move_video(std::string_view plugin, std::string_view name) override { return export_videos::move(plugin, name); }
+    std::string open_video_folder(std::string_view plugin) override { return export_videos::open_folder(video_owner(plugin)); }
+    std::string move_video(std::string_view plugin, std::string_view name) override { return export_videos::move(video_owner(plugin), name); }
     std::vector<VideoMove> video_moves(std::string_view plugin) override {
         std::vector<VideoMove> result;
         for (auto& move : export_videos::moved(plugin)) result.push_back({std::move(move.name), std::move(move.to), std::move(move.why)});

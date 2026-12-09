@@ -30,7 +30,8 @@ int videos_list(lua_State* L) {
     return 1;
 }
 // videos.folder(): the name of the folder the player picked for this plugin's videos, to show ("Clips", never its
-// path, and "your user folder" for the player's own: export_videos::folder_name); nil while there is none.
+// path, and "your user folder" for the player's own: export_videos::folder_name); nil while there is none, and once the
+// plugin's files change (an update) until the player picks one again (export_videos::Owner).
 int videos_folder(lua_State* L) {
     auto& plugin = client_permitted(L, "videos", "reskate.videos.folder");
     const auto folder = game_of(plugin).video_folder(plugin.id());

@@ -50,7 +50,7 @@ struct State {
     bool loaded{};
     bool cleaning{}; // remove_left_parts is under way: a move waits for it (cleaned), or its .part could go mid-copy
     std::condition_variable cleaned;
-    std::map<std::string, std::string, std::less<>> folders; // plugin -> its folder (UTF-8)
+    std::map<std::string, Kept, std::less<>> folders; // plugin -> its folder (UTF-8), and the fingerprint it was picked for
     std::map<std::string, std::vector<Moved>, std::less<>> results;
     std::set<std::string, std::less<>> moving; // the game's videos being moved, by name
     std::vector<Video> listed;
@@ -87,8 +87,10 @@ void read_folders(State& s) {
         text << in.rdbuf();
         const auto json = Json::parse(text.str());
         if (!json.is_object()) return;
-        for (const auto& [plugin, folder] : json.items())
-            if (folder.is_string()) s.folders[plugin] = folder.string();
+        for (const auto& [plugin, kept] : json.items())
+            if (kept.is_object() && kept.contains("folder") && kept.at("folder").is_string())
+                s.folders[plugin] = {kept.at("folder").string(),
+                                     kept.contains("fingerprint") && kept.at("fingerprint").is_string() ? kept.at("fingerprint").string() : std::string()};
     } catch (const std::exception& error) {
         logging::log(logging::Level::warning, logging::Channel::plugins, "Plugins' video folders could not be read: {}.", error.what());
     }
@@ -107,7 +109,11 @@ void save(const State& s) {
     temporary += L".tmp";
     try {
         Json json = Json::object();
-        for (const auto& [plugin, folder] : s.folders) json[plugin] = folder;
+        for (const auto& [plugin, kept] : s.folders) {
+            auto& item = json[plugin];
+            item["folder"] = kept.folder;
+            item["fingerprint"] = kept.fingerprint;
+        }
         std::error_code error;
         fs::create_directories(file.parent_path(), error);
         {
@@ -158,8 +164,8 @@ void remove_left_parts() {
                 {
                     std::lock_guard lock(s.mutex);
                     load(s);
-                    for (const auto& [plugin, folder] : s.folders)
-                        if (!folder.empty()) folders.insert(from_utf8(folder));
+                    for (const auto& [plugin, kept] : s.folders) // (every folder kept: a .part is left by whoever's move)
+                        if (!kept.folder.empty()) folders.insert(from_utf8(kept.folder));
                 }
                 for (const auto& folder : folders)
                     for (const auto& name : remove_left_parts_in(folder))
@@ -209,16 +215,21 @@ std::vector<Video> list() {
     return s.listed;
 }
 
-std::string folder(std::string_view plugin) {
+std::string folder(const Owner& owner) {
     auto& s = state();
     std::lock_guard lock(s.mutex);
     load(s);
-    const auto found = s.folders.find(plugin);
-    return found == s.folders.end() ? std::string() : found->second;
+    const auto found = s.folders.find(owner.id);
+    if (found == s.folders.end() || !owns(owner, found->second)) return {};
+    if (found->second.fingerprint != owner.fingerprint) { // (developer mode: the folder follows the plugin's files, as its approval does)
+        found->second.fingerprint = owner.fingerprint;
+        save(s);
+    }
+    return found->second.folder;
 }
 
-std::string folder_shown(std::string_view plugin) {
-    const auto chosen = folder(plugin);
+std::string folder_shown(const Owner& owner) {
+    const auto chosen = folder(owner);
     if (chosen.empty()) return {};
     static const std::string profile = [] { // (the player's user folder, C:\Users\<name>)
         PWSTR raw{};
@@ -230,7 +241,8 @@ std::string folder_shown(std::string_view plugin) {
     return folder_name(chosen, profile);
 }
 
-std::string pick_folder(std::string_view plugin, std::string_view title) {
+std::string pick_folder(const Owner& who, std::string_view title) {
+    const std::string_view plugin = who.id;
     {
         // One picker at a time, every plugin's counted (the paces say whose is open).
         auto& s = state();
@@ -246,10 +258,10 @@ std::string pick_folder(std::string_view plugin, std::string_view title) {
             caption = wide.substr(0, 120);
         }
         const auto start_in = [&] {
-            const auto chosen = folder(plugin);
+            const auto chosen = folder(who);
             return chosen.empty() ? game_folder() : from_utf8(chosen);
         }();
-        std::thread([owner = std::string(plugin), caption, start_in] {
+        std::thread([owner = std::string(plugin), fingerprint = who.fingerprint, caption, start_in] {
             // (Nothing may leave a thread of its own: the game would close.)
             try {
                 std::string chosen;
@@ -284,7 +296,7 @@ std::string pick_folder(std::string_view plugin, std::string_view title) {
                     auto& s = state();
                     std::lock_guard lock(s.mutex);
                     load(s);
-                    s.folders[owner] = chosen;
+                    s.folders[owner] = {chosen, fingerprint};
                     save(s);
                     logging::log(logging::Level::info, logging::Channel::plugins, "Plugin {}: its videos go to {}.", owner, chosen);
                 }
@@ -306,8 +318,9 @@ void forget_folder(std::string_view plugin) {
     if (s.folders.erase(std::string(plugin))) save(s);
 }
 
-std::string open_folder(std::string_view plugin) {
-    const auto chosen = folder(plugin);
+std::string open_folder(const Owner& who) {
+    const std::string_view plugin = who.id;
+    const auto chosen = folder(who);
     const auto path = chosen.empty() ? game_folder() : from_utf8(chosen);
     if (path.empty()) return "there is no folder to open";
     {
@@ -333,9 +346,10 @@ std::string open_folder(std::string_view plugin) {
     return {};
 }
 
-std::string move(std::string_view plugin, std::string_view name) {
+std::string move(const Owner& who, std::string_view name) {
+    const std::string_view plugin = who.id;
     if (!plain_name(name)) return "a video is named by its file's name";
-    const auto chosen = folder(plugin);
+    const auto chosen = folder(who);
     if (chosen.empty()) return "the player has picked no folder for its videos (reskate.videos.pick_folder)";
     const auto game = game_folder();
     if (game.empty()) return "the game has no videos folder";

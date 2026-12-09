@@ -8106,6 +8106,18 @@ void a_video_folder_is_told_by_its_name() {
           "A folder in it is told by its name, as the player named it");
     check(export_videos::folder_name("C:\\Users\\Someone", "") == "Someone", "with no profile known, the name");
 }
+// Whose a folder the player picked is (Extension/Rendering/export_videos.h Owner): the plugin's files' it was picked for.
+void a_video_folder_is_kept_for_the_plugin_it_was_picked_for() {
+    namespace export_videos = dingosdk::export_videos;
+    const export_videos::Kept kept{"D:\\Clips", "3-aaaa"};
+    check(export_videos::owns({"inbox", "3-aaaa", false}, kept), "The folder is the plugin's whose files it was picked for");
+    check(!export_videos::owns({"inbox", "4-bbbb", false}, kept),
+          "and not a plugin's under the same folder name with other files: another plugin installed there later, or the plugin updated");
+    check(export_videos::owns({"inbox", "4-bbbb", true}, kept), "In developer mode it follows the plugin's files, as its approval does");
+    check(!export_videos::owns({"inbox", "", true}, kept) && !export_videos::owns({"inbox", "", false}, {"D:\\Clips", ""}),
+          "A plugin whose fingerprint is not known has none");
+    check(!export_videos::owns({"inbox", "3-aaaa", true}, {"", "3-aaaa"}), "nor is a folder kept with no path anyone's");
+}
 #ifdef _WIN32
 // The file work of a video move (Extension/Rendering/export_videos.h, export_videos_files.cpp), on a folder of the tests'
 // own: the game's folder and the plugin's, both on this drive, the copy to another drive asked for by name.
@@ -11347,6 +11359,7 @@ int main() {
         run(a_plugins_windows_are_paced);
         run(a_left_video_part_is_told_from_a_players_files);
         run(a_video_folder_is_told_by_its_name);
+        run(a_video_folder_is_kept_for_the_plugin_it_was_picked_for);
         run(a_video_is_named_by_its_file);
 #ifdef _WIN32
         run(videos_are_moved_on_a_folder_of_the_tests);

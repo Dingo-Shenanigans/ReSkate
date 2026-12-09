@@ -9,8 +9,9 @@
 // The videos the game exports from its replay editor (MP4 or WebM, in its own Videos folder under the local app data
 // ReSkate gives it: Extension/Boot/user_data_redirect.h, so a launch with a separate user-data root sees that root's
 // videos and never the player's, and the unmodded game's folder is never read), listed for plugins and moved for them
-// into a folder the player picks with Windows' folder picker, which ReSkate keeps for each plugin
-// (plugin_video_folders.json in ReSkate's user-data root, beside the plugin approvals). A plugin names a video by its
+// into a folder the player picks with Windows' folder picker, which ReSkate keeps for each plugin while its files are the
+// ones it was picked for (Owner; plugin_video_folders.json in ReSkate's user-data root, beside the plugin approvals). A
+// plugin names a video by its
 // file's name alone: it never has a path (of its folder it is told the name alone: folder_name), and never reads or
 // writes a file of the player's. (reskate.videos)
 //
@@ -25,10 +26,28 @@ struct Video {
 };
 // The game's videos, newest first, at most 500 (the oldest past that are left out; looked at again at most twice a second).
 std::vector<Video> list();
+// Whose folder: a plugin, by its id (its folder's name) and the fingerprint of its files as its approval is kept by
+// (Extension/Plugins/plugin_approval.h). The folder the player picks is kept with that fingerprint, and is the plugin's
+// while its files are the ones it was picked for: another plugin installed later under the same folder name has none until
+// the player picks one for it, nor has the plugin once its files change (an update, which the player approves again). In
+// developer mode (`follows`), where a plugin's approval follows its files as they change, its folder follows them too.
+struct Owner {
+    std::string id, fingerprint;
+    bool follows{};
+};
+// A folder kept for a plugin: where the player picked, and the fingerprint of the plugin's files then.
+struct Kept {
+    std::string folder, fingerprint;
+};
+// Whether a folder kept is the owner's: picked for these files, or in developer mode for any of a plugin under that name
+// (as its approval is). Never while the plugin's fingerprint is not known. Pure (tested).
+inline bool owns(const Owner& owner, const Kept& kept) {
+    return !owner.fingerprint.empty() && !kept.folder.empty() && (owner.follows || kept.fingerprint == owner.fingerprint);
+}
 // The folder the player picked for the plugin's videos ("" none): its path, ReSkate's own.
-std::string folder(std::string_view plugin);
+std::string folder(const Owner& owner);
 // What the plugin is told of it (reskate.videos.folder): folder_name of that path, "" while there is none.
-std::string folder_shown(std::string_view plugin);
+std::string folder_shown(const Owner& owner);
 // A folder's own name, never its path (which names the Windows user, as C:\Users\<name>\... does): "Clips" for
 // D:\Videos\Clips, and a drive's root its drive ("D:"). The player's user folder itself (`profile`, C:\Users\<name>;
 // picking it is common) is "your user folder", so that its name is not handed over either. What a plugin is told is still
@@ -54,11 +73,11 @@ inline std::string folder_name(std::string_view path, std::string_view profile) 
 }
 // Windows' folder picker over the game, on a thread of its own: the folder picked becomes the plugin's. "" when it
 // opened, else why not (one picker at a time, every plugin's counted, and a plugin's paced: WindowPace).
-std::string pick_folder(std::string_view plugin, std::string_view title);
+std::string pick_folder(const Owner& owner, std::string_view title);
 void forget_folder(std::string_view plugin);
 // File Explorer on the plugin's folder (the game's Videos folder while it has none). "" when it opened, else why not
 // (paced: WindowPace).
-std::string open_folder(std::string_view plugin);
+std::string open_folder(const Owner& owner);
 
 // How often a plugin opens a window over the game, so that none, buggy or not, buries the game in them: File Explorer
 // once every window_pause_ms at most, and its folder picker one at a time and not again until window_pause_ms after the
@@ -91,7 +110,7 @@ struct WindowPace {
 // renamed to its name once whole, and only then is the game's file deleted (move_file). A game closed, or the power cut,
 // mid-copy therefore leaves a ".part" file and never a partial video under a real name; the next start removes it
 // (remove_left_parts) from the plugins' folders. "" when it started, else why not.
-std::string move(std::string_view plugin, std::string_view name);
+std::string move(const Owner& owner, std::string_view name);
 // Once as ReSkate starts, on a thread of its own: deletes the ".part" files left by moves that did not finish, in the
 // plugins' folders (only names left_part_name accepts). A move started before it is done waits for it, for 30 s at most.
 void remove_left_parts();
