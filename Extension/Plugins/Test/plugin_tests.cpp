@@ -7983,9 +7983,9 @@ void plugins_reach_cruise_and_read_the_mouse() {
           "skater.animation, skater.read, skater.control, input and overlay are needed\n" + environment.all());
 }
 
-// What the Filmer's port needs besides: something carried (seen by the others only), a pose only you
-// see, a step in the camera height cycle and its event, the nametags held off, the board hidden from
-// everyone, and a camcorder in the hand wear slot.
+// reskate.videos (Extension/Plugins/plugin_api_videos.cpp): the game's exported videos listed by name, a folder picked and
+// told by its name alone, a video moved and how it went, File Explorer opened, the folder forgotten; its permission, and
+// client-only plugins.
 void plugins_move_exported_videos() {
     TestEnvironment environment;
     auto& game = environment.fake;
@@ -8041,9 +8041,8 @@ void plugins_move_exported_videos() {
           "A server copy gets none of reskate.videos\n" + server_environment.all());
 }
 
-// The windows reskate.videos opens over the game, paced (Extension/Rendering/export_videos.h WindowPace): File Explorer
-// once every 5 seconds, and the folder picker one at a time and not again until 5 seconds after it closed, however long
-// it was open.
+// A ".part" file a video move left (Extension/Rendering/export_videos.h left_part_name): a name the game exports plus
+// ".part", and never a player's own file.
 void a_left_video_part_is_told_from_a_players_files() {
     namespace export_videos = dingosdk::export_videos;
     check(export_videos::left_part_name("skate-2026-11-20_17-50-05.mp4.part"), "a game video's .part is ReSkate's");
@@ -8060,6 +8059,9 @@ void a_left_video_part_is_told_from_a_players_files() {
     check(!export_videos::left_part_name("skate-2026-11-2x_17-50-05.mp4.part"), "nor a stamp with a letter");
     check(!export_videos::left_part_name(".part") && !export_videos::left_part_name(""), "nor nothing");
 }
+// The windows reskate.videos opens over the game, paced (Extension/Rendering/export_videos.h WindowPace): File Explorer
+// once every 5 seconds, and the folder picker one at a time and not again until 5 seconds after it closed, however long
+// it was open.
 void a_plugins_windows_are_paced() {
     namespace export_videos = dingosdk::export_videos;
     export_videos::WindowPace pace;
@@ -8157,6 +8159,9 @@ void videos_are_moved_on_a_folder_of_the_tests() {
 }
 #endif
 
+// What the Filmer's port needs besides: something carried (seen by the others only), a pose only you
+// see, a step in the camera height cycle and its event, the nametags held off, the board hidden from
+// everyone, and a camcorder in the hand wear slot.
 void plugins_carry_and_take_a_step_in_the_camera_cycle() {
     TestEnvironment environment;
     auto& game = environment.fake;

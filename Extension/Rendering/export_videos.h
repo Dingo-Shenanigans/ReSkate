@@ -53,7 +53,7 @@ inline std::string folder_name(std::string_view path, std::string_view profile) 
     return std::string(cut == std::string_view::npos ? path : path.substr(cut + 1));
 }
 // Windows' folder picker over the game, on a thread of its own: the folder picked becomes the plugin's. "" when it
-// opened, else why not (one picker at a time, and a plugin's paced: WindowPace).
+// opened, else why not (one picker at a time, every plugin's counted, and a plugin's paced: WindowPace).
 std::string pick_folder(std::string_view plugin, std::string_view title);
 void forget_folder(std::string_view plugin);
 // File Explorer on the plugin's folder (the game's Videos folder while it has none). "" when it opened, else why not
@@ -113,7 +113,7 @@ inline bool left_part_name(std::string_view name) {
     else if (ends(".webm")) name.remove_suffix(5);
     else return false;
     constexpr std::string_view stamp = "skate-0000-00-00_00-00-00"; // 0: a digit
-    if (name.size() < stamp.size() || name.substr(0, 6) != "skate-") return false;
+    if (name.size() < stamp.size()) return false;
     for (std::size_t i = 0; i < stamp.size(); ++i)
         if (stamp[i] == '0' ? (name[i] < '0' || name[i] > '9') : name[i] != stamp[i]) return false;
     name.remove_prefix(stamp.size());
@@ -153,7 +153,8 @@ struct Moved {
 };
 // How the plugin's moves have ended since it last asked.
 std::vector<Moved> moved(std::string_view plugin);
-// The plugin stopped: what its moves came to is let go (its folder is kept for when it is back).
+// The plugin stopped: what its moves came to is let go (its folder is kept for when it is back). A move of its still
+// under way finishes and adds its result afterwards, for the plugin to read if it is started again.
 void forget(std::string_view plugin);
 
 // ---- the file work (export_videos_files.cpp; Windows) ------------------------------------------------------------------

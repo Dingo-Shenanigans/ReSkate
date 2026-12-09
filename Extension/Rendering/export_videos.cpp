@@ -11,7 +11,6 @@
 #include <shellapi.h>
 #include <wrl/client.h>
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cwctype>
@@ -123,7 +122,6 @@ void save(const State& s) {
         logging::log(logging::Level::warning, logging::Channel::plugins, "Plugins' video folders could not be saved: {}.", error.what());
     }
 }
-std::atomic<bool> picking{};
 // A plugin's folder picker closed (or could not open): another may open, and that plugin's next waits from now.
 void picker_closed(std::string_view plugin) noexcept {
     try {
@@ -132,7 +130,6 @@ void picker_closed(std::string_view plugin) noexcept {
         pace_of(s, plugin).closed(now_ms());
     } catch (...) {
     }
-    picking.store(false);
 }
 }
 
@@ -234,16 +231,15 @@ std::string folder_shown(std::string_view plugin) {
 }
 
 std::string pick_folder(std::string_view plugin, std::string_view title) {
-    if (picking.exchange(true)) return "a folder picker is open already";
+    {
+        // One picker at a time, every plugin's counted (the paces say whose is open).
+        auto& s = state();
+        std::lock_guard lock(s.mutex);
+        for (const auto& [other, pace] : s.paces)
+            if (pace.picker_open && other != plugin) return "a folder picker is open already";
+        if (auto why = pace_of(s, plugin).picker(now_ms()); !why.empty()) return why;
+    }
     try {
-        {
-            auto& s = state();
-            std::lock_guard lock(s.mutex);
-            if (auto why = pace_of(s, plugin).picker(now_ms()); !why.empty()) {
-                picking.store(false);
-                return why;
-            }
-        }
         std::wstring caption;
         {
             const auto wide = from_utf8(title.empty() ? std::string_view("Where your videos go") : title).wstring();

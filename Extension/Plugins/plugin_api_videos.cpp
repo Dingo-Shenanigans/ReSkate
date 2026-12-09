@@ -44,11 +44,7 @@ int videos_folder(lua_State* L) {
 int videos_pick_folder(lua_State* L) {
     auto& plugin = client_permitted(L, "videos", "reskate.videos.pick_folder");
     const std::string title = lua_isnoneornil(L, 1) ? std::string() : checked_text(L, 1, 120, "a picker's title");
-    const auto why = game_of(plugin).pick_video_folder(plugin.id(), title);
-    lua_pushboolean(L, why.empty());
-    if (why.empty()) return 1;
-    lua_pushlstring(L, why.data(), why.size());
-    return 2;
+    return result(L, game_of(plugin).pick_video_folder(plugin.id(), title));
 }
 // videos.forget_folder(): videos stay where the game puts them again.
 int videos_forget_folder(lua_State* L) {
@@ -60,22 +56,14 @@ int videos_forget_folder(lua_State* L) {
 // once every 5 seconds. true, or false and why it did not open.
 int videos_open_folder(lua_State* L) {
     auto& plugin = client_permitted(L, "videos", "reskate.videos.open_folder");
-    const auto why = game_of(plugin).open_video_folder(plugin.id());
-    lua_pushboolean(L, why.empty());
-    if (why.empty()) return 1;
-    lua_pushlstring(L, why.data(), why.size());
-    return 2;
+    return result(L, game_of(plugin).open_video_folder(plugin.id()));
 }
 // videos.move(name): one of the game's videos (a name videos.list gave, ready) moved into the plugin's folder, on a
 // thread of its own; videos.moved() says how it ended. true, or false and why it cannot start.
 int videos_move(lua_State* L) {
     auto& plugin = client_permitted(L, "videos", "reskate.videos.move");
     const auto name = checked_text(L, 1, 260, "a video's name");
-    const auto why = game_of(plugin).move_video(plugin.id(), name);
-    lua_pushboolean(L, why.empty());
-    if (why.empty()) return 1;
-    lua_pushlstring(L, why.data(), why.size());
-    return 2;
+    return result(L, game_of(plugin).move_video(plugin.id(), name));
 }
 // videos.moved(): how the plugin's moves have ended since it last asked: {{name, to (its name in the folder), why (what
 // went wrong)}, ...}: one of the two, or both when it was copied there but the game's file could not be deleted (the game
