@@ -8035,17 +8035,18 @@ namespace plugin_lights = dingosdk::plugin_lights;
 struct FakeLights final : plugin_lights::Renderer {
     std::vector<std::string> calls, warnings;
     std::uint32_t next = 0x60000001;
+    bool fail_change{}, fail_move{}; // (a fault, as the game's calls catch one)
     std::uint32_t make(std::uintptr_t renderer, const plugin_lights::Light&) override {
         calls.push_back(std::format("make {:#x} {:#x}", renderer, next));
         return next++;
     }
     bool change(std::uintptr_t renderer, std::uint32_t id, const plugin_lights::Light&, plugin_lights::Marks marks) override {
         calls.push_back(std::format("change {:#x} {:#x} a {:#x} b {:#x}", renderer, id, marks.a, marks.b));
-        return true;
+        return !fail_change;
     }
     bool move(std::uintptr_t renderer, std::uint32_t id, const std::array<float, 16>& transform) override {
         calls.push_back(std::format("move {:#x} {:#x} to {} {} {}", renderer, id, transform[12], transform[13], transform[14]));
-        return true;
+        return !fail_move;
     }
     bool destroy(std::uintptr_t renderer, std::uint32_t id) override {
         calls.push_back(std::format("destroy {:#x} {:#x}", renderer, id));
@@ -8178,6 +8179,36 @@ void a_light_is_never_destroyed_by_an_old_id() {
     check(ledger.set(game, {0x1000, 2}, "lamp", "e", lamp_at(0)).empty() && ledger.set(game, {0x1000, 2}, "lamp", "e", std::nullopt).empty() &&
               game.called("destroy 0x1000 0x60000005"),
           "a light of the level and renderer of now is destroyed\n" + game.all());
+}
+
+// A change or a move the renderer fails is said (false and why) and counted with the failures to make a light; after 8 the
+// renderer is asked for nothing more, so one that faults every frame is not called every frame. Taking a light away is
+// still asked.
+void a_failed_light_change_or_move_is_said_and_counted() {
+    FakeLights game;
+    plugin_lights::Ledger ledger;
+    const plugin_lights::Now now{0x1000, 1};
+    (void)ledger.before_transition(game, now, 13);
+    auto light = lamp_at(0);
+    check(ledger.set(game, now, "lamp", "a", light).empty(), "a light is made");
+    game.fail_change = game.fail_move = true;
+    light.colour = {1, 0, 0};
+    check(ledger.set(game, now, "lamp", "a", light) == "the game's renderer would not change it", "a failed change is said");
+    light.colour = {1, 1, 1};
+    light.transform[12] = 1;
+    check(ledger.set(game, now, "lamp", "a", light) == "the game's renderer would not move it", "a failed move is said");
+    for (int i = 2; i < 8; ++i) {
+        light.transform[12] = static_cast<float>(i);
+        check(ledger.set(game, now, "lamp", "a", light) == "the game's renderer would not move it", std::format("failure {} is said", i + 1));
+    }
+    const auto calls = game.calls.size();
+    const std::string stopped = "the game's renderer failed 8 times: no light is made, changed or moved any more";
+    light.transform[12] = 9;
+    check(ledger.set(game, now, "lamp", "a", light) == stopped && game.calls.size() == calls, "after 8 failures the renderer is not asked to move\n" + game.all());
+    light.colour = {0, 1, 0};
+    check(ledger.set(game, now, "lamp", "a", light) == stopped && ledger.set(game, now, "lamp", "b", lamp_at(1)) == stopped && game.calls.size() == calls,
+          "nor to change a light, or make one\n" + game.all());
+    check(ledger.set(game, now, "lamp", "a", std::nullopt).empty() && game.called("destroy 0x1000 0x60000001"), "a light is still taken away\n" + game.all());
 }
 
 // The level count (level_loading.h level_changes()) moves on exactly where a world ends for the world's objects
@@ -11332,6 +11363,7 @@ int main() {
         run(lights_are_made_only_while_a_level_is_active);
         run(lights_are_destroyed_when_their_world_ends);
         run(a_light_is_never_destroyed_by_an_old_id);
+        run(a_failed_light_change_or_move_is_said_and_counted);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);

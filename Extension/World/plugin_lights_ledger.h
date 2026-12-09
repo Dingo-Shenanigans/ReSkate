@@ -75,5 +75,7 @@ private:
     std::uint32_t failures_{};
     world_entities::detail::WorldObjectLifetime lifetime_;
 };
-inline constexpr std::uint32_t most_failures = 8; // the renderer's failures to make a light before none is asked for again
+// How many times the renderer may fail to make, change or move a light (a fault, caught) before it is asked for none of
+// those again: one that faults every frame is not called every frame for as long as a plugin keeps asking.
+inline constexpr std::uint32_t most_failures = 8;
 } // namespace dingosdk::plugin_lights

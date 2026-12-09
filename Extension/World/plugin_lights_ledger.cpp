@@ -49,12 +49,12 @@ std::string Ledger::set(Renderer& game, Now now, std::string_view owner, std::st
         made_.erase(found); // made in a renderer, or a level, that is gone
         found = made_.end();
     }
+    if (failures_ >= most_failures) return std::format("the game's renderer failed {} times: no light is made, changed or moved any more", most_failures);
     if (found == made_.end()) {
         std::size_t own = 0;
         for (const auto& [k, m] : made_) own += k.first == owner;
         if (own >= most_each) return std::format("a plugin has at most {} lights", most_each);
         if (made_.size() >= most_lights) return std::format("plugins have at most {} lights together", most_lights);
-        if (failures_ >= most_failures) return "the game's renderer would not make lights";
         const auto id = game.make(now.renderer, *light);
         if (!id || (id >> 29) != lights::kind_pbr_spot) {
             ++failures_;
@@ -65,14 +65,24 @@ std::string Ledger::set(Renderer& game, Now now, std::string_view owner, std::st
         return {};
     }
     // Changed: only what changed, marked, and the renderer asked nothing when nothing did (a light that follows the
-    // camera is set every frame); moved where it moved.
+    // camera is set every frame); moved where it moved. A failure is said, and counted.
     auto& m = found->second;
-    if (const auto marked = marks(m.light, *light); marked && game.change(now.renderer, m.id, *light, marked)) {
+    if (const auto marked = marks(m.light, *light)) {
+        if (!game.change(now.renderer, m.id, *light, marked)) {
+            ++failures_;
+            return "the game's renderer would not change it";
+        }
         const auto transform = m.light.transform;
         m.light = *light;
         m.light.transform = transform;
     }
-    if (light->transform != m.light.transform && game.move(now.renderer, m.id, light->transform)) m.light.transform = light->transform;
+    if (light->transform != m.light.transform) {
+        if (!game.move(now.renderer, m.id, light->transform)) {
+            ++failures_;
+            return "the game's renderer would not move it";
+        }
+        m.light.transform = light->transform;
+    }
     return {};
 }
 
