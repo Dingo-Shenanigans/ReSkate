@@ -46,8 +46,10 @@ Moved move_file(const fs::path& source, const fs::path& folder, bool copy) {
         copy = code == ERROR_NOT_SAME_DEVICE;
     }
     if (copy) {
-        // Another drive: copy under <name>.part, so that a game closed mid-copy leaves no partial video under a real name,
-        // then rename it whole and only then delete the game's file.
+        // Another drive: copy under <name>.part, so that a game closed mid-copy leaves no partial video under a real name;
+        // write the copy through to the disk (CopyFileExW does not, and MOVEFILE_WRITE_THROUGH flushes the rename alone, so
+        // after a power cut the file could stand under its real name with its contents not yet written while the game's was
+        // gone); then rename it whole and only then delete the game's file.
         for (int attempt = 0; attempt < 3; ++attempt) {
             if (attempt) target = free_name(folder, source.filename()); // (the name was taken meanwhile)
             auto part = target;
@@ -57,6 +59,16 @@ Moved move_file(const fs::path& source, const fs::path& folder, bool copy) {
                 if (code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS) continue;
                 DeleteFileW(part.c_str());
                 break;
+            }
+            {
+                const HANDLE file = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                const bool written = file != INVALID_HANDLE_VALUE && FlushFileBuffers(file);
+                if (!written) code = GetLastError();
+                if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+                if (!written) {
+                    DeleteFileW(part.c_str());
+                    break;
+                }
             }
             if (MoveFileExW(part.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) { // (never over a file)
                 result.to = path_utf8(target.filename());
