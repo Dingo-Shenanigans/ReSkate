@@ -61,7 +61,10 @@ struct InstallOptions {
 // version ("Team-Map-1.0.0.zip" installs as Team-Map). With `replace`, an
 // installed mod of the same name is deleted for good once the new copy is in, unless its folder
 // name is cut to the limit and its manifest.json names another package (OtherPackageInstalled).
-// Throws a user-facing message; a failed or cancelled install leaves the Mods folder as it was.
+// The install is what was asked for last, so it takes back an update or uninstall of the mod that the
+// game left waiting for its next start (install_later, remove_later); one whose copy is in use fails it.
+// Throws a user-facing message; a failed or cancelled install leaves the Mods folder, and what waits, as
+// it was.
 std::string install(const std::filesystem::path& mods_root, const std::filesystem::path& source, bool replace,
                     const Progress& progress, const std::atomic<bool>& cancel, const InstallOptions& options = {});
 
@@ -151,7 +154,8 @@ Pending pending(const std::filesystem::path& mods_root) noexcept;
 // each mod to remove to the Recycle Bin. What could not be done stays for the next try, except a
 // copy whose folder now holds another package (OtherPackageInstalled): the installed package is left
 // as it was and the copy moved out of the queue, then deleted (kept whole, and refused again, only if
-// it cannot be moved). Never throws;
+// it cannot be moved). A copy whose mod is no longer installed (uninstalled after the update was put aside)
+// is dropped the same way. Never throws;
 // returns what happened, a line each, for the log.
 std::vector<std::string> apply_pending(const std::filesystem::path& mods_root) noexcept;
 

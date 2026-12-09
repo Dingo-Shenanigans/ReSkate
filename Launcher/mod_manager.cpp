@@ -297,6 +297,17 @@ void refuse_other_package(const fs::path& installed, const fs::path& incoming, c
         std::to_string(mods::maximum_mod_name) + " characters), holds " + have_name + ". Nothing was replaced.");
 }
 
+// What the game left waiting for a mod (install_later, remove_later) and an install of that mod took back:
+// its waiting copy, moved out of the queue whole, and whether an uninstall of it was dropped. The functions
+// are below, with the rest of the waiting changes.
+struct TakenBack {
+    fs::path copy;     // where the waiting copy went, or empty when none waited
+    bool removal{};
+};
+TakenBack take_back_waiting(const fs::path& mods, const std::string& name);
+void put_back_waiting(const fs::path& mods, const std::string& name, const TakenBack& taken);
+void delete_taken(const fs::path& mods, const fs::path& copy);
+
 // Moves the finished staging folder into place, replacing only when asked. The copy it
 // replaces (an update, mostly) is deleted for good rather than recycled: it is moved aside
 // into the staging folder first, so a new copy that cannot go in leaves the old one where it was.
@@ -312,12 +323,25 @@ void commit(const fs::path& mods, const Staging& staging, const std::string& nam
         if (!MoveFileExW(target.c_str(), aside.c_str(), MOVEFILE_WRITE_THROUGH))
             fail("Could not replace " + name + ": close anything using its files (the game, an editor) and try again.");
     }
+    // This install is what was asked for last, so an update or uninstall of the mod that the game left for the
+    // next start is taken back here, and read here, right before the new copy goes in. Left waiting, that start
+    // moved the older waiting copy over this one, or uninstalled the mod just installed. (An install into the
+    // waiting queue itself, install_later's, finds nothing waiting there.)
+    TakenBack taken;
+    try {
+        taken = take_back_waiting(mods, name);
+    } catch (...) {
+        if (!aside.empty()) MoveFileExW(aside.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH);
+        throw;
+    }
     if (const auto code = move_unpacked(staging.path(), target)) {
         if (!aside.empty()) MoveFileExW(aside.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH);
+        put_back_waiting(mods, name, taken);
         fail("Could not move the mod into the Mods folder (Windows error " + std::to_string(code) + ").");
     }
     // (Whatever of it cannot be deleted now goes with the staging folder.)
     if (!aside.empty()) fs::remove_all(aside, error);
+    delete_taken(mods, taken.copy);
 }
 
 // miniz is built without stdio, so the archive is read through a handle.
@@ -973,24 +997,78 @@ void write_removals(const fs::path& mods, const std::vector<std::string>& names)
         fail("Could not note the mod to uninstall.");
 }
 
-// A waiting copy that is refused (OtherPackageInstalled) leaves the queue whole before any of it is deleted.
+// A waiting copy that is refused (OtherPackageInstalled), dropped or taken back leaves the queue whole before any
+// of it is deleted.
 // Deleted where it waited, it was cut short at a file still open, often with its manifest.json gone already, and
 // the next start took what was left for a copy that names no package and moved it over the package installed.
 // So it is moved into this dot folder of the pending folder, which pending() passes by, and deleted there; what
 // cannot be deleted yet is deleted at the next start. A copy that cannot be moved (Windows will not rename a folder
-// while a file in it is open) stays as it is, manifest and all, and is refused again at the next start.
+// while a file in it is open) stays as it is, manifest and all, and is refused (or dropped) again at the next start.
 constexpr wchar_t refused_folder[] = L".refused";
-// Returns 0 once the copy is out of the queue, or the Windows error that kept it there.
-DWORD drop_refused(const fs::path& mods, const std::string& name) {
+// Moves the copy waiting for `name` into the refused folder, whole. Returns 0 and where it went, or the
+// Windows error that kept it in the queue.
+DWORD leave_queue(const fs::path& mods, const std::string& name, fs::path& out) {
     const auto refused = pending_root(mods) / refused_folder;
-    const auto out = refused / from_utf8(name);
+    out = refused / from_utf8(name);
     std::error_code error;
     fs::remove_all(out, error);
     fs::create_directories(refused, error);
-    const DWORD kept = MoveFileExW((pending_root(mods) / from_utf8(name)).c_str(), out.c_str(), MOVEFILE_WRITE_THROUGH) ? ERROR_SUCCESS : GetLastError();
-    if (!kept) fs::remove_all(out, error);
+    return MoveFileExW((pending_root(mods) / from_utf8(name)).c_str(), out.c_str(), MOVEFILE_WRITE_THROUGH) ? ERROR_SUCCESS : GetLastError();
+}
+// Deletes a copy leave_queue moved out (empty `copy`: none), then the refused folder and the queue's own folder if
+// nothing is left in them.
+void delete_taken(const fs::path& mods, const fs::path& copy) {
+    std::error_code error;
+    if (!copy.empty()) fs::remove_all(copy, error);
+    const auto refused = pending_root(mods) / refused_folder;
     if (fs::is_empty(refused, error)) fs::remove(refused, error);
+    if (fs::is_empty(pending_root(mods), error)) fs::remove(pending_root(mods), error);
+}
+// Returns 0 once the copy is out of the queue, or the Windows error that kept it there.
+DWORD drop_refused(const fs::path& mods, const std::string& name) {
+    fs::path out;
+    const auto kept = leave_queue(mods, name, out);
+    delete_taken(mods, kept ? fs::path() : out);
     return kept;
+}
+
+// For commit: the waiting copy of `name` leaves the queue the way a refused one does, whole and before any of it is
+// deleted, so a copy cut short cannot be left to go in at the next start. One that cannot leave the queue (a file of
+// it is open) fails the install before anything changed. An uninstall of `name` waiting is dropped.
+TakenBack take_back_waiting(const fs::path& mods, const std::string& name) {
+    TakenBack taken;
+    std::error_code error;
+    if (fs::exists(pending_root(mods) / from_utf8(name), error)) {
+        if (const auto code = leave_queue(mods, name, taken.copy)) {
+            delete_taken(mods, {});
+            fail("Could not install " + name + ": an update of it that the game left for the next start is in use (Windows error " +
+                 std::to_string(code) + "). Close anything using its files and try again.");
+        }
+    }
+    auto removals = read_removals(mods);
+    if (std::erase_if(removals, [&](const std::string& other) { return lower(other) == lower(name); })) {
+        try {
+            write_removals(mods, removals);
+        } catch (...) {
+            put_back_waiting(mods, name, taken);
+            throw;
+        }
+        taken.removal = true;
+    }
+    return taken;
+}
+
+// For an install that failed after take_back_waiting: what it took back waits again, as it did.
+void put_back_waiting(const fs::path& mods, const std::string& name, const TakenBack& taken) {
+    if (!taken.copy.empty()) {
+        MoveFileExW(taken.copy.c_str(), (pending_root(mods) / from_utf8(name)).c_str(), MOVEFILE_WRITE_THROUGH);
+        delete_taken(mods, {});
+    }
+    if (taken.removal) {
+        auto removals = read_removals(mods);
+        removals.push_back(name);
+        try { write_removals(mods, removals); } catch (...) {}
+    }
 }
 } // namespace
 
@@ -1076,6 +1154,15 @@ std::vector<std::string> apply_pending(const fs::path& mods) noexcept {
                     lines.push_back("The update of " + name + " waits: its folder is in use (Windows error " + std::to_string(GetLastError()) + ").");
                     continue;
                 }
+            } else if (!error) {
+                // The game puts an update aside only for a mod that is installed (install_later), so one whose mod is
+                // gone now was uninstalled since: in the launcher, or its folder deleted. Moved in, it put back the mod
+                // that was taken out. It is dropped the way a refused one is.
+                const auto kept = drop_refused(mods, name);
+                lines.push_back(kept ? "The update of " + name + " is dropped, as " + name + " is no longer installed, but its copy is in use (Windows error " +
+                                           std::to_string(kept) + ") and waits to be dropped at the next start."
+                                     : "The update of " + name + " was dropped: " + name + " is no longer installed.");
+                continue;
             }
             if (!MoveFileExW(copy.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) {
                 const auto code = GetLastError();
