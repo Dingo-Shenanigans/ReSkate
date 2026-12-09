@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cwctype>
 #include <filesystem>
 #include <format>
@@ -51,6 +52,8 @@ bool plain_name(std::string_view name) {
 struct State {
     std::mutex mutex;
     bool loaded{};
+    bool cleaning{}; // remove_left_parts is under way: a move waits for it (cleaned), or its .part could go mid-copy
+    std::condition_variable cleaned;
     std::map<std::string, std::string, std::less<>> folders; // plugin -> its folder (UTF-8)
     std::map<std::string, std::vector<Moved>, std::less<>> results;
     std::set<std::string, std::less<>> moving; // the game's videos being moved, by name
@@ -125,29 +128,43 @@ void picker_closed(std::string_view plugin) noexcept {
 }
 }
 
-// A game closed in the middle of a copy to another drive leaves "<video>.part" in the player's folder: the folders ReSkate
-// knows (the plugins' and the game's own) are cleaned once as ReSkate starts, on a thread of its own (the folders' file is
-// read there too). Only names left_part_name accepts go, never another file of the player's.
+// A game closed in the middle of a copy to another drive leaves "<video>.part" in the player's folder: the plugins' folders
+// (a move writes its .part there, never in the game's) are cleaned once as ReSkate starts, on a thread of its own (the
+// folders' file is read there too). Only names left_part_name accepts go, never another file of the player's. The plugins
+// load meanwhile: a move started before the cleanup is done waits for it (`cleaning`), so that a slow scan (a folder on a
+// network or a USB drive) never removes the .part of a copy under way.
 void remove_left_parts() {
+    auto& s = state();
+    {
+        std::lock_guard lock(s.mutex);
+        s.cleaning = true;
+    }
+    const auto done = [&s] {
+        {
+            std::lock_guard lock(s.mutex);
+            s.cleaning = false;
+        }
+        s.cleaned.notify_all();
+    };
     try {
-        std::thread([] {
+        std::thread([&s, done] {
             try {
                 std::set<fs::path> folders;
                 {
-                    auto& s = state();
                     std::lock_guard lock(s.mutex);
                     load(s);
                     for (const auto& [plugin, folder] : s.folders)
                         if (!folder.empty()) folders.insert(from_utf8(folder));
                 }
-                if (const auto game = game_folder(); !game.empty()) folders.insert(game);
                 for (const auto& folder : folders)
                     for (const auto& name : remove_left_parts_in(folder))
                         logging::log(logging::Level::info, logging::Channel::plugins, "Removed {}, left by a video move that did not finish.", path_utf8(folder / from_utf8(name)));
             } catch (...) {
             }
+            done();
         }).detach();
     } catch (...) {
+        done();
     }
 }
 
@@ -330,6 +347,11 @@ std::string move(std::string_view plugin, std::string_view name) {
         std::thread([owner = std::string(plugin), video = std::string(name), source, to = from_utf8(chosen)] {
             Moved result{video, {}, {}};
             try {
+                {
+                    auto& s = state();
+                    std::unique_lock lock(s.mutex);
+                    s.cleaned.wait(lock, [&] { return !s.cleaning; }); // (the start-up cleanup, if it is still under way)
+                }
                 result = move_file(source, to);
                 if (!result.to.empty())
                     logging::log(logging::Level::info, logging::Channel::plugins, "Plugin {}: the video {} went to {}.", owner, video, path_utf8(to / from_utf8(result.to)));

@@ -90,10 +90,10 @@ struct WindowPace {
 // same drive it is renamed; to another drive it is copied to "<name>.part" in the folder, written through to the disk,
 // renamed to its name once whole, and only then is the game's file deleted (move_file). A game closed, or the power cut,
 // mid-copy therefore leaves a ".part" file and never a partial video under a real name; the next start removes it
-// (remove_left_parts), in the folders ReSkate knows: the plugins' and the game's own. "" when it started, else why not.
+// (remove_left_parts) from the plugins' folders. "" when it started, else why not.
 std::string move(std::string_view plugin, std::string_view name);
 // Once as ReSkate starts, on a thread of its own: deletes the ".part" files left by moves that did not finish, in the
-// plugins' folders and the game's own Videos folders (only names left_part_name accepts).
+// plugins' folders (only names left_part_name accepts). A move started before it is done waits for it.
 void remove_left_parts();
 // Whether a file name is one a move of ReSkate's can leave behind: "<a name the game exports>.part", that is
 // skate-YYYY-MM-DD_HH-MM-SS, optionally " (N)" (what a taken name gets), then ".mp4" or ".webm" in any case, then ".part".
