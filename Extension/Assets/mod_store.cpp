@@ -436,6 +436,8 @@ std::string install_one(const ts::Package& wanted, std::size_t at, std::size_t o
             updated_since_apply.insert(options.folder);
         }
         return {};
+    } catch (const launcher_mods::OtherPackageInstalled&) {
+        throw;   // (another package's folder: no update the game holds up, and no try at the next start)
     } catch (const std::exception& failure) {
         if (!update || stop.load()) throw;
         // The game holds the files of the copy it replaces: it goes in at the next start.

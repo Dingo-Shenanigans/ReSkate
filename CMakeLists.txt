@@ -363,6 +363,10 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS AND WIN32)
     add_executable(dingosdk_inside_slots_tests Extension/UI/Overlay/Test/inside_slots_tests.cpp)
     target_include_directories(dingosdk_inside_slots_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME world_shader_inside_slots COMMAND dingosdk_inside_slots_tests)
+    # Each world shader layer's memory (layer_memories.h): a thrown-away draw's history not trusted, a layer's let go of.
+    add_executable(dingosdk_layer_memories_tests Extension/UI/Overlay/Test/layer_memories_tests.cpp)
+    target_include_directories(dingosdk_layer_memories_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME world_shader_layer_memories COMMAND dingosdk_layer_memories_tests)
     # The world's depth not copied from a batch that reused its memory after finishing it (depth_reuse.h).
     add_executable(dingosdk_depth_reuse_tests Extension/UI/Overlay/Test/depth_reuse_tests.cpp)
     target_include_directories(dingosdk_depth_reuse_tests PRIVATE "${PROJECT_SOURCE_DIR}")
