@@ -186,6 +186,7 @@ add_library(dingosdk_runtime SHARED
     Extension/Rendering/display_startup.cpp
     Extension/Rendering/replay_export.cpp
     Extension/Rendering/export_videos.cpp
+    Extension/Rendering/export_videos_files.cpp
     Extension/ReplayKeyframes/replay_curve.cpp
     Extension/ReplayKeyframes/replay_keyframes.cpp
     Extension/ReplayKeyframes/replay_keyframes_commands.cpp

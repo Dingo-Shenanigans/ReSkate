@@ -1,0 +1,89 @@
+// The file work of reskate.videos (export_videos.h), apart from the game and its logging: the tests run it on a folder of
+// their own (plugin_tests.cpp), export_videos.cpp on threads of its own.
+#include "export_videos.h"
+#include "Engine/Core/Platform/path_text.h"
+#include <windows.h>
+#include <format>
+
+namespace dingosdk::export_videos {
+namespace {
+namespace fs = std::filesystem;
+bool taken(const fs::path& target) {
+    std::error_code error;
+    if (fs::exists(target, error)) return true;
+    auto part = target;
+    part += L".part";
+    return fs::exists(part, error);
+}
+} // namespace
+
+fs::path free_name(const fs::path& folder, const fs::path& name) {
+    auto target = folder / name;
+    for (int n = 2; taken(target) && n < 1000; ++n) target = folder / (name.stem().wstring() + std::format(L" ({})", n) + name.extension().wstring());
+    return target;
+}
+
+bool let_go(const fs::path& path) {
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(file);
+    return true;
+}
+
+Moved move_file(const fs::path& source, const fs::path& folder, bool copy) {
+    Moved result{path_utf8(source.filename()), {}, {}};
+    std::error_code error;
+    fs::create_directories(folder, error);
+    auto target = free_name(folder, source.filename());
+    DWORD code = 0;
+    if (!copy) {
+        // On the same drive a rename is atomic: the file is whole under its real name or not there at all.
+        if (MoveFileExW(source.c_str(), target.c_str(), 0)) {
+            result.to = path_utf8(target.filename());
+            return result;
+        }
+        code = GetLastError();
+        copy = code == ERROR_NOT_SAME_DEVICE;
+    }
+    if (copy) {
+        // Another drive: copy under <name>.part, so that a game closed mid-copy leaves no partial video under a real name,
+        // then rename it whole and only then delete the game's file.
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (attempt) target = free_name(folder, source.filename()); // (the name was taken meanwhile)
+            auto part = target;
+            part += L".part";
+            if (!CopyFileExW(source.c_str(), part.c_str(), nullptr, nullptr, nullptr, COPY_FILE_FAIL_IF_EXISTS)) {
+                code = GetLastError();
+                if (code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS) continue;
+                DeleteFileW(part.c_str());
+                break;
+            }
+            if (MoveFileExW(part.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) { // (never over a file)
+                result.to = path_utf8(target.filename());
+                // The plugin is told too (`to` and `why` both): the game still lists the video, and a second move of it
+                // would make a " (2)" copy.
+                if (!DeleteFileW(source.c_str())) result.why = std::format("it was copied there, but the game's file could not be deleted (error {})", GetLastError());
+                return result;
+            }
+            code = GetLastError();
+            DeleteFileW(part.c_str());
+            if (code != ERROR_ALREADY_EXISTS && code != ERROR_FILE_EXISTS) break;
+        }
+    }
+    result.why = std::format("Windows could not move it (error {})", code);
+    return result;
+}
+
+std::vector<std::string> remove_left_parts_in(const fs::path& folder) {
+    std::vector<std::string> removed;
+    std::error_code error;
+    if (!fs::is_directory(folder, error)) return removed;
+    for (fs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+        const auto name = path_utf8(it->path().filename());
+        std::error_code kind;
+        if (!left_part_name(name) || !it->is_regular_file(kind)) continue;
+        if (fs::remove(it->path(), kind)) removed.push_back(name);
+    }
+    return removed;
+}
+} // namespace dingosdk::export_videos

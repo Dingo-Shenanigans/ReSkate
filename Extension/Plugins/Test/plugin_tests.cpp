@@ -25,7 +25,7 @@
 #include "Extension/UI/Overlay/glyph_pages.h"
 #include "Extension/Customization/board_material.h"
 #include "Extension/Localization/text_overrides.h"
-#include "Extension/Rendering/export_videos.h" // (its windows' pace, pure)
+#include "Extension/Rendering/export_videos.h" // (its windows' pace and its file work)
 #include "miniz.h" // the tests pack the zips they hand the unpacker
 #include <algorithm>
 #include <chrono>
@@ -8060,6 +8060,54 @@ void a_plugins_windows_are_paced() {
     check(pace.picker(95000).empty(), "then it opens again");
     check(!pace.picker(95001).empty(), "one at a time");
 }
+#ifdef _WIN32
+// The file work of a video move (Extension/Rendering/export_videos.h, export_videos_files.cpp), on a folder of the tests'
+// own: the game's folder and the plugin's, both on this drive, the copy to another drive asked for by name.
+void videos_are_moved_on_a_folder_of_the_tests() {
+    namespace export_videos = dingosdk::export_videos;
+    namespace fs = std::filesystem;
+    const auto game = scratch / "videos" / "game", clips = scratch / "videos" / "clips";
+    fs::remove_all(scratch / "videos");
+    fs::create_directories(game);
+    const std::string name = "skate-2026-11-20_17-50-05.mp4";
+    const auto video = [&](const std::string& text) { write(game / name, text); return game / name; };
+    // Renamed, into a folder not there yet.
+    auto moved = export_videos::move_file(video("one"), clips);
+    check(moved.name == name && moved.to == name && moved.why.empty(), "On the same drive the video is renamed into the folder: " + moved.why);
+    check(!fs::exists(game / name) && fs::exists(clips / name), "and is there, not in the game's folder");
+    moved = export_videos::move_file(video("two"), clips);
+    check(moved.to == "skate-2026-11-20_17-50-05 (2).mp4" && moved.why.empty(), "A name taken gets the next free one: " + moved.to);
+    // Copied, as to another drive: no .part is left, the source is gone.
+    moved = export_videos::move_file(video("three"), clips, true);
+    check(moved.to == "skate-2026-11-20_17-50-05 (3).mp4" && moved.why.empty(), "A copy to another drive ends under its name: " + moved.to + " " + moved.why);
+    check(!fs::exists(game / name) && !fs::exists(clips / "skate-2026-11-20_17-50-05 (3).mp4.part"), "the source deleted, no .part left");
+    std::string text;
+    { std::ifstream in(clips / "skate-2026-11-20_17-50-05 (3).mp4", std::ios::binary); std::getline(in, text); }
+    check(text == "three", "and whole");
+    // A .part left by a copy that did not finish keeps its name taken, and the start-up cleanup removes it alone.
+    write(clips / "skate-2026-11-20_17-50-05 (4).mp4.part", "half");
+    write(clips / "holiday.mp4.part", "a player's own");
+    write(clips / "notes.txt", "a player's own");
+    check(export_videos::free_name(clips, name) == clips / "skate-2026-11-20_17-50-05 (5).mp4", "A name whose .part is there is taken");
+    const auto removed = export_videos::remove_left_parts_in(clips);
+    check(removed == std::vector<std::string>{"skate-2026-11-20_17-50-05 (4).mp4.part"}, "The cleanup removes the .part a move left");
+    check(fs::exists(clips / "holiday.mp4.part") && fs::exists(clips / "notes.txt") && fs::exists(clips / name), "and nothing else");
+    check(export_videos::remove_left_parts_in(scratch / "videos" / "nowhere").empty(), "A folder that is not there is nothing");
+    // The copy whose source cannot be deleted: another handle keeps it (as a player's video program would).
+    const auto locked = video("four");
+    {
+        std::ifstream reader(locked, std::ios::binary); // (a C stream shares reading and writing, not deleting)
+        check(reader.is_open(), "the test holds the source open");
+        moved = export_videos::move_file(locked, clips, true);
+    }
+    check(moved.to == "skate-2026-11-20_17-50-05 (4).mp4" && moved.why.find("could not be deleted") != std::string::npos,
+          "Copied, but the game's file stays: `to` and `why` both (the name the removed .part held is free again): " + moved.to + " " + moved.why);
+    check(fs::exists(locked) && fs::exists(clips / "skate-2026-11-20_17-50-05 (4).mp4"), "both files are there");
+    // A source that is not there.
+    moved = export_videos::move_file(game / "skate-2026-11-20_17-50-06.mp4", clips);
+    check(moved.to.empty() && moved.why == "Windows could not move it (error 2)", "A video that is not there is said so: " + moved.why);
+}
+#endif
 
 void plugins_carry_and_take_a_step_in_the_camera_cycle() {
     TestEnvironment environment;
@@ -11158,6 +11206,9 @@ int main() {
         run(plugins_move_exported_videos);
         run(a_plugins_windows_are_paced);
         run(a_left_video_part_is_told_from_a_players_files);
+#ifdef _WIN32
+        run(videos_are_moved_on_a_folder_of_the_tests);
+#endif
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);

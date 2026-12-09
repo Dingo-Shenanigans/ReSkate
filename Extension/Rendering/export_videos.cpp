@@ -1,6 +1,7 @@
 #include "export_videos.h"
 #include "Engine/Core/Json/json.h"
 #include "Engine/Core/Log/logging.h"
+#include "Engine/Core/Platform/path_text.h"
 #include "Engine/Game/UI/game_window.h"
 #include <windows.h>
 #include <shlobj.h>
@@ -24,10 +25,6 @@ namespace dingosdk::export_videos {
 namespace {
 namespace fs = std::filesystem;
 
-std::string utf8(const fs::path& path) {
-    const auto text = path.u8string();
-    return std::string(text.begin(), text.end());
-}
 fs::path from_utf8(std::string_view text) { return fs::path(std::u8string(text.begin(), text.end())); }
 fs::path local_app_data() {
     PWSTR raw{};
@@ -61,21 +58,6 @@ bool a_video(const fs::path& path) {
 bool plain_name(std::string_view name) {
     return !name.empty() && name.size() <= 260 && name.find_first_of("/\\:*?\"<>|") == std::string_view::npos && name != "." && name != "..";
 }
-// The game still has it while it cannot be opened alone (it is writing or finishing it).
-bool let_go(const fs::path& path) {
-    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    CloseHandle(file);
-    return true;
-}
-// A name in the folder not taken yet: "name.mp4", else "name (2).mp4", ...
-fs::path free_name(const fs::path& folder, const fs::path& name) {
-    std::error_code error;
-    auto target = folder / name;
-    for (int n = 2; fs::exists(target, error) && n < 1000; ++n) target = folder / (name.stem().wstring() + std::format(L" ({})", n) + name.extension().wstring());
-    return target;
-}
-
 struct State {
     std::mutex mutex;
     bool loaded{};
@@ -163,17 +145,9 @@ void remove_left_parts() {
                         if (!folder.empty()) folders.insert(from_utf8(folder));
                 }
                 for (const auto& folder : game_folders()) folders.insert(folder);
-                for (const auto& folder : folders) {
-                    std::error_code error;
-                    if (!fs::is_directory(folder, error)) continue;
-                    for (fs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
-                        const auto file_name = utf8(it->path().filename());
-                        std::error_code kind;
-                        if (!left_part_name(file_name) || !it->is_regular_file(kind)) continue;
-                        if (fs::remove(it->path(), kind))
-                            logging::log(logging::Level::info, logging::Channel::plugins, "Removed {}, left by a video move that did not finish.", utf8(it->path()));
-                    }
-                }
+                for (const auto& folder : folders)
+                    for (const auto& name : remove_left_parts_in(folder))
+                        logging::log(logging::Level::info, logging::Channel::plugins, "Removed {}, left by a video move that did not finish.", path_utf8(folder / from_utf8(name)));
             } catch (...) {
             }
         }).detach();
@@ -194,7 +168,7 @@ std::vector<Video> list() {
         std::error_code one;
         if (!it->is_regular_file(one) || !a_video(it->path())) continue;
         Video video;
-        video.name = utf8(it->path().filename());
+        video.name = path_utf8(it->path().filename());
         video.bytes = it->file_size(one);
         const auto written = it->last_write_time(one);
         if (!one)
@@ -259,7 +233,7 @@ std::string pick_folder(std::string_view plugin, std::string_view title) {
                                 Microsoft::WRL::ComPtr<IShellItem> item;
                                 PWSTR path{};
                                 if (SUCCEEDED(dialog->GetResult(&item)) && SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
-                                    chosen = utf8(fs::path(path));
+                                    chosen = path_utf8(fs::path(path));
                                     CoTaskMemFree(path);
                                 }
                             }
@@ -337,48 +311,13 @@ std::string move(std::string_view plugin, std::string_view name) {
         std::thread([owner = std::string(plugin), video = std::string(name), source, to = from_utf8(chosen)] {
             Moved result{video, {}, {}};
             try {
-                std::error_code error;
-                fs::create_directories(to, error);
-                auto target = free_name(to, source.filename());
-                // On the same drive a rename is atomic: the file is whole under its real name or not there at all.
-                bool done = MoveFileExW(source.c_str(), target.c_str(), 0) != FALSE;
-                DWORD code = done ? 0 : GetLastError();
-                if (!done && code == ERROR_NOT_SAME_DEVICE) {
-                    // Another drive: copy under <name>.part, so that a game closed mid-copy leaves no partial video under
-                    // a real name, then rename it whole and only then delete the game's file.
-                    done = false;
-                    for (int attempt = 0; attempt < 3 && !done; ++attempt) {
-                        if (attempt) target = free_name(to, source.filename()); // (the name was taken meanwhile)
-                        auto part = target;
-                        part += L".part";
-                        if (!CopyFileExW(source.c_str(), part.c_str(), nullptr, nullptr, nullptr, 0)) {
-                            code = GetLastError();
-                            DeleteFileW(part.c_str());
-                            break;
-                        }
-                        if (MoveFileExW(part.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) { // (never over a file)
-                            done = true;
-                            if (!DeleteFileW(source.c_str())) {
-                                // The plugin is told too (`to` and `why` both): the game still lists the video, and a
-                                // second move of it would make a " (2)" copy.
-                                result.why = std::format("it was copied there, but the game's file could not be deleted (error {})", GetLastError());
-                                logging::log(logging::Level::warning, logging::Channel::plugins, "Plugin {}: the video {} was copied but the game's file could not be deleted (error {}).", owner, video, GetLastError());
-                            }
-                        } else {
-                            code = GetLastError();
-                            DeleteFileW(part.c_str());
-                            if (code != ERROR_ALREADY_EXISTS && code != ERROR_FILE_EXISTS) break;
-                        }
-                    }
-                }
-                if (done) {
-                    result.to = utf8(target.filename());
-                    logging::log(logging::Level::info, logging::Channel::plugins, "Plugin {}: the video {} went to {}.", owner, video, utf8(target));
-                } else {
-                    result.why = std::format("Windows could not move it (error {})", code);
-                }
+                result = move_file(source, to);
+                if (!result.to.empty())
+                    logging::log(logging::Level::info, logging::Channel::plugins, "Plugin {}: the video {} went to {}.", owner, video, path_utf8(to / from_utf8(result.to)));
+                if (!result.why.empty())
+                    logging::log(logging::Level::warning, logging::Channel::plugins, "Plugin {}: the video {}: {}.", owner, video, result.why);
             } catch (...) {
-                result.why = "it could not be moved"; // (not the error's own text: a file system error's names the paths)
+                result = {video, {}, "it could not be moved"}; // (not the error's own text: a file system error's names the paths)
             }
             try {
                 auto& s = state();

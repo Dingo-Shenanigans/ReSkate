@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -10,6 +11,9 @@
 // which ReSkate keeps for each plugin (plugin_video_folders.json beside the plugin approvals). A plugin names a video
 // by its file's name alone: it never has a path (of its folder it is told the name alone), and never reads or writes a
 // file of the player's. (reskate.videos)
+//
+// The file work (free_name on) is in export_videos_files.cpp, apart from the game and its logging, so that the tests
+// run it on a folder of their own (plugin_tests.cpp); the rest is export_videos.cpp.
 namespace dingosdk::export_videos {
 struct Video {
     std::string name; // UTF-8
@@ -58,9 +62,9 @@ struct WindowPace {
 };
 // One of the game's videos moved into the plugin's folder (a name in it not taken yet), on a thread of its own: on the
 // same drive it is renamed; to another drive it is copied to "<name>.part" in the folder, renamed to its name once whole,
-// and only then is the game's file deleted. A game closed mid-copy therefore leaves a ".part" file and never a partial
-// video under a real name; the next start removes it (remove_left_parts), in the folders ReSkate knows: the plugins' and
-// the game's own. "" when it started, else why not.
+// and only then is the game's file deleted (move_file). A game closed mid-copy therefore leaves a ".part" file and never
+// a partial video under a real name; the next start removes it (remove_left_parts), in the folders ReSkate knows: the
+// plugins' and the game's own. "" when it started, else why not.
 std::string move(std::string_view plugin, std::string_view name);
 // Once as ReSkate starts, on a thread of its own: deletes the ".part" files left by moves that did not finish, in the
 // plugins' folders and the game's own Videos folders (only names left_part_name accepts).
@@ -102,4 +106,20 @@ struct Moved {
 std::vector<Moved> moved(std::string_view plugin);
 // The plugin stopped: what its moves came to is let go (its folder is kept for when it is back).
 void forget(std::string_view plugin);
+
+// ---- the file work (export_videos_files.cpp; Windows) ------------------------------------------------------------------
+// A name in `folder` not taken yet: "name.mp4", else "name (2).mp4", "name (3).mp4", ... (a name whose ".part" is there is
+// taken too: a copy of it may be under way, or left).
+std::filesystem::path free_name(const std::filesystem::path& folder, const std::filesystem::path& name);
+// The game still has a video while it cannot be opened alone (it is writing or finishing it).
+bool let_go(const std::filesystem::path& path);
+// `source` moved into `folder` under a name not taken yet (free_name). Blocking: for a thread of its own. On the same
+// drive it is renamed, which is atomic: the file is whole under its real name or not there at all. To another drive (or
+// when `copy` says so: the tests have one drive) it is copied to "<name>.part" in the folder, that copy is renamed to its
+// name once whole, and only then is the source deleted: a game closed mid-copy leaves a ".part" file and never a partial
+// video under a real name. `name` is the source's file name.
+Moved move_file(const std::filesystem::path& source, const std::filesystem::path& folder, bool copy = false);
+// The ".part" files left in `folder` by moves that did not finish, deleted: only names left_part_name accepts, never
+// another file of the player's. The names deleted.
+std::vector<std::string> remove_left_parts_in(const std::filesystem::path& folder);
 }
