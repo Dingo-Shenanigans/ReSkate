@@ -43,7 +43,6 @@
 #include "Extension/Multiplayer/Hud/custom_nametags.h"
 #include "Extension/Skater/xray.h"
 #include "Extension/UI/hud_corner.h"
-#include "Extension/World/plugin_lights.h"
 #include "Extension/UI/score_line_hud.h"
 #include "Extension/Progression/challenge_attempts.h"
 #include "Extension/Throwdowns/custom_modes.h"
@@ -74,6 +73,7 @@
 #include "Extension/World/world_entities.h"
 #include "Extension/World/owned_bodies.h"
 #include "Extension/World/traffic_vehicles.h"
+#include "Extension/World/plugin_lights.h"
 #include "Extension/Skater/bone_cam.h"
 #include "Extension/Skater/pad_flight.h"
 #include "Extension/Skater/trick_feed.h"
@@ -2570,7 +2570,6 @@ public:
         const bool replay = base && multiplayer::replay_editor_open(base);
         const bool in_menu = base && multiplayer::sample_game_ui_state(base).in_menu;
         world_shader::allow(base && ((ready && !in_menu) || replay), in_menu && !replay);
-        plugin_lights::tick(base);
         if (multiplayer::party_spectating()) {
             // Spectate has the lease now, and gives the game's camera back itself.
             camera_shown_ = camera_releasing_ = false;
