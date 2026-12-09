@@ -339,7 +339,7 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
             if (has("ui.models")) actions.push_back("send numbers to its own mod's menus and HUD");
             if (has("menu")) actions.push_back("edit the game's menu and add menu pages");
         } else if (group.category == "SOUND") {
-            // (In one line: the question with every permission stays under 3000 characters.)
+            // (In one line: the question with every permission stays under 3500 characters.)
             const bool game_too = has("game.listen");
             if (has("music") && has("music.listen")) actions.push_back(game_too ? "control and hear music, game, voice chat" : "read, control and hear music playback");
             else if (has("music")) actions.push_back("read and control music playback");

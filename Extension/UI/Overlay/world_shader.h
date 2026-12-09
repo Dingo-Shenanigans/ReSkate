@@ -31,7 +31,8 @@
 // plugin_shader_compile.h says with what), or a compiled pixel shader container (.cso or .dxbc: DXBC; .dxil: DXIL, signed), as screen_shader_file.h
 // checks. Its bindings, which ReSkate gives it and nothing else:
 //   b0  the cbuffer in `prelude` (the camera the picture was drawn with, last frame's, the measured near distance,
-//       an anchor, a clock, the plugin's 48 values, and the picture's brightness eased);
+//       an anchor, a clock, the plugin's 48 values, the picture's brightness eased, the game's view and the size
+//       the scene is drawn at: below the picture's with an upscaler);
 //   t0  a copy of the world's picture before the shader (float, linear, not tone-mapped);
 //   t1  the world's depth, copied (R32_FLOAT, reversed: 1 at the near plane, 0 far away, 0 the sky; a pixel's
 //       distance along the view is near / depth);
@@ -49,9 +50,14 @@
 //       Extension/Skater/xray.h) posed by the skinning and seen by the camera the game drew that very picture with, grown
 //       by body_reach over its surface to take in the clothes, and drawn front-most first: so a mark kept by it stays on
 //       the body as the skater and the camera move, which a place found from the depth and the camera cannot;
+//   t7  its memory (when asked for: `memory`): what it wrote through SV_Target1 the last time it was drawn (float4 a pixel,
+//       16-bit floats, the picture's size; all 0 when new), each layer its own. Last frame's only while
+//       reskate_last_right.w is 1 (it was drawn last frame); read it where the pixel was then (reskate_last_*) to keep
+//       something from frame to frame, as a game's temporal anti-aliasing does. A shader that asks for it writes
+//       SV_Target1 at every pixel: one it leaves out is not defined next frame;
 //   s0  linear filtering, clamped; s1 the nearest pixel, clamped.
 // Its input: SV_Position (pixels) and TEXCOORD0 (0..1 across, y down); its output one float4 at SV_Target0, which
-// replaces the pixel of the world's picture (alpha is not blended).
+// replaces the pixel of the world's picture (alpha is not blended), and with `memory` one at SV_Target1 too (t7 next frame).
 //
 // More than one plugin's can be on at once (up to most_layers), each a layer: drawn one after another in the same
 // moment, lowest `layer` first (the one turned on first, of the same layer), each one's t0 the picture as the one before
@@ -105,6 +111,9 @@ cbuffer ReSkateWorld : register(b0) {
     float4 reskate_view;         // with the body (t5): the game's own view the skater was drawn with, read from it: its near
                                  // plane's distance (the depth is near / distance along the view, exactly), its far plane's,
                                  // its vertical field of view (radians), 1 then; 0 without
+    float4 reskate_scene;        // the size the game drew the scene at (pixels) and its width against the picture's: below 1
+                                 // with an upscaler (DLSS, FSR), whose picture is that scene made bigger, 1 without; w 1
+                                 // (all 0 from a ReSkate before it)
 };
 Texture2D<float4> reskate_picture : register(t0);
 Texture2D<float> reskate_depth : register(t1);
@@ -113,6 +122,7 @@ StructuredBuffer<float4> reskate_heights : register(t3);
 Texture2D<uint> reskate_stencil : register(t4);
 Texture2D<float4> reskate_body : register(t5);
 Texture2D<float4> reskate_body_ray : register(t6);
+Texture2D<float4> reskate_memory : register(t7);
 // reskate_body's w: 1 + the part of the body (Engine/Game/Skater/skater_body.h), 0 off the skater.
 static const float reskate_body_head = 2, reskate_body_left_hand = 4, reskate_body_right_hand = 8;
 // The game's mark in the stencil on every skater and every board: the player's, other players', one dropped on the
@@ -147,12 +157,13 @@ inline constexpr std::size_t value_count = screen_shader::value_count;
 // as check_file found it to be `kind`, `values` its numbers, `heights` whether the ground heights are measured for it,
 // `body` whether the local skater's body coordinates are drawn for it (t5), `data_most` the room for its data (t2) in
 // bytes: whole float4s, most_data_bytes unless it asks for more, largest_data_bytes at most (data already set past a
-// smaller room is cut to it), `layer` its place among the plugins' world shaders on (lowest_layer..highest_layer).
+// smaller room is cut to it), `layer` its place among the plugins' world shaders on (lowest_layer..highest_layer),
+// `memory` whether what it writes through SV_Target1 is kept for it (t7).
 // Empty, or why it is not drawn (most_layers others are on, or their data leaves too little room for its; it did not
 // compile, the driver refused it, or it took too long on the GPU, which keeps the same file off for the rest of the run).
 std::string set(std::string_view owner, std::string_view name, std::shared_ptr<const std::string> bytes, Kind kind,
                 const std::array<float, value_count>& values, bool heights, bool body = false,
-                std::size_t data_most = most_data_bytes, int layer = 0) noexcept;
+                std::size_t data_most = most_data_bytes, int layer = 0, bool memory = false) noexcept;
 void clear(std::string_view owner = {}) noexcept;
 // The world shaders on, in the order they are drawn.
 struct Layer {
