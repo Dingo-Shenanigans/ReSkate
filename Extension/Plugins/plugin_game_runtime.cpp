@@ -1766,7 +1766,7 @@ public:
             return {};
         }
         return world_shader::set(plugin, shader->file, shader->bytes, shader->kind, shader->values, shader->heights, shader->body, shader->data_most,
-                                 shader->layer, shader->mips, shader->shown, shader->export_frame, shader->depth);
+                                 shader->layer, shader->mips, shader->shown, shader->export_frame, shader->depth, shader->memory);
     }
     template <class Layers>
     static std::vector<ShaderLayer> shader_layers(const Layers& layers) {

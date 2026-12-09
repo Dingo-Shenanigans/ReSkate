@@ -31,7 +31,8 @@
 // plugin_shader_compile.h says with what), or a compiled pixel shader container (.cso or .dxbc: DXBC; .dxil: DXIL, signed), as screen_shader_file.h
 // checks. Its bindings, which ReSkate gives it and nothing else:
 //   b0  the cbuffer in `prelude` (the camera the picture was drawn with, last frame's, the measured near distance,
-//       an anchor, a clock, the plugin's 48 values, the picture's brightness eased, and what the screen is);
+//       an anchor, a clock, the plugin's 48 values, the picture's brightness eased, what the screen is, the game's view
+//       and the size the scene is drawn at: below the picture's with an upscaler);
 //   t0  a copy of the world's picture before the shader (float, linear, not tone-mapped), with its mips when the plugin
 //       asks for them (set's `mips`: each half the size of the one above, its average, down to one pixel; for a lens
 //       that squeezes the picture, or a blur): reskate_display.z says how many it has. With set's `shown` it is the
@@ -54,14 +55,20 @@
 //       Extension/Skater/xray.h) posed by the skinning and seen by the camera the game drew that very picture with, grown
 //       by body_reach over its surface to take in the clothes, and drawn front-most first: so a mark kept by it stays on
 //       the body as the skater and the camera move, which a place found from the depth and the camera cannot;
-//   t7 to t10  the plugin's pictures (set_image): 8 bits a channel as the file has them (its colours not made linear),
+//   t7  its memory (when asked for: `memory`): what it wrote through SV_Target1 the last time it was drawn (float4 a pixel,
+//       16-bit floats, the picture's size; all 0 when new), each layer its own. Last frame's only while
+//       reskate_last_right.w is 1 (it was drawn last frame); read it where the pixel was then (reskate_last_*) to keep
+//       something from frame to frame, as a game's temporal anti-aliasing does. A shader that asks for it writes
+//       SV_Target1 at every pixel: one it leaves out is not defined next frame. Drawn into a replay export's own video
+//       frames (set's `frame`) it has none there: t7 is empty and what it writes to SV_Target1 goes nowhere;
+//   t8 to t11  the plugin's pictures (set_image): 8 bits a channel as the file has them (its colours not made linear),
 //       alpha not multiplied in; 0 for a slot with none, and while a picture is still on its way to the GPU;
-//   t11, t12  the game's display mapping, measured (display_mapping_table.h), which the prelude's reskate_shown and
+//   t12, t13  the game's display mapping, measured (display_mapping_table.h), which the prelude's reskate_shown and
 //       reskate_unshown read: the picture the shader draws into is shown through it, so a shader that grades colour as
 //       the screen shows it reads the picture through reskate_shown and writes its result through reskate_unshown;
 //   s0  linear filtering (mips too), clamped; s1 the nearest pixel, clamped.
 // Its input: SV_Position (pixels) and TEXCOORD0 (0..1 across, y down); its output one float4 at SV_Target0, which
-// replaces the pixel of the world's picture (alpha is not blended).
+// replaces the pixel of the world's picture (alpha is not blended), and with `memory` one at SV_Target1 too (t7 next frame).
 //
 // More than one plugin's can be on at once (up to most_layers), each a layer: drawn one after another in the same
 // moment, lowest `layer` first (the one turned on first, of the same layer), each one's t0 the picture as the one before
@@ -124,6 +131,9 @@ cbuffer ReSkateWorld : register(b0) {
                                  // not the screen); 1 once the display mapping's tables are on the GPU (until then
                                  // reskate_shown and reskate_unshown use a curve a channel, close for greys); the picture's
                                  // mips (t0: 1 when it has none); 1 when t0 is the picture as shown (set's `shown`)
+    float4 reskate_scene;        // the size the game drew the scene at (pixels) and its width against the picture's: below 1
+                                 // with an upscaler (DLSS, FSR), whose picture is that scene made bigger, 1 without; w 1
+                                 // (all 0 from a ReSkate before it)
 };
 Texture2D<float4> reskate_picture : register(t0);
 Texture2D<float> reskate_depth : register(t1);
@@ -132,17 +142,18 @@ StructuredBuffer<float4> reskate_heights : register(t3);
 Texture2D<uint> reskate_stencil : register(t4);
 Texture2D<float4> reskate_body : register(t5);
 Texture2D<float4> reskate_body_ray : register(t6);
+Texture2D<float4> reskate_memory : register(t7);
 // reskate_body's w: 1 + the part of the body (Engine/Game/Skater/skater_body.h), 0 off the skater.
 static const float reskate_body_head = 2, reskate_body_left_hand = 4, reskate_body_right_hand = 8;
 // The game's mark in the stencil on every skater and every board: the player's, other players', one dropped on the
 // ground, and those played back in the replay editor.
 static const uint reskate_stencil_skater = 0x20;
-Texture2D<float4> reskate_image0 : register(t7);
-Texture2D<float4> reskate_image1 : register(t8);
-Texture2D<float4> reskate_image2 : register(t9);
-Texture2D<float4> reskate_image3 : register(t10);
-Texture3D<float4> reskate_shown_table : register(t11);
-Texture3D<float4> reskate_unshown_table : register(t12);
+Texture2D<float4> reskate_image0 : register(t8);
+Texture2D<float4> reskate_image1 : register(t9);
+Texture2D<float4> reskate_image2 : register(t10);
+Texture2D<float4> reskate_image3 : register(t11);
+Texture3D<float4> reskate_shown_table : register(t12);
+Texture3D<float4> reskate_unshown_table : register(t13);
 SamplerState reskate_linear : register(s0);
 SamplerState reskate_point : register(s1);
 )hlsl";
@@ -274,13 +285,13 @@ inline constexpr std::size_t value_count = screen_shader::value_count;
 // reskate_light, is then measured in that light too when it is the first layer drawn), `frame` whether it is drawn into a
 // replay export's own video frames (with `shown`; and not into the world's picture while an export's frames are made),
 // `depth` whether it reads the world's depth (with `heights` or `body` it does): one that does not is drawn on frames
-// whose depth is not found too.
+// whose depth is not found too, `memory` whether what it writes through SV_Target1 is kept for it (t7).
 // Empty, or why it is not drawn (most_layers others are on, or their data leaves too little room for its; it did not
 // compile, the driver refused it, or it took too long on the GPU, which keeps the same file off for the rest of the run).
 std::string set(std::string_view owner, std::string_view name, std::shared_ptr<const std::string> bytes, Kind kind,
                 const std::array<float, value_count>& values, bool heights, bool body = false,
                 std::size_t data_most = most_data_bytes, int layer = 0, bool mips = false, bool shown = false, bool frame = false,
-                bool depth = true) noexcept;
+                bool depth = true, bool memory = false) noexcept;
 void clear(std::string_view owner = {}) noexcept;
 // The world shaders on, in the order they are drawn.
 struct Layer {

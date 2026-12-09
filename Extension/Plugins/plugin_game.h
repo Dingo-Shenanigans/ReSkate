@@ -1374,6 +1374,7 @@ public:
         bool shown{}; // and as the screen shows it, through the display mapping
         bool export_frame{}; // in a replay export, drawn into the video's own frames (with shown)
         bool depth{true};    // it reads the world's depth: drawn only on frames whose depth is found
+        bool memory{}; // what it writes through SV_Target1 kept for it, read back next frame (t7)
     };
     virtual std::string world_shader(std::string_view /*plugin*/, std::optional<WorldShader>) { return unavailable; }
     // The plugins' shaders on (reskate.world.shaders, reskate.screen.shaders), in the order they are drawn: whose, its

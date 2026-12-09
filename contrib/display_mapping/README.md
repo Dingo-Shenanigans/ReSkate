@@ -1,6 +1,6 @@
 # The display mapping's tables
 
-`Extension/UI/Overlay/display_mapping_table.h` holds two tables that world shaders read (`world_shader.h`: t11 and t12,
+`Extension/UI/Overlay/display_mapping_table.h` holds two tables that world shaders read (`world_shader.h`: t12 and t13,
 `reskate_shown` and `reskate_unshown`): the game's SDR display mapping as measured, and its inverse. This folder has
 what they were made from and the tools to make them again:
 

@@ -852,6 +852,7 @@ struct FakeGame final : Game {
                                     std::string(s->mips ? " mips" : "") + (s->shown ? " shown" : "") + (s->export_frame ? " frame" : "") +
                                         (s->depth ? "" : " nodepth")));
         if (s->body) calls.push_back(std::format("world body {} {}", plugin, s->file));
+        if (s->memory) calls.push_back(std::format("world memory {} {}", plugin, s->file));
         if (s->data_most != dingosdk::screen_shader::world_data_most_bytes) calls.push_back(std::format("world room {} {}", plugin, s->data_most));
         if (s->layer != 0) calls.push_back(std::format("world layer {} {}", plugin, s->layer));
         return {};
@@ -7768,6 +7769,8 @@ void plugins_run_a_world_shader() {
         local values = {}
         for i = 1, 48 do values[i] = i / 2 end
         assert(reskate.world.shader("shaders/tint.hlsl", {values = values, heights = true}))
+        assert(reskate.world.shader("shaders/tint.dxil", {memory = true}))
+        assert(not pcall(reskate.world.shader, "shaders/tint.dxil", {memory = 1}), "memory is true or false")
         assert(reskate.world.shader("shaders/tint.dxil"))
         local data = buffer.create(32)
         buffer.writef32(data, 0, 1.5)
@@ -7856,6 +7859,7 @@ void plugins_run_a_world_shader() {
           "export_frame reaches the game");
     check(game.called(std::format("world world shaders/tint.dxil 2 {} false 0.00 0.00 mips shown frame nodepth", files.at("shaders/tint.dxil").size())),
           "and depth = false");
+    check(game.called("world memory world shaders/tint.dxil"), "Its memory is asked for\n" + environment.all());
     check(game.called("world data world 32 1.50") && game.called("world data world none"), "Its data as float4s, and none");
     check(game.called("world data world 16 2.50 at 7") && game.called("world data world 16 2.50 at 4095") &&
               game.called("world data world 16 2.50 at 16383"), "Part of its data, from a float4 on\n" + environment.all());
@@ -7880,7 +7884,8 @@ void plugins_run_a_world_shader() {
     )"}})});
     ticks(host, environment, 1);
     check(environment.logged("[sneaky] world false false false false false false false"), "world.shader is needed\n" + environment.all());
-    check(!game.called("world sneaky") && !game.called("world data sneaky") && !game.called("world anchor sneaky") && !game.called("world image sneaky"),
+    check(!game.called("world sneaky") && !game.called("world memory sneaky") && !game.called("world data sneaky") && !game.called("world anchor sneaky") &&
+              !game.called("world image sneaky"),
           "Nothing of a plugin without it reaches the game");
     check(std::count(game.calls.begin(), game.calls.end(), std::string("world shaders")) == listed, "Nor does it see the world shaders on");
     check(!game.called("world body world"), "The body is not asked for by a plugin without skater.read");
