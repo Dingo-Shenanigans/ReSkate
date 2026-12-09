@@ -29,7 +29,7 @@ Marks marks(const Light& was, const Light& now) noexcept {
 }
 
 void Ledger::destroy(Renderer& game, Now now, const Made& m) {
-    if (now.renderer && now.renderer == m.renderer) (void)game.destroy(now.renderer, m.id);
+    if (now.renderer && current(m, now)) (void)game.destroy(now.renderer, m.id);
 }
 
 std::string Ledger::set(Renderer& game, Now now, std::string_view owner, std::string_view name, const std::optional<Light>& light) {

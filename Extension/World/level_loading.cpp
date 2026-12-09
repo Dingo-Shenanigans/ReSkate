@@ -246,10 +246,11 @@ void transition(std::uintptr_t client, std::uint32_t next, std::uint32_t previou
     const auto started = GetTickCount64();
     // Emit before forwarding so a stuck native handler leaves its stage in the log.
     const bool observed = observe(client, next, previous, started, true);
-    if (leaves_world(next)) o.level_changes.fetch_add(1, std::memory_order_release);
     // Lifecycle cleanup must not depend on the logging observer obtaining its
     // try-lock. State 24's native handler can unload assets in this same call.
     if (o.before_transition) o.before_transition(o.base, next);
+    // The level count moves on after that cleanup, which takes away what is still the level's (plugin_lights.h).
+    if (leaves_world(next)) o.level_changes.fetch_add(1, std::memory_order_release);
     const auto native_started = GetTickCount64();
     SetLastError(incoming_error);
     o.original(client, next, previous);

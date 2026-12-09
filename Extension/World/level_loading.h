@@ -23,8 +23,8 @@ bool level_content_active() noexcept;
 // Shutting down (24), the world's ends as WorldObjectLifetime takes them (Extension/World/world_entities_contract.h).
 constexpr bool leaves_world(unsigned next) noexcept { return next == 14 || next == 22 || next == 3 || next == 24; }
 // How many times the client has left a world (its exact transitions that leaves_world says end one, from the transition
-// hook; 0 until one is seen): a feature that holds things of a level (Extension/World/plugin_lights.h) forgets them when
-// this changes.
+// hook, counted once the callback given to start_level_loading_logging has run for it; 0 until one is seen): a feature
+// that holds things of a level (Extension/World/plugin_lights.h) forgets them when this changes.
 std::uint64_t level_changes() noexcept;
 // Words to append to a warning about `destination`: which mod a custom level
 // came from, what built it and what the mod merge could not use from it.

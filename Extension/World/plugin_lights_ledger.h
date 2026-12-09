@@ -68,7 +68,8 @@ private:
     };
     // Whether a light made is still the current renderer's and level's.
     static bool current(const Made& m, Now now) noexcept { return m.renderer == now.renderer && m.level == now.level; }
-    // Takes a light away, from the renderer it was made in (one made since never had it).
+    // Takes a light away, from the renderer and the level it was made in. One of another renderer or level is only
+    // forgotten: a renderer made since never had it, and in one kept its ID may be another light's by now.
     static void destroy(Renderer& game, Now now, const Made& m);
     std::map<std::pair<std::string, std::string>, Made, std::less<>> made_;
     std::uint32_t failures_{};

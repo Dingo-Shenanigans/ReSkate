@@ -8161,6 +8161,25 @@ void lights_are_destroyed_when_their_world_ends() {
     }
 }
 
+// A light is destroyed only in the renderer and the level it was made in. One the ledger still holds after its level has
+// gone (the level count moved on, its world's end not seen) is only forgotten by nil and by its plugin's stop: its ID may
+// be another light's by then, in that frame (a transition runs in the game's tick before the plugins' Lua) or later.
+void a_light_is_never_destroyed_by_an_old_id() {
+    FakeLights game;
+    plugin_lights::Ledger ledger;
+    (void)ledger.before_transition(game, {}, 13);
+    for (const char* name : {"a", "b", "c"}) check(ledger.set(game, {0x1000, 1}, "lamp", name, lamp_at(0)).empty(), "three lights are made");
+    check(ledger.set(game, {0x1000, 2}, "lamp", "a", std::nullopt).empty() && ledger.size() == 2, "nil after the level count moved on forgets the light");
+    check(ledger.clear(game, {0x1000, 2}, "lamp") == 2 && ledger.size() == 0, "and so does the plugin's stop");
+    check(game.count("destroy") == 0, "none of them is destroyed by its old ID\n" + game.all());
+    check(ledger.set(game, {0x1000, 2}, "lamp", "d", lamp_at(0)).empty() && ledger.set(game, {0x2000, 2}, "lamp", "d", std::nullopt).empty() &&
+              game.count("destroy") == 0,
+          "nor by its ID in another renderer\n" + game.all());
+    check(ledger.set(game, {0x1000, 2}, "lamp", "e", lamp_at(0)).empty() && ledger.set(game, {0x1000, 2}, "lamp", "e", std::nullopt).empty() &&
+              game.called("destroy 0x1000 0x60000005"),
+          "a light of the level and renderer of now is destroyed\n" + game.all());
+}
+
 // The level count (level_loading.h level_changes()) moves on exactly where a world ends for the world's objects
 // (world_entities_contract.h WorldObjectLifetime): Leaving sublevel (22) too, the way from one custom map to another.
 void the_level_count_ends_a_world_where_its_objects_do() {
@@ -11307,6 +11326,7 @@ int main() {
         run(the_level_count_ends_a_world_where_its_objects_do);
         run(lights_are_made_only_while_a_level_is_active);
         run(lights_are_destroyed_when_their_world_ends);
+        run(a_light_is_never_destroyed_by_an_old_id);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);
