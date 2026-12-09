@@ -136,8 +136,8 @@ void picker_closed(std::string_view plugin) noexcept {
 // A game closed in the middle of a copy to another drive leaves "<video>.part" in the player's folder: the plugins' folders
 // (a move writes its .part there, never in the game's) are cleaned once as ReSkate starts, on a thread of its own (the
 // folders' file is read there too). Only names left_part_name accepts go, never another file of the player's. The plugins
-// load meanwhile: a move started before the cleanup is done waits for it (`cleaning`), so that a slow scan (a folder on a
-// network or a USB drive) never removes the .part of a copy under way.
+// load after it has started: a move started before the cleanup is done waits for it (`cleaning`, for 30 s at most), so
+// that a slow scan (a folder on a network or a USB drive) never removes the .part of a copy under way.
 void remove_left_parts() {
     auto& s = state();
     {
@@ -351,11 +351,17 @@ std::string move(std::string_view plugin, std::string_view name) {
         std::thread([owner = std::string(plugin), video = std::string(name), source, to = from_utf8(chosen)] {
             Moved result{video, {}, {}};
             try {
+                // The start-up cleanup, if it is still under way, but for 30 s at most: a scan stuck in a folder out of
+                // reach (a network share that is gone) holds up no move to a folder that is there. Should the cleanup then
+                // remove this move's .part mid-copy, the rename fails and the game's file stays where it is.
+                bool waited_out{};
                 {
                     auto& s = state();
                     std::unique_lock lock(s.mutex);
-                    s.cleaned.wait(lock, [&] { return !s.cleaning; }); // (the start-up cleanup, if it is still under way)
+                    waited_out = !s.cleaned.wait_for(lock, std::chrono::seconds(30), [&] { return !s.cleaning; });
                 }
+                if (waited_out)
+                    logging::log(logging::Level::warning, logging::Channel::plugins, "Plugin {}: the start-up cleanup of the plugins' video folders is not done after 30 s; the video {} moves without waiting for it.", owner, video);
                 result = move_file(source, to);
                 if (!result.to.empty())
                     logging::log(logging::Level::info, logging::Channel::plugins, "Plugin {}: the video {} went to {}.", owner, video, path_utf8(to / from_utf8(result.to)));
