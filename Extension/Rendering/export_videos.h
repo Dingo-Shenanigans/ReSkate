@@ -93,7 +93,7 @@ struct WindowPace {
 // (remove_left_parts) from the plugins' folders. "" when it started, else why not.
 std::string move(std::string_view plugin, std::string_view name);
 // Once as ReSkate starts, on a thread of its own: deletes the ".part" files left by moves that did not finish, in the
-// plugins' folders (only names left_part_name accepts). A move started before it is done waits for it.
+// plugins' folders (only names left_part_name accepts). A move started before it is done waits for it, for 30 s at most.
 void remove_left_parts();
 // Whether a file name is one a move of ReSkate's can leave behind: "<a name the game exports>.part", that is
 // skate-YYYY-MM-DD_HH-MM-SS, optionally " (N)" (what a taken name gets), then ".mp4" or ".webm" in any case, then ".part".
@@ -169,7 +169,8 @@ bool let_go(const std::filesystem::path& path);
 // when `copy` says so: the tests have one drive) it is copied to "<name>.part" in the folder, that copy is written through
 // to the disk (FlushFileBuffers), renamed to its name once whole, and only then is the source deleted: a game closed, or
 // the power cut, mid-copy leaves a ".part" file and never a partial video under a real name. Either way a name taken
-// meanwhile is tried again with the next free one. `name` is the source's file name.
+// meanwhile is tried again with the next free one, and a rename or a delete refused with a sharing violation (an antivirus
+// or an indexer has the file open for a moment) is tried again for a second or so. `name` is the source's file name.
 Moved move_file(const std::filesystem::path& source, const std::filesystem::path& folder, bool copy = false);
 // The ".part" files left in `folder` by moves that did not finish, deleted: only names left_part_name accepts, never
 // another file of the player's. The names deleted.

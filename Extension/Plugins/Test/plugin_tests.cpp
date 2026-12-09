@@ -8144,6 +8144,27 @@ void videos_are_moved_on_a_folder_of_the_tests() {
     // A source that is not there.
     moved = export_videos::move_file(game / "skate-2026-11-20_17-50-06.mp4", clips);
     check(moved.to.empty() && moved.why == "Windows could not move it (error 2)", "A video that is not there is said so: " + moved.why);
+    // A program that opens a video just written and gives it back within moments (an antivirus, a search indexer): the
+    // rename is refused while it holds the file, and tried again for a second or so. One that keeps the file is said so.
+    {
+        std::ifstream reader(video("six"), std::ios::binary);
+        std::thread scanner([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            reader.close();
+        });
+        const auto began = std::chrono::steady_clock::now();
+        moved = export_videos::move_file(game / name, clips);
+        const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+        scanner.join();
+        check(moved.to == "skate-2026-11-20_17-50-05 (5).mp4" && moved.why.empty() && waited >= 300,
+              std::format("A video another program holds for a moment is moved once it is let go, after {} ms: {} {}", waited, moved.to, moved.why));
+        check(!fs::exists(game / name), "and is gone from the game's folder");
+    }
+    {
+        std::ifstream reader(video("seven"), std::ios::binary);
+        moved = export_videos::move_file(game / name, clips);
+        check(moved.to.empty() && moved.why == "Windows could not move it (error 32)", "One held for longer is said so: " + moved.why);
+    }
     // Whether the game has let a video go: one it writes is not, one others read is.
     const auto writing = video("five");
     {

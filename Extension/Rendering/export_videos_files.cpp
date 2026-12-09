@@ -15,6 +15,20 @@ bool taken(const fs::path& target) {
     part += L".part";
     return fs::exists(part, error);
 }
+// A call of Windows' on a file, tried again while it fails with a sharing violation, for a second or so: an antivirus or
+// a search indexer opens a video just written (the copy, or the game's own) for a moment, and a rename or a delete is
+// refused while it holds the file. The call's own result, GetLastError its last error.
+template <class Step> bool when_shared(Step step) {
+    for (int attempt = 0;; ++attempt) {
+        if (step()) return true;
+        const DWORD code = GetLastError();
+        if ((code != ERROR_SHARING_VIOLATION && code != ERROR_LOCK_VIOLATION) || attempt == 9) {
+            SetLastError(code);
+            return false;
+        }
+        Sleep(100);
+    }
+}
 } // namespace
 
 fs::path free_name(const fs::path& folder, const fs::path& name) {
@@ -44,7 +58,7 @@ Moved move_file(const fs::path& source, const fs::path& folder, bool copy) {
         // file: a name taken meanwhile is tried again with the next free one).
         for (int attempt = 0; attempt < 3; ++attempt) {
             if (attempt) target = free_name(folder, source.filename());
-            if (MoveFileExW(source.c_str(), target.c_str(), 0)) {
+            if (when_shared([&] { return MoveFileExW(source.c_str(), target.c_str(), 0) != 0; })) {
                 result.to = path_utf8(target.filename());
                 return result;
             }
@@ -65,28 +79,36 @@ Moved move_file(const fs::path& source, const fs::path& folder, bool copy) {
             if (!CopyFileExW(source.c_str(), part.c_str(), nullptr, nullptr, nullptr, COPY_FILE_FAIL_IF_EXISTS)) {
                 code = GetLastError();
                 if (code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS) continue;
-                DeleteFileW(part.c_str());
+                when_shared([&] { return DeleteFileW(part.c_str()) != 0; });
                 break;
             }
             {
-                const HANDLE file = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-                const bool written = file != INVALID_HANDLE_VALUE && FlushFileBuffers(file);
+                // The flush needs a handle with write access, and shares everything: a program that has the new file open
+                // meanwhile (an antivirus, an indexer) must not fail the move, and its own open must not be refused.
+                HANDLE file = INVALID_HANDLE_VALUE;
+                const bool written = when_shared([&] {
+                                         file = CreateFileW(part.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                                         return file != INVALID_HANDLE_VALUE;
+                                     }) &&
+                                     FlushFileBuffers(file);
                 if (!written) code = GetLastError();
                 if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
                 if (!written) {
-                    DeleteFileW(part.c_str());
+                    when_shared([&] { return DeleteFileW(part.c_str()) != 0; });
                     break;
                 }
             }
-            if (MoveFileExW(part.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) { // (never over a file)
+            if (when_shared([&] { return MoveFileExW(part.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH) != 0; })) { // (never over a file)
                 result.to = path_utf8(target.filename());
                 // The plugin is told too (`to` and `why` both): the game still lists the video, and a second move of it
                 // would make a " (2)" copy.
-                if (!DeleteFileW(source.c_str())) result.why = std::format("it was copied there, but the game's file could not be deleted (error {})", GetLastError());
+                if (!when_shared([&] { return DeleteFileW(source.c_str()) != 0; }))
+                    result.why = std::format("it was copied there, but the game's file could not be deleted (error {})", GetLastError());
                 return result;
             }
             code = GetLastError();
-            DeleteFileW(part.c_str());
+            when_shared([&] { return DeleteFileW(part.c_str()) != 0; });
             if (code != ERROR_ALREADY_EXISTS && code != ERROR_FILE_EXISTS) break;
         }
     }
