@@ -123,6 +123,29 @@ inline bool left_part_name(std::string_view name) {
         if (c < '0' || c > '9') return false;
     return true;
 }
+// A name a plugin gave for one of the game's videos: one file's name, with no folder in it, UTF-8 (so that a path is made
+// of it without an error), of at most 260 bytes. Pure (tested).
+inline bool plain_name(std::string_view name) {
+    if (name.empty() || name.size() > 260 || name == "." || name == ".." || name.find_first_of("/\\:*?\"<>|") != std::string_view::npos) return false;
+    for (std::size_t at = 0; at < name.size();) {
+        const auto byte = [&](std::size_t i) { return static_cast<unsigned char>(name[i]); };
+        const unsigned lead = byte(at);
+        std::size_t size = 1;
+        char32_t c = lead;
+        if (lead >= 0xc2 && lead <= 0xdf) { size = 2; c = lead & 0x1f; }
+        else if (lead >= 0xe0 && lead <= 0xef) { size = 3; c = lead & 0x0f; }
+        else if (lead >= 0xf0 && lead <= 0xf4) { size = 4; c = lead & 0x07; }
+        else if (lead >= 0x80 || lead < 0x20) return false;
+        if (at + size > name.size()) return false;
+        for (std::size_t i = 1; i < size; ++i) {
+            if ((byte(at + i) & 0xc0) != 0x80) return false;
+            c = c << 6 | (byte(at + i) & 0x3f);
+        }
+        if ((size == 3 && (c < 0x800 || (c >= 0xd800 && c <= 0xdfff))) || (size == 4 && (c < 0x10000 || c > 0x10ffff))) return false;
+        at += size;
+    }
+    return true;
+}
 struct Moved {
     // `to`: its name in the folder ("" it is not there); `why`: "" moved, else what went wrong. Both at once: it was copied
     // there, but the game's file could not be deleted, so the game lists it still.
@@ -144,8 +167,8 @@ bool let_go(const std::filesystem::path& path);
 // drive it is renamed, which is atomic: the file is whole under its real name or not there at all. To another drive (or
 // when `copy` says so: the tests have one drive) it is copied to "<name>.part" in the folder, that copy is written through
 // to the disk (FlushFileBuffers), renamed to its name once whole, and only then is the source deleted: a game closed, or
-// the power cut, mid-copy leaves a ".part" file and never a partial video under a real name. `name` is the source's file
-// name.
+// the power cut, mid-copy leaves a ".part" file and never a partial video under a real name. Either way a name taken
+// meanwhile is tried again with the next free one. `name` is the source's file name.
 Moved move_file(const std::filesystem::path& source, const std::filesystem::path& folder, bool copy = false);
 // The ".part" files left in `folder` by moves that did not finish, deleted: only names left_part_name accepts, never
 // another file of the player's. The names deleted.

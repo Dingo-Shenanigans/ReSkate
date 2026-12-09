@@ -8073,6 +8073,17 @@ void a_plugins_windows_are_paced() {
     check(pace.picker(95000).empty(), "then it opens again");
     check(!pace.picker(95001).empty(), "one at a time");
 }
+// The name a plugin gives for a video (Extension/Rendering/export_videos.h plain_name): one file's, UTF-8.
+void a_video_is_named_by_its_file() {
+    namespace export_videos = dingosdk::export_videos;
+    check(export_videos::plain_name("skate-2026-11-20_17-50-05.mp4") && export_videos::plain_name("clip \xc3\xa9.webm"), "A file's name, UTF-8");
+    check(!export_videos::plain_name("") && !export_videos::plain_name(".") && !export_videos::plain_name(".."), "but not nothing or a dot");
+    check(!export_videos::plain_name("clips/a.mp4") && !export_videos::plain_name("..\\a.mp4") && !export_videos::plain_name("C:a.mp4"), "nor a folder in it");
+    check(!export_videos::plain_name("a?.mp4") && !export_videos::plain_name(std::string(261, 'a')), "nor Windows' forbidden characters, nor past 260 bytes");
+    check(!export_videos::plain_name("\xff.mp4") && !export_videos::plain_name("\xc3(.mp4") && !export_videos::plain_name("\xed\xa0\x80.mp4") &&
+              !export_videos::plain_name(std::string("a\0b.mp4", 7)),
+          "nor bytes that are not UTF-8 (a lone lead, a cut sequence, a surrogate, a NUL)");
+}
 // What a plugin is told of the folder the player picked (Extension/Rendering/export_videos.h folder_name): its name alone.
 void a_video_folder_is_told_by_its_name() {
     namespace export_videos = dingosdk::export_videos;
@@ -11244,6 +11255,7 @@ int main() {
         run(a_plugins_windows_are_paced);
         run(a_left_video_part_is_told_from_a_players_files);
         run(a_video_folder_is_told_by_its_name);
+        run(a_video_is_named_by_its_file);
 #ifdef _WIN32
         run(videos_are_moved_on_a_folder_of_the_tests);
 #endif

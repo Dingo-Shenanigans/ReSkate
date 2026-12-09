@@ -40,12 +40,17 @@ Moved move_file(const fs::path& source, const fs::path& folder, bool copy) {
     auto target = free_name(folder, source.filename());
     DWORD code = 0;
     if (!copy) {
-        // On the same drive a rename is atomic: the file is whole under its real name or not there at all.
-        if (MoveFileExW(source.c_str(), target.c_str(), 0)) {
-            result.to = path_utf8(target.filename());
-            return result;
+        // On the same drive a rename is atomic: the file is whole under its real name or not there at all (and never over a
+        // file: a name taken meanwhile is tried again with the next free one).
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (attempt) target = free_name(folder, source.filename());
+            if (MoveFileExW(source.c_str(), target.c_str(), 0)) {
+                result.to = path_utf8(target.filename());
+                return result;
+            }
+            code = GetLastError();
+            if (code != ERROR_ALREADY_EXISTS && code != ERROR_FILE_EXISTS) break;
         }
-        code = GetLastError();
         copy = code == ERROR_NOT_SAME_DEVICE;
     }
     if (copy) {

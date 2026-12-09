@@ -46,10 +46,6 @@ bool a_video(const fs::path& path) {
     std::transform(extension.begin(), extension.end(), extension.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
     return extension == L".mp4" || extension == L".webm";
 }
-// A name a plugin gave: one file's, no folder in it.
-bool plain_name(std::string_view name) {
-    return !name.empty() && name.size() <= 260 && name.find_first_of("/\\:*?\"<>|") == std::string_view::npos && name != "." && name != "..";
-}
 struct State {
     std::mutex mutex;
     bool loaded{};
