@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 // Remote skater sound.
@@ -10,6 +11,17 @@ namespace dingosdk::game::build::v20260929::native_audio {
 // and the game crashes on contact, so a plugin's surface sound (reskate.skater.surface_sound) may name only
 // these. A Studio map's own surfaces are appended after them (slot 116 on) and are not offered.
 inline constexpr std::uint32_t material_slots = 116;
+// Flag bytes of the skater sound update (the frame submit is handed), found with the update logged as the skater rode, jumped
+// and walked, and one value at a time put into it (2026-12-07):
+// - 1 while the board is in the air, from the pop to the landing. The board's sounds in the air (the bearings spinning, a
+//   flick) play only while it is 1: held at 0 they are quiet, and nothing else is.
+inline constexpr std::size_t sound_airborne_flag = 0x1f0;
+// - 0 while the board is flicked in the air, 1 otherwise there (0 through a late kickflip, 1 through every ollie). The
+//   airborne flag left as the game has it while this is 0 keeps a late flick's sound.
+inline constexpr std::size_t sound_unflicked_flag = 0x1fd;
+// - One for each foot as the skater walks: each goes 1, 0, 1 every step, in turn, and both are 0 while riding. A step
+//   sounds as one changes: held at either value, that foot's steps are quiet.
+inline constexpr std::array<std::size_t, 2> sound_foot_flags{0x1f6, 0x210};
 // Skater sound component submit (handle, frame). Hooked to capture local sound.
 inline constexpr std::uintptr_t submit = 0x44a370;
 inline constexpr std::array<unsigned char, 17> submit_prefix{
