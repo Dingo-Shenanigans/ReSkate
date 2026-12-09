@@ -351,7 +351,7 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
         } else if (group.category == "FILES") {
             actions.push_back("read and write files in its own data folder");
         } else if (group.category == "GAME") {
-            // (Short, and the two reads in one line: the question with every permission stays under 3000 characters.)
+            // (Short, and the two reads in one line: the question with every permission stays under 3500 characters.)
             if (has("game.speed")) actions.push_back("set game speed and slow motion");
             if (has("room")) actions.push_back("open and control the character room, where others see your skater");
             if (has("replay")) actions.push_back("use replays");
