@@ -150,7 +150,8 @@ Pending pending(const std::filesystem::path& mods_root) noexcept;
 // Moves each waiting copy into place (the old copy deleted for good, as an update's is) and moves
 // each mod to remove to the Recycle Bin. What could not be done stays for the next try, except a
 // copy whose folder now holds another package (OtherPackageInstalled): the installed package is left
-// as it was and the copy deleted (kept, and refused again, only if it cannot be). Never throws;
+// as it was and the copy moved out of the queue, then deleted (kept whole, and refused again, only if
+// it cannot be moved). Never throws;
 // returns what happened, a line each, for the log.
 std::vector<std::string> apply_pending(const std::filesystem::path& mods_root) noexcept;
 

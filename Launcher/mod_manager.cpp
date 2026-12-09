@@ -972,6 +972,26 @@ void write_removals(const fs::path& mods, const std::vector<std::string>& names)
     if (!MoveFileExW(temporary.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         fail("Could not note the mod to uninstall.");
 }
+
+// A waiting copy that is refused (OtherPackageInstalled) leaves the queue whole before any of it is deleted.
+// Deleted where it waited, it was cut short at a file still open, often with its manifest.json gone already, and
+// the next start took what was left for a copy that names no package and moved it over the package installed.
+// So it is moved into this dot folder of the pending folder, which pending() passes by, and deleted there; what
+// cannot be deleted yet is deleted at the next start. A copy that cannot be moved (Windows will not rename a folder
+// while a file in it is open) stays as it is, manifest and all, and is refused again at the next start.
+constexpr wchar_t refused_folder[] = L".refused";
+// Returns 0 once the copy is out of the queue, or the Windows error that kept it there.
+DWORD drop_refused(const fs::path& mods, const std::string& name) {
+    const auto refused = pending_root(mods) / refused_folder;
+    const auto out = refused / from_utf8(name);
+    std::error_code error;
+    fs::remove_all(out, error);
+    fs::create_directories(refused, error);
+    const DWORD kept = MoveFileExW((pending_root(mods) / from_utf8(name)).c_str(), out.c_str(), MOVEFILE_WRITE_THROUGH) ? ERROR_SUCCESS : GetLastError();
+    if (!kept) fs::remove_all(out, error);
+    if (fs::is_empty(refused, error)) fs::remove(refused, error);
+    return kept;
+}
 } // namespace
 
 std::string install_later(const fs::path& mods, const fs::path& source, const Progress& progress,
@@ -983,8 +1003,9 @@ std::string install_later(const fs::path& mods, const fs::path& source, const Pr
     try {
         refuse_other_package(mods / from_utf8(name), copy, name);
     } catch (const OtherPackageInstalled&) {
+        // (If it cannot leave the queue, the next start refuses it.)
+        drop_refused(mods, name);
         std::error_code error;
-        fs::remove_all(copy, error);
         if (fs::is_empty(pending_root(mods), error)) fs::remove(pending_root(mods), error);
         throw;
     }
@@ -1019,9 +1040,18 @@ Pending pending(const fs::path& mods) noexcept {
 std::vector<std::string> apply_pending(const fs::path& mods) noexcept {
     std::vector<std::string> lines;
     try {
-        const auto waiting = pending(mods);
-        if (waiting.updates.empty() && waiting.removals.empty()) return lines;
         const auto root = pending_root(mods);
+        {
+            // What was left of copies refused at an earlier start: out of the queue already, so only deleted.
+            std::error_code error;
+            fs::remove_all(root / refused_folder, error);
+        }
+        const auto waiting = pending(mods);
+        if (waiting.updates.empty() && waiting.removals.empty()) {
+            std::error_code error;
+            if (fs::is_empty(root, error)) fs::remove(root, error);
+            return lines;
+        }
         for (const auto& name : waiting.updates) {
             const auto target = mods / from_utf8(name), copy = root / from_utf8(name);
             const auto aside = root / (from_utf8(name).wstring() + L".replaced");
@@ -1032,14 +1062,14 @@ std::vector<std::string> apply_pending(const fs::path& mods) noexcept {
                 // folder can hold another package by now: the installed one moved out of Mods and one whose name
                 // is cut to the same folder installed in its place. A copy put aside by an older build was never
                 // checked. The installed package stays, and the copy is dropped rather than refused again at
-                // every start.
+                // every start (drop_refused: out of the queue first, then deleted).
                 try {
                     refuse_other_package(target, copy, name);
                 } catch (const OtherPackageInstalled& other) {
-                    fs::remove_all(copy, error);
-                    lines.push_back(error ? "The update of " + name + " is refused, and its copy could not be deleted (Windows error " +
-                                                std::to_string(error.value()) + "): " + other.what()
-                                          : "The update of " + name + " was dropped: " + other.what());
+                    const auto kept = drop_refused(mods, name);
+                    lines.push_back(kept ? "The update of " + name + " is refused, and its copy waits whole to be refused again at the next start: it is in use (Windows error " +
+                                               std::to_string(kept) + "). " + other.what()
+                                         : "The update of " + name + " was dropped: " + other.what());
                     continue;
                 }
                 if (!MoveFileExW(target.c_str(), aside.c_str(), MOVEFILE_WRITE_THROUGH)) {

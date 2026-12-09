@@ -801,6 +801,41 @@ int main() {
             check(!walk_error && !replaced, "cut name, moved out: nothing is left aside");
         }
 
+        // The same, with a file of the waiting Vol2 update open at that start. Deleting the refused copy where it
+        // waited stopped at that file with its manifest.json gone, and the next start moved what was left over Vol1.
+        {
+            const auto held_root = root / L"cut-held";
+            const auto held_mods = held_root / L"Mods";
+            make_zip(sources / L"cut-vol2-update-held.zip", {{"manifest.json", R"({"name":"Street_Fighter_6_Skateboard_Deck_Collection_Vol2","version_number":"1.0.1"})"},
+                {"layout.toc", "vol2 update"}, {"vol2-only.txt", "vol2"}});
+            check(launcher_mods::install(held_mods, sources / L"cut-vol2.zip", true, {}, cancel, options) == folder &&
+                      launcher_mods::install_later(held_mods, sources / L"cut-vol2-update-held.zip", {}, cancel, options) == folder,
+                  "cut name, held open: an update of Vol2 waits for the next start");
+            fs::rename(held_mods / folder, held_root / L"Vol2 moved out");
+            check(launcher_mods::install(held_mods, sources / L"cut-vol1.zip", true, {}, cancel, options) == folder,
+                  "cut name, held open: Vol1 installs into the empty folder");
+            const auto vol1_stays = [&] {
+                return read(held_mods / folder / L"manifest.json").find("Deck_Collection_Vol1") != std::string::npos &&
+                    read(held_mods / folder / L"layout.toc") == "vol1" && fs::exists(held_mods / folder / L"vol1-only.txt") &&
+                    !fs::exists(held_mods / folder / L"vol2-only.txt");
+            };
+            // (vol2-only.txt comes after manifest.json, so a delete in place takes the manifest first.)
+            auto held = CreateFileW((held_mods / launcher_mods::pending_folder / folder / L"vol2-only.txt").c_str(), GENERIC_READ,
+                                    FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            check(held != INVALID_HANDLE_VALUE, "cut name, held open: a file of the waiting update is open");
+            const auto first = launcher_mods::apply_pending(held_mods);
+            CloseHandle(held);
+            check(vol1_stays() && first.size() == 1 && first.front().find("Deck_Collection_Vol1") != std::string::npos &&
+                      first.front().find("Deck_Collection_Vol2") != std::string::npos,
+                  "cut name, held open: the update is refused while its file is open, and Vol1 stays");
+            launcher_mods::apply_pending(held_mods);
+            check(vol1_stays(), "cut name, held open: at the start after, Vol1 still stays");
+            const auto left = launcher_mods::pending(held_mods);
+            check(left.updates.empty() && left.removals.empty() && !fs::exists(held_mods / launcher_mods::pending_folder),
+                  "cut name, held open: once the file is closed, the refused copy is gone and nothing waits");
+            check(launcher_mods::apply_pending(held_mods).empty() && vol1_stays(), "cut name, held open: and the start after that does nothing");
+        }
+
         options.folder = "Valhalla_Industries-Short";
         check(install_package(L"cut-vol1.zip") == options.folder && install_package(L"cut-vol2.zip") == options.folder &&
                   read(cut_mods / options.folder / L"layout.toc") == "vol2",
