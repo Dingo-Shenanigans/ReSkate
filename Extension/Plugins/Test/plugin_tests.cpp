@@ -35,6 +35,7 @@
 #include "Extension/Rendering/export_videos.h" // (its windows' pace and its file work)
 #include "miniz.h" // the tests pack the zips they hand the unpacker
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <thread>
 #include <cmath>
@@ -8192,6 +8193,43 @@ void videos_are_moved_on_a_folder_of_the_tests() {
         scanner.join();
         check(moved.to == "skate-2026-11-20_17-50-05 (6).mp4" && moved.why.empty() && waited >= 300,
               std::format("A video waiting to be deleted for a moment is moved once that is taken back, after {} ms: {} {}", waited, moved.to, moved.why));
+    }
+    // The same on the way to another drive, where it is the copy, the .part, that a program opens as soon as it is written:
+    // held from the moment the copy lets it go until 400 ms on, through its flush and its rename. The copy holds the .part
+    // to itself until it is whole, so the holder tries to open it all along, and gets it while the copy (32 MB) is written
+    // through to the disk, before the rename; should a busy machine let the rename in first, the round is played again.
+    {
+        bool caught = false;
+        for (int round = 0; round < 3 && !caught; ++round) {
+            const auto source = video(std::string(std::size_t{32} << 20, 'v'));
+            const auto target = export_videos::free_name(clips, name);
+            auto part = target;
+            part += L".part";
+            std::atomic<bool> done{};
+            std::thread holder([&] {
+                while (!done) {
+                    const HANDLE file = CreateFileW(part.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                                    FILE_ATTRIBUTE_NORMAL, nullptr); // (as a scanner opens it: it shares no deleting)
+                    if (file == INVALID_HANDLE_VALUE) continue;
+                    caught = true;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+                    CloseHandle(file);
+                    return;
+                }
+            });
+            const auto began = std::chrono::steady_clock::now();
+            moved = export_videos::move_file(source, clips, true);
+            const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+            done = true;
+            holder.join();
+            if (!caught) continue;
+            std::error_code error;
+            check(moved.to == target.filename().string() && moved.why.empty() && waited >= 300,
+                  std::format("A copy another program holds for a moment is renamed once it is let go, after {} ms: {} {}", waited, moved.to, moved.why));
+            check(!fs::exists(source) && !fs::exists(part) && fs::file_size(target, error) == std::uintmax_t{32} << 20,
+                  "whole under its name, no .part left, the source deleted");
+        }
+        check(caught, "The test's holder had the .part before its rename, in one of 3 rounds");
     }
     // Whether the game has let a video go: one it writes is not, one others read is.
     const auto writing = video("five");
