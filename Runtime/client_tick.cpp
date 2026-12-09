@@ -1214,6 +1214,10 @@ void update_model(std::uintptr_t client, TickState& frame) {
         dingosdk::effects::tick(r.base, client, !r.observer_failed && !loading && named_context_ready,
             r.debug_model.noclip && !dingosdk::plugins::plugin_freeze_active(), r.debug_model.park_editor);
     }
+    // Nothing after this point would otherwise end a running follow, and following() would refuse the
+    // skater's other velocity writers for good, so follow_check ends it here (at the latest when its
+    // lease runs out, with no plugin left to renew it).
+    if (r.observer_failed && dingosdk::owned_bodies::following()) dingosdk::plugins::tick_body_follow();
     if (r.observer_failed) return; // Keep the bounded restore/telemetry path available after catalog failure.
     {
         // Every tick, not at the 500 ms customization pace: the item grids follow the highlight.
@@ -1237,6 +1241,9 @@ void update_model(std::uintptr_t client, TickState& frame) {
         dingosdk::native_input_source::tick(r.base, client, named_context_ready && !debug_busy);
         frame.input_ready_published = true;
         dingosdk::skater_movement::set_client(client);
+        // A follow whose lease ran out or whose facts no longer hold ends before the plugins run, so a
+        // plugin's next follow call hears the reason.
+        dingosdk::plugins::tick_body_follow();
         dingosdk::plugins::on_client_tick();
         dingosdk::plugins::tick_plugin_settings();
         // A teleport a plugin asked for this tick starts this tick (the features' update, every 500 ms,

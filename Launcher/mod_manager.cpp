@@ -259,6 +259,21 @@ private:
     fs::path path_;
 };
 
+// Moves a folder that was just unpacked. Windows will not rename a folder while any file in it is
+// open, and an antivirus opens the files of a fresh unpack for a moment to scan them: the install's
+// last move failed now and then with Windows error 5 while other downloads were landing, and the
+// same install worked when tried again. So a busy folder is waited out for a few seconds, as
+// open_to_read (launcher_pe.cpp) does for a fresh download. Returns 0, or the last Windows error.
+DWORD move_unpacked(const fs::path& from, const fs::path& to) {
+    for (int attempt = 1;; ++attempt) {
+        if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return ERROR_SUCCESS;
+        const auto error = GetLastError();
+        const bool busy = error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION;
+        if (!busy || attempt == 50) return error;
+        Sleep(100);
+    }
+}
+
 // Moves the finished staging folder into place, replacing only when asked. The copy it
 // replaces (an update, mostly) is deleted for good rather than recycled: it is moved aside
 // into the staging folder first, so a new copy that cannot go in leaves the old one where it was.
@@ -273,8 +288,7 @@ void commit(const fs::path& mods, const Staging& staging, const std::string& nam
         if (!MoveFileExW(target.c_str(), aside.c_str(), MOVEFILE_WRITE_THROUGH))
             fail("Could not replace " + name + ": close anything using its files (the game, an editor) and try again.");
     }
-    if (!MoveFileExW(staging.path().c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) {
-        const auto code = GetLastError();
+    if (const auto code = move_unpacked(staging.path(), target)) {
         if (!aside.empty()) MoveFileExW(aside.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH);
         fail("Could not move the mod into the Mods folder (Windows error " + std::to_string(code) + ").");
     }

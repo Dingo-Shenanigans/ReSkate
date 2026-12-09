@@ -121,7 +121,7 @@ The game's native ABI and plain data models, no hooks:
 | `Settings/` | named settings, simulation time, multiplayer settings lock |
 | `Skater/` | first person, velocity boost, skater body, the rider's animation values |
 | `UI/` | game view, menu entries and scale, loading screen selection |
-| `World/` | world model, layers, parks (rotation, randomization, editor), travel, custom level manifest, owned native bodies and their ray batches |
+| `World/` | world model, layers, parks (rotation, randomization, editor), travel, custom level manifest, owned native bodies and their ray batches, and how one carries the local skater (`body_follow.h`: attachment, lease, refusal reasons, transform) |
 
 ## `Extension/`
 
@@ -152,7 +152,7 @@ commands and a `Test/` folder.
 | `Trainer/` | trick trainer: waypoints, jumps, landings, presets |
 | `Travel/` | location travel |
 | `UI/` | the in-game UI (see below) |
-| `World/` | level loading, loading screens, time/atmosphere (and `time_of_day_lighting`: the shadow and sky caches held off after a change of time), population, park rotation, world layers, engine guards, native bodies plugins own |
+| `World/` | level loading, loading screens, time/atmosphere (and `time_of_day_lighting`: the shadow and sky caches held off after a change of time), population, park rotation, world layers, engine guards, native bodies plugins own, which can also carry the local skater |
 | `AnimationStudio/` | animation core |
 
 ### `Extension/Multiplayer/`

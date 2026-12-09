@@ -410,7 +410,63 @@ bool park(Slot& s) noexcept {
     return pending_zero(s) && vector(service.api.linear, s.body, zero.data()) && body_current(s) &&
         vector(service.api.angular, s.body, zero.data()) && body_current(s) && set_int(service.api.motion, s.body, 2) && body_current(s) && pending_zero(s);
 }
+// The one body that carries the local skater, if any (followed_rig is non-zero). It is written
+// under the exclusive service.lock, and the motion callback reads it under a shared try, so no
+// claim on the skater is needed: every end goes through end_follow() under the exclusive lock (a
+// retired body, stop_follow, a refused call, follow_check or the lease), and the target the
+// callback fills is a copy on its own stack. Only the client thread writes the deadline, which a
+// renewal moves under the shared lock.
+struct Follow {
+    std::uint64_t owner{};
+    Handle handle{};
+    std::size_t slot{};
+    body_follow::Attachment attachment{};
+    std::atomic<std::uint64_t> deadline{};
+};
+// Why a follow ended, kept per slot until its owner's next call for that handle reports it, so
+// one owner's end is never overwritten by another's before it is read.
+struct Ended { std::uint64_t owner{}; Handle handle{}; body_follow::Reason reason{}; };
+Follow follow_record;
+std::array<Ended, retained_capacity> follow_ended{};
+std::atomic<std::uint64_t> follow_steps{}, follow_skipped{}, follow_ends{};
+// The running counts as they stood when the last follow ended, for follow_stats(): a start in the
+// same tick zeroes the running ones before the client tick logs the end.
+std::atomic<std::uint64_t> follow_ended_steps{}, follow_ended_skipped{};
+std::atomic<body_follow::Reason> follow_last_reason{};
+// Set by the motion callback when it sees the followed skater's teleport byte. The callback only
+// skips; the client thread ends the follow on its next check, because a teleport may be over
+// before the next tick's capture() would have seen it.
+std::atomic<bool> follow_teleport_seen{};
+// Locked's shared form. Without wait it only tries, for the motion callback, which never blocks.
+struct SharedLock {
+    SRWLOCK& lock;
+    bool held{};
+    SharedLock(SRWLOCK& value, bool wait) noexcept : lock(value) {
+        if (wait) AcquireSRWLockShared(&lock);
+        held = wait || TryAcquireSRWLockShared(&lock) != 0;
+    }
+    ~SharedLock() { if (held) ReleaseSRWLockShared(&lock); }
+};
+// Caller holds service.lock exclusively. report leaves why for the owner's next call; an end the
+// caller is told about at once, or one the owner asked for, leaves nothing.
+void end_follow(body_follow::Reason why, bool report) noexcept {
+    if (!followed_rig.load(std::memory_order_relaxed)) return;
+    follow_ended_steps.store(follow_steps.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    follow_ended_skipped.store(follow_skipped.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    followed_rig.store(0, std::memory_order_release);
+    auto& f = follow_record;
+    if (f.slot < follow_ended.size()) follow_ended[f.slot] = report ? Ended{f.owner, f.handle, why} : Ended{};
+    follow_last_reason.store(why, std::memory_order_relaxed);
+    follow_ends.fetch_add(1, std::memory_order_relaxed);
+    f.owner = 0;
+    f.handle = {};
+    f.slot = 0;
+    f.attachment = {};
+    f.deadline.store(0, std::memory_order_relaxed);
+    follow_teleport_seen.store(false, std::memory_order_relaxed);
+}
 void retire(Slot& s, bool may_park) noexcept {
+    if (followed_rig.load(std::memory_order_relaxed) && follow_record.handle == s.handle) end_follow(body_follow::Reason::body_unavailable, true);
     s.mailbox.cancel();
     const bool parked = may_park && park(s);
     s.active = false;
@@ -496,8 +552,10 @@ bool initialize() noexcept {
     service.hooked.store(true, std::memory_order_release);
     return true;
 }
+// How long one client tick's readiness stands for the client thread and the motion callback.
+constexpr std::uint64_t tick_age_ms = 250;
 bool eligible() noexcept {
-    if (!service.eligible || GetCurrentThreadId() != service.thread || GetTickCount64() - service.tick_at >= 250) return false;
+    if (!service.eligible || GetCurrentThreadId() != service.thread || GetTickCount64() - service.tick_at >= tick_age_ms) return false;
     try { const auto mp = multiplayer::model(); return !mp.active && !mp.lobby_joining; } catch (...) { return false; }
 }
 Slot* lookup(std::uint64_t owner, const Handle& handle) noexcept {
@@ -509,6 +567,26 @@ bool fresh(const Slot& s) noexcept {
     Anchor a;
     return eligible() && capture(a) && s.anchor.same(a) && pool_current(s, s.active);
 }
+// The motion callback's admission of a body, with service.lock held (shared is enough). fresh()
+// cannot run there: eligible() needs the client thread and reads the multiplayer model. So the
+// callback relies on the last tick's readiness for tick_age_ms, and proves the body by its pool
+// and its own native generation, read twice around the producer check.
+bool callback_current(const Slot& s) noexcept {
+    const auto now = GetTickCount64();
+    if (!service.hooked.load(std::memory_order_acquire) || service.api.base != service.base ||
+        !service.eligible || now < service.tick_at || now - service.tick_at >= tick_age_ms ||
+        !s.active || s.retained || s.quarantined || !producer_owner(s, s.body)) return false;
+    std::uintptr_t generations{}, again{}, state{};
+    std::uint32_t generation{}, after{};
+    const auto offset = std::uintptr_t{s.body.index} * sizeof(std::uint32_t);
+    return peek(s.body.world + pb::store_offset, state) && state == s.anchor.state &&
+        peek(s.body.world + r::world_body_generations, generations) && pointer(generations) &&
+        peek(generations + offset, generation) && generation == s.body.generation &&
+        producer_owner(s, s.body) &&
+        peek(s.body.world + r::world_body_generations, again) && again == generations &&
+        peek(generations + offset, after) && after == generation &&
+        peek(s.body.world + pb::store_offset, state) && state == s.anchor.state;
+}
 // The native ring header, its bounds and its plane stride are body_contact_read's, which the
 // contact measurement reads too; the service adds the user-address check its pointers get.
 using Ring = body_contact_read::Ring;
@@ -518,11 +596,13 @@ bool ring(const Slot& s, std::uintptr_t offset, Ring& header, V4& value) noexcep
 }
 // Reads the body twice between two equal clock epochs and publishes nothing; sample()
 // publishes latest and may attach a mailbox successor.
-bool observe(const Slot& s, Sample& out) noexcept {
+// qualify admits the body before the first read and after the last: fresh() on the client thread,
+// callback_current() in the motion callback.
+template<class Qualify> bool observe_checked(const Slot& s, Sample& out, Qualify qualify) noexcept {
     Epoch before{};
     before.world = service.world_generation;
     before.body = s.handle.generation;
-    if (!fresh(s) || !clock(s.anchor, before)) return false;
+    if (!qualify(s) || !clock(s.anchor, before)) return false;
     const std::array<std::uintptr_t, 4> offsets{r::position_ring, r::rotation_ring, r::velocity_ring, r::spin_ring};
     std::array<Ring, 4> headers{};
     std::array<V4, 4> values{};
@@ -558,7 +638,7 @@ bool observe(const Slot& s, Sample& out) noexcept {
     Epoch after{};
     after.world = service.world_generation;
     after.body = s.handle.generation;
-    if (!fresh(s) || !clock(s.anchor, after) || after != before) return false;
+    if (!qualify(s) || !clock(s.anchor, after) || after != before) return false;
     out = {};
     out.epoch = after;
     for (std::size_t i = 0; i < 3; ++i) { out.position[i] = values[0][i]; out.velocity[i] = values[2][i]; out.angular_velocity[i] = values[3][i]; }
@@ -567,6 +647,7 @@ bool observe(const Slot& s, Sample& out) noexcept {
     for (std::size_t i = 0; i < 3; ++i) out.inertia[i] = 1.f / (inverse * ratio[i]);
     return true;
 }
+bool observe(const Slot& s, Sample& out) noexcept { return observe_checked(s, out, fresh); }
 bool sample(Slot& s, Sample& out) noexcept {
     if (!observe(s, out)) return false;
     s.latest = out;
@@ -1145,5 +1226,140 @@ void release_all(std::uint64_t owner) noexcept {
     if (GetCurrentThreadId() != service.thread) return;
     Locked lock(service.lock);
     for (auto& s : service.slots) if (s.attempted && s.owner == owner && !s.retained) retire(s, eligible() && fresh(s));
+    for (auto& ended : follow_ended) if (ended.owner == owner) ended = {};
+}
+
+std::string follow(std::uint64_t owner, const Handle& handle, const body_follow::Attachment& attachment,
+    const body_follow::Facts& facts) noexcept {
+    using body_follow::Reason;
+    LastError error;
+    try {
+        if (!service.thread || GetCurrentThreadId() != service.thread) return body_follow::name(Reason::not_ready);
+        const auto why = eligible() ? body_follow::refusal(facts) : Reason::not_ready;
+        if (why == Reason::none) {
+            // A renewal of the follow already running changes only its deadline, which only this
+            // thread writes, so the shared lock is enough and the motion callback is not held up.
+            // A renewal is not a freshness check: the tick retires a body that went away, and the
+            // callback proves the body on every step.
+            SharedLock shared(service.lock, true);
+            auto& f = follow_record;
+            const auto now = GetTickCount64();
+            auto deadline = f.deadline.load(std::memory_order_relaxed);
+            if (followed_rig.load(std::memory_order_relaxed) && f.owner == owner && f.handle == handle && f.attachment == attachment &&
+                f.slot < service.slots.size() && service.slots[f.slot].active && !service.slots[f.slot].quarantined &&
+                now < deadline && body_follow::extend(deadline, now)) {
+                f.deadline.store(deadline, std::memory_order_relaxed);
+                return {};
+            }
+        }
+        Locked lock(service.lock);
+        auto& f = follow_record;
+        const auto now = GetTickCount64();
+        // A lease that ran out before follow_check saw it still ends as expired: a late call is
+        // told so, never silently renewed past the gap.
+        if (followed_rig.load(std::memory_order_relaxed) && now >= f.deadline.load(std::memory_order_relaxed)) end_follow(Reason::expired, true);
+        if (handle.slot < follow_ended.size()) {
+            auto& ended = follow_ended[handle.slot];
+            if (ended.reason != Reason::none && ended.owner == owner && ended.handle == handle) {
+                const auto reported = ended.reason;
+                ended = {};
+                return body_follow::name(reported);
+            }
+        }
+        const bool active = followed_rig.load(std::memory_order_relaxed) != 0;
+        const bool ours = active && f.owner == owner && f.handle == handle;
+        if (active && !ours) return body_follow::name(Reason::busy);
+        // The caller hears the reason now, so an end here leaves nothing to report later.
+        if (why != Reason::none) {
+            if (ours) end_follow(why, false);
+            return body_follow::name(why);
+        }
+        const auto* s = lookup(owner, handle);
+        if (!s || !s->active || s->retained || s->quarantined || !fresh(*s)) {
+            if (ours) end_follow(Reason::body_unavailable, false);
+            return body_follow::name(Reason::body_unavailable);
+        }
+        auto deadline = ours ? f.deadline.load(std::memory_order_relaxed) : std::uint64_t{};
+        if (!body_follow::extend(deadline, now)) {
+            if (ours) end_follow(Reason::not_ready, false);
+            return body_follow::name(Reason::not_ready);
+        }
+        if (ours) {
+            f.attachment = attachment;
+            f.deadline.store(deadline, std::memory_order_relaxed);
+            return {};
+        }
+        f.owner = owner;
+        f.handle = handle;
+        f.slot = handle.slot;
+        f.attachment = attachment;
+        f.deadline.store(deadline, std::memory_order_relaxed);
+        follow_ended[handle.slot] = {};
+        follow_steps.store(0, std::memory_order_relaxed);
+        follow_skipped.store(0, std::memory_order_relaxed);
+        follow_teleport_seen.store(false, std::memory_order_relaxed);
+        // Last, so the motion callback never sees a rig without the record behind it.
+        followed_rig.store(s->anchor.rig, std::memory_order_release);
+        return {};
+    } catch (...) { return body_follow::name(Reason::not_ready); }
+}
+void stop_follow(std::uint64_t owner, const Handle& handle) noexcept {
+    LastError error;
+    if (!service.thread || GetCurrentThreadId() != service.thread) return;
+    Locked lock(service.lock);
+    if (followed_rig.load(std::memory_order_relaxed) && follow_record.owner == owner && follow_record.handle == handle)
+        end_follow(body_follow::Reason::none, false);
+    if (handle.slot < follow_ended.size() && follow_ended[handle.slot].owner == owner && follow_ended[handle.slot].handle == handle)
+        follow_ended[handle.slot] = {};
+}
+void follow_check(const body_follow::Facts& facts) noexcept {
+    using body_follow::Reason;
+    LastError error;
+    if (!following() || !service.thread || GetCurrentThreadId() != service.thread) return;
+    const auto refused = body_follow::refusal(facts);
+    Locked lock(service.lock);
+    if (!followed_rig.load(std::memory_order_relaxed)) return;
+    if (GetTickCount64() >= follow_record.deadline.load(std::memory_order_relaxed)) end_follow(Reason::expired, true);
+    else if (follow_teleport_seen.load(std::memory_order_relaxed)) end_follow(Reason::teleporting, true);
+    else if (refused != Reason::none) end_follow(refused, true);
+    else if (!eligible()) end_follow(Reason::not_ready, true);
+}
+// Runs inside the game's skater motion callback, only for the followed rig (the caller compares
+// followed_rig first). It only reads: it never writes a slot, blocks, allocates or ends a follow.
+// A step it cannot serve keeps the game's own target and is counted, and the client thread
+// decides whether the follow goes on. A step past the deadline is not counted: that follow is over.
+bool follow_target(std::uintptr_t rig, std::uintptr_t context, const std::array<float, 16>* supplied,
+    std::array<float, 16>& target) noexcept {
+    if (!rig || rig != followed_rig.load(std::memory_order_relaxed)) return false;
+    LastError error;
+    SharedLock shared(service.lock, false);
+    if (!shared.held) { follow_skipped.fetch_add(1, std::memory_order_relaxed); return false; }
+    const auto& f = follow_record;
+    if (followed_rig.load(std::memory_order_relaxed) != rig) return false;
+    if (f.slot >= service.slots.size()) { follow_skipped.fetch_add(1, std::memory_order_relaxed); return false; }
+    const auto& s = service.slots[f.slot];
+    if (s.anchor.rig != rig || s.anchor.skater_context != context) { follow_skipped.fetch_add(1, std::memory_order_relaxed); return false; }
+    if (GetTickCount64() >= f.deadline.load(std::memory_order_relaxed)) return false;
+    std::uint8_t teleport{};
+    const bool seen = peek(s.anchor.entity + r::entity_teleport, teleport);
+    if (!seen || teleport != 0) {
+        if (seen) follow_teleport_seen.store(true, std::memory_order_relaxed);
+        follow_skipped.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    Sample measured;
+    if (!supplied || !peek(reinterpret_cast<std::uintptr_t>(supplied), target) ||
+        body_follow::first_nonfinite_xyz(target) != body_follow::no_failed_lane ||
+        !observe_checked(s, measured, callback_current) ||
+        !body_follow::transform(measured, f.attachment.offset_from_com, f.attachment.root_in_body, target)) {
+        follow_skipped.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    follow_steps.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+FollowStats follow_stats() noexcept {
+    return {follow_ends.load(std::memory_order_relaxed), follow_ended_steps.load(std::memory_order_relaxed),
+        follow_ended_skipped.load(std::memory_order_relaxed), follow_last_reason.load(std::memory_order_relaxed)};
 }
 } // namespace dingosdk::owned_bodies

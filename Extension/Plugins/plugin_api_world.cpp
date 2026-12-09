@@ -82,6 +82,29 @@ struct WorldApi {
         }
         return result(L, game_of(plugin).skater_surface_sound(plugin.id(), word, fields));
     }
+    // air_sounds(on[, flicks]): false keeps the local skater's board sounds quiet while it is in the air (the bearings
+    // spinning, a flick), as long as any plugin asks; with flicks true, all but a flick's (a late flick still sounds);
+    // true gives them back. A plugin's ask goes when it stops. Other players in a session hear the skater as it sounds here.
+    static int air_sounds(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "skater.control", "reskate.skater.air_sounds");
+        luaL_checktype(L, 1, LUA_TBOOLEAN);
+        bool flicks = false;
+        if (!lua_isnoneornil(L, 2)) {
+            luaL_checktype(L, 2, LUA_TBOOLEAN);
+            flicks = lua_toboolean(L, 2) != 0;
+        }
+        return result(L, game_of(plugin).skater_air_sounds(plugin.id(), lua_toboolean(L, 1) != 0, flicks));
+    }
+    // foot_sounds(on): false keeps the local skater's footsteps quiet as they walk (the game's own steps), as long as any
+    // plugin asks; true gives them back. A plugin's ask goes when it stops. Other players in a session hear the skater as it
+    // sounds here.
+    static int foot_sounds(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "skater.control", "reskate.skater.foot_sounds");
+        luaL_checktype(L, 1, LUA_TBOOLEAN);
+        return result(L, game_of(plugin).skater_foot_sounds(plugin.id(), lua_toboolean(L, 1) != 0));
+    }
     static int control(lua_State* L, const char* action) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "skater.control", "reskate.skater control");
@@ -3413,7 +3436,7 @@ struct WorldApi {
     }
     // ---- music -------------------------------------------------------------------------------------------
     static void push_track(lua_State* L, const Track& t) {
-        lua_createtable(L, 0, 5);
+        lua_createtable(L, 0, 7);
         lua_pushlstring(L, t.app.data(), t.app.size());
         lua_setfield(L, -2, "app");
         lua_pushlstring(L, t.title.data(), t.title.size());
@@ -3424,6 +3447,15 @@ struct WorldApi {
         lua_setfield(L, -2, "album");
         lua_pushboolean(L, t.playing);
         lua_setfield(L, -2, "playing");
+        // (In seconds; each left out when the player does not say.)
+        if (t.position) {
+            lua_pushnumber(L, *t.position);
+            lua_setfield(L, -2, "position");
+        }
+        if (t.duration) {
+            lua_pushnumber(L, *t.duration);
+            lua_setfield(L, -2, "duration");
+        }
     }
     static int current(lua_State* L) {
         auto& plugin = plugin_of(L);
@@ -4442,7 +4474,7 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
     lua_pushstring(L, "locked");
     lua_setfield(L, -2, "__metatable");
     lua_setfield(L, LUA_REGISTRYINDEX, "reskate.permissions");
-    add_functions(L, "skater", {{"state", state}, {"surface_sound", surface_sound}, {"noclip", noclip}, {"boost", boost}, {"freeze", freeze}, {"wipeout", wipeout}, {"skydive", skydive}, {"xray", xray},
+    add_functions(L, "skater", {{"state", state}, {"surface_sound", surface_sound}, {"air_sounds", air_sounds}, {"foot_sounds", foot_sounds}, {"noclip", noclip}, {"boost", boost}, {"freeze", freeze}, {"wipeout", wipeout}, {"skydive", skydive}, {"xray", xray},
                                 {"shape_launch", shape_launch}, {"hide", hide_skater}, {"reach", reach}, {"carry", carry}, {"hand", hand}, {"joint", skater_joint}, {"pose", skater_pose}, {"pose_others", skater_pose_others},
                                 {"read_pose", skater_read_pose}});
     add_functions(L, "board", {{"motion", board_motion}, {"bones", board_bones}, {"set", board_set}, {"mount", board_mount}, {"hide", board_hide}, {"clear", board_clear}, {"scale", board_scale},

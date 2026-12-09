@@ -1092,6 +1092,7 @@ void the_next_steps_command_queues_behind_a_pending_one_in_the_service() {
 
 #include "body_prepare_source_fixture.inc"
 #include "body_reuse_source_fixture.inc"
+#include "body_follow_source_fixture.inc"
 
 // Two pending commands through the actual produce(), the synchronizer hook's body, with the
 // reuse fixture's recording setters standing in for the native force and torque calls. The
@@ -1327,6 +1328,19 @@ int main() {
         run("the_producer_applies_two_pending_commands_each_in_its_own_step", the_producer_applies_two_pending_commands_each_in_its_own_step);
         run("a_faulting_setter_on_the_first_pending_command_rejects_the_second", a_faulting_setter_on_the_first_pending_command_rejects_the_second);
         run("the_producer_expires_each_pending_command_by_its_own_deadline", the_producer_expires_each_pending_command_by_its_own_deadline);
+        run("follow_starts_and_fills_the_target_for_the_anchored_rig_only", follow_starts_and_fills_the_target_for_the_anchored_rig_only);
+        run("follow_skips_a_step_while_the_service_lock_is_held", follow_skips_a_step_while_the_service_lock_is_held);
+        run("follow_lease_runs_out_and_is_reported_once", follow_lease_runs_out_and_is_reported_once);
+        run("follow_renewal_extends_the_lease_and_takes_a_new_attachment", follow_renewal_extends_the_lease_and_takes_a_new_attachment);
+        run("follow_ends_when_its_body_is_released", follow_ends_when_its_body_is_released);
+        run("follow_ends_on_a_world_change_or_a_teleport", follow_ends_on_a_world_change_or_a_teleport);
+        run("one_follow_per_process_and_one_reason_per_slot", one_follow_per_process_and_one_reason_per_slot);
+        run("each_fact_refuses_a_start_and_ends_a_follow_with_its_reason", each_fact_refuses_a_start_and_ends_a_follow_with_its_reason);
+        run("stop_follow_ends_quietly_and_leaves_the_body_active", stop_follow_ends_quietly_and_leaves_the_body_active);
+        run("follow_is_refused_off_the_client_thread", follow_is_refused_off_the_client_thread);
+        run("follow_skips_a_step_it_cannot_prove_current", follow_skips_a_step_it_cannot_prove_current);
+        run("follow_stats_keep_the_counts_of_the_follow_that_ended_last", follow_stats_keep_the_counts_of_the_follow_that_ended_last);
+        run("follow_counts_a_followed_rig_with_another_context_as_skipped", follow_counts_a_followed_rig_with_another_context_as_skipped);
         std::cout << cases << " actual-Service cases, " << checks << " checks passed; native mutations "
                   << test_facts::mutations.load() << '\n';
         return 0;

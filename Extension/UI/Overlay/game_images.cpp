@@ -25,7 +25,8 @@ constexpr std::array<std::string_view, picture_count> names{
     "thrasher", "brush_bar", "rough_tile", "scratches", "streak", "loading_board",
     "cas_tops", "cas_bottoms", "cas_shoes", "cas_outfit", "cas_fullbody", "cas_headwear", "cas_headaccessories", "cas_eyewear", "cas_handwear", "cas_socks", "cas_deck", "cas_trucks", "cas_wheels", "cas_gripcolor", "cas_grippattern", "cas_sticker", "cas_decorator_vfxcosmetic"};
 // The customization menu's category icons (the pictures from first_icon on): its tabs', white on clear,
-// in the bundle with the rest of the core game assets, which is looked for among the game's TOCs.
+// in the bundle with the rest of the core game assets (all but one; see decode), which is looked for
+// among the game's TOCs.
 // (Pull request 269, the player's own item tabs.)
 constexpr std::string_view icon_bundle = "win32/levels/game/bam_levelroot/bam_coregameassets";
 constexpr std::uint32_t icon_side = 96;
@@ -77,14 +78,15 @@ frostbite::Image cut(const frostbite::Image& image, const ui::Region& region, bo
 
 Images decode() {
     Images result;
+    std::optional<vfs::GameTextures> textures;
     try {
-        vfs::GameTextures textures(xray::game_folder());
+        textures.emplace(xray::game_folder());
         for (std::size_t index = 0; index < first_icon; ++index) {
             const auto& source = sources[index];
             if (source.colours) {
                 for (const auto& place : ui::loading_board) {
                     try {
-                        result[index] = textures.read(place.toc, place.bundle, place.name, source.side);
+                        result[index] = textures->read(place.toc, place.bundle, place.name, source.side);
                         break;
                     } catch (const std::exception& error) {
                         logging::log(logging::Level::debug, logging::Channel::graphics, "The loading board is not in {}: {}.", place.bundle, error.what());
@@ -94,7 +96,7 @@ Images decode() {
                 continue;
             }
             try {
-                result[index] = cut(textures.read(source.texture->toc, source.texture->bundle, source.texture->name, source.side),
+                result[index] = cut(textures->read(source.texture->toc, source.texture->bundle, source.texture->name, source.side),
                                     source.texture->region, source.brightness);
             } catch (const std::exception& error) {
                 logging::log(logging::Level::warning, logging::Channel::graphics, "The game's picture {} is unavailable: {}.",
@@ -112,6 +114,16 @@ Images decode() {
         for (std::size_t i = 0; i < wanted.size(); ++i)
             for (const auto& texture : read.thumbnails)
                 if (texture.item == wanted[i] && texture.image.rgba.size() == std::size_t{icon_side} * icon_side * 4) result[first_icon + i] = texture.image;
+        // One of them is not there: the game keeps img_cas_decorator_vfxcosmetic_128_128_128 only in
+        // its configuration bundle, the one the scoring icons come from (seen in a listing of every
+        // bundle of build 20260929). Every start said "16 of 17 found" and that icon drew nothing.
+        for (std::size_t i = 0; i < wanted.size() && textures; ++i) {
+            if (result[first_icon + i]) continue;
+            try {
+                auto image = textures->read(ui::scoring_toc, ui::scoring_bundle, wanted[i], icon_side);
+                if (image.rgba.size() == std::size_t{icon_side} * icon_side * 4) result[first_icon + i] = std::move(image);
+            } catch (const std::exception&) {}   // (counted as not found just below)
+        }
         std::size_t found{};
         for (std::size_t index = first_icon; index < picture_count; ++index) found += result[index].has_value();
         if (found < wanted.size())

@@ -13,6 +13,7 @@
 #include "Extension/World/traffic_vehicles.h"
 #include "Engine/Core/Json/json.h"
 #include "Engine/Game/World/body_query.h"
+#include "Engine/Game/World/body_follow.h"
 #include "Extension/AnimationStudio/anim_core.h"
 #include "Extension/Skater/pose_place.h"
 #include "Extension/Throwdowns/throwdown_kit.h"
@@ -232,6 +233,13 @@ struct Track {
     bool available{}, playing{};
     std::string app, title, artist, album;
     std::uint64_t revision{};
+    // Where the song is now and how long it is, in seconds, from a player that says. Not part of
+    // `revision`: a song playing on is no change.
+    std::optional<double> position, duration;
+    // Where the player last said the song was, in seconds: `position` goes on from it while the song plays. Only the
+    // player moves it (a start, a pause, a seek, or putting right where it is after a stall), so a seek can be told
+    // from the guess at `position` being put right.
+    std::optional<double> position_said;
 };
 // reskate.spatialize_music: the Spotify station's song between the speakers (each side's gain 0 to
 // 4, low-pass 0.04 to 1, the delay between ears -32 to 32 samples, room 0 to 0.65), and short world
@@ -361,6 +369,10 @@ public:
     virtual std::string body_release(std::uint64_t, const owned_body::Handle&) { return unavailable; }
     // When the VM closes: every body it still owns is released (retained and parked).
     virtual void body_release_all(std::uint64_t) {}
+    // The local skater follows the body for body_follow::lease_ms after each accepted call: "" or one
+    // body_follow::Reason name (owned_bodies::follow). Stopping leaves the body active and owned.
+    virtual std::string body_follow(std::uint64_t, const owned_body::Handle&, const dingosdk::body_follow::Attachment&) { return unavailable; }
+    virtual void body_stop_follow(std::uint64_t, const owned_body::Handle&) {}
     // Client-only particles and projected materials. Handles are owned by their plugin.
     virtual std::uint64_t effect_create(std::string_view, const EffectRequest&) { return 0; }
     // Asks for one of the game's effect bundles, so the named effect in it can be played.
@@ -937,6 +949,12 @@ public:
     virtual std::string skater_surface_sound(std::string_view /*plugin*/, std::optional<std::uint32_t>, std::uint32_t /*fields*/ = ~0U) {
         return unavailable;
     }
+    // The local skater's board sounds while it is in the air (the bearings spinning, a flick): quiet while any plugin asks
+    // (on false), the game's own once none does; with flicks, a flick's sound still plays (unless another plugin asks
+    // for none).
+    virtual std::string skater_air_sounds(std::string_view /*plugin*/, bool /*on*/, bool /*flicks*/ = false) { return unavailable; }
+    // The local skater's footsteps as they walk: quiet while any plugin asks (on false), the game's own once none does.
+    virtual std::string skater_foot_sounds(std::string_view /*plugin*/, bool /*on*/) { return unavailable; }
     // ---- the session's authority (plugins' server copies) --------------------------------------------
     // Drops a player from the session; a chat line to everyone; one to one player (a dedicated
     // server's only: a lobby has no private chat); moves a player's skater (their game does the move).
