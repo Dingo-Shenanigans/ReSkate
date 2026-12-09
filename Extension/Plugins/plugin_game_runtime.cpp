@@ -1766,7 +1766,7 @@ public:
             return {};
         }
         return world_shader::set(plugin, shader->file, shader->bytes, shader->kind, shader->values, shader->heights, shader->body, shader->data_most,
-                                 shader->layer, shader->memory);
+                                 shader->layer, shader->mips, shader->shown, shader->export_frame, shader->depth, shader->memory);
     }
     template <class Layers>
     static std::vector<ShaderLayer> shader_layers(const Layers& layers) {
@@ -1786,6 +1786,9 @@ public:
     std::vector<ShaderLayer> screen_shaders() override { return shader_layers(screen_shader::layers()); }
     std::string world_shader_data(std::string_view plugin, std::shared_ptr<const std::string> bytes, std::optional<std::size_t> at) override {
         return world_shader::set_data(plugin, std::move(bytes), at);
+    }
+    std::string world_shader_image(std::string_view plugin, int slot, std::string_view name, std::shared_ptr<const std::string> bytes) override {
+        return world_shader::set_image(plugin, static_cast<std::size_t>(slot), name, std::move(bytes));
     }
     void world_shader_anchor(std::string_view plugin, std::optional<Vec3> at) override { world_shader::set_anchor(plugin, at); }
     std::optional<double> world_shader_cost(std::string_view plugin) override { return world_shader::cost_ms(plugin); }
@@ -2565,7 +2568,7 @@ public:
         // replay editor, whose picture is the world, though the game counts it a menu.
         const bool replay = base && multiplayer::replay_editor_open(base);
         const bool in_menu = base && multiplayer::sample_game_ui_state(base).in_menu;
-        world_shader::allow(base && ((ready && !in_menu) || replay), in_menu && !replay);
+        world_shader::allow(base && ((ready && !in_menu) || replay), in_menu && !replay, replay);
         if (multiplayer::party_spectating()) {
             // Spectate has the lease now, and gives the game's camera back itself.
             camera_shown_ = camera_releasing_ = false;

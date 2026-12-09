@@ -265,6 +265,7 @@ Valve's Steam networking headers, and fonts (Montserrat, Permanent Marker).
 | `pterodactyl/` | Pterodactyl egg for hosting the server |
 | `reskate-server.service`, `setup-linux-server-libs.sh` | Linux server setup |
 | `package_release_zip.py` | packs release zips |
+| `display_mapping/` | the display mapping's measurements, a plugin to draw them again, and the solver that makes `display_mapping_table.h` |
 | `*.md` | design notes for individual features |
 | `Test/` | tests for contrib scripts |
 

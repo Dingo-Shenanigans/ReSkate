@@ -4203,6 +4203,34 @@ struct WorldApi {
             if (!lua_isnil(L, -1) && lua_type(L, -1) != LUA_TBOOLEAN) luaL_error(L, "a world shader's heights is true or false");
             shader.heights = lua_toboolean(L, -1) != 0;
             lua_pop(L, 1);
+            // mips = true: the picture's copy (t0) with its mips, each half the one above, for a lens that squeezes the
+            // picture or a blur (reskate_display.z says how many).
+            lua_getfield(L, 2, "mips");
+            if (!lua_isnil(L, -1) && lua_type(L, -1) != LUA_TBOOLEAN) luaL_error(L, "a world shader's mips is true or false");
+            shader.mips = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
+            // shown = true: that copy is the picture as the screen shows it (through the game's display mapping: linear
+            // light, 1 the screen's white), for a shader that works in the screen's colours; it writes its result through
+            // reskate_unshown.
+            lua_getfield(L, 2, "shown");
+            if (!lua_isnil(L, -1) && lua_type(L, -1) != LUA_TBOOLEAN) luaL_error(L, "a world shader's shown is true or false");
+            shader.shown = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
+            // export_frame = true (with shown): in a replay export, drawn into the video's own frames as the game finishes
+            // them (as the screen shows them: reskate_display.x is 2 and reskate_unshown writes the screen's sRGB), not into
+            // the world's picture; for a shader that grades or bends the finished picture. The game makes a video's frames
+            // its own ways (a picture shape scales them), and the frame is where they all end.
+            lua_getfield(L, 2, "export_frame");
+            if (!lua_isnil(L, -1) && lua_type(L, -1) != LUA_TBOOLEAN) luaL_error(L, "a world shader's export_frame is true or false");
+            shader.export_frame = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
+            if (shader.export_frame && !shader.shown) luaL_error(L, "a world shader's export_frame needs shown = true");
+            // depth = false: the shader reads no depth (t1 may be empty), so it is drawn on frames whose depth is not found
+            // too (scrubbing the replay editor, the game draws a smaller one for a while). heights and body need the depth.
+            lua_getfield(L, 2, "depth");
+            if (!lua_isnil(L, -1) && lua_type(L, -1) != LUA_TBOOLEAN) luaL_error(L, "a world shader's depth is true or false");
+            shader.depth = lua_isnil(L, -1) || lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
             // `body`: where each pixel of the local skater is on their body (t5). It shows the skater's pose, so it needs
             // "skater.read" too.
             lua_getfield(L, 2, "body");
@@ -4263,6 +4291,47 @@ struct WorldApi {
             luaL_error(L, "a world shader's data's at needs a buffer");
         }
         return result(L, game_of(plugin).world_shader_data(plugin.id(), std::move(bytes), at));
+    }
+    // world.shader_image(slot, file | nil): one of the plugin's pictures for its world shader, `slot` 0 to 3 (its
+    // reskate_image0 to reskate_image3, t8 to t11): a PNG, JPEG or BMP file of its package, at most 4096 pixels a side and
+    // 16 MB; kept until replaced, nil clears it. The same file again is kept as it is, so it may be called every tick. Or
+    // "data:<path>", a picture of its data folder or of a folder beside the game its manifest names (a player's own,
+    // "data:<folder>:<path>"; the files permission, a file call): read again at each call, so called when it changes. The
+    // shader reads 0 there until the picture is decoded and on the GPU, a frame or two on. A new picture is decoded off the
+    // game's thread, at most 4 starting in a second and 4 being decoded at once: past that it is refused, and the slot
+    // keeps the one it has. True, or false and why not.
+    static int world_shader_image(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "world.shader", "reskate.world.shader_image");
+        const lua_Integer slot = luaL_checkinteger(L, 1);
+        if (slot < 0 || slot >= static_cast<lua_Integer>(screen_shader::world_image_count)) luaL_argerror(L, 1, "a world shader's pictures are 0 to 3");
+        if (lua_isnoneornil(L, 2)) return result(L, game_of(plugin).world_shader_image(plugin.id(), static_cast<int>(slot), {}, nullptr));
+        const std::string path = luaL_checkstring(L, 2);
+        if (path.starts_with("data:")) {
+            need(L, plugin, "files", "a data: picture for the world shader");
+            if (!within(plugin.services_.now_ms(), plugin.files_second_, plugin.file_calls_, plugin.limits_.file_calls_per_second))
+                luaL_error(L, "more than %d file calls in a second", plugin.limits_.file_calls_per_second);
+            const auto data = data_path(L, 2, path.substr(5), false);
+            std::string bytes;
+            std::string why;
+            {
+                const Plugin::Untimed untimed{plugin}; // reading it
+                why = game_of(plugin).files_read(plugin.id(), data, bytes);
+            }
+            if (!why.empty()) return result(L, "the picture " + path + " cannot be read: " + why);
+            if (bytes.empty() || bytes.size() > screen_shader::world_image_most_bytes) return result(L, "the picture " + path + " is empty or over 16 MB");
+            return result(L, game_of(plugin).world_shader_image(plugin.id(), static_cast<int>(slot), path, std::make_shared<const std::string>(std::move(bytes))));
+        }
+        auto found = plugin.shader_images_.find(path);
+        if (found == plugin.shader_images_.end()) {
+            const Plugin::Untimed untimed{plugin}; // reading it
+            std::string error;
+            auto bytes = read_package_file(package_file(L, plugin, path), screen_shader::world_image_most_bytes, error);
+            if (bytes.empty()) luaL_error(L, "the picture %s cannot be read: %s", path.c_str(), error.empty() ? "it is empty" : error.c_str());
+            if (plugin.shader_images_.size() >= 4) plugin.shader_images_.clear(); // four kept (64 MB at most), not every one ever used
+            found = plugin.shader_images_.emplace(path, std::make_shared<const std::string>(std::move(bytes))).first;
+        }
+        return result(L, game_of(plugin).world_shader_image(plugin.id(), static_cast<int>(slot), path, found->second));
     }
     // world.shader_anchor(position | nil): where the world's depth's scale is measured, for 0.3 s (so every tick): a
     // place on screen the plugin knows, standing about two metres tall over it (the skater's place).
@@ -4493,7 +4562,7 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
     add_functions(L, "world", {{"set_time", set_time}, {"time", time_now}, {"set_control", set_control}, {"set_park", set_park}, {"controls", controls},
                                {"controls_text", controls_text}, {"set_atmosphere", set_atmosphere}, {"pick", world_pick}, {"probe", world_probe}, {"trace", world_trace}, {"map", world_map},
                                {"shader", world_shader_set}, {"shaders", world_shaders}, {"shader_data", world_shader_data}, {"shader_anchor", world_shader_anchor},
-                               {"shader_cost", world_shader_cost}, {"shader_clock", world_shader_clock}});
+                               {"shader_cost", world_shader_cost}, {"shader_clock", world_shader_clock}, {"shader_image", world_shader_image}});
     add_functions(L, "travel", {{"locations", locations}, {"levels", levels}, {"go", go}, {"load", load}});
     add_functions(L, "ai", {{"spawn", ai_spawn}, {"clear", ai_clear}, {"count", ai_count}});
     add_functions(L, "session", {{"skaters", skaters}, {"tag", tag}, {"nametags", nametags}, {"joint", session_joint}, {"touch", session_touch},

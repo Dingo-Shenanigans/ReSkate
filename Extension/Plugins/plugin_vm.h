@@ -493,6 +493,9 @@ private:
         screen_shader::Kind kind{};
     };
     std::map<std::string, CachedShader, std::less<>> shader_files_;
+    // reskate.world.shader_image: the picture files read, by path (four kept, 16 MB each at most: the same bytes the world
+    // shader holds for its pictures, not another copy of them).
+    std::map<std::string, std::shared_ptr<const std::string>, std::less<>> shader_images_;
     // reskate.world.shader's data_most, as last asked (the room world.shader_data is checked against).
     std::size_t world_data_most_{screen_shader::world_data_most_bytes};
     std::size_t wave_bytes_{};

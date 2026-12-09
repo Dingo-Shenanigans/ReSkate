@@ -847,12 +847,18 @@ struct FakeGame final : Game {
             calls.push_back(std::format("world {} none", plugin));
             return {};
         }
-        calls.push_back(std::format("world {} {} {} {} {} {:.2f} {:.2f}", plugin, s->file, static_cast<int>(s->kind), s->bytes ? s->bytes->size() : 0,
-                                    s->heights, s->values[0], s->values[47]));
+        calls.push_back(std::format("world {} {} {} {} {} {:.2f} {:.2f}{}", plugin, s->file, static_cast<int>(s->kind), s->bytes ? s->bytes->size() : 0,
+                                    s->heights, s->values[0], s->values[47],
+                                    std::string(s->mips ? " mips" : "") + (s->shown ? " shown" : "") + (s->export_frame ? " frame" : "") +
+                                        (s->depth ? "" : " nodepth")));
         if (s->body) calls.push_back(std::format("world body {} {}", plugin, s->file));
         if (s->memory) calls.push_back(std::format("world memory {} {}", plugin, s->file));
         if (s->data_most != dingosdk::screen_shader::world_data_most_bytes) calls.push_back(std::format("world room {} {}", plugin, s->data_most));
         if (s->layer != 0) calls.push_back(std::format("world layer {} {}", plugin, s->layer));
+        return {};
+    }
+    std::string world_shader_image(std::string_view plugin, int slot, std::string_view name, std::shared_ptr<const std::string> bytes) override {
+        calls.push_back(bytes ? std::format("world image {} {} {} {}", plugin, slot, name, bytes->size()) : std::format("world image {} {} none", plugin, slot));
         return {};
     }
     // The shaders on, as the overlay lists them: one whose cost is known, one still compiling.
@@ -7750,16 +7756,17 @@ void plugins_run_a_screen_shader() {
 }
 
 // reskate.world.shader: the plugin's file checked as a screen shader's is, its values and heights, its data as a buffer
-// of float4s, its anchor and its cost; refused without "world.shader" ("screen.shader" is not enough).
+// of float4s, its pictures by slot, its anchor and its cost; refused without "world.shader" ("screen.shader" is not enough).
 void plugins_run_a_world_shader() {
     TestEnvironment environment;
     auto& game = environment.fake;
     Host host(environment, Side::client);
     const std::map<std::string, std::string> files{
-        {manifest_file, manifest(R"("world.shader")")},
+        {manifest_file, manifest(R"("world.shader", "files")")},
         {"shaders/tint.hlsl", "float4 main(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return reskate_picture.Sample(reskate_point, uv); }"},
         {"shaders/tint.dxil", shader_container("DXIL", 0x00000060)},
         {"shaders/vertex.dxil", shader_container("DXIL", 0x00010060)},
+        {"images/hood.png", std::string("\x89PNG\r\n\x1a\n", 8) + std::string(40, 'x')},
         {"plugin/main.lua", R"(
         local values = {}
         for i = 1, 48 do values[i] = i / 2 end
@@ -7800,10 +7807,30 @@ void plugins_run_a_world_shader() {
         assert(reskate.world.shader("shaders/tint.hlsl"))
         assert(not pcall(reskate.world.shader_data, buffer.create(65536 + 16)), "the room is 64 KB again when not asked for")
         assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {heights = "yes"}), "heights is true or false")
+        assert(reskate.world.shader("shaders/tint.dxil", {mips = true}))
+        assert(reskate.world.shader("shaders/tint.dxil", {mips = true, shown = true}))
+        assert(reskate.world.shader("shaders/tint.dxil", {mips = true, shown = true, export_frame = true}))
+        assert(not pcall(reskate.world.shader, "shaders/tint.dxil", {export_frame = true}), "export_frame needs shown")
+        assert(not pcall(reskate.world.shader, "shaders/tint.dxil", {shown = true, export_frame = 1}), "export_frame is true or false")
+        assert(reskate.world.shader("shaders/tint.dxil", {mips = true, shown = true, export_frame = true, depth = false}))
+        assert(not pcall(reskate.world.shader, "shaders/tint.dxil", {depth = "no"}), "depth is true or false")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {shown = "yes"}), "shown is true or false")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {mips = 1}), "mips is true or false")
         assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {body = true}), "the body needs skater.read")
         assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {values = {"a"}}), "values are numbers")
         assert(not pcall(reskate.world.shader, "shaders/vertex.dxil"), "a pixel shader")
         assert(not pcall(reskate.world.shader_anchor, "here"), "an anchor is a position")
+        assert(reskate.world.shader_image(0, "images/hood.png"))
+        assert(reskate.world.shader_image(3, nil))
+        assert(not pcall(reskate.world.shader_image, 4, "images/hood.png"), "pictures 0 to 3")
+        assert(not pcall(reskate.world.shader_image, -1, nil), "pictures 0 to 3")
+        assert(not pcall(reskate.world.shader_image, 1, "images/missing.png"), "a file in the package")
+        assert(not pcall(reskate.world.shader_image, 1, "../outside.png"), "inside the package")
+        assert(reskate.files.write("overlays/hood.png", "PNG bytes"))
+        assert(reskate.world.shader_image(2, "data:overlays/hood.png"), "a picture of the data folder")
+        local none, none_why = reskate.world.shader_image(2, "data:overlays/missing.png")
+        assert(not none and none_why:find("cannot be read"), tostring(none_why))
+        assert(not pcall(reskate.world.shader_image, 2, "data:../outside.png"), "inside the data folder")
         -- Its layer among the plugins' on at once: a whole number from -1000 to 1000.
         assert(reskate.world.shader("shaders/tint.hlsl", {layer = 3}))
         assert(reskate.world.shader("shaders/tint.hlsl", {layer = 1000}))
@@ -7826,6 +7853,14 @@ void plugins_run_a_world_shader() {
           "HLSL reaches the game with its values and the heights asked for\n" + environment.all());
     check(game.called(std::format("world world shaders/tint.dxil 2 {} false 0.00 0.00", files.at("shaders/tint.dxil").size())),
           "DXIL reaches the game as DXIL, with no heights unless asked\n" + environment.all());
+    check(game.called(std::format("world world shaders/tint.dxil 2 {} false 0.00 0.00 mips", files.at("shaders/tint.dxil").size())),
+          "The picture's mips are asked for when the plugin wants them\n" + environment.all());
+    check(game.called(std::format("world world shaders/tint.dxil 2 {} false 0.00 0.00 mips shown", files.at("shaders/tint.dxil").size())),
+          "and the picture as shown\n" + environment.all());
+    check(game.called(std::format("world world shaders/tint.dxil 2 {} false 0.00 0.00 mips shown frame", files.at("shaders/tint.dxil").size())),
+          "export_frame reaches the game");
+    check(game.called(std::format("world world shaders/tint.dxil 2 {} false 0.00 0.00 mips shown frame nodepth", files.at("shaders/tint.dxil").size())),
+          "and depth = false");
     check(game.called("world memory world shaders/tint.dxil"), "Its memory is asked for\n" + environment.all());
     check(game.called("world data world 32 1.50") && game.called("world data world none"), "Its data as float4s, and none");
     check(game.called("world data world 16 2.50 at 7") && game.called("world data world 16 2.50 at 4095") &&
@@ -7834,6 +7869,9 @@ void plugins_run_a_world_shader() {
     check(!game.called("at 4096") && !game.called("world room world 100") && !game.called("world data world 262160"),
           "Parts and room that are not right never reach the game");
     check(game.called("world anchor world 1.0 2.0 3.0") && game.called("world anchor world none"), "Its anchor, and none");
+    check(game.called(std::format("world image world 0 images/hood.png {}", files.at("images/hood.png").size())) && game.called("world image world 3 none"),
+          "Its pictures by slot, and none" + environment.all());
+    check(!game.called("world image world 4") && !game.called("world image world 1"), "Pictures not right never reach the game");
     check(game.called("world world none"), "nil ends it");
     check(!game.called("world data world 20") && !game.called("shaders/vertex.dxil"), "Data and files that are not right never reach the game");
     check(game.called("world layer world 3") && game.called("world layer world 1000"), "Its layer reaches the game\n" + environment.all());
@@ -7843,11 +7881,13 @@ void plugins_run_a_world_shader() {
     host.apply({package("sneaky", {{manifest_file, manifest(R"("screen.shader")")}, {"shaders/tint.hlsl", files.at("shaders/tint.hlsl")}, {"plugin/main.lua", R"(
         reskate.log("world " .. tostring(pcall(reskate.world.shader, "shaders/tint.hlsl")) .. " " .. tostring(pcall(reskate.world.shader_data, nil)) .. " " ..
             tostring(pcall(reskate.world.shader_anchor, nil)) .. " " .. tostring(pcall(reskate.world.shader_cost)) .. " " ..
-            tostring(pcall(reskate.world.shader_clock)) .. " " .. tostring(pcall(reskate.world.shaders)))
+            tostring(pcall(reskate.world.shader_clock)) .. " " .. tostring(pcall(reskate.world.shaders)) .. " " ..
+            tostring(pcall(reskate.world.shader_image, 0, nil)))
     )"}})});
     ticks(host, environment, 1);
-    check(environment.logged("[sneaky] world false false false false false false"), "world.shader is needed\n" + environment.all());
-    check(!game.called("world sneaky") && !game.called("world memory sneaky") && !game.called("world data sneaky") && !game.called("world anchor sneaky"),
+    check(environment.logged("[sneaky] world false false false false false false false"), "world.shader is needed\n" + environment.all());
+    check(!game.called("world sneaky") && !game.called("world memory sneaky") && !game.called("world data sneaky") && !game.called("world anchor sneaky") &&
+              !game.called("world image sneaky"),
           "Nothing of a plugin without it reaches the game");
     check(std::count(game.calls.begin(), game.calls.end(), std::string("world shaders")) == listed, "Nor does it see the world shaders on");
     check(!game.called("world body world"), "The body is not asked for by a plugin without skater.read");
@@ -7955,6 +7995,22 @@ void plugins_reach_cruise_and_read_the_mouse() {
 // What the Filmer's port needs besides: something carried (seen by the others only), a pose only you
 // see, a step in the camera height cycle and its event, the nametags held off, the board hidden from
 // everyone, and a camcorder in the hand wear slot.
+// A world shader's new pictures, capped (Extension/UI/Overlay/screen_shader_file.h WorldImageStarts): 4 start in a second
+// at most, and 4 are decoded at once at most; a decoded one makes room.
+void world_shader_pictures_are_capped() {
+    namespace screen_shader = dingosdk::screen_shader;
+    screen_shader::WorldImageStarts starts;
+    for (int i = 0; i < 4; ++i) check(starts.start(1000 + i).empty(), "Four new pictures start");
+    check(starts.start(1100) == "4 pictures are being decoded already", "a fifth waits while four are being decoded");
+    starts.decoded();
+    check(starts.start(1200) == "more than 4 new pictures in a second", "and while four started in the second");
+    check(starts.start(2000).empty(), "a second on, it starts");
+    check(starts.start(2100) == "4 pictures are being decoded already", "four being decoded again");
+    for (int i = 0; i < 4; ++i) starts.decoded();
+    check(starts.start(2200).empty() && starts.start(2300).empty() && starts.start(2400).empty(), "decoded, they make room");
+    check(starts.start(2500) == "more than 4 new pictures in a second", "four in this second already");
+}
+
 void plugins_carry_and_take_a_step_in_the_camera_cycle() {
     TestEnvironment environment;
     auto& game = environment.fake;
@@ -11049,6 +11105,7 @@ int main() {
         run(plugins_prepare_only_their_own_package_models);
         run(plugins_seek_only_their_own_animations);
         run(plugins_carry_and_take_a_step_in_the_camera_cycle);
+        run(world_shader_pictures_are_capped);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);
