@@ -22,6 +22,7 @@
 #include <mutex>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <thread>
 
 namespace dingosdk::export_videos {
@@ -102,16 +103,27 @@ void load(State& s) {
     if (std::exchange(s.loaded, true)) return;
     read_folders(s);
 }
+// Written beside itself and renamed into place (as plugin_approval.cpp saves the approvals): a crash mid-write leaves the
+// file as it was, every plugin's folder in it.
 void save(const State& s) {
+    const auto file = folders_file();
+    if (file.empty()) return;
+    auto temporary = file;
+    temporary += L".tmp";
     try {
-        const auto file = folders_file();
-        if (file.empty()) return;
         Json json = Json::object();
         for (const auto& [plugin, folder] : s.folders) json[plugin] = folder;
         std::error_code error;
         fs::create_directories(file.parent_path(), error);
-        std::ofstream(file, std::ios::binary | std::ios::trunc) << json.dump(2) << "\n";
+        {
+            std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+            const auto text = json.dump(2) + "\n";
+            if (!out || !out.write(text.data(), static_cast<std::streamsize>(text.size()))) throw std::runtime_error("it cannot be written");
+        }
+        fs::rename(temporary, file);
     } catch (const std::exception& error) {
+        std::error_code ignored;
+        fs::remove(temporary, ignored);
         logging::log(logging::Level::warning, logging::Channel::plugins, "Plugins' video folders could not be saved: {}.", error.what());
     }
 }
