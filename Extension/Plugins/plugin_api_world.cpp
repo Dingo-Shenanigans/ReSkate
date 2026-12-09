@@ -362,13 +362,34 @@ struct WorldApi {
             luaL_argerror(L, 1, "a light's name has no control characters");
         if (lua_isnoneornil(L, 2)) return result(L, game_of(plugin).world_light(plugin.id(), name, std::nullopt));
         luaL_checktype(L, 2, LUA_TTABLE);
+        // Only the fields a light has: one misspelt ("color", "lumen") is refused, not left unseen.
+        static constexpr std::array<std::string_view, 9> fields{"position", "direction", "up", "lumens", "range", "beam", "core", "colour", "shadows"};
+        lua_pushnil(L);
+        while (lua_next(L, 2)) {
+            std::size_t size{};
+            const char* key = lua_type(L, -2) == LUA_TSTRING ? lua_tolstring(L, -2, &size) : nullptr;
+            if (!key) luaL_error(L, "a light's fields are named");
+            if (const std::string_view field(key, size); std::find(fields.begin(), fields.end(), field) == fields.end()) {
+                if (field == "color") luaL_error(L, "a light's colour is \"colour\"");
+                luaL_error(L, "a light has no \"%s\" (its fields: position, direction, up, lumens, range, beam, core, colour, shadows)", key);
+            }
+            lua_pop(L, 1);
+        }
+        // Its position a place in the world; its direction and up directions, of any length. Each a vector of finite numbers.
         const auto vector_field = [&](const char* field, bool required, Vec3 fallback) {
             lua_getfield(L, 2, field);
             Vec3 v = fallback;
             if (lua_isnil(L, -1)) {
                 if (required) luaL_error(L, "a light needs its %s", field);
             } else {
-                v = position_of(L, -1, field);
+                if (!lua_isvector(L, -1)) luaL_error(L, "a light's %s is a vector", field);
+                const float* f = lua_tovector(L, -1);
+                for (int i = 0; i < 3; ++i)
+                    if (!std::isfinite(f[i]) || std::fabs(f[i]) > 1e5f) {
+                        if (std::string_view(field) == "position") luaL_error(L, "a light's position is a finite position within 100 km");
+                        luaL_error(L, "a light's %s is a direction: finite numbers within 100,000", field);
+                    }
+                v = {f[0], f[1], f[2]};
             }
             lua_pop(L, 1);
             return v;

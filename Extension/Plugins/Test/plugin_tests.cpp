@@ -7998,6 +7998,12 @@ void plugins_make_lights() {
         assert(not pcall(reskate.world.light, "bell\a", nil), "nor to take one away")
         -- A beam under 35 degrees and no core: the core is the whole beam (no wider than it).
         assert(reskate.world.light("narrow", {position = vector.create(0, 1, 0), direction = vector.create(1, 0, 0), beam = 20}))
+        -- Errors that say what is wrong.
+        local _, color = pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0), color = vector.create(1, 0, 0)})
+        local _, unknown = pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0), lumen = 5})
+        local _, up = pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0), up = vector.create(0, 1e6, 0)})
+        local _, number = pcall(reskate.world.light, "x", {position = 5, direction = vector.create(1, 0, 0)})
+        reskate.log("why: " .. tostring(color) .. " | " .. tostring(unknown) .. " | " .. tostring(up) .. " | " .. tostring(number))
         -- Shadows when asked for.
         assert(reskate.world.light("shadowed", {position = vector.create(0, 1, 0), direction = vector.create(1, 0, 0), shadows = true}))
         reskate.log("lit")
@@ -8020,6 +8026,9 @@ void plugins_make_lights() {
     check(game.called("light lamp " + std::string(48, 'n') + " at") && !game.called(std::string(49, 'n')), "A name is 1 to 48 bytes\n" + environment.all());
     check(game.called("light lamp narrow at 0.0 1.0 0.0 back -1.00 0.00 0.00 lumens 12000 range 10.0 beam 20 core 20 colour"),
           "A beam under 35 degrees with no core given is all core\n" + environment.all());
+    check(environment.logged("a light's colour is \"colour\"") && environment.logged("a light has no \"lumen\" (its fields: position, direction, up,") &&
+              environment.logged("a light's up is a direction: finite numbers within 100,000") && environment.logged("a light's position is a vector"),
+          "world.light's errors say what is wrong\n" + environment.all());
     check(game.light_transforms.size() == 7, "Seven lights reached the game");
     for (const auto& t : game.light_transforms) {
         // Rows right, up and back: finite, each of length 1 and square to the others.
