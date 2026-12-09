@@ -2,7 +2,9 @@
 #include "Engine/Core/Json/json.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/path_text.h"
+#include "Engine/Core/Platform/user_data_paths.h"
 #include "Engine/Game/UI/game_window.h"
+#include "Extension/Boot/user_data_redirect.h"
 #include <windows.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -26,28 +28,16 @@ namespace {
 namespace fs = std::filesystem;
 
 fs::path from_utf8(std::string_view text) { return fs::path(std::u8string(text.begin(), text.end())); }
-fs::path local_app_data() {
-    PWSTR raw{};
-    fs::path result;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw)) && raw) result = raw;
-    CoTaskMemFree(raw);
-    return result;
-}
-// Where the game writes its videos: under the local app data ReSkate gives it (ReSkate\Game), else Windows' own.
-std::vector<fs::path> game_folders() {
-    std::vector<fs::path> folders;
-    const auto local = local_app_data();
-    if (local.empty()) return folders;
-    folders.push_back(local / L"ReSkate" / L"Game" / L"Skate" / L"data" / L"Videos");
-    folders.push_back(local / L"Skate" / L"data" / L"Videos");
-    return folders;
-}
+// Where the game writes its videos: its Videos folder under the local app data ReSkate gives it (Extension/Boot/
+// user_data_redirect.h: %LOCALAPPDATA%\ReSkate\Game, or the Game folder of a separate user-data root). Never the
+// unmodded game's own folder (%LOCALAPPDATA%\Skate), whose files ReSkate does not read or write. "" when there is none
+// (a user-data root asked for that cannot be used).
 fs::path game_folder() {
-    std::error_code error;
-    const auto folders = game_folders();
-    for (const auto& folder : folders)
-        if (fs::is_directory(folder, error)) return folder;
-    return folders.empty() ? fs::path() : folders.front();
+    try {
+        return redirected_local_app_data() / L"Skate" / L"data" / L"Videos";
+    } catch (...) {
+        return {};
+    }
 }
 bool a_video(const fs::path& path) {
     auto extension = path.extension().wstring();
@@ -79,13 +69,19 @@ State& state() {
     static auto* s = new State; // (never destroyed: threads of its own may still finish after the game closes)
     return *s;
 }
+// The plugins' folders, in ReSkate's user-data root beside the plugin approvals (Engine/Core/Platform/user_data_paths.h:
+// a separate root keeps its own, and never falls back to the player's).
 fs::path folders_file() {
-    const auto local = local_app_data();
-    return local.empty() ? fs::path() : local / L"ReSkate" / L"plugin_video_folders.json";
+    try {
+        return user_data::known_folder_root() / L"plugin_video_folders.json";
+    } catch (...) {
+        return {};
+    }
 }
 void read_folders(State& s) {
     try {
         const auto file = folders_file();
+        if (file.empty()) return;
         std::ifstream in(file, std::ios::binary);
         if (!in) return;
         std::stringstream text;
@@ -144,7 +140,7 @@ void remove_left_parts() {
                     for (const auto& [plugin, folder] : s.folders)
                         if (!folder.empty()) folders.insert(from_utf8(folder));
                 }
-                for (const auto& folder : game_folders()) folders.insert(folder);
+                if (const auto game = game_folder(); !game.empty()) folders.insert(game);
                 for (const auto& folder : folders)
                     for (const auto& name : remove_left_parts_in(folder))
                         logging::log(logging::Level::info, logging::Channel::plugins, "Removed {}, left by a video move that did not finish.", path_utf8(folder / from_utf8(name)));
@@ -164,6 +160,7 @@ std::vector<Video> list() {
     s.listed.clear();
     std::error_code error;
     const auto folder = game_folder();
+    if (folder.empty()) return s.listed;
     // Every video, then the newest 500 of them: a folder lists its files by name (NTFS) or in the order they were made (FAT,
     // exFAT), and the game's names start with a timestamp, so the first 500 listed would be the oldest, and a player with
     // more than 500 exports would never see a new one.
@@ -303,7 +300,9 @@ std::string move(std::string_view plugin, std::string_view name) {
     if (!plain_name(name)) return "a video is named by its file's name";
     const auto chosen = folder(plugin);
     if (chosen.empty()) return "the player has picked no folder for its videos (reskate.videos.pick_folder)";
-    const auto source = game_folder() / from_utf8(name);
+    const auto game = game_folder();
+    if (game.empty()) return "the game has no videos folder";
+    const auto source = game / from_utf8(name);
     std::error_code error;
     if (!a_video(source) || !fs::is_regular_file(source, error)) return "the game has no such video";
     auto& s = state();

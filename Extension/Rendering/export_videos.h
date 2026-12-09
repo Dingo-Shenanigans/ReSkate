@@ -7,10 +7,12 @@
 #include <vector>
 
 // The videos the game exports from its replay editor (MP4 or WebM, in its own Videos folder under the local app data
-// ReSkate gives it), listed for plugins and moved for them into a folder the player picks with Windows' folder picker,
-// which ReSkate keeps for each plugin (plugin_video_folders.json beside the plugin approvals). A plugin names a video
-// by its file's name alone: it never has a path (of its folder it is told the name alone), and never reads or writes a
-// file of the player's. (reskate.videos)
+// ReSkate gives it: Extension/Boot/user_data_redirect.h, so a launch with a separate user-data root sees that root's
+// videos and never the player's, and the unmodded game's folder is never read), listed for plugins and moved for them
+// into a folder the player picks with Windows' folder picker, which ReSkate keeps for each plugin
+// (plugin_video_folders.json in ReSkate's user-data root, beside the plugin approvals). A plugin names a video by its
+// file's name alone: it never has a path (of its folder it is told the name alone), and never reads or writes a file of
+// the player's. (reskate.videos)
 //
 // The file work (free_name on) is in export_videos_files.cpp, apart from the game and its logging, so that the tests
 // run it on a folder of their own (plugin_tests.cpp); the rest is export_videos.cpp.
