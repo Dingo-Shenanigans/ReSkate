@@ -158,13 +158,10 @@ public:
         Info info;
         if (!call_init(base_, &info)) return false;
         fill(info, light);
-        bool sent = false;
-        if (marks) {
-            info.put(lights::info_marks_a, marks.a);
-            info.put(lights::info_marks_b, marks.b);
-            info.put(lights::info_marks_c, std::uint8_t{0});
-            sent = call_update(base_, renderer, id, &info);
-        }
+        info.put(lights::info_marks_a, marks.a);
+        info.put(lights::info_marks_b, marks.b);
+        info.put(lights::info_marks_c, std::uint8_t{0});
+        const bool sent = call_update(base_, renderer, id, &info);
         call_release(base_, &info);
         return sent;
     }

@@ -8194,7 +8194,8 @@ void the_level_count_ends_a_world_where_its_objects_do() {
 }
 
 // A change marks the fields that changed and no other (Engine/Game/Build/20260929/light_tables.h), as the PbrSpotLight
-// entity does; a light moved is moved.
+// entity does; a light moved is moved, and nothing else is asked of the renderer for it (a light that follows the camera
+// is set every frame).
 void a_light_change_marks_only_what_changed() {
     namespace lt = dingosdk::addr::light_tables;
     FakeLights game;
@@ -8218,7 +8219,11 @@ void a_light_change_marks_only_what_changed() {
     change("its colour and reach", [](auto& l) { l.colour = {1, 1, 1}, l.range = 5; }, lt::mark_colour | lt::mark_radius, 0);
     light.transform[13] = 4;
     game.calls.clear();
-    check(ledger.set(game, now, "lamp", "a", light).empty() && game.called("move 0x1000 0x60000001 to 0 4 0"), "a light moved is moved\n" + game.all());
+    check(ledger.set(game, now, "lamp", "a", light).empty() && game.called("move 0x1000 0x60000001 to 0 4 0") && game.calls.size() == 1,
+          "a light moved is moved, and nothing else\n" + game.all());
+    game.calls.clear();
+    light.lumens += 0.001f; // (within what is taken for the same)
+    check(ledger.set(game, now, "lamp", "a", light).empty() && game.calls.empty(), "a light as it was asks nothing of the renderer\n" + game.all());
     check(!plugin_lights::marks(light, light), "a light as it was marks nothing");
 }
 

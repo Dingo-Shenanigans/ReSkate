@@ -64,9 +64,10 @@ std::string Ledger::set(Renderer& game, Now now, std::string_view owner, std::st
         made_.emplace(key, Made{now.renderer, now.level, id, *light});
         return {};
     }
-    // Changed: only what changed, marked; moved where it moved.
+    // Changed: only what changed, marked, and the renderer asked nothing when nothing did (a light that follows the
+    // camera is set every frame); moved where it moved.
     auto& m = found->second;
-    if (game.change(now.renderer, m.id, *light, marks(m.light, *light))) {
+    if (const auto marked = marks(m.light, *light); marked && game.change(now.renderer, m.id, *light, marked)) {
         const auto transform = m.light.transform;
         m.light = *light;
         m.light.transform = transform;

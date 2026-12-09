@@ -29,7 +29,7 @@ public:
     virtual ~Renderer() = default;
     // A light made as `light` says, every field of its info marked: its ID (its kind in the top three bits), or 0.
     virtual std::uint32_t make(std::uintptr_t renderer, const Light& light) = 0;
-    // The light's fields that `marks` names changed to `light`'s.
+    // The light's fields that `marks` names changed to `light`'s (asked only when one is marked).
     virtual bool change(std::uintptr_t renderer, std::uint32_t id, const Light& light, Marks marks) = 0;
     virtual bool move(std::uintptr_t renderer, std::uint32_t id, const std::array<float, 16>& transform) = 0;
     virtual bool destroy(std::uintptr_t renderer, std::uint32_t id) = 0;
