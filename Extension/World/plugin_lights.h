@@ -33,4 +33,7 @@ std::string set(std::uintptr_t base, std::string_view owner, std::string_view na
 void clear(std::uintptr_t base, std::string_view owner) noexcept;
 // Game thread, every tick: lights made in a renderer that is gone, or in a level the client has left since, are forgotten.
 void tick(std::uintptr_t base) noexcept;
+// Each of the client's transitions, before the game's own handler runs (Runtime/runtime_init.cpp): lights are made only
+// while a level is active (Level active or Sublevel active), from its start until the client leaves it.
+void before_level_transition(std::uintptr_t base, unsigned next) noexcept;
 } // namespace dingosdk::plugin_lights

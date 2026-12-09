@@ -1,5 +1,6 @@
 #pragma once
 #include "Extension/World/plugin_lights.h"
+#include "Extension/World/world_entities_contract.h"
 #include <array>
 #include <cstdint>
 #include <map>
@@ -50,6 +51,10 @@ public:
     std::size_t clear(Renderer& game, Now now, std::string_view owner);
     // The lights made in a renderer or a level that is not the one of now forgotten: how many.
     std::size_t forget(Now now);
+    // Told of each of the client's transitions, before the game's own handler runs: lights are made from a level's start
+    // (Level active, Sublevel active) until the client leaves it, as the world's objects are (WorldObjectLifetime), and
+    // never once the game shuts down. Whether `next` ends the world they were made in.
+    bool before_transition(unsigned next) noexcept { return lifetime_.before_transition(next); }
     std::size_t size() const noexcept { return made_.size(); }
 
 private:
@@ -65,6 +70,7 @@ private:
     static void destroy(Renderer& game, Now now, const Made& m);
     std::map<std::pair<std::string, std::string>, Made, std::less<>> made_;
     std::uint32_t failures_{};
+    world_entities::detail::WorldObjectLifetime lifetime_;
 };
 inline constexpr std::uint32_t most_failures = 8; // the renderer's failures to make a light before none is asked for again
 } // namespace dingosdk::plugin_lights

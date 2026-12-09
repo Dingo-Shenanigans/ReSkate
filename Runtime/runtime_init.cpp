@@ -23,6 +23,7 @@
 #include "Extension/World/streaming_copy_guard.h"
 #include "Extension/World/stack_check_report.h"
 #include "Extension/World/world_entities.h"
+#include "Extension/World/plugin_lights.h"
 #include "Extension/Objects/placement_physics.h"
 #include "Extension/Music/music_inject.h"
 #include "Extension/Music/spotify_web.h"
@@ -583,6 +584,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI DingoSDKDebugInitialize() {
                 dingosdk::local_profile_before_level_transition(next);
                 dingosdk::profile_runtime::challenge_attempts_before_level_transition(next);
                 dingosdk::world_entities::before_level_transition(base, next);
+                dingosdk::plugin_lights::before_level_transition(base, next);
                 dingosdk::placement_physics::before_level_transition(next);
                 dingosdk::score_line::before_level_transition(base, next);
                 dingosdk::multiplayer::native_menu_before_level_transition(base, next);

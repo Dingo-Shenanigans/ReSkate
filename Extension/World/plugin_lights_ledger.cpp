@@ -43,6 +43,7 @@ std::string Ledger::set(Renderer& game, Now now, std::string_view owner, std::st
         return {};
     }
     if (!finite(*light)) return "a light's numbers are finite";
+    if (lifetime_.blocked()) return "lights are made only while a level is active";
     if (!now.renderer) return "the game has no light renderer now (no level)";
     if (found != made_.end() && !current(found->second, now)) {
         made_.erase(found); // made in a renderer, or a level, that is gone

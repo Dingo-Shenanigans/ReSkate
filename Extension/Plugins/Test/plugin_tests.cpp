@@ -8074,6 +8074,7 @@ plugin_lights::Light lamp_at(float x) {
 void lights_are_at_most_8_a_plugin_and_32_in_all() {
     FakeLights game;
     plugin_lights::Ledger ledger;
+    (void)ledger.before_transition(13); // in a level
     const plugin_lights::Now now{0x1000, 1};
     for (int plugin = 0; plugin < 4; ++plugin)
         for (int light = 0; light < 8; ++light)
@@ -8096,6 +8097,7 @@ void lights_are_at_most_8_a_plugin_and_32_in_all() {
 void lights_are_forgotten_with_their_level() {
     FakeLights game;
     plugin_lights::Ledger ledger;
+    (void)ledger.before_transition(13);
     check(ledger.set(game, {0x1000, 1}, "lamp", "a", lamp_at(0)).empty() && ledger.set(game, {0x1000, 1}, "lamp", "b", lamp_at(1)).empty(), "two lights made");
     check(ledger.forget({0x1000, 1}) == 0 && ledger.size() == 2, "none is forgotten in the same level");
     check(ledger.forget({0x1000, 2}) == 2 && ledger.size() == 0, "both are forgotten in the next level, the renderer the same");
@@ -8108,6 +8110,34 @@ void lights_are_forgotten_with_their_level() {
     check(game.count("destroy") == 0 && game.count("change") == 0 && game.count("move") == 0,
           "nothing was destroyed, changed or moved by an old ID\n" + game.all());
     check(ledger.set(game, {0, 3}, "lamp", "a", lamp_at(0)) == "the game has no light renderer now (no level)", "no renderer, no light");
+}
+
+// Lights are made only while a level is active (Level active or Sublevel active), as the world's objects are
+// (world_entities_contract.h WorldObjectLifetime): not before the first level, not while one is left or loaded, and never
+// once the game starts shutting down. Taking one away is never refused.
+void lights_are_made_only_while_a_level_is_active() {
+    FakeLights game;
+    plugin_lights::Ledger ledger;
+    const plugin_lights::Now now{0x1000, 1};
+    const std::string refused = "lights are made only while a level is active";
+    check(ledger.set(game, now, "lamp", "a", lamp_at(0)) == refused, "no light before the first level");
+    (void)ledger.before_transition(8); // Starting level load
+    check(ledger.set(game, now, "lamp", "a", lamp_at(0)) == refused, "nor while one loads");
+    (void)ledger.before_transition(13);
+    check(ledger.set(game, now, "lamp", "a", lamp_at(0)).empty(), "a light in a level");
+    (void)ledger.before_transition(22); // Leaving sublevel
+    check(ledger.set(game, now, "lamp", "b", lamp_at(1)) == refused, "none while the world is left");
+    check(ledger.set(game, now, "lamp", "a", lamp_at(5)) == refused && game.count("move") == 0, "nor is one moved then\n" + game.all());
+    (void)ledger.before_transition(23); // Connecting to sublevel
+    check(ledger.set(game, now, "lamp", "b", lamp_at(1)) == refused, "nor while the next connects");
+    (void)ledger.before_transition(21);
+    check(ledger.set(game, now, "lamp", "b", lamp_at(1)).empty(), "a light in a sublevel");
+    (void)ledger.before_transition(3); // Unloading
+    check(ledger.set(game, now, "lamp", "b", std::nullopt).empty() && game.called("destroy 0x1000 0x60000002"), "a light is taken away whenever asked\n" + game.all());
+    (void)ledger.before_transition(24); // Shutting down
+    (void)ledger.before_transition(13);
+    check(ledger.set(game, now, "lamp", "c", lamp_at(2)) == refused, "and none once the game shuts down");
+    check(game.count("make") == 2, "two lights made, in a level and in a sublevel\n" + game.all());
 }
 
 // The level count (level_loading.h level_changes()) moves on exactly where a world ends for the world's objects
@@ -8129,6 +8159,7 @@ void a_light_change_marks_only_what_changed() {
     namespace lt = dingosdk::addr::light_tables;
     FakeLights game;
     plugin_lights::Ledger ledger;
+    (void)ledger.before_transition(13);
     const plugin_lights::Now now{0x1000, 1};
     auto light = lamp_at(0);
     check(ledger.set(game, now, "lamp", "a", light).empty(), "a light is made");
@@ -11253,6 +11284,7 @@ int main() {
         run(lights_are_forgotten_with_their_level);
         run(a_light_change_marks_only_what_changed);
         run(the_level_count_ends_a_world_where_its_objects_do);
+        run(lights_are_made_only_while_a_level_is_active);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);

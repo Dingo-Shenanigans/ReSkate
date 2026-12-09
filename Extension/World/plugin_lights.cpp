@@ -201,6 +201,14 @@ void clear(std::uintptr_t base, std::string_view owner) noexcept {
     } catch (...) {}
 }
 
+void before_level_transition(std::uintptr_t /*base*/, unsigned next) noexcept {
+    try {
+        auto& s = state();
+        std::lock_guard lock(s.mutex);
+        (void)s.ledger.before_transition(next);
+    } catch (...) {}
+}
+
 void tick(std::uintptr_t base) noexcept {
     try {
         auto& s = state();
