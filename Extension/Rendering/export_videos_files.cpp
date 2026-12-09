@@ -38,9 +38,10 @@ fs::path free_name(const fs::path& folder, const fs::path& name) {
 }
 
 bool let_go(const fs::path& path) {
-    // Sharing reads: a handle the game writes through still refuses this open (it has an access this does not share), and
-    // this open never refuses the game's, which list() makes twice a second for the videos written lately (a handle open
-    // for reading alone is shared, so the game cannot be kept from reopening a file it is finishing).
+    // Sharing reads alone: a handle the game writes through refuses this open (it has an access this does not share), and
+    // while this handle is open, a moment, an open of the game's that reads is shared and one that writes is refused.
+    // Sharing writes too would hide a writer from this check, so the moment is kept short instead (the handle is closed
+    // at once, and list() asks twice a second at most, for the videos written lately alone).
     const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     CloseHandle(file);
