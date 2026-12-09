@@ -164,6 +164,10 @@ std::vector<Video> list() {
     s.listed.clear();
     std::error_code error;
     const auto folder = game_folder();
+    // Every video, then the newest 500 of them: a folder lists its files by name (NTFS) or in the order they were made (FAT,
+    // exFAT), and the game's names start with a timestamp, so the first 500 listed would be the oldest, and a player with
+    // more than 500 exports would never see a new one.
+    std::vector<std::pair<fs::path, Video>> found;
     for (fs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
         std::error_code one;
         if (!it->is_regular_file(one) || !a_video(it->path())) continue;
@@ -173,13 +177,16 @@ std::vector<Video> list() {
         const auto written = it->last_write_time(one);
         if (!one)
             video.written = std::chrono::duration<double>(std::chrono::clock_cast<std::chrono::system_clock>(written).time_since_epoch()).count();
+        found.emplace_back(it->path(), std::move(video));
+    }
+    std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.second.written > b.second.written; });
+    if (found.size() > 500) found.resize(500);
+    for (auto& [path, video] : found) {
         // Only one written lately can still be the game's (opening every video alone took most of a second with fifty).
         const double age = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count() - video.written;
-        video.ready = !s.moving.contains(video.name) && (age > 120.0 || let_go(it->path()));
+        video.ready = !s.moving.contains(video.name) && (age > 120.0 || let_go(path));
         s.listed.push_back(std::move(video));
-        if (s.listed.size() >= 500) break;
     }
-    std::sort(s.listed.begin(), s.listed.end(), [](const Video& a, const Video& b) { return a.written > b.written; });
     return s.listed;
 }
 

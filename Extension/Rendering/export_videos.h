@@ -21,7 +21,7 @@ struct Video {
     double written{}; // when it was last written: seconds since 1970
     bool ready{};     // the game has let it go (it is not being written)
 };
-// The game's videos, newest first (looked at again at most twice a second).
+// The game's videos, newest first, at most 500 (the oldest past that are left out; looked at again at most twice a second).
 std::vector<Video> list();
 // The folder the player picked for the plugin's videos ("" none): its path, ReSkate's own (reskate.videos.folder hands
 // the plugin its name alone).
