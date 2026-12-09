@@ -23,10 +23,11 @@ struct Light {
     float range{10};              // metres it reaches
     float beam{70}, core{35};     // degrees across: its beam, and the bright core inside it
     std::array<float, 3> colour{1, 1, 1};
-    bool shadows{true};           // it casts shadows
+    bool shadows{};               // it casts shadows (asked for: each is a shadow map drawn every frame)
 };
-inline constexpr std::size_t most_each = 8;   // lights a plugin has at once
-inline constexpr std::size_t most_lights = 32; // and all plugins together
+inline constexpr std::size_t most_each = 8;     // lights a plugin has at once
+inline constexpr std::size_t most_lights = 32;  // and all plugins together
+inline constexpr std::size_t most_shadowed = 4; // of those, casting shadows at once (from the game's Low quality up)
 // Game thread (the client tick). `owner`'s light `name` made, moved or changed as `light` says, or taken away (none).
 // Empty, or why not.
 std::string set(std::uintptr_t base, std::string_view owner, std::string_view name, std::optional<Light> light) noexcept;

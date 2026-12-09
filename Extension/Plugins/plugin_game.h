@@ -938,7 +938,7 @@ public:
         std::array<float, 16> transform{};
         float lumens{12000}, range{10}, beam{70}, core{35};
         std::array<float, 3> colour{1, 1, 1};
-        bool shadows{true};
+        bool shadows{};
     };
     virtual std::string world_light(std::string_view /*plugin*/, std::string_view /*name*/, std::optional<WorldLight>) { return unavailable; }
     // The plugin's camera as a step of the game's camera height button cycle (Engine/Game/Skater/

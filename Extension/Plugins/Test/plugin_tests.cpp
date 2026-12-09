@@ -7996,6 +7996,8 @@ void plugins_make_lights() {
         assert(not pcall(reskate.world.light, string.rep("n", 49), {position = vector.create(0, 1, 0), direction = vector.create(1, 0, 0)}), "a name of 48 bytes at most")
         -- A beam under 35 degrees and no core: the core is the whole beam (no wider than it).
         assert(reskate.world.light("narrow", {position = vector.create(0, 1, 0), direction = vector.create(1, 0, 0), beam = 20}))
+        -- Shadows when asked for.
+        assert(reskate.world.light("shadowed", {position = vector.create(0, 1, 0), direction = vector.create(1, 0, 0), shadows = true}))
         reskate.log("lit")
     )"}}), package("nosy", {{manifest_file, manifest(R"("world.sets")")}, {"plugin/main.lua", R"(
         reskate.log("light " .. tostring(pcall(reskate.world.light, "a", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0)})))
@@ -8005,15 +8007,18 @@ void plugins_make_lights() {
     check(game.called("light lamp camera at 1.0 2.0 3.0 back 0.00 0.00 -1.00 lumens 24000 range 15.0 beam 60 core 20 colour 1.00 0.90 0.75") &&
               !game.called("colour 1.00 0.90 0.75 shadows"),
           "A light as given: shining along its direction, its numbers, no shadows\n" + environment.all());
-    check(game.called("light lamp lamp at 0.0 5.0 0.0 back 0.00 1.00 0.00 lumens 12000 range 10.0 beam 70 core 35 colour 1.00 1.00 1.00 shadows"),
-          "and as it comes: straight down, white, with shadows\n" + environment.all());
+    check(game.called("light lamp lamp at 0.0 5.0 0.0 back 0.00 1.00 0.00 lumens 12000 range 10.0 beam 70 core 35 colour 1.00 1.00 1.00") &&
+              !game.called("light lamp lamp at 0.0 5.0 0.0 back 0.00 1.00 0.00 lumens 12000 range 10.0 beam 70 core 35 colour 1.00 1.00 1.00 shadows"),
+          "and as it comes: straight down, white, no shadows\n" + environment.all());
+    check(game.called("light lamp shadowed at 0.0 1.0 0.0 back -1.00 0.00 0.00 lumens 12000 range 10.0 beam 70 core 35 colour 1.00 1.00 1.00 shadows"),
+          "shadows when asked for\n" + environment.all());
     check(game.called("light lamp camera none"), "nil takes it away");
     check(game.called("light lamp along z at 0.0 1.0 0.0 back 0.00 0.00 -1.00") && game.called("light lamp against z at 0.0 1.0 0.0 back 0.00 0.00 1.00"),
           "A light along z, its up along it or of no length, shines along its direction\n" + environment.all());
     check(game.called("light lamp " + std::string(48, 'n') + " at") && !game.called(std::string(49, 'n')), "A name is 1 to 48 bytes\n" + environment.all());
     check(game.called("light lamp narrow at 0.0 1.0 0.0 back -1.00 0.00 0.00 lumens 12000 range 10.0 beam 20 core 20 colour"),
           "A beam under 35 degrees with no core given is all core\n" + environment.all());
-    check(game.light_transforms.size() == 6, "Six lights reached the game");
+    check(game.light_transforms.size() == 7, "Seven lights reached the game");
     for (const auto& t : game.light_transforms) {
         // Rows right, up and back: finite, each of length 1 and square to the others.
         bool square = std::all_of(t.begin(), t.end(), [](float v) { return std::isfinite(v); });
@@ -8225,6 +8230,32 @@ void a_light_of_another_kind_is_destroyed_again() {
     game.next = 0; // none made
     check(ledger.set(game, now, "lamp", "a", lamp_at(0)) == "the game's renderer would not make it" && game.count("destroy") == 1,
           "no light made, none destroyed\n" + game.all());
+}
+
+// A light casts shadows only when its plugin asks, and at most 4 lights cast them at once, all plugins together: each is a
+// shadow map drawn every frame, from the game's Low quality up. A light without may be given them once one gives its up.
+void at_most_4_lights_cast_shadows() {
+    namespace lt = dingosdk::addr::light_tables;
+    FakeLights game;
+    plugin_lights::Ledger ledger;
+    const plugin_lights::Now now{0x1000, 1};
+    (void)ledger.before_transition(game, now, 13);
+    check(!plugin_lights::Light{}.shadows, "a light casts no shadows unless it asks to");
+    auto lamp = lamp_at(0);
+    lamp.shadows = true;
+    for (int i = 0; i < 4; ++i)
+        check(ledger.set(game, now, std::format("p{}", i % 2), std::format("s{}", i), lamp).empty(), std::format("light {} with shadows is made", i + 1));
+    const std::string refused = "at most 4 lights cast shadows at once";
+    check(ledger.set(game, now, "p2", "s4", lamp) == refused && ledger.size() == 4, "a fifth with shadows is refused, whosever it is");
+    auto plain = lamp_at(1);
+    check(ledger.set(game, now, "p2", "plain", plain).empty(), "one without shadows is made");
+    plain.shadows = true;
+    check(ledger.set(game, now, "p2", "plain", plain) == refused && game.count("change") == 0, "and is not given shadows while 4 lights cast them\n" + game.all());
+    lamp.shadows = false;
+    check(ledger.set(game, now, "p0", "s0", lamp).empty(), "one light gives its shadows up");
+    check(ledger.set(game, now, "p2", "plain", plain).empty() &&
+              game.called(std::format("change 0x1000 0x60000005 a {:#x} b {:#x}", lt::mark_cast_shadows, lt::mark_b_shadows_on | lt::mark_b_shadow_near)),
+          "and another may cast them\n" + game.all());
 }
 
 // The level count (level_loading.h level_changes()) moves on exactly where a world ends for the world's objects
@@ -11381,6 +11412,7 @@ int main() {
         run(a_light_is_never_destroyed_by_an_old_id);
         run(a_failed_light_change_or_move_is_said_and_counted);
         run(a_light_of_another_kind_is_destroyed_again);
+        run(at_most_4_lights_cast_shadows);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);

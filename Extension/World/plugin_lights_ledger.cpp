@@ -28,6 +28,10 @@ Marks marks(const Light& was, const Light& now) noexcept {
     return m;
 }
 
+std::size_t Ledger::shadowed() const noexcept {
+    return static_cast<std::size_t>(std::count_if(made_.begin(), made_.end(), [](const auto& m) { return m.second.light.shadows; }));
+}
+
 void Ledger::destroy(Renderer& game, Now now, const Made& m) {
     if (now.renderer && current(m, now)) (void)game.destroy(now.renderer, m.id);
 }
@@ -55,6 +59,7 @@ std::string Ledger::set(Renderer& game, Now now, std::string_view owner, std::st
         for (const auto& [k, m] : made_) own += k.first == owner;
         if (own >= most_each) return std::format("a plugin has at most {} lights", most_each);
         if (made_.size() >= most_lights) return std::format("plugins have at most {} lights together", most_lights);
+        if (light->shadows && shadowed() >= most_shadowed) return std::format("at most {} lights cast shadows at once", most_shadowed);
         const auto id = game.make(now.renderer, *light);
         if (!id || (id >> 29) != lights::kind_pbr_spot) {
             ++failures_;
@@ -69,6 +74,7 @@ std::string Ledger::set(Renderer& game, Now now, std::string_view owner, std::st
     // Changed: only what changed, marked, and the renderer asked nothing when nothing did (a light that follows the
     // camera is set every frame); moved where it moved. A failure is said, and counted.
     auto& m = found->second;
+    if (light->shadows && !m.light.shadows && shadowed() >= most_shadowed) return std::format("at most {} lights cast shadows at once", most_shadowed);
     if (const auto marked = marks(m.light, *light)) {
         if (!game.change(now.renderer, m.id, *light, marked)) {
             ++failures_;
