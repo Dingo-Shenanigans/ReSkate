@@ -92,16 +92,21 @@ std::uintptr_t renderer_now(std::uintptr_t base) noexcept {
         return 0;
     return renderer;
 }
-// Whether this build's light renderer is the one known: the info's defaults and the spot lights' change by their first
-// bytes, and the renderer's four slots by the functions they hold (read from its class, which needs no renderer made).
+// Whether this build's light renderer is the one known: the info's defaults, the spot lights' change and the two releases
+// by their first bytes, and the renderer's four slots by the functions they hold (read from its class, which needs no
+// renderer made). Every function this calls is one of those.
 bool check(State& s, std::uintptr_t base) noexcept {
     if (s.checked) return s.checked > 0;
     bool ok = true;
     std::string why;
     std::array<unsigned char, lights::info_init_prefix.size()> init{};
     std::array<unsigned char, lights::update_prefix.size()> update{};
+    std::array<unsigned char, lights::release_handle_prefix.size()> handle{};
+    std::array<unsigned char, lights::release_ref_prefix.size()> reference{};
     if (!memory::peek(base + lights::fn_info_init, init) || init != lights::info_init_prefix) ok = false, why = "the info's defaults";
     if (ok && (!memory::peek(base + lights::fn_update, update) || update != lights::update_prefix)) ok = false, why = "its spot lights' change";
+    if (ok && (!memory::peek(base + lights::fn_release_handle, handle) || handle != lights::release_handle_prefix)) ok = false, why = "the info's handles' release";
+    if (ok && (!memory::peek(base + lights::fn_release_ref, reference) || reference != lights::release_ref_prefix)) ok = false, why = "the info's reference's release";
     const std::array<std::pair<std::uintptr_t, std::uintptr_t>, 4> slots{{{lights::slot_destroy, lights::fn_destroy}, {lights::slot_create, lights::fn_create},
                                                                           {lights::slot_transform, lights::fn_transform}, {lights::slot_update, lights::fn_update}}};
     for (const auto& [slot, fn] : slots) {
