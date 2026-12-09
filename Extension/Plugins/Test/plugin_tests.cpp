@@ -25,7 +25,9 @@
 #include "Extension/UI/Overlay/glyph_pages.h"
 #include "Extension/Customization/board_material.h"
 #include "Extension/Localization/text_overrides.h"
+#include "Extension/World/level_loading.h"
 #include "Extension/World/plugin_lights_ledger.h"
+#include "Extension/World/world_entities_contract.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/light_tables.h"
 #include "miniz.h" // the tests pack the zips they hand the unpacker
@@ -8108,6 +8110,19 @@ void lights_are_forgotten_with_their_level() {
     check(ledger.set(game, {0, 3}, "lamp", "a", lamp_at(0)) == "the game has no light renderer now (no level)", "no renderer, no light");
 }
 
+// The level count (level_loading.h level_changes()) moves on exactly where a world ends for the world's objects
+// (world_entities_contract.h WorldObjectLifetime): Leaving sublevel (22) too, the way from one custom map to another.
+void the_level_count_ends_a_world_where_its_objects_do() {
+    for (unsigned next = 0; next <= 26; ++next) {
+        dingosdk::world_entities::detail::WorldObjectLifetime lifetime;
+        (void)lifetime.before_transition(13); // in a level
+        check(dingosdk::leaves_world(next) == lifetime.before_transition(next),
+              std::format("a transition into {} ends a world for the level count {} for the world's objects", next, dingosdk::leaves_world(next) ? "but not" : "only"));
+    }
+    check(dingosdk::leaves_world(22) && !dingosdk::leaves_world(8) && !dingosdk::leaves_world(13) && !dingosdk::leaves_world(21),
+          "leaving a sublevel ends a world; loading one, or being in one, does not");
+}
+
 // A change marks the fields that changed and no other (Engine/Game/Build/20260929/light_tables.h), as the PbrSpotLight
 // entity does; a light moved is moved.
 void a_light_change_marks_only_what_changed() {
@@ -11237,6 +11252,7 @@ int main() {
         run(lights_are_at_most_8_a_plugin_and_32_in_all);
         run(lights_are_forgotten_with_their_level);
         run(a_light_change_marks_only_what_changed);
+        run(the_level_count_ends_a_world_where_its_objects_do);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);
