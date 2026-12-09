@@ -21,6 +21,13 @@
 #ifdef _WIN32 // reads memory as the game does (Engine/Core/Platform/memory.h)
 #include "Engine/Game/Skater/animation_values.h"
 #include "Extension/Plugins/plugin_font.h" // Windows reads a plugin's fonts
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h> // (a file waiting to be deleted, for a video move's test)
 #endif
 #include "Extension/UI/Overlay/glyph_pages.h"
 #include "Extension/Customization/board_material.h"
@@ -8164,6 +8171,27 @@ void videos_are_moved_on_a_folder_of_the_tests() {
         std::ifstream reader(video("seven"), std::ios::binary);
         moved = export_videos::move_file(game / name, clips);
         check(moved.to.empty() && moved.why == "Windows could not move it (error 32)", "One held for longer is said so: " + moved.why);
+    }
+    // A file waiting to be deleted refuses every open with "access denied" (error 5) rather than a sharing violation, as an
+    // antivirus can leave one for a moment: the move waits that out too. The deletion is taken back after 400 ms.
+    {
+        const HANDLE holder = CreateFileW(video("eight").c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        FILE_DISPOSITION_INFO deleted{TRUE};
+        check(holder != INVALID_HANDLE_VALUE && SetFileInformationByHandle(holder, FileDispositionInfo, &deleted, sizeof deleted),
+              "the test marks the source for deletion");
+        std::thread scanner([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            FILE_DISPOSITION_INFO kept{FALSE};
+            SetFileInformationByHandle(holder, FileDispositionInfo, &kept, sizeof kept);
+            CloseHandle(holder);
+        });
+        const auto began = std::chrono::steady_clock::now();
+        moved = export_videos::move_file(game / name, clips);
+        const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+        scanner.join();
+        check(moved.to == "skate-2026-11-20_17-50-05 (6).mp4" && moved.why.empty() && waited >= 300,
+              std::format("A video waiting to be deleted for a moment is moved once that is taken back, after {} ms: {} {}", waited, moved.to, moved.why));
     }
     // Whether the game has let a video go: one it writes is not, one others read is.
     const auto writing = video("five");

@@ -15,14 +15,16 @@ bool taken(const fs::path& target) {
     part += L".part";
     return fs::exists(part, error);
 }
-// A call of Windows' on a file, tried again while it fails with a sharing violation, for a second or so: an antivirus or
-// a search indexer opens a video just written (the copy, or the game's own) for a moment, and a rename or a delete is
-// refused while it holds the file. The call's own result, GetLastError its last error.
+// A call of Windows' on a file, tried again while the file is held, for a second or so: an antivirus or a search indexer
+// opens a video just written (the copy, or the game's own) for a moment, and a rename or a delete is refused while it
+// holds the file, with a sharing violation, or with "access denied" (error 5) when the file is waiting to be deleted or is
+// held in some antivirus modes. The same three errors the launcher's install waits out (Launcher/mod_manager.cpp
+// move_unpacked); a real "access denied" is told a second later. The call's own result, GetLastError its last error.
 template <class Step> bool when_shared(Step step) {
     for (int attempt = 0;; ++attempt) {
         if (step()) return true;
         const DWORD code = GetLastError();
-        if ((code != ERROR_SHARING_VIOLATION && code != ERROR_LOCK_VIOLATION) || attempt == 9) {
+        if ((code != ERROR_SHARING_VIOLATION && code != ERROR_LOCK_VIOLATION && code != ERROR_ACCESS_DENIED) || attempt == 9) {
             SetLastError(code);
             return false;
         }
