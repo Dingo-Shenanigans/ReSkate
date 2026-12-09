@@ -2620,6 +2620,24 @@ public:
         else surfacer_.clear();
         return {};
     }
+    std::string skater_air_sounds(std::string_view plugin, bool on, bool flicks) override {
+        if (on) {
+            if (const auto found = air_quieters_.find(plugin); found != air_quieters_.end()) air_quieters_.erase(found);
+        } else {
+            air_quieters_.insert_or_assign(std::string(plugin), flicks);
+        }
+        apply_air_sounds();
+        return {};
+    }
+    std::string skater_foot_sounds(std::string_view plugin, bool on) override {
+        if (on) {
+            if (const auto found = foot_quieters_.find(plugin); found != foot_quieters_.end()) foot_quieters_.erase(found);
+        } else {
+            foot_quieters_.insert(std::string(plugin));
+        }
+        multiplayer::set_foot_sounds_quiet(!foot_quieters_.empty());
+        return {};
+    }
     std::string freeze(std::string_view plugin, bool on) override {
         const bool before = !freezers_.empty();
         if (on) {
@@ -2670,6 +2688,14 @@ public:
     }
     void release(std::string_view plugin) override {
         native_input_source::release_pad_output(plugin);
+        if (const auto found = air_quieters_.find(plugin); found != air_quieters_.end()) {
+            air_quieters_.erase(found);
+            apply_air_sounds();
+        }
+        if (const auto found = foot_quieters_.find(plugin); found != foot_quieters_.end()) {
+            foot_quieters_.erase(found);
+            multiplayer::set_foot_sounds_quiet(!foot_quieters_.empty());
+        }
         grind_target::release(plugin);
         input::gameplay_options().release(plugin);
         placement_physics::release(plugin);
@@ -2991,6 +3017,14 @@ private:
     float camera_fov_{};
     bool camera_shown_{}, camera_releasing_{};
     std::set<std::string, std::less<>> freezers_;
+    // Quiet while any plugin asks; a flick's sound kept only while every one of them keeps it.
+    void apply_air_sounds() {
+        bool flicks = true;
+        for (const auto& [name, keeps] : air_quieters_) flicks = flicks && keeps;
+        multiplayer::set_air_sounds_quiet(!air_quieters_.empty(), flicks);
+    }
+    std::set<std::string, std::less<>> foot_quieters_; // the plugins keeping the footsteps quiet (skater_foot_sounds)
+    std::map<std::string, bool, std::less<>> air_quieters_; // the plugins keeping the board quiet in the air, and whether each keeps flicks
     ULONGLONG hold_asked_{}; // when noclip was last asked for, for a hold (keep_hold)
     std::set<std::string, std::less<>> hud_hiders_;
     bool hud_was_hidden_{};
