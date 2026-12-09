@@ -1,0 +1,70 @@
+#pragma once
+#include "Extension/World/plugin_lights.h"
+#include <array>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+
+// What plugin_lights.cpp keeps of the lights plugins made, apart from the game so the tests can run it (Extension/Plugins/
+// Test/plugin_tests.cpp): which lights are made, in which renderer and level, what a change asks of the renderer, and when
+// a light is forgotten. It calls the renderer it is given: the game's (plugin_lights.cpp), or the tests' own, which writes
+// down every call.
+namespace dingosdk::plugin_lights {
+// What a change sends the renderer: the fields of the light's info marked in its words A and B (Engine/Game/Build/<build>/
+// light_tables.h). None when nothing but where the light is changed.
+struct Marks {
+    std::uint32_t a{}, b{};
+    explicit operator bool() const noexcept { return a || b; }
+};
+// The marks for a light that was `was` and is to be `now`.
+Marks marks(const Light& was, const Light& now) noexcept;
+
+// The game's light renderer, as the ledger calls it. Each call says whether it went through.
+class Renderer {
+public:
+    virtual ~Renderer() = default;
+    // A light made as `light` says, every field of its info marked: its ID (its kind in the top three bits), or 0.
+    virtual std::uint32_t make(std::uintptr_t renderer, const Light& light) = 0;
+    // The light's fields that `marks` names changed to `light`'s.
+    virtual bool change(std::uintptr_t renderer, std::uint32_t id, const Light& light, Marks marks) = 0;
+    virtual bool move(std::uintptr_t renderer, std::uint32_t id, const std::array<float, 16>& transform) = 0;
+    virtual bool destroy(std::uintptr_t renderer, std::uint32_t id) = 0;
+    // A warning for ReSkate's log.
+    virtual void warn(const std::string& line) = 0;
+};
+// Where the client is: its light renderer now (0 while it has none) and how many times it has left a level
+// (Extension/World/level_loading.h level_changes()).
+struct Now {
+    std::uintptr_t renderer{};
+    std::uint64_t level{};
+};
+
+class Ledger {
+public:
+    // `owner`'s light `name` made, changed or moved as `light` says, or taken away (none). Empty, or why not.
+    std::string set(Renderer& game, Now now, std::string_view owner, std::string_view name, const std::optional<Light>& light);
+    // Every light of `owner`'s taken away (its plugin stopped): how many.
+    std::size_t clear(Renderer& game, Now now, std::string_view owner);
+    // The lights made in a renderer or a level that is not the one of now forgotten: how many.
+    std::size_t forget(Now now);
+    std::size_t size() const noexcept { return made_.size(); }
+
+private:
+    struct Made {
+        std::uintptr_t renderer{};
+        std::uint64_t level{}; // the level count when it was made: another now, and it is the level's no more
+        std::uint32_t id{};
+        Light light;
+    };
+    // Whether a light made is still the current renderer's and level's.
+    static bool current(const Made& m, Now now) noexcept { return m.renderer == now.renderer && m.level == now.level; }
+    // Takes a light away, from the renderer it was made in (one made since never had it).
+    static void destroy(Renderer& game, Now now, const Made& m);
+    std::map<std::pair<std::string, std::string>, Made, std::less<>> made_;
+    std::uint32_t failures_{};
+};
+inline constexpr std::uint32_t most_failures = 8; // the renderer's failures to make a light before none is asked for again
+} // namespace dingosdk::plugin_lights

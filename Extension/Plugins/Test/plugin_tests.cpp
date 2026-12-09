@@ -25,6 +25,9 @@
 #include "Extension/UI/Overlay/glyph_pages.h"
 #include "Extension/Customization/board_material.h"
 #include "Extension/Localization/text_overrides.h"
+#include "Extension/World/plugin_lights_ledger.h"
+#include "Engine/Game/Build/addresses.h"
+#include "Engine/Game/Build/20260929/light_tables.h"
 #include "miniz.h" // the tests pack the zips they hand the unpacker
 #include <algorithm>
 #include <chrono>
@@ -8015,6 +8018,116 @@ void plugins_make_lights() {
     check(environment.logged("[nosy] light false") && !game.called("light nosy"), "world.light needs world.lights");
 }
 
+// ---- reskate.world.light's ledger (Extension/World/plugin_lights_ledger.h), without the game -------------------------
+namespace plugin_lights = dingosdk::plugin_lights;
+// The game's light renderer, faked: it writes down every call with the renderer it was made on, and makes PBR spot lights
+// (kind 3 in an ID's top three bits), one ID after another.
+struct FakeLights final : plugin_lights::Renderer {
+    std::vector<std::string> calls, warnings;
+    std::uint32_t next = 0x60000001;
+    std::uint32_t make(std::uintptr_t renderer, const plugin_lights::Light&) override {
+        calls.push_back(std::format("make {:#x} {:#x}", renderer, next));
+        return next++;
+    }
+    bool change(std::uintptr_t renderer, std::uint32_t id, const plugin_lights::Light&, plugin_lights::Marks marks) override {
+        calls.push_back(std::format("change {:#x} {:#x} a {:#x} b {:#x}", renderer, id, marks.a, marks.b));
+        return true;
+    }
+    bool move(std::uintptr_t renderer, std::uint32_t id, const std::array<float, 16>& transform) override {
+        calls.push_back(std::format("move {:#x} {:#x} to {} {} {}", renderer, id, transform[12], transform[13], transform[14]));
+        return true;
+    }
+    bool destroy(std::uintptr_t renderer, std::uint32_t id) override {
+        calls.push_back(std::format("destroy {:#x} {:#x}", renderer, id));
+        return true;
+    }
+    void warn(const std::string& line) override { warnings.push_back(line); }
+    bool called(std::string_view call) const { return std::find(calls.begin(), calls.end(), call) != calls.end(); }
+    std::size_t count(std::string_view word) const {
+        return static_cast<std::size_t>(std::count_if(calls.begin(), calls.end(), [&](const std::string& c) { return c.starts_with(word); }));
+    }
+    std::string all() const {
+        std::string text;
+        for (const auto& c : calls) text += c + "\n";
+        return text;
+    }
+};
+// A light at `x` on the world's x axis.
+plugin_lights::Light lamp_at(float x) {
+    plugin_lights::Light light;
+    light.transform = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, 0, 0, 1};
+    return light;
+}
+
+// At most 8 lights a plugin and 32 in all. A name already made is changed or moved, never made again; nil and a plugin's
+// stop take lights away, and make room.
+void lights_are_at_most_8_a_plugin_and_32_in_all() {
+    FakeLights game;
+    plugin_lights::Ledger ledger;
+    const plugin_lights::Now now{0x1000, 1};
+    for (int plugin = 0; plugin < 4; ++plugin)
+        for (int light = 0; light < 8; ++light)
+            check(ledger.set(game, now, std::format("p{}", plugin), std::format("l{}", light), lamp_at(static_cast<float>(light))).empty(),
+                  std::format("p{}'s light {} is made", plugin, light));
+    check(ledger.size() == 32 && game.count("make") == 32, "32 lights are made\n" + game.all());
+    check(ledger.set(game, now, "p0", "l8", lamp_at(8)) == "a plugin has at most 8 lights", "a plugin's ninth light is refused");
+    check(ledger.set(game, now, "p4", "l0", lamp_at(0)) == "plugins have at most 32 lights together", "a 33rd light is refused");
+    check(ledger.set(game, now, "p0", "l0", lamp_at(5)).empty() && game.count("make") == 32 && game.called("move 0x1000 0x60000001 to 5 0 0"),
+          "a light made is moved, not made again\n" + game.all());
+    check(ledger.set(game, now, "p0", "l1", std::nullopt).empty() && game.called("destroy 0x1000 0x60000002") && ledger.size() == 31,
+          "nil takes a light away\n" + game.all());
+    check(ledger.set(game, now, "p4", "l0", lamp_at(0)).empty() && ledger.size() == 32, "and makes room for another");
+    check(ledger.clear(game, now, "p2") == 8 && ledger.size() == 24 && game.count("destroy") == 9, "a plugin's stop takes its 8 lights away\n" + game.all());
+}
+
+// A light is the level's and the renderer's it was made in. Once the client has left that level (the level count is
+// another) or the renderer is another, it is forgotten, never destroyed, changed or moved by its old ID, and its name makes
+// a new light.
+void lights_are_forgotten_with_their_level() {
+    FakeLights game;
+    plugin_lights::Ledger ledger;
+    check(ledger.set(game, {0x1000, 1}, "lamp", "a", lamp_at(0)).empty() && ledger.set(game, {0x1000, 1}, "lamp", "b", lamp_at(1)).empty(), "two lights made");
+    check(ledger.forget({0x1000, 1}) == 0 && ledger.size() == 2, "none is forgotten in the same level");
+    check(ledger.forget({0x1000, 2}) == 2 && ledger.size() == 0, "both are forgotten in the next level, the renderer the same");
+    check(ledger.set(game, {0x1000, 2}, "lamp", "a", lamp_at(0)).empty() && game.called("make 0x1000 0x60000003"),
+          "a name of the old level makes a new light\n" + game.all());
+    // One still in the ledger when its level has gone (before the tick forgets it): made anew.
+    check(ledger.set(game, {0x1000, 3}, "lamp", "a", lamp_at(2)).empty() && game.called("make 0x1000 0x60000004") && ledger.size() == 1,
+          "a light of a level gone is made anew\n" + game.all());
+    check(ledger.forget({0x2000, 3}) == 1 && ledger.size() == 0, "a renderer of another address: the light is forgotten");
+    check(game.count("destroy") == 0 && game.count("change") == 0 && game.count("move") == 0,
+          "nothing was destroyed, changed or moved by an old ID\n" + game.all());
+    check(ledger.set(game, {0, 3}, "lamp", "a", lamp_at(0)) == "the game has no light renderer now (no level)", "no renderer, no light");
+}
+
+// A change marks the fields that changed and no other (Engine/Game/Build/20260929/light_tables.h), as the PbrSpotLight
+// entity does; a light moved is moved.
+void a_light_change_marks_only_what_changed() {
+    namespace lt = dingosdk::addr::light_tables;
+    FakeLights game;
+    plugin_lights::Ledger ledger;
+    const plugin_lights::Now now{0x1000, 1};
+    auto light = lamp_at(0);
+    check(ledger.set(game, now, "lamp", "a", light).empty(), "a light is made");
+    const auto change = [&](const std::string& what, auto edit, std::uint32_t a, std::uint32_t b) {
+        edit(light);
+        game.calls.clear();
+        check(ledger.set(game, now, "lamp", "a", light).empty(), what + " is changed");
+        check(game.called(std::format("change 0x1000 0x60000001 a {:#x} b {:#x}", a, b)), what + " is marked, and nothing else\n" + game.all());
+    };
+    change("its colour", [](auto& l) { l.colour = {1, 0.5f, 0.25f}; }, lt::mark_colour, 0);
+    change("its brightness", [](auto& l) { l.lumens = 30000; }, lt::mark_intensity | lt::mark_unit, 0);
+    change("its reach", [](auto& l) { l.range = 20; }, lt::mark_radius, 0);
+    change("its beam", [](auto& l) { l.beam = 50; }, lt::mark_outer | lt::mark_inner, 0);
+    change("its core", [](auto& l) { l.core = 10; }, lt::mark_outer | lt::mark_inner, 0);
+    change("its shadows", [](auto& l) { l.shadows = !l.shadows; }, lt::mark_cast_shadows, lt::mark_b_shadows_on | lt::mark_b_shadow_near);
+    change("its colour and reach", [](auto& l) { l.colour = {1, 1, 1}, l.range = 5; }, lt::mark_colour | lt::mark_radius, 0);
+    light.transform[13] = 4;
+    game.calls.clear();
+    check(ledger.set(game, now, "lamp", "a", light).empty() && game.called("move 0x1000 0x60000001 to 0 4 0"), "a light moved is moved\n" + game.all());
+    check(!plugin_lights::marks(light, light), "a light as it was marks nothing");
+}
+
 // What the Filmer's port needs besides: something carried (seen by the others only), a pose only you
 // see, a step in the camera height cycle and its event, the nametags held off, the board hidden from
 // everyone, and a camcorder in the hand wear slot.
@@ -11113,6 +11226,9 @@ int main() {
         run(plugins_seek_only_their_own_animations);
         run(plugins_carry_and_take_a_step_in_the_camera_cycle);
         run(plugins_make_lights);
+        run(lights_are_at_most_8_a_plugin_and_32_in_all);
+        run(lights_are_forgotten_with_their_level);
+        run(a_light_change_marks_only_what_changed);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);

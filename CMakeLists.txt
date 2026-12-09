@@ -587,6 +587,8 @@ if(DINGOSDK_BUILD_PLUGIN_TESTS)
     target_include_directories(dingosdk_plugin_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     # (miniz: the tests pack the zips they hand the unpacker.)
     target_link_libraries(dingosdk_plugin_tests PRIVATE dingosdk_plugins dingosdk_miniz)
+    # reskate.world.light's ledger (Extension/World/plugin_lights_ledger.h), run over a renderer of the tests' own.
+    target_sources(dingosdk_plugin_tests PRIVATE Extension/World/plugin_lights_ledger.cpp)
     if(NOT WIN32)
         # The Linux plugins library leaves out finding plugins among the mods; the tests need it.
         target_sources(dingosdk_plugin_tests PRIVATE Extension/Plugins/plugin_discovery.cpp Engine/Vfs/mod_list.cpp)

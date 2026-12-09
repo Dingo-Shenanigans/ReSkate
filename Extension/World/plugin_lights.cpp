@@ -1,4 +1,5 @@
 #include "plugin_lights.h"
+#include "plugin_lights_ledger.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/memory.h"
 #include "Engine/Game/Build/addresses.h"
@@ -6,11 +7,9 @@
 #include "Extension/World/level_loading.h"
 #include <Windows.h>
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <format>
-#include <map>
 #include <mutex>
 
 namespace dingosdk::plugin_lights {
@@ -28,19 +27,10 @@ using UpdateFn = void(__fastcall*)(void* renderer, std::uint32_t id, void* info)
 using DestroyFn = void(__fastcall*)(void* renderer, std::uint32_t id);
 using ReleaseFn = void(__fastcall*)(void* what);
 
-struct Made {
-    std::uintptr_t renderer{};
-    std::uint64_t level{}; // level_loading::level_changes() when it was made: another now, and it is the level's no more
-    std::uint32_t id{};
-    Light light;
-};
-// Whether a light made is still the current level's and renderer's. Under the mutex.
-bool current(const Made& m, std::uintptr_t renderer, std::uint64_t level) noexcept { return m.renderer == renderer && m.level == level; }
 struct State {
     std::mutex mutex;
     int checked{}; // 0 not yet, 1 known, -1 not this build's
-    std::map<std::pair<std::string, std::string>, Made, std::less<>> made;
-    std::uint32_t failures{};
+    Ledger ledger;
 };
 State& state() {
     static auto* s = new State;
@@ -140,102 +130,63 @@ void fill(Info& info, const Light& w) {
     info.put(lights::info_enabled, static_cast<std::uint8_t>(1));
     info.put(lights::info_mobility, std::uint32_t{0}); // dynamic: it moves
 }
-bool same_colour(const std::array<float, 3>& a, const std::array<float, 3>& b) {
-    return std::abs(a[0] - b[0]) < 1e-4f && std::abs(a[1] - b[1]) < 1e-4f && std::abs(a[2] - b[2]) < 1e-4f;
-}
-// Every number of the light finite (nothing else is handed to the renderer).
-bool finite(const Light& w) {
-    const auto all = [](const auto& values) { return std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); }); };
-    return all(w.transform) && all(w.colour) && std::isfinite(w.lumens) && std::isfinite(w.range) && std::isfinite(w.beam) && std::isfinite(w.core);
-}
-// Takes a light away, from the renderer it was made in (one made since never had it). Under the mutex.
-void destroy(std::uintptr_t base, const Made& m) noexcept {
-    if (const auto renderer = renderer_now(base); renderer && renderer == m.renderer) (void)call_destroy(base, renderer, m.id);
-}
+// The renderer's four slots as the ledger calls them, as the PbrSpotLight entity calls them (light_tables.h).
+class GameRenderer final : public Renderer {
+public:
+    explicit GameRenderer(std::uintptr_t base) noexcept : base_(base) {}
+    std::uint32_t make(std::uintptr_t renderer, const Light& light) override {
+        Info info;
+        lights::Extra extra;
+        if (!call_init(base_, &info)) return 0;
+        info.put(lights::info_marks_a, lights::made_marks_a);
+        info.put(lights::info_marks_b, lights::made_marks_b);
+        info.put(lights::info_marks_c, lights::made_marks_c);
+        fill(info, light);
+        lights::Description description;
+        description.name = "ReSkate plugin light";
+        description.kind = lights::kind_pbr_spot;
+        description.transform = light.transform;
+        description.shown = 1;
+        description.flag = lights::world_light;
+        description.extra = &extra;
+        description.info = info.bytes.data();
+        const auto id = call_create(base_, renderer, &description);
+        call_release(base_, &info);
+        return id;
+    }
+    bool change(std::uintptr_t renderer, std::uint32_t id, const Light& light, Marks marks) override {
+        Info info;
+        if (!call_init(base_, &info)) return false;
+        fill(info, light);
+        bool sent = false;
+        if (marks) {
+            info.put(lights::info_marks_a, marks.a);
+            info.put(lights::info_marks_b, marks.b);
+            info.put(lights::info_marks_c, std::uint8_t{0});
+            sent = call_update(base_, renderer, id, &info);
+        }
+        call_release(base_, &info);
+        return sent;
+    }
+    bool move(std::uintptr_t renderer, std::uint32_t id, const std::array<float, 16>& transform) override {
+        return call_transform(base_, renderer, id, transform.data());
+    }
+    bool destroy(std::uintptr_t renderer, std::uint32_t id) override { return call_destroy(base_, renderer, id); }
+    void warn(const std::string& line) override { logging::log(logging::Level::warning, logging::Channel::graphics, "Plugin lights: {}", line); }
+
+private:
+    std::uintptr_t base_;
+};
+Now now(std::uintptr_t base) noexcept { return {base ? renderer_now(base) : 0, level_changes()}; }
 } // namespace
 
 std::string set(std::uintptr_t base, std::string_view owner, std::string_view name, std::optional<Light> light) noexcept {
     try {
         auto& s = state();
         std::lock_guard lock(s.mutex);
-        const auto key = std::pair{std::string(owner), std::string(name)};
-        auto found = s.made.find(key);
-        if (!light) {
-            if (found != s.made.end()) {
-                destroy(base, found->second);
-                s.made.erase(found);
-            }
-            return {};
-        }
-        if (!finite(*light)) return "a light's numbers are finite";
-        if (!base || !check(s, base)) return "this game build's light renderer is not the one known";
-        const auto renderer = renderer_now(base);
-        if (!renderer) return "the game has no light renderer now (no level)";
-        const auto level = level_changes();
-        if (found != s.made.end() && !current(found->second, renderer, level)) {
-            s.made.erase(found); // made in a renderer, or a level, that is gone
-            found = s.made.end();
-        }
-        if (found == s.made.end()) {
-            std::size_t own = 0;
-            for (const auto& [k, m] : s.made) own += k.first == owner;
-            if (own >= most_each) return std::format("a plugin has at most {} lights", most_each);
-            if (s.made.size() >= most_lights) return std::format("plugins have at most {} lights together", most_lights);
-            if (s.failures >= 8) return "the game's renderer would not make lights";
-            Info info;
-            lights::Extra extra;
-            if (!call_init(base, &info)) {
-                ++s.failures;
-                return "the light's description would not start";
-            }
-            info.put(lights::info_marks_a, lights::made_marks_a);
-            info.put(lights::info_marks_b, lights::made_marks_b);
-            info.put(lights::info_marks_c, lights::made_marks_c);
-            fill(info, *light);
-            lights::Description description;
-            description.name = "ReSkate plugin light";
-            description.kind = lights::kind_pbr_spot;
-            description.transform = light->transform;
-            description.shown = 1;
-            description.flag = lights::world_light;
-            description.extra = &extra;
-            description.info = info.bytes.data();
-            const auto id = call_create(base, renderer, &description);
-            call_release(base, &info);
-            if (!id || (id >> 29) != lights::kind_pbr_spot) {
-                ++s.failures;
-                logging::log(logging::Level::warning, logging::Channel::graphics, "Plugin lights: the renderer would not make {}'s light {} (0x{:08x}).", owner,
-                             name, id);
-                return "the game's renderer would not make it";
-            }
-            s.made.emplace(key, Made{renderer, level, id, *light});
-            return {};
-        }
-        // Changed: only what changed, marked; moved where it moved.
-        auto& m = found->second;
-        Info info;
-        if (call_init(base, &info)) {
-            fill(info, *light);
-            std::uint32_t a = 0, b = 0;
-            if (!same_colour(light->colour, m.light.colour)) a |= lights::mark_colour;
-            if (std::abs(light->lumens - m.light.lumens) > 0.01f) a |= lights::mark_intensity | lights::mark_unit;
-            if (std::abs(light->range - m.light.range) > 1e-3f) a |= lights::mark_radius;
-            if (std::abs(light->beam - m.light.beam) > 1e-3f || std::abs(light->core - m.light.core) > 1e-3f) a |= lights::mark_outer | lights::mark_inner;
-            if (light->shadows != m.light.shadows) a |= lights::mark_cast_shadows, b |= lights::mark_b_shadows_on | lights::mark_b_shadow_near;
-            if (a || b) {
-                info.put(lights::info_marks_a, a);
-                info.put(lights::info_marks_b, b);
-                info.put(lights::info_marks_c, std::uint8_t{0});
-                if (call_update(base, renderer, m.id, &info)) {
-                    const auto transform = m.light.transform;
-                    m.light = *light;
-                    m.light.transform = transform;
-                }
-            }
-            call_release(base, &info);
-        }
-        if (light->transform != m.light.transform && call_transform(base, renderer, m.id, light->transform.data())) m.light.transform = light->transform;
-        return {};
+        if (light && (!base || !check(s, base))) return "this game build's light renderer is not the one known";
+        GameRenderer game(base);
+        return s.ledger.set(game, now(base), owner, name, light);
     } catch (...) {
         return "it could not be made";
     }
@@ -245,14 +196,8 @@ void clear(std::uintptr_t base, std::string_view owner) noexcept {
     try {
         auto& s = state();
         std::lock_guard lock(s.mutex);
-        for (auto it = s.made.begin(); it != s.made.end();) {
-            if (it->first.first == owner) {
-                destroy(base, it->second);
-                it = s.made.erase(it);
-            } else {
-                ++it;
-            }
-        }
+        GameRenderer game(base);
+        (void)s.ledger.clear(game, now(base), owner);
     } catch (...) {}
 }
 
@@ -260,13 +205,11 @@ void tick(std::uintptr_t base) noexcept {
     try {
         auto& s = state();
         std::lock_guard lock(s.mutex);
-        if (s.made.empty()) return;
-        const auto renderer = base ? renderer_now(base) : 0;
-        const auto level = level_changes();
-        const auto gone = std::erase_if(s.made, [&](const auto& m) { return !current(m.second, renderer, level); });
-        if (gone)
+        if (!s.ledger.size()) return;
+        const auto at = now(base);
+        if (const auto gone = s.ledger.forget(at))
             logging::log(logging::Level::info, logging::Channel::graphics, "Plugin lights: {} light(s) forgotten with the level (renderer {:#x}, level change {}).", gone,
-                         renderer, level);
+                         at.renderer, at.level);
     } catch (...) {}
 }
 } // namespace dingosdk::plugin_lights
