@@ -1379,6 +1379,7 @@ public:
         bool body{};
         std::size_t data_most{screen_shader::world_data_most_bytes};
         int layer{};
+        bool memory{}; // what it writes through SV_Target1 kept for it, read back next frame (t7)
     };
     virtual std::string world_shader(std::string_view /*plugin*/, std::optional<WorldShader>) { return unavailable; }
     // The plugins' shaders on (reskate.world.shaders, reskate.screen.shaders), in the order they are drawn: whose, its
