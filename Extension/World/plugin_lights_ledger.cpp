@@ -89,6 +89,14 @@ std::size_t Ledger::clear(Renderer& game, Now now, std::string_view owner) {
     return taken;
 }
 
+std::size_t Ledger::before_transition(Renderer& game, Now now, unsigned next) {
+    if (!lifetime_.before_transition(next)) return 0;
+    const auto taken = made_.size();
+    for (const auto& [key, m] : made_) destroy(game, now, m);
+    made_.clear();
+    return taken;
+}
+
 std::size_t Ledger::forget(Now now) {
     return std::erase_if(made_, [&](const auto& m) { return !current(m.second, now); });
 }

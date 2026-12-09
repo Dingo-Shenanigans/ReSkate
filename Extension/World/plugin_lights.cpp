@@ -201,11 +201,13 @@ void clear(std::uintptr_t base, std::string_view owner) noexcept {
     } catch (...) {}
 }
 
-void before_level_transition(std::uintptr_t /*base*/, unsigned next) noexcept {
+void before_level_transition(std::uintptr_t base, unsigned next) noexcept {
     try {
         auto& s = state();
         std::lock_guard lock(s.mutex);
-        (void)s.ledger.before_transition(next);
+        GameRenderer game(base);
+        if (const auto taken = s.ledger.before_transition(game, now(base), next))
+            logging::log(logging::Level::info, logging::Channel::graphics, "Plugin lights: {} light(s) destroyed before native state {}.", taken, next);
     } catch (...) {}
 }
 

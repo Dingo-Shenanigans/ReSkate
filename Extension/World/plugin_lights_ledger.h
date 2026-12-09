@@ -53,8 +53,10 @@ public:
     std::size_t forget(Now now);
     // Told of each of the client's transitions, before the game's own handler runs: lights are made from a level's start
     // (Level active, Sublevel active) until the client leaves it, as the world's objects are (WorldObjectLifetime), and
-    // never once the game shuts down. Whether `next` ends the world they were made in.
-    bool before_transition(unsigned next) noexcept { return lifetime_.before_transition(next); }
+    // never once the game shuts down. When `next` ends the world, every light is destroyed there and then, in the world
+    // still live: the light renderer outlives the level (the same one after a travel), and a light of no entity's is
+    // taken away by nothing else. How many were.
+    std::size_t before_transition(Renderer& game, Now now, unsigned next);
     std::size_t size() const noexcept { return made_.size(); }
 
 private:
