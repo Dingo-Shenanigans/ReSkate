@@ -2561,7 +2561,7 @@ public:
         for (auto& video : export_videos::list()) result.push_back({std::move(video.name), video.bytes, video.written, video.ready});
         return result;
     }
-    std::string video_folder(std::string_view plugin) override { return export_videos::folder(plugin); }
+    std::string video_folder(std::string_view plugin) override { return export_videos::folder_shown(plugin); }
     std::string pick_video_folder(std::string_view plugin, std::string_view title) override { return export_videos::pick_folder(plugin, title); }
     void forget_video_folder(std::string_view plugin) override { export_videos::forget_folder(plugin); }
     std::string open_video_folder(std::string_view plugin) override { return export_videos::open_folder(plugin); }

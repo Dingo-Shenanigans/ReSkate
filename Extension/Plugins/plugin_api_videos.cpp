@@ -9,13 +9,6 @@
 // export_videos.h)
 namespace dingosdk::plugins {
 namespace {
-// A folder's own name, never its path (which names the Windows user, as C:\Users\<name>\... does): "Clips" for
-// D:\Videos\Clips, and a drive's root its drive ("D:").
-std::string folder_name(std::string_view path) {
-    while (path.size() > 1 && (path.back() == '\\' || path.back() == '/')) path.remove_suffix(1);
-    const auto cut = path.find_last_of("\\/");
-    return std::string(cut == std::string_view::npos ? path : path.substr(cut + 1));
-}
 // videos.list(): {{name, bytes, written (seconds since 1970), ready (the game has let it go)}, ...}, newest first.
 int videos_list(lua_State* L) {
     auto& plugin = client_permitted(L, "videos", "reskate.videos.list");
@@ -37,10 +30,10 @@ int videos_list(lua_State* L) {
     return 1;
 }
 // videos.folder(): the name of the folder the player picked for this plugin's videos, to show ("Clips", never its
-// path); nil while there is none.
+// path, and "your user folder" for the player's own: export_videos::folder_name); nil while there is none.
 int videos_folder(lua_State* L) {
     auto& plugin = client_permitted(L, "videos", "reskate.videos.folder");
-    const auto folder = folder_name(game_of(plugin).video_folder(plugin.id()));
+    const auto folder = game_of(plugin).video_folder(plugin.id());
     if (folder.empty()) lua_pushnil(L);
     else lua_pushlstring(L, folder.data(), folder.size());
     return 1;

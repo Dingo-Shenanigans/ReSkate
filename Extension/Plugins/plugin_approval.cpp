@@ -98,7 +98,7 @@ constexpr Capability capabilities[] = {
     {"room", "GAME", Risk::red, "Open and control the character room, where others see your skater"},
     {"game.speed", "GAME", Risk::amber, "Control slow motion and the speed of the game"},
     {"replay", "GAME", Risk::grey, "Use replays"},
-    {"videos", "GAME", Risk::amber, "Move the videos you export into a folder you pick"},
+    {"videos", "GAME", Risk::amber, "Move the videos you export into a folder you pick (it sees the folder's name)"},
     {"variants", "GAME", Risk::grey, "Choose which variant of its mod your game loads"},
     {"progression.read", "GAME", Risk::grey, "Read your progression"},
     {"mods.read", "GAME", Risk::grey, "Read your installed mods and their content"},

@@ -11,8 +11,8 @@
 // videos and never the player's, and the unmodded game's folder is never read), listed for plugins and moved for them
 // into a folder the player picks with Windows' folder picker, which ReSkate keeps for each plugin
 // (plugin_video_folders.json in ReSkate's user-data root, beside the plugin approvals). A plugin names a video by its
-// file's name alone: it never has a path (of its folder it is told the name alone), and never reads or writes a file of
-// the player's. (reskate.videos)
+// file's name alone: it never has a path (of its folder it is told the name alone: folder_name), and never reads or
+// writes a file of the player's. (reskate.videos)
 //
 // The file work (free_name on) is in export_videos_files.cpp, apart from the game and its logging, so that the tests
 // run it on a folder of their own (plugin_tests.cpp); the rest is export_videos.cpp.
@@ -25,9 +25,33 @@ struct Video {
 };
 // The game's videos, newest first, at most 500 (the oldest past that are left out; looked at again at most twice a second).
 std::vector<Video> list();
-// The folder the player picked for the plugin's videos ("" none): its path, ReSkate's own (reskate.videos.folder hands
-// the plugin its name alone).
+// The folder the player picked for the plugin's videos ("" none): its path, ReSkate's own.
 std::string folder(std::string_view plugin);
+// What the plugin is told of it (reskate.videos.folder): folder_name of that path, "" while there is none.
+std::string folder_shown(std::string_view plugin);
+// A folder's own name, never its path (which names the Windows user, as C:\Users\<name>\... does): "Clips" for
+// D:\Videos\Clips, and a drive's root its drive ("D:"). The player's user folder itself (`profile`, C:\Users\<name>;
+// picking it is common) is "your user folder", so that its name is not handed over either. What a plugin is told is still
+// the name the player gave a folder, which can say something of them (a OneDrive folder's names its organisation), and a
+// plugin with web access could send it on: the approval card says so. Pure (tested).
+inline std::string folder_name(std::string_view path, std::string_view profile) {
+    const auto trimmed = [](std::string_view p) {
+        while (p.size() > 1 && (p.back() == '\\' || p.back() == '/')) p.remove_suffix(1);
+        return p;
+    };
+    const auto same = [](std::string_view a, std::string_view b) { // (as Windows compares paths: the case and the slash apart)
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const auto plain = [](char c) { return c == '/' ? '\\' : c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+            if (plain(a[i]) != plain(b[i])) return false;
+        }
+        return true;
+    };
+    path = trimmed(path);
+    if (!profile.empty() && same(path, trimmed(profile))) return "your user folder";
+    const auto cut = path.find_last_of("\\/");
+    return std::string(cut == std::string_view::npos ? path : path.substr(cut + 1));
+}
 // Windows' folder picker over the game, on a thread of its own: the folder picked becomes the plugin's. "" when it
 // opened, else why not (one picker at a time, and a plugin's paced: WindowPace).
 std::string pick_folder(std::string_view plugin, std::string_view title);

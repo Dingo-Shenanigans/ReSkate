@@ -940,9 +940,9 @@ public:
         bool ready{};     // the game has let it go
     };
     virtual std::vector<ExportedVideo> exported_videos() { return {}; }
-    // The folder the player picked for the plugin's videos: its path ("" none), which the API cuts to the folder's name
-    // before a plugin sees it; the picker opened over the game ("" or why not); the folder forgotten; File Explorer
-    // opened on it.
+    // What the plugin is told of the folder the player picked for its videos: the folder's name alone ("" none;
+    // export_videos::folder_name), never its path; the picker opened over the game ("" or why not); the folder forgotten;
+    // File Explorer opened on it.
     virtual std::string video_folder(std::string_view /*plugin*/) { return {}; }
     virtual std::string pick_video_folder(std::string_view /*plugin*/, std::string_view /*title*/) { return unavailable; }
     virtual void forget_video_folder(std::string_view /*plugin*/) {}

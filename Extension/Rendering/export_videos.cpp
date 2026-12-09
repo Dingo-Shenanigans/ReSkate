@@ -195,6 +195,19 @@ std::string folder(std::string_view plugin) {
     return found == s.folders.end() ? std::string() : found->second;
 }
 
+std::string folder_shown(std::string_view plugin) {
+    const auto chosen = folder(plugin);
+    if (chosen.empty()) return {};
+    static const std::string profile = [] { // (the player's user folder, C:\Users\<name>)
+        PWSTR raw{};
+        std::string result;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Profile, KF_FLAG_DONT_VERIFY, nullptr, &raw)) && raw) result = path_utf8(fs::path(raw));
+        CoTaskMemFree(raw);
+        return result;
+    }();
+    return folder_name(chosen, profile);
+}
+
 std::string pick_folder(std::string_view plugin, std::string_view title) {
     if (picking.exchange(true)) return "a folder picker is open already";
     try {

@@ -1670,7 +1670,7 @@ struct FakeGame final : Game {
     }
     std::string pick_video_folder(std::string_view plugin, std::string_view title) override {
         calls.push_back(std::format("pick {} {}", plugin, title));
-        video_folders[std::string(plugin)] = "C:\\Users\\Someone\\Videos\\Clips\\";
+        video_folders[std::string(plugin)] = "Clips"; // (the game hands the folder's name, export_videos::folder_name, never its path)
         return {};
     }
     void forget_video_folder(std::string_view plugin) override {
@@ -7990,7 +7990,6 @@ void plugins_move_exported_videos() {
     TestEnvironment environment;
     auto& game = environment.fake;
     game.videos = {{"replay 2.mp4", 1000, 2.0e9, false}, {"replay 1.mp4", 2000, 1.9e9, true}};
-    game.video_folders["rooted"] = "E:\\";
     Host host(environment, Side::client);
     host.apply({package("editor", {{manifest_file, manifest(R"("videos")")}, {"plugin/main.lua", R"(
         local list = reskate.videos.list()
@@ -8013,15 +8012,11 @@ void plugins_move_exported_videos() {
         reskate.videos.forget_folder()
         assert(reskate.videos.folder() == nil, "forgotten")
         reskate.log("moved")
-    )"}}), package("rooted", {{manifest_file, manifest(R"("videos")")}, {"plugin/main.lua", R"(
-        reskate.log("folder " .. tostring(reskate.videos.folder()))
     )"}}), package("nosy", {{manifest_file, manifest()}, {"plugin/main.lua", R"(
         reskate.log("videos " .. tostring(pcall(reskate.videos.list)) .. " " .. tostring(pcall(reskate.videos.pick_folder)))
     )"}})});
     ticks(host, environment, 1);
     check(environment.logged("[editor] moved"), "reskate.videos lists, moves into the picked folder and says how it went\n" + environment.all());
-    check(environment.logged("[rooted] folder E:"), "A drive's root is told as its drive\n" + environment.all());
-    check(environment.all().find("Someone") == std::string::npos, "No plugin is told the folder's path");
     check(game.called("pick editor Where your videos go") && game.called("move editor replay 1.mp4") && game.called("open editor") &&
               game.called("forget editor"),
           "Each reaches the game");
@@ -8077,6 +8072,18 @@ void a_plugins_windows_are_paced() {
     check(pace.picker(94999) == "the folder picker opens again 5 seconds after it closed", "nor within 5 seconds of its closing, open a minute and more");
     check(pace.picker(95000).empty(), "then it opens again");
     check(!pace.picker(95001).empty(), "one at a time");
+}
+// What a plugin is told of the folder the player picked (Extension/Rendering/export_videos.h folder_name): its name alone.
+void a_video_folder_is_told_by_its_name() {
+    namespace export_videos = dingosdk::export_videos;
+    const std::string profile = "C:\\Users\\Someone";
+    check(export_videos::folder_name("C:\\Users\\Someone\\Videos\\Clips\\", profile) == "Clips", "The folder's own name, never its path");
+    check(export_videos::folder_name("D:/Videos/Clips", profile) == "Clips", "with either slash");
+    check(export_videos::folder_name("E:\\", profile) == "E:", "A drive's root is told as its drive");
+    check(export_videos::folder_name("c:/users/someone/", profile) == "your user folder", "The player's user folder is not named, however it is spelt");
+    check(export_videos::folder_name("C:\\Users\\Someone\\OneDrive - Contoso", profile) == "OneDrive - Contoso",
+          "A folder in it is told by its name, as the player named it");
+    check(export_videos::folder_name("C:\\Users\\Someone", "") == "Someone", "with no profile known, the name");
 }
 #ifdef _WIN32
 // The file work of a video move (Extension/Rendering/export_videos.h, export_videos_files.cpp), on a folder of the tests'
@@ -11224,6 +11231,7 @@ int main() {
         run(plugins_move_exported_videos);
         run(a_plugins_windows_are_paced);
         run(a_left_video_part_is_told_from_a_players_files);
+        run(a_video_folder_is_told_by_its_name);
 #ifdef _WIN32
         run(videos_are_moved_on_a_folder_of_the_tests);
 #endif
