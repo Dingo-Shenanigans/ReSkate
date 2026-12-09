@@ -464,10 +464,7 @@ bool setup_graphics() {
         return false;
     }
     s.window.store(description.OutputWindow);
-    {
-        const auto luid = s.device->GetAdapterLuid();
-        publish_game_window(description.OutputWindow, luid.LowPart, luid.HighPart);
-    }
+    publish_game_window(description.OutputWindow);
     {
         std::lock_guard lock(s.window_hook_mutex);
         auto& hook = s.window_hooks[description.OutputWindow];
