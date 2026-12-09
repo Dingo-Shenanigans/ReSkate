@@ -87,6 +87,10 @@ inline constexpr std::size_t info_size = 0x120;
 inline constexpr std::size_t info_colour = 0x10, info_intensity = 0xe0, info_unit = 0x74, info_radius = 0xdc, info_inner = 0x80, info_outer = 0x5c,
                              info_cast_shadows = 0xa4, info_shadows_on = 0xf5, info_shadow_near = 0xd4, info_enabled = 0xf6, info_mobility = 0xec;
 inline constexpr std::size_t info_marks_a = 0xa8, info_marks_b = 0xd0, info_marks_c = 0xf9;
+// info_outer and info_inner are the cone's whole width in degrees, edge to edge across its axis, not from the axis: two
+// hard-edged spots (inner = outer) 3 m over flat ground lit discs of radius 1.092 m at 40 degrees and 2.997 m at 90 (seen
+// straight down in game, 2026-12-09), the 3 tan(angle / 2) of whole widths; half widths would have lit 2.517 m and the
+// whole ground. A beam of 179 is a light over nearly the whole half space below it.
 inline constexpr std::size_t info_handle_a = 0x10c, info_handle_b = 0x104, info_reference = 0x30;
 inline constexpr std::uint32_t mark_colour = 0x1000, mark_intensity = 0x2000, mark_radius = 0x4000, mark_inner = 0x2, mark_outer = 0x4,
                                mark_cast_shadows = 0x200000, mark_unit = 0x20000;
