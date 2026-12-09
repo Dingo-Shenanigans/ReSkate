@@ -7965,9 +7965,6 @@ void plugins_reach_cruise_and_read_the_mouse() {
           "skater.animation, skater.read, skater.control, input and overlay are needed\n" + environment.all());
 }
 
-// What the Filmer's port needs besides: something carried (seen by the others only), a pose only you
-// see, a step in the camera height cycle and its event, the nametags held off, the board hidden from
-// everyone, and a camcorder in the hand wear slot.
 // reskate.world.light: a spot light of the plugin's own, shining from its position along its direction (the transform's
 // back is the other way), its brightness, reach, beam and colour as given or as they come; numbers out of range refused;
 // nil takes it away; refused without "world.lights".
@@ -8018,6 +8015,9 @@ void plugins_make_lights() {
     check(environment.logged("[nosy] light false") && !game.called("light nosy"), "world.light needs world.lights");
 }
 
+// What the Filmer's port needs besides: something carried (seen by the others only), a pose only you
+// see, a step in the camera height cycle and its event, the nametags held off, the board hidden from
+// everyone, and a camcorder in the hand wear slot.
 void plugins_carry_and_take_a_step_in_the_camera_cycle() {
     TestEnvironment environment;
     auto& game = environment.fake;
