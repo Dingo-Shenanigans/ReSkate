@@ -2557,9 +2557,7 @@ public:
         camera_status_.clear();
     }
     std::string world_light(std::string_view plugin, std::string_view name, std::optional<WorldLight> light) override {
-        if (!light) return plugin_lights::set(base_, plugin, name, std::nullopt);
-        return plugin_lights::set(base_, plugin, name,
-                                  plugin_lights::Light{light->transform, light->lumens, light->range, light->beam, light->core, light->colour, light->shadows});
+        return plugin_lights::set(base_, plugin, name, light);
     }
     std::string camera_status(std::string_view plugin) override {
         if (follower_ == plugin) return multiplayer::party_spectating() ? std::string{} : "Spectate is starting";
