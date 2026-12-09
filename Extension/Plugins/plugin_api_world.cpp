@@ -357,6 +357,9 @@ struct WorldApi {
         need(L, plugin, "world.lights", "reskate.world.light");
         const auto name = checked_text(L, 1, 48, "a light's name");
         if (name.empty()) luaL_argerror(L, 1, "a light needs a name");
+        // (It is written in the log when the renderer will not make the light: one line, nothing that steers a terminal.)
+        if (std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 0x20 || c == 0x7f; }))
+            luaL_argerror(L, 1, "a light's name has no control characters");
         if (lua_isnoneornil(L, 2)) return result(L, game_of(plugin).world_light(plugin.id(), name, std::nullopt));
         luaL_checktype(L, 2, LUA_TTABLE);
         const auto vector_field = [&](const char* field, bool required, Vec3 fallback) {

@@ -7994,6 +7994,8 @@ void plugins_make_lights() {
         -- A name is 1 to 48 bytes.
         assert(reskate.world.light(string.rep("n", 48), {position = vector.create(0, 1, 0), direction = vector.create(1, 0, 0)}))
         assert(not pcall(reskate.world.light, string.rep("n", 49), {position = vector.create(0, 1, 0), direction = vector.create(1, 0, 0)}), "a name of 48 bytes at most")
+        assert(not pcall(reskate.world.light, "two\nlines", {position = vector.create(0, 1, 0), direction = vector.create(1, 0, 0)}), "a name of no control characters")
+        assert(not pcall(reskate.world.light, "bell\a", nil), "nor to take one away")
         -- A beam under 35 degrees and no core: the core is the whole beam (no wider than it).
         assert(reskate.world.light("narrow", {position = vector.create(0, 1, 0), direction = vector.create(1, 0, 0), beam = 20}))
         -- Shadows when asked for.
