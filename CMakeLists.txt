@@ -371,6 +371,10 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS AND WIN32)
     add_executable(dingosdk_depth_reuse_tests Extension/UI/Overlay/Test/depth_reuse_tests.cpp)
     target_include_directories(dingosdk_depth_reuse_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME world_shader_depth_reuse COMMAND dingosdk_depth_reuse_tests)
+    # The shader's allocators and the copies' in rings of their own (allocator_rings.h): the copies never leave the shader none.
+    add_executable(dingosdk_allocator_rings_tests Extension/UI/Overlay/Test/allocator_rings_tests.cpp)
+    target_include_directories(dingosdk_allocator_rings_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME world_shader_allocator_rings COMMAND dingosdk_allocator_rings_tests)
     # The camera a world shader's picture is found with (picture_camera.h): the renderer's own view while it is this picture's.
     add_executable(dingosdk_picture_camera_tests Extension/UI/Overlay/Test/picture_camera_tests.cpp)
     target_include_directories(dingosdk_picture_camera_tests PRIVATE "${PROJECT_SOURCE_DIR}")
