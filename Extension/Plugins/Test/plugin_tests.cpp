@@ -21,12 +21,21 @@
 #ifdef _WIN32 // reads memory as the game does (Engine/Core/Platform/memory.h)
 #include "Engine/Game/Skater/animation_values.h"
 #include "Extension/Plugins/plugin_font.h" // Windows reads a plugin's fonts
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h> // (a file waiting to be deleted, for a video move's test)
 #endif
 #include "Extension/UI/Overlay/glyph_pages.h"
 #include "Extension/Customization/board_material.h"
 #include "Extension/Localization/text_overrides.h"
+#include "Extension/Rendering/export_videos.h" // (its windows' pace and its file work)
 #include "miniz.h" // the tests pack the zips they hand the unpacker
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <thread>
 #include <cmath>
@@ -1660,6 +1669,42 @@ struct FakeGame final : Game {
         return {};
     }
     void release_camera(std::string_view plugin) override { calls.push_back("camera release " + std::string(plugin)); }
+    std::vector<ExportedVideo> videos;
+    std::map<std::string, std::string, std::less<>> video_folders;
+    std::map<std::string, std::vector<VideoMove>, std::less<>> video_moves_made;
+    std::vector<ExportedVideo> exported_videos() override { return videos; }
+    std::string video_folder(std::string_view plugin) override {
+        const auto found = video_folders.find(plugin);
+        return found == video_folders.end() ? std::string() : found->second;
+    }
+    std::string pick_video_folder(std::string_view plugin, std::string_view title) override {
+        calls.push_back(std::format("pick {} {}", plugin, title));
+        video_folders[std::string(plugin)] = "Clips"; // (the game hands the folder's name, export_videos::folder_name, never its path)
+        return {};
+    }
+    void forget_video_folder(std::string_view plugin) override {
+        calls.push_back(std::format("forget {}", plugin));
+        video_folders.erase(std::string(plugin));
+    }
+    std::string open_video_folder(std::string_view plugin) override {
+        calls.push_back(std::format("open {}", plugin));
+        return {};
+    }
+    std::string move_video(std::string_view plugin, std::string_view name) override {
+        if (video_folder(plugin).empty()) return "the player has picked no folder for its videos";
+        calls.push_back(std::format("move {} {}", plugin, name));
+        // (The second one is copied, but the game's file stays: `to` and `why` both.)
+        video_moves_made[std::string(plugin)].push_back(
+            {std::string(name), std::string(name), name.starts_with("locked") ? "it was copied there, but the game's file could not be deleted (error 32)" : ""});
+        return {};
+    }
+    std::vector<VideoMove> video_moves(std::string_view plugin) override {
+        const auto found = video_moves_made.find(plugin);
+        if (found == video_moves_made.end()) return {};
+        auto moves = std::move(found->second);
+        video_moves_made.erase(found);
+        return moves;
+    }
     std::string freeze(std::string_view plugin, bool on) override {
         calls.push_back(std::format("freeze {} {}", plugin, on ? "on" : "off"));
         return {};
@@ -2698,7 +2743,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         const auto prompt = approval_prompt(everything);
         // A ceiling on the wording, not a size anything shows: this is the worst case, a plugin asking for every
         // permission, which no real plugin does.
-        check(prompt.size() < 3500, "Summaries for every capability stay concise enough for the question");
+        check(prompt.size() < 3500, "Summaries for every capability stay concise enough for the question: " + std::to_string(prompt.size()));
         for (const auto& group : everything)
             check(approval_prompt(std::vector<PermissionGroup>{group}).find("\n- ") != std::string::npos,
                   "The question summarizes requested capabilities for " + group.category);
@@ -2721,7 +2766,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         maximal_manifest += ", " + domains + "}";
         const auto maximal_groups = permission_groups(parse_manifest(maximal_manifest));
         const auto maximal_prompt = approval_prompt(maximal_groups);
-        check(maximal_prompt.size() < 3500, "Maximum domain names do not expand the concise prompt");
+        check(maximal_prompt.size() < 3500, "Maximum domain names do not expand the concise prompt: " + std::to_string(maximal_prompt.size()));
         const auto maximal_web = std::find_if(maximal_groups.begin(), maximal_groups.end(), [](const auto& group) { return group.category == "WEB"; });
         const auto first_host = std::string(62, 'a') + "0." + std::string(63, 'b') + "." + std::string(63, 'c') + "." + std::string(61, 'd');
         check(maximal_web != maximal_groups.end() &&
@@ -7952,6 +7997,273 @@ void plugins_reach_cruise_and_read_the_mouse() {
           "skater.animation, skater.read, skater.control, input and overlay are needed\n" + environment.all());
 }
 
+// reskate.videos (Extension/Plugins/plugin_api_videos.cpp): the game's exported videos listed by name, a folder picked and
+// told by its name alone, a video moved and how it went, File Explorer opened, the folder forgotten; its permission, and
+// client-only plugins.
+void plugins_move_exported_videos() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    game.videos = {{"replay 2.mp4", 1000, 2.0e9, false}, {"replay 1.mp4", 2000, 1.9e9, true}};
+    Host host(environment, Side::client);
+    host.apply({package("editor", {{manifest_file, manifest(R"("videos")")}, {"plugin/main.lua", R"(
+        local list = reskate.videos.list()
+        assert(#list == 2 and list[1].name == "replay 2.mp4" and not list[1].ready and list[2].ready and list[2].bytes == 2000 and
+            list[1].written == 2e9, "the game's videos, newest first")
+        assert(reskate.videos.folder() == nil, "no folder until the player picks one")
+        local ok, why = reskate.videos.move("replay 1.mp4")
+        assert(not ok and why:find("picked"), tostring(why))
+        assert(reskate.videos.pick_folder("Where your videos go"))
+        assert(reskate.videos.folder() == "Clips", "the folder picked, by its name alone: " .. tostring(reskate.videos.folder()))
+        assert(reskate.videos.move("replay 1.mp4"))
+        local moves = reskate.videos.moved()
+        assert(#moves == 1 and moves[1].name == "replay 1.mp4" and moves[1].to == "replay 1.mp4" and moves[1].why == nil, "how it ended")
+        assert(#reskate.videos.moved() == 0, "said once")
+        assert(reskate.videos.move("locked.mp4"))
+        moves = reskate.videos.moved()
+        assert(#moves == 1 and moves[1].to == "locked.mp4" and moves[1].why:find("could not be deleted"), "copied, but the game's file stays: both said")
+        assert(not pcall(reskate.videos.move, string.rep("x", 300)), "a name is a file's")
+        assert(reskate.videos.open_folder())
+        reskate.videos.forget_folder()
+        assert(reskate.videos.folder() == nil, "forgotten")
+        reskate.log("moved")
+    )"}}), package("nosy", {{manifest_file, manifest()}, {"plugin/main.lua", R"(
+        reskate.log("videos " .. tostring(pcall(reskate.videos.list)) .. " " .. tostring(pcall(reskate.videos.pick_folder)))
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[editor] moved"), "reskate.videos lists, moves into the picked folder and says how it went\n" + environment.all());
+    check(game.called("pick editor Where your videos go") && game.called("move editor replay 1.mp4") && game.called("open editor") &&
+              game.called("forget editor"),
+          "Each reaches the game");
+    check(environment.logged("[nosy] videos false false") && !game.called("pick nosy"), "reskate.videos needs its permission");
+    // A plugin of side "both" or "server" has copies on a lobby's host, whose game() is real there (plugin_runtime.cpp):
+    // refused at the API, for every function.
+    TestEnvironment server_environment;
+    server_environment.fake.videos = game.videos;
+    Host server(server_environment, Side::server, {}, "@server");
+    server.apply({package("both", {{manifest_file, manifest(R"("videos")", "both")}, {"plugin/main.lua", R"(
+        local ok, why = pcall(reskate.videos.list)
+        assert(not ok and why:find("reskate.videos.list requires a client%-only plugin"), tostring(why))
+        for _, name in {"folder", "pick_folder", "forget_folder", "open_folder", "moved"} do
+            assert(not pcall(reskate.videos[name]), name)
+        end
+        assert(not pcall(reskate.videos.move, "replay 1.mp4"))
+        reskate.log("refused")
+    )"}})});
+    running(server, "both", server_environment);
+    check(server_environment.logged("[both@server] refused") && !server_environment.fake.called("pick both@server") &&
+              !server_environment.fake.called("open both@server") && !server_environment.fake.called("move both@server replay 1.mp4"),
+          "A server copy gets none of reskate.videos\n" + server_environment.all());
+}
+
+// A ".part" file a video move left (Extension/Rendering/export_videos.h left_part_name): a name the game exports plus
+// ".part", and never a player's own file.
+void a_left_video_part_is_told_from_a_players_files() {
+    namespace export_videos = dingosdk::export_videos;
+    check(export_videos::left_part_name("skate-2026-11-20_17-50-05.mp4.part"), "a game video's .part is ReSkate's");
+    check(export_videos::left_part_name("skate-2026-11-20_17-50-05.webm.part"), "a webm's too");
+    check(export_videos::left_part_name("skate-2026-11-20_17-50-05 (2).mp4.part"), "one with a free-name suffix");
+    check(!export_videos::left_part_name("SKATE-2026-11-20_17-50-05.MP4.PART"),"the game's prefix is lower case");
+    check(export_videos::left_part_name("skate-2026-11-20_17-50-05.MP4.PART"), "the extensions in any case");
+    check(!export_videos::left_part_name("skate-2026-11-20_17-50-05.mp4"), "a whole video is not");
+    check(!export_videos::left_part_name("movie.mp4.part"), "a player's own .part is not");
+    check(!export_videos::left_part_name("download.part"), "nor one without a video name");
+    check(!export_videos::left_part_name("skate-2026-11-20_17-50-05.mov.part"), "nor another extension");
+    check(!export_videos::left_part_name("skate-2026-11-20_17-50-05 copy.mp4.part"), "nor another suffix");
+    check(!export_videos::left_part_name("skate-2026-11-20_17-50-05 ().mp4.part"), "nor an empty number");
+    check(!export_videos::left_part_name("skate-2026-11-2x_17-50-05.mp4.part"), "nor a stamp with a letter");
+    check(!export_videos::left_part_name(".part") && !export_videos::left_part_name(""), "nor nothing");
+}
+// The windows reskate.videos opens over the game, paced (Extension/Rendering/export_videos.h WindowPace): File Explorer
+// once every 5 seconds, and the folder picker one at a time and not again until 5 seconds after it closed, however long
+// it was open.
+void a_plugins_windows_are_paced() {
+    namespace export_videos = dingosdk::export_videos;
+    export_videos::WindowPace pace;
+    check(pace.explorer(1000).empty(), "File Explorer opens");
+    check(pace.explorer(5999) == "File Explorer opens once every 5 seconds", "and not again within 5 seconds");
+    check(pace.explorer(6000).empty() && !pace.explorer(6000).empty(), "but 5 seconds on, once");
+    check(pace.picker(1000).empty(), "The folder picker opens");
+    check(pace.picker(2000) == "a folder picker is open already" && !pace.picker(90000).empty(), "and not again while it is open");
+    pace.closed(90000);
+    check(pace.picker(94999) == "the folder picker opens again 5 seconds after it closed", "nor within 5 seconds of its closing, open a minute and more");
+    check(pace.picker(95000).empty(), "then it opens again");
+    check(!pace.picker(95001).empty(), "one at a time");
+}
+// The name a plugin gives for a video (Extension/Rendering/export_videos.h plain_name): one file's, UTF-8.
+void a_video_is_named_by_its_file() {
+    namespace export_videos = dingosdk::export_videos;
+    check(export_videos::plain_name("skate-2026-11-20_17-50-05.mp4") && export_videos::plain_name("clip \xc3\xa9.webm"), "A file's name, UTF-8");
+    check(!export_videos::plain_name("") && !export_videos::plain_name(".") && !export_videos::plain_name(".."), "but not nothing or a dot");
+    check(!export_videos::plain_name("clips/a.mp4") && !export_videos::plain_name("..\\a.mp4") && !export_videos::plain_name("C:a.mp4"), "nor a folder in it");
+    check(!export_videos::plain_name("a?.mp4") && !export_videos::plain_name(std::string(261, 'a')), "nor Windows' forbidden characters, nor past 260 bytes");
+    check(!export_videos::plain_name("\xff.mp4") && !export_videos::plain_name("\xc3(.mp4") && !export_videos::plain_name("\xed\xa0\x80.mp4") &&
+              !export_videos::plain_name(std::string("a\0b.mp4", 7)),
+          "nor bytes that are not UTF-8 (a lone lead, a cut sequence, a surrogate, a NUL)");
+}
+// What a plugin is told of the folder the player picked (Extension/Rendering/export_videos.h folder_name): its name alone.
+void a_video_folder_is_told_by_its_name() {
+    namespace export_videos = dingosdk::export_videos;
+    const std::string profile = "C:\\Users\\Someone";
+    check(export_videos::folder_name("C:\\Users\\Someone\\Videos\\Clips\\", profile) == "Clips", "The folder's own name, never its path");
+    check(export_videos::folder_name("D:/Videos/Clips", profile) == "Clips", "with either slash");
+    check(export_videos::folder_name("E:\\", profile) == "E:", "A drive's root is told as its drive");
+    check(export_videos::folder_name("c:/users/someone/", profile) == "your user folder", "The player's user folder is not named, however it is spelt");
+    check(export_videos::folder_name("C:\\Users\\Someone\\OneDrive - Contoso", profile) == "OneDrive - Contoso",
+          "A folder in it is told by its name, as the player named it");
+    check(export_videos::folder_name("C:\\Users\\Someone", "") == "Someone", "with no profile known, the name");
+}
+// Whose a folder the player picked is (Extension/Rendering/export_videos.h Owner): the plugin's files' it was picked for.
+void a_video_folder_is_kept_for_the_plugin_it_was_picked_for() {
+    namespace export_videos = dingosdk::export_videos;
+    const export_videos::Kept kept{"D:\\Clips", "3-aaaa"};
+    check(export_videos::owns({"inbox", "3-aaaa", false}, kept), "The folder is the plugin's whose files it was picked for");
+    check(!export_videos::owns({"inbox", "4-bbbb", false}, kept),
+          "and not a plugin's under the same folder name with other files: another plugin installed there later, or the plugin updated");
+    check(export_videos::owns({"inbox", "4-bbbb", true}, kept), "In developer mode it follows the plugin's files, as its approval does");
+    check(!export_videos::owns({"inbox", "", true}, kept) && !export_videos::owns({"inbox", "", false}, {"D:\\Clips", ""}),
+          "A plugin whose fingerprint is not known has none");
+    check(!export_videos::owns({"inbox", "3-aaaa", true}, {"", "3-aaaa"}), "nor is a folder kept with no path anyone's");
+}
+#ifdef _WIN32
+// The file work of a video move (Extension/Rendering/export_videos.h, export_videos_files.cpp), on a folder of the tests'
+// own: the game's folder and the plugin's, both on this drive, the copy to another drive asked for by name.
+void videos_are_moved_on_a_folder_of_the_tests() {
+    namespace export_videos = dingosdk::export_videos;
+    namespace fs = std::filesystem;
+    const auto game = scratch / "videos" / "game", clips = scratch / "videos" / "clips";
+    fs::remove_all(scratch / "videos");
+    fs::create_directories(game);
+    const std::string name = "skate-2026-11-20_17-50-05.mp4";
+    const auto video = [&](const std::string& text) { write(game / name, text); return game / name; };
+    // Renamed, into a folder not there yet.
+    auto moved = export_videos::move_file(video("one"), clips);
+    check(moved.name == name && moved.to == name && moved.why.empty(), "On the same drive the video is renamed into the folder: " + moved.why);
+    check(!fs::exists(game / name) && fs::exists(clips / name), "and is there, not in the game's folder");
+    moved = export_videos::move_file(video("two"), clips);
+    check(moved.to == "skate-2026-11-20_17-50-05 (2).mp4" && moved.why.empty(), "A name taken gets the next free one: " + moved.to);
+    // Copied, as to another drive: no .part is left, the source is gone.
+    moved = export_videos::move_file(video("three"), clips, true);
+    check(moved.to == "skate-2026-11-20_17-50-05 (3).mp4" && moved.why.empty(), "A copy to another drive ends under its name: " + moved.to + " " + moved.why);
+    check(!fs::exists(game / name) && !fs::exists(clips / "skate-2026-11-20_17-50-05 (3).mp4.part"), "the source deleted, no .part left");
+    std::string text;
+    { std::ifstream in(clips / "skate-2026-11-20_17-50-05 (3).mp4", std::ios::binary); std::getline(in, text); }
+    check(text == "three", "and whole");
+    // A .part left by a copy that did not finish keeps its name taken, and the start-up cleanup removes it alone.
+    write(clips / "skate-2026-11-20_17-50-05 (4).mp4.part", "half");
+    write(clips / "holiday.mp4.part", "a player's own");
+    write(clips / "notes.txt", "a player's own");
+    check(export_videos::free_name(clips, name) == clips / "skate-2026-11-20_17-50-05 (5).mp4", "A name whose .part is there is taken");
+    const auto removed = export_videos::remove_left_parts_in(clips);
+    check(removed == std::vector<std::string>{"skate-2026-11-20_17-50-05 (4).mp4.part"}, "The cleanup removes the .part a move left");
+    check(fs::exists(clips / "holiday.mp4.part") && fs::exists(clips / "notes.txt") && fs::exists(clips / name), "and nothing else");
+    check(export_videos::remove_left_parts_in(scratch / "videos" / "nowhere").empty(), "A folder that is not there is nothing");
+    // The copy whose source cannot be deleted: another handle keeps it (as a player's video program would).
+    const auto locked = video("four");
+    {
+        std::ifstream reader(locked, std::ios::binary); // (a C stream shares reading and writing, not deleting)
+        check(reader.is_open(), "the test holds the source open");
+        moved = export_videos::move_file(locked, clips, true);
+    }
+    check(moved.to == "skate-2026-11-20_17-50-05 (4).mp4" && moved.why.find("could not be deleted") != std::string::npos,
+          "Copied, but the game's file stays: `to` and `why` both (the name the removed .part held is free again): " + moved.to + " " + moved.why);
+    check(fs::exists(locked) && fs::exists(clips / "skate-2026-11-20_17-50-05 (4).mp4"), "both files are there");
+    // A source that is not there.
+    moved = export_videos::move_file(game / "skate-2026-11-20_17-50-06.mp4", clips);
+    check(moved.to.empty() && moved.why == "Windows could not move it (error 2)", "A video that is not there is said so: " + moved.why);
+    // A program that opens a video just written and gives it back within moments (an antivirus, a search indexer): the
+    // rename is refused while it holds the file, and tried again for a second or so. One that keeps the file is said so.
+    {
+        std::ifstream reader(video("six"), std::ios::binary);
+        std::thread scanner([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            reader.close();
+        });
+        const auto began = std::chrono::steady_clock::now();
+        moved = export_videos::move_file(game / name, clips);
+        const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+        scanner.join();
+        check(moved.to == "skate-2026-11-20_17-50-05 (5).mp4" && moved.why.empty() && waited >= 300,
+              std::format("A video another program holds for a moment is moved once it is let go, after {} ms: {} {}", waited, moved.to, moved.why));
+        check(!fs::exists(game / name), "and is gone from the game's folder");
+    }
+    {
+        std::ifstream reader(video("seven"), std::ios::binary);
+        moved = export_videos::move_file(game / name, clips);
+        check(moved.to.empty() && moved.why == "Windows could not move it (error 32)", "One held for longer is said so: " + moved.why);
+    }
+    // A file waiting to be deleted refuses every open with "access denied" (error 5) rather than a sharing violation, as an
+    // antivirus can leave one for a moment: the move waits that out too. The deletion is taken back after 400 ms.
+    {
+        const HANDLE holder = CreateFileW(video("eight").c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        FILE_DISPOSITION_INFO deleted{TRUE};
+        check(holder != INVALID_HANDLE_VALUE && SetFileInformationByHandle(holder, FileDispositionInfo, &deleted, sizeof deleted),
+              "the test marks the source for deletion");
+        std::thread scanner([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            FILE_DISPOSITION_INFO kept{FALSE};
+            SetFileInformationByHandle(holder, FileDispositionInfo, &kept, sizeof kept);
+            CloseHandle(holder);
+        });
+        const auto began = std::chrono::steady_clock::now();
+        moved = export_videos::move_file(game / name, clips);
+        const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+        scanner.join();
+        check(moved.to == "skate-2026-11-20_17-50-05 (6).mp4" && moved.why.empty() && waited >= 300,
+              std::format("A video waiting to be deleted for a moment is moved once that is taken back, after {} ms: {} {}", waited, moved.to, moved.why));
+    }
+    // The same on the way to another drive, where it is the copy, the .part, that a program opens as soon as it is written:
+    // held from the moment the copy lets it go until 400 ms on, through its flush and its rename. The copy holds the .part
+    // to itself until it is whole, so the holder tries to open it all along, and gets it while the copy (32 MB) is written
+    // through to the disk, before the rename; should a busy machine let the rename in first, the round is played again.
+    {
+        bool caught = false;
+        for (int round = 0; round < 3 && !caught; ++round) {
+            const auto source = video(std::string(std::size_t{32} << 20, 'v'));
+            const auto target = export_videos::free_name(clips, name);
+            auto part = target;
+            part += L".part";
+            std::atomic<bool> done{};
+            std::thread holder([&] {
+                while (!done) {
+                    const HANDLE file = CreateFileW(part.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                                    FILE_ATTRIBUTE_NORMAL, nullptr); // (as a scanner opens it: it shares no deleting)
+                    if (file == INVALID_HANDLE_VALUE) continue;
+                    caught = true;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+                    CloseHandle(file);
+                    return;
+                }
+            });
+            const auto began = std::chrono::steady_clock::now();
+            moved = export_videos::move_file(source, clips, true);
+            const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+            done = true;
+            holder.join();
+            if (!caught) continue;
+            std::error_code error;
+            check(moved.to == target.filename().string() && moved.why.empty() && waited >= 300,
+                  std::format("A copy another program holds for a moment is renamed once it is let go, after {} ms: {} {}", waited, moved.to, moved.why));
+            check(!fs::exists(source) && !fs::exists(part) && fs::file_size(target, error) == std::uintmax_t{32} << 20,
+                  "whole under its name, no .part left, the source deleted");
+        }
+        check(caught, "The test's holder had the .part before its rename, in one of 3 rounds");
+    }
+    // Whether the game has let a video go: one it writes is not, one others read is.
+    const auto writing = video("five");
+    {
+        std::ofstream writer(writing, std::ios::binary | std::ios::app);
+        check(!export_videos::let_go(writing), "A video open for writing is the game's still");
+    }
+    check(export_videos::let_go(writing), "and let go once closed");
+    {
+        std::ifstream reader(writing, std::ios::binary);
+        check(export_videos::let_go(writing), "A video open for reading is let go: the check shares reading");
+    }
+    check(!export_videos::let_go(game / "skate-2026-11-20_17-50-06.mp4"), "One that is not there is not");
+}
+#endif
+
 // What the Filmer's port needs besides: something carried (seen by the others only), a pose only you
 // see, a step in the camera height cycle and its event, the nametags held off, the board hidden from
 // everyone, and a camcorder in the hand wear slot.
@@ -11049,6 +11361,15 @@ int main() {
         run(plugins_prepare_only_their_own_package_models);
         run(plugins_seek_only_their_own_animations);
         run(plugins_carry_and_take_a_step_in_the_camera_cycle);
+        run(plugins_move_exported_videos);
+        run(a_plugins_windows_are_paced);
+        run(a_left_video_part_is_told_from_a_players_files);
+        run(a_video_folder_is_told_by_its_name);
+        run(a_video_folder_is_kept_for_the_plugin_it_was_picked_for);
+        run(a_video_is_named_by_its_file);
+#ifdef _WIN32
+        run(videos_are_moved_on_a_folder_of_the_tests);
+#endif
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);
