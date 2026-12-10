@@ -53,6 +53,7 @@
 #include "Extension/Skater/ai_skaters.h"
 #include "Extension/World/world_entities.h"
 #include "Extension/World/owned_bodies.h"
+#include "Extension/World/plugin_lights.h"
 #include "Extension/Skater/client_source_spawn.h"
 #include "Extension/Skater/skater_slot_override.h"
 #include "Extension/Throwdowns/native_throwdowns.h"
@@ -1847,6 +1848,8 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
             // Plugins' clips on the skater's body (reskate.animation).
             if (state == 13 || state == 21) dingosdk::plugins::tick_plugin_animation(r.base, client);
             dingosdk::plugins::tick_plugin_sounds(r.base, client, state == 13 || state == 21);
+            // Plugins' lights (reskate.world.light): any the ledger holds of a renderer or a level that is gone, forgotten.
+            dingosdk::plugin_lights::tick(r.base);
         }
         if (state == 13 || state == 21) {
             DINGO_PROFILE_ZONE("tick/camera view");

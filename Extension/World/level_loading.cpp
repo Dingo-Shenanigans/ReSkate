@@ -42,6 +42,7 @@ struct Observer {
     BeforeLevelTransition before_transition{};
     std::atomic<bool> active{};
     std::atomic<std::uint64_t> next_poll{}, dropped{};
+    std::atomic<std::uint64_t> level_changes{}; // level_changes(): the transitions that leave a world (leaves_world)
     bool drops_reported{};
     std::mutex mutex;
     Progress progress;
@@ -248,6 +249,8 @@ void transition(std::uintptr_t client, std::uint32_t next, std::uint32_t previou
     // Lifecycle cleanup must not depend on the logging observer obtaining its
     // try-lock. State 24's native handler can unload assets in this same call.
     if (o.before_transition) o.before_transition(o.base, next);
+    // The level count moves on after that cleanup, which takes away what is still the level's (plugin_lights.h).
+    if (leaves_world(next)) o.level_changes.fetch_add(1, std::memory_order_release);
     const auto native_started = GetTickCount64();
     SetLastError(incoming_error);
     o.original(client, next, previous);
@@ -411,6 +414,8 @@ std::string last_level_destination() noexcept {
         return {};
     }
 }
+std::uint64_t level_changes() noexcept { return observer().level_changes.load(std::memory_order_acquire); }
+bool level_transitions_followed() noexcept { return observer().active.load(std::memory_order_acquire); }
 bool level_content_active() noexcept {
     try {
         auto& o = observer();

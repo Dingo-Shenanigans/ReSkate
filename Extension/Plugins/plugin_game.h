@@ -11,6 +11,7 @@
 #include "plugin_zip_file.h"
 #include "plugin_ui.h"
 #include "Extension/World/traffic_vehicles.h"
+#include "Extension/World/plugin_lights.h"
 #include "Engine/Core/Json/json.h"
 #include "Engine/Game/World/body_query.h"
 #include "Engine/Game/World/body_follow.h"
@@ -931,6 +932,10 @@ public:
     virtual void release_camera(std::string_view /*plugin*/) {}
     // "" while the plugin's view is the one shown, otherwise why not.
     virtual std::string camera_status(std::string_view /*plugin*/) { return unavailable; }
+    // ---- lights (reskate.world.light; Extension/World/plugin_lights.h) ---------------------------------------------------
+    // A spot light of the plugin's own, as plugin_lights keeps it (the one struct, handed on whole). None takes it away.
+    using WorldLight = plugin_lights::Light;
+    virtual std::string world_light(std::string_view /*plugin*/, std::string_view /*name*/, std::optional<WorldLight>) { return unavailable; }
     // The plugin's camera as a step of the game's camera height button cycle (Engine/Game/Skater/
     // first_person_cycle.h): out of it, in it and off (ready to start), or in it and on. Held 300 ms,
     // so said every tick; one plugin at a time. The steps the button asks for come back from

@@ -25,6 +25,11 @@
 #include "Extension/UI/Overlay/glyph_pages.h"
 #include "Extension/Customization/board_material.h"
 #include "Extension/Localization/text_overrides.h"
+#include "Extension/World/level_loading.h"
+#include "Extension/World/plugin_lights_ledger.h"
+#include "Extension/World/world_entities_contract.h"
+#include "Engine/Game/Build/addresses.h"
+#include "Engine/Game/Build/20260929/light_tables.h"
 #include "miniz.h" // the tests pack the zips they hand the unpacker
 #include <algorithm>
 #include <chrono>
@@ -1660,6 +1665,19 @@ struct FakeGame final : Game {
         return {};
     }
     void release_camera(std::string_view plugin) override { calls.push_back("camera release " + std::string(plugin)); }
+    std::vector<std::array<float, 16>> light_transforms; // every light made or moved, as it came
+    std::string world_light(std::string_view plugin, std::string_view name, std::optional<WorldLight> light) override {
+        if (!light) {
+            calls.push_back(std::format("light {} {} none", plugin, name));
+            return {};
+        }
+        light_transforms.push_back(light->transform);
+        calls.push_back(std::format("light {} {} at {:.1f} {:.1f} {:.1f} back {:.2f} {:.2f} {:.2f} lumens {:.0f} range {:.1f} beam {:.0f} core {:.0f} colour {:.2f} {:.2f} {:.2f}{}",
+                                    plugin, name, light->transform[12], light->transform[13], light->transform[14], light->transform[8], light->transform[9],
+                                    light->transform[10], light->lumens, light->range, light->beam, light->core, light->colour[0], light->colour[1],
+                                    light->colour[2], light->shadows ? " shadows" : ""));
+        return {};
+    }
     std::string freeze(std::string_view plugin, bool on) override {
         calls.push_back(std::format("freeze {} {}", plugin, on ? "on" : "off"));
         return {};
@@ -7952,6 +7970,352 @@ void plugins_reach_cruise_and_read_the_mouse() {
           "skater.animation, skater.read, skater.control, input and overlay are needed\n" + environment.all());
 }
 
+// reskate.world.light: a spot light of the plugin's own, shining from its position along its direction (the transform's
+// back is the other way), its brightness, reach, beam and colour as given or as they come; numbers out of range refused;
+// nil takes it away; refused without "world.lights".
+void plugins_make_lights() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    host.apply({package("lamp", {{manifest_file, manifest(R"("world.lights")")}, {"plugin/main.lua", R"(
+        assert(reskate.world.light("camera", {position = vector.create(1, 2, 3), direction = vector.create(0, 0, 2), lumens = 24000, range = 15,
+            beam = 60, core = 20, colour = vector.create(1, 0.9, 0.75), shadows = false}))
+        assert(reskate.world.light("lamp", {position = vector.create(0, 5, 0), direction = vector.create(0, -1, 0)}))
+        assert(reskate.world.light("camera", nil))
+        -- Along z, with an up along it too or of no length: a light all the same (any roll).
+        assert(reskate.world.light("along z", {position = vector.create(0, 1, 0), direction = vector.create(0, 0, 1), up = vector.create(0, 0, 1)}))
+        assert(reskate.world.light("against z", {position = vector.create(0, 1, 0), direction = vector.create(0, 0, -3), up = vector.create(0, 0, 0)}))
+        assert(not pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0)}), "a direction")
+        assert(not pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0), direction = vector.create(0, 0, 0)}), "of some length")
+        assert(not pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0), beam = 200}), "beam 1 to 179")
+        assert(not pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0), beam = 30, core = 40}), "core within the beam")
+        assert(not pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0), colour = vector.create(-1, 0, 0)}), "colour 0 to 10")
+        assert(not pcall(reskate.world.light, "", nil), "a name")
+        -- A name is 1 to 48 bytes.
+        assert(reskate.world.light(string.rep("n", 48), {position = vector.create(0, 1, 0), direction = vector.create(1, 0, 0)}))
+        assert(not pcall(reskate.world.light, string.rep("n", 49), {position = vector.create(0, 1, 0), direction = vector.create(1, 0, 0)}), "a name of 48 bytes at most")
+        assert(not pcall(reskate.world.light, "two\nlines", {position = vector.create(0, 1, 0), direction = vector.create(1, 0, 0)}), "a name of no control characters")
+        assert(not pcall(reskate.world.light, "bell\a", nil), "nor to take one away")
+        -- A beam under 35 degrees and no core: the core is the whole beam (no wider than it).
+        assert(reskate.world.light("narrow", {position = vector.create(0, 1, 0), direction = vector.create(1, 0, 0), beam = 20}))
+        -- Errors that say what is wrong.
+        local _, color = pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0), color = vector.create(1, 0, 0)})
+        local _, unknown = pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0), lumen = 5})
+        local _, up = pcall(reskate.world.light, "x", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0), up = vector.create(0, 1e6, 0)})
+        local _, number = pcall(reskate.world.light, "x", {position = 5, direction = vector.create(1, 0, 0)})
+        reskate.log("why: " .. tostring(color) .. " | " .. tostring(unknown) .. " | " .. tostring(up) .. " | " .. tostring(number))
+        -- Shadows when asked for.
+        assert(reskate.world.light("shadowed", {position = vector.create(0, 1, 0), direction = vector.create(1, 0, 0), shadows = true}))
+        reskate.log("lit")
+    )"}}), package("nosy", {{manifest_file, manifest(R"("world.sets")")}, {"plugin/main.lua", R"(
+        reskate.log("light " .. tostring(pcall(reskate.world.light, "a", {position = vector.create(0, 0, 0), direction = vector.create(1, 0, 0)})))
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[lamp] lit"), "world.light's calls work\n" + environment.all());
+    check(game.called("light lamp camera at 1.0 2.0 3.0 back 0.00 0.00 -1.00 lumens 24000 range 15.0 beam 60 core 20 colour 1.00 0.90 0.75") &&
+              !game.called("colour 1.00 0.90 0.75 shadows"),
+          "A light as given: shining along its direction, its numbers, no shadows\n" + environment.all());
+    check(game.called("light lamp lamp at 0.0 5.0 0.0 back 0.00 1.00 0.00 lumens 12000 range 10.0 beam 70 core 35 colour 1.00 1.00 1.00") &&
+              !game.called("light lamp lamp at 0.0 5.0 0.0 back 0.00 1.00 0.00 lumens 12000 range 10.0 beam 70 core 35 colour 1.00 1.00 1.00 shadows"),
+          "and as it comes: straight down, white, no shadows\n" + environment.all());
+    check(game.called("light lamp shadowed at 0.0 1.0 0.0 back -1.00 0.00 0.00 lumens 12000 range 10.0 beam 70 core 35 colour 1.00 1.00 1.00 shadows"),
+          "shadows when asked for\n" + environment.all());
+    check(game.called("light lamp camera none"), "nil takes it away");
+    check(game.called("light lamp along z at 0.0 1.0 0.0 back 0.00 0.00 -1.00") && game.called("light lamp against z at 0.0 1.0 0.0 back 0.00 0.00 1.00"),
+          "A light along z, its up along it or of no length, shines along its direction\n" + environment.all());
+    check(game.called("light lamp " + std::string(48, 'n') + " at") && !game.called(std::string(49, 'n')), "A name is 1 to 48 bytes\n" + environment.all());
+    check(game.called("light lamp narrow at 0.0 1.0 0.0 back -1.00 0.00 0.00 lumens 12000 range 10.0 beam 20 core 20 colour"),
+          "A beam under 35 degrees with no core given is all core\n" + environment.all());
+    check(environment.logged("a light's colour is \"colour\"") && environment.logged("a light has no \"lumen\" (its fields: position, direction, up,") &&
+              environment.logged("a light's up is a direction: finite numbers within 100,000") && environment.logged("a light's position is a vector"),
+          "world.light's errors say what is wrong\n" + environment.all());
+    check(game.light_transforms.size() == 7, "Seven lights reached the game");
+    for (const auto& t : game.light_transforms) {
+        // Rows right, up and back: finite, each of length 1 and square to the others.
+        bool square = std::all_of(t.begin(), t.end(), [](float v) { return std::isfinite(v); });
+        for (std::size_t a = 0; a < 3; ++a)
+            for (std::size_t b = 0; b < 3; ++b) {
+                const float dot = t[a * 4] * t[b * 4] + t[a * 4 + 1] * t[b * 4 + 1] + t[a * 4 + 2] * t[b * 4 + 2];
+                square = square && std::abs(dot - (a == b ? 1.0f : 0.0f)) < 1e-4f;
+            }
+        check(square, std::format("A light's transform is finite and its rows square ({} {} {} / {} {} {} / {} {} {})", t[0], t[1], t[2], t[4], t[5], t[6],
+                                  t[8], t[9], t[10]));
+    }
+    check(environment.logged("[nosy] light false") && !game.called("light nosy"), "world.light needs world.lights");
+}
+
+// ---- reskate.world.light's ledger (Extension/World/plugin_lights_ledger.h), without the game -------------------------
+namespace plugin_lights = dingosdk::plugin_lights;
+// The game's light renderer, faked: it writes down every call with the renderer it was made on, and makes PBR spot lights
+// (kind 3 in an ID's top three bits), one ID after another.
+struct FakeLights final : plugin_lights::Renderer {
+    std::vector<std::string> calls, warnings;
+    std::uint32_t next = 0x60000001;
+    bool fail_change{}, fail_move{}; // (a fault, as the game's calls catch one)
+    std::uint32_t make(std::uintptr_t renderer, const plugin_lights::Light&) override {
+        calls.push_back(std::format("make {:#x} {:#x}", renderer, next));
+        return next++;
+    }
+    bool change(std::uintptr_t renderer, std::uint32_t id, const plugin_lights::Light&, plugin_lights::Marks marks) override {
+        calls.push_back(std::format("change {:#x} {:#x} a {:#x} b {:#x}", renderer, id, marks.a, marks.b));
+        return !fail_change;
+    }
+    bool move(std::uintptr_t renderer, std::uint32_t id, const std::array<float, 16>& transform) override {
+        calls.push_back(std::format("move {:#x} {:#x} to {} {} {}", renderer, id, transform[12], transform[13], transform[14]));
+        return !fail_move;
+    }
+    bool destroy(std::uintptr_t renderer, std::uint32_t id) override {
+        calls.push_back(std::format("destroy {:#x} {:#x}", renderer, id));
+        return true;
+    }
+    void warn(const std::string& line) override { warnings.push_back(line); }
+    bool called(std::string_view call) const { return std::find(calls.begin(), calls.end(), call) != calls.end(); }
+    std::size_t count(std::string_view word) const {
+        return static_cast<std::size_t>(std::count_if(calls.begin(), calls.end(), [&](const std::string& c) { return c.starts_with(word); }));
+    }
+    std::string all() const {
+        std::string text;
+        for (const auto& c : calls) text += c + "\n";
+        return text;
+    }
+};
+// A light at `x` on the world's x axis.
+plugin_lights::Light lamp_at(float x) {
+    plugin_lights::Light light;
+    light.transform = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, 0, 0, 1};
+    return light;
+}
+
+// At most 8 lights a plugin and 32 in all. A name already made is changed or moved, never made again; nil and a plugin's
+// stop take lights away, and make room.
+void lights_are_at_most_8_a_plugin_and_32_in_all() {
+    FakeLights game;
+    plugin_lights::Ledger ledger;
+    (void)ledger.before_transition(game, {}, 13); // in a level
+    const plugin_lights::Now now{0x1000, 1};
+    for (int plugin = 0; plugin < 4; ++plugin)
+        for (int light = 0; light < 8; ++light)
+            check(ledger.set(game, now, std::format("p{}", plugin), std::format("l{}", light), lamp_at(static_cast<float>(light))).empty(),
+                  std::format("p{}'s light {} is made", plugin, light));
+    check(ledger.size() == 32 && game.count("make") == 32, "32 lights are made\n" + game.all());
+    check(ledger.set(game, now, "p0", "l8", lamp_at(8)) == "a plugin has at most 8 lights", "a plugin's ninth light is refused");
+    check(ledger.set(game, now, "p4", "l0", lamp_at(0)) == "plugins have at most 32 lights together", "a 33rd light is refused");
+    check(ledger.set(game, now, "p0", "l0", lamp_at(5)).empty() && game.count("make") == 32 && game.called("move 0x1000 0x60000001 to 5 0 0"),
+          "a light made is moved, not made again\n" + game.all());
+    check(ledger.set(game, now, "p0", "l1", std::nullopt).empty() && game.called("destroy 0x1000 0x60000002") && ledger.size() == 31,
+          "nil takes a light away\n" + game.all());
+    check(ledger.set(game, now, "p4", "l0", lamp_at(0)).empty() && ledger.size() == 32, "and makes room for another");
+    check(ledger.clear(game, now, "p2") == 8 && ledger.size() == 24 && game.count("destroy") == 9, "a plugin's stop takes its 8 lights away\n" + game.all());
+}
+
+// A light is the level's and the renderer's it was made in. Once the client has left that level (the level count is
+// another) or the renderer is another, it is forgotten, never destroyed, changed or moved by its old ID, and its name makes
+// a new light.
+void lights_are_forgotten_with_their_level() {
+    FakeLights game;
+    plugin_lights::Ledger ledger;
+    (void)ledger.before_transition(game, {}, 13);
+    check(ledger.set(game, {0x1000, 1}, "lamp", "a", lamp_at(0)).empty() && ledger.set(game, {0x1000, 1}, "lamp", "b", lamp_at(1)).empty(), "two lights made");
+    check(ledger.forget({0x1000, 1}) == 0 && ledger.size() == 2, "none is forgotten in the same level");
+    check(ledger.forget({0x1000, 2}) == 2 && ledger.size() == 0, "both are forgotten in the next level, the renderer the same");
+    check(ledger.set(game, {0x1000, 2}, "lamp", "a", lamp_at(0)).empty() && game.called("make 0x1000 0x60000003"),
+          "a name of the old level makes a new light\n" + game.all());
+    // One still in the ledger when its level has gone (before the tick forgets it): made anew.
+    check(ledger.set(game, {0x1000, 3}, "lamp", "a", lamp_at(2)).empty() && game.called("make 0x1000 0x60000004") && ledger.size() == 1,
+          "a light of a level gone is made anew\n" + game.all());
+    check(ledger.forget({0x2000, 3}) == 1 && ledger.size() == 0, "a renderer of another address: the light is forgotten");
+    check(game.count("destroy") == 0 && game.count("change") == 0 && game.count("move") == 0,
+          "nothing was destroyed, changed or moved by an old ID\n" + game.all());
+    check(ledger.set(game, {0, 3}, "lamp", "a", lamp_at(0)) == "the game has no light renderer now (no level)", "no renderer, no light");
+}
+
+// Lights are made only while a level is active (Level active or Sublevel active), as the world's objects are
+// (world_entities_contract.h WorldObjectLifetime): not before the first level, not while one is left or loaded, and never
+// once the game starts shutting down. Taking one away is never refused.
+void lights_are_made_only_while_a_level_is_active() {
+    FakeLights game;
+    plugin_lights::Ledger ledger;
+    const plugin_lights::Now now{0x1000, 1};
+    const std::string refused = "lights are made only while a level is active";
+    check(ledger.set(game, now, "lamp", "a", lamp_at(0)) == refused, "no light before the first level");
+    (void)ledger.before_transition(game, now, 8); // Starting level load
+    check(ledger.set(game, now, "lamp", "a", lamp_at(0)) == refused, "nor while one loads");
+    (void)ledger.before_transition(game, {}, 13);
+    check(ledger.set(game, now, "lamp", "a", lamp_at(0)).empty(), "a light in a level");
+    (void)ledger.before_transition(game, now, 22); // Leaving sublevel
+    check(ledger.set(game, now, "lamp", "b", lamp_at(1)) == refused, "none while the world is left");
+    check(ledger.set(game, now, "lamp", "a", lamp_at(5)) == refused && game.count("move") == 0, "nor is one moved then\n" + game.all());
+    (void)ledger.before_transition(game, now, 23); // Connecting to sublevel
+    check(ledger.set(game, now, "lamp", "b", lamp_at(1)) == refused, "nor while the next connects");
+    (void)ledger.before_transition(game, now, 21);
+    check(ledger.set(game, now, "lamp", "b", lamp_at(1)).empty(), "a light in a sublevel");
+    (void)ledger.before_transition(game, now, 3); // Unloading
+    check(ledger.set(game, now, "lamp", "b", std::nullopt).empty() && game.called("destroy 0x1000 0x60000002"), "a light is taken away whenever asked\n" + game.all());
+    (void)ledger.before_transition(game, now, 24); // Shutting down
+    (void)ledger.before_transition(game, {}, 13);
+    check(ledger.set(game, now, "lamp", "c", lamp_at(2)) == refused, "and none once the game shuts down");
+    check(game.count("make") == 2, "two lights made, in a level and in a sublevel\n" + game.all());
+}
+
+// When the world ends (Leaving level, Leaving sublevel, Unloading, Shutting down) every light is destroyed there and then,
+// before the game's own handler runs, in the renderer it was made in: the renderer outlives the level, and nothing else
+// would take them away. Loading a level or waiting for one ends nothing; a new level's lights are made anew.
+void lights_are_destroyed_when_their_world_ends() {
+    for (const unsigned end : {14u, 22u, 3u, 24u}) {
+        FakeLights game;
+        plugin_lights::Ledger ledger;
+        const plugin_lights::Now now{0x1000, 1};
+        (void)ledger.before_transition(game, now, 13);
+        check(ledger.set(game, now, "lamp", "a", lamp_at(0)).empty() && ledger.set(game, now, "other", "b", lamp_at(1)).empty(), "two lights are made");
+        for (const unsigned next : {13u, 21u, 8u, 9u, 12u, 15u, 23u})
+            check(ledger.before_transition(game, now, next) == 0 && ledger.size() == 2, std::format("a transition into {} ends no world", next));
+        check(ledger.before_transition(game, now, end) == 2 && ledger.size() == 0, std::format("both lights go at a transition into {}", end));
+        check(game.called("destroy 0x1000 0x60000001") && game.called("destroy 0x1000 0x60000002") && game.count("destroy") == 2,
+              std::format("both are destroyed at {}, in the renderer they were made in\n", end) + game.all());
+        if (end == 24) continue; // (no level after that)
+        (void)ledger.before_transition(game, {0x1000, 2}, 13);
+        check(ledger.set(game, {0x1000, 2}, "lamp", "a", lamp_at(0)).empty() && game.called("make 0x1000 0x60000003"), "the next level's light is made anew\n" + game.all());
+    }
+}
+
+// A light is destroyed only in the renderer and the level it was made in. One the ledger still holds after its level has
+// gone (the level count moved on, its world's end not seen) is only forgotten by nil and by its plugin's stop: its ID may
+// be another light's by then, in that frame (a transition runs in the game's tick before the plugins' Lua) or later.
+void a_light_is_never_destroyed_by_an_old_id() {
+    FakeLights game;
+    plugin_lights::Ledger ledger;
+    (void)ledger.before_transition(game, {}, 13);
+    for (const char* name : {"a", "b", "c"}) check(ledger.set(game, {0x1000, 1}, "lamp", name, lamp_at(0)).empty(), "three lights are made");
+    check(ledger.set(game, {0x1000, 2}, "lamp", "a", std::nullopt).empty() && ledger.size() == 2, "nil after the level count moved on forgets the light");
+    check(ledger.clear(game, {0x1000, 2}, "lamp") == 2 && ledger.size() == 0, "and so does the plugin's stop");
+    check(game.count("destroy") == 0, "none of them is destroyed by its old ID\n" + game.all());
+    check(ledger.set(game, {0x1000, 2}, "lamp", "d", lamp_at(0)).empty() && ledger.set(game, {0x2000, 2}, "lamp", "d", std::nullopt).empty() &&
+              game.count("destroy") == 0,
+          "nor by its ID in another renderer\n" + game.all());
+    check(ledger.set(game, {0x1000, 2}, "lamp", "e", lamp_at(0)).empty() && ledger.set(game, {0x1000, 2}, "lamp", "e", std::nullopt).empty() &&
+              game.called("destroy 0x1000 0x60000005"),
+          "a light of the level and renderer of now is destroyed\n" + game.all());
+}
+
+// A change or a move the renderer fails is said (false and why) and counted with the failures to make a light; after 8 the
+// renderer is asked for nothing more, so one that faults every frame is not called every frame. Taking a light away is
+// still asked.
+void a_failed_light_change_or_move_is_said_and_counted() {
+    FakeLights game;
+    plugin_lights::Ledger ledger;
+    const plugin_lights::Now now{0x1000, 1};
+    (void)ledger.before_transition(game, now, 13);
+    auto light = lamp_at(0);
+    check(ledger.set(game, now, "lamp", "a", light).empty(), "a light is made");
+    game.fail_change = game.fail_move = true;
+    light.colour = {1, 0, 0};
+    check(ledger.set(game, now, "lamp", "a", light) == "the game's renderer would not change it", "a failed change is said");
+    light.colour = {1, 1, 1};
+    light.transform[12] = 1;
+    check(ledger.set(game, now, "lamp", "a", light) == "the game's renderer would not move it", "a failed move is said");
+    for (int i = 2; i < 8; ++i) {
+        light.transform[12] = static_cast<float>(i);
+        check(ledger.set(game, now, "lamp", "a", light) == "the game's renderer would not move it", std::format("failure {} is said", i + 1));
+    }
+    const auto calls = game.calls.size();
+    const std::string stopped = "the game's renderer failed 8 times: no light is made, changed or moved any more";
+    light.transform[12] = 9;
+    check(ledger.set(game, now, "lamp", "a", light) == stopped && game.calls.size() == calls, "after 8 failures the renderer is not asked to move\n" + game.all());
+    light.colour = {0, 1, 0};
+    check(ledger.set(game, now, "lamp", "a", light) == stopped && ledger.set(game, now, "lamp", "b", lamp_at(1)) == stopped && game.calls.size() == calls,
+          "nor to change a light, or make one\n" + game.all());
+    check(ledger.set(game, now, "lamp", "a", std::nullopt).empty() && game.called("destroy 0x1000 0x60000001"), "a light is still taken away\n" + game.all());
+}
+
+// A light the renderer makes of another kind (an ID whose top three bits are not a PBR spot light's) is destroyed again
+// before the failure is said, not left behind; no ID at all destroys nothing.
+void a_light_of_another_kind_is_destroyed_again() {
+    FakeLights game;
+    plugin_lights::Ledger ledger;
+    const plugin_lights::Now now{0x1000, 1};
+    (void)ledger.before_transition(game, now, 13);
+    game.next = 0x40000007; // kind 2
+    check(ledger.set(game, now, "lamp", "a", lamp_at(0)) == "the game's renderer would not make it" && ledger.size() == 0, "a light of another kind is a failure");
+    check(game.called("destroy 0x1000 0x40000007") && game.count("destroy") == 1, "and is destroyed again\n" + game.all());
+    check(game.warnings.size() == 1 && game.warnings[0].find("(0x40000007)") != std::string::npos, "and said in the log");
+    game.next = 0; // none made
+    check(ledger.set(game, now, "lamp", "a", lamp_at(0)) == "the game's renderer would not make it" && game.count("destroy") == 1,
+          "no light made, none destroyed\n" + game.all());
+}
+
+// A light casts shadows only when its plugin asks, and at most 4 lights cast them at once, all plugins together: each is a
+// shadow map drawn every frame, from the game's Low quality up. A light without may be given them once one gives its up.
+void at_most_4_lights_cast_shadows() {
+    namespace lt = dingosdk::addr::light_tables;
+    FakeLights game;
+    plugin_lights::Ledger ledger;
+    const plugin_lights::Now now{0x1000, 1};
+    (void)ledger.before_transition(game, now, 13);
+    check(!plugin_lights::Light{}.shadows, "a light casts no shadows unless it asks to");
+    auto lamp = lamp_at(0);
+    lamp.shadows = true;
+    for (int i = 0; i < 4; ++i)
+        check(ledger.set(game, now, std::format("p{}", i % 2), std::format("s{}", i), lamp).empty(), std::format("light {} with shadows is made", i + 1));
+    const std::string refused = "at most 4 lights cast shadows at once";
+    check(ledger.set(game, now, "p2", "s4", lamp) == refused && ledger.size() == 4, "a fifth with shadows is refused, whosever it is");
+    auto plain = lamp_at(1);
+    check(ledger.set(game, now, "p2", "plain", plain).empty(), "one without shadows is made");
+    plain.shadows = true;
+    check(ledger.set(game, now, "p2", "plain", plain) == refused && game.count("change") == 0, "and is not given shadows while 4 lights cast them\n" + game.all());
+    lamp.shadows = false;
+    check(ledger.set(game, now, "p0", "s0", lamp).empty(), "one light gives its shadows up");
+    check(ledger.set(game, now, "p2", "plain", plain).empty() &&
+              game.called(std::format("change 0x1000 0x60000005 a {:#x} b {:#x}", lt::mark_cast_shadows, lt::mark_b_shadows_on | lt::mark_b_shadow_near)),
+          "and another may cast them\n" + game.all());
+}
+
+// The level count (level_loading.h level_changes()) moves on exactly where a world ends for the world's objects
+// (world_entities_contract.h WorldObjectLifetime): Leaving sublevel (22) too, the way from one custom map to another.
+void the_level_count_ends_a_world_where_its_objects_do() {
+    for (unsigned next = 0; next <= 26; ++next) {
+        dingosdk::world_entities::detail::WorldObjectLifetime lifetime;
+        (void)lifetime.before_transition(13); // in a level
+        check(dingosdk::leaves_world(next) == lifetime.before_transition(next),
+              std::format("a transition into {} ends a world for the level count {} for the world's objects", next, dingosdk::leaves_world(next) ? "but not" : "only"));
+    }
+    check(dingosdk::leaves_world(22) && !dingosdk::leaves_world(8) && !dingosdk::leaves_world(13) && !dingosdk::leaves_world(21),
+          "leaving a sublevel ends a world; loading one, or being in one, does not");
+}
+
+// A change marks the fields that changed and no other (Engine/Game/Build/20260929/light_tables.h), as the PbrSpotLight
+// entity does; a light moved is moved, and nothing else is asked of the renderer for it (a light that follows the camera
+// is set every frame).
+void a_light_change_marks_only_what_changed() {
+    namespace lt = dingosdk::addr::light_tables;
+    FakeLights game;
+    plugin_lights::Ledger ledger;
+    (void)ledger.before_transition(game, {}, 13);
+    const plugin_lights::Now now{0x1000, 1};
+    auto light = lamp_at(0);
+    check(ledger.set(game, now, "lamp", "a", light).empty(), "a light is made");
+    const auto change = [&](const std::string& what, auto edit, std::uint32_t a, std::uint32_t b) {
+        edit(light);
+        game.calls.clear();
+        check(ledger.set(game, now, "lamp", "a", light).empty(), what + " is changed");
+        check(game.called(std::format("change 0x1000 0x60000001 a {:#x} b {:#x}", a, b)), what + " is marked, and nothing else\n" + game.all());
+    };
+    change("its colour", [](auto& l) { l.colour = {1, 0.5f, 0.25f}; }, lt::mark_colour, 0);
+    change("its brightness", [](auto& l) { l.lumens = 30000; }, lt::mark_intensity | lt::mark_unit, 0);
+    change("its reach", [](auto& l) { l.range = 20; }, lt::mark_radius, 0);
+    change("its beam", [](auto& l) { l.beam = 50; }, lt::mark_outer | lt::mark_inner, 0);
+    change("its core", [](auto& l) { l.core = 10; }, lt::mark_outer | lt::mark_inner, 0);
+    change("its shadows", [](auto& l) { l.shadows = !l.shadows; }, lt::mark_cast_shadows, lt::mark_b_shadows_on | lt::mark_b_shadow_near);
+    change("its colour and reach", [](auto& l) { l.colour = {1, 1, 1}, l.range = 5; }, lt::mark_colour | lt::mark_radius, 0);
+    light.transform[13] = 4;
+    game.calls.clear();
+    check(ledger.set(game, now, "lamp", "a", light).empty() && game.called("move 0x1000 0x60000001 to 0 4 0") && game.calls.size() == 1,
+          "a light moved is moved, and nothing else\n" + game.all());
+    game.calls.clear();
+    light.lumens += 0.001f; // (within what is taken for the same)
+    check(ledger.set(game, now, "lamp", "a", light).empty() && game.calls.empty(), "a light as it was asks nothing of the renderer\n" + game.all());
+    check(!plugin_lights::marks(light, light), "a light as it was marks nothing");
+}
+
 // What the Filmer's port needs besides: something carried (seen by the others only), a pose only you
 // see, a step in the camera height cycle and its event, the nametags held off, the board hidden from
 // everyone, and a camcorder in the hand wear slot.
@@ -11049,6 +11413,17 @@ int main() {
         run(plugins_prepare_only_their_own_package_models);
         run(plugins_seek_only_their_own_animations);
         run(plugins_carry_and_take_a_step_in_the_camera_cycle);
+        run(plugins_make_lights);
+        run(lights_are_at_most_8_a_plugin_and_32_in_all);
+        run(lights_are_forgotten_with_their_level);
+        run(a_light_change_marks_only_what_changed);
+        run(the_level_count_ends_a_world_where_its_objects_do);
+        run(lights_are_made_only_while_a_level_is_active);
+        run(lights_are_destroyed_when_their_world_ends);
+        run(a_light_is_never_destroyed_by_an_old_id);
+        run(a_failed_light_change_or_move_is_said_and_counted);
+        run(a_light_of_another_kind_is_destroyed_again);
+        run(at_most_4_lights_cast_shadows);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);

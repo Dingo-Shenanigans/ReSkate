@@ -73,6 +73,7 @@
 #include "Extension/World/world_entities.h"
 #include "Extension/World/owned_bodies.h"
 #include "Extension/World/traffic_vehicles.h"
+#include "Extension/World/plugin_lights.h"
 #include "Extension/Skater/bone_cam.h"
 #include "Extension/Skater/pad_flight.h"
 #include "Extension/Skater/trick_feed.h"
@@ -2555,6 +2556,9 @@ public:
         camera_releasing_ = true;
         camera_status_.clear();
     }
+    std::string world_light(std::string_view plugin, std::string_view name, std::optional<WorldLight> light) override {
+        return plugin_lights::set(base_, plugin, name, light);
+    }
     std::string camera_status(std::string_view plugin) override {
         if (follower_ == plugin) return multiplayer::party_spectating() ? std::string{} : "Spectate is starting";
         if (camera_holder_ != plugin) return "it does not hold the camera";
@@ -2736,6 +2740,7 @@ public:
         }
         screen_shader::clear(plugin);
         world_shader::clear(plugin);
+        plugin_lights::clear(base_, plugin);
         if (viewmodeler_ == plugin) {
             stop_rumble();
             input_scene_until_ = 0;

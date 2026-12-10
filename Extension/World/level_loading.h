@@ -18,6 +18,17 @@ void poll_level_loading(std::uintptr_t client) noexcept;
 std::string last_level_destination() noexcept;
 // The client reached an active level (in game), so its content loaded.
 bool level_content_active() noexcept;
+// Whether a transition into `next` ends the world the client is in: Leaving level (14), Leaving sublevel (22: a custom map
+// is a sublevel of the root level, and the client can go from one to another through 22 alone), Unloading (3) and
+// Shutting down (24), the world's ends as WorldObjectLifetime takes them (Extension/World/world_entities_contract.h).
+constexpr bool leaves_world(unsigned next) noexcept { return next == 14 || next == 22 || next == 3 || next == 24; }
+// How many times the client has left a world (its exact transitions that leaves_world says end one, from the transition
+// hook, counted once the callback given to start_level_loading_logging has run for it; 0 until one is seen): a feature
+// that holds things of a level (Extension/World/plugin_lights.h) forgets them when this changes.
+std::uint64_t level_changes() noexcept;
+// Whether the transition hook is in (start_level_loading_logging installed it). Without it level_changes() stays 0 and
+// the callback is never called: nothing that lives as long as a level can be told when it ends.
+bool level_transitions_followed() noexcept;
 // Words to append to a warning about `destination`: which mod a custom level
 // came from, what built it and what the mod merge could not use from it.
 // Empty for a level no mod registers.
