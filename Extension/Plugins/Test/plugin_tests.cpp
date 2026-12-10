@@ -25,6 +25,7 @@
 #include "Extension/UI/Overlay/glyph_pages.h"
 #include "Extension/Customization/board_material.h"
 #include "Extension/Localization/text_overrides.h"
+#include "Extension/Rendering/picture_shape.h" // (the windows it shapes, pure)
 #include "miniz.h" // the tests pack the zips they hand the unpacker
 #include <algorithm>
 #include <chrono>
@@ -1660,6 +1661,11 @@ struct FakeGame final : Game {
         return {};
     }
     void release_camera(std::string_view plugin) override { calls.push_back("camera release " + std::string(plugin)); }
+    std::string screen_shape(std::string_view plugin, std::optional<float> aspect) override {
+        calls.push_back(aspect ? std::format("shape {} {:.4f}", plugin, *aspect) : std::format("shape {} none", plugin));
+        return {};
+    }
+    std::optional<GraphicsMemory> graphics_memory() override { return GraphicsMemory{12ull << 30, 5ull << 30, 20ull << 30}; }
     std::string freeze(std::string_view plugin, bool on) override {
         calls.push_back(std::format("freeze {} {}", plugin, on ? "on" : "off"));
         return {};
@@ -7955,6 +7961,95 @@ void plugins_reach_cruise_and_read_the_mouse() {
 // What the Filmer's port needs besides: something carried (seen by the others only), a pose only you
 // see, a step in the camera height cycle and its event, the nametags held off, the board hidden from
 // everyone, and a camcorder in the hand wear slot.
+// reskate.screen.shape: the picture's shape as width over height, nil to give it back; out of range refused; refused
+// without "screen.shape". reskate.screen.memory: the card's budget, use and the PC's commit room, in MB (settings.read).
+void plugins_shape_the_picture() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    host.apply({package("camcorder", {{manifest_file, manifest(R"("screen.shape", "settings.read")")}, {"plugin/main.lua", R"(
+        assert(reskate.screen.shape(4 / 3))
+        assert(reskate.screen.shape(nil))
+        assert(not pcall(reskate.screen.shape, 5), "4 at most")
+        assert(not pcall(reskate.screen.shape, 0.1), "0.25 at least")
+        local m = reskate.screen.memory()
+        assert(m and m.budget == 12288 and m.used == 5120 and m.commit_free == 20480, "its memory in MB")
+        reskate.log("shaped")
+    )"}}), package("nosy", {{manifest_file, manifest()}, {"plugin/main.lua", R"(
+        reskate.log("shape " .. tostring(pcall(reskate.screen.shape, 1.5)) .. " " .. tostring(pcall(reskate.screen.memory)))
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[camcorder] shaped"), "screen.shape and screen.memory work\n" + environment.all());
+    check(game.called("shape camcorder 1.3333") && game.called("shape camcorder none") && !game.called("shape camcorder 5"),
+          "The shape reaches the game, and nil gives it back");
+    check(environment.logged("[nosy] shape false false") && !game.called("shape nosy"), "screen.shape needs its permission, screen.memory settings.read");
+}
+
+// screen.shape is put only on the game full screen (Extension/Rendering/picture_shape.h not_borderless, not_full_screen): its
+// window with no title bar and no sizing border, over its whole monitor; never on a window with either, nor on the game's
+// windowed-borderless window smaller than its monitor.
+void the_picture_is_shaped_only_full_screen() {
+    namespace picture_shape = dingosdk::picture_shape;
+    // WS_POPUP | WS_VISIBLE; WS_CAPTION, WS_BORDER (a thin line, half of WS_CAPTION), WS_THICKFRAME; WS_OVERLAPPEDWINDOW | WS_VISIBLE.
+    constexpr std::uint32_t popup = 0x90000000u, caption = 0x00c00000u, border = 0x00800000u, sizing = 0x00040000u, windowed = 0x10cf0000u;
+    check(picture_shape::not_borderless(popup).empty(), "The game full screen is shaped");
+    check(picture_shape::not_borderless(popup | border).empty(), "as is a window with a thin border alone");
+    check(picture_shape::not_borderless(windowed) == "it needs the game full screen, and it is in a window", "A window is not");
+    check(!picture_shape::not_borderless(popup | caption).empty() && !picture_shape::not_borderless(popup | sizing).empty(),
+          "nor one with a title bar, or a sizing border");
+    using Rect = picture_shape::Rect;
+    const Rect monitor{0, 0, 2560, 1440}, second{2560, 0, 4480, 1080};
+    check(picture_shape::not_full_screen(popup, monitor, monitor).empty(), "The game full screen covers its monitor, and is shaped");
+    check(picture_shape::not_full_screen(popup, second, second).empty(), "as on a second monitor");
+    check(picture_shape::not_full_screen(popup, Rect{-8, -8, 2568, 1448}, monitor).empty(), "and a window over the edges of it");
+    check(picture_shape::not_full_screen(popup, Rect{320, 180, 2240, 1260}, monitor) == "it needs the game full screen, and its window does not fill the monitor",
+          "Windowed-borderless, smaller than its monitor, is not");
+    check(!picture_shape::not_full_screen(popup, Rect{0, 0, 2560, 1400}, monitor).empty() && !picture_shape::not_full_screen(popup, Rect{0, 0, 1920, 1080}, second).empty(),
+          "nor a borderless window short of its monitor's bottom, or on another monitor");
+    check(picture_shape::not_full_screen(windowed, monitor, monitor) == "it needs the game full screen, and it is in a window",
+          "A window with a title bar is refused as a window, even maximized over its monitor");
+}
+
+// screen.shape's picture is as big as fits in the middle of the monitor, its sides even (Extension/Rendering/picture_shape.h
+// fitted), and rendered in the monitor's own pixels under Windows' display scaling (in_pixels).
+void the_shaped_picture_fits_its_monitor() {
+    namespace picture_shape = dingosdk::picture_shape;
+    using Size = picture_shape::Size;
+    const auto fits = [](Size s, Size monitor) {
+        return s.width > 0 && s.height > 0 && s.width % 2 == 0 && s.height % 2 == 0 && s.width <= monitor.width && s.height <= monitor.height;
+    };
+    const auto shown = [](Size s) { return std::to_string(s.width) + "x" + std::to_string(s.height); };
+    const Size wide{1920, 1080};
+    const auto four_three = picture_shape::fitted(4.0f / 3.0f, wide);
+    check(four_three == Size{1440, 1080} && fits(four_three, wide), "4:3 on 16:9 is the monitor's height, pillarboxed: " + shown(four_three));
+    const auto cinema = picture_shape::fitted(21.0f / 9.0f, wide);
+    check(cinema == Size{1920, 822} && fits(cinema, wide), "21:9 on 16:9 is the monitor's width, letterboxed, even: " + shown(cinema));
+    const auto portrait = picture_shape::fitted(9.0f / 16.0f, wide);
+    check(portrait == Size{608, 1080} && fits(portrait, wide), "A portrait shape is the monitor's height, its width even: " + shown(portrait));
+    const Size odd{1365, 767};
+    const auto on_odd = picture_shape::fitted(4.0f / 3.0f, odd);
+    check(fits(on_odd, odd) && on_odd.height == 766, "On a monitor of odd sides it still fits, even: " + shown(on_odd));
+    check(picture_shape::fitted(16.0f / 9.0f, wide) == wide, "The monitor's own shape fills it");
+    check(picture_shape::fitted(0.0f, wide) == Size{} && picture_shape::fitted(1.5f, Size{}) == Size{}, "No shape, or no monitor: nothing");
+
+    // 100%: the game's threads see the monitor in its own pixels, and the window is rendered at its own size.
+    check(picture_shape::in_pixels(four_three, wide, wide) == four_three, "At 100% the size is the window's");
+    // 150%: a 3840x2160 monitor seen as 2560x1440.
+    const Size uhd{3840, 2160}, at_150{2560, 1440}, at_200{1920, 1080};
+    const auto seen_150 = picture_shape::fitted(4.0f / 3.0f, at_150);
+    const auto pixels_150 = picture_shape::in_pixels(seen_150, at_150, uhd);
+    check(seen_150 == Size{1920, 1440} && pixels_150 == Size{2880, 2160} && fits(pixels_150, uhd), "At 150% 4:3 renders in the monitor's pixels: " + shown(pixels_150));
+    const auto cinema_150 = picture_shape::in_pixels(picture_shape::fitted(21.0f / 9.0f, Size{1280, 720}), Size{1280, 720}, wide);
+    check(cinema_150 == Size{1920, 822} && fits(cinema_150, wide), "and 21:9 at 150% to even sides: " + shown(cinema_150));
+    // 200%: the same monitor seen as 1920x1080 (a 4:3 picture there was rendered at half size and stretched).
+    const auto pixels_200 = picture_shape::in_pixels(picture_shape::fitted(4.0f / 3.0f, at_200), at_200, uhd);
+    check(pixels_200 == Size{2880, 2160} && fits(pixels_200, uhd), "At 200% 4:3 renders in the monitor's pixels: " + shown(pixels_200));
+    check(picture_shape::in_pixels(Size{1920, 1080}, at_200, uhd) == uhd, "and a window the size of the screen seen is the whole monitor");
+    const Size odd_pixels{1921, 1081};
+    const auto whole_odd = picture_shape::in_pixels(Size{1280, 720}, Size{1280, 720}, odd_pixels);
+    check(whole_odd == Size{1920, 1080} && fits(whole_odd, odd_pixels), "and on a monitor of odd pixels, within it and even: " + shown(whole_odd));
+}
+
 void plugins_carry_and_take_a_step_in_the_camera_cycle() {
     TestEnvironment environment;
     auto& game = environment.fake;
@@ -11049,6 +11144,9 @@ int main() {
         run(plugins_prepare_only_their_own_package_models);
         run(plugins_seek_only_their_own_animations);
         run(plugins_carry_and_take_a_step_in_the_camera_cycle);
+        run(plugins_shape_the_picture);
+        run(the_picture_is_shaped_only_full_screen);
+        run(the_shaped_picture_fits_its_monitor);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);

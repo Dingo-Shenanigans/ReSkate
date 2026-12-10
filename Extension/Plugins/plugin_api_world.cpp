@@ -343,6 +343,41 @@ struct WorldApi {
         lua_setfield(L, -2, "free");
         return 1;
     }
+    // screen.shape(aspect | nil): the game's picture in another shape, its width over its height (0.25 to 4: 4/3 is a
+    // camcorder's 4:3), as big as fits in the middle of the monitor with black around it, and rendered in that shape (not
+    // the screen's picture stretched or cut), at the monitor's own pixels. nil gives the screen's own shape back, as the
+    // plugin stopping does. It needs the game full screen, its window borderless: refused while the game is windowed, and a
+    // shape held is let go while it is (taken up again once it is full screen). Nothing changes while the replay editor
+    // exports a video. One plugin's at a time. True, or false and why not.
+    static int screen_shape(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "screen.shape", "reskate.screen.shape");
+        if (lua_isnoneornil(L, 1)) return result(L, game_of(plugin).screen_shape(plugin.id(), std::nullopt));
+        const double aspect = luaL_checknumber(L, 1);
+        if (!(aspect >= 0.25 && aspect <= 4)) luaL_argerror(L, 1, "a shape is its width over its height, 0.25 to 4");
+        return result(L, game_of(plugin).screen_shape(plugin.id(), static_cast<float>(aspect)));
+    }
+    // screen.memory(): {budget, used, commit_free}, megabytes: the graphics card's memory Windows gives the game now and what
+    // it uses of it, and how much the PC can still commit (its RAM and page file); nil while the card is not known. For a
+    // plugin that renders the game finer (Render.ResolutionScale) to stay within what the card holds.
+    static int screen_memory(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "settings.read", "reskate.screen.memory");
+        const auto m = game_of(plugin).graphics_memory();
+        if (!m) {
+            lua_pushnil(L);
+            return 1;
+        }
+        constexpr double megabyte = 1024.0 * 1024.0;
+        lua_createtable(L, 0, 3);
+        lua_pushnumber(L, static_cast<double>(m->budget) / megabyte);
+        lua_setfield(L, -2, "budget");
+        lua_pushnumber(L, static_cast<double>(m->used) / megabyte);
+        lua_setfield(L, -2, "used");
+        lua_pushnumber(L, static_cast<double>(m->commit_free) / megabyte);
+        lua_setfield(L, -2, "commit_free");
+        return 1;
+    }
     // ---- trainer: one save point of the plugin's own -------------------------------------------
     static int set_point(lua_State* L) {
         auto& plugin = plugin_of(L);
@@ -4526,7 +4561,8 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
                                {"write", input_write}, {"hide", input_hide}, {"cursor", input_cursor}, {"text", input_text}});
     add_functions(L, "room", {{"open", room_open}, {"leave", room_leave}, {"state", room_state}, {"show", room_show}, {"place", room_place}});
     add_functions(L, "ui", {{"screen", screen}, {"open", open}, {"close", close}});
-    add_functions(L, "screen", {{"look", screen_look}, {"slap", screen_slap}, {"shader", screen_shader}, {"shaders", screen_shaders}});
+    add_functions(L, "screen", {{"look", screen_look}, {"slap", screen_slap}, {"shader", screen_shader}, {"shaders", screen_shaders}, {"shape", screen_shape},
+                                {"memory", screen_memory}});
 }
 
 std::uint32_t combo_of(std::string_view name) {
