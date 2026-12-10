@@ -10,7 +10,6 @@
 #include "plugin_http.h"
 #include "plugin_game_runtime.h"
 #include "Extension/Objects/placement_physics.h"
-#include "Extension/Rendering/export_videos.h"
 #include "plugin_wire.h"
 #include "Engine/Vfs/thunderstore_package.h"
 #include "Engine/Vfs/initfs.h"
@@ -580,8 +579,6 @@ bool start(std::uintptr_t image_base) noexcept {
         } catch (const std::exception&) {}
         host = new Host(*environment, Side::client, limits_of(limit_choices()));
         server_host = new Host(*server_environment, Side::server, {}, "@server");
-        // (the .part files a video move left when the game closed mid-copy: before the plugins, whose moves wait for it)
-        export_videos::remove_left_parts();
         std::thread(watch).detach();
         std::thread(look_up_listings).detach();
         logging::write(logging::Level::info, logging::Channel::plugins, "Plugins: looking in Mods for reskate-plugin.json every 2 s.");
