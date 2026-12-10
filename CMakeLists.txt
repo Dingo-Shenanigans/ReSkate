@@ -592,6 +592,9 @@ if(DINGOSDK_BUILD_PLUGIN_TESTS)
     if(NOT WIN32)
         # The Linux plugins library leaves out finding plugins among the mods; the tests need it.
         target_sources(dingosdk_plugin_tests PRIVATE Extension/Plugins/plugin_discovery.cpp Engine/Vfs/mod_list.cpp)
+    else()
+        # reskate.videos' file work (Extension/Rendering/export_videos.h), run on a folder of the tests' own.
+        target_sources(dingosdk_plugin_tests PRIVATE Extension/Rendering/export_videos_files.cpp)
     endif()
     # Where its fixtures are (Extension/Plugins/Test/fixtures).
     target_compile_definitions(dingosdk_plugin_tests PRIVATE "RESKATE_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
