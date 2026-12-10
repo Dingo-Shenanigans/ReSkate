@@ -12,8 +12,11 @@ bool start(std::uintptr_t base) noexcept;
 void prepare(std::uintptr_t client, std::string_view root, std::string_view detached) noexcept;
 void cancel() noexcept;
 // Dismisses RimeLoadScreen through its native gameplay hide entry point if an active,
-// non-fading loading screen widget is still visible after the local skater has spawned.
+// non-fading loading screen widget is still visible after the local skater has spawned
+// and TransitionManager is no longer holding an active transition-out curtain.
 bool dismiss_if_visible(std::uintptr_t base, std::uintptr_t client) noexcept;
+// Updates per-level load-state tracking across native client level transitions.
+void before_level_transition(unsigned next) noexcept;
 // A loading screen a mod enabled since launch adds for its level. The game read
 // its loading-screen configuration at launch, so these are chosen in memory.
 struct LiveScreen {

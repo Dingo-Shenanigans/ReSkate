@@ -200,6 +200,10 @@ struct ScalingProfile {
                 std::clamp<std::uint64_t>((adapter_vram_budget_mb * 18u / 100u) / (std::max)(players, 2u), 192u, 512u));
             base_tex = (std::min)(base_tex, cap);
         }
+        if (custom_map_active && (adapter_vram_budget_mb == 0 || adapter_vram_budget_mb > 6144ull)) {
+            const std::uint32_t custom_floor = (players <= 2u) ? 640u : 576u;
+            base_tex = (std::max)(base_tex, custom_floor);
+        }
         p.texture_pool_mb = base_tex;
     } else {
         std::uint32_t base_tex = tight_vram
@@ -209,6 +213,10 @@ struct ScalingProfile {
             const std::uint32_t cap = static_cast<std::uint32_t>(
                 std::clamp<std::uint64_t>((adapter_vram_budget_mb * 24u / 100u) / players, 224u, 768u));
             base_tex = (std::min)(base_tex, cap);
+        }
+        if (custom_map_active && (adapter_vram_budget_mb == 0 || adapter_vram_budget_mb > 6144ull)) {
+            const std::uint32_t custom_floor = (players <= 2u) ? 768u : 640u;
+            base_tex = (std::max)(base_tex, custom_floor);
         }
         p.texture_pool_mb = base_tex;
     }
@@ -233,7 +241,10 @@ struct ScalingProfile {
     p.mesh_lod_scale = (players <= 2u) ? 0.85f : 0.75f;
     p.mipmap_bias = (players >= 4u) ? 1.0f : ((players >= 3u) ? 0.5f : 0.0f);
     p.render_ahead_limit = 1u;
-    p.skip_mipmap_count = (players >= 4u || (is_guest && players >= 3u)) ? 2u : ((!is_guest && players == 3u) ? 1u : 0u);
+    // Cap SkipMipmapCount at 1 on 3P/4P (0 on 2P); skipping 2 mips (16x pixel reduction)
+    // degrades/drops small UI icons and character textures without lowering Frostbite's
+    // resident texture floor on dense custom maps.
+    p.skip_mipmap_count = (players >= 3u) ? 1u : 0u;
     // Keep TextureStreaming.MaxStreamingLoadSizeMB uncapped (0 = omitted); capping to 32 MB at 4P
     // starved custom-map streaming during map switches and prevented Frostbite's loading screen from dismissing.
     p.max_streaming_load_mb = 0u;
@@ -241,7 +252,7 @@ struct ScalingProfile {
     p.shadowmap_slices = (players >= 4u) ? 2u : ((players == 3u) ? 3u : 0u);
     p.sky_envmap_res = (players >= 3u) ? 64u : 0u;
     p.local_ibl_shadow_res = (players >= 4u) ? 64u : ((players >= 3u) ? 128u : 0u);
-    p.instant_unloading = true;
+    p.instant_unloading = !custom_map_active;
     p.disable_distant_shadow_cache = (players >= 4u);
     p.disable_dynamic_sky_vis = (players >= 4u);
     p.disable_vsync = true;
@@ -286,7 +297,8 @@ struct ScalingProfile {
         L"-WorldRender.TransformProviderWideProcessThreads 1 "
         L"-TextureStreamingLoadStateProvider.Enabled 0 "
         L"-MeshStreamingLoadStateProvider.Enabled 0 "
-        L"-VirtualTextureComputeStateProvider.Enabled 0",
+        L"-VirtualTextureComputeStateProvider.Enabled 0 "
+        L"-RenderingLoadStateProvider.Enabled 0",
         p.worker_threads,
         p.worker_threads,
         p.server_job_threads,
@@ -411,7 +423,9 @@ struct ScalingProfile {
         "MeshStreamingLoadStateProvider=MeshStreamingLoadStateProvider or {{}}\n"
         "MeshStreamingLoadStateProvider.Enabled=false\n"
         "VirtualTextureComputeStateProvider=VirtualTextureComputeStateProvider or {{}}\n"
-        "VirtualTextureComputeStateProvider.Enabled=false",
+        "VirtualTextureComputeStateProvider.Enabled=false\n"
+        "RenderingLoadStateProvider=RenderingLoadStateProvider or {{}}\n"
+        "RenderingLoadStateProvider.Enabled=false",
         p.worker_threads,
         p.worker_threads,
         p.server_job_threads,
@@ -538,28 +552,48 @@ struct ScalingProfile {
     return should_trim_on_level_transition(splitscreen_active, is_guest) && next_state == 14u;
 }
 
+// Returns true when a sequential splitscreen map switch is still pending for `my_slot`
+// (either `my_slot` is the active loading slot or is queued behind an earlier slot).
+// Once `active_slot` advances past `my_slot`, `my_slot` has finished loading and can
+// immediately re-enforce its splitscreen texture pool cap so excess VRAM is freed for
+// subsequent loading players.
+[[nodiscard]] constexpr bool is_map_switch_pending_for_slot(
+    bool map_switch_active,
+    std::int32_t active_slot,
+    std::uint32_t my_slot) noexcept
+{
+    if (!map_switch_active || active_slot < 0) {
+        return false;
+    }
+    return static_cast<std::int32_t>(my_slot) >= active_slot;
+}
+
 // Gates runtime scaling CVar enforcement (TextureStreaming.PoolSize, TrimFallbackOverflow=1,
 // periodic working-set trims) so we never mutate streaming CVars or evict textures while an
-// instance is loading, waiting for its skater/loading screen to dismiss, or mid-map-switch.
+// instance is loading, waiting for its skater/loading screen to dismiss, or queued/loading
+// in a sequential map switch.
 [[nodiscard]] constexpr bool should_run_scaling_enforcement(
     bool profile_active,
     bool ready,
     bool skater_live,
-    bool map_switch_active) noexcept
+    bool slot_map_switch_pending) noexcept
 {
-    return profile_active && ready && skater_live && !map_switch_active;
+    return profile_active && ready && skater_live && !slot_map_switch_pending;
 }
 
-// Frostbite's streaming load-state providers block level schematics (skater spawning for 30s and
-// LoadScreenControlEntity hide events indefinitely) until streamed-in mesh/texture ratios exceed
-// HighThreshold. Under 3P/4P multi-instance VRAM & 520 MB mesh-pool caps, those ratios cannot
-// converge (e.g. Tokyo needs 719 MB of meshes in a 520 MB pool, and 4 processes share DXGI budget).
-// Disabling these read-only providers makes their getState() immediately return 3 (FullyLoaded)
-// without disabling mesh or texture streaming itself.
-inline constexpr std::array<const char*, 3> kSplitscreenLoadStateProviderCVars = {
+// Frostbite's streaming and rendering load-state providers block LoadStateManager domain 2 queries:
+// level schematics stall skater spawning for their 30s timeout and suppress LoadScreenControlEntity
+// hide events, while TransitionManager's "transitionManagerIsWorldCurrentlyLoading" query has no
+// timeout and permanently holds the "skate. EARLY ACCESS" transition curtain when any domain-2
+// provider reports state 0 (Loading). Under 3P/4P multi-instance VRAM & 520 MB mesh-pool caps,
+// mesh/texture ratios and RenderingLoadStateProvider's camera streaming box query cannot converge.
+// Disabling all four read-only providers makes each immediately report state 3 (FullyLoaded)
+// without disabling world, mesh, or texture streaming itself.
+inline constexpr std::array<const char*, 4> kSplitscreenLoadStateProviderCVars = {
     "TextureStreamingLoadStateProvider.Enabled",
     "MeshStreamingLoadStateProvider.Enabled",
     "VirtualTextureComputeStateProvider.Enabled",
+    "RenderingLoadStateProvider.Enabled",
 };
 
 [[nodiscard]] inline bool is_archive_data_path(std::wstring_view path) noexcept {
@@ -747,6 +781,61 @@ struct ArchiveOpenFlagsResult {
         return shift_in_table(kXess, std::size(kXess));
     }
     return std::string(value);
+}
+
+// Computes a deterministic, WDDM-immune MeshStreaming.PoolSize (in KiB) for custom maps in
+// splitscreen. Under 3P/4P splitscreen, Windows WDDM divides per-process DXGI budgets down to
+// ~2 GB with 0 MB free, which otherwise clamps custom maps back to the stock 520 MB pool; when
+// a custom map's world meshes exceed 520 MB (e.g. Tokyo = 719 MB), Frostbite runs out of mesh
+// pool room and spawns skaters and skateboards completely invisible.
+[[nodiscard]] constexpr std::uint32_t compute_splitscreen_custom_mesh_pool_kb(
+    std::uint32_t active_players,
+    std::uint64_t map_mesh_bytes,
+    std::uint64_t card_dedicated_bytes) noexcept
+{
+    constexpr std::uint32_t kStockKb = 532960u;
+    constexpr std::uint32_t kUnknownCustomKb = 896u * 1024u;
+    constexpr std::uint64_t kEightGib = 8ull << 30;
+    constexpr std::uint64_t kSlack = 256ull << 20;
+
+    const std::uint32_t players = (std::max)(2u, active_players);
+    const bool low_vram = (card_dedicated_bytes > 0 && card_dedicated_bytes <= kEightGib + kSlack);
+    std::uint32_t max_kb = 1152u * 1024u;
+    if (players <= 2u) {
+        max_kb = low_vram ? (1024u * 1024u) : (1536u * 1024u);
+    } else if (players == 3u) {
+        max_kb = low_vram ? (960u * 1024u) : (1280u * 1024u);
+    } else {
+        max_kb = low_vram ? (896u * 1024u) : (1152u * 1024u);
+    }
+
+    if (map_mesh_bytes == 0) {
+        return std::clamp(kUnknownCustomKb, kStockKb, max_kb);
+    }
+
+    const std::uint64_t extra_pct = (players <= 2u) ? 75ull : ((players == 3u) ? 65ull : 60ull);
+    const std::uint64_t extra_kb = ((map_mesh_bytes * extra_pct) / 100ull) / 1024ull;
+    const std::uint64_t target_kb = static_cast<std::uint64_t>(kStockKb) + extra_kb;
+    return static_cast<std::uint32_t>(
+        std::clamp<std::uint64_t>(target_kb, kStockKb, max_kb));
+}
+
+// Decides whether scaling_tick should overwrite TextureStreaming.PoolSize.
+// Always applies target_kb on policy changes (player count, custom/retail map change, or forced
+// reapply). During periodic 2-second drift checks, only reclamps downward if Frostbite jumped
+// well above target (e.g. a TierManager preset resetting PoolSize back to ~1440 MB), avoiding
+// a 2-second eviction loop when Frostbite auto-expands PoolSize for resident UI/skater textures.
+[[nodiscard]] constexpr bool should_reclamp_texture_pool_kb(
+    std::uint32_t current_kb,
+    std::uint32_t target_kb,
+    bool policy_changed) noexcept
+{
+    if (target_kb == 0u) return false;
+    if (policy_changed) {
+        return current_kb != target_kb;
+    }
+    const std::uint32_t drift_ceiling_kb = (std::max)(target_kb + 131072u, (target_kb * 3u) / 2u);
+    return current_kb > drift_ceiling_kb;
 }
 
 } // namespace dingosdk::splitscreen

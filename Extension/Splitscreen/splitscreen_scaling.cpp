@@ -93,7 +93,7 @@ void log_engine_probe(const char* mode_tag, bool compact_pools) noexcept {
         "EmitterW={}, MeshPool={}, ShadowRes={}, ShadowSlices={}, DistShadow={}, SkyEnv={}, SkyVis={}, "
         "IBLShadow={}, RenderAhead={}, TripleBuf={}, VSync={}, Dx12Trim={}, "
         "ReplayEn={}, ReplayBufMB={}, ReplayCoreMB={}, ReplayResMB={}, AudioCache={}, CasDecompCnt={}, "
-        "CasDecompKB={}, ClothBudget={}, MeshCullTree={}, TexLoadProv={}, MeshLoadProv={}, VtLoadProv={}",
+        "CasDecompKB={}, ClothBudget={}, MeshCullTree={}, TexLoadProv={}, MeshLoadProv={}, VtLoadProv={}, RenderLoadProv={}",
         mode_tag,
         compact_pools ? 1 : 0,
         get_or_na("Thread.MaxProcessorCount"),
@@ -128,7 +128,8 @@ void log_engine_probe(const char* mode_tag, bool compact_pools) noexcept {
         get_or_na("WorldRender.MeshCullTreeEnabled"),
         get_or_na("TextureStreamingLoadStateProvider.Enabled"),
         get_or_na("MeshStreamingLoadStateProvider.Enabled"),
-        get_or_na("VirtualTextureComputeStateProvider.Enabled"));
+        get_or_na("VirtualTextureComputeStateProvider.Enabled"),
+        get_or_na("RenderingLoadStateProvider.Enabled"));
 }
 
 void log_texture_cvars_once(bool ready) noexcept {
@@ -279,6 +280,7 @@ void request_scaling_reapply() noexcept {
 
 void scaling_tick(bool is_guest, std::uint32_t active_players, bool ready) noexcept {
     static std::uint32_t s_last_players = 0;
+    static bool s_last_custom_map = false;
     static std::uint64_t s_last_periodic_trim_ms = 0;
     static std::uint64_t s_pending_settle_trim_ms = 0;
     static std::uint64_t s_pending_verify_reapply_ms = 0;
@@ -303,8 +305,12 @@ void scaling_tick(bool is_guest, std::uint32_t active_players, bool ready) noexc
         engine_tweaks::ensure_simulation_stall_guards();
     }
 
-    const bool map_switch_active = get_map_switch_status().active;
-    const bool allow_enforcement = should_run_scaling_enforcement(profile.active, ready, ready, map_switch_active);
+    const auto map_switch = get_map_switch_status();
+    const std::uint32_t my_slot = is_guest ? guest_slot() : 0u;
+    const bool slot_switch_pending = is_map_switch_pending_for_slot(
+        map_switch.active, map_switch.active_slot, my_slot);
+    const bool allow_enforcement = should_run_scaling_enforcement(
+        profile.active, ready, ready, slot_switch_pending);
 
     // Apply job worker idle spin scaling even prior to full level readiness once the job system exists.
     if (job_spin::microseconds().has_value()) {
@@ -374,12 +380,13 @@ void scaling_tick(bool is_guest, std::uint32_t active_players, bool ready) noexc
         }
     }
 
-    if (s_pending_settle_trim_ms != 0 && now_ms >= s_pending_settle_trim_ms && allow_enforcement) {
+    if (s_pending_settle_trim_ms != 0 && now_ms >= s_pending_settle_trim_ms &&
+        allow_enforcement && !map_switch.active) {
         s_pending_settle_trim_ms = 0;
         trim_process_working_set("player_count_settled", true);
     }
 
-    if (allow_enforcement && (now_ms - s_last_periodic_trim_ms) >= 15000) {
+    if (allow_enforcement && !map_switch.active && (now_ms - s_last_periodic_trim_ms) >= 15000) {
         s_last_periodic_trim_ms = now_ms;
         trim_process_working_set("high_watermark", false);
     }
@@ -412,14 +419,28 @@ void scaling_tick(bool is_guest, std::uint32_t active_players, bool ready) noexc
         }
     }
 
-    // Pause active splitscreen CVar enforcement (especially TextureStreaming.PoolSize and
-    // TrimFallbackOverflow=1) while loading or while a sequential map switch is in progress.
+    // Pause active splitscreen CVar enforcement (especially downward TextureStreaming.PoolSize
+    // clamps and TrimFallbackOverflow=1) while loading or while a sequential map switch is in
+    // progress. When transitioning onto a custom map, raise TextureStreaming.PoolSize upward
+    // immediately if it is still below the custom-map floor so UI icons and skater textures do
+    // not get evicted during the custom-map load.
     if (profile.active && !allow_enforcement) {
+        if (custom_map && profile.texture_pool_kb() > 0u) {
+            if (const auto cur_tex = named_setting_value("TextureStreaming.PoolSize"); cur_tex.has_value()) {
+                char* end_ptr = nullptr;
+                const unsigned long parsed = std::strtoul(cur_tex->c_str(), &end_ptr, 10);
+                if (end_ptr != cur_tex->c_str() && parsed < profile.texture_pool_kb()) {
+                    (void)change_named_setting("TextureStreaming.PoolSize", std::to_string(profile.texture_pool_kb()), false);
+                }
+            }
+        }
         return;
     }
 
     const bool players_changed = (s_last_players != active_players);
+    const bool map_type_changed = (s_last_custom_map != custom_map);
     const bool forced_reapply = g_reapply_requested.exchange(false, std::memory_order_relaxed);
+    const bool policy_changed = players_changed || map_type_changed || forced_reapply;
     const bool verify_due = (s_pending_verify_reapply_ms != 0 && now_ms >= s_pending_verify_reapply_ms);
     if (verify_due) {
         s_pending_verify_reapply_ms = 0;
@@ -428,7 +449,7 @@ void scaling_tick(bool is_guest, std::uint32_t active_players, bool ready) noexc
         (s_last_enforce_ms == 0 || (now_ms >= s_last_enforce_ms && (now_ms - s_last_enforce_ms) >= kScalingEnforceIntervalMs));
     const bool need_restore = !profile.active && !s_saved_originals.empty();
 
-    if (!players_changed && !forced_reapply && !verify_due && !enforce_due && !need_restore) {
+    if (!policy_changed && !verify_due && !enforce_due && !need_restore) {
         if (is_verbose_logging() && ready) {
             if (!profile.active && !s_probe_1p_logged) {
                 s_probe_1p_logged = true;
@@ -444,10 +465,11 @@ void scaling_tick(bool is_guest, std::uint32_t active_players, bool ready) noexc
 
     const std::uint32_t prev_players = s_last_players;
     s_last_players = active_players;
+    s_last_custom_map = custom_map;
 
     if (profile.active) {
         s_last_enforce_ms = now_ms;
-        const bool track_drift = (!players_changed && !forced_reapply);
+        const bool track_drift = !policy_changed;
         std::string drifted_keys;
 
         const auto values_equal = [](const std::optional<std::string>& cur, const std::string& target, bool float_eq) {
@@ -561,7 +583,38 @@ void scaling_tick(bool is_guest, std::uint32_t active_players, bool ready) noexc
         const std::uint32_t on_demand_kb = (profile.on_demand_pool_kb > 0) ? profile.on_demand_pool_kb : 2048u;
 
         apply_setting("TextureStreaming.OverridePoolSize", "1");
-        apply_setting("TextureStreaming.PoolSize", std::to_string(profile.texture_pool_kb()));
+        {
+            const std::string key("TextureStreaming.PoolSize");
+            if (!s_unsupported_settings.contains(key)) {
+                const auto cur = named_setting_value(key.c_str());
+                if (cur.has_value() && !s_saved_originals.contains(key)) {
+                    s_saved_originals.emplace(key, *cur);
+                }
+                std::uint32_t cur_kb = 0u;
+                bool parsed_ok = false;
+                if (cur.has_value()) {
+                    char* end_ptr = nullptr;
+                    const unsigned long parsed = std::strtoul(cur->c_str(), &end_ptr, 10);
+                    if (end_ptr != cur->c_str()) {
+                        cur_kb = static_cast<std::uint32_t>(parsed);
+                        parsed_ok = true;
+                    }
+                }
+                const std::uint32_t target_kb = profile.texture_pool_kb();
+                if (!parsed_ok || should_reclamp_texture_pool_kb(cur_kb, target_kb, policy_changed)) {
+                    const std::string target_str = std::to_string(target_kb);
+                    const auto res = change_named_setting(key.c_str(), target_str, false);
+                    if (res.starts_with("error: ")) {
+                        if (ready) {
+                            s_unsupported_settings.insert(key);
+                            log_verbose("[Splitscreen] [Scaling] Native setting unavailable '{}': {}", key, res);
+                        }
+                    } else {
+                        record_drift(key.c_str(), cur, target_str);
+                    }
+                }
+            }
+        }
         apply_setting("TextureStreaming.PoolHeadroomSize", std::to_string(headroom_kb));
         apply_setting("TextureStreaming.OnDemandPoolSize", std::to_string(on_demand_kb));
         if (profile.sweepable_initial_virtual_bytes > 0) {
@@ -572,9 +625,11 @@ void scaling_tick(bool is_guest, std::uint32_t active_players, bool ready) noexc
             apply_setting("TextureStreaming.SweepableVirtualPoolExtendVirtualSize",
                 std::to_string(profile.sweepable_extend_virtual_bytes));
         }
-        // TrimFallbackOverflow is a one-shot trigger Frostbite resets to 0 after trimming;
-        // trigger it without logging false drift spam every 2 seconds.
-        apply_setting("TextureStreaming.TrimFallbackOverflow", "1", false, false);
+        // Trigger TrimFallbackOverflow only when shrinking pools (player join or forced reapply),
+        // never every 2 seconds during normal gameplay (which otherwise purges UI/skater textures).
+        if ((players_changed && active_players > prev_players) || forced_reapply) {
+            apply_setting("TextureStreaming.TrimFallbackOverflow", "1", false, false);
+        }
         apply_setting("TextureStreaming.UnloadInPlaceEnable", "1");
         if (profile.instant_unloading) {
             apply_setting("TextureStreaming.InstantUnloadingEnable", "1");

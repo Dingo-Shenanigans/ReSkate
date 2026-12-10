@@ -1825,20 +1825,67 @@ inline std::string strip_splitscreen_only_options(std::string_view options_str) 
 }
 
 // Evaluates whether splitscreen's stuck-loading-screen safety net should inspect RimeLoadScreen
-// once the local skater entity has been continuously live for `settle_ms` (default 4s).
+// once the local skater entity has been continuously live for `settle_ms` (default 15s, giving
+// WorldPartitionLoadStateProvider and TransitionManager ample time to transition in naturally first).
 [[nodiscard]] constexpr bool should_check_stuck_loading_screen(
     bool splitscreen_active,
     bool world_live,
     std::uint64_t now_ms,
     std::uint64_t skater_live_since_ms,
     std::uint64_t last_check_ms,
-    std::uint64_t settle_ms = 4000u,
+    std::uint64_t settle_ms = 15000u,
     std::uint64_t retry_interval_ms = 2000u) noexcept
 {
     if (!splitscreen_active || !world_live || skater_live_since_ms == 0) return false;
     if (now_ms < skater_live_since_ms || (now_ms - skater_live_since_ms) < settle_ms) return false;
     if (last_check_ms != 0 && now_ms >= last_check_ms && (now_ms - last_check_ms) < retry_interval_ms) return false;
     return true;
+}
+
+inline constexpr std::uint64_t kCustomMapWorldPartitionMinSettleMs = 3500u;
+inline constexpr std::uint64_t kCustomMapWorldPartitionMaxSettleMs = 7000u;
+inline constexpr std::uint64_t kRetailMapWorldPartitionMinSettleMs = 8000u;
+inline constexpr std::uint64_t kRetailMapWorldPartitionMaxSettleMs = 12000u;
+
+// Determines when WorldPartitionLoadStateProvider::getState() should report FullyLoaded (3) in
+// splitscreen when its native state stays 0 after Level active [13]. WorldPartitionEntity::update
+// requires 100% of a quadrant's streamable render textures/meshes to fit in the streaming pools
+// before advancing the quadrant to state 3; under 3P/4P per-instance pool caps on dense custom-map
+// root quadrants, the streamable count never reaches 100%, stalling TeleportManager for 30s and
+// holding TransitionManager ("transitionManagerIsWorldCurrentlyLoading", timeout = 0.0f) forever.
+[[nodiscard]] constexpr bool should_unblock_world_partition_load_state(
+    std::uint32_t native_state,
+    bool splitscreen_active,
+    bool level_content_active,
+    bool is_custom_map,
+    bool any_subworld_loading,
+    std::uint64_t now_ms,
+    std::uint64_t level_active_since_ms) noexcept
+{
+    if (native_state >= 3u) return false;
+    if (!splitscreen_active || !level_content_active || level_active_since_ms == 0u) return false;
+    if (now_ms < level_active_since_ms) return false;
+    const std::uint64_t elapsed_ms = now_ms - level_active_since_ms;
+    const std::uint64_t min_ms = is_custom_map
+        ? kCustomMapWorldPartitionMinSettleMs
+        : kRetailMapWorldPartitionMinSettleMs;
+    const std::uint64_t max_ms = is_custom_map
+        ? kCustomMapWorldPartitionMaxSettleMs
+        : kRetailMapWorldPartitionMaxSettleMs;
+    if (elapsed_ms < min_ms) return false;
+    if (any_subworld_loading && elapsed_ms < max_ms) return false;
+    return true;
+}
+
+// Prevents unilaterally hiding RimeLoadScreen while TransitionManager is still transitioned out
+// (3 = TransitionedOut) or waiting for world quality (4 = WaitingForWorldQuality), which would
+// otherwise uncover TransitionManager's black "skate. EARLY ACCESS" curtain underneath.
+[[nodiscard]] constexpr bool can_dismiss_loading_screen_for_transition_state(
+    bool transition_manager_present,
+    std::uint32_t transition_manager_state) noexcept
+{
+    if (!transition_manager_present) return true;
+    return transition_manager_state <= 2u;
 }
 
 namespace detail {
@@ -1858,6 +1905,12 @@ namespace detail {
     using dingosdk::splitscreen::next_sequential_map_switch_slot;
     using dingosdk::splitscreen::should_defer_guest_map_switch;
     using dingosdk::splitscreen::should_check_stuck_loading_screen;
+    using dingosdk::splitscreen::kCustomMapWorldPartitionMinSettleMs;
+    using dingosdk::splitscreen::kCustomMapWorldPartitionMaxSettleMs;
+    using dingosdk::splitscreen::kRetailMapWorldPartitionMinSettleMs;
+    using dingosdk::splitscreen::kRetailMapWorldPartitionMaxSettleMs;
+    using dingosdk::splitscreen::should_unblock_world_partition_load_state;
+    using dingosdk::splitscreen::can_dismiss_loading_screen_for_transition_state;
 }
 
 } // namespace dingosdk::splitscreen

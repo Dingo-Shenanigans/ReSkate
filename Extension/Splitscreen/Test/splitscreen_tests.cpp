@@ -2339,7 +2339,7 @@ static void test_slice_8_2_resource_scaling_and_contention() {
         CHECK(h4.transient_trim_age_frames == kTransientTrimAgeFrames4P && h4.on_demand_pool_kb == 2048u);
         CHECK(std::fabs(h4.gi_throttle_hz - 8.0) < 1e-4);
         CHECK(std::fabs(h4.mesh_lod_scale - 0.75f) < 1e-4f && std::fabs(h4.mipmap_bias - 1.0f) < 1e-4f);
-        CHECK(h4.skip_mipmap_count == 2u && h4.shadowmap_res == 512u && h4.shadowmap_slices == 2u);
+        CHECK(h4.skip_mipmap_count == 1u && h4.shadowmap_res == 512u && h4.shadowmap_slices == 2u);
         CHECK(h4.sky_envmap_res == 64u && h4.local_ibl_shadow_res == 64u);
         CHECK(h4.max_streaming_load_mb == 0u && h4.disable_distant_shadow_cache && h4.disable_dynamic_sky_vis);
         CHECK(h4.instant_unloading && h4.disable_vsync);
@@ -2357,7 +2357,7 @@ static void test_slice_8_2_resource_scaling_and_contention() {
         CHECK(g3.active && g3.worker_threads == 4u && g3.texture_pool_mb == 320u && g3.mesh_pool_mb == 520u);
         CHECK(g3.texture_headroom_kb == 16384u && g3.on_demand_pool_kb == 2048u);
         CHECK(std::fabs(g3.gi_throttle_hz - 12.0) < 1e-4 && g3.encode_worker_threads == 0u);
-        CHECK(g3.skip_mipmap_count == 2u && g3.shadowmap_res == 512u && g3.shadowmap_slices == 3u);
+        CHECK(g3.skip_mipmap_count == 1u && g3.shadowmap_res == 512u && g3.shadowmap_slices == 3u);
         CHECK(std::fabs(g3.mipmap_bias - 0.5f) < 1e-4f);
         CHECK(g3.sky_envmap_res == 64u && g3.local_ibl_shadow_res == 128u && g3.disable_guest_echo_replay);
 
@@ -2365,13 +2365,52 @@ static void test_slice_8_2_resource_scaling_and_contention() {
         CHECK(g4.active && g4.worker_threads == 3u && g4.texture_pool_mb == 224u && g4.mesh_pool_mb == 520u);
         CHECK(g4.transient_trim_age_frames == 2u && g4.texture_headroom_kb == 16384u && g4.on_demand_pool_kb == 2048u);
         CHECK(std::fabs(g4.gi_throttle_hz - 8.0) < 1e-4 && g4.encode_worker_threads == 0u);
-        CHECK(g4.skip_mipmap_count == 2u && g4.shadowmap_res == 512u && g4.shadowmap_slices == 2u);
+        CHECK(g4.skip_mipmap_count == 1u && g4.shadowmap_res == 512u && g4.shadowmap_slices == 2u);
         CHECK(std::fabs(g4.mipmap_bias - 1.0f) < 1e-4f && g4.max_streaming_load_mb == 0u);
         CHECK(g4.sky_envmap_res == 64u && g4.local_ibl_shadow_res == 64u && g4.disable_guest_echo_replay);
         CHECK(g4.disable_distant_shadow_cache && g4.disable_dynamic_sky_vis && g4.instant_unloading && g4.disable_vsync);
 
+        // Custom maps raise TextureStreaming.PoolSize above Frostbite's ~550 MB resident UI/skater floor
+        // and disable InstantUnloadingEnable so UI icons and skater textures are not evicted mid-frame.
         const auto g4_custom = compute_scaling_profile(true, 4, 12, 9283, true);
         CHECK(g4_custom.custom_map_active && g4_custom.mesh_pool_mb == 520u);
+        CHECK(g4_custom.texture_pool_mb == 576u && !g4_custom.instant_unloading);
+        const auto h4_custom = compute_scaling_profile(false, 4, 12, 9283, true);
+        CHECK(h4_custom.custom_map_active && h4_custom.texture_pool_mb == 640u && !h4_custom.instant_unloading);
+        const auto h2_custom = compute_scaling_profile(false, 2, 12, 9283, true);
+        CHECK(h2_custom.texture_pool_mb == 768u);
+        const auto g2_custom = compute_scaling_profile(true, 2, 12, 9283, true);
+        CHECK(g2_custom.texture_pool_mb == 640u);
+        // 4 GB VRAM cards stay tightly bounded even on custom maps
+        const auto g4_custom_4gb = compute_scaling_profile(true, 4, 12, 4096, true);
+        CHECK(g4_custom_4gb.texture_pool_mb == 192u);
+
+        // WDDM-immune splitscreen custom-map MeshStreaming.PoolSize sizing (prevents invisible skaters)
+        constexpr std::uint64_t kTokyoMeshes = 719ull * 1024ull * 1024ull;
+        constexpr std::uint64_t kRtx3080Vram = 10ull << 30;
+        constexpr std::uint64_t k8GbVram = 8ull << 30;
+        // Tokyo (719 MB meshes) on 10 GB card: 2P -> ~1059 MB, 3P -> ~987 MB, 4P -> ~951 MB (all > 719 MB)
+        CHECK(compute_splitscreen_custom_mesh_pool_kb(2u, kTokyoMeshes, kRtx3080Vram) == 532960u + 552192u);
+        CHECK(compute_splitscreen_custom_mesh_pool_kb(3u, kTokyoMeshes, kRtx3080Vram) == 532960u + 478566u);
+        CHECK(compute_splitscreen_custom_mesh_pool_kb(4u, kTokyoMeshes, kRtx3080Vram) == 532960u + 441753u);
+        // 8 GB card caps 4P custom mesh pool at 896 MB, 2P at 1024 MB
+        CHECK(compute_splitscreen_custom_mesh_pool_kb(4u, kTokyoMeshes, k8GbVram) == 896u * 1024u);
+        CHECK(compute_splitscreen_custom_mesh_pool_kb(2u, kTokyoMeshes, k8GbVram) == 1024u * 1024u);
+        // Small custom map (100 MB meshes) doesn't over-allocate
+        CHECK(compute_splitscreen_custom_mesh_pool_kb(4u, 100ull * 1024ull * 1024ull, kRtx3080Vram) == 532960u + 61440u);
+        // Unknown custom map (0 bytes) falls back to 896 MB instead of starving at 520 MB
+        CHECK(compute_splitscreen_custom_mesh_pool_kb(4u, 0ull, kRtx3080Vram) == 896u * 1024u);
+
+        // Anti-thrashing TextureStreaming.PoolSize watchdog:
+        // Policy change always updates; periodic checks ignore Frostbite's resident floor bumps
+        // (e.g. 576 MB -> 640 MB) and only reclamp large preset resets (e.g. -> 1441 MB).
+        CHECK(should_reclamp_texture_pool_kb(229376u, 589824u, true));
+        CHECK(!should_reclamp_texture_pool_kb(589824u, 589824u, true));
+        CHECK(!should_reclamp_texture_pool_kb(640u * 1024u, 576u * 1024u, false));
+        CHECK(!should_reclamp_texture_pool_kb(864u * 1024u, 576u * 1024u, false));
+        CHECK(should_reclamp_texture_pool_kb(1441040u, 576u * 1024u, false));
+        CHECK(!should_reclamp_texture_pool_kb(320u * 1024u, 224u * 1024u, false));
+        CHECK(should_reclamp_texture_pool_kb(1441040u, 224u * 1024u, false));
 
         // High VRAM GPU (> 9600 MB) keeps roomier 4P pools while retaining 4P caps
         const auto h4_12gb = compute_scaling_profile(false, 4, 12, 12288);
@@ -2429,7 +2468,7 @@ static void test_slice_8_2_resource_scaling_and_contention() {
         CHECK(cli.find(L"-Replay.BufferSizeInMB 8 ") != std::wstring::npos);
         CHECK(cli.find(L"-Echo.MemoryTicksPerBuffer 0 ") != std::wstring::npos);
         CHECK(cli.find(L"-Ant.ReplayBufferSizeClient 0 ") != std::wstring::npos);
-        CHECK(cli.find(L"-Texture.SkipMipmapCount 2 ") != std::wstring::npos);
+        CHECK(cli.find(L"-Texture.SkipMipmapCount 1 ") != std::wstring::npos);
         CHECK(cli.find(L"DynamicTextureAtlas.EmitterBaseWidth") == std::wstring::npos);
         CHECK(cli.find(L"-WorldRender.ShadowmapResolution 512 ") != std::wstring::npos);
         CHECK(cli.find(L"-WorldRender.ShadowmapSliceCount 2 ") != std::wstring::npos);
@@ -2465,7 +2504,7 @@ static void test_slice_8_2_resource_scaling_and_contention() {
         CHECK(lua.find("Replay.BufferSizeInMB=8") != std::string::npos);
         CHECK(lua.find("Echo.MemoryTicksPerBuffer=0") != std::string::npos);
         CHECK(lua.find("Ant.ReplayBufferSizeClient=0") != std::string::npos);
-        CHECK(lua.find("Texture.SkipMipmapCount=2") != std::string::npos);
+        CHECK(lua.find("Texture.SkipMipmapCount=1") != std::string::npos);
         CHECK(lua.find("DynamicTextureAtlas.EmitterBaseWidth") == std::string::npos);
         CHECK(lua.find("WorldRender.ShadowmapResolution=512") != std::string::npos);
         CHECK(lua.find("WorldRender.ShadowmapSliceCount=2") != std::string::npos);
@@ -3066,7 +3105,25 @@ static void test_bug003_singleplayer_profile_redirect_bypass() {
     // P4's turn (active_slot == 3): P4 proceeds
     CHECK(!should_defer_guest_map_switch(true, true, false, 3, true, 3, 2, 2, true, 25000000, 1000000));
 
-    // BUG-006: Runtime scaling enforcement pauses while loading, before skater is live, or mid-map-switch
+    // BUG-006: Per-slot sequential map switch pending check pauses CVar enforcement only for the
+    // currently loading slot and queued later slots, allowing completed earlier slots (e.g. P1
+    // once active_slot advances to P2) to immediately reclaim excess TextureStreaming.PoolSize VRAM
+    CHECK(!is_map_switch_pending_for_slot(false, 0, 0u));
+    CHECK(!is_map_switch_pending_for_slot(true, -1, 0u));
+    CHECK(is_map_switch_pending_for_slot(true, 0, 0u));
+    CHECK(is_map_switch_pending_for_slot(true, 0, 1u));
+    CHECK(is_map_switch_pending_for_slot(true, 0, 3u));
+    CHECK(!is_map_switch_pending_for_slot(true, 1, 0u));
+    CHECK(is_map_switch_pending_for_slot(true, 1, 1u));
+    CHECK(is_map_switch_pending_for_slot(true, 1, 2u));
+    CHECK(!is_map_switch_pending_for_slot(true, 2, 0u));
+    CHECK(!is_map_switch_pending_for_slot(true, 2, 1u));
+    CHECK(is_map_switch_pending_for_slot(true, 2, 2u));
+    CHECK(is_map_switch_pending_for_slot(true, 2, 3u));
+    CHECK(!is_map_switch_pending_for_slot(true, 3, 2u));
+    CHECK(is_map_switch_pending_for_slot(true, 3, 3u));
+
+    // BUG-006: Runtime scaling enforcement pauses while loading, before skater is live, or while slot map-switch is pending
     CHECK(should_run_scaling_enforcement(true, true, true, false));
     CHECK(!should_run_scaling_enforcement(false, true, true, false));
     CHECK(!should_run_scaling_enforcement(true, false, true, false));
@@ -3080,26 +3137,64 @@ static void test_bug003_singleplayer_profile_redirect_bypass() {
     CHECK(!should_trim_on_level_transition_state(true, true, 9u));
     CHECK(!should_trim_on_level_transition_state(true, true, 13u));
 
-    // BUG-006: Guest CLI & startup Lua disable Frostbite's streaming LoadStateProviders so 3P/4P
-    // multi-instance VRAM/mesh pool caps never stall skater spawning (30s) or trap RimeLoadScreen
+    // BUG-006: Host runtime array + Guest CLI & startup Lua disable all four streaming/rendering
+    // LoadStateProviders (including RenderingLoadStateProvider) so 3P/4P VRAM/mesh pool caps never
+    // stall skater spawning (30s) or trap TransitionManager on the "skate. EARLY ACCESS" curtain
+    CHECK(kSplitscreenLoadStateProviderCVars.size() == 4u);
+    CHECK(std::string_view(kSplitscreenLoadStateProviderCVars[3]) == "RenderingLoadStateProvider.Enabled");
+
     const auto p4_guest = compute_scaling_profile(true, 4u, 12u, 8543ull, false);
     const auto p4_cli = build_guest_scaling_cli_args(p4_guest);
     CHECK(p4_cli.find(L"-TextureStreamingLoadStateProvider.Enabled 0") != std::wstring::npos);
     CHECK(p4_cli.find(L"-MeshStreamingLoadStateProvider.Enabled 0") != std::wstring::npos);
     CHECK(p4_cli.find(L"-VirtualTextureComputeStateProvider.Enabled 0") != std::wstring::npos);
+    CHECK(p4_cli.find(L"-RenderingLoadStateProvider.Enabled 0") != std::wstring::npos);
 
     const auto p4_lua = build_guest_startup_lua_script(p4_guest);
     CHECK(p4_lua.find("TextureStreamingLoadStateProvider.Enabled=false") != std::string::npos);
     CHECK(p4_lua.find("MeshStreamingLoadStateProvider.Enabled=false") != std::string::npos);
     CHECK(p4_lua.find("VirtualTextureComputeStateProvider.Enabled=false") != std::string::npos);
+    CHECK(p4_lua.find("RenderingLoadStateProvider.Enabled=false") != std::string::npos);
 
-    // BUG-006: Stuck-loading-screen watchdog checks RimeLoadScreen 4s after skater spawn (with 2s retry)
-    CHECK(!should_check_stuck_loading_screen(false, true, 15000, 10000, 0));
-    CHECK(!should_check_stuck_loading_screen(true, false, 15000, 10000, 0));
-    CHECK(!should_check_stuck_loading_screen(true, true, 13999, 10000, 0));
-    CHECK(should_check_stuck_loading_screen(true, true, 14000, 10000, 0));
-    CHECK(!should_check_stuck_loading_screen(true, true, 15000, 10000, 14000));
-    CHECK(should_check_stuck_loading_screen(true, true, 16000, 10000, 14000));
+    // BUG-006: Stuck-loading-screen safety net waits 15s by default after skater spawn (with 2s retry)
+    // so TransitionManager and WorldPartitionLoadStateProvider always transition in naturally first
+    CHECK(!should_check_stuck_loading_screen(false, true, 30000, 10000, 0));
+    CHECK(!should_check_stuck_loading_screen(true, false, 30000, 10000, 0));
+    CHECK(!should_check_stuck_loading_screen(true, true, 24999, 10000, 0));
+    CHECK(should_check_stuck_loading_screen(true, true, 25000, 10000, 0));
+    CHECK(!should_check_stuck_loading_screen(true, true, 26000, 10000, 25000));
+    CHECK(should_check_stuck_loading_screen(true, true, 27000, 10000, 25000));
+
+    // BUG-006: WorldPartitionLoadStateProvider bounded settle unblock in splitscreen:
+    // - Singleplayer (splitscreen_active == false) is never overridden regardless of elapsed time.
+    // - Already-settled native_state (3) returns false (no override needed).
+    // - Custom maps unblock after 3.5s once subworlds finish loading (or 7.0s hard cap if a subworld stays busy).
+    // - Retail maps allow 8.0s for native quadrant settling (or 12.0s hard cap if a subworld stays busy).
+    CHECK(!should_unblock_world_partition_load_state(3u, true, true, true, false, 20000, 10000));
+    CHECK(!should_unblock_world_partition_load_state(0u, false, true, true, false, 99999, 10000));
+    CHECK(!should_unblock_world_partition_load_state(0u, true, false, true, false, 99999, 10000));
+    CHECK(!should_unblock_world_partition_load_state(0u, true, true, true, false, 20000, 0));
+    // Custom map timing (3500ms min, 7000ms max when subworld loading)
+    CHECK(!should_unblock_world_partition_load_state(0u, true, true, true, false, 13499, 10000));
+    CHECK(should_unblock_world_partition_load_state(0u, true, true, true, false, 13500, 10000));
+    CHECK(!should_unblock_world_partition_load_state(0u, true, true, true, true, 13500, 10000));
+    CHECK(!should_unblock_world_partition_load_state(0u, true, true, true, true, 16999, 10000));
+    CHECK(should_unblock_world_partition_load_state(0u, true, true, true, true, 17000, 10000));
+    // Retail map timing (8000ms min, 12000ms max when subworld loading)
+    CHECK(!should_unblock_world_partition_load_state(0u, true, true, false, false, 17999, 10000));
+    CHECK(should_unblock_world_partition_load_state(0u, true, true, false, false, 18000, 10000));
+    CHECK(!should_unblock_world_partition_load_state(0u, true, true, false, true, 18000, 10000));
+    CHECK(!should_unblock_world_partition_load_state(0u, true, true, false, true, 21999, 10000));
+    CHECK(should_unblock_world_partition_load_state(0u, true, true, false, true, 22000, 10000));
+
+    // BUG-006: Never dismiss RimeLoadScreen while TransitionManager is still TransitionedOut (3)
+    // or WaitingForWorldQuality (4), preventing exposure of the black "skate. EARLY ACCESS" curtain.
+    CHECK(can_dismiss_loading_screen_for_transition_state(false, 4u));
+    CHECK(can_dismiss_loading_screen_for_transition_state(true, 0u));
+    CHECK(can_dismiss_loading_screen_for_transition_state(true, 1u));
+    CHECK(can_dismiss_loading_screen_for_transition_state(true, 2u));
+    CHECK(!can_dismiss_loading_screen_for_transition_state(true, 3u));
+    CHECK(!can_dismiss_loading_screen_for_transition_state(true, 4u));
 
     // Live in-memory ProfileSettings (group0) takes precedence over stale disk skate.T
     const std::string live_opts =

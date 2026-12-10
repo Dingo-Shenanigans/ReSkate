@@ -51,6 +51,7 @@
 #include "Engine/Vfs/mod_list.h"
 #include "Engine/Vfs/mod_merge.h"
 #include "Extension/Skater/ai_skaters.h"
+#include "Extension/Splitscreen/splitscreen_scaling_model.h"
 #include "Extension/Splitscreen/splitscreen_service.h"
 #include "Extension/World/world_entities.h"
 #include "Extension/World/owned_bodies.h"
@@ -451,7 +452,7 @@ void lower(bool wanted, std::string_view why) {
 void keep() {
     if (!saved) return;
     try {
-        if (const auto current = dingosdk::named_setting_value(setting); current && value_of(*current) != lowered_value) {
+        if (const auto current = dingosdk::named_setting_value(setting); current && value_of(*current) > lowered_value) {
             saved = *current;
             (void)dingosdk::change_named_setting(setting, "1", false);
         }
@@ -506,6 +507,12 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
         if (const auto chosen = mesh_pool::player_kb()) {
             kb = chosen;
             how = needs + "the size set in the launcher";
+        } else if (dingosdk::splitscreen::is_splitscreen_active() || dingosdk::splitscreen::is_guest()) {
+            const std::uint32_t ss_players = (std::max)(2u, dingosdk::splitscreen::active_player_count());
+            kb = dingosdk::splitscreen::compute_splitscreen_custom_mesh_pool_kb(ss_players, bytes, card.memory);
+            short_of_room = (mesh_pool_map_kb != 0u && kb < mesh_pool_map_kb);
+            how = std::format("{}splitscreen {}P custom map on {:.1f} GB card",
+                              needs, ss_players, static_cast<double>(card.memory) / (1ull << 30));
         } else if (const auto budget = mesh_pool::budget_of(card)) {
             kb = custom_pool_kb(*budget, current, short_of_room);
             how = std::format("{}{} MB free of a {} MB budget", needs,
