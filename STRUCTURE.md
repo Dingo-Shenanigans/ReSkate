@@ -120,7 +120,7 @@ The game's native ABI and plain data models, no hooks:
 | `Rendering/` | draw packets, graphics controls |
 | `Settings/` | named settings, simulation time, multiplayer settings lock |
 | `Skater/` | first person, velocity boost, skater body, the rider's animation values |
-| `UI/` | game view, menu entries and scale, loading screen selection, the game's window for features outside the overlay (`game_window.h`) |
+| `UI/` | game view, menu entries and scale, loading screen selection |
 | `World/` | world model, layers, parks (rotation, randomization, editor), travel, custom level manifest, owned native bodies and their ray batches, and how one carries the local skater (`body_follow.h`: attachment, lease, refusal reasons, transform) |
 
 ## `Extension/`
@@ -143,7 +143,7 @@ commands and a `Test/` folder.
 | `Plugins/` | the Luau plugin host and its `reskate.*` API (see below) |
 | `Profile/` | offline profile storage: skater, progress, missions, objects, preferences |
 | `Progression/` | challenges, entitlements, neighborhood unlocks, fast travel unlock, rip score, board wear |
-| `Rendering/` | graphics controls and labels, display startup, replay export, the replay editor's exported videos for plugins (`export_videos`), plugin particles and surface decals |
+| `Rendering/` | graphics controls and labels, display startup, replay export, plugin particles and surface decals |
 | `ReplayKeyframes/` | replay keyframe curves and settings |
 | `Scripting/` | Lua startup, native blocking |
 | `Settings/` | gameplay/native/user settings, input bindings, engine tweaks, replay drafts |
@@ -187,9 +187,6 @@ The Luau plugin host. A plugin is a folder in `Mods/` with a `reskate-plugin.jso
 - `plugin_ui`, `plugin_sound`, `plugin_wave`, `plugin_http`, `plugin_session_feed`, `plugin_wire` — pages, audio, HTTP, multiplayer messages.
 - `plugin_picture`, `plugin_api_picture` — [`reskate.picture`](https://docs.reskate.dev/plugins/api/picture): a picture composed
   from drawing steps and written as a PNG, drawn off the client thread (WIC for pictures, DirectWrite for fonts; Windows only).
-- `plugin_api_videos` — [`reskate.videos`](https://docs.reskate.dev/plugins/api/videos): the replay editor's exported videos, listed
-  by their names and moved into a folder the player picks with Windows' folder picker, for client-only plugins. `Extension/Rendering/
-  export_videos` keeps the folders and does the file work (Windows only), off the client thread.
 - `plugin_zip_file` — a zip that is a file of a plugin's data folder ([`reskate.zip.list`, `reskate.files.unzip`](https://docs.reskate.dev/plugins/api/files)):
   listed from its directory alone, and unpacked off the client thread, each file streamed to disk and checked against its CRC.
 - `plugin_font`, `plugin_font_directwrite` — [a plugin's own fonts](https://docs.reskate.dev/plugins/api/overlay#your-own-fonts) (its

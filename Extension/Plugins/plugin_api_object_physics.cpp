@@ -10,6 +10,13 @@ struct ObjectPhysicsApi {
     }
 };
 namespace {
+// permitted, for a plugin that runs only on the player's game (its manifest's side "client").
+Plugin& client_permitted(lua_State* L, const char* permission, const char* api) {
+    auto& plugin = permitted(L, permission, api);
+    if (plugin.manifest().side != Side::client)
+        luaL_error(L, "%s requires a client-only plugin", api);
+    return plugin;
+}
 int physics(lua_State* L) {
     auto& plugin = client_permitted(L, "objects.physics", "reskate.objects.physics");
     const auto id = object_id(L, 1);

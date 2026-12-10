@@ -932,30 +932,6 @@ public:
     virtual void release_camera(std::string_view /*plugin*/) {}
     // "" while the plugin's view is the one shown, otherwise why not.
     virtual std::string camera_status(std::string_view /*plugin*/) { return unavailable; }
-    // ---- exported videos (reskate.videos; Extension/Rendering/export_videos.h) ---------------------------------------------
-    // The game's exported videos, by their files' names: newest first.
-    struct ExportedVideo {
-        std::string name;
-        std::uint64_t bytes{};
-        double written{}; // seconds since 1970
-        bool ready{};     // the game has let it go
-    };
-    virtual std::vector<ExportedVideo> exported_videos() { return {}; }
-    // What the plugin is told of the folder the player picked for its videos: the folder's name alone ("" none;
-    // export_videos::folder_name), never its path; the picker opened over the game ("" or why not); the folder forgotten;
-    // File Explorer opened on it.
-    virtual std::string video_folder(std::string_view /*plugin*/) { return {}; }
-    virtual std::string pick_video_folder(std::string_view /*plugin*/, std::string_view /*title*/) { return unavailable; }
-    virtual void forget_video_folder(std::string_view /*plugin*/) {}
-    virtual std::string open_video_folder(std::string_view /*plugin*/) { return unavailable; }
-    // One of them moved into that folder on a thread of its own ("" started, or why not), and how the moves ended since
-    // the plugin last asked: `to` its name in the folder, `why` what went wrong, or both when it was copied there but the
-    // game's file could not be deleted (export_videos::Moved).
-    virtual std::string move_video(std::string_view /*plugin*/, std::string_view /*name*/) { return unavailable; }
-    struct VideoMove {
-        std::string name, to, why;
-    };
-    virtual std::vector<VideoMove> video_moves(std::string_view /*plugin*/) { return {}; }
     // ---- lights (reskate.world.light; Extension/World/plugin_lights.h) ---------------------------------------------------
     // A spot light of the plugin's own, as plugin_lights keeps it (the one struct, handed on whole). None takes it away.
     using WorldLight = plugin_lights::Light;
