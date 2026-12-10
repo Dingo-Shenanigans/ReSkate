@@ -5,9 +5,10 @@
 #include <vector>
 
 // Our lists' allocators in rings (allocator_rings.h): the shader's ring is its own, so the copies using all of theirs
-// never leave the shader's draw without one.
+// never leave the shader's draw without one, and the copies' ring is large enough not to run out while a few frames
+// are queued.
 namespace {
-using Ring = dingosdk::world_shader::detail::AllocatorRing<16>;
+using namespace dingosdk::world_shader::detail;
 int failures = 0;
 
 void expect(bool condition, const char* what) {
@@ -16,19 +17,22 @@ void expect(bool condition, const char* what) {
     std::printf("FAIL: %s\n", what);
 }
 
-// Frames as the game's queue runs them with the GPU `lag` frames behind: each frame the scene's stencil is copied three
-// times and the world's depth twice (the most seen with an upscaler), then the shader draws once. A list is fenced with the
-// next value; before a frame the GPU has finished the frames up to `lag` before it. How many frames the shader missed.
+// Frames as the game's queue runs them with `queued` frames waiting on the GPU: before a frame the GPU has finished every
+// frame up to the one `queued` before the last (0: the last one is done). Each frame the copies are made `copies` times
+// (with an upscaler the scene's stencil up to three times and the world's depth up to twice), then the shader draws once.
+// Each list is fenced with the next value. How many shader draws and copies went without an allocator.
 struct Missed {
     int shader = 0, copies = 0;
 };
-Missed run(int lag, Ring& shader_ring, Ring& copy_ring, int frames = 200) {
+template <std::size_t S, std::size_t C>
+Missed run(int queued, int copies, AllocatorRing<S>& shader_ring, AllocatorRing<C>& copy_ring, int frames = 200) {
     Missed missed;
     std::uint64_t value = 0;
     std::vector<std::uint64_t> frame_end;
     for (int f = 0; f < frames; ++f) {
-        const std::uint64_t completed = f - lag >= 0 ? frame_end[static_cast<std::size_t>(f - lag)] : 0;
-        for (int copy = 0; copy < 5; ++copy) {
+        const int done = f - queued - 1;
+        const std::uint64_t completed = done >= 0 ? frame_end[static_cast<std::size_t>(done)] : 0;
+        for (int copy = 0; copy < copies; ++copy) {
             if (!copy_ring.next_free(completed)) {
                 ++missed.copies;
                 continue;
@@ -46,44 +50,59 @@ Missed run(int lag, Ring& shader_ring, Ring& copy_ring, int frames = 200) {
 int main() {
     {
         // Taken in turn, each free again once the GPU is past its fence.
-        Ring ring;
-        expect(ring.next_free(0), "a ring never used is free");
+        AllocatorRing<16> ring;
+        expect(ring.next_free(0) && ring.peek() == 0, "a ring never used is free, from its first");
         const auto a = ring.take();
         ring.fenced(a, 5);
-        expect(a == 0 && ring.last() == 0 && ring.next == 1, "the first taken is 0, and the ring moves on");
+        expect(a == 0 && ring.last() == 0 && ring.peek() == 1, "the first taken is 0, and the ring moves on");
         for (int k = 1; k < 16; ++k) ring.fenced(ring.take(), 5 + static_cast<std::uint64_t>(k));
-        expect(ring.next == 0 && ring.last() == 15, "round again after sixteen");
+        expect(ring.peek() == 0 && ring.last() == 15, "round again after sixteen");
         expect(!ring.next_free(4), "not free while the GPU is short of its fence");
         expect(ring.next_free(5), "free once the GPU is past it");
         ring.clear();
-        expect(ring.next == 0 && ring.next_free(0), "cleared: as new");
+        expect(ring.peek() == 0 && ring.next_free(0), "cleared: as new");
     }
     {
-        // Two rings: with the GPU up to sixteen frames behind the shader always gets its allocator, the copies using all of
-        // theirs (from five frames behind, sixteen copies' worth, some go without, leaving the last copy standing).
-        for (int lag = 1; lag <= 16; ++lag) {
-            Ring shader_ring, copy_ring;
-            const auto missed = run(lag, shader_ring, copy_ring);
-            if (missed.shader != 0) std::printf("  lag %d: the shader missed %d frames\n", lag, missed.shader);
+        // The shader's own ring: with up to fifteen frames queued it always gets its allocator, the copies (five a frame,
+        // the most seen) using all of theirs.
+        for (int queued = 0; queued <= 15; ++queued) {
+            AllocatorRing<shader_allocators> shader_ring;
+            AllocatorRing<copy_allocators> copy_ring;
+            const auto missed = run(queued, 5, shader_ring, copy_ring);
+            if (missed.shader != 0) std::printf("  %d frames queued: the shader missed %d frames\n", queued, missed.shader);
             expect(missed.shader == 0, "the shader never goes without an allocator while the copies have their own ring");
         }
-        Ring shader_ring, copy_ring;
-        expect(run(5, shader_ring, copy_ring).copies > 0, "five frames behind, copies go without: their ring is used up, not the shader's");
     }
     {
-        // One ring for all of them, as before: the GPU three frames behind and the shader went without on about every other frame.
-        Ring shared;
-        const auto missed = run(3, shared, shared);
-        std::printf("  one shared ring, three frames behind: the shader missed %d of 200 frames\n", missed.shader);
+        // The copies' ring: with up to five frames queued not one copy goes without, at five copies a frame; past that,
+        // some do (the last copy then stands), never the shader.
+        for (int queued = 0; queued <= 5; ++queued) {
+            AllocatorRing<shader_allocators> shader_ring;
+            AllocatorRing<copy_allocators> copy_ring;
+            const auto missed = run(queued, 5, shader_ring, copy_ring);
+            if (missed.copies != 0) std::printf("  %d frames queued: %d copies went without\n", queued, missed.copies);
+            expect(missed.copies == 0, "no copy goes without an allocator while five frames or fewer are queued");
+        }
+        AllocatorRing<shader_allocators> shader_ring;
+        AllocatorRing<copy_allocators> copy_ring;
+        const auto missed = run(6, 5, shader_ring, copy_ring);
+        expect(missed.copies > 0 && missed.shader == 0, "six frames queued: copies go without, the shader does not");
+    }
+    {
+        // One ring of sixteen for all of them, as before: with two frames queued the shader went without on many frames.
+        AllocatorRing<16> shared;
+        const auto missed = run(2, 5, shared, shared);
+        std::printf("  one shared ring, two frames queued: the shader missed %d of 200 frames\n", missed.shader);
         expect(missed.shader > 50, "one shared ring: the copies leave the shader none on many frames (the blinking this fixes)");
     }
     {
-        // The views: a copy, a shader draw and a draw inside the game's list never share a part of the heap.
+        // The views: a copy, a shader draw and a draw inside the game's list never share a part of the heap, and none is
+        // past it.
         std::set<std::size_t> parts;
-        for (std::size_t at = 0; at < 16; ++at) parts.insert(dingosdk::world_shader::detail::shader_views_part(at));
-        for (std::size_t slot = 0; slot < 4; ++slot) parts.insert(dingosdk::world_shader::detail::inside_views_part(16, slot));
-        for (std::size_t at = 0; at < 16; ++at) parts.insert(dingosdk::world_shader::detail::copy_views_part(16, 4, at));
-        expect(parts.size() == 36 && *parts.rbegin() == 35, "36 parts, each its own, none past the heap's");
+        for (std::size_t at = 0; at < shader_allocators; ++at) parts.insert(shader_views_part(at));
+        for (std::size_t slot = 0; slot < inside_draws; ++slot) parts.insert(inside_views_part(slot));
+        for (std::size_t at = 0; at < copy_allocators; ++at) parts.insert(copy_views_part(at));
+        expect(parts.size() == views_parts && *parts.rbegin() == views_parts - 1, "every list its own part, none past the heap's");
     }
     if (failures == 0) std::printf("allocator rings: all passed\n");
     return failures == 0 ? 0 : 1;

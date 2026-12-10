@@ -132,14 +132,14 @@ constexpr UINT64 measure_slice = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
 static_assert(measure_slice >= measure_pitch && measure_slice % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT == 0);
 // Command allocators of the shader's draw, one a frame, and the GPU runs frames behind; with eight, shared with the
 // depth's copy then, a frame now and then found none free and went without the snow (2026-11-11).
-constexpr std::size_t allocator_count = 16;
+constexpr std::size_t allocator_count = detail::shader_allocators;
 // The copies' own (the world's depth with its body pass, the scene's stencil with an upscaler: allocator_rings.h), so the
-// shader's are its alone. As many: the body pass's timestamps and vertices are kept for each of them. Their views come after
+// shader's are its alone. The body pass's timestamps and vertices are kept for each of them, and their views come after
 // the draws inside the game's lists' (copy_views_part).
-constexpr std::size_t copy_allocator_count = 16;
+constexpr std::size_t copy_allocator_count = detail::copy_allocators;
 // The draws inside the game's own lists (draw_inside): each its own part of the upload buffer and its own views, after
 // the allocators'. Four: the GPU is done with one by the time it comes round again.
-constexpr std::size_t inside_ring = 4;
+constexpr std::size_t inside_ring = detail::inside_draws;
 // The measurements' slots in the readback buffer: one each allocator's list, then one each draw inside a game's list.
 constexpr std::size_t measure_slots = allocator_count + inside_ring;
 // The timestamps: two for each layer drawn by each of the shader's allocators' lists, then two for the body pass of each of
@@ -470,7 +470,8 @@ struct Shared {
     using Memory = Memories::Memory;
     Memories memories;
     bool said_memory_failed{};
-    // Eight: the GPU runs frames behind, and with three every other frame found none free (2026-11-10).
+    // The shader draw's, its alone (copy_allocators are the copies'): the GPU runs frames behind, and with three every other
+    // frame found none free (2026-11-10).
     std::array<ComPtr<ID3D12CommandAllocator>, allocator_count> allocators;
     detail::AllocatorRing<allocator_count> shader_ring; // the shader draw's allocators (allocator_rings.h)
     // The copies' own (snapshot_depth, snapshot_scene_stencil), so they never take the shader's.
@@ -1310,7 +1311,7 @@ bool build_list(Shared& s) {
         s.upload_cpu = static_cast<std::uint8_t*>(cpu);
         D3D12_DESCRIPTOR_HEAP_DESC views{};
         views.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        views.NumDescriptors = views_each * static_cast<UINT>(s.allocators.size() + inside_ring + s.copy_allocators.size());
+        views.NumDescriptors = views_each * static_cast<UINT>(detail::views_parts); // (the shader's allocators', the draws inside the game's lists', the copies')
         views.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         D3D12_DESCRIPTOR_HEAP_DESC targets{};
         targets.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
@@ -1874,16 +1875,27 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, st
                         stencil_read == DXGI_FORMAT_UNKNOWN ? "not readable" : s.stencil_state_known ? "not in a readable state" : "not seen moved yet");
     }
     if (!s.copy_ring.next_free(s.fence->GetCompletedValue())) {
-        ++s.outcomes["the depth not copied: none of the copies' allocators free"];
+        ++s.outcomes["depth copies not made: none of the copies' allocators free"];
         return false;
     }
-    const std::size_t at = s.copy_ring.next;
+    const std::size_t at = s.copy_ring.peek();
     if (FAILED(s.copy_allocators[at]->Reset()) || FAILED(s.list->Reset(s.copy_allocators[at].Get(), nullptr))) return false;
     s.copy_ring.take();
-    const std::size_t views_at = detail::copy_views_part(allocator_count, inside_ring, at); // (its own views: a shader draw may hold the same number)
+    const std::size_t views_at = detail::copy_views_part(at); // (its own views: a shader draw may hold the same number)
     const UINT view_step = s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     auto view = s.views->GetCPUDescriptorHandleForHeapStart();
-    view.ptr += SIZE_T{view_step} * (views_each * views_at + 1); // t1 of this allocator's views
+    view.ptr += SIZE_T{view_step} * views_each * views_at; // t0 of this allocator's views
+    {
+        // t0, the picture: not read here, a null view (every view the root signature's table holds is a valid one). These
+        // views are the copies' own, so no shader draw writes it for them, and without an upscaler no stencil copy does.
+        D3D12_SHADER_RESOURCE_VIEW_DESC picture_view{};
+        picture_view.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        picture_view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        picture_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        picture_view.Texture2D.MipLevels = 1;
+        s.device->CreateShaderResourceView(nullptr, &picture_view, view);
+    }
+    view.ptr += view_step; // t1: the game's depth
     D3D12_SHADER_RESOURCE_VIEW_DESC depth_view{};
     depth_view.Format = read;
     depth_view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -2019,13 +2031,13 @@ bool snapshot_scene_stencil(Shared& s, ID3D12CommandQueue* queue, ExecuteFn orig
         return false;
     }
     if (!s.copy_ring.next_free(s.fence->GetCompletedValue())) {
-        ++s.outcomes["the scene's stencil not copied: none of the copies' allocators free"];
+        ++s.outcomes["scene stencil copies not made: none of the copies' allocators free"];
         return false;
     }
-    const std::size_t at = s.copy_ring.next;
+    const std::size_t at = s.copy_ring.peek();
     if (FAILED(s.copy_allocators[at]->Reset()) || FAILED(s.list->Reset(s.copy_allocators[at].Get(), nullptr))) return false;
     s.copy_ring.take();
-    const std::size_t views_at = detail::copy_views_part(allocator_count, inside_ring, at); // (its own views: a shader draw may hold the same number)
+    const std::size_t views_at = detail::copy_views_part(at); // (its own views: a shader draw may hold the same number)
     // This allocator's views: t4 the scene's stencil plane, the others null (every view the table holds is a valid one).
     const UINT view_step = s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     auto view = s.views->GetCPUDescriptorHandleForHeapStart();
@@ -2497,7 +2509,7 @@ bool record_shader(Shared& s) {
         s.why = "no command allocator free";
         return false;
     }
-    const std::size_t at = s.shader_ring.next;
+    const std::size_t at = s.shader_ring.peek();
     auto& a = asked();
     std::lock_guard asked_lock(a.mutex);
     // What this allocator's last list measured: the GPU is done with it.
@@ -2550,7 +2562,7 @@ bool record_shader(Shared& s) {
     // coordinates.
     const UINT view_step = s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     auto view = s.views->GetCPUDescriptorHandleForHeapStart();
-    view.ptr += SIZE_T{view_step} * views_each * at; // this allocator's own views
+    view.ptr += SIZE_T{view_step} * views_each * detail::shader_views_part(at); // this allocator's own views
     D3D12_SHADER_RESOURCE_VIEW_DESC picture_view{};
     picture_view.Format = s.colour_format;
     picture_view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -2593,7 +2605,7 @@ bool record_shader(Shared& s) {
     fill_slice(s, a, drawn, slice, s.data_uploaded[at], s.heights_uploaded[at], data_at, camera.camera, camera.focal, width, height, have_last);
     const auto upload = s.upload->GetGPUVirtualAddress() + at * upload_slice;
     auto table = s.views->GetGPUDescriptorHandleForHeapStart();
-    table.ptr += UINT64{view_step} * views_each * at;
+    table.ptr += UINT64{view_step} * views_each * detail::shader_views_part(at);
     const auto move = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to_state) { transition(list, r, from, to_state); };
     // The measurements first, on the picture as the game drew it, copied out for the CPU (take_light, take_measurements):
     // every frame, for the picture's brightness; the near distance's only with an anchor set.
@@ -3045,7 +3057,7 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
     // Views: the picture's copy, our copies of the depth and the stencil, and the body's coordinates, in this draw's own four
     // after the allocators'.
     const UINT view_step = s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    const UINT first_view = views_each * static_cast<UINT>(part);
+    const UINT first_view = views_each * static_cast<UINT>(detail::inside_views_part(slot));
     auto view = s.views->GetCPUDescriptorHandleForHeapStart();
     view.ptr += SIZE_T{view_step} * first_view;
     D3D12_SHADER_RESOURCE_VIEW_DESC picture_view{};
