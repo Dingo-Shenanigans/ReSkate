@@ -220,6 +220,11 @@ Plugin& permitted(lua_State* L, const char* permission, const char* what) {
     need(L, plugin, permission, what);
     return plugin;
 }
+Plugin& client_permitted(lua_State* L, const char* permission, const char* what) {
+    auto& plugin = permitted(L, permission, what);
+    if (plugin.manifest().side != Side::client) luaL_error(L, "%s requires a client-only plugin", what);
+    return plugin;
+}
 Game& game_of(Plugin& plugin) { return plugin.services_.game(); }
 bool within(double now, double& second, int& count, int most) {
     if (now - second >= 1000) {
@@ -974,6 +979,7 @@ void Api::install(Plugin& plugin, lua_State* L) {
     install_values_api(plugin, L);
     install_files_api(plugin, L);
     install_picture_api(plugin, L);
+    install_videos_api(plugin, L);
     readonly();
     lua_setglobal(L, "reskate");
     lua_pushcfunction(L, ApiFunctions::print, "print");
