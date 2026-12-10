@@ -73,10 +73,7 @@ namespace {
 // Extension/Multiplayer/Session/skater_copy.h): this game's alone, never in a session, nothing sent.
 // "replay" grants nothing yet: no API checks it. It stays known so a manifest that lists it still
 // loads (an unknown permission refuses the whole manifest).
-// "videos" moves the videos the game exports from its replay editor into a folder the player picks for the plugin
-// with Windows' folder picker (reskate.videos; Extension/Rendering/export_videos.h): the plugin names them by their
-// files' names alone, never has a path, and reads or writes no file of the player's.
-constexpr std::array<std::string_view, 76> permissions{
+constexpr std::array<std::string_view, 75> permissions{
     "console", "storage", "overlay", "menu", "ui.screen", "input", "input.lease", "input.capture", "input.write", "hud", "events.tricks", "events.skater",
     "skater.read", "skater.teleport", "skater.control", "skater.animation", "trainer", "camera",
     "world.raycast", "world.vehicles", "world.physics", "world.physics.observe", "world.physics.reuse", "world.physics.follow", "world.objects", "world.entities", "world.environment", "world.ai", "travel", "session.read",
@@ -84,7 +81,7 @@ constexpr std::array<std::string_view, 76> permissions{
     "chat.send", "chat.local", "chat.commands", "server", "server.parks", "throwdowns", "replay", "music", "progression.read", "settings.read", "audio.ui", "audio", "outfit", "board", "mods.read",
     "events.physics", "game.speed", "files", "variants", "settings.write", "room", "capture", "effects", "events.physics.geometry", "viewmodel", "strings", "outfit.stand_ins",
     "objects.physics", "marker.read", "ui.models", "hud.score", "effects.game", "screen.shader", "world.shader", "world.sets", "skater.copy",
-    "files.folders", "music.listen", "game.listen", "videos"};
+    "files.folders", "music.listen", "game.listen"};
 // "files.folders" reads and writes files in folders beside the game that the manifest's "folders" names
 // (reskate.files with "<folder>:<path>"): for files a player keeps, shares or brings from another tool,
 // where a data folder under Mods would hide them. Never one of the game's or ReSkate's own folders.

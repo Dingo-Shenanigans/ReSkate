@@ -13,7 +13,6 @@
 #include "chat_emotes.h"
 #include "input_capture.h"
 #include "cursor.h"
-#include "Engine/Game/UI/game_window.h"
 #include <algorithm>
 #include <chrono>
 #include <dxgi1_6.h>
@@ -464,7 +463,6 @@ bool setup_graphics() {
         return false;
     }
     s.window.store(description.OutputWindow);
-    publish_game_window(description.OutputWindow);
     {
         std::lock_guard lock(s.window_hook_mutex);
         auto& hook = s.window_hooks[description.OutputWindow];

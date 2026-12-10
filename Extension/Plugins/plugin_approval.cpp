@@ -98,7 +98,6 @@ constexpr Capability capabilities[] = {
     {"room", "GAME", Risk::red, "Open and control the character room, where others see your skater"},
     {"game.speed", "GAME", Risk::amber, "Control slow motion and the speed of the game"},
     {"replay", "GAME", Risk::grey, "Use replays"},
-    {"videos", "GAME", Risk::amber, "Move the videos you export into a folder you pick (it sees the folder's name)"},
     {"variants", "GAME", Risk::grey, "Choose which variant of its mod your game loads"},
     {"progression.read", "GAME", Risk::grey, "Read your progression"},
     {"mods.read", "GAME", Risk::grey, "Read your installed mods and their content"},
@@ -351,15 +350,12 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
         } else if (group.category == "FILES") {
             actions.push_back("read and write files in its own data folder");
         } else if (group.category == "GAME") {
-            // (Short, and the two reads in one line: the question with every permission stays under 3500 characters.)
-            if (has("game.speed")) actions.push_back("set game speed and slow motion");
+            if (has("game.speed")) actions.push_back("control game speed and slow motion");
             if (has("room")) actions.push_back("open and control the character room, where others see your skater");
             if (has("replay")) actions.push_back("use replays");
-            if (has("videos")) actions.push_back("move exported videos");
-            if (has("variants")) actions.push_back("choose its mod's variants");
-            if (has("progression.read") && has("mods.read")) actions.push_back("read progression, installed mods and content");
-            else if (has("progression.read")) actions.push_back("read progression");
-            else if (has("mods.read")) actions.push_back("read installed mods and content");
+            if (has("variants")) actions.push_back("choose variants for its mod");
+            if (has("progression.read")) actions.push_back("read progression");
+            if (has("mods.read")) actions.push_back("read installed mods and their content");
         } else if (group.category == "BASIC") {
             if (has("storage")) actions.push_back("keep its own saved data");
             if (has("console")) actions.push_back("add console commands");
