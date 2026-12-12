@@ -151,7 +151,11 @@ struct Refusals {
             if (keys.empty()) keys_unsure = false;
             return count && refused(text);
         }
-        if (kind == "TRACK") played();
+        // (PLAYED is the game's own word, said when a second of a song's sound has come from the
+        // device: spotify_device.cpp. It used to be the device's TRACK, which says a song was
+        // loaded: one whose key did not come can load all the same, to give no sound, and the
+        // count started again for it.)
+        if (kind == "PLAYED") played();
         else if (kind == "CONNECTED" || kind == "DISCONNECTED") session_changed();
         return false;
     }

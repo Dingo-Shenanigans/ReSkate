@@ -107,6 +107,29 @@ fn key_answered(text: &str) -> &'static str {
     if text.ends_with("{ audio key error }") { "answered" } else { "unanswered" }
 }
 
+/// The code in librespot's "error audio key <hex> <hex>", its second number: 1 when Spotify refuses
+/// the key outright, 2 when it asks for fewer requests.
+fn key_error(text: &str) -> Option<u32> {
+    let mut numbers = text.strip_prefix("error audio key ")?.split(' ');
+    let (_, code) = (u32::from_str_radix(numbers.next()?, 16).ok()?, u32::from_str_radix(numbers.next()?, 16).ok()?);
+    numbers.next().is_none().then_some(code)
+}
+
+/// When Spotify last refused a key outright (code 1), and when it last answered an ask for one
+/// with any other error.
+static KEY_ERRORS: Mutex<(Option<std::time::Instant>, Option<std::time::Instant>)> = Mutex::new((None, None));
+
+/// Whether asking again for a song whose key Spotify answered with an error is worth it, by how
+/// long ago Spotify last refused a key outright and last gave any other error. A refusal is the
+/// same however often it is asked (librespot's issue 1649: the account gets no keys on a device
+/// like this), and the song asked for again was only refused again, twice, which held up the
+/// game's giving up on the device (spotify_device_policy.h). The error is logged from another
+/// thread than the song's load, with no song in it, so which of two songs loading at once it was
+/// for is not known: it is asked again when there was any other error lately, as before.
+fn worth_asking_again(refused: Option<Duration>, other: Option<Duration>) -> bool {
+    !(refused.is_some_and(|ago| ago < Duration::from_secs(2)) && other.is_none_or(|ago| ago > Duration::from_secs(10)))
+}
+
 /// This library's own log, told to the game as well.
 struct Log;
 impl log::Log for Log {
@@ -120,6 +143,11 @@ impl log::Log for Log {
             return;
         }
         let text = record.args().to_string();
+        if let Some(code) = key_error(&text) {
+            if let Ok(mut errors) = KEY_ERRORS.lock() {
+                if code == 1 { errors.0 = Some(std::time::Instant::now()) } else { errors.1 = Some(std::time::Instant::now()) }
+            }
+        }
         if let Some(uri) = loading_uri(&text) {
             LOADING.with(|loading| uri.clone_into(&mut loading.borrow_mut()));
             if let Ok(mut first) = FIRST_LOADED.lock() {
@@ -135,8 +163,11 @@ impl log::Log for Log {
                 // answered with an error (its code is only in that line: librespot does not hand it
                 // to the song's load) or no answer came.
                 tell(&["NO_KEY", &uri, key_answered(&text)]);
-                if let Some(ask) = ASK.get() {
-                    let _ = ask.send(format!("retry {uri}"));
+                let (refused, other) = KEY_ERRORS.lock().map(|errors| (errors.0.map(|at| at.elapsed()), errors.1.map(|at| at.elapsed()))).unwrap_or((None, None));
+                if key_answered(&text) == "unanswered" || worth_asking_again(refused, other) {
+                    if let Some(ask) = ASK.get() {
+                        let _ = ask.send(format!("retry {uri}"));
+                    }
                 }
             }
         }
@@ -527,7 +558,12 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
                     Ok(())
                 }
                 Some("quit") => {
-                    let _ = spirc.shutdown();
+                    // (A moment for the session to end as it should, which tells Spotify the device
+                    // is gone: left at once, its work was dropped with this, and Spotify was left to
+                    // find the device gone by itself.)
+                    if spirc.shutdown().is_ok() {
+                        let _ = tokio::time::timeout(Duration::from_secs(3), &mut task).await;
+                    }
                     return;
                 }
                 _ => Ok(()),
@@ -639,6 +675,32 @@ mod tests {
         assert_eq!(key_answered("Unable to load key, continuing without decryption: Service unavailable { audio key error }"), "answered");
         assert_eq!(key_answered("Unable to load key, continuing without decryption: Aborted { audio key response timeout }"), "unanswered");
         assert_eq!(key_answered("Unable to load key, continuing without decryption: Aborted { other end of channel disconnected }"), "unanswered");
+    }
+
+    #[test]
+    fn the_code_of_a_key_error() {
+        assert_eq!(key_error("error audio key 0 1"), Some(1));
+        assert_eq!(key_error("error audio key 0 2"), Some(2));
+        assert_eq!(key_error("error audio key 0 1f"), Some(0x1f));
+        assert_eq!(key_error("error audio key 0"), None);
+        assert_eq!(key_error("error audio key 0 1 2"), None);
+        assert_eq!(key_error("error audio key x 1"), None);
+        assert_eq!(key_error("Unable to load key, continuing without decryption: Service unavailable { audio key error }"), None);
+    }
+
+    #[test]
+    fn a_refused_song_is_not_asked_for_again() {
+        let ago = |seconds| Some(Duration::from_millis(seconds));
+        // (Refused just now, and nothing else lately.)
+        assert!(!worth_asking_again(ago(5), None));
+        assert!(!worth_asking_again(ago(5), ago(60_000)));
+        // (Spotify asked for fewer requests: that goes away, as before.)
+        assert!(worth_asking_again(None, ago(5)));
+        assert!(worth_asking_again(None, None));
+        // (Both lately: which the song's own was is not known.)
+        assert!(worth_asking_again(ago(5), ago(3_000)));
+        // (A refusal from a while ago is not this song's.)
+        assert!(worth_asking_again(ago(30_000), None));
     }
 
     #[test]

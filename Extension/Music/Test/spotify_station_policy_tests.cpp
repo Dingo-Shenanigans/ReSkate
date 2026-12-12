@@ -36,6 +36,21 @@ int main() {
     check(policy::on_entry(false, Picked::none, false, true) == OnEntry::play, "the plain station without the device, as the first: the player is asked to play");
     check(policy::on_entry(false, Picked::none, false, false) == OnEntry::nothing, "and when another station was on before: nothing");
 
+    // The device was given up on while a station was on: the Spotify app takes over.
+    {
+        using policy::TakeOver;
+        int asked{};
+        const auto has = [&] { ++asked; return true; };
+        const auto has_none = [&] { ++asked; return false; };
+        check(policy::take_over(true, 0, has) == TakeOver::heard && asked == 0, "the app's sound is coming: nothing is started over it");
+        check(policy::take_over(false, 0, has) == TakeOver::playlist && asked == 1, "the first try: the playlist the device stopped over is started in the app");
+        check(policy::take_over(false, 0, has_none) == TakeOver::play && asked == 2, "with no playlist to start: the app is asked to play what it has");
+        check(policy::take_over(false, 1, has) == TakeOver::play && asked == 2, "a later try: the app is asked to play, and the playlist is not begun over");
+        check(policy::take_over(false, 2, has) == TakeOver::play && asked == 2, "and the one after");
+        check(policy::take_over(true, 2, has) == TakeOver::heard && asked == 2, "until its sound comes");
+        check(policy::take_over_after_ms + (policy::most_take_overs - 1) * policy::take_over_again_ms < policy::picked_for_device_ms, "the tries are over while the pick still counts as the one stopped over");
+    }
+
     if (failures == 0) std::printf("spotify_station_policy: all passed\n");
     return failures == 0 ? 0 : 1;
 }

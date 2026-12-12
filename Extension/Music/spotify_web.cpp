@@ -66,6 +66,10 @@ constexpr std::uint64_t renew_again_ms = 60'000;
 std::uint64_t refused_for_wait{};
 // Whose the playlists last fetched are (Spotify's id for the account).
 std::string known_user;
+// The playlist last started on the game's own device (play), at which track, and when: started
+// again in the Spotify app if the device is given up on over it (play_again_here). Under the mutex.
+std::string device_playlist, device_track;
+std::uint64_t device_picked_at{};
 
 void say(logging::Level level, const std::string& text) noexcept {
     try {
@@ -781,7 +785,11 @@ bool start_playlist(const std::string& playlist, const std::string& track) {
         }
     }
     const auto body = wanted.dump();
-    auto reply = api(L"PUT", "/v1/me/player/play", body);
+    // (The game's own device was on and has stopped for this run, spotify_device.h: Spotify may
+    // take it for the active player for a while yet, and what plays on another device is not heard
+    // in the game. This computer's is asked for, as when none is active.)
+    const bool to_this_computer = spotify_device::off() != spotify_device::Off::none;
+    auto reply = to_this_computer ? Reply{404} : api(L"PUT", "/v1/me/player/play", body);
     if (reply.status == 404) { // no player of theirs is the active one: this computer's is made it
         std::string device;
         const auto devices = api(L"GET", "/v1/me/player/devices");
@@ -801,6 +809,9 @@ bool start_playlist(const std::string& playlist, const std::string& track) {
                 };
                 bool this_computer{};
                 for (std::size_t i = 0; i < list.size() && !this_computer; ++i) {
+                    // (Not the game's own device, a "Computer" too: this is asked when it is not the
+                    // player, and Spotify can list it for a while after it has stopped.)
+                    if (list.at(i).value("name", "") == spotify_device::name) continue;
                     this_computer = same_name(list.at(i).value("name", ""));
                     if (this_computer || device.empty() || list.at(i).value("type", "") == "Computer") device = list.at(i).value("id", "");
                 }
@@ -925,6 +936,12 @@ void play(const std::string& playlist, const std::string& track) {
     // (A pick held through Spotify's wait is let go: this one is newer.)
     if (spotify_device::connected()) {
         forget_pick();
+        {
+            std::lock_guard lock(mutex);
+            device_playlist = playlist;
+            device_track = track;
+            device_picked_at = GetTickCount64();
+        }
         if (playlist != liked_songs) return spotify_device::load("spotify:playlist:" + playlist, track);
         // (Five hundred at the most, from the picked song on, or the last five hundred when it is
         // near the end: before more than fifty were fetched there were never more.)
@@ -946,6 +963,17 @@ void play(const std::string& playlist, const std::string& track) {
         return;
     }
     ask("play " + playlist + (track.empty() ? std::string() : " " + track));
+}
+bool play_again_here(std::uint64_t within_ms) {
+    std::string playlist, track;
+    {
+        std::lock_guard lock(mutex);
+        if (refresh_token.empty() || device_playlist.empty() || GetTickCount64() - device_picked_at > within_ms) return false;
+        playlist = std::exchange(device_playlist, {});
+        track = device_track;
+    }
+    play(playlist, track);
+    return true;
 }
 std::vector<Playlist> playlists() {
     std::lock_guard lock(mutex);

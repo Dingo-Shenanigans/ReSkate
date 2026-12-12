@@ -525,14 +525,17 @@ function render(s) {
   else { $('npCover').removeAttribute('src'); $('npCover').dataset.src = ''; }
 
   // Spotify.
-  const d = s.device, a = s.account, off = /^Spotify device: off/.test(d.text), premium = /not Premium/.test(d.text);
+  const d = s.device, a = s.account, off = !!d.off, premium = d.off === 'not_premium', refused = d.off === 'keys_refused', before = d.off === 'refused_before';
   const linked = d.connected || d.in_use;
-  step('spStep1', linked ? 'done' : 'now');
+  // (Picking ReSkate again does not help a device stopped for this run, except with another, Premium, account.)
+  step('spStep1', linked || (off && !premium) ? 'done' : 'now');
   step('spStep2', linked ? (s.station ? 'done' : 'now') : '');
   step('spStep3', a.signed_in ? 'done' : '');
-  $('spDeviceNote').className = 'note' + (premium ? ' bad' : linked ? ' ok' : '');
-  $('spDeviceNote').textContent = premium ? 'That Spotify account is not Premium. Spotify only lets Premium accounts play to a device, so it was removed. Sign in to Spotify with a Premium account and pick ReSkate again.'
-    : off ? 'The Spotify device stopped for this session. Restart the game to bring it back.'
+  $('spDeviceNote').className = 'note' + (premium || refused || before ? ' bad' : linked ? ' ok' : '');
+  $('spDeviceNote').textContent = premium ? 'That Spotify account is not Premium. Spotify only lets Premium accounts play to a device, so it was removed. ReSkate goes on through Spotify’s own app on this PC instead: play there, with “This computer” as its device, and the game takes its sound from there. With a Premium account, pick ReSkate in Spotify again.'
+    : before ? 'Spotify refused this account the songs on the ReSkate device the last time it was tried, so ReSkate goes through Spotify’s own app on this PC: play there, with “This computer” as its device, and the game takes its sound from there. To try the device again, pick ReSkate in Spotify’s device list and play a song. If it plays, ReSkate uses the device again from then on.'
+    : refused ? 'Spotify refused this account the songs on the ReSkate device, song after song. Spotify does this to some accounts, and restarting the game does not change it. ReSkate goes on through Spotify’s own app on this PC instead, and the game takes its sound from there: if nothing is heard, press play in that app, with “This computer” as its device. The device is off until the game is restarted. To try it again after that, pick ReSkate in Spotify’s device list and play a song: if it plays, ReSkate uses the device again from then on.'
+    : off ? 'The Spotify device stopped on a fault of its own. Restart the game to bring it back.'
     : d.connected ? 'Connected' + ((d.text.match(/\(([^)]+)\)/) || [])[1] ? ' as ' + d.text.match(/\(([^)]+)\)/)[1] : '') + '.'
     : d.in_use ? 'Remembered from last time. It connects by itself.'
     : /starting/.test(d.text) ? 'Starting up…'
@@ -547,7 +550,7 @@ function render(s) {
   $('spProblem').textContent = a.problem || '';
   const pl = $('playlists'); pl.innerHTML = '';
   for (const p of a.playlists) { const li = document.createElement('li'), n = document.createElement('span'), c = document.createElement('small'); n.textContent = p.name; c.textContent = p.tracks + ' tracks'; li.append(n, c); pl.append(li); }
-  card('spotify', premium || off ? 'problem' : linked ? 'ready' : 'todo', premium ? 'Needs Premium' : off ? 'Stopped' : linked ? 'Ready' : 'Set up');
+  card('spotify', premium || off ? 'problem' : linked ? 'ready' : 'todo', premium ? 'Needs Premium' : refused || before ? 'Use Spotify’s app' : off ? 'Stopped' : linked ? 'Ready' : 'Set up');
 
   // Plex.
   const pl2 = s.plex || {};
