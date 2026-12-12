@@ -11,6 +11,7 @@
 #include "Extension/Plugins/plugin_server_scope.h"
 #include "Extension/Plugins/plugin_session_feed.h"
 #include "Extension/Plugins/plugin_wire.h"
+#include "Extension/Rendering/view_offset.h"
 #include "Extension/Throwdowns/challenge_registry.h"
 #include "Extension/Throwdowns/custom_modes.h"
 #include "Extension/Throwdowns/throwdown_kit.h"
@@ -1660,6 +1661,15 @@ struct FakeGame final : Game {
         return {};
     }
     void release_camera(std::string_view plugin) override { calls.push_back("camera release " + std::string(plugin)); }
+    std::string camera_offset(std::string_view plugin, std::optional<CameraOffset> offset) override {
+        if (!offset) {
+            calls.push_back(std::format("camera offset {} none", plugin));
+            return {};
+        }
+        calls.push_back(std::format("camera offset {} turn {:.1f} {:.1f} {:.1f} move {:.2f} {:.2f} {:.2f} fov {:.0f} zoom {:.2f}", plugin, offset->turn[0],
+                                    offset->turn[1], offset->turn[2], offset->move[0], offset->move[1], offset->move[2], offset->fov, offset->zoom));
+        return {};
+    }
     std::string freeze(std::string_view plugin, bool on) override {
         calls.push_back(std::format("freeze {} {}", plugin, on ? "on" : "off"));
         return {};
@@ -7955,6 +7965,113 @@ void plugins_reach_cruise_and_read_the_mouse() {
 // What the Filmer's port needs besides: something carried (seen by the others only), a pose only you
 // see, a step in the camera height cycle and its event, the nametags held off, the board hidden from
 // everyone, and a camcorder in the hand wear slot.
+// reskate.camera.offset: the picture's camera turned, moved and zoomed (degrees, metres), its field of view of the plugin's
+// own; numbers out of range refused before they reach the game; nil ends it; refused without "camera".
+void plugins_offset_the_camera() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    host.apply({package("handheld", {{manifest_file, manifest(R"("camera")")}, {"plugin/main.lua", R"(
+        assert(reskate.camera.offset({turn = vector.create(1.5, -2, 0.25), move = vector.create(0.1, 0, -0.05), fov = 75, zoom = 1.1}))
+        assert(reskate.camera.offset({zoom = 0.9}))
+        assert(reskate.camera.offset(nil))
+        assert(not pcall(reskate.camera.offset, {turn = vector.create(200, 0, 0)}), "turns are -180 to 180")
+        assert(not pcall(reskate.camera.offset, {move = vector.create(0, 0, 60)}), "moves are -50 to 50")
+        assert(not pcall(reskate.camera.offset, {turn = 5}), "a turn is a vector")
+        assert(not pcall(reskate.camera.offset, {fov = 5}), "fov is 10 to 170")
+        assert(not pcall(reskate.camera.offset, {zoom = 0}), "zoom is 0.1 to 10")
+        reskate.log("offset")
+    )"}}), package("nosy", {{manifest_file, manifest()}, {"plugin/main.lua", R"(
+        reskate.log("offset " .. tostring(pcall(reskate.camera.offset, {zoom = 2})))
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[handheld] offset"), "camera.offset's calls work\n" + environment.all());
+    check(game.called("camera offset handheld turn 1.5 -2.0 0.2 move 0.10 0.00 -0.05 fov 75 zoom 1.10") &&
+              game.called("camera offset handheld turn 0.0 0.0 0.0 move 0.00 0.00 0.00 fov 0 zoom 0.90") && game.called("camera offset handheld none"),
+          "The offset reaches the game as given, and nil ends it\n" + environment.all());
+    check(!game.called("camera offset handheld turn 200") && !game.called("fov 5 "), "Numbers out of range never reach the game");
+    check(environment.logged("[nosy] offset false") && !game.called("camera offset nosy"), "camera.offset needs the camera permission");
+}
+
+// view_offset::moved and field_of_view, the arithmetic under reskate.camera.offset. The camera's rows are right, up, back and
+// position; it looks along minus back. The identity camera looks down -z with +x to its right.
+void view_offset_arithmetic() {
+    namespace vo = dingosdk::view_offset;
+    using Matrix = std::array<float, 16>;
+    const Matrix identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 2, 3, 4, 1};
+    const auto approx = [](float a, float b) { return std::abs(a - b) < 1e-5f; };
+    const auto same = [&](const Matrix& a, const Matrix& b) {
+        for (std::size_t i = 0; i < 16; ++i)
+            if (!approx(a[i], b[i])) return false;
+        return true;
+    };
+    const auto axis = [](const Matrix& m, std::size_t r) { return std::array<float, 3>{m[r * 4], m[r * 4 + 1], m[r * 4 + 2]}; };
+    const auto look = [&](const Matrix& m) {
+        const auto back = axis(m, 2);
+        return std::array<float, 3>{-back[0], -back[1], -back[2]};
+    };
+
+    check(same(vo::moved(identity, {}), identity), "A zero offset returns the camera unchanged");
+
+    vo::Offset yaw;
+    yaw.turn = {90, 0, 0};
+    const auto yawed = vo::moved(identity, yaw);
+    check(approx(look(yawed)[0], 1) && approx(look(yawed)[2], 0), "A positive yaw turns the view right");
+    check(approx(yawed[12], 2) && approx(yawed[13], 3) && approx(yawed[14], 4), "A turn leaves the position alone");
+
+    vo::Offset pitch;
+    pitch.turn = {0, 90, 0};
+    const auto pitched = vo::moved(identity, pitch);
+    check(approx(look(pitched)[1], 1) && approx(look(pitched)[2], 0), "A positive pitch looks up");
+
+    vo::Offset roll;
+    roll.turn = {0, 0, 90};
+    const auto rolled = vo::moved(identity, roll);
+    check(approx(axis(rolled, 0)[1], -1) && approx(look(rolled)[2], -1), "A positive roll tilts the view clockwise, its right side down");
+
+    vo::Offset mixed;
+    mixed.turn = {33, -21, 47};
+    mixed.move = {0.5f, -1.0f, 2.0f};
+    const auto m = vo::moved(identity, mixed);
+    const auto right = axis(m, 0), up = axis(m, 1), back = axis(m, 2);
+    const auto dot = [](const std::array<float, 3>& a, const std::array<float, 3>& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    const std::array<float, 3> right_cross_up{right[1] * up[2] - right[2] * up[1], right[2] * up[0] - right[0] * up[2], right[0] * up[1] - right[1] * up[0]};
+    check(approx(dot(right, right), 1) && approx(dot(up, up), 1) && approx(dot(back, back), 1) && approx(dot(right, up), 0) && approx(dot(right, back), 0) &&
+              approx(dot(up, back), 0),
+          "A moved camera stays orthonormal");
+    check(approx(right_cross_up[0], back[0]) && approx(right_cross_up[1], back[1]) && approx(right_cross_up[2], back[2]), "and right-handed (right x up = back)");
+
+    vo::Offset slide;
+    slide.move = {1, 2, 3};
+    const auto slid = vo::moved(identity, slide);
+    check(approx(slid[12], 3) && approx(slid[13], 5) && approx(slid[14], 1), "A move is along the camera's own right, up and forward");
+
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    for (std::size_t field = 0; field < 8; ++field) {
+        vo::Offset bad = mixed;
+        if (field < 3) bad.turn[field] = nan;
+        else if (field < 6) bad.move[field - 3] = nan;
+        else if (field == 6) bad.fov = nan;
+        else bad.zoom = nan;
+        check(vo::moved(identity, bad) == identity, "A NaN anywhere in the offset returns the camera unchanged");
+    }
+
+    constexpr float pi = 3.14159265f;
+    check(approx(vo::field_of_view(1.0f, {}), 1.0f), "No fov and a zoom of 1 give the camera's own field of view");
+    vo::Offset own;
+    own.fov = 90;
+    check(approx(vo::field_of_view(1.0f, own), pi / 2), "A fov is in degrees, given as radians");
+    vo::Offset zoomed;
+    zoomed.zoom = 0.5f;
+    check(approx(vo::field_of_view(1.0f, zoomed), 0.5f), "A zoom multiplies the camera's own field of view");
+    vo::Offset narrow;
+    narrow.zoom = 0.001f;
+    check(approx(vo::field_of_view(1.0f, narrow), 0.02f) && approx(vo::field_of_view(0.001f, {}), 0.02f), "A field of view is at least 0.02");
+    vo::Offset wide;
+    wide.zoom = 10;
+    check(approx(vo::field_of_view(1.0f, wide), 3.0f) && approx(vo::field_of_view(5.0f, {}), 3.0f), "and at most 3.0");
+}
+
 void plugins_carry_and_take_a_step_in_the_camera_cycle() {
     TestEnvironment environment;
     auto& game = environment.fake;
@@ -11049,6 +11166,8 @@ int main() {
         run(plugins_prepare_only_their_own_package_models);
         run(plugins_seek_only_their_own_animations);
         run(plugins_carry_and_take_a_step_in_the_camera_cycle);
+        run(plugins_offset_the_camera);
+        run(view_offset_arithmetic);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);
