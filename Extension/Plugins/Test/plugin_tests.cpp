@@ -1544,8 +1544,13 @@ struct FakeGame final : Game {
     std::shared_ptr<const plugin_ui::detail::FontMetrics> plugin_font_metrics(std::string_view plugin, std::string_view path,
                                                                               const std::filesystem::path& file) override {
         font_asks.push_back(std::format("{} {}", plugin, path));
-        std::error_code error;
-        if (path.find("unreadable") != std::string_view::npos || !std::filesystem::is_regular_file(file, error)) return nullptr;
+        // One of the game's faces is a memory key, read from what the fake holds and never looked for on disk.
+        if (const auto name = file.generic_string(); name.starts_with(face_scheme)) {
+            if (!face_bytes.contains(name.substr(face_scheme.size()))) return nullptr;
+        } else {
+            std::error_code error;
+            if (path.find("unreadable") != std::string_view::npos || !std::filesystem::is_regular_file(file, error)) return nullptr;
+        }
         auto metrics = std::make_shared<plugin_ui::detail::FontMetrics>();
         metrics->own = true;
         metrics->size = 20;
@@ -1564,6 +1569,13 @@ struct FakeGame final : Game {
             metrics->wide = {{0xe9, 9.0f}};
         }
         return metrics;
+    }
+    // A picture's pixels: two, opaque red and clear, for any picture there is (each read counted).
+    std::vector<std::string> pixel_reads;
+    std::optional<picture::Pixels> picture_pixels(std::string_view plugin, const picture::File& file) override {
+        pixel_reads.push_back(std::format("{} {}", plugin, file.name));
+        if (!picture_size(plugin, file)) return std::nullopt;
+        return picture::Pixels{2, 1, {255, 0, 0, 255, 0, 0, 0, 0}};
     }
     std::optional<std::pair<std::uint32_t, std::uint32_t>> picture_size(std::string_view plugin, const picture::File& file) override {
         if (!file.data.empty()) {
@@ -1660,6 +1672,26 @@ struct FakeGame final : Game {
         return {};
     }
     void release_camera(std::string_view plugin) override { calls.push_back("camera release " + std::string(plugin)); }
+    // The game's faces as the fake holds them in memory: each one's font bytes by its name, and which holding they are.
+    static constexpr std::string_view face_scheme = "reskate-memory:";
+    std::map<std::string, std::pair<std::string, std::uint64_t>, std::less<>> face_bytes;
+    std::uint64_t face_holdings{};
+    void hold_face(std::string_view name, std::string bytes) { face_bytes[std::string(name)] = {std::move(bytes), ++face_holdings}; }
+    std::string game_face_key(std::size_t face) override {
+        if (face >= plugin_ui::game_faces.size()) return {};
+        return std::string(face_scheme) + std::string(plugin_ui::game_faces[face]);
+    }
+    std::uint64_t game_face_held(std::size_t face) override {
+        if (face >= plugin_ui::game_faces.size()) return 0;
+        const auto found = face_bytes.find(plugin_ui::game_faces[face]);
+        return found == face_bytes.end() ? 0 : found->second.second;
+    }
+    std::map<std::string, std::array<int, 2>, std::less<>> image_sizes;
+    std::optional<std::array<int, 2>> game_image_size(std::string_view name) override {
+        const auto found = image_sizes.find(name);
+        if (found == image_sizes.end()) return std::nullopt;
+        return found->second;
+    }
     std::string freeze(std::string_view plugin, bool on) override {
         calls.push_back(std::format("freeze {} {}", plugin, on ? "on" : "off"));
         return {};
@@ -5991,6 +6023,13 @@ void plugins_compose_pictures_from_steps() {
         assert(w == 64 and h == 32, "a data folder picture's size")
         local nothing, reason = P.size("art/none.png")
         assert(nothing == nil and reason:find("PNG"), tostring(reason))
+        local pw, ph, px = P.pixels("art/paper.png")
+        assert(pw == 2 and ph == 1 and buffer.len(px) == 8 and buffer.readu8(px, 0) == 255 and buffer.readu8(px, 3) == 255 and
+            buffer.readu8(px, 7) == 0, "a picture's pixels, red, green, blue and alpha")
+        assert(P.pixels("data:shots/a.jpg") == 2, "a data folder picture's too")
+        local no_pixels, no_why = P.pixels("art/none.png")
+        assert(no_pixels == nil and no_why:find("PNG"), tostring(no_why))
+        assert(not pcall(P.pixels, "notes.txt") and not pcall(P.pixels, "data:../other/a.png"), "pixels of a picture of its own")
         assert(not pcall(P.size, "notes.txt") and not pcall(P.size, "data:../other/a.png"), "a picture of its own")
 
         reskate.console.command("paint", "x", function(args)
@@ -6808,6 +6847,82 @@ void windows_reads_a_fonts_metrics_and_glyphs() {
     const auto again = font::metrics(file);
     check(again && again != m && again->advance[of('i')] == again->advance[of('W')] && font::known_metrics(file) == again,
           "A font file written again is read again");
+}
+
+// A font file's bytes, for the fonts held in memory below.
+std::shared_ptr<const std::string> font_bytes(const std::filesystem::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    return std::make_shared<const std::string>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+// A font held in memory (plugin_font.h's memory fonts, as the game's faces are): measured and drawn from its
+// key as a file is from its path, and read again when it is held again. Where there are font files to copy.
+void windows_reads_a_font_held_in_memory() {
+    namespace font = dingosdk::plugins::font;
+    const std::filesystem::path arial = "C:/Windows/Fonts/arial.ttf", mono = "C:/Windows/Fonts/consola.ttf";
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(arial, error) || !std::filesystem::is_regular_file(mono, error)) return;
+    const std::string key = "reskate-memory:held_face";
+    const std::filesystem::path file(key);
+    check(font::memory_key(file) && !font::memory_key(scratch / "held_face.ttf"), "A key of the scheme is a memory key, a path is not");
+    check(!font::memory_font(key) && !font::memory_font_generation(key) && !font::metrics(file), "Nothing is held under a key not given yet");
+    font::hold_memory_font("held_face", font_bytes(arial));
+    check(!font::memory_font("held_face"), "and nothing under a key not of the scheme");
+    const auto bytes = font_bytes(arial);
+    font::hold_memory_font(key, bytes);
+    const auto first = font::memory_font_generation(key);
+    check(first && font::memory_font(key) == bytes, "A font's bytes are held under its key, as they were given");
+    const auto m = font::metrics(file);
+    const auto of = [](char c) { return static_cast<std::size_t>(c - 32); };
+    check(m && m->own && m->size == 1 && m->ascent > 0.6f && m->ascent < 1 && !m->lacks[of('H')] && m->advance[of('i')] < m->advance[of('W')],
+          "A font held in memory has its metrics");
+    check(font::known_metrics(file) == m && font::metrics(file) == m, "read once");
+    std::vector<font::Coverage> glyphs;
+    const std::uint32_t capital[] = {'H'};
+    check(font::rasterise(file, 100, capital, 1022, glyphs) && glyphs.size() == 1 && glyphs[0].kind == font::Coverage::Kind::drawn && glyphs[0].height > 50,
+          "and its glyphs are drawn");
+    font::hold_memory_font(key, font_bytes(mono));
+    check(font::memory_font_generation(key) > first, "Held again, it is another holding");
+    const auto again = font::metrics(file);
+    check(again && again != m && again->advance[of('i')] == again->advance[of('W')] && font::known_metrics(file) == again, "and read again as the font it is now");
+}
+
+// A memory key never reaches the filesystem. Windows reads "reskate-memory:x" as the stream x of a file
+// "reskate-memory" in the current folder, so a key can name a real file: here it names a font file, which must
+// not be read, and the font held under the key (another one) is what is measured.
+void a_memory_key_is_never_read_from_disk() {
+    namespace font = dingosdk::plugins::font;
+    const std::filesystem::path arial = "C:/Windows/Fonts/arial.ttf", mono = "C:/Windows/Fonts/consola.ttf";
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(arial, error) || !std::filesystem::is_regular_file(mono, error)) return;
+    const auto folder = scratch / "memory-keys";
+    std::filesystem::create_directories(folder);
+    const auto was = std::filesystem::current_path();
+    std::filesystem::current_path(folder);
+    struct Back {
+        std::filesystem::path folder;
+        ~Back() {
+            std::error_code ignored;
+            std::filesystem::current_path(folder, ignored);
+        }
+    } back{was};
+    const std::string key = "reskate-memory:on_disk";
+    const std::filesystem::path file(key);
+    {
+        const auto bytes = font_bytes(arial);
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out.write(bytes->data(), static_cast<std::streamsize>(bytes->size()));
+    }
+    check(std::filesystem::is_regular_file(file, error) && std::filesystem::file_size(file, error) == std::filesystem::file_size(arial),
+          "The key names a real font file here");
+    check(!font::metrics(file) && !font::known_metrics(file), "Nothing held under it: no metrics, though a font file of that name is there");
+    std::vector<font::Coverage> glyphs;
+    const std::uint32_t capital[] = {'H'};
+    check(!font::rasterise(file, 100, capital, 1022, glyphs) && glyphs.empty(), "and no glyphs");
+    font::hold_memory_font(key, font_bytes(mono));
+    const auto m = font::metrics(file);
+    const auto of = [](char c) { return static_cast<std::size_t>(c - 32); };
+    check(m && m->advance[of('i')] == m->advance[of('W')], "Held, it is the font held that is measured (monospaced), not the file (Arial)");
 }
 #endif
 
@@ -7955,6 +8070,99 @@ void plugins_reach_cruise_and_read_the_mouse() {
 // What the Filmer's port needs besides: something carried (seen by the others only), a pose only you
 // see, a step in the camera height cycle and its event, the nametags held off, the board hidden from
 // everyone, and a camcorder in the hand wear slot.
+// reskate.picture.pixels: a package's picture is read and decoded once while its file stays the same, and read again
+// once it changes; a "data:" one at each call; and at most 4 pictures are read a second (nil and why past that).
+void picture_pixels_are_kept_and_paced() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    game.files["reader/shots/a.jpg"] = "a photo";
+    Host host(environment, Side::client);
+    host.apply({package("reader", {{manifest_file, manifest(R"("files", "console")")}, {"art/a.png", "a"}, {"art/b.png", "b"}, {"art/c.png", "c"},
+                                   {"plugin/main.lua", R"(
+        local P = reskate.picture
+        for i = 1, 30 do
+            local w, h, px = P.pixels("art/a.png")
+            assert(w == 2 and h == 1 and buffer.len(px) == 8 and buffer.readu8(px, 0) == 255, "the same pixels each time")
+        end
+        assert(P.pixels("art/b.png") == 2 and P.pixels("data:shots/a.jpg") == 2 and P.pixels("art/c.png") == 2, "four read")
+        local none, why = P.pixels("data:shots/a.jpg")
+        assert(none == nil and why == "more than 4 pictures read in a second", tostring(why))
+        assert(P.pixels("art/a.png") == 2 and P.pixels("art/b.png") == 2, "kept ones are no reads")
+        reskate.console.command("read", "x", function(args)
+            local w, h = P.pixels(args[1])
+            reskate.log("read " .. args[1] .. " " .. (if w then "width " .. tostring(w) else tostring(h)))
+        end)
+        reskate.log("kept")
+    )"}})});
+    running(host, "reader", environment);
+    check(environment.logged("[reader] kept"), "picture.pixels keeps a package's pictures and reads 4 a second\n" + environment.all());
+    const auto reads = [&](std::string_view name) { return std::ranges::count(game.pixel_reads, std::format("reader {}", name)); };
+    check(game.pixel_reads.size() == 4 && reads("art/a.png") == 1 && reads("art/b.png") == 1 && reads("data:shots/a.jpg") == 1,
+          std::format("Each picture read once, the fifth refused ({} reads)", game.pixel_reads.size()));
+    // A second on: a changed file is read again, an unchanged one is not.
+    environment.now += 1000;
+    {
+        std::ofstream changed(scratch / "mods" / "reader" / "art" / "a.png", std::ios::binary | std::ios::trunc);
+        changed << "a, changed";
+    }
+    host.run_console("read art/a.png");
+    host.run_console("read art/c.png");
+    ticks(host, environment, 1);
+    check(environment.logged("[reader] read art/a.png width 2") && environment.logged("[reader] read art/c.png width 2") && reads("art/a.png") == 2 &&
+              reads("art/c.png") == 1,
+          "A changed picture is read again, an unchanged one is not\n" + environment.all());
+}
+
+void plugins_draw_the_games_faces_and_prompts() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    game.hold_face("game_label", "a face"); // the value face not read from the game yet
+    game.image_sizes["xbox_a"] = {72, 72};
+    plugin_ui::detail::FontMetrics body;
+    body.size = 20;
+    body.advance.fill(10);
+    body.box.fill({1, 4, 9, 16});
+    plugin_ui::set_font(0, body);
+    plugin_ui::set_font(1, body);
+    plugin_ui::set_display(1920, 1080);
+    Host host(environment, Side::client);
+    host.apply({package("panel", {{manifest_file, manifest(R"("overlay")")}, {"plugin/main.lua", R"(
+        reskate.on("draw", function(d)
+            d:text(vector.create(10, 10, 0), "LENS", {font = "game_label", size = 26})
+            d:text(vector.create(10, 40, 0), "1.00x", {font = "game_value", size = 26})
+            local w, h = d:game_image_size("xbox_a")
+            assert(w == 72 and h == 72, "a picture's size as it is kept")
+            assert(d:game_image_size("ps_cross") == nil, "nil while it is not read")
+            assert(not pcall(d.game_image_size, d, "xbox_z"), "only the game's pictures")
+            d:game_image("key", vector.create(0, 0, 0), vector.create(120, 40, 0), {fit = "panel", edge = 20})
+            d:game_image("replay_camera", vector.create(0, 0, 0), vector.create(40, 40, 0))
+            reskate.log("drew")
+        end)
+    )"}})});
+    ticks(host, environment, 3);
+    check(environment.logged("[panel] drew"), "A plugin draws in the game's faces and its prompts\n" + environment.all());
+    using Kind = plugin_ui::Shape::Kind;
+    check(environment.layers.size() == 1, "It has a layer\n" + environment.all());
+    {
+        const auto& layer = environment.layers[0];
+        check(layer.fonts && layer.fonts->size() == 3 && (*layer.fonts)[0] == "reskate-memory:game_label" &&
+                  (*layer.fonts)[2] == "reskate-memory:game_title",
+              "The layer names the keys the game's faces are held in memory under");
+        check(layer.shapes.size() == 4 && layer.shapes[0].style.font == plugin_ui::own_fonts, "A text in one of the game's faces is drawn in it");
+        check(layer.shapes[1].style.font == 1, "One not read from the game yet is drawn in body");
+        check(layer.shapes[2].kind == Kind::game_image && layer.shapes[2].text == "key" && layer.shapes[2].fit == 2 &&
+                  layer.shapes[3].text == "replay_camera",
+              "The prompts and icons are game pictures");
+    }
+    const auto asks = [&](std::string_view face) { return std::ranges::count(game.font_asks, std::format("panel {}", face)); };
+    check(asks("game_label") == 1 && asks("game_value") == 0, "A face's metrics are asked for once it is held, and not before");
+    game.hold_face("game_value", "a face");
+    ticks(host, environment, 2);
+    check(environment.layers.size() == 1 && environment.layers[0].shapes.size() == 4 && environment.layers[0].shapes[1].style.font == plugin_ui::own_fonts + 1,
+          "and drawn in its face as soon as it is held\n" + environment.all());
+    check(asks("game_value") == 1 && asks("game_label") == 1, "Each asked for once");
+}
+
 void plugins_carry_and_take_a_step_in_the_camera_cycle() {
     TestEnvironment environment;
     auto& game = environment.fake;
@@ -11028,6 +11236,8 @@ int main() {
 #ifdef _WIN32
         run(the_picture_renderer_draws_what_it_is_told);
         run(windows_reads_a_fonts_metrics_and_glyphs);
+        run(windows_reads_a_font_held_in_memory);
+        run(a_memory_key_is_never_read_from_disk);
 #endif
         run(plugins_make_richer_web_requests);
         run(plugins_draw_the_games_map);
@@ -11049,6 +11259,8 @@ int main() {
         run(plugins_prepare_only_their_own_package_models);
         run(plugins_seek_only_their_own_animations);
         run(plugins_carry_and_take_a_step_in_the_camera_cycle);
+        run(picture_pixels_are_kept_and_paced);
+        run(plugins_draw_the_games_faces_and_prompts);
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);
