@@ -120,11 +120,19 @@ void told(const char* text) {
         for (std::string part; std::getline(stream, part, '\t');) parts.push_back(part);
         if (parts.empty()) return;
         if (parts[0] == "LOG") {
-            static std::atomic<int> logged{};
+            // (So many lines of each kind for a run. What went wrong is counted by itself: with
+            // one count for both, the rest used it up in a long run, and what went wrong after
+            // that was not in the log a player sent.)
+            static std::atomic<int> logged{}, logged_wrong{};
+            constexpr int most_logged = 300, most_wrong = 1000;
             // (What it says went wrong is for everyone's log: a player whose Spotify stays silent
             // has it to send. The rest is for working on it.)
             const bool wrong = parts.size() > 1 && (parts[1].starts_with("ERROR") || parts[1].starts_with("WARN"));
-            if (parts.size() > 1 && logged.fetch_add(1, std::memory_order_relaxed) < 300) say(wrong ? logging::Level::warning : logging::Level::debug, "(librespot) " + parts[1]);
+            if (parts.size() > 1) {
+                const int before = (wrong ? logged_wrong : logged).fetch_add(1, std::memory_order_relaxed), most = wrong ? most_wrong : most_logged;
+                if (before < most) say(wrong ? logging::Level::warning : logging::Level::debug, "(librespot) " + parts[1]);
+                else if (before == most) say(wrong ? logging::Level::warning : logging::Level::debug, wrong ? "(no more of what librespot says went wrong is logged for this run.)" : "(no more of librespot's other lines are logged for this run.)");
+            }
             // (What it says just before it gives up on an account that is not Premium.)
             if (parts.size() > 1 && parts[1].find("does not support") != std::string::npos && parts[1].find("accounts") != std::string::npos) not_premium.store(true);
         } else if (parts[0] == "READY") {
