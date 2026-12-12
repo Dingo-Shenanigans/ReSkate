@@ -284,14 +284,17 @@ int main() {
         check(gave_up && !refusals.sure, "a late answer counted with a newer error gives up, and is not sure");
     }
     {
-        // An error let go of unanswered makes the count unsure until a song plays; so do errors of
-        // two kinds waiting together, and more of them waiting than are kept.
+        // An error let go of unanswered makes the count unsure for the rest of the session (its
+        // answer may still come, whatever plays meanwhile); errors of two kinds waiting together
+        // do until a song plays, and so do more of them waiting than are kept.
         policy::Refusals refusals;
         refusals.heard("CONNECTED", "account-a");
         refusals.heard("LOG", refused, {}, 1.0);
         check(!refuse(refusals, "spotify:track:b", 7.0) && !refusals.sure, "an error unanswered after 5 s: not sure");
         refusals.heard("PLAYED", {}, {}, 8.0);
-        check(refusals.sure && refusals.in_a_row == 0, "a song plays: the count starts again, sure");
+        check(!refusals.sure && refusals.in_a_row == 0, "a song plays: the count starts again, and is not sure while that answer may still come");
+        refusals.heard("CONNECTED", "account-a");
+        check(refusals.sure && refusals.in_a_row == 0, "another session: sure again");
         refusals.heard("LOG", refused, {}, 9.0);
         refusals.heard("LOG", "ERROR: error audio key 0 2", {}, 9.1);
         refusals.heard("NO_KEY", "spotify:track:c", "answered", 9.2);
@@ -305,6 +308,46 @@ int main() {
         check(refusals.sure, "another session, with none waiting: sure again");
         for (int i = 0; i <= static_cast<int>(policy::most_unpaired_keys); ++i) refusals.heard("LOG", refused, {}, 20.0);
         check(!refusals.sure, "more errors waiting than are kept: not sure");
+        while (!refusals.keys.empty()) refusals.heard("NO_KEY", "spotify:track:f", "answered", 20.1);
+        refusals.heard("PLAYED", {}, {}, 21.0);
+        check(!refusals.sure, "nor once the rest are answered and a song plays: the one not kept may still be");
+    }
+    {
+        // The ordering of the second review of 2026-12-12. C is asked to wait (code 2) and its
+        // answer is held up. X is asked to wait 5.1 s later, which lets go of C's error, and X's
+        // own answer leaves none waiting. A song plays. Then B is picked and refused: C's late
+        // answer comes between B's error and B's own answer, and takes B's error. B is refused
+        // again when it is asked for again, and D after it: three counted, C, B and D, of which
+        // only B and D were refused. Given up on for the run, and not kept for the next.
+        policy::Refusals refusals;
+        refusals.heard("CONNECTED", "account-a");
+        refusals.heard("LOG", fewer, {}, 1.0);
+        refusals.heard("LOG", fewer, {}, 6.1);
+        check(!refusals.heard("NO_KEY", "spotify:track:x", "answered", 6.2) && refusals.keys.empty() && refusals.in_a_row == 0, "C's error let go of, X's answered: none waiting, none counted");
+        refusals.heard("PLAYED", {}, {}, 7.2);
+        check(!refusals.sure, "a song plays with none waiting: C's answer may still come, so not sure");
+        refusals.picked("load spotify:playlist:p spotify:track:b", 8.0);
+        refusals.heard("LOG", refused, {}, 8.1);
+        bool gave_up = refusals.heard("NO_KEY", "spotify:track:c", "answered", 8.2);
+        gave_up = refusals.heard("NO_KEY", "spotify:track:b", "answered", 8.3) || gave_up;
+        check(!gave_up && refusals.in_a_row == 1, "C's late answer is counted with B's error, and B's own finds none");
+        gave_up = refuse(refusals, "spotify:track:b", 9.0);
+        check(!gave_up && refusals.in_a_row == 2, "B refused again");
+        gave_up = refuse(refusals, "spotify:track:d", 10.0);
+        check(gave_up && !refusals.sure, "then D: given up on for the run, but the count is not one to keep");
+        // The first review's ordering, a song playing before C's error is let go of, as before.
+        policy::Refusals before;
+        before.heard("CONNECTED", "account-a");
+        before.heard("LOG", fewer, {}, 1.0);
+        before.heard("PLAYED", {}, {}, 2.0);
+        before.heard("LOG", fewer, {}, 6.1);
+        before.heard("NO_KEY", "spotify:track:x", "answered", 6.2);
+        before.picked("load spotify:playlist:p spotify:track:b", 8.0);
+        before.heard("LOG", refused, {}, 8.1);
+        before.heard("NO_KEY", "spotify:track:c", "answered", 8.2);
+        before.heard("NO_KEY", "spotify:track:b", "answered", 8.3);
+        refuse(before, "spotify:track:b", 9.0);
+        check(refuse(before, "spotify:track:d", 10.0) && !before.sure, "a song played before the error was let go of: not kept either");
     }
     {
         // What is kept for the next start, and whom it holds off the device.

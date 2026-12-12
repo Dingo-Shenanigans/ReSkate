@@ -124,6 +124,13 @@ struct Refusals {
     // waited with an error of another kind. A count that is not sure still gives the device up
     // for the run; it is not kept for the next (spotify_device.cpp).
     bool sure{true};
+    // An error was let go of with no answer to it in this session (it waited too long, or more
+    // waited than are kept). Its answer can still come, however much later, and be taken for a
+    // newer song's error: until the session changes no count is sure, whatever played since
+    // and however empty `keys` is. (A song playing made the count sure again with that answer
+    // still on its way, and a count of three with one such answer in it was kept for the next
+    // start: the second review of 2026-12-12.)
+    bool stray{};
     std::vector<std::string> songs;    // the songs refused since one last played, in this pick
     std::string pick;                  // the game's last pick (its line to the device)
     double pick_at{-1e9};              // when, in seconds
@@ -153,16 +160,23 @@ struct Refusals {
         in_a_row = 0;
         songs.clear();
         if (!keys.empty()) keys_unsure = true;
-        sure = keys.empty(); // (those still waiting may yet go unanswered)
+        // (Those still waiting may yet go unanswered, and one let go of may yet be answered.)
+        sure = keys.empty() && !stray;
     }
     // The session changed (an account came on, or went): what the last one was refused is not
-    // counted against the next, which may be another account.
-    void session_changed() noexcept { played(); }
+    // counted against the next, which may be another account. (Nor is an answer the last one
+    // left unanswered waited for in this one: errors still waiting are, and make it unsure
+    // again if they are let go of.)
+    void session_changed() noexcept {
+        stray = false;
+        played();
+    }
     // The errors waited for longer than key_answer_seconds at `seconds` are let go of.
     void expire(double seconds) {
         while (!keys.empty() && seconds - keys.front().at > key_answer_seconds) {
             keys.pop_front();
             sure = false;
+            stray = true;
         }
         if (keys.empty()) keys_unsure = false;
     }
@@ -176,6 +190,7 @@ struct Refusals {
                     keys.pop_front();
                     keys_unsure = true;
                     sure = false;
+                    stray = true;
                 }
                 keys.push_back({seconds, code == 1});
             }

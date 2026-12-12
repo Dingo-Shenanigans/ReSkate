@@ -49,9 +49,11 @@ State state();
 // the buffer (app_audio_source.h): there is one writer at a time, whoever thinks it is theirs.
 void set_source(Source source, unsigned rate) noexcept;
 void push(Source from, const float* interleaved, unsigned frames) noexcept;
-// Whose the buffer is now, and the count of frames (State::frames) at which it last became
-// another's: what was put in it before that is the one before's. (The last block of the one
-// before may come just after: a writer is not waited for.)
+// Whose the buffer is now, and the count of frames (State::frames) from which its sound is that
+// one's: where it stood when that one's first writer took its turn, the one before having
+// left, so the last block of the one before is before it. `not_begun` from when the buffer
+// becomes another's until that writer comes: none of what is in it is the new one's yet.
+inline constexpr std::uint64_t not_begun = Ownership::not_begun;
 Source source() noexcept;
 std::uint64_t source_began() noexcept;
 // How far what was last pushed or captured is ahead of the reader that has read the most (in

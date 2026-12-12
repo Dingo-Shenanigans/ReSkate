@@ -53,6 +53,11 @@ void library_gave_up() noexcept;
 // Spotify). Another account coming on the device is not held off.
 enum class Off { none, keys_refused, not_premium, fault, refused_before };
 Off off() noexcept;
+// What the player had asked of their music (external_player::selection) at the moment the device
+// was given up on over refused keys in this run. What the game then starts for them in Spotify's
+// app is for that, and not for what they have asked since: a pause made between the giving up
+// and its being noticed was played over (the review of 2026-12-12).
+std::uint64_t refused_for() noexcept;
 // Whether the player's Spotify is one that goes through its own app on this computer because
 // Spotify would not play the account on the device (its keys refused, or not Premium), in this
 // run or as kept from an earlier one: they use Spotify here all the same.

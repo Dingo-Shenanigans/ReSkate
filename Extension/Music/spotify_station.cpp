@@ -141,11 +141,15 @@ void show(int index, const std::string& artist, const std::string& title) {
 // and what the game's own device left there was taken for the app's (the review, 2026-12-12).
 bool app_sound_comes(std::uint64_t& seen) noexcept {
     static std::array<float, 2 * 2048> last{};
-    if (app_audio::source() != app_audio::Source::capture) {
-        seen = app_audio::look(seen, nullptr, 0).end; // (another's sound: the app's is counted from after it)
+    // (Another's sound, or the capture has written none since the buffer became its own again:
+    // the app's is counted from after it. The last block of the one before, written after the
+    // buffer was given over, was taken for the app's first: the second review of 2026-12-12.)
+    const auto began = app_audio::source_began();
+    if (app_audio::source() != app_audio::Source::capture || began == app_audio::not_begun) {
+        seen = app_audio::look(seen, nullptr, 0).end;
         return false;
     }
-    seen = std::max(seen, app_audio::source_began());
+    seen = std::max(seen, began);
     const auto look = app_audio::look(seen, last.data(), 2048);
     seen = look.end;
     return policy::sound_comes(last.data(), look.frames);
@@ -551,8 +555,10 @@ void tick() noexcept {
         // (All of it is for the player's music as they had left it when the device stopped, and
         // is let go when they ask anything else of it before a try: external_player::selection.
         // A pause between two tries was played over, and a playlist picked meanwhile was started
-        // over by the one picked before it. The review, 2026-12-12.)
-        take_over_for = external_player::selection();
+        // over by the one picked before it. As they had left it when the device stopped, which
+        // the device says, and not when that is noticed here: a pause made between the two was
+        // played over as well. The reviews of 2026-12-12.)
+        take_over_for = spotify_device::refused_for();
     }
     if (take_over_at && GetTickCount64() >= take_over_at) {
         take_over_at = 0;
@@ -560,13 +566,22 @@ void tick() noexcept {
             try {
                 // (Whether the app's sound comes is the game's own to know: what Windows says the
                 // app is doing can still be what the device was doing.)
-                const auto did = policy::take_over(external_player::selection() == take_over_for, app_sound_comes(take_over_seen), take_overs,
-                    [] { return spotify_web::play_again_here(policy::picked_for_device_ms, take_over_for); });
+                const auto did = policy::take_over(external_player::selection() == take_over_for, external_player::game_paused(), app_sound_comes(take_over_seen), take_overs, [] {
+                    switch (spotify_web::play_again_here(policy::picked_for_device_ms, take_over_for)) {
+                    case spotify_web::Again::started: return policy::Playlist::started;
+                    case spotify_web::Again::cancelled: return policy::Playlist::cancelled;
+                    case spotify_web::Again::none: break;
+                    }
+                    return policy::Playlist::none;
+                });
                 // (The game's own doing, which is not to count as the player's: the tries after it go on.)
                 if (did == policy::TakeOver::play) external_player::send(external_player::Command::play, false);
-                if ((did == policy::TakeOver::playlist || did == policy::TakeOver::play) && ++take_overs < policy::most_take_overs) take_over_at = GetTickCount64() + policy::take_over_again_ms;
-                logging::log(logging::Level::info, logging::Channel::music, "Spotify station: the game's Spotify device has stopped (refused keys); {}.",
+                // (Not a try, while the game has the music paused: looked at again, as often.)
+                if (did == policy::TakeOver::wait) take_over_at = GetTickCount64() + policy::take_over_again_ms;
+                else if ((did == policy::TakeOver::playlist || did == policy::TakeOver::play) && ++take_overs < policy::most_take_overs) take_over_at = GetTickCount64() + policy::take_over_again_ms;
+                logging::log(did == policy::TakeOver::wait ? logging::Level::debug : logging::Level::info, logging::Channel::music, "Spotify station: the game's Spotify device has stopped (refused keys); {}.",
                     did == policy::TakeOver::let_go ? "the player has asked something else of their music since, so nothing more is started for them"
+                    : did == policy::TakeOver::wait ? "the game has the music paused, so nothing is started until it plays again"
                     : did == policy::TakeOver::heard ? "the Spotify app's sound is coming"
                     : did == policy::TakeOver::playlist ? "Spotify is asked to start the playlist last picked in its app on this computer" : "the Spotify app is asked to play");
             } catch (...) {}

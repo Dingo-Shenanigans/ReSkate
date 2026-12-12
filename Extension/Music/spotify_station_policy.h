@@ -64,8 +64,14 @@ inline bool sound_comes(const float* samples, unsigned frames) noexcept {
     return false;
 }
 
+// What came of asking for the playlist the game last asked the device for to be started in the
+// app (spotify_web.h's play_again_here): started; none to start (not signed in, none picked
+// lately, or the player has moved on in it since they picked it); or cancelled, the player
+// having asked something else of their music since the device stopped.
+enum class Playlist { started, none, cancelled };
 enum class TakeOver {
     let_go,   // the player has asked something else of their music since: nothing, and no more tries
+    wait,     // the game has the music paused: nothing for now, and not counted as a try
     heard,    // the app's sound is coming: nothing to do, and no more tries
     playlist, // the playlist the game last asked the device for is asked to be started in the app
     play,     // the app is asked to play what it has
@@ -73,13 +79,23 @@ enum class TakeOver {
 // One try, the `tries`-th (from 0). `wanted`: the player has asked nothing of their music since
 // the device stopped (they have not paused, skipped, picked or left: external_player's
 // selection is as it was); otherwise the tries are over, and their music is left as they have
-// it. `heard` when the app's sound is coming; `start_playlist` is asked on the first try only (a
-// second start would begin the playlist's song over), and says whether there was a playlist to
-// start.
-template <class StartPlaylist> constexpr TakeOver take_over(bool wanted, bool heard, int tries, StartPlaylist&& start_playlist) {
+// it. `held`: the game has their music paused by itself (external_player::game_paused: the
+// game's music is paused, a menu say), and nothing is started under that; the try is made again
+// later. `heard` when the app's sound is coming; `start_playlist` is asked on the first try only
+// (a second start would begin the playlist's song over), and says what came of it: with none to
+// start the app is asked to play what it has, and one cancelled ends the tries like `wanted`
+// being false (the player asked something else in the moment between).
+template <class StartPlaylist> constexpr TakeOver take_over(bool wanted, bool held, bool heard, int tries, StartPlaylist&& start_playlist) {
     if (!wanted) return TakeOver::let_go;
+    if (held) return TakeOver::wait;
     if (heard) return TakeOver::heard;
-    if (tries == 0 && start_playlist()) return TakeOver::playlist;
+    if (tries == 0) {
+        switch (start_playlist()) {
+        case Playlist::started: return TakeOver::playlist;
+        case Playlist::cancelled: return TakeOver::let_go;
+        case Playlist::none: break;
+        }
+    }
     return TakeOver::play;
 }
 } // namespace dingosdk::spotify_station::policy

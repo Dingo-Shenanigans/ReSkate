@@ -50,6 +50,11 @@ void send(Command command, bool players = true) noexcept;
 // left meanwhile (spotify_station.cpp, spotify_web.cpp).
 std::uint64_t selection() noexcept;
 void selected() noexcept;
+// Whether the game has the player's music paused by itself: music_inject.cpp pauses Spotify when
+// the game stops asking for the song's sound, and plays it again when the game does. What the
+// game would start for the player by itself is not started meanwhile.
+bool game_paused() noexcept;
+void game_paused(bool paused) noexcept;
 // Whose session it is: Spotify's (empty, as it begins), or that of the application of this
 // name ("chrome.exe"), for which Windows' current one is taken when it has none of its own.
 void use_app(const std::string& executable);

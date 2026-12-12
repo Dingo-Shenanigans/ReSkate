@@ -175,10 +175,9 @@ bool set_mute(const std::vector<DWORD>& processes, bool mute) {
     return any;
 }
 
-// Whose the ring is to write, at what rate, and the one writer in it (app_audio_source.h); and
-// how many frames had been written when it last became another's.
+// Whose the ring is to write, at what rate, the one writer in it, and from which frame its
+// sound is that source's (app_audio_source.h).
 Ownership ownership;
-std::atomic<std::uint64_t> source_from{};
 
 // Puts sound into the ring, turned up by `gain` and shaped as the player set it (audio_dsp.h);
 // silence when there are no samples. How loud the loudest of it was.
@@ -202,7 +201,7 @@ float store(const float* samples, unsigned frames, float gain, unsigned rate) {
 
 void write_frames(const BYTE* data, UINT32 frames, bool silent) {
     // (Not when the sound is another's for now, nor while that other is still writing its last.)
-    const auto turn = ownership.turn(Source::capture);
+    const auto turn = ownership.turn(Source::capture, written);
     if (!turn) return;
     float raw = 0;
     const auto* samples = reinterpret_cast<const float*>(data);
@@ -410,14 +409,11 @@ unsigned read(std::uint64_t key, float* left, float* right, unsigned frames, flo
     return real;
 }
 
-void set_source(Source source, unsigned rate) noexcept {
-    if (source != ownership.source()) source_from.store(written.load(std::memory_order_acquire), std::memory_order_relaxed);
-    ownership.give(source, source != Source::capture && rate ? rate : capture_rate);
-}
+void set_source(Source source, unsigned rate) noexcept { ownership.give(source, source != Source::capture && rate ? rate : capture_rate); }
 Source source() noexcept { return ownership.source(); }
-std::uint64_t source_began() noexcept { return source_from.load(std::memory_order_relaxed); }
+std::uint64_t source_began() noexcept { return ownership.began(); }
 void push(Source from, const float* interleaved, unsigned frames) noexcept {
-    const auto turn = ownership.turn(from);
+    const auto turn = ownership.turn(from, written);
     if (!turn) return;
     const float loudest = store(interleaved, frames, 1.0f, turn.rate());
     peak.store(std::max(loudest, peak.load(std::memory_order_relaxed) * 0.97f), std::memory_order_relaxed);

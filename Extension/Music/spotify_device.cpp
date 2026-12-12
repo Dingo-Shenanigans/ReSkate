@@ -44,6 +44,9 @@ std::atomic<bool> refused_before{};
 std::string refused_account;
 // It ended without being asked to (not over refused keys, and not library_gave_up).
 std::atomic<bool> ended_itself{};
+// The player's selection (external_player::selection) when the device was given up on over
+// refused keys.
+std::atomic<std::uint64_t> refused_selection{};
 // The player's Spotify goes through its own app, as kept from an earlier run or found in this one
 // (through_app_file is there).
 std::atomic<bool> app_kept{};
@@ -147,6 +150,9 @@ void song_plays() noexcept {
 // this account: after a count that may have been fooled, the device is tried again at the next
 // start, as it used to be.
 void give_up_refused_keys(bool sure) noexcept {
+    // (What the player had asked of their music when it was given up on: read before it is seen
+    // to be, by those who then start it elsewhere for them. refused_for.)
+    if (!keys_refused.load()) refused_selection.store(external_player::selection(), std::memory_order_relaxed);
     if (keys_refused.exchange(true)) return;
     try {
         std::string of_account;
@@ -437,6 +443,7 @@ void send(external_player::Command command) noexcept {
 }
 void activate() noexcept { ask("activate"); }
 void let_go() noexcept { ask("let-go"); }
+std::uint64_t refused_for() noexcept { return refused_selection.load(std::memory_order_relaxed); }
 void start_radio() noexcept {
     try {
         const auto asked = asked_for_player.load(std::memory_order_relaxed);

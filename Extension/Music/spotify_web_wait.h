@@ -2,11 +2,13 @@
 #include "Engine/Core/Json/json.h"
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <deque>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -124,7 +126,10 @@ public:
     }
     void forget() { pick_ = {}; }
     // Given once, to be started again: when it was picked no longer ago than `within_ms`, in the
-    // selection that is `selection` still.
+    // selection that is `selection` still. (None when the player has asked something else of
+    // their music since they picked it, a skip say: it is no longer where they are in it. That
+    // is not the same as the player having let their music go, which is the caller's to tell:
+    // spotify_station_policy.h's take_over.)
     std::optional<Pick> again(std::uint64_t now, std::uint64_t within_ms, std::uint64_t selection) {
         if (pick_.playlist.empty() || now - at_ > within_ms || selection_ != selection) return std::nullopt;
         return std::exchange(pick_, {});
@@ -134,12 +139,52 @@ private:
     Pick pick_;
     std::uint64_t at_{}, selection_{};
 };
-// Whether a start that is next for Spotify's thread is still wanted. One the game asked for by
-// itself (the playlist above, started again) is for the selection there was then (`started_for`),
-// and is let go when the player has asked something else since, however long it waited in line or
-// was held through a wait of Spotify's. A pick of the player's own (`started_for` empty) is
-// always wanted: a newer one takes its place in line (line_up), and leaving lets go of it.
-inline bool still_wanted(std::optional<std::uint64_t> started_for, std::uint64_t selection) { return !started_for || *started_for == selection; }
+// A start as it waits in line for Spotify's thread: "play <playlist> [<track>] [for=<selection>]".
+// One the game asks for by itself (the playlist above, started again) carries the selection of
+// the player's it is good for, so that what it is good for goes with it wherever it waits: in
+// line, held through a wait of Spotify's or of the sign-in's, and through the look for the
+// player to start it on. (It was kept beside the line, and looked at once, before that look:
+// the review of 2026-12-12 found a pause made during it played over.)
+struct Play {
+    std::string playlist, track;
+    std::optional<std::uint64_t> wanted_for;
+};
+inline std::string play_command(const std::string& playlist, const std::string& track, std::optional<std::uint64_t> wanted_for = std::nullopt) {
+    auto command = "play " + playlist;
+    if (!track.empty()) command += " " + track;
+    if (wanted_for) command += " for=" + std::to_string(*wanted_for);
+    return command;
+}
+inline Play play_of(std::string_view command) {
+    Play play;
+    if (!command.starts_with("play ")) return play;
+    command.remove_prefix(5);
+    std::vector<std::string_view> words;
+    while (!command.empty()) {
+        const auto space = command.find(' ');
+        if (space != 0) words.push_back(command.substr(0, space));
+        command.remove_prefix(space == std::string_view::npos ? command.size() : space + 1);
+    }
+    if (!words.empty() && words.back().starts_with("for=")) {
+        const auto number = words.back().substr(4);
+        std::uint64_t selection{};
+        const auto [end, error] = std::from_chars(number.data(), number.data() + number.size(), selection);
+        if (error == std::errc() && end == number.data() + number.size() && !number.empty()) play.wanted_for = selection;
+        words.pop_back();
+    }
+    if (!words.empty()) play.playlist = words[0];
+    if (words.size() > 1) play.track = words[1];
+    return play;
+}
+// Whether a start is still wanted, asked before anything is done for it and again just before
+// Spotify is told to play. One of the game's own is let go when the player has asked something
+// else of their music since (`selection` is no longer the one it is good for), and is not made
+// while the game has their music paused (`game_paused`: music_inject.cpp pauses Spotify when
+// the game stops asking for the song's sound). A pick of the player's own is always wanted: a
+// newer one takes its place in line (line_up), and leaving lets go of it.
+inline bool still_wanted(const Play& play, std::uint64_t selection, bool game_paused) {
+    return !play.wanted_for || (*play.wanted_for == selection && !game_paused);
+}
 
 class PlayHold {
 public:

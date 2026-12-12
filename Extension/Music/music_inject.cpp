@@ -490,6 +490,7 @@ void tick() noexcept {
                 paused = false;
             }
             if (!on) paused = false;
+            external_player::game_paused(paused);
         }
         if (started) app_audio::mute_source(on && !device && !tube && since < 2500);
     }
