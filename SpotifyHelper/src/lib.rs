@@ -170,9 +170,13 @@ fn pause_asked(text: &str) -> bool {
     text.starts_with("handling: 'endpoint: pause' from ")
 }
 /// Whether a pause was asked of the device from another one (`paused`: when, `PAUSE_ASKED`)
-/// since the playing was asked back (`asked`: when, None before it has been).
-fn paused_after(paused: Option<Instant>, asked: Option<Instant>) -> bool {
-    matches!((paused, asked), (Some(paused), Some(asked)) if paused >= asked)
+/// since the playing that is being taken back was lost (`lost`: when, `Lost::at`; None when
+/// nothing is being taken back). One asked since then is of the song that is coming back,
+/// in whichever session since it was asked: counted from when this session asked the playing
+/// back, one asked in the session before, which ended before its own steps were done, was not
+/// known of in the next (the third review of 2026-12-12).
+fn paused_after(paused: Option<Instant>, lost: Option<Instant>) -> bool {
+    matches!((paused, lost), (Some(paused), Some(lost)) if paused >= lost)
 }
 fn pause_asked_at() -> Option<Instant> {
     PAUSE_ASKED.lock().ok().and_then(|paused| *paused)
@@ -391,7 +395,7 @@ const ACTIVE_KNOWN_WITHIN: Duration = Duration::from_secs(30);
 /// when a song plays (it is back: what the player does with it from then on is theirs, a pause
 /// too), when the playing has gone to another device, when the game asks anything of the
 /// device or says the player has gone on (`lets_go`), and when a pause is asked of the device
-/// from another one after the playing was asked back: the song that came is the player's to
+/// from another one after the playing was lost: the song that came is the player's to
 /// play again, though it has not played yet. (A pause made in Spotify while that song was
 /// still loading got a play four seconds later: the review of 2026-12-12. A song that comes
 /// back paused with no pause asked is as Spotify had it for a device whose connection had
@@ -425,7 +429,7 @@ enum Step {
     Go,
 }
 /// `playing`: a song plays on the device. `paused`: a pause was asked of it from another device
-/// since the playing was asked back (`paused_after`). `active`: the device Spotify holds to be
+/// since the playing was lost (`paused_after`). `active`: the device Spotify holds to be
 /// the one playing (`ACTIVE_DEVICE`); `own`: this one. `connected`: how long the account has
 /// been on.
 fn step(playing: bool, paused: bool, active: Option<&str>, own: &str, connected: Duration) -> Step {
@@ -441,6 +445,40 @@ fn step(playing: bool, paused: bool, active: Option<&str>, own: &str, connected:
         Step::Wait
     } else {
         Step::Unknown
+    }
+}
+/// What a session leaves for the next one to take back when the connection to Spotify ends
+/// under it.
+#[derive(Debug, PartialEq)]
+enum Left {
+    /// Another device is the one playing: nothing.
+    Elsewhere,
+    /// A song was playing: that one.
+    Playing,
+    /// What the session before left was still being taken back: that, again.
+    Pending,
+    /// It was, and a pause was asked of the device from another one since the playing was
+    /// lost: nothing. The player paused the song that was coming, and it is theirs to play
+    /// again. (It was carried to the next session all the same: a connection that ended twice
+    /// in a few seconds played the song the player had paused. The third review of 2026-12-12.)
+    Paused,
+    /// No song was playing: nothing.
+    Nothing,
+}
+/// `elsewhere`: Spotify holds another device to be the one playing. `was_on`: a song was
+/// playing (`Sounding::was_on`). `pending`: a step of taking the playing back was still to
+/// come. `paused`: as for `step`.
+fn left_by(elsewhere: bool, was_on: bool, pending: bool, paused: bool) -> Left {
+    if elsewhere {
+        Left::Elsewhere
+    } else if was_on {
+        Left::Playing
+    } else if !pending {
+        Left::Nothing
+    } else if paused {
+        Left::Paused
+    } else {
+        Left::Pending
     }
 }
 /// Whether a line the game asks of the device when no session is there to do it tells that the
@@ -741,9 +779,9 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
         let mut to_take_back: Option<Lost> = lost.take().filter(|lost| lost.at.elapsed() < TAKE_BACK_WITHIN);
         let mut take_back: Option<(Instant, TakeBack)> = to_take_back.as_ref().map(|_| (Instant::now() + TAKE_BACK_AFTER, TakeBack::Transfer));
         let mut taking_back = false;
-        // (When the playing was asked back: a pause asked from another device after it is of
-        // the song that is coming. `Step::Paused`.)
-        let mut asked_back: Option<Instant> = None;
+        // (When the playing that is taken back was lost: a pause asked from another device
+        // since is of the song that is coming, in this session or one before. `paused_after`.)
+        let lost_at: Option<Instant> = to_take_back.as_ref().map(|lost| lost.at);
 
         loop {
             let retry_wake = retry_at;
@@ -760,17 +798,17 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
                         // (The connection to Spotify ended under it: the account is taken up again,
                         // as kept since it was given, rather than waiting to be picked in Spotify's app.)
                         if credentials.is_none() {
-                            if held_elsewhere(active_now().as_deref(), &own) {
-                                log::info!("the connection to Spotify ended under the device while another device was the one playing; nothing is taken back");
-                            } else if sounding.was_on(Instant::now()) {
-                                log::warn!("the connection to Spotify ended under the device while a song was playing; the playing is taken back once the account is on it again");
-                                lost = Some(Lost { at: Instant::now(), load: last_load.clone(), track: sounding.track.clone(), options: sounding.options.clone() });
-                            } else if take_back.is_some() {
+                            match left_by(held_elsewhere(active_now().as_deref(), &own), sounding.was_on(Instant::now()), take_back.is_some(), paused_after(pause_asked_at(), lost_at)) {
+                                Left::Elsewhere => log::info!("the connection to Spotify ended under the device while another device was the one playing; nothing is taken back"),
+                                Left::Playing => {
+                                    log::warn!("the connection to Spotify ended under the device while a song was playing; the playing is taken back once the account is on it again");
+                                    lost = Some(Lost { at: Instant::now(), load: last_load.clone(), track: sounding.track.clone(), options: sounding.options.clone() });
+                                }
                                 // (It ended again before the playing was back: still to be taken back.)
-                                lost = to_take_back.take();
-                            } else {
+                                Left::Pending => lost = to_take_back.take(),
+                                Left::Paused => log::warn!("the connection to Spotify ended under the device again after the song handed back to it was paused from another device: it is left paused, and nothing is taken back"),
                                 // (Not a warning: an idle device's connection ends now and then.)
-                                log::info!("the connection to Spotify ended under the device with no song playing; nothing is taken back");
+                                Left::Nothing => log::info!("the connection to Spotify ended under the device with no song playing; nothing is taken back"),
                             }
                             credentials = cache.as_ref().and_then(|cache| cache.credentials()).or_else(|| Some(kept.clone()));
                             tokio::select! {
@@ -822,7 +860,7 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
                     }
                     _ = sleep_until(take_back_wake) => {
                         let Some((_, next)) = take_back.take() else { continue };
-                        match step(sounding.on, paused_after(pause_asked_at(), asked_back), active_now().as_deref(), &own, connected_at.elapsed()) {
+                        match step(sounding.on, paused_after(pause_asked_at(), lost_at), active_now().as_deref(), &own, connected_at.elapsed()) {
                             // (librespot takes the playing over by itself when Spotify holds no
                             // device to be the one playing.)
                             Step::Back => {
@@ -855,7 +893,6 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
                                 log::warn!("the account is on the device again; Spotify is asked to hand the playing back to it");
                                 take_back = Some((Instant::now() + PLAY_AFTER_TAKE_BACK, TakeBack::Play));
                                 taking_back = true;
-                                asked_back = Some(Instant::now());
                                 "transfer".to_string()
                             }
                             // (What was taken back is as it was left with Spotify, which is playing; when
@@ -949,7 +986,7 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
                 if std::mem::take(&mut reloading)
                     && (take_back.is_none()
                         || held_elsewhere(active_now().as_deref(), &own)
-                        || paused_after(pause_asked_at(), asked_back)
+                        || paused_after(pause_asked_at(), lost_at)
                         || waiting.iter().any(|later| lets_go(later)))
                 {
                     log::info!("what the game last loaded is not loaded again after all: the player has gone on since");
@@ -1352,7 +1389,7 @@ mod tests {
         assert_eq!(step(false, false, Some("phone"), "own", ACTIVE_KNOWN_WITHIN), Step::Elsewhere);
     }
 
-    /// The second review of 2026-12-12: the player's events after the playing is asked back, in
+    /// The second review of 2026-12-12: the player's events as the playing is taken back, in
     /// both orders, and what the steps after them come to.
     #[test]
     fn a_pause_asked_while_the_song_taken_back_loads_ends_the_taking_back() {
@@ -1361,11 +1398,11 @@ mod tests {
         assert!(!pause_asked("handling: 'endpoint: unknown pause' from 5f2b0c8e9d1a4b7c") && !pause_asked("cluster update: DEVICE_STATE_CHANGED from x, active device: y"));
 
         let start = Instant::now();
-        let asked = start + Duration::from_secs(10);
-        assert!(paused_after(Some(asked + Duration::from_secs(2)), Some(asked)), "a pause asked after the playing was asked back: of the song that is coming");
-        assert!(!paused_after(Some(start), Some(asked)), "one from before: of what played then");
-        assert!(!paused_after(None, Some(asked)), "none asked");
-        assert!(!paused_after(Some(start), None), "the playing not asked back yet");
+        let lost = start + Duration::from_secs(10);
+        assert!(paused_after(Some(lost + Duration::from_secs(2)), Some(lost)), "a pause asked after the playing was lost: of the song that is coming");
+        assert!(!paused_after(Some(start), Some(lost)), "one from before: of what played then");
+        assert!(!paused_after(None, Some(lost)), "none asked");
+        assert!(!paused_after(Some(start), None), "nothing being taken back");
 
         let song = || librespot_core::SpotifyUri::from_uri("spotify:track:4uLU6hMCjMI75M1A2tKUQC").unwrap();
         let (soon, own) = (Duration::from_secs(6), "own");
@@ -1386,6 +1423,65 @@ mod tests {
         assert_eq!(step(sounding.on, false, Some(own), own, soon), Step::Go, "came back paused with no pause asked: still asked to play");
         assert_eq!(step(false, false, Some(own), own, soon), Step::Go, "nothing came back: the next step is still taken");
         assert_eq!(step(true, true, Some(own), own, soon), Step::Back, "a song that plays is back, whatever was asked before it did");
+    }
+
+    /// The third review of 2026-12-12: the connection ends a second time while the song handed
+    /// back is still being taken back, on either side of the time to ask the device to play.
+    #[test]
+    fn a_pause_asked_of_the_song_taken_back_is_kept_when_the_connection_ends_again() {
+        // The song handed back loads, is paused from another device, and has never played
+        // (the events of the test above): the session's own state at its end.
+        let song = || librespot_core::SpotifyUri::from_uri("spotify:track:4uLU6hMCjMI75M1A2tKUQC").unwrap();
+        let own = "own";
+        let mut sounding = Sounding::default();
+        settles(&PlayerEvent::Loading { play_request_id: 1, track_id: song(), position_ms: 0 }, &mut sounding, own);
+        settles(&PlayerEvent::Paused { play_request_id: 1, track_id: song(), position_ms: 0 }, &mut sounding, own);
+        // The playing was lost, the account was on again three seconds later, the playing was
+        // asked back a second after that, and the pause was asked while the song loaded.
+        let lost_at = Instant::now();
+        let connected = lost_at + Duration::from_secs(3);
+        let asked_back = connected + TAKE_BACK_AFTER;
+        let pause = Some(asked_back + Duration::from_millis(400));
+        let paused = paused_after(pause, Some(lost_at));
+        assert!(paused);
+
+        // The connection ends again before the time to ask the device to play (1.8 s after the
+        // account was on): that step is still to come, and with the pause asked nothing is
+        // left for the next session.
+        let early = connected + Duration::from_millis(1800);
+        assert!(early < asked_back + PLAY_AFTER_TAKE_BACK);
+        assert_eq!(left_by(false, sounding.was_on(early), true, paused), Left::Paused, "paused, then the connection ended again before the play: nothing to take back");
+        // And after it (5.8 s): that step saw the pause and let go of the rest, so that
+        // nothing was still to come.
+        let late = connected + Duration::from_millis(5800);
+        assert!(late > asked_back + PLAY_AFTER_TAKE_BACK);
+        assert_eq!(step(sounding.on, paused, Some(own), own, Duration::from_secs(5)), Step::Paused);
+        assert_eq!(left_by(false, sounding.was_on(late), false, paused), Left::Nothing, "and after it: nothing either");
+        // Were it carried all the same, the next session counts the pause from when the
+        // playing was lost, not from its own asking back: its first step lets go as well.
+        let next_connected = early + Duration::from_secs(3);
+        assert!(pause.unwrap() < next_connected && paused_after(pause, Some(lost_at)));
+        assert_eq!(step(false, paused_after(pause, Some(lost_at)), Some(own), own, TAKE_BACK_AFTER), Step::Paused, "a pause from the session before is known of in the next");
+        // And one asked in a session before its own asking back (the device was still the one
+        // playing, from the session before it).
+        let before_asking = Some(connected + Duration::from_millis(300));
+        assert_eq!(step(false, paused_after(before_asking, Some(lost_at)), Some(own), own, TAKE_BACK_AFTER), Step::Paused, "paused before the playing was asked back in this session: not asked back");
+
+        // The same events with no pause asked (the song came back paused, as Spotify had it):
+        // still to be taken back in the next session, and its steps are taken.
+        assert_eq!(left_by(false, sounding.was_on(early), true, paused_after(None, Some(lost_at))), Left::Pending, "came back paused with no pause asked: carried to the next session");
+        assert_eq!(step(sounding.on, paused_after(None, Some(lost_at)), Some(own), own, TAKE_BACK_AFTER), Step::Go);
+        // A pause from before the playing was lost is of what played then.
+        let earlier = lost_at.checked_sub(Duration::from_secs(30)).unwrap_or(lost_at);
+        assert_eq!(left_by(false, sounding.was_on(early), true, earlier < lost_at && paused_after(Some(earlier), Some(lost_at))), Left::Pending);
+
+        // What came back played after the pause (the player played it again): a song that is
+        // playing when the connection ends is taken back, as any.
+        settles(&PlayerEvent::Playing { play_request_id: 1, track_id: song(), position_ms: 0 }, &mut sounding, own);
+        assert_eq!(left_by(false, sounding.was_on(late), false, paused), Left::Playing, "played again since: taken back as any song that was playing");
+        // And the playing gone to another device comes before all of it.
+        assert_eq!(left_by(true, true, true, false), Left::Elsewhere);
+        assert_eq!(left_by(false, false, false, false), Left::Nothing, "an idle device: nothing");
     }
 
     #[test]
