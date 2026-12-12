@@ -3,6 +3,7 @@
 #include <deque>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 // A playlist the player picks while Spotify has asked to be left alone (a 429's Retry-After,
@@ -17,6 +18,30 @@
 // over whatever plays then. The game lets go of it too when the player plays something else
 // (spotify_web::forget_pick).
 namespace dingosdk::spotify_web {
+// Whether Spotify's answer to renewing the sign-in (its status and what it said) says the sign-in
+// itself is no longer good: "invalid_grant", for one the player withdrew or whose token Spotify
+// has taken back. Any other refusal (the application's id not known to it, an ask it could not
+// read, trouble of its own) leaves the sign-in as good as it was, and it is kept: every 400 and
+// 401 used to forget it, and the player had to sign in again.
+inline bool sign_in_withdrawn(unsigned long status, std::string_view body) {
+    return (status == 400 || status == 401) && body.find("\"invalid_grant\"") != std::string_view::npos;
+}
+// What Spotify called a refusal, for the log: the "error" of its answer (`{"error":"invalid_client",
+// ...}`), or "no reason given". Letters, digits and underscores only, and no more than 40 of them.
+inline std::string refusal_of(std::string_view body) {
+    constexpr std::string_view key = "\"error\"";
+    std::string said;
+    if (auto at = body.find(key); at != std::string_view::npos) {
+        at = body.find('"', body.find(':', at + key.size()));
+        for (++at; at != 0 && at < body.size() && said.size() < 40; ++at) {
+            const char c = body[at];
+            if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') && c != '_') break;
+            said.push_back(c);
+        }
+    }
+    return said.empty() ? std::string("no reason given") : said;
+}
+
 class PlayHold {
 public:
     static constexpr std::uint64_t most_held_ms = 120'000;

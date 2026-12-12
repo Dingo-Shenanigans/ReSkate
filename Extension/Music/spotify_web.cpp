@@ -57,6 +57,11 @@ std::string access_token;
 std::uint64_t access_until{};
 // Until when Spotify asked to be left alone (a 429's Retry-After).
 std::uint64_t quiet_until{};
+// Until when the sign-in is not renewed again, after Spotify would not renew it for a reason that
+// is not the sign-in's own (token): everything asked of Spotify asks for a token first, and each
+// would be another refusal.
+std::uint64_t renew_after{};
+constexpr std::uint64_t renew_again_ms = 60'000;
 // The answers paced() gave as a 429 (Spotify's, or one taken to be while a long wait lasts), counted.
 std::uint64_t refused_for_wait{};
 // Whose the playlists last fetched are (Spotify's id for the account).
@@ -128,9 +133,39 @@ void keep() {
             json["client_id"] = client_id;
             json["refresh_token"] = sealed(refresh_token);
         }
+        // Written beside it and then put in its place, so the file is the old one or the new one
+        // whole. Spotify may give a new token with each renewal and take the old one back: a file
+        // cut short, or one that could not be written with nothing said of it, was a sign-in "no
+        // longer good" the next time the game was started.
+        const auto file = kept_file();
+        auto fresh = file;
+        fresh += L".new";
+        std::error_code failed;
+        std::filesystem::create_directories(file.parent_path(), failed);
+        bool written{};
+        {
+            std::ofstream out(fresh, std::ios::binary | std::ios::trunc);
+            out << json.dump(2);
+            out.flush();
+            written = out.good();
+        }
+        if (written) std::filesystem::rename(fresh, file, failed);
+        if (written && failed) {
+            // (It could not be put in its place, as when something else holds the file open: written
+            // over it, as it always was before.)
+            std::ofstream out(file, std::ios::binary | std::ios::trunc);
+            out << json.dump(2);
+            out.flush();
+            if (out.good()) failed.clear();
+        }
+        if (!written || failed) {
+            say(logging::Level::warning, std::format("the sign-in could not be kept in {} ({}); it may have to be signed in again the next time the game is started.",
+                wide_to_utf8(file.filename().wstring()), written ? failed.message() : std::string("it could not be written")));
+        }
+        // (Put in its place, it is no longer there. Otherwise it is not left beside the file, a
+        // second copy of the sign-in: so when it was written over the file instead, too.)
         std::error_code ignored;
-        std::filesystem::create_directories(kept_file().parent_path(), ignored);
-        std::ofstream(kept_file(), std::ios::binary | std::ios::trunc) << json.dump(2);
+        std::filesystem::remove(fresh, ignored);
     } catch (...) {}
 }
 void read_kept() {
@@ -186,6 +221,7 @@ bool take_tokens(const Reply& reply) {
         if (reply.status != 200 || !json.contains("access_token")) return false;
         access_token = json.value("access_token", "");
         access_until = GetTickCount64() + (json.contains("expires_in") ? json.at("expires_in").get<std::uint64_t>() : 3600) * 1000;
+        renew_after = 0;
         if (const auto renewed = json.value("refresh_token", ""); !renewed.empty()) {
             {
                 std::lock_guard lock(mutex);
@@ -198,6 +234,10 @@ bool take_tokens(const Reply& reply) {
         return false;
     }
 }
+// Whether nothing is asked of Spotify for now because it would not renew the sign-in (token):
+// what token() said of that is the problem, and is not said over by what went unasked meanwhile.
+bool renewal_waits() { return GetTickCount64() < renew_after; }
+
 // A token to ask with, renewed when it is near its end. Empty when the player is not signed in.
 std::string token() {
     if (!access_token.empty() && GetTickCount64() + 60000 < access_until) return access_token;
@@ -208,17 +248,22 @@ std::string token() {
         renewal = refresh_token;
     }
     access_token.clear();
-    if (client.empty() || renewal.empty()) return {};
+    if (client.empty() || renewal.empty() || renewal_waits()) return {};
     const auto reply = request(L"POST", L"accounts.spotify.com", L"/api/token", L"Content-Type: application/x-www-form-urlencoded",
         "grant_type=refresh_token&refresh_token=" + url_escaped(renewal) + "&client_id=" + url_escaped(client));
     if (!take_tokens(reply)) {
-        if (reply.status == 400 || reply.status == 401) { // the sign-in was withdrawn
+        if (sign_in_withdrawn(reply.status, reply.body)) {
             {
                 std::lock_guard lock(mutex);
                 refresh_token.clear();
             }
             keep();
             problem("the sign-in is no longer good; sign in again (music spotify login)");
+        } else if (reply.status == 400 || reply.status == 401) {
+            // (Something else Spotify will not take, such as the application's id: the sign-in is
+            // kept, and tried again in a while.)
+            renew_after = GetTickCount64() + renew_again_ms;
+            problem(std::format("Spotify did not renew the sign-in ({}: {}); it is kept, and tried again in a minute", reply.status, refusal_of(reply.body)));
         } else {
             problem(std::format("Spotify could not be reached to renew the sign-in ({})", reply.status));
         }
@@ -762,7 +807,7 @@ bool start_playlist(const std::string& playlist, const std::string& track) {
             } catch (...) {}
         }
         if (device.empty()) {
-            problem("Spotify is not open on any device to play the playlist on");
+            if (!(devices.status == 0 && renewal_waits())) problem("Spotify is not open on any device to play the playlist on");
             return false;
         }
         reply = api(L"PUT", "/v1/me/player/play?device_id=" + url_escaped(device), body);
@@ -773,7 +818,7 @@ bool start_playlist(const std::string& playlist, const std::string& track) {
         return false;
     }
     if (reply.status != 200 && reply.status != 202 && reply.status != 204) {
-        problem(std::format("the playlist could not be started ({})", reply.status));
+        if (!(reply.status == 0 && renewal_waits())) problem(std::format("the playlist could not be started ({})", reply.status));
         return false;
     }
     say(logging::Level::debug, "started playlist " + playlist + (track.empty() ? std::string() : " at " + track) + ".");
@@ -820,6 +865,7 @@ void run() noexcept {
                     std::lock_guard lock(mutex);
                     client_id = command.substr(7);
                 }
+                renew_after = 0; // (another application's id: asked anew)
                 keep();
             }
             else if (command == "logout") {

@@ -181,6 +181,27 @@ int main() {
         check(commands == std::deque<std::string>{"queue", "play B"}, "one look at the queue and the last pick");
     }
 
+    {
+        // Renewing the sign-in: only "invalid_grant" says the sign-in itself is no longer good.
+        using dingosdk::spotify_web::refusal_of;
+        using dingosdk::spotify_web::sign_in_withdrawn;
+        check(sign_in_withdrawn(400, R"({"error":"invalid_grant","error_description":"Refresh token revoked"})"), "a revoked token: withdrawn");
+        check(sign_in_withdrawn(400, "{\n  \"error\": \"invalid_grant\"\n}"), "the same, spaced out: withdrawn");
+        check(!sign_in_withdrawn(400, R"({"error":"invalid_client","error_description":"Invalid client"})"), "an application Spotify does not know: kept");
+        check(!sign_in_withdrawn(401, R"({"error":"invalid_client"})"), "the same as a 401: kept");
+        check(!sign_in_withdrawn(400, ""), "a 400 with nothing said: kept");
+        check(!sign_in_withdrawn(400, "<html>Bad Request</html>"), "a 400 that is not Spotify's own answer: kept");
+        check(!sign_in_withdrawn(503, R"({"error":"invalid_grant"})"), "not a refusal: kept");
+        check(!sign_in_withdrawn(0, ""), "Spotify not reached: kept");
+        check(refusal_of(R"({"error":"invalid_client","error_description":"Invalid client"})") == "invalid_client", "the refusal's name");
+        check(refusal_of("{\n  \"error\" : \"invalid_request\"\n}") == "invalid_request", "the same, spaced out");
+        check(refusal_of("") == "no reason given", "nothing said");
+        check(refusal_of("<html>Bad Request</html>") == "no reason given", "not Spotify's own answer");
+        check(refusal_of(R"({"error":)") == "no reason given", "an answer cut short");
+        check(refusal_of(R"({"error":{"status":400,"message":"x"}})") == "status", "an error that is an object: its first name, harmless in a log");
+        check(refusal_of(R"({"error":"<script>alert(1)</script>"})") == "no reason given", "nothing but its letters is taken");
+    }
+
     if (failures) return 1;
     std::printf("spotify_web_wait: all checks passed\n");
     return 0;
