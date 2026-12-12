@@ -19,6 +19,12 @@ constexpr Route route(bool youtube, bool others, bool device_connected) noexcept
 // a next or a previous: the song from before is not the one meant any longer. Only the pause
 // was told, and a song skipped while the connection was down stayed one to take back (the
 // second review of 2026-12-12). Not a play: that asks for the music, as the taking back does.
+// Whether a command of the player's own is for their music to stop: a pause, or the one button
+// pressed while it plays (`playing`: on whichever player the command goes to). The others ask
+// for music.
+constexpr bool stops(Command command, bool playing) noexcept {
+    return command == Command::pause || (command == Command::toggle && playing);
+}
 constexpr bool lets_device_go(Route to, Command command, bool app_playing) noexcept {
     if (to != Route::windows) return false;
     switch (command) {

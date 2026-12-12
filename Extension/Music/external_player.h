@@ -50,6 +50,18 @@ void send(Command command, bool players = true) noexcept;
 // left meanwhile (spotify_station.cpp, spotify_web.cpp).
 std::uint64_t selection() noexcept;
 void selected() noexcept;
+// Whether the last the player asked of their music was for it to stop (a pause, or the one
+// button pressed while it played), and not since for it to play, skip, or play something they
+// picked (`picked`: counted as `selected` is). What the game would start for the player by
+// itself is not started for music they stopped, however long ago they did: a pause made just
+// before the game's Spotify device was given up on was played over (the third review of
+// 2026-12-12; spotify_device.h's refused_paused). `sounds`: a song has begun to sound on the
+// game's own device, so their music plays, whatever they had stopped before it (they played
+// it again from Spotify's own app, which the game is not told of). Not counted as a selection
+// of theirs: it is said by the device, a second into a song.
+bool paused_by_player() noexcept;
+void picked() noexcept;
+void sounds() noexcept;
 // Whether the game has the player's music paused by itself: music_inject.cpp pauses Spotify when
 // the game stops asking for the song's sound, and plays it again when the game does. What the
 // game would start for the player by itself is not started meanwhile.

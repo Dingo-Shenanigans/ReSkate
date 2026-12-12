@@ -409,6 +409,7 @@ unsigned read(std::uint64_t key, float* left, float* right, unsigned frames, flo
     return real;
 }
 
+// (Not given while a writer is in the buffer: the game says it again on its next tick.)
 void set_source(Source source, unsigned rate) noexcept { ownership.give(source, source != Source::capture && rate ? rate : capture_rate); }
 Source source() noexcept { return ownership.source(); }
 std::uint64_t source_began() noexcept { return ownership.began(); }

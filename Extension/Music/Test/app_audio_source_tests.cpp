@@ -22,12 +22,13 @@ int main() {
             const auto capture = buffer.turn(Source::capture, written);
             check(capture && capture.rate() == 48000, "the capture's turn, at its rate");
             check(!buffer.turn(Source::capture, written), "no second writer while one is in it");
-            buffer.give(Source::device, 44100); // (the game gives the buffer over while the capture writes)
-            check(buffer.source() == Source::device && buffer.rate() == 44100, "given to the device, with its rate");
-            check(!buffer.turn(Source::device, written), "the device's block while the capture is still writing its last: let go");
-            check(capture.rate() == 48000, "the capture's last block is still at its own rate");
+            // (The game gives the buffer over while the capture writes: not yet.)
+            check(!buffer.give(Source::device, 44100) && buffer.source() == Source::capture && buffer.rate() == 48000, "given over while the capture writes: not yet, and it is the capture's still");
+            check(!buffer.turn(Source::device, written), "the device's block while the capture is still writing: let go");
+            check(capture.rate() == 48000, "the capture's block is at its own rate");
         }
-        check(!buffer.turn(Source::capture, written), "the capture gets no turn after the one it had");
+        check(buffer.give(Source::device, 44100) && buffer.source() == Source::device && buffer.rate() == 44100, "given again on the next tick, the capture having left: the device's, with its rate");
+        check(!buffer.turn(Source::capture, written), "the capture gets no turn after that");
         const auto device = buffer.turn(Source::device, written);
         check(device && device.rate() == 44100, "then the device's turn, at its rate");
     }
@@ -40,10 +41,11 @@ int main() {
         {
             const auto device = buffer.turn(Source::device, written);
             check(device && device.rate() == 44100, "the device's turn");
-            buffer.give(Source::capture, 48000);
-            check(!buffer.turn(Source::capture, written), "the capture's block while the device is still writing its last: let go");
+            check(!buffer.give(Source::capture, 48000) && buffer.source() == Source::device, "given over while the device writes: not yet");
+            check(!buffer.turn(Source::capture, written), "the capture's block while the device is still writing: let go");
         }
-        check(!buffer.turn(Source::device, written), "the device gets no turn after the one it had");
+        check(buffer.give(Source::capture, 48000), "given again once the device has left");
+        check(!buffer.turn(Source::device, written), "the device gets no turn after that");
         const auto capture = buffer.turn(Source::capture, written);
         check(capture && capture.rate() == 48000, "then the capture's turn, at its rate");
     }
@@ -108,12 +110,12 @@ int main() {
         {
             const auto device = buffer.turn(Source::device, written);
             check(device && buffer.began() == 0, "the device's first turn: its sound begins where the buffer stood");
-            buffer.give(Source::capture, 48000); // (while the device holds its turn)
-            check(buffer.began() == Ownership::not_begun, "given to the capture while the device writes: none of it is the capture's yet");
-            check(!buffer.turn(Source::capture, written) && buffer.began() == Ownership::not_begun, "nor for a turn it does not get");
+            // (While the device holds its turn: the buffer stays the device's, as does where its sound began.)
+            check(!buffer.give(Source::capture, 48000) && buffer.source() == Source::device && buffer.began() == 0, "given to the capture while the device writes: not yet");
+            check(!buffer.turn(Source::capture, written) && buffer.began() == 0, "nor does the capture get a turn, or anything begin for it");
             written.store(100); // (the device's last block, as store() leaves it)
         }
-        check(buffer.began() == Ownership::not_begun, "the device has left: still none, until the capture writes");
+        check(buffer.give(Source::capture, 48000) && buffer.began() == Ownership::not_begun, "the device has left, and the buffer is given over: none of it is the capture's until it writes");
         {
             const auto capture = buffer.turn(Source::capture, written);
             check(capture && buffer.began() == 100, "the capture's first turn: its sound begins after the device's last block");
@@ -142,6 +144,55 @@ int main() {
         // taken for the new source's first writer.
         after.give(Source::device, 44100);
         check(!after.turn(Source::capture, count) && after.began() == Ownership::not_begun, "the one before asks for a turn: none, and nothing begins for it");
+    }
+    {
+        // The game gives the buffer over inside a writer's turn (the third review of
+        // 2026-12-12): after the device has seen the buffer to be its own, and before it takes
+        // where its sound begins. The device then writes 100 loud frames, and the capture 480.
+        // (The device took the capture's beginning: 0, and its block was the capture's first.)
+        Ownership buffer;
+        std::atomic<std::uint64_t> written{};
+        buffer.give(Source::device, 44100);
+        {
+            const auto device = buffer.turn(Source::device, written);
+            written.store(50); // (an earlier block of the device's)
+        }
+        check(buffer.began() == 0, "the device's sound began at the first frame");
+        bool given{true};
+        {
+            const auto device = buffer.turn(Source::device, written, [&] { given = buffer.give(Source::capture, 48000); });
+            check(device && !given, "given over inside the device's turn: not yet, and the device has its turn");
+            check(buffer.source() == Source::device && buffer.began() == 0, "the buffer is the device's still, its sound from where it began");
+            check(!buffer.turn(Source::capture, written), "and the capture gets no turn in it");
+            written.store(150); // (the device's block of 100)
+        }
+        check(buffer.give(Source::capture, 48000) && buffer.began() == Ownership::not_begun, "given on the next tick: the capture's, with none of its sound yet");
+        check(!buffer.turn(Source::device, written) && buffer.began() == Ownership::not_begun, "the device's next block gets no turn, and takes nothing");
+        {
+            const auto capture = buffer.turn(Source::capture, written);
+            check(capture && buffer.began() == 150, "the capture's first block: its sound begins after all of the device's");
+            written.store(630);
+        }
+        check(buffer.began() == 150, "and stays there");
+        // The same on the device's very first turn, when none of its sound has begun yet.
+        Ownership first;
+        std::atomic<std::uint64_t> count{40};
+        first.give(Source::device, 44100);
+        {
+            const auto device = first.turn(Source::device, count, [&] { given = first.give(Source::capture, 48000); });
+            check(device && !given && first.began() == 40, "inside the device's first turn: its own beginning is taken, not the capture's");
+            count.store(140);
+        }
+        first.give(Source::capture, 48000);
+        {
+            const auto capture = first.turn(Source::capture, count);
+            check(capture && first.began() == 140, "and the capture's begins after it");
+        }
+        // Given to the one it already is: no turn is needed, a writer in it or not.
+        {
+            const auto capture = first.turn(Source::capture, count);
+            check(first.give(Source::capture, 48000) && first.began() == 140, "given to the one it is, while that one writes: as it was");
+        }
     }
 
     if (failures == 0) std::printf("app_audio_source: all passed\n");

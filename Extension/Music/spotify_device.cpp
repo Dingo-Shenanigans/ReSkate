@@ -47,6 +47,8 @@ std::atomic<bool> ended_itself{};
 // The player's selection (external_player::selection) when the device was given up on over
 // refused keys.
 std::atomic<std::uint64_t> refused_selection{};
+// And whether they had stopped their music by then (external_player::paused_by_player).
+std::atomic<bool> refused_paused_value{};
 // The player's Spotify goes through its own app, as kept from an earlier run or found in this one
 // (through_app_file is there).
 std::atomic<bool> app_kept{};
@@ -120,6 +122,7 @@ void keep_through_app(policy::Kept::Why why, std::string_view of_account) noexce
 // account kept as one Spotify would not play on the device is one it does: the device is the
 // player again, from now and at the next start. (On the device's sound thread, once for a song.)
 void song_plays() noexcept {
+    external_player::sounds(); // (their music plays: a pause from before it is over)
     try {
         {
             const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -151,8 +154,12 @@ void song_plays() noexcept {
 // start, as it used to be.
 void give_up_refused_keys(bool sure) noexcept {
     // (What the player had asked of their music when it was given up on: read before it is seen
-    // to be, by those who then start it elsewhere for them. refused_for.)
-    if (!keys_refused.load()) refused_selection.store(external_player::selection(), std::memory_order_relaxed);
+    // to be, by those who then start it elsewhere for them. refused_for. The selection first,
+    // and then whether they had stopped it: external_player.cpp's picked.)
+    if (!keys_refused.load()) {
+        refused_selection.store(external_player::selection(), std::memory_order_relaxed);
+        refused_paused_value.store(external_player::paused_by_player(), std::memory_order_relaxed);
+    }
     if (keys_refused.exchange(true)) return;
     try {
         std::string of_account;
@@ -444,6 +451,7 @@ void send(external_player::Command command) noexcept {
 void activate() noexcept { ask("activate"); }
 void let_go() noexcept { ask("let-go"); }
 std::uint64_t refused_for() noexcept { return refused_selection.load(std::memory_order_relaxed); }
+bool refused_paused() noexcept { return refused_paused_value.load(std::memory_order_relaxed); }
 void start_radio() noexcept {
     try {
         const auto asked = asked_for_player.load(std::memory_order_relaxed);

@@ -327,12 +327,16 @@ std::string token() {
     }
     return access_token;
 }
-Reply api(const wchar_t* method, const std::string& path, const std::string& body = {}) {
-    const auto bearer = token();
-    if (bearer.empty()) return {};
+// Asks Spotify with a token already had (token(): not empty).
+Reply api_with(const std::string& bearer, const wchar_t* method, const std::string& path, const std::string& body = {}) {
     auto reply = request(method, L"api.spotify.com", utf8_to_wide(path), utf8_to_wide("Authorization: Bearer " + bearer) + (body.empty() ? L"" : L"\r\nContent-Type: application/json"), body);
     if (reply.status == 429) quiet_until = GetTickCount64() + std::max<std::uint64_t>(reply.retry_after, 1) * 1000;
     return reply;
+}
+Reply api(const wchar_t* method, const std::string& path, const std::string& body = {}) {
+    const auto bearer = token();
+    if (bearer.empty()) return {};
+    return api_with(bearer, method, path, body);
 }
 
 // Waits for the browser to come back to the redirect address, and answers it. The code, or
@@ -408,16 +412,31 @@ PlayHold hold;
 // nothing said, there being no token to start it with.
 std::uint64_t wait_until() { return std::max(quiet_until, renew_after); }
 
-// Starts a playlist; true when Spotify asked for a wait instead (a 429). `play`: the start as it
-// waited in line, asked once more whether it is still wanted just before Spotify is told to play.
-bool start_playlist(const Play& play);
+// A start of the game's own that met the game's music paused, kept for when it plays again
+// (spotify_web_wait.h). (The worker's alone.)
+PausedStart paused_start;
+// Whether one is kept, or is being started now that the game plays again: the station asks
+// nothing of the app meanwhile (start_kept).
+std::atomic<bool> start_kept_value{};
+
+// Starts a playlist. `play`: the start as it waited in line, asked once more whether it is
+// still wanted just before Spotify is told to play.
+enum class Start {
+    done,  // started, or not to be (said as the problem, or in the log)
+    wait,  // Spotify asked for a wait instead (a 429), or the sign-in is not being renewed for now
+    later, // the game has the music paused: to be started when it plays again
+};
+Start start_playlist(const Play& play);
 // Whether a start is still wanted now (spotify_web_wait.h); said in the log when it is not.
-bool wanted_now(const Play& play) {
-    if (still_wanted(play, external_player::selection(), external_player::game_paused())) return true;
-    say(logging::Level::info, external_player::game_paused()
-            ? "the playlist the game was to start again in Spotify's app is not started: the game has the music paused."
-            : "the playlist the game was to start again in Spotify's app is let go: the player has asked something else of their music since.");
-    return false;
+Wanted wanted_now(const Play& play) {
+    const auto is = wanted(play, external_player::selection(), external_player::game_paused());
+    if (is == Wanted::later) say(logging::Level::info, "the playlist the game was to start again in Spotify's app is kept for when the game plays again: the game has the music paused.");
+    if (is == Wanted::no) say(logging::Level::info, "the playlist the game was to start again in Spotify's app is let go: the player has asked something else of their music since.");
+    return is;
+}
+void keep_for_resume(const std::string& command) {
+    paused_start.keep(command, GetTickCount64());
+    start_kept_value.store(true, std::memory_order_relaxed);
 }
 // Into the log: a playlist picked during Spotify's wait, held for its end or (a wait too long)
 // not.
@@ -439,14 +458,21 @@ void run_play(const std::string& command) {
     // it waited its turn here, or was held through a wait. Asked here, before anything is done
     // for it, and again in start_playlist just before Spotify is told to play.)
     const auto play = play_of(command);
-    if (!wanted_now(play)) {
+    switch (wanted_now(play)) {
+    case Wanted::no:
         hold.clear();
         return;
+    case Wanted::later: return keep_for_resume(command);
+    case Wanted::yes: break;
     }
-    if (start_playlist(play)) {
+    switch (start_playlist(play)) {
+    case Start::wait:
         // (Asked again once the wait is over, unless the player picks another first.)
         hold.again(command, GetTickCount64(), wait_until());
         say_held();
+        break;
+    case Start::later: keep_for_resume(command); break;
+    case Start::done: break;
     }
 }
 // A playlist the player picked: started now, or held while Spotify's wait lasts.
@@ -824,7 +850,7 @@ void sign_in() {
     fetch_playlists();
 }
 
-bool start_playlist(const Play& play) {
+Start start_playlist(const Play& play) {
     const auto& playlist = play.playlist;
     const auto& track = play.track;
     Json wanted = Json::object();
@@ -846,7 +872,7 @@ bool start_playlist(const Play& play) {
         }
         if (uris.empty()) {
             problem("there are no Liked Songs to play");
-            return false;
+            return Start::done;
         }
         const std::size_t from = uris.size() > 100 ? std::min<std::size_t>(static_cast<std::size_t>(position), uris.size() - 100) : 0;
         position -= from;
@@ -871,22 +897,30 @@ bool start_playlist(const Play& play) {
     // take it for the active player for a while yet, and what plays on another device is not heard
     // in the game. The Spotify app on this computer is asked for by name, and no other player.)
     const bool only_here = spotify_device::off() != spotify_device::Off::none;
-    // (A start of the game's own is looked at once more just before Spotify is told to play.
-    // Its token is had first, so that a renewal's time is not between that look and the
-    // request; with none to be had it ends here as it would below, held through a wait of the
-    // sign-in's or let go.)
-    if (!only_here && play.wanted_for) {
-        if (token().empty()) return renewal_waits();
-        if (!wanted_now(play)) return false;
-    }
-    auto reply = only_here ? Reply{404} : api(L"PUT", "/v1/me/player/play", body);
+    // (Told to play in this order, each time: the token is had, the start is looked at once
+    // more, and it is sent with that token: send_start, spotify_web_wait.h. A renewal's time is
+    // then never between that look and the request, on this path or the one below. With no
+    // token to be had the reply is none, as api() says it.)
+    std::optional<Start> ended;
+    const auto put = [&](const std::string& path) {
+        Reply sent{};
+        switch (send_start([] { return token(); }, [&] { return wanted_now(play); }, [&](const std::string& bearer) { sent = api_with(bearer, L"PUT", path, body); })) {
+        case Sent::later: ended = Start::later; break;
+        case Sent::cancelled: ended = Start::done; break;
+        case Sent::sent:
+        case Sent::no_token: break;
+        }
+        return sent;
+    };
+    auto reply = only_here ? Reply{404} : put("/v1/me/player/play");
+    if (ended) return *ended;
     // (The sign-in is not being renewed for now, token(): held for when it is, as through a wait
     // of Spotify's. It was let go with nothing said.)
-    if (reply.status == 0 && !only_here && renewal_waits()) return true;
+    if (reply.status == 0 && !only_here && renewal_waits()) return Start::wait;
     if (reply.status == 404) { // no player of theirs is the active one: this computer's is made it
         std::string device;
         const auto devices = api(L"GET", "/v1/me/player/devices");
-        if (devices.status == 429 || (devices.status == 0 && renewal_waits())) return true;
+        if (devices.status == 429 || (devices.status == 0 && renewal_waits())) return Start::wait;
         if (devices.status == 200) {
             try {
                 const auto json = Json::parse(devices.body);
@@ -912,24 +946,26 @@ bool start_playlist(const Play& play) {
             problem(only_here ? "Spotify's app on this computer is not among the players Spotify lists for the account, so the playlist was not started: "
                                 "open Spotify here, pick \"This computer\" as its device, and pick the playlist again"
                               : "Spotify is not open on any device to play the playlist on");
-            return false;
+            return Start::done;
         }
-        // (The list took a moment to come: what the player asked meanwhile counts. A pause made
-        // while it was fetched was played over. The review, 2026-12-12.)
-        if (!wanted_now(play)) return false;
-        reply = api(L"PUT", "/v1/me/player/play?device_id=" + url_escaped(device), body);
+        // (The list took a moment to come, and the token may have gone past its renewal with
+        // it: what the player asked meanwhile counts, up to the request itself. A pause made
+        // while the list was fetched was played over, and so was one made while the token was
+        // renewed after it. The reviews of 2026-12-12.)
+        reply = put("/v1/me/player/play?device_id=" + url_escaped(device));
+        if (ended) return *ended;
     }
-    if (reply.status == 429 || (reply.status == 0 && renewal_waits())) return true;
+    if (reply.status == 429 || (reply.status == 0 && renewal_waits())) return Start::wait;
     if (reply.status == 403) {
         problem("Spotify only lets Premium accounts start a playlist from another application");
-        return false;
+        return Start::done;
     }
     if (reply.status != 200 && reply.status != 202 && reply.status != 204) {
         problem(std::format("the playlist could not be started ({})", reply.status));
-        return false;
+        return Start::done;
     }
     say(logging::Level::debug, "started playlist " + playlist + (track.empty() ? std::string() : " at " + track) + ".");
-    return false;
+    return Start::done;
 }
 
 void run() noexcept {
@@ -941,6 +977,12 @@ void run() noexcept {
     for (;;) {
         // (A playlist held through Spotify's wait, which is now over, comes first.)
         std::string command = hold.due(GetTickCount64(), wait_until());
+        // (Then one of the game's own kept through a pause of the game's music, which plays
+        // again. Kept too long, it is let go of.)
+        if (command.empty()) {
+            command = paused_start.due(external_player::game_paused(), GetTickCount64());
+            if (command.empty() && !paused_start.keeping()) start_kept_value.store(false, std::memory_order_relaxed);
+        }
         bool held{};
         {
             std::unique_lock lock(mutex);
@@ -953,7 +995,10 @@ void run() noexcept {
                 const auto ready = [] { return !commands.empty(); };
                 // (Woken for a play that is held, when its wait is over: Spotify's, or the
                 // sign-in's, which had no time to wake for.)
-                if (const auto until = hold.wake_at(wait_until())) {
+                // (And to look whether the game plays again, for one kept through its pause.)
+                auto until = hold.wake_at(wait_until());
+                if (const auto look = paused_start.wake_at(GetTickCount64()); look && (!until || *look < *until)) until = look;
+                if (until) {
                     const auto tick = GetTickCount64();
                     if (!wake.wait_for(lock, std::chrono::milliseconds(*until > tick ? *until - tick : 0), ready)) continue; // (the wait is over)
                 } else {
@@ -967,7 +1012,10 @@ void run() noexcept {
         try {
             if (command == "login") sign_in();
             else if (command == "queue") fetch_queue();
-            else if (command == "unpick") hold.clear();
+            else if (command == "unpick") {
+                hold.clear();
+                paused_start.clear();
+            }
             else if (command == "refresh") fetch_playlists();
             else if (command.starts_with("client ")) {
                 {
@@ -991,12 +1039,15 @@ void run() noexcept {
                 keep();
                 forget_saved();
                 hold.clear();
+                paused_start.clear();
             } else if (held) {
                 run_play(command); // (started as held: another wait counts from when it was picked)
             } else if (command.starts_with("play ")) {
                 play_picked(std::move(command));
             }
         } catch (...) {}
+        // (One kept through the game's pause has now been started, kept again, or let go of.)
+        start_kept_value.store(paused_start.keeping(), std::memory_order_relaxed);
     }
     if (initialized) CoUninitialize();
 }
@@ -1081,8 +1132,9 @@ void start_picked(const std::string& playlist, const std::string& track, std::op
 } // namespace
 void play(const std::string& playlist, const std::string& track) {
     // (The player's own pick: what the game was about to do for them by itself is let go, and so
-    // is a playlist kept for the game's device before this one.)
-    external_player::selected();
+    // is a playlist kept for the game's device before this one. And it is music asked for,
+    // whatever they had paused before it.)
+    external_player::picked();
     {
         std::lock_guard lock(mutex);
         device_pick.forget();
@@ -1104,6 +1156,7 @@ Again play_again_here(std::uint64_t within_ms, std::uint64_t selection) {
     start_picked(pick->playlist, pick->track, selection);
     return Again::started;
 }
+bool start_kept() noexcept { return start_kept_value.load(std::memory_order_relaxed); }
 std::vector<Playlist> playlists() {
     std::lock_guard lock(mutex);
     return known;

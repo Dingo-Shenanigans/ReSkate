@@ -437,6 +437,9 @@ void tick() noexcept {
                 youtube_music::set_on(tube);
             }
             external_player::use_app(others ? external_audio::app() : std::string());
+            // (A station gone to is music asked for, whatever of the above was paused to make
+            // way for it: external_player.h's paused_by_player.)
+            external_player::picked();
             if (tube) {
                 tube_start = youtube_list(playlist);
                 tube_start_at = GetTickCount64();
@@ -547,6 +550,7 @@ void tick() noexcept {
     static std::uint64_t take_over_at{};
     static int take_overs{};
     static std::uint64_t take_over_seen{}, take_over_for{};
+    static bool take_over_paused{};
     if (const bool refused = spotify_device::off() == spotify_device::Off::keys_refused; refused != refused_was) {
         refused_was = refused;
         take_overs = 0;
@@ -557,8 +561,11 @@ void tick() noexcept {
         // A pause between two tries was played over, and a playlist picked meanwhile was started
         // over by the one picked before it. As they had left it when the device stopped, which
         // the device says, and not when that is noticed here: a pause made between the two was
-        // played over as well. The reviews of 2026-12-12.)
+        // played over as well. Nor for music they had stopped by then: a pause that came just
+        // before the last refusal was counted is in that selection, and was played over by the
+        // app being asked to play. The reviews of 2026-12-12.)
         take_over_for = spotify_device::refused_for();
+        take_over_paused = spotify_device::refused_paused();
     }
     if (take_over_at && GetTickCount64() >= take_over_at) {
         take_over_at = 0;
@@ -566,7 +573,9 @@ void tick() noexcept {
             try {
                 // (Whether the app's sound comes is the game's own to know: what Windows says the
                 // app is doing can still be what the device was doing.)
-                const auto did = policy::take_over(external_player::selection() == take_over_for, external_player::game_paused(), app_sound_comes(take_over_seen), take_overs, [] {
+                // (Held while the game has the music paused, and while the playlist asked for on
+                // the first try, which met that pause, is yet to be started: spotify_web.h.)
+                const auto did = policy::take_over(policy::wanted(external_player::selection(), take_over_for, take_over_paused), external_player::game_paused() || spotify_web::start_kept(), app_sound_comes(take_over_seen), take_overs, [] {
                     switch (spotify_web::play_again_here(policy::picked_for_device_ms, take_over_for)) {
                     case spotify_web::Again::started: return policy::Playlist::started;
                     case spotify_web::Again::cancelled: return policy::Playlist::cancelled;
@@ -580,8 +589,8 @@ void tick() noexcept {
                 if (did == policy::TakeOver::wait) take_over_at = GetTickCount64() + policy::take_over_again_ms;
                 else if ((did == policy::TakeOver::playlist || did == policy::TakeOver::play) && ++take_overs < policy::most_take_overs) take_over_at = GetTickCount64() + policy::take_over_again_ms;
                 logging::log(did == policy::TakeOver::wait ? logging::Level::debug : logging::Level::info, logging::Channel::music, "Spotify station: the game's Spotify device has stopped (refused keys); {}.",
-                    did == policy::TakeOver::let_go ? "the player has asked something else of their music since, so nothing more is started for them"
-                    : did == policy::TakeOver::wait ? "the game has the music paused, so nothing is started until it plays again"
+                    did == policy::TakeOver::let_go ? "the player had stopped their music, or has asked something else of it since, so nothing more is started for them"
+                    : did == policy::TakeOver::wait ? "the game has the music paused, or the playlist kept through that is being started, so nothing more is asked for now"
                     : did == policy::TakeOver::heard ? "the Spotify app's sound is coming"
                     : did == policy::TakeOver::playlist ? "Spotify is asked to start the playlist last picked in its app on this computer" : "the Spotify app is asked to play");
             } catch (...) {}

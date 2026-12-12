@@ -177,14 +177,83 @@ inline Play play_of(std::string_view command) {
     return play;
 }
 // Whether a start is still wanted, asked before anything is done for it and again just before
-// Spotify is told to play. One of the game's own is let go when the player has asked something
-// else of their music since (`selection` is no longer the one it is good for), and is not made
-// while the game has their music paused (`game_paused`: music_inject.cpp pauses Spotify when
-// the game stops asking for the song's sound). A pick of the player's own is always wanted: a
-// newer one takes its place in line (line_up), and leaving lets go of it.
-inline bool still_wanted(const Play& play, std::uint64_t selection, bool game_paused) {
-    return !play.wanted_for || (*play.wanted_for == selection && !game_paused);
+// Spotify is told to play. One of the game's own is let go for good when the player has asked
+// something else of their music since (`selection` is no longer the one it is good for: `no`).
+// While the game has their music paused (`game_paused`: music_inject.cpp pauses Spotify when the
+// game stops asking for the song's sound) it is not made, but is still the one meant: `later`,
+// kept for when the game plays again (PausedStart). A pick of the player's own is always
+// wanted: a newer one takes its place in line (line_up), and leaving lets go of it.
+enum class Wanted { yes, later, no };
+inline Wanted wanted(const Play& play, std::uint64_t selection, bool game_paused) {
+    if (!play.wanted_for) return Wanted::yes;
+    if (*play.wanted_for != selection) return Wanted::no;
+    return game_paused ? Wanted::later : Wanted::yes;
 }
+// The last of a start, in the order that matters. The token it is sent with is had first
+// (`token`: a renewal takes a moment, in which the player may ask something else). Then it is
+// asked once more whether the start is still wanted (`still_wanted`), and only then is it sent
+// (`send`), with that token and no other look for one. The look came before the token was had,
+// when the list of players had taken it past its renewal: a pause or a sign-out made during the
+// renewal was played over (the third review of 2026-12-12).
+enum class Sent {
+    sent,
+    no_token,  // none to be had (not signed in, or the sign-in is not being renewed for now)
+    later,     // the game has the music paused: kept for when it plays again
+    cancelled, // the player has asked something else since
+};
+template <class Token, class StillWanted, class Send> Sent send_start(Token&& token, StillWanted&& still_wanted, Send&& send) {
+    const auto bearer = token();
+    if (bearer.empty()) return Sent::no_token;
+    switch (still_wanted()) {
+    case Wanted::no: return Sent::cancelled;
+    case Wanted::later: return Sent::later;
+    case Wanted::yes: break;
+    }
+    send(bearer);
+    return Sent::sent;
+}
+// A start of the game's own whose turn came while the game had the music paused: kept, and
+// given back to be started once the game plays again. It was dropped, and with the station's
+// first try used up on it nothing named the playlist again: after the pause the app was only
+// asked to play what it had (the third review of 2026-12-12). Kept for two minutes at the most;
+// a pause, a pick or a sign-out of the player's meanwhile lets go of it when it is given back
+// (it is asked again whether it is wanted), and so does `clear`.
+class PausedStart {
+public:
+    static constexpr std::uint64_t most_kept_ms = 120'000, look_every_ms = 250;
+
+    // Kept from `now`; one given back and kept again (the game paused once more before it
+    // was sent) is kept from when it first was.
+    void keep(std::string play, std::uint64_t now) {
+        at_ = !given_.empty() && play == given_ ? given_at_ : now;
+        given_.clear();
+        kept_ = std::move(play);
+    }
+    // Given back (and no longer kept) once the game plays again; empty while it is paused, and
+    // let go of when kept too long.
+    std::string due(bool game_paused, std::uint64_t now) {
+        if (kept_.empty()) return {};
+        if (now - at_ > most_kept_ms) {
+            kept_.clear();
+            return {};
+        }
+        if (game_paused) return {};
+        given_ = kept_;
+        given_at_ = at_;
+        return std::exchange(kept_, {});
+    }
+    // When to look again: in a moment, there being nothing that says when the game plays again.
+    std::optional<std::uint64_t> wake_at(std::uint64_t now) const { return kept_.empty() ? std::nullopt : std::optional(now + look_every_ms); }
+    bool keeping() const { return !kept_.empty(); }
+    void clear() {
+        kept_.clear();
+        given_.clear();
+    }
+
+private:
+    std::string kept_, given_;
+    std::uint64_t at_{}, given_at_{};
+};
 
 class PlayHold {
 public:

@@ -20,6 +20,13 @@
 // when the source's first writer took its turn, the one before it having left: taken when the
 // game gave the buffer over, it was before the last block of a writer still in it, and that
 // block was counted as the new source's first sound (the second review of 2026-12-12).
+//
+// The buffer changes hands only while no writer is in it: the game takes the same turn to give
+// it over, and when a writer has it, gives it over on its next tick instead (it says whose the
+// buffer is on every tick). Given over while a writer was between seeing the buffer its own
+// and taking the place where its source's sound begins, that writer, of the source before,
+// took the new source's beginning for itself, and its last block was once more counted as the
+// new source's first sound (the third review of 2026-12-12).
 namespace dingosdk::app_audio {
 enum class Source : std::uint32_t {
     capture, // what is captured from an application
@@ -33,13 +40,20 @@ public:
     static constexpr std::uint64_t not_begun = ~std::uint64_t{};
     // The buffer is `source`'s from now on, at `rate` Hz: both as one value, so a writer never
     // has one source's turn with another's rate. (The game's thread alone gives it.) Given to
-    // another than it was, none of its frames is that one's until its first writer has come:
-    // said after the source is, so that a writer of the one before, which gets no turn from
-    // here on, is never the one taken for the first.
-    void give(Source source, unsigned rate) noexcept {
+    // another than it was, none of its frames is that one's until its first writer has come.
+    // False, with nothing changed, when a writer is in the buffer: it is not waited for, and
+    // the buffer is given again on the game's next tick. So a writer's turn is of one source
+    // from its first look to its last frame, and the one before is never the one taken for
+    // the new source's first.
+    bool give(Source source, unsigned rate) noexcept {
+        const auto wanted = pack(source, rate);
+        if (state_.load(std::memory_order_acquire) == wanted) return true;
+        if (busy_.test_and_set(std::memory_order_acquire)) return false;
         const bool another = source != this->source();
-        state_.store(pack(source, rate), std::memory_order_release);
+        state_.store(wanted, std::memory_order_release);
         if (another) began_.store(not_begun, std::memory_order_release);
+        busy_.clear(std::memory_order_release);
+        return true;
     }
     // How many frames had been written when the present source's first writer took its turn:
     // what is in the buffer from there on is that source's. `not_begun` until one has.
@@ -68,19 +82,25 @@ public:
         std::atomic_flag* busy_{};
         unsigned rate_{};
     };
-    // `from`'s turn: none when the buffer is not `from`'s, or another writer is in it. Whose the
-    // buffer is, is looked at with the turn held, so it is as it was when the last writer left:
-    // one given the buffer while another is still in it has its first block let go, and the other
-    // gets no turn after the one it has. `written`: how many frames have been written to the
-    // buffer, which each writer adds to before it leaves; read here with the turn held, so all
-    // that the writer before wrote is in it, for where the source's own sound begins (`began`).
+    // `from`'s turn: none when the buffer is not `from`'s, or another writer is in it (or the
+    // game is giving it over). Whose the buffer is, is looked at with the turn held, and cannot
+    // change until the turn is let go of (`give`). `written`: how many frames have been written
+    // to the buffer, which each writer adds to before it leaves; read here with the turn held,
+    // so all that the writer before wrote is in it, for where the source's own sound begins
+    // (`began`).
     Turn turn(Source from, const std::atomic<std::uint64_t>& written) noexcept {
+        return turn(from, written, [] {});
+    }
+    // (`seen`: called once the buffer has been seen to be `from`'s, before where its sound
+    // begins is taken. For the tests, which have the game give the buffer over there.)
+    template <class Seen> Turn turn(Source from, const std::atomic<std::uint64_t>& written, Seen&& seen) noexcept {
         if (busy_.test_and_set(std::memory_order_acquire)) return {};
         const auto state = state_.load(std::memory_order_acquire);
         if (static_cast<Source>(state >> 32) != from) {
             busy_.clear(std::memory_order_release);
             return {};
         }
+        seen();
         auto none = not_begun;
         began_.compare_exchange_strong(none, written.load(std::memory_order_acquire), std::memory_order_acq_rel);
         return {&busy_, static_cast<unsigned>(state)};

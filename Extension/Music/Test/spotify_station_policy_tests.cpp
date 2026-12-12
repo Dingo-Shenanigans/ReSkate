@@ -44,6 +44,14 @@ int main() {
         const auto has = [&] { ++asked; return Playlist::started; };
         const auto has_none = [&] { ++asked; return Playlist::none; };
         const auto cancelled = [&] { ++asked; return Playlist::cancelled; };
+        // (Whether the player's music is one to start again: the third review of 2026-12-12.)
+        check(policy::wanted(4, 4, false), "as the player left it when the device stopped, and not stopped by them: wanted");
+        check(!policy::wanted(5, 4, false), "they have asked something else since: not");
+        check(!policy::wanted(4, 4, true), "they had stopped it just before the device was given up on: not, though the selection is the same");
+        check(policy::take_over(policy::wanted(4, 4, true), false, false, 0, has) == TakeOver::let_go && policy::take_over(policy::wanted(4, 4, true), false, false, 1, has) == TakeOver::let_go && asked == 0,
+            "and neither the playlist nor the app's Play is asked for over that pause");
+        check(policy::take_over(policy::wanted(4, 4, false), false, false, 0, has_none) == TakeOver::play && asked == 1, "music wanted and no playlist to start again: the app is asked to play");
+        asked = 0;
         check(policy::take_over(true, false, true, 0, has) == TakeOver::heard && asked == 0, "the app's sound is coming: nothing is started over it");
         check(policy::take_over(true, false, false, 0, has) == TakeOver::playlist && asked == 1, "the first try: the playlist the device stopped over is started in the app");
         check(policy::take_over(true, false, false, 0, has_none) == TakeOver::play && asked == 2, "with no playlist to start: the app is asked to play what it has");

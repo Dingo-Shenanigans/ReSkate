@@ -58,6 +58,10 @@ Off off() noexcept;
 // app is for that, and not for what they have asked since: a pause made between the giving up
 // and its being noticed was played over (the review of 2026-12-12).
 std::uint64_t refused_for() noexcept;
+// Whether the player had stopped their music by then (external_player::paused_by_player): a
+// pause that reached the device between the last refusal's error and its being counted is
+// already in the selection above, and nothing is to be started over it all the same.
+bool refused_paused() noexcept;
 // Whether the player's Spotify is one that goes through its own app on this computer because
 // Spotify would not play the account on the device (its keys refused, or not Premium), in this
 // run or as kept from an earlier one: they use Spotify here all the same.

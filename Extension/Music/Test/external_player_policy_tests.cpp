@@ -38,6 +38,15 @@ int main() {
         }
     }
 
+    {
+        // Whether a command of the player's is for their music to stop (the third review of
+        // 2026-12-12: what the game starts by itself is not started for music they stopped).
+        check(policy::stops(Command::pause, true) && policy::stops(Command::pause, false), "a pause: stopped, whatever was playing");
+        check(policy::stops(Command::toggle, true) && !policy::stops(Command::toggle, false), "the one button: stopped when it was playing, asked for when it was not");
+        for (const auto command : {Command::play, Command::next, Command::previous})
+            check(!policy::stops(command, true) && !policy::stops(command, false), "a play or a skip: music asked for");
+    }
+
     if (failures == 0) std::printf("external_player_policy: all passed\n");
     return failures == 0 ? 0 : 1;
 }
