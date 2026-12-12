@@ -55,16 +55,29 @@ inline constexpr std::uint64_t picked_for_device_ms = 60'000;
 // The app's sound is coming when the last of what is taken from it is louder than this (samples
 // of -1 to 1).
 inline constexpr float heard_level = 0.001f;
+// Whether the app's sound is coming, by what has come of it since the last look: `frames` frames
+// (two samples each) in `samples`, some of it louder than heard_level. With none new it is not
+// coming, however loud the last that came was.
+inline bool sound_comes(const float* samples, unsigned frames) noexcept {
+    for (unsigned i = 0; i < frames * 2; ++i)
+        if (samples[i] > heard_level || samples[i] < -heard_level) return true;
+    return false;
+}
 
 enum class TakeOver {
+    let_go,   // the player has asked something else of their music since: nothing, and no more tries
     heard,    // the app's sound is coming: nothing to do, and no more tries
-    playlist, // the playlist the game last asked the device for was started in the app
+    playlist, // the playlist the game last asked the device for is asked to be started in the app
     play,     // the app is asked to play what it has
 };
-// One try, the `tries`-th (from 0): `heard` when the app's sound is coming; `start_playlist` is
-// asked on the first try only (a second start would begin the playlist's song over), and says
-// whether there was a playlist to start.
-template <class StartPlaylist> constexpr TakeOver take_over(bool heard, int tries, StartPlaylist&& start_playlist) {
+// One try, the `tries`-th (from 0). `wanted`: the player has asked nothing of their music since
+// the device stopped (they have not paused, skipped, picked or left: external_player's
+// selection is as it was); otherwise the tries are over, and their music is left as they have
+// it. `heard` when the app's sound is coming; `start_playlist` is asked on the first try only (a
+// second start would begin the playlist's song over), and says whether there was a playlist to
+// start.
+template <class StartPlaylist> constexpr TakeOver take_over(bool wanted, bool heard, int tries, StartPlaylist&& start_playlist) {
+    if (!wanted) return TakeOver::let_go;
     if (heard) return TakeOver::heard;
     if (tries == 0 && start_playlist()) return TakeOver::playlist;
     return TakeOver::play;

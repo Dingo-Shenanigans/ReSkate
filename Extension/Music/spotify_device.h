@@ -27,6 +27,11 @@ std::uint64_t revision() noexcept;
 void send(external_player::Command command) noexcept;
 // Has it play here, taking over from wherever Spotify is playing.
 void activate() noexcept;
+// The player has gone on some other way while no account was on the device (they paused, or
+// picked something that is played elsewhere): a device whose connection to Spotify dropped while
+// a song was playing takes the playing back once it is on again (SpotifyHelper/src/lib.rs), and
+// is told here not to.
+void let_go() noexcept;
 // The plain Spotify station: whatever Spotify was playing goes on here; when it was playing
 // nothing, the player's Liked Songs are played, in no order.
 void start_radio() noexcept;
@@ -40,10 +45,12 @@ void library_gave_up() noexcept;
 // has no account yet. Three of them stop the device for this run: Spotify will not give this
 // account the keys to its songs (keys_refused, spotify_device_policy.h; restarting does not
 // change that), the account is not Premium (it was forgotten), or the library stopped on a fault
-// of its own (back at the next start). With the last, refused_before, the device is on, with
-// the account on it: Spotify refused the account's keys in an earlier run (kept from it), so the
-// game does not play to it, and Spotify goes through its own app until a song plays on the
-// device, which makes it the player again (the player tries that by picking "ReSkate" in Spotify).
+// of its own or ended by itself (back at the next start). With the last, refused_before, the
+// device is on, with the account on it: Spotify refused that account's keys in an earlier run
+// (kept from it, with the account, when the count was sure of it: spotify_device_policy.h's
+// Kept), so the game does not play to it, and Spotify goes through its own app until a song plays
+// on the device, which makes it the player again (the player tries that by picking "ReSkate" in
+// Spotify). Another account coming on the device is not held off.
 enum class Off { none, keys_refused, not_premium, fault, refused_before };
 Off off() noexcept;
 // Whether the player's Spotify is one that goes through its own app on this computer because

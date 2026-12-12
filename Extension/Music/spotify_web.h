@@ -50,9 +50,13 @@ void play(const std::string& playlist, const std::string& track = {});
 // `within_ms` and the player is signed in: started again, at the same track, in the Spotify app on
 // this computer. For when the device is given up on over the songs it was asked for (Spotify
 // refusing their keys): `play` goes to the app from then on. False when there is none to start.
-bool play_again_here(std::uint64_t within_ms);
+// Only the playlist the player still means: picked in the selection of theirs that is `selection`
+// still (external_player::selection), and let go, even once it is in line for Spotify or held
+// through a wait, when they ask something else of their music before it is started.
+bool play_again_here(std::uint64_t within_ms, std::uint64_t selection);
 // Lets go of a playlist picked while Spotify asked for a wait (a 429), held to be started when the
-// wait is over: the player has played something else since (another station). Any thread.
+// wait is over, and of the one kept to be started again in Spotify's app: the player has played
+// something else since (another station), or left. Any thread.
 void forget_pick() noexcept;
 // What Spotify has lined up, as last fetched: the song that is playing, then those after it
 // (Spotify tells of twenty or so). Empty when the player has not signed in. `want_queue` has

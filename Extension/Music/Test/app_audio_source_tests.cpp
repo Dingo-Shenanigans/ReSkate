@@ -1,0 +1,98 @@
+#include "Extension/Music/app_audio_source.h"
+#include <atomic>
+#include <cstdio>
+#include <thread>
+
+using dingosdk::app_audio::Ownership;
+using dingosdk::app_audio::Source;
+
+int main() {
+    int failures = 0;
+    const auto check = [&](bool ok, const char* message) {
+        if (!ok) { std::printf("FAIL: %s\n", message); ++failures; }
+    };
+
+    {
+        // From what is captured to the game's device.
+        Ownership buffer;
+        check(buffer.source() == Source::capture && buffer.rate() == 48000, "the buffer is the capture's at first, at its rate");
+        check(!buffer.turn(Source::device) && !buffer.turn(Source::youtube), "one who was not given the buffer gets no turn in it");
+        {
+            const auto capture = buffer.turn(Source::capture);
+            check(capture && capture.rate() == 48000, "the capture's turn, at its rate");
+            check(!buffer.turn(Source::capture), "no second writer while one is in it");
+            buffer.give(Source::device, 44100); // (the game gives the buffer over while the capture writes)
+            check(buffer.source() == Source::device && buffer.rate() == 44100, "given to the device, with its rate");
+            check(!buffer.turn(Source::device), "the device's block while the capture is still writing its last: let go");
+            check(capture.rate() == 48000, "the capture's last block is still at its own rate");
+        }
+        check(!buffer.turn(Source::capture), "the capture gets no turn after the one it had");
+        const auto device = buffer.turn(Source::device);
+        check(device && device.rate() == 44100, "then the device's turn, at its rate");
+    }
+    {
+        // And back: from the game's device to what is captured.
+        Ownership buffer;
+        buffer.give(Source::device, 44100);
+        check(!buffer.turn(Source::capture), "the buffer is the device's: what is captured is not written");
+        {
+            const auto device = buffer.turn(Source::device);
+            check(device && device.rate() == 44100, "the device's turn");
+            buffer.give(Source::capture, 48000);
+            check(!buffer.turn(Source::capture), "the capture's block while the device is still writing its last: let go");
+        }
+        check(!buffer.turn(Source::device), "the device gets no turn after the one it had");
+        const auto capture = buffer.turn(Source::capture);
+        check(capture && capture.rate() == 48000, "then the capture's turn, at its rate");
+    }
+    {
+        // The device that takes itself for the player before the game has given it the buffer (a
+        // song played on one Spotify had refused): nothing of its is written until it is given.
+        Ownership buffer;
+        check(!buffer.turn(Source::device), "not given yet: the device's sound is let go");
+        check(static_cast<bool>(buffer.turn(Source::capture)), "and the capture goes on writing");
+        buffer.give(Source::device, 44100);
+        check(static_cast<bool>(buffer.turn(Source::device)) && !buffer.turn(Source::capture), "given: the device writes, and the capture does not");
+        // (YouTube Music is another that pushes: not the device's turn, nor the other way.)
+        buffer.give(Source::youtube, 48000);
+        check(!buffer.turn(Source::device) && static_cast<bool>(buffer.turn(Source::youtube)), "the buffer given to another that pushes: only that one");
+        // A turn moved is one turn.
+        auto first = buffer.turn(Source::youtube);
+        {
+            const auto moved = std::move(first);
+            check(moved && !first && !buffer.turn(Source::youtube), "a turn handed on is still the one turn");
+        }
+        check(static_cast<bool>(buffer.turn(Source::youtube)), "and is let go of once");
+    }
+    {
+        // Two writers at it, each sure the buffer is its own, while the game gives it back and
+        // forth: never both in it, and each block written at the rate of the source whose turn it was.
+        Ownership buffer;
+        std::atomic<bool> stop{}, inside{};
+        std::atomic<int> together{}, wrong_rate{}, turns{};
+        const auto writer = [&](Source source, unsigned rate) {
+            while (!stop.load(std::memory_order_relaxed)) {
+                if (const auto turn = buffer.turn(source)) {
+                    if (inside.exchange(true)) ++together;
+                    if (turn.rate() != rate) ++wrong_rate;
+                    ++turns;
+                    inside.store(false);
+                }
+            }
+        };
+        std::thread capture(writer, Source::capture, 48000u), device(writer, Source::device, 44100u);
+        for (int i = 0; i < 20000; ++i) {
+            buffer.give(i % 2 ? Source::capture : Source::device, i % 2 ? 48000u : 44100u);
+            std::this_thread::yield();
+        }
+        stop.store(true);
+        capture.join();
+        device.join();
+        check(together.load() == 0, "two writers were never in the buffer together");
+        check(wrong_rate.load() == 0, "and none wrote at the other's rate");
+        check(turns.load() > 0, "turns were taken");
+    }
+
+    if (failures == 0) std::printf("app_audio_source: all passed\n");
+    return failures == 0 ? 0 : 1;
+}

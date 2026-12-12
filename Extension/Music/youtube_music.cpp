@@ -717,7 +717,7 @@ void sound(const float* samples, std::uint32_t frames, std::uint32_t rate) {
         if (!paused.load(std::memory_order_relaxed) && waited >= 125) return; // (the game is not listening)
         Sleep(4);
     }
-    app_audio::push(samples, frames);
+    app_audio::push(app_audio::Source::youtube, samples, frames);
     heard_frames.fetch_add(frames, std::memory_order_relaxed); // (how far into the song the game is: `now`)
 }
 void begin(std::size_t list, std::size_t song, bool asked = false);

@@ -462,7 +462,9 @@ void tick() noexcept {
     // (And YouTube Music's, youtube_music.h, which fills the buffer itself as the device does.)
     const bool others = external_audio::on(), tube = youtube_music::on();
     const bool device = !others && !tube && spotify_device::connected();
-    app_audio::set_external(device || tube, tube ? youtube_music::rate() : 44100);
+    // (Whose the buffer is to write, as one: a writer that thinks otherwise for a moment, as the
+    // device does when a song plays on it after Spotify had refused it, writes nothing. app_audio_source.h.)
+    app_audio::set_source(tube ? app_audio::Source::youtube : device ? app_audio::Source::device : app_audio::Source::capture, tube ? youtube_music::rate() : 44100);
     if (on && !device && !tube) {
         const auto name = others ? external_audio::app() : std::string("Spotify.exe");
         if (!name.empty()) {
@@ -479,11 +481,12 @@ void tick() noexcept {
         const bool flows = on && since < 700;
         if (flows != flowing) {
             flowing = flows;
+            // (The game's own doing, not something the player asked of Spotify: external_player.h.)
             if (!flows && on) {
-                external_player::send(external_player::Command::pause);
+                external_player::send(external_player::Command::pause, false);
                 paused = true;
             } else if (flows && paused) {
-                external_player::send(external_player::Command::play);
+                external_player::send(external_player::Command::play, false);
                 paused = false;
             }
             if (!on) paused = false;

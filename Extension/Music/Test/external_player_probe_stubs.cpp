@@ -14,6 +14,7 @@ bool spotify_device::connected() noexcept { return false; }
 external_player::Track spotify_device::now() { return {}; }
 std::uint64_t spotify_device::revision() noexcept { return 0; }
 void spotify_device::send(external_player::Command) noexcept {}
+void spotify_device::let_go() noexcept {}
 
 bool youtube_music::on() noexcept { return false; }
 external_player::Track youtube_music::now() { return {}; }

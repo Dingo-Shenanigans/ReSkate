@@ -42,12 +42,27 @@ int main() {
         int asked{};
         const auto has = [&] { ++asked; return true; };
         const auto has_none = [&] { ++asked; return false; };
-        check(policy::take_over(true, 0, has) == TakeOver::heard && asked == 0, "the app's sound is coming: nothing is started over it");
-        check(policy::take_over(false, 0, has) == TakeOver::playlist && asked == 1, "the first try: the playlist the device stopped over is started in the app");
-        check(policy::take_over(false, 0, has_none) == TakeOver::play && asked == 2, "with no playlist to start: the app is asked to play what it has");
-        check(policy::take_over(false, 1, has) == TakeOver::play && asked == 2, "a later try: the app is asked to play, and the playlist is not begun over");
-        check(policy::take_over(false, 2, has) == TakeOver::play && asked == 2, "and the one after");
-        check(policy::take_over(true, 2, has) == TakeOver::heard && asked == 2, "until its sound comes");
+        check(policy::take_over(true, true, 0, has) == TakeOver::heard && asked == 0, "the app's sound is coming: nothing is started over it");
+        check(policy::take_over(true, false, 0, has) == TakeOver::playlist && asked == 1, "the first try: the playlist the device stopped over is started in the app");
+        check(policy::take_over(true, false, 0, has_none) == TakeOver::play && asked == 2, "with no playlist to start: the app is asked to play what it has");
+        check(policy::take_over(true, false, 1, has) == TakeOver::play && asked == 2, "a later try: the app is asked to play, and the playlist is not begun over");
+        check(policy::take_over(true, false, 2, has) == TakeOver::play && asked == 2, "and the one after");
+        check(policy::take_over(true, true, 2, has) == TakeOver::heard && asked == 2, "until its sound comes");
+        // The player has asked something else of their music since the device stopped (the review,
+        // 2026-12-12): a pause between two tries is not played over, nor a playlist started over
+        // what they picked since.
+        check(policy::take_over(false, false, 0, has) == TakeOver::let_go && asked == 2, "picked, paused, skipped or left before the first try: no playlist is started");
+        check(policy::take_over(false, false, 1, has) == TakeOver::let_go && policy::take_over(false, false, 2, has) == TakeOver::let_go && asked == 2, "or between two tries: the app is not asked to play");
+        check(policy::take_over(false, true, 1, has) == TakeOver::let_go, "whatever is heard");
+    }
+    {
+        // Whether the app's sound is coming is told by what has come of it since the last look.
+        const float quiet[8]{}, loud[8]{0.0f, 0.0f, 0.0f, -0.2f, 0.0f, 0.0f, 0.0f, 0.0f}, faint[4]{policy::heard_level, -policy::heard_level, 0.0f, 0.0f};
+        check(policy::sound_comes(loud, 4), "new frames with sound in them: it comes");
+        check(!policy::sound_comes(quiet, 4), "new frames of silence: it does not");
+        check(!policy::sound_comes(loud, 0), "none new: it does not, however loud the last that came was");
+        check(!policy::sound_comes(loud, 1) && policy::sound_comes(loud, 2), "only the new frames are looked at");
+        check(!policy::sound_comes(faint, 2), "nothing louder than the level counted as heard");
         check(policy::take_over_after_ms + (policy::most_take_overs - 1) * policy::take_over_again_ms < policy::picked_for_device_ms, "the tries are over while the pick still counts as the one stopped over");
     }
 

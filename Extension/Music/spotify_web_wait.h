@@ -1,10 +1,14 @@
 #pragma once
+#include "Engine/Core/Json/json.h"
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <deque>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 // A playlist the player picks while Spotify has asked to be left alone (a 429's Retry-After,
 // spotify_web.cpp) is held until the wait is over, and then started once: the last one picked,
@@ -18,29 +22,124 @@
 // over whatever plays then. The game lets go of it too when the player plays something else
 // (spotify_web::forget_pick).
 namespace dingosdk::spotify_web {
+// The "error" of Spotify's answer to renewing the sign-in, read as what it is: JSON, an object,
+// whose "error" is text (`{"error":"invalid_grant","error_description":"..."}`). Empty for any
+// other answer. (It was looked for anywhere in what Spotify said: an answer that only spoke of
+// "invalid_grant", in its description or in one cut short, forgot the sign-in, and one that
+// wrote it another way did not. The review, 2026-12-12.)
+inline std::string refusal_in(std::string_view body) {
+    try {
+        const auto json = Json::parse(body);
+        if (json.is_object() && json.contains("error") && json.at("error").is_string()) return json.at("error").string();
+    } catch (...) {}
+    return {};
+}
 // Whether Spotify's answer to renewing the sign-in (its status and what it said) says the sign-in
 // itself is no longer good: "invalid_grant", for one the player withdrew or whose token Spotify
 // has taken back. Any other refusal (the application's id not known to it, an ask it could not
 // read, trouble of its own) leaves the sign-in as good as it was, and it is kept: every 400 and
 // 401 used to forget it, and the player had to sign in again.
 inline bool sign_in_withdrawn(unsigned long status, std::string_view body) {
-    return (status == 400 || status == 401) && body.find("\"invalid_grant\"") != std::string_view::npos;
+    return (status == 400 || status == 401) && refusal_in(body) == "invalid_grant";
 }
-// What Spotify called a refusal, for the log: the "error" of its answer (`{"error":"invalid_client",
-// ...}`), or "no reason given". Letters, digits and underscores only, and no more than 40 of them.
+// What Spotify called a refusal, for the log: that "error", or "no reason given". Its letters,
+// digits and underscores only, up to the first thing that is none of them, and no more than 40.
 inline std::string refusal_of(std::string_view body) {
-    constexpr std::string_view key = "\"error\"";
     std::string said;
-    if (auto at = body.find(key); at != std::string_view::npos) {
-        at = body.find('"', body.find(':', at + key.size()));
-        for (++at; at != 0 && at < body.size() && said.size() < 40; ++at) {
-            const char c = body[at];
-            if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') && c != '_') break;
-            said.push_back(c);
-        }
+    for (const char c : refusal_in(body)) {
+        if (said.size() >= 40 || (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') && c != '_')) break;
+        said.push_back(c);
     }
     return said.empty() ? std::string("no reason given") : said;
 }
+// How long the sign-in is not asked to be renewed again after Spotify did not renew it, in
+// milliseconds: what Spotify asked for when it said (a 429's or a 503's Retry-After, in seconds;
+// 0 when it named none), no less than a second and no more than an hour; a minute after any
+// other answer of Spotify's that is not its giving the tokens. Not at all (0) when Spotify was
+// not reached: that is the connection's doing, and is tried again as soon as something asks.
+inline constexpr std::uint64_t renew_again_ms = 60'000, renew_again_most_ms = 3'600'000;
+inline std::uint64_t renewal_wait_ms(unsigned long status, unsigned long retry_after_s) {
+    if (status == 0) return 0;
+    if ((status == 429 || status == 503) && retry_after_s) return std::clamp<std::uint64_t>(std::uint64_t{retry_after_s} * 1000, 1000, renew_again_most_ms);
+    return renew_again_ms;
+}
+
+// One of the account's players, as Spotify lists them (GET /v1/me/player/devices).
+struct Device {
+    std::string id, name, type; // (`type`: "Computer", "Smartphone", "Speaker"...)
+    bool restricted{};          // Spotify takes no commands for it from an application like this
+};
+// Which of them a playlist is started on, by its id; empty for none. `here`: what this computer
+// is called (Spotify's app is named after the computer it is on); `own`: the name of the game's
+// own device, which is never the one (this is asked when it is not the player, and Spotify can
+// list it for a while after it has stopped).
+//
+// When none of the account's players is the active one (Spotify's 404 to a start with no device
+// named, as when its app was opened and has played nothing yet): this computer's first, then
+// the last computer listed, then the first player listed.
+//
+// `only_here`, when the game's device was on and has stopped (spotify_device.h's off()): Spotify
+// may hold it, or another, to be the active one, and what plays on another device is not heard in
+// the game, so the start names its device whatever is active. Only the Spotify app on this
+// computer will do then: named as this computer, a computer, with an id, and one Spotify takes
+// commands for. With none such nothing is started anywhere: it used to fall back as above, to a
+// phone or another computer of the player's, which then began to play (the review, 2026-12-12).
+inline std::string device_to_start(const std::vector<Device>& devices, const std::vector<std::string>& here, std::string_view own, bool only_here) {
+    const auto same = [](std::string_view a, std::string_view b) {
+        return !a.empty() && a.size() == b.size() &&
+               std::equal(a.begin(), a.end(), b.begin(), [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
+    };
+    const auto is_here = [&](const Device& device) {
+        return std::any_of(here.begin(), here.end(), [&](const std::string& name) { return same(name, device.name); });
+    };
+    std::string found;
+    for (const auto& device : devices) {
+        if (device.name == own) continue;
+        if (only_here) {
+            if (is_here(device) && device.type == "Computer" && !device.id.empty() && !device.restricted) return device.id;
+            continue;
+        }
+        if (is_here(device)) return device.id;
+        if (found.empty() || device.type == "Computer") found = device.id;
+    }
+    return found;
+}
+
+// The playlist the game last asked its own device for (spotify_web::play), with the player's
+// selection it was picked in (external_player::selection): when the device is given up on over
+// refused keys, that playlist is started again in Spotify's app (spotify_station.cpp). Only the
+// one the player still means: let go of by a later pick wherever it is played, by leaving the
+// station and by signing out (`forget`), and not given when the player has asked anything else of
+// their music since it was picked (`selection` has moved on: a pause, a skip). It was kept
+// through all of those, and a playlist picked after it was started over (the review, 2026-12-12).
+class DevicePick {
+public:
+    struct Pick {
+        std::string playlist, track;
+    };
+    void picked(std::string playlist, std::string track, std::uint64_t now, std::uint64_t selection) {
+        pick_ = {std::move(playlist), std::move(track)};
+        at_ = now;
+        selection_ = selection;
+    }
+    void forget() { pick_ = {}; }
+    // Given once, to be started again: when it was picked no longer ago than `within_ms`, in the
+    // selection that is `selection` still.
+    std::optional<Pick> again(std::uint64_t now, std::uint64_t within_ms, std::uint64_t selection) {
+        if (pick_.playlist.empty() || now - at_ > within_ms || selection_ != selection) return std::nullopt;
+        return std::exchange(pick_, {});
+    }
+
+private:
+    Pick pick_;
+    std::uint64_t at_{}, selection_{};
+};
+// Whether a start that is next for Spotify's thread is still wanted. One the game asked for by
+// itself (the playlist above, started again) is for the selection there was then (`started_for`),
+// and is let go when the player has asked something else since, however long it waited in line or
+// was held through a wait of Spotify's. A pick of the player's own (`started_for` empty) is
+// always wanted: a newer one takes its place in line (line_up), and leaving lets go of it.
+inline bool still_wanted(std::optional<std::uint64_t> started_for, std::uint64_t selection) { return !started_for || *started_for == selection; }
 
 class PlayHold {
 public:

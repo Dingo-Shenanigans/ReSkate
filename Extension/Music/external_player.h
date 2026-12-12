@@ -38,8 +38,18 @@ Track now();
 std::int64_t position_now(const Track& track) noexcept;
 // Only what changes often, without copying the cover. Any thread.
 std::uint64_t revision() noexcept;
-// Asks the player to do it. Any thread; done by the watcher, a moment later.
-void send(Command command) noexcept;
+// Asks the player to do it. Any thread; done by the watcher, a moment later. `players`: the
+// player asked for it (a button, a plugin, a station they went to or left), which is not so of
+// what the game does by itself (music_inject.cpp pausing Spotify while the game's music is
+// paused, spotify_station.cpp starting Spotify's app when the game's device is given up on).
+void send(Command command, bool players = true) noexcept;
+// Counts what the player has asked of their music: each command of theirs (send), and each thing
+// they picked to play or station they went to or left (selected, said by those who know). What
+// the game does for the player by itself a moment later is for the selection there was when it
+// set out, and is let go when this has moved on since: they have paused, skipped, picked or
+// left meanwhile (spotify_station.cpp, spotify_web.cpp).
+std::uint64_t selection() noexcept;
+void selected() noexcept;
 // Whose session it is: Spotify's (empty, as it begins), or that of the application of this
 // name ("chrome.exe"), for which Windows' current one is taken when it has none of its own.
 void use_app(const std::string& executable);

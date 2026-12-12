@@ -259,6 +259,72 @@ int main() {
         refuse(refusals, "spotify:track:a");
         check(refusals.in_a_row == 2, "another pick of A at once: counted again");
     }
+    {
+        // Whether the count is one to keep for the next start (the review, 2026-12-12): three songs
+        // refused, each with its own error and answer, is; the same count with an error let go of
+        // unanswered on the way is given up on for the run all the same, and not kept.
+        policy::Refusals refusals;
+        refusals.heard("CONNECTED", "account-a");
+        check(!refuse(refusals, "spotify:track:a", 1.0) && !refuse(refusals, "spotify:track:b", 2.0) && refuse(refusals, "spotify:track:c", 3.0) && refusals.sure,
+              "three refusals each answered at once: given up on, and sure");
+    }
+    {
+        // The late answer of the review of 2026-12-08: C was only asked to wait (code 2) and its
+        // answer is held up past the 5 s; D is refused, and its load let go of before it says so.
+        // C's late answer is counted with D's error. With A and B refused before, that gives up:
+        // for this run, not the next.
+        policy::Refusals refusals;
+        refusals.heard("CONNECTED", "account-a");
+        refuse(refusals, "spotify:track:a", 1.0);
+        refuse(refusals, "spotify:track:b", 2.0);
+        check(refusals.sure && refusals.in_a_row == 2, "two refused, each answered: sure so far");
+        refusals.heard("LOG", "ERROR: error audio key 0 2", {}, 3.0);
+        refusals.heard("LOG", refused, {}, 8.1);
+        const bool gave_up = refusals.heard("NO_KEY", "spotify:track:c", "answered", 8.2);
+        check(gave_up && !refusals.sure, "a late answer counted with a newer error gives up, and is not sure");
+    }
+    {
+        // An error let go of unanswered makes the count unsure until a song plays; so do errors of
+        // two kinds waiting together, and more of them waiting than are kept.
+        policy::Refusals refusals;
+        refusals.heard("CONNECTED", "account-a");
+        refusals.heard("LOG", refused, {}, 1.0);
+        check(!refuse(refusals, "spotify:track:b", 7.0) && !refusals.sure, "an error unanswered after 5 s: not sure");
+        refusals.heard("PLAYED", {}, {}, 8.0);
+        check(refusals.sure && refusals.in_a_row == 0, "a song plays: the count starts again, sure");
+        refusals.heard("LOG", refused, {}, 9.0);
+        refusals.heard("LOG", "ERROR: error audio key 0 2", {}, 9.1);
+        refusals.heard("NO_KEY", "spotify:track:c", "answered", 9.2);
+        check(!refusals.sure, "a refusal and an ask to wait together: not sure");
+        refusals.heard("NO_KEY", "spotify:track:d", "answered", 9.3);
+        refusals.heard("LOG", refused, {}, 10.0);
+        refusals.heard("PLAYED", {}, {}, 10.1);
+        check(!refusals.sure, "a song plays with an error still waiting, which may go unanswered: not sure yet");
+        refusals.heard("NO_KEY", "spotify:track:e", "answered", 10.2);
+        refusals.heard("CONNECTED", "account-b");
+        check(refusals.sure, "another session, with none waiting: sure again");
+        for (int i = 0; i <= static_cast<int>(policy::most_unpaired_keys); ++i) refusals.heard("LOG", refused, {}, 20.0);
+        check(!refusals.sure, "more errors waiting than are kept: not sure");
+    }
+    {
+        // What is kept for the next start, and whom it holds off the device.
+        using policy::Kept;
+        check(policy::kept_line(Kept::Why::keys_refused, "account-a") == "keys-refused account-a" && policy::kept_line(Kept::Why::not_premium, "account-a") == "not-premium",
+              "the line kept: refused keys with the account, not Premium without");
+        check(policy::kept_line(Kept::Why::keys_refused, "").empty() && policy::kept_line(Kept::Why::none, "account-a").empty(), "refused keys with no account to name are not kept");
+        const auto kept = policy::kept_of("keys-refused account-a\r");
+        check(kept.why == Kept::Why::keys_refused && kept.account == "account-a", "read back at the next start");
+        check(policy::kept_holds_off(kept, "account-a"), "the same account is held off the device");
+        check(!policy::kept_holds_off(kept, "account-b") && !policy::kept_holds_off(kept, ""), "another account, or one not named, is not");
+        check(policy::kept_of("not-premium\n").why == Kept::Why::not_premium && !policy::kept_holds_off(policy::kept_of("not-premium"), "account-a"),
+              "an account that was not Premium holds no one off: its file only keeps Spotify's tile");
+        check(policy::kept_of("keys-refused").why == Kept::Why::none && policy::kept_of("keys-refused ").why == Kept::Why::none &&
+                  !policy::kept_holds_off(policy::kept_of("keys-refused"), ""),
+              "a refusal kept with no account (as first written) holds no one off");
+        check(policy::kept_of("").why == Kept::Why::none && policy::kept_of("keys-refusedaccount-a").why == Kept::Why::none && policy::kept_of("something else").why == Kept::Why::none,
+              "nor does a line that is not one of these");
+        check(policy::kept_of(policy::kept_line(Kept::Why::keys_refused, "an account")).account == "an account", "a name with a space in it is kept whole");
+    }
 
     if (failures == 0) std::printf("spotify_device_policy: all passed\n");
     return failures == 0 ? 0 : 1;

@@ -39,7 +39,11 @@ std::atomic<bool> not_premium{};
 std::atomic<bool> gave_up{};
 // Spotify refused this account's keys in an earlier run (through_app_file), and no song has played
 // on the device since: it is not the player until one does (spotify_device.h's Off::refused_before).
+// Which account that was, kept with it (under the mutex): another one is not held off.
 std::atomic<bool> refused_before{};
+std::string refused_account;
+// It ended without being asked to (not over refused keys, and not library_gave_up).
+std::atomic<bool> ended_itself{};
 // The player's Spotify goes through its own app, as kept from an earlier run or found in this one
 // (through_app_file is there).
 std::atomic<bool> app_kept{};
@@ -54,13 +58,18 @@ std::atomic<std::uint64_t> asked_for_player{};
 
 std::filesystem::path folder() { return redirected_local_app_data().parent_path() / L"spotify-device"; }
 // Kept in the device's folder from one run to the next: Spotify would not play this account on
-// the device, and why ("keys-refused", "not-premium"). While it is there the player's Spotify is
-// one that goes through its own app (through_app), and an account whose keys were refused is not
-// played to by the game (refused_before): tried at every start, the device took Spotify over from
-// the app, skipped through a few of the player's songs and gave up, each time. It goes when a
-// song plays on the device (song_plays), which the player can try by picking "ReSkate" in Spotify.
+// the device, why, and for refused keys which account (spotify_device_policy.h's Kept). While it
+// is there the player's Spotify is one that goes through its own app (through_app), and the
+// account whose keys were refused is not played to by the game (refused_before): tried at every
+// start, the device took Spotify over from the app, skipped through a few of the player's songs
+// and gave up, each time. It goes when a song plays on the device (song_plays), which the player
+// can try by picking "ReSkate" in Spotify, and when another account comes on the device.
+//
+// The refusal is kept only when the count was sure of it (policy::Refusals::sure), and holds
+// off only the account it was counted for: as first written it was kept for any count and named
+// no account, so a count that was fooled lasted past the run it was made in, and the next
+// account on the device was held off with it (the review, 2026-12-12).
 constexpr wchar_t through_app_file[] = L"through-app.txt";
-constexpr char kept_keys_refused[] = "keys-refused", kept_not_premium[] = "not-premium";
 
 void say(logging::Level level, const std::string& text) noexcept {
     try {
@@ -85,13 +94,19 @@ void pick(const std::string& line) noexcept {
     ask(line);
 }
 
-void keep_through_app(const char* why) noexcept {
+void forget_through_app() noexcept {
+    try {
+        std::error_code ignored;
+        if (app_kept.exchange(false)) std::filesystem::remove(folder() / through_app_file, ignored);
+    } catch (...) {}
+}
+void keep_through_app(policy::Kept::Why why, std::string_view of_account) noexcept {
     try {
         app_kept.store(true);
         std::error_code ignored;
         std::filesystem::create_directories(folder(), ignored);
         std::ofstream out(folder() / through_app_file, std::ios::binary | std::ios::trunc);
-        out << why << "\n";
+        out << policy::kept_line(why, of_account) << "\n";
         out.flush();
         if (!out.good()) say(logging::Level::warning, "that could not be kept for the next time the game is started: the device is tried then as if for the first time.");
     } catch (...) {}
@@ -109,10 +124,7 @@ void song_plays() noexcept {
             refusals.heard("PLAYED", {}, {}, seconds);
         }
         const bool was_refused = refused_before.exchange(false);
-        if (app_kept.exchange(false)) {
-            std::error_code ignored;
-            std::filesystem::remove(folder() / through_app_file, ignored);
-        }
+        forget_through_app();
         if (was_refused) {
             say(logging::Level::info, "a song played on it: Spotify gives this account its keys here after all, and the device is the player again.");
             changes.fetch_add(1, std::memory_order_relaxed);
@@ -130,21 +142,33 @@ void song_plays() noexcept {
 // plays on it, which the player tries by picking "ReSkate" in Spotify's app, and an account
 // Spotify does refuse is refused again then, a few songs in. (It used to be tried by itself at
 // every start, as the review of 2026-12-08 asked: for an account Spotify does refuse that was a
-// silent start and a few of the player's songs skipped, each time.)
-void give_up_refused_keys() noexcept {
+// silent start and a few of the player's songs skipped, each time.) That is kept for the next
+// start only when the count was `sure` (each refusal counted had its own error with it), and for
+// this account: after a count that may have been fooled, the device is tried again at the next
+// start, as it used to be.
+void give_up_refused_keys(bool sure) noexcept {
     if (keys_refused.exchange(true)) return;
-    keep_through_app(kept_keys_refused);
     try {
+        std::string of_account;
         {
             std::lock_guard lock(mutex);
-            gave_up_why = "Spotify refuses this account the songs' keys on devices like this one (librespot issue 1649); "
-                          "Spotify is played through its own app on this computer, in this run and from the next start too, until a song plays on the device "
-                          "(to try that, restart the game and pick \"ReSkate\" in Spotify's device list)";
+            of_account = user_name;
         }
-        say(logging::Level::warning, "Spotify refused the keys to several songs in a row (\"error audio key 0 1\"), so none of them could play here. "
-                                     "The device is off for this run: play Spotify in its own app on this computer, and the game takes its sound from there. "
-                                     "The account is kept. From the next start Spotify goes through its own app as well, until a song plays on the device: "
-                                     "to try that, restart the game, pick \"ReSkate\" in Spotify's device list and play a song.");
+        const bool kept = sure && !of_account.empty();
+        if (kept) keep_through_app(policy::Kept::Why::keys_refused, of_account);
+        {
+            std::lock_guard lock(mutex);
+            gave_up_why = std::string("Spotify refuses this account the songs' keys on devices like this one (librespot issue 1649); "
+                                      "Spotify is played through its own app on this computer, in this run") +
+                          (kept ? " and from the next start too, until a song plays on the device (to try that, restart the game and pick \"ReSkate\" in Spotify's device list)"
+                                : "; the device is tried again the next time the game is started");
+        }
+        say(logging::Level::warning, std::string("Spotify refused the keys to several songs in a row (\"error audio key 0 1\"), so none of them could play here. "
+                                                 "The device is off for this run: play Spotify in its own app on this computer, and the game takes its sound from there. "
+                                                 "The account is kept. ") +
+                                         (kept ? "From the next start Spotify goes through its own app as well, until a song plays on the device: "
+                                                 "to try that, restart the game, pick \"ReSkate\" in Spotify's device list and play a song."
+                                               : "Which song each refusal was for was not certain this time, so nothing is kept of it: the device is tried again the next time the game is started."));
     } catch (...) {}
     changes.fetch_add(1, std::memory_order_relaxed); // (it is no longer the player: connected())
     ask("quit");
@@ -203,9 +227,16 @@ void told(const char* text) {
             ready.store(true);
             say(logging::Level::info, "\"ReSkate\" is among Spotify's devices on this network.");
         } else if (parts[0] == "CONNECTED") {
+            bool another{};
             {
                 std::lock_guard lock(mutex);
                 user_name = parts.size() > 1 ? parts[1] : std::string();
+                // (Another account than the one Spotify refused in an earlier run: not held off.)
+                another = refused_before.load() && !policy::kept_holds_off({policy::Kept::Why::keys_refused, refused_account}, user_name);
+            }
+            if (another && refused_before.exchange(false)) {
+                forget_through_app();
+                say(logging::Level::info, "the account on it is not the one Spotify refused the keys of in an earlier run: the device is the player.");
             }
             if (!account.exchange(true)) {
                 say(logging::Level::info, "a Spotify account is on it.");
@@ -218,6 +249,14 @@ void told(const char* text) {
         } else if (parts[0] == "ENDED") {
             running.store(false);
             account.store(false);
+            // (Not asked to end, over refused keys, nor stopped as it asked for the game to be
+            // ended, library_gave_up: it ended by itself, and is off for this run. Said so, off():
+            // the setup page took a device that was not running for one not built in.)
+            if (!keys_refused.load() && !gave_up.load() && !ended_itself.exchange(true)) {
+                std::lock_guard lock(mutex);
+                gave_up_why = "it stopped by itself; it is back the next time the game is started";
+            }
+            changes.fetch_add(1, std::memory_order_relaxed);
             say(logging::Level::warning, "it has stopped.");
         } else if (parts[0] == "TRACK" && parts.size() >= 4) {
             std::uint64_t of{};
@@ -250,14 +289,15 @@ void told(const char* text) {
         }
         // (Songs whose key Spotify refused, counted for the session on the device now: a song that
         // plays (song_plays), or another session, starts the count again. spotify_device_policy.h.)
-        bool give_up{};
+        bool give_up{}, sure{};
         {
             const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
             std::lock_guard lock(mutex);
             give_up = refusals.heard(parts[0], parts.size() > 1 ? std::string_view(parts[1]) : std::string_view(),
                                      parts.size() > 2 ? std::string_view(parts[2]) : std::string_view(), seconds);
+            sure = refusals.sure;
         }
-        if (give_up) give_up_refused_keys();
+        if (give_up) give_up_refused_keys(sure);
     } catch (...) {}
 }
 
@@ -281,7 +321,10 @@ void sound(const float* samples, std::uint32_t frames) {
         if (waited >= 125) return;
         Sleep(4);
     }
-    app_audio::push(samples, frames);
+    // (Let go by when the buffer is not the device's to write: the game gives it over a moment
+    // after the device becomes the player, music_inject.cpp, and what is captured from the
+    // Spotify app is written until then.)
+    app_audio::push(app_audio::Source::device, samples, frames);
 }
 } // namespace
 
@@ -292,14 +335,23 @@ void start() noexcept {
         const auto cache = folder();
         std::error_code ignored;
         std::filesystem::create_directories(cache, ignored);
-        if (std::ifstream kept(cache / through_app_file, std::ios::binary); kept) {
-            std::string why;
-            std::getline(kept, why);
+        if (std::ifstream kept_file(cache / through_app_file, std::ios::binary); kept_file) {
+            std::string line;
+            std::getline(kept_file, line);
+            kept_file.close();
+            const auto kept = policy::kept_of(line);
             app_kept.store(true);
-            if (why.starts_with(kept_keys_refused)) {
+            if (kept.why == policy::Kept::Why::keys_refused) {
+                {
+                    std::lock_guard lock(mutex);
+                    refused_account = kept.account;
+                }
                 refused_before.store(true);
-                say(logging::Level::info, "Spotify refused this account the keys to its songs on the device in an earlier run, so the game plays Spotify through its own app on this computer. "
+                say(logging::Level::info, "Spotify refused an account the keys to its songs on the device in an earlier run, so for that account the game plays Spotify through its own app on this computer. "
                                           "To try the device again, pick \"ReSkate\" in Spotify's device list and play a song: once one plays, the device is the player again.");
+            } else if (kept.why == policy::Kept::Why::none) {
+                // (Not a line this reads, or a refusal with no account to it: nothing is held to it.)
+                forget_through_app();
             }
         }
         running.store(true);
@@ -333,7 +385,7 @@ void library_gave_up() noexcept {
             std::filesystem::remove(folder() / L"credentials.json", ignored);
             // (Their Spotify is still one played here, through its own app: its tile stays, now and
             // at the next start, with no account kept for the device.)
-            keep_through_app(kept_not_premium);
+            keep_through_app(policy::Kept::Why::not_premium, {});
         }
         say(logging::Level::warning, premium ? "the library asked for the game to be ended; it was stopped instead, and the device is off for this run."
                                              : "that Spotify account is not Premium: the device is off, and the account was forgotten. The game goes on.");
@@ -384,6 +436,7 @@ void send(external_player::Command command) noexcept {
     }
 }
 void activate() noexcept { ask("activate"); }
+void let_go() noexcept { ask("let-go"); }
 void start_radio() noexcept {
     try {
         const auto asked = asked_for_player.load(std::memory_order_relaxed);
@@ -441,6 +494,7 @@ Off off() noexcept {
     // device then.)
     if (keys_refused.load(std::memory_order_relaxed)) return Off::keys_refused;
     if (gave_up.load(std::memory_order_relaxed)) return not_premium.load(std::memory_order_relaxed) ? Off::not_premium : Off::fault;
+    if (ended_itself.load(std::memory_order_relaxed)) return Off::fault;
     return refused_before.load(std::memory_order_relaxed) ? Off::refused_before : Off::none;
 }
 std::string status() {

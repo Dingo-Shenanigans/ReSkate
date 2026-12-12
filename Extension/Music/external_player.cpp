@@ -30,7 +30,7 @@ Track current;
 // (Each with whose session it was for when it was sent: the station may have gone on to
 // another's by the time it is done, and a pause for the one left is still for it.)
 std::deque<std::pair<Command, std::string>> commands;
-std::atomic<std::uint64_t> revision_value{};
+std::atomic<std::uint64_t> revision_value{}, selection_value{};
 std::atomic<bool> running{}, stopping{};
 std::thread worker;
 
@@ -265,10 +265,23 @@ std::int64_t position_now(const Track& track) noexcept {
     return track.duration_ms >= 0 ? std::min(at, track.duration_ms) : at;
 }
 std::uint64_t revision() noexcept { return revision_value.load() + (spotify_device::revision() << 24) + (youtube_music::revision() << 40) + (youtube_music::on() ? 1ull << 62 : 0); }
-void send(Command command) noexcept {
+std::uint64_t selection() noexcept { return selection_value.load(std::memory_order_relaxed); }
+void selected() noexcept { selection_value.fetch_add(1, std::memory_order_relaxed); }
+void send(Command command, bool players) noexcept {
+    if (players) selected();
     if (youtube_music::on()) return youtube_music::send(command);
     if (!others() && spotify_device::connected()) return spotify_device::send(command);
     try {
+        // (The game's Spotify device takes the playing back by itself once it is on again after
+        // its connection to Spotify dropped, SpotifyHelper/src/lib.rs. Not what was paused
+        // meanwhile: that pause comes here, the device having no account on it, and the device is
+        // told of it.)
+        bool pauses = command == Command::pause;
+        {
+            std::lock_guard lock(mutex);
+            pauses = pauses || (command == Command::toggle && current.playing);
+        }
+        if (pauses) spotify_device::let_go();
         {
             std::lock_guard lock(mutex);
             std::string app;
