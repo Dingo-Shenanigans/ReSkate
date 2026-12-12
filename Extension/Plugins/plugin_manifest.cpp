@@ -71,9 +71,13 @@ namespace {
 // progression prefab.
 // "skater.copy" draws a copy of the local skater somewhere else (reskate.skater.copy;
 // Extension/Multiplayer/Session/skater_copy.h): this game's alone, never in a session, nothing sent.
-// "replay" grants nothing yet: no API checks it. It stays known so a manifest that lists it still
-// loads (an unknown permission refuses the whole manifest).
-constexpr std::array<std::string_view, 75> permissions{
+// "replay" reads the replay editor (reskate.replay; Extension/ReplayKeyframes/replay_editor.h): the moment the picture
+// shows on the replay's clock (an export's frame), its timeline and trim, the camera's keyframes and where the replay has
+// the skater; and it copies the camera's keyframes, which ReSkate keeps. A plugin never holds the game's bytes of a key,
+// only the copy's number. "replay.write" (with "replay") also puts such a copy back into the editor's sessions with no
+// keys of their own on a later visit (put_keys: the game's own add): it changes the editor's keyframes, so it is asked
+// for apart, and a plugin approved for "replay" alone cannot.
+constexpr std::array<std::string_view, 76> permissions{
     "console", "storage", "overlay", "menu", "ui.screen", "input", "input.lease", "input.capture", "input.write", "hud", "events.tricks", "events.skater",
     "skater.read", "skater.teleport", "skater.control", "skater.animation", "trainer", "camera",
     "world.raycast", "world.vehicles", "world.physics", "world.physics.observe", "world.physics.reuse", "world.physics.follow", "world.objects", "world.entities", "world.environment", "world.ai", "travel", "session.read",
@@ -81,7 +85,7 @@ constexpr std::array<std::string_view, 75> permissions{
     "chat.send", "chat.local", "chat.commands", "server", "server.parks", "throwdowns", "replay", "music", "progression.read", "settings.read", "audio.ui", "audio", "outfit", "board", "mods.read",
     "events.physics", "game.speed", "files", "variants", "settings.write", "room", "capture", "effects", "events.physics.geometry", "viewmodel", "strings", "outfit.stand_ins",
     "objects.physics", "marker.read", "ui.models", "hud.score", "effects.game", "screen.shader", "world.shader", "world.sets", "skater.copy",
-    "files.folders", "music.listen", "game.listen"};
+    "files.folders", "music.listen", "game.listen", "replay.write"};
 // "files.folders" reads and writes files in folders beside the game that the manifest's "folders" names
 // (reskate.files with "<folder>:<path>"): for files a player keeps, shares or brings from another tool,
 // where a data folder under Mods would hide them. Never one of the game's or ReSkate's own folders.
@@ -211,6 +215,8 @@ Manifest parse_manifest(std::string_view text) {
         throw std::runtime_error("world.physics.follow also needs the skater.teleport permission");
     if (result.permissions.contains("effects.game") && !result.permissions.contains("effects"))
         throw std::runtime_error("effects.game also needs the effects permission");
+    if (result.permissions.contains("replay.write") && !result.permissions.contains("replay"))
+        throw std::runtime_error("replay.write also needs the replay permission");
     if (json.contains("effects")) {
         const auto& list = json.at("effects");
         if (!result.permissions.contains("effects") || !list.is_array() || list.size() > 128)
