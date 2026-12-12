@@ -173,9 +173,19 @@ int main() {
         refusals.heard("STATE", "playing");
         refuse(refusals, "spotify:track:b");
         check(refusals.in_a_row == 2, "only the refusals are counted");
-        refusals.heard("TRACK", "spotify:track:x");
+        refusals.heard("PLAYED", {});
         check(!refuse(refusals, "spotify:track:a") && !refuse(refusals, "spotify:track:b") && refuse(refusals, "spotify:track:c"),
-              "a song that loads starts the count again, its songs too");
+              "a song that plays starts the count again, its songs too");
+    }
+    {
+        // A song that only loads (the device's TRACK) has not played: one whose key did not come can
+        // load, and gives no sound. The count goes on over it.
+        policy::Refusals refusals;
+        refuse(refusals, "spotify:track:a");
+        refuse(refusals, "spotify:track:b");
+        refusals.heard("TRACK", "spotify:track:b");
+        check(refusals.in_a_row == 2, "a song loaded is not a song played");
+        check(refuse(refusals, "spotify:track:c"), "and the third refused gives up");
     }
     {
         // Key errors whose song is never said are not kept for ever.
@@ -194,7 +204,7 @@ int main() {
         for (const bool c_first : {true, false}) {
             policy::Refusals refusals;
             refusals.heard("LOG", fewer, {}, 1.0);                  // C's
-            refusals.heard("TRACK", "spotify:track:x", {}, 1.1);
+            refusals.heard("PLAYED", {}, {}, 1.1);
             check(refusals.in_a_row == 0 && refusals.keys.size() == 1, "the count starts again, C's answer still waited for");
             refusals.heard("LOG", refused, {}, 1.2);                // B's
             bool gave_up = false;
@@ -211,10 +221,10 @@ int main() {
         // A song changing with no answers on their way changes nothing about the next ones; an answer
         // whose NO_KEY never comes (its load let go of) holds the ones after it back only a moment.
         policy::Refusals refusals;
-        refusals.heard("TRACK", "spotify:track:x", {}, 1.0);
+        refusals.heard("PLAYED", {}, {}, 1.0);
         check(!refuse(refusals, "spotify:track:a", 1.5) && refusals.in_a_row == 1, "nothing on its way: counted");
         refusals.heard("LOG", refused, {}, 2.0);                    // a load let go of while it waited
-        refusals.heard("TRACK", "spotify:track:y", {}, 2.1);
+        refusals.heard("PLAYED", {}, {}, 2.1);
         check(!refuse(refusals, "spotify:track:b", 3.0) && refusals.in_a_row == 0, "with it waiting: not counted");
         check(!refuse(refusals, "spotify:track:c", 2.0 + policy::key_answer_seconds + 0.5) && refusals.in_a_row == 1,
               "once it is let go of: counted again");

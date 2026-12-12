@@ -22,7 +22,9 @@ inline constexpr char playlist_name[] = "Spotify";
 // id after it.
 inline constexpr char playlist_prefix[] = "spotify:";
 // Whether the player uses Spotify here at all (an account on the game's device, or one kept
-// for it, or a sign-in for their playlists): its tiles and its row are only there when so.
+// for it, or an account Spotify would not play on the device, whose Spotify goes through its own
+// app (spotify_device::through_app), or a sign-in for their playlists): its tiles and its row
+// are only there when so.
 bool spotify_used() noexcept;
 // What the plain Spotify station's playlist is called among the stations (it starts none).
 inline constexpr char plain_station[] = "~plain";

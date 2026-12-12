@@ -1,5 +1,6 @@
 #include "spotify_station.h"
 #include "spotify_station_policy.h"
+#include "app_audio_capture.h"
 #include "music_inject.h"
 #include "external_player.h"
 #include "spotify_cover.h"
@@ -14,7 +15,9 @@
 #include <set>
 #include <Windows.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <memory>
@@ -130,6 +133,18 @@ void show(int index, const std::string& artist, const std::string& title) {
         if (metadata) show_locked(metadata);
     for (const auto& entry : std::vector<Shown>(shown)) show_locked(entry.metadata);
 }
+// Whether more of the sound the game takes from an application (app_audio_capture.h) has come
+// since this last looked (`seen`: how much had come then), and its end is not silence. (Not that
+// buffer's own level: it is of the last sound that came, however long ago.)
+bool app_sound_comes(std::uint64_t& seen) noexcept {
+    static std::array<float, 2 * 2048> last{};
+    const auto look = app_audio::look(0, last.data(), 2048);
+    const bool more = look.end > seen;
+    seen = look.end;
+    float loudest{};
+    for (unsigned i = 0; i < look.frames * 2; ++i) loudest = std::max(loudest, std::fabs(last[i]));
+    return more && loudest > policy::heard_level;
+}
 // Which of YouTube Music's playlists a station's is ("~yt:<number>").
 std::size_t youtube_list(const std::string& playlist) {
     try {
@@ -142,7 +157,11 @@ std::size_t youtube_list(const std::string& playlist) {
 
 bool spotify_used() noexcept {
     try {
-        return spotify_device::in_use() || spotify_web::state().signed_in;
+        // (A device given up on because Spotify will not play the account on it is no longer in
+        // use, and the player still uses Spotify here, through its own app, as the device's last
+        // words say to: without this, one not signed in besides had no Spotify tile left the next
+        // time the catalog was read.)
+        return spotify_device::in_use() || spotify_device::through_app() || spotify_web::state().signed_in;
     } catch (...) {
         return false;
     }
@@ -506,6 +525,38 @@ void tick() noexcept {
     if (tube_start_at && GetTickCount64() - tube_start_at > 400) {
         if (now >= 0 && youtube_music::on() && GetTickCount64() - picked_at > 1500) youtube_music::play(tube_start);
         tube_start_at = 0;
+    }
+    // The game's own device was given up on (Spotify refused the keys to the songs asked of it,
+    // spotify_device.h) while a station of Spotify's is on: the music stopped there, and the player
+    // had to go and start it in Spotify's app themselves. Now the playlist the game last asked the
+    // device for, when that was just before, is started again in the app on this computer (for a
+    // player who is signed in); otherwise the app is asked to play what it has, which is what the
+    // device was on. A moment after the device stops, for Spotify to see that it has gone, and
+    // again while none of the app's sound comes (spotify_station_policy.h).
+    static bool refused_was{};
+    static std::uint64_t take_over_at{};
+    static int take_overs{};
+    static std::uint64_t take_over_seen{};
+    if (const bool refused = spotify_device::off() == spotify_device::Off::keys_refused; refused != refused_was) {
+        refused_was = refused;
+        take_overs = 0;
+        take_over_seen = app_audio::look(0, nullptr, 0).end;
+        take_over_at = refused ? GetTickCount64() + policy::take_over_after_ms : 0;
+    }
+    if (take_over_at && GetTickCount64() >= take_over_at) {
+        take_over_at = 0;
+        if (now >= 0 && !external_audio::on() && !youtube_music::on()) {
+            try {
+                // (Whether the app's sound comes is the game's own to know: what Windows says the
+                // app is doing can still be what the device was doing.)
+                const auto did = policy::take_over(app_sound_comes(take_over_seen), take_overs,
+                    [] { return spotify_web::play_again_here(policy::picked_for_device_ms); });
+                if (did == policy::TakeOver::play) external_player::send(external_player::Command::play);
+                if (did != policy::TakeOver::heard && ++take_overs < policy::most_take_overs) take_over_at = GetTickCount64() + policy::take_over_again_ms;
+                logging::log(logging::Level::info, logging::Channel::music, "Spotify station: the game's Spotify device has stopped (refused keys); {}.",
+                    did == policy::TakeOver::heard ? "the Spotify app's sound is coming" : did == policy::TakeOver::playlist ? "the playlist last picked is started in the Spotify app on this computer" : "the Spotify app is asked to play");
+            } catch (...) {}
+        }
     }
     if (now < 0) {
         skip.store(false, std::memory_order_relaxed);

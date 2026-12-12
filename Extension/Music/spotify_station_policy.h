@@ -40,4 +40,33 @@ constexpr OnEntry on_entry(bool has_playlist, Picked picked, bool device, bool f
     if (device) return OnEntry::start_radio;
     return first ? OnEntry::play : OnEntry::nothing;
 }
+
+// The game's own Spotify device was given up on while a station of Spotify's was on (Spotify
+// refused the keys to its songs, spotify_device.h): the Spotify app on this computer takes over.
+// The first try comes this long after the device stops, for Spotify to see that it has gone
+// (asked sooner, the app may ask the device that is no longer there); the others this long
+// apart, so many in all, while none of the app's sound comes.
+inline constexpr std::uint64_t take_over_after_ms = 1500, take_over_again_ms = 3000;
+inline constexpr int most_take_overs = 3;
+// A playlist the game asked the device for no longer ago than this is the one it stopped over
+// (it gives up within seconds of the songs asked of it): that one is started in the app. An older
+// one is not what the player was hearing last (they have picked in Spotify's app since).
+inline constexpr std::uint64_t picked_for_device_ms = 60'000;
+// The app's sound is coming when the last of what is taken from it is louder than this (samples
+// of -1 to 1).
+inline constexpr float heard_level = 0.001f;
+
+enum class TakeOver {
+    heard,    // the app's sound is coming: nothing to do, and no more tries
+    playlist, // the playlist the game last asked the device for was started in the app
+    play,     // the app is asked to play what it has
+};
+// One try, the `tries`-th (from 0): `heard` when the app's sound is coming; `start_playlist` is
+// asked on the first try only (a second start would begin the playlist's song over), and says
+// whether there was a playlist to start.
+template <class StartPlaylist> constexpr TakeOver take_over(bool heard, int tries, StartPlaylist&& start_playlist) {
+    if (heard) return TakeOver::heard;
+    if (tries == 0 && start_playlist()) return TakeOver::playlist;
+    return TakeOver::play;
+}
 } // namespace dingosdk::spotify_station::policy
