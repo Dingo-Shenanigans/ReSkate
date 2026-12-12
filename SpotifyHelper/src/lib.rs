@@ -217,8 +217,54 @@ fn told(event: PlayerEvent) {
     }
 }
 
+/// A device id kept in a file: forty hexadecimal digits, with nothing else but space around them.
+fn kept_id(text: &str) -> Option<&str> {
+    let id = text.trim();
+    (id.len() == 40 && id.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(id)
+}
+
+/// An id of this device's own: no two alike, and nothing of the computer or the player in it.
+fn fresh_id(name: &str) -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut sha = Sha1::new();
+    sha.update(name.as_bytes());
+    // (Each RandomState is keyed by the system's random numbers.)
+    for _ in 0..2 {
+        sha.update(std::collections::hash_map::RandomState::new().build_hasher().finish().to_le_bytes());
+    }
+    sha.update(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_nanos()).unwrap_or(0).to_le_bytes());
+    sha.update(std::process::id().to_le_bytes());
+    hex::encode(sha.finalize())
+}
+
+/// The id the device goes by with Spotify.
+///
+/// It was made from the device's name alone, so every player's "ReSkate" had the same one: two
+/// games on one network were one device to the Spotify apps there, and a player could not tell
+/// (or pick) their own. Now a device paired for the first time gets an id of its own, kept in the
+/// cache folder (device-id.txt) with the account. One paired before that (an account is kept, and
+/// no id) goes on with the id it was paired under: Spotify may hold the kept account to it, and the
+/// player would have to pick the device again. So does one with no folder to keep an id in, or
+/// whose id could not be kept (an id used for one run would be lost to the account it paired).
+fn device_id(name: &str, folder: Option<&std::path::Path>) -> String {
+    let by_name = hex::encode(Sha1::digest(name.as_bytes()));
+    let Some(folder) = folder else { return by_name };
+    let file = folder.join("device-id.txt");
+    if let Some(id) = std::fs::read_to_string(&file).ok().as_deref().and_then(kept_id) {
+        return id.to_string();
+    }
+    if folder.join("credentials.json").exists() {
+        return by_name;
+    }
+    let fresh = fresh_id(name);
+    match std::fs::write(&file, &fresh) {
+        Ok(()) => fresh,
+        Err(_) => by_name,
+    }
+}
+
 async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::UnboundedReceiver<String>) {
-    let device_id = hex::encode(Sha1::digest(name.as_bytes()));
+    let device_id = device_id(&name, cache_folder.as_deref());
     let mut session_config = SessionConfig::default();
     session_config.device_id = device_id.clone();
     let cache = cache_folder.and_then(|folder| Cache::new(Some(folder.clone()), Some(folder), None::<PathBuf>, None).ok());
@@ -593,6 +639,38 @@ mod tests {
         assert_eq!(key_answered("Unable to load key, continuing without decryption: Service unavailable { audio key error }"), "answered");
         assert_eq!(key_answered("Unable to load key, continuing without decryption: Aborted { audio key response timeout }"), "unanswered");
         assert_eq!(key_answered("Unable to load key, continuing without decryption: Aborted { other end of channel disconnected }"), "unanswered");
+    }
+
+    #[test]
+    fn the_device_id() {
+        let by_name = hex::encode(Sha1::digest(b"ReSkate"));
+        assert_eq!(device_id("ReSkate", None), by_name, "no folder to keep one in: the name's");
+        assert_eq!(kept_id(" 0123456789abcdefABCDEF0123456789abcdef01\r\n"), Some("0123456789abcdefABCDEF0123456789abcdef01"));
+        assert_eq!(kept_id("0123456789abcdef"), None);
+        assert_eq!(kept_id("0123456789abcdefghij0123456789abcdefghij"), None);
+        assert_ne!(fresh_id("ReSkate"), fresh_id("ReSkate"));
+        assert_eq!(fresh_id("ReSkate").len(), 40);
+
+        let folder = std::env::temp_dir().join(format!("reskate-spotify-test-{}", fresh_id("test")));
+        std::fs::create_dir_all(&folder).unwrap();
+        // Paired before ids were kept (an account, and no id): the id it was paired under, and none is kept.
+        std::fs::write(folder.join("credentials.json"), "{}").unwrap();
+        assert_eq!(device_id("ReSkate", Some(&folder)), by_name);
+        assert!(!folder.join("device-id.txt").exists());
+        // Paired for the first time: an id of its own, the same at every start after, account or not.
+        std::fs::remove_file(folder.join("credentials.json")).unwrap();
+        let own = device_id("ReSkate", Some(&folder));
+        assert_ne!(own, by_name);
+        assert_eq!(kept_id(&own), Some(own.as_str()));
+        assert_eq!(device_id("ReSkate", Some(&folder)), own);
+        std::fs::write(folder.join("credentials.json"), "{}").unwrap();
+        assert_eq!(device_id("ReSkate", Some(&folder)), own);
+        // An id file that is not one, beside an account: the name's, as for one paired before.
+        std::fs::write(folder.join("device-id.txt"), "not an id").unwrap();
+        assert_eq!(device_id("ReSkate", Some(&folder)), by_name);
+        // An id that cannot be kept (no such folder): the name's, not one lost with the run.
+        assert_eq!(device_id("ReSkate", Some(&folder.join("missing"))), by_name);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
