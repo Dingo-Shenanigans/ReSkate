@@ -193,6 +193,138 @@ const LOAD_GAP: Duration = Duration::from_millis(1000);
 /// How many times a song the game asked for is asked for again when its key was not given.
 const MOST_RETRIES: u32 = 2;
 
+/// What librespot's player last said of the song on the device: for taking the playing back when
+/// the connection to Spotify ends under a session (see `run`).
+#[derive(Default)]
+struct Sounding {
+    /// A song is playing.
+    on: bool,
+    /// Songs could not be loaded since one last played. What stops the playing then is the
+    /// connection's doing, not the player's: with Spotify out of reach, librespot goes through
+    /// the songs to come, loads none of them, and stops.
+    failing: bool,
+    /// When the song that was playing stopped (not when the player paused it), and whether over
+    /// songs that could not be loaded.
+    stopped: Option<(Instant, bool)>,
+    /// The song last loaded.
+    track: Option<String>,
+    /// Shuffle and repeat as the player last set them. (Kept through the session's end, which
+    /// `run`'s own are not.)
+    options: Options,
+}
+impl Sounding {
+    fn plays(&mut self) {
+        self.on = true;
+        self.failing = false;
+        self.stopped = None;
+    }
+    /// A song could not be loaded.
+    fn fails(&mut self, now: Instant) {
+        if self.on {
+            self.failing = true;
+        } else if let Some((at, failing)) = self.stopped.as_mut() {
+            // (The stop came first.)
+            if now.saturating_duration_since(*at) < STOPPED_BY_THE_END {
+                *failing = true;
+            }
+        }
+    }
+    fn pauses(&mut self, now: Instant) {
+        if self.failing {
+            // (librespot's own doing, as its stop is.)
+            self.stops(now);
+        } else {
+            self.on = false;
+            self.stopped = None;
+        }
+    }
+    fn stops(&mut self, now: Instant) {
+        if std::mem::take(&mut self.on) {
+            self.stopped = Some((now, std::mem::take(&mut self.failing)));
+        }
+    }
+    fn heard(&mut self, event: &PlayerEvent) {
+        match event {
+            PlayerEvent::Playing { .. } => self.plays(),
+            PlayerEvent::Paused { .. } => self.pauses(Instant::now()),
+            PlayerEvent::Stopped { .. } => self.stops(Instant::now()),
+            PlayerEvent::Unavailable { .. } => self.fails(Instant::now()),
+            PlayerEvent::TrackChanged { audio_item } => self.track = Some(audio_item.uri.clone()),
+            PlayerEvent::ShuffleChanged { shuffle } => self.options.shuffle = *shuffle,
+            PlayerEvent::RepeatChanged { context, track } => {
+                self.options.repeat = *context;
+                self.options.repeat_track = *track;
+            }
+            _ => {}
+        }
+    }
+    /// Whether a song was playing when the session ended, at `now`: one that stopped only a
+    /// moment before was stopped by that end, and one that stopped over songs that could not be
+    /// loaded by the connection that was already gone. One the player paused was not playing.
+    fn was_on(&self, now: Instant) -> bool {
+        self.on || self.stopped.is_some_and(|(at, failing)| now.saturating_duration_since(at) < if failing { LOST_BY_THE_END } else { STOPPED_BY_THE_END })
+    }
+}
+/// A song that stopped no longer before the session's end than this was stopped by that end.
+const STOPPED_BY_THE_END: Duration = Duration::from_secs(5);
+/// And one that stopped over songs that could not be loaded, no longer before it than this.
+/// (librespot gives a connection up after 80 s with no word from Spotify, and is a while ending
+/// the session after that.)
+const LOST_BY_THE_END: Duration = Duration::from_secs(120);
+/// The playing is taken back when the account is on the device again within this long of the
+/// session's end: later, the player has gone on some other way.
+const TAKE_BACK_WITHIN: Duration = Duration::from_secs(120);
+/// How long after the account is on again the first step is taken, and how long each of the
+/// others after the one before it.
+const TAKE_BACK_AFTER: Duration = Duration::from_secs(1);
+const PLAY_AFTER_TAKE_BACK: Duration = Duration::from_secs(4);
+const RELOAD_AFTER_PLAY: Duration = Duration::from_secs(4);
+const SEEN_AFTER_RELOAD: Duration = Duration::from_secs(10);
+/// The steps of taking the playing back in the new session, in turn. Each is let go when a song
+/// plays by its time.
+#[derive(Clone, Copy)]
+enum TakeBack {
+    /// Spotify is asked to move what it holds to be playing to the device.
+    Transfer,
+    /// The device is asked to play what came.
+    Play,
+    /// Spotify did not hand it back: what the game last loaded is loaded again.
+    Reload,
+    /// Nothing is asked: that it did not come back is for the log.
+    Seen,
+}
+/// What a session that ended under it while a song was playing leaves for the next one to take
+/// the playing back with.
+struct Lost {
+    at: Instant,
+    /// The game's last load in that session, the song last loaded, and shuffle and repeat as
+    /// they were: for loading it again when Spotify does not hand the playing back. (What the
+    /// player started from Spotify's own app since that load is not known here: only Spotify's
+    /// handing back brings that.)
+    load: Option<String>,
+    track: Option<String>,
+    options: Options,
+}
+/// The game's load, to be given again at the song that was playing (`track`, when it is known):
+/// a playlist at that song, a list of songs from that one on. Anything else as it was.
+fn load_again(load: &str, track: Option<&str>) -> String {
+    let mut words = load.split_whitespace();
+    match (words.next(), track) {
+        (Some("load"), Some(track)) => match words.next() {
+            Some(context) => format!("load {context} {track}"),
+            None => load.to_string(),
+        },
+        (Some("tracks"), Some(track)) => {
+            let tracks: Vec<&str> = words.skip(1).collect();
+            match tracks.iter().position(|uri| *uri == track) {
+                Some(index) => format!("tracks {index} {}", tracks.join(" ")),
+                None => load.to_string(),
+            }
+        }
+        _ => load.to_string(),
+    }
+}
+
 /// The sound goes to the game as it comes.
 struct GameSink;
 impl Sink for GameSink {
@@ -320,6 +452,15 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
     let mut options = Options::default();
     // Tries in a row that could not reach Spotify with the account (the wait grows with them).
     let mut unreachable: u32 = 0;
+    // When the connection to Spotify ended under a session that was playing a song (Spotify's
+    // side closed it, or the network went for a moment). The account is taken up again by itself,
+    // below, and the new session was then a device nothing played on: Spotify still held the old
+    // one to be the one playing, so librespot took nothing over when it connected, and the game
+    // was silent until the player picked "ReSkate" in Spotify again (seen 2026-12-11). Now the
+    // playing is taken back once the account is on the device again (`TakeBack`): Spotify is
+    // asked to hand it back, and when no song plays for that, what the game last loaded is loaded
+    // again at the song that was playing.
+    let mut lost: Option<Lost> = None;
     loop {
         // Until there is an account: one kept from before, or one handed over now.
         let account = match credentials.take() {
@@ -359,6 +500,7 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
                     // (An account Spotify refuses, or one not Premium: it is asked for anew.)
                     ErrorKind::Unauthenticated | ErrorKind::PermissionDenied | ErrorKind::InvalidArgument => {
                         unreachable = 0;
+                        lost = None; // (the next account is not the one that was playing)
                         Duration::from_secs(3)
                     }
                     // Spotify could not be reached (the connection was down, its service did not
@@ -401,9 +543,17 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
         let mut retries: u32 = 0;
         let mut retry_at: Option<Instant> = None;
         let mut retrying = false;
+        // Whether a song is playing in this session, what the session before left to take back
+        // (`lost`), and the step of that to come, with when. Let go when the game asks anything of
+        // the device meanwhile: the player has gone on by themselves.
+        let mut sounding = Sounding::default();
+        let mut to_take_back: Option<Lost> = lost.take().filter(|lost| lost.at.elapsed() < TAKE_BACK_WITHIN);
+        let mut take_back: Option<(Instant, TakeBack)> = to_take_back.as_ref().map(|_| (Instant::now() + TAKE_BACK_AFTER, TakeBack::Transfer));
+        let mut taking_back = false;
 
         loop {
             let retry_wake = retry_at;
+            let take_back_wake = take_back.map(|(at, _)| at);
             // (Ten seconds: a session that ends as it should tells Spotify twice first, with no
             // time limit of librespot's own on either.)
             let end_wake = ending.map(|at| at + Duration::from_secs(10));
@@ -416,6 +566,16 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
                         // (The connection to Spotify ended under it: the account is taken up again,
                         // as kept since it was given, rather than waiting to be picked in Spotify's app.)
                         if credentials.is_none() {
+                            if sounding.was_on(Instant::now()) {
+                                log::warn!("the connection to Spotify ended under the device while a song was playing; the playing is taken back once the account is on it again");
+                                lost = Some(Lost { at: Instant::now(), load: last_load.clone(), track: sounding.track.clone(), options: sounding.options.clone() });
+                            } else if take_back.is_some() {
+                                // (It ended again before the playing was back: still to be taken back.)
+                                lost = to_take_back.take();
+                            } else {
+                                // (Not a warning: an idle device's connection ends now and then.)
+                                log::info!("the connection to Spotify ended under the device with no song playing; nothing is taken back");
+                            }
                             credentials = cache.as_ref().and_then(|cache| cache.credentials()).or_else(|| Some(kept.clone()));
                             tokio::select! {
                                 _ = tokio::time::sleep(Duration::from_secs(3)) => {}
@@ -432,6 +592,7 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
                     }
                     event = events.recv() => match event {
                         Some(event) => {
+                            sounding.heard(&event);
                             heard(event, &mut options, &mut retry_at, &mut retries);
                             continue;
                         }
@@ -457,6 +618,46 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
                             None => continue,
                         }
                     }
+                    _ = sleep_until(take_back_wake) => match take_back.take() {
+                        // (Not when a song plays already: librespot takes the playing over by itself
+                        // when Spotify holds no device to be the one playing.)
+                        Some((_, TakeBack::Transfer)) if !sounding.on => {
+                            log::warn!("the account is on the device again; Spotify is asked to hand the playing back to it");
+                            take_back = Some((Instant::now() + PLAY_AFTER_TAKE_BACK, TakeBack::Play));
+                            taking_back = true;
+                            "transfer".to_string()
+                        }
+                        // (What was taken back is as it was left with Spotify, which is playing; when
+                        // it does not play by itself, it is asked to.)
+                        Some((_, TakeBack::Play)) if !sounding.on => {
+                            take_back = Some((Instant::now() + RELOAD_AFTER_PLAY, TakeBack::Reload));
+                            taking_back = true;
+                            "play".to_string()
+                        }
+                        // (Spotify did not hand it back, or what came does not play: the game's own
+                        // load is given again, which makes the device the one playing by itself.
+                        // Shuffle and repeat as they were.)
+                        Some((_, TakeBack::Reload)) if !sounding.on => match to_take_back.take() {
+                            Some(Lost { load: Some(load), track, options: were, .. }) => {
+                                log::warn!("the playing did not come back from Spotify; what the game last loaded is loaded again, at the song that was playing");
+                                options = were;
+                                take_back = Some((Instant::now() + SEEN_AFTER_RELOAD, TakeBack::Seen));
+                                taking_back = true;
+                                load_again(&load, track.as_deref())
+                            }
+                            _ => {
+                                log::warn!("the playing did not come back to the device, and the game had loaded nothing to load again; to play on it again, pick \"ReSkate\" in Spotify's device list");
+                                continue;
+                            }
+                        },
+                        // (Whether Spotify did as asked is not told to the device: what is known is
+                        // that no song plays.)
+                        Some((_, TakeBack::Seen)) if !sounding.on => {
+                            log::warn!("the playing did not come back to the device; to play on it again, pick \"ReSkate\" in Spotify's device list");
+                            continue;
+                        }
+                        _ => continue,
+                    },
                     line = asked.recv() => match line {
                         Some(line) => line,
                         None => return,
@@ -464,6 +665,11 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
                 },
             };
 
+            // (Anything the game asks of the device: what was to be taken back is let go. Not for
+            // a load given again over a key that did not come, which is this loop's own.)
+            if !std::mem::take(&mut taking_back) && !retrying && !line.starts_with("retry") {
+                take_back = None;
+            }
             if loads(&line) {
                 // (A load given again keeps its count; any other is new.)
                 if !std::mem::take(&mut retrying) {
@@ -484,7 +690,10 @@ async fn run(name: String, cache_folder: Option<PathBuf>, mut asked: mpsc::Unbou
                     tokio::select! {
                         _ = &mut gap => break,
                         event = events.recv() => match event {
-                            Some(event) => heard(event, &mut options, &mut retry_at, &mut retries),
+                            Some(event) => {
+                                sounding.heard(&event);
+                                heard(event, &mut options, &mut retry_at, &mut retries);
+                            }
                             None => break,
                         },
                     }
@@ -733,6 +942,78 @@ mod tests {
         // An id that cannot be kept (no such folder): the name's, not one lost with the run.
         assert_eq!(device_id("ReSkate", Some(&folder.join("missing"))), by_name);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn whether_a_song_was_playing_when_the_session_ended() {
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let mut sounding = Sounding::default();
+        assert!(!sounding.was_on(start), "nothing has played");
+        sounding.stops(start);
+        assert!(!sounding.was_on(after(1)), "stopped with nothing playing: not one that was");
+        sounding.plays();
+        assert!(sounding.was_on(after(600)), "playing: however long");
+        // (The session's end stops the song first.)
+        sounding.stops(after(600));
+        assert!(sounding.was_on(after(601)), "stopped a moment before the end: it was playing");
+        assert!(!sounding.was_on(after(600) + STOPPED_BY_THE_END), "stopped a while before: the player's doing");
+        // (A second stop is not a later one.)
+        sounding.stops(after(700));
+        assert!(!sounding.was_on(after(701)));
+        sounding.plays();
+        sounding.pauses(after(700));
+        assert!(!sounding.was_on(after(701)), "paused: not taken back");
+        sounding.stops(after(701));
+        assert!(!sounding.was_on(after(702)), "and stopped while paused: nor then");
+        sounding.plays();
+        assert!(sounding.was_on(after(703)), "playing again");
+
+        // The connection gone while a song plays (2026-12-12): the songs to come cannot be
+        // loaded, librespot stops, and the session ends half a minute later.
+        sounding.fails(after(710));
+        sounding.fails(after(711));
+        sounding.stops(after(718));
+        assert!(sounding.was_on(after(750)), "stopped over songs that could not be loaded: it was playing");
+        assert!(!sounding.was_on(after(718) + LOST_BY_THE_END), "not for ever");
+        // (Paused by librespot then, as stopped is.)
+        sounding.plays();
+        sounding.fails(after(800));
+        sounding.pauses(after(801));
+        assert!(sounding.was_on(after(830)));
+        // (The stop said before the song that could not be loaded.)
+        sounding.plays();
+        sounding.stops(after(900));
+        sounding.fails(after(901));
+        assert!(sounding.was_on(after(930)));
+        // A song that could not be loaded while the player had it paused, or long after a stop:
+        // nothing was playing.
+        sounding.plays();
+        sounding.pauses(after(1000));
+        sounding.fails(after(1001));
+        assert!(!sounding.was_on(after(1002)));
+        sounding.plays();
+        sounding.stops(after(1100));
+        sounding.fails(after(1100) + STOPPED_BY_THE_END);
+        assert!(!sounding.was_on(after(1110)));
+        // And one song that could not be loaded among those that play changes nothing after.
+        sounding.plays();
+        sounding.fails(after(1200));
+        sounding.plays();
+        sounding.pauses(after(1300));
+        assert!(!sounding.was_on(after(1301)), "paused by the player, songs playing since");
+    }
+
+    #[test]
+    fn the_load_given_again_at_the_song_that_was_playing() {
+        let song = Some("spotify:track:b");
+        assert_eq!(load_again("load spotify:playlist:p spotify:track:a", song), "load spotify:playlist:p spotify:track:b");
+        assert_eq!(load_again("load spotify:playlist:p", song), "load spotify:playlist:p spotify:track:b");
+        assert_eq!(load_again("load spotify:playlist:p spotify:track:a", None), "load spotify:playlist:p spotify:track:a", "no song known: as it was");
+        assert_eq!(load_again("tracks 0 spotify:track:a spotify:track:b spotify:track:c", song), "tracks 1 spotify:track:a spotify:track:b spotify:track:c");
+        assert_eq!(load_again("tracks 2 spotify:track:a spotify:track:x spotify:track:c", song), "tracks 2 spotify:track:a spotify:track:x spotify:track:c", "a song not among them: as it was");
+        assert_eq!(load_again("shuffle spotify:user:u:collection", song), "shuffle spotify:user:u:collection", "a shuffled start: as it was");
+        assert!(loads(&load_again("load spotify:playlist:p", song)) && loads(&load_again("tracks 0 spotify:track:b", song)));
     }
 
     #[test]
