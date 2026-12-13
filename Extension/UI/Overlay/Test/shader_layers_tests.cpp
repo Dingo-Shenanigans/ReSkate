@@ -125,6 +125,14 @@ int main() {
         expect(tick(26200, false, false, true) && tick(28699, false, false, true) && !tick(28700, false, false, true),
                "brief interruptions outside menus get 2500 ms");
         expect(tick(28800, true, false), "a short teleport resumes without another warm-up");
+        expect(tick(29000, true, false, true) && tick(29300, true, true) && tick(29549, true, true) && !tick(29550, true, true),
+               "a menu opened as play returns gets its own 250 ms");
+        expect(tick(36600, true, false), "resume at once even if the menu followed a short interruption");
+        expect(tick(36700, true, true) && tick(36750, true, true, true) && tick(36800, true, true) && !tick(36950, true, true),
+               "a load during menu grace neither restarts grace nor restores the shortcut");
+        expect(!tick(44000, true, false) && tick(46000, true, false), "warm up after that load");
+        expect(tick(46100, true, true) && tick(46150, true, true, true) && !tick(53000, true, false) && tick(55000, true, false),
+               "a long load still needs warm-up when no tick observed the end of menu grace");
     }
     {
         Budget budget;

@@ -21,18 +21,26 @@ constexpr PlayInput play_input(bool game, bool level, bool menu, bool replay) {
 struct PlayClock {
     bool update(std::uint64_t now, bool playing, bool menu) {
         if (!playing || menu) {
-            if (!stopped) {
+            constexpr auto interruption_ms = 2500u;
+            if (!stopped) stopped = now;
+            // A brief interruption can end directly in a menu over the live level.
+            // Start its grace period here, once. Loading inside it still cancels resume.
+            if (menu && !menu_seen && playing && on && now - *stopped < interruption_ms) {
                 stopped = now;
-                paused = playing && menu && on;
+                paused = true;
             }
+            if (menu) menu_seen = true;
             if (!playing) paused = false;
-            // Weather changes can briefly report the level unavailable while it is still drawn.
-            if (on && now - *stopped < (menu ? 250u : 2500u)) return true;
+            // A level load can block ticks until play returns. Check the elapsed
+            // time on that first tick even if the last one was still in grace.
             started.reset();
+            // Weather changes can briefly report the level unavailable while it is still drawn.
+            if (on && now - *stopped < (menu ? 250u : interruption_ms)) return true;
             on = false;
             return false;
         }
         stopped.reset();
+        menu_seen = false;
         // A menu over a live level can resume at once. Short teleports can too.
         if (!started) {
             started = now;
@@ -47,6 +55,6 @@ struct PlayClock {
 
 private:
     std::optional<std::uint64_t> started, last_allowed;
-    bool on{}, paused{};
+    bool on{}, paused{}, menu_seen{};
 };
 } // namespace dingosdk::world_shader::detail
