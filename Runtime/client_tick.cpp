@@ -16,6 +16,7 @@
 #include "Extension/World/texture_handle_limit.h"
 #include "Extension/World/time_of_day_lighting.h"
 #include "Extension/UI/Overlay/world_shader.h"
+#include "Extension/UI/Overlay/world_shader_play.h"
 #include "Extension/Assets/native_render_resource_pool.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Profiling/profiler.h"
@@ -1843,9 +1844,9 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
                 r.spectate_ready && r.spectate_client == client && (state == 13 || state == 21), camera_phase);
             // A plugin's camera (reskate.camera) on the same lease, while Spectate leaves it be.
             // A marker reset temporarily replaces the controllable skater. The world can still be drawn then.
-            dingosdk::plugins::apply_plugin_camera(r.base, client,
-                r.spectate_ready && r.spectate_client == client && (state == 13 || state == 21), camera_phase,
-                !loading && (state == 13 || state == 21));
+            const auto camera_tick = dingosdk::world_shader::detail::camera_tick(
+                state, loading, r.spectate_ready && r.spectate_client == client);
+            dingosdk::plugins::apply_plugin_camera(r.base, client, camera_tick.ready, camera_phase, camera_tick.world_playing);
             // Plugins' clips on the skater's body (reskate.animation).
             if (state == 13 || state == 21) dingosdk::plugins::tick_plugin_animation(r.base, client);
             dingosdk::plugins::tick_plugin_sounds(r.base, client, state == 13 || state == 21);

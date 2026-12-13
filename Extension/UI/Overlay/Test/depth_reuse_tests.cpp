@@ -29,21 +29,94 @@ bool reused(std::initializer_list<ReuseNote> lists) {
 
 int main() {
     {
-        d::SceneStencilChoice choice;
-        int scene{}, replacement{};
-        for (unsigned frame = 1; frame < 120; ++frame)
-            expect(!choice.change(nullptr, &scene, frame, false, false), "an unknown smaller depth must be stable");
-        expect(choice.change(nullptr, &scene, 120, false, false), "confirm the stable scene depth");
-        for (unsigned frame = 121; frame <= 150; ++frame)
-            expect(!choice.change(&scene, nullptr, frame, true, false), "a successful stencil copy keeps the source when it was not a candidate");
-        for (unsigned frame = 151; frame <= 173; ++frame)
-            expect(!choice.change(&scene, nullptr, frame, false, false), "a brief gap must not send the stencil back to full resolution");
-        expect(choice.change(&scene, nullptr, 174, false, false), "release a scene depth that really went away");
-        choice = {};
-        expect(!choice.change(nullptr, &replacement, 10, false, true), "a replacement still needs consecutive frames");
-        expect(!choice.change(nullptr, &replacement, 12, false, true), "a gap starts a fresh run");
-        expect(!choice.change(nullptr, &replacement, 13, false, true), "do not accept a two-frame candidate");
-        expect(choice.change(nullptr, &replacement, 14, false, true), "reacquire a confirmed size without a full warm-up");
+        int a{}, b{};
+        using Note = d::SceneNote<int*>;
+        Note read, write, split, barrier, before, after;
+        read.select(&a);
+        read.moved(readable);
+        write.select(&a);
+        write.moved(written);
+        split.select(&a);
+        split.unsafe = true;
+        barrier.alias_any();
+        before = barrier;
+        before.select(&a);
+        before.moved(readable);
+        after = read;
+        after.alias_any();
+        const auto copy = [](int* selected, std::initializer_list<Note> lists) {
+            d::SceneBatch batch;
+            for (const auto& note : lists) batch.add(note, selected);
+            return batch.readable();
+        };
+        expect(!copy(&a, {read, barrier}), "unnamed reuse recorded without a selection blocks a later submission");
+        barrier = {};
+        barrier.select(&b);
+        barrier.alias_any();
+        expect(!copy(&a, {read, barrier}), "unnamed reuse under B still follows A's finish");
+        expect(copy(&a, {barrier, read}), "reuse before the finish is harmless");
+        barrier = {};
+        barrier.select(&a);
+        barrier.alias_any();
+        expect(!copy(&a, {read, barrier}), "reuse under the current selection blocks the copy");
+        expect(copy(&a, {before}) && !copy(&a, {after}), "same-list barrier order matters");
+        expect(!copy(&a, {read, write}), "a queued write to reselected A is still the final state");
+        expect(copy(&a, {write, read}), "a later finish makes A readable again");
+        expect(!copy(&a, {read, split}), "a queued split on reselected A is unsafe");
+        expect(!copy(&b, {read}), "an old read from A cannot authorise B");
+        Note other;
+        other.select(&b);
+        other.moved(readable);
+        expect(copy(&b, {other, write, split}), "writes and splits on A do not change B");
+        write.select(&b);
+        expect(!copy(&b, {other, write}), "skip an ambiguous list spanning two selections");
+    }
+    {
+        using Decision = d::SceneDecision;
+        d::SceneStencilChoice<int*> choice;
+        int a{}, b{};
+        std::uint64_t frame{};
+        // A and B represent distinct 960x540 textures at the same output size.
+        const auto step = [&](int* selected, int* candidate, bool copied = false, unsigned width = 1920) {
+            return choice.choose(selected, candidate, ++frame, copied, width, 1080);
+        };
+        for (int i = 1; i < 120; ++i)
+            expect(step(nullptr, &a) == Decision::keep, "confirm a new texture for 120 frames");
+        expect(step(nullptr, &a) == Decision::take, "take the confirmed texture");
+        const auto confirmed = choice;
+        for (int i = 0; i < 30; ++i)
+            expect(step(&a, nullptr, true) == Decision::keep, "a copy counts even after the world finishes");
+        for (int i = 1; i < 120; ++i)
+            expect(step(&a, &b, true) == Decision::keep, "do not fast-switch away from a working A");
+        expect(step(&a, &b, true) == Decision::take, "only a full run can supersede a working texture");
+        choice = confirmed;
+        for (int i = 1; i <= 24; ++i)
+            expect(step(&a, i % 12 ? nullptr : &b) == (i == 24 ? Decision::drop : Decision::keep),
+                   "intermittent B cannot extend A's life or win on miss 24");
+        for (int i = 0; i < 3; ++i)
+            expect(step(nullptr, &a) == Decision::keep, "native resolution expires the fast path");
+        choice = confirmed;
+        for (int i = 1; i <= 24; ++i)
+            expect(step(&a, nullptr) == (i == 24 ? Decision::drop : Decision::keep), "drop after 24 empty frames");
+        for (int i = 0; i < 3; ++i)
+            expect(step(nullptr, &b) == Decision::keep, "a stray depth cannot take over at native resolution");
+        choice = confirmed;
+        for (int i = 1; i <= 120; ++i) {
+            const auto wanted = i == 24 ? Decision::drop : i == 120 ? Decision::take : Decision::keep;
+            expect(step(i <= 24 ? &a : nullptr, &b) == wanted, "replacement keeps its progress through the drop");
+        }
+        choice = confirmed;
+        choice.rest();
+        for (int i = 0; i < 3; ++i)
+            expect(step(nullptr, &b) == Decision::keep, "same size after a rest is insufficient");
+        expect(step(nullptr, &a) == Decision::keep, "one frame after a rest");
+        ++frame;
+        expect(step(nullptr, &a) == Decision::keep && step(nullptr, &a) == Decision::keep,
+               "a gap restarts confirmation");
+        expect(step(nullptr, &a) == Decision::take, "three consecutive frames reacquire the same texture");
+        choice.rest();
+        for (int i = 0; i < 3; ++i)
+            expect(step(nullptr, &a, false, 2560) == Decision::keep, "changed output requires full confirmation");
     }
     {
         // A depth just found, finished and then its memory reused on the same list: not copied.

@@ -1,4 +1,5 @@
 #include "world_shader.h"
+#include "world_shader_play.h"
 #include "screen_shader_vs_dxil.h"
 #include "plugin_shader_compile.h"
 #include "Engine/Core/Hooks/hooks.h"
@@ -310,7 +311,6 @@ std::atomic<bool> allowed{};     // the world has been in play for a moment (all
 // The calls followed on the game's lists while a world shader is on (each list's, counted in as it is next reset):
 // what the following costs the game's recording threads, which the GPU's budget does not see. Said with the cost.
 std::atomic<std::uint64_t> followed_calls{};
-std::uint64_t playing_since{};   // client thread: when play began, 0 out of play
 bool hdr_format(DXGI_FORMAT f) {
     return f == DXGI_FORMAT_R11G11B10_FLOAT || f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R32G32B32A32_FLOAT;
 }
@@ -327,15 +327,7 @@ struct Notes {
     bool stencil_state_known{};
     D3D12_RESOURCE_STATES stencil_state{}; // and its stencil plane's (the game moves the planes apart at times)
     // Scene transitions and aliasing notes belong to the selected resource, even on lists recorded ahead.
-    struct SceneStencil {
-        std::uint64_t source{};
-        D3D12_RESOURCE_STATES state{};
-        bool known{}, unsafe{}, finished{}, aliased_after{}, aliasing{};
-    } scene;
-    SceneStencil& scene_for(std::uint64_t source) {
-        if (scene.source != source) scene = {source};
-        return scene;
-    }
+    detail::SceneNote<ComPtr<ID3D12Resource>> scene;
     bool unsafe{};         // a split or aliasing barrier on the colour or depth: no shader this frame
     // Whether the world's depth finished on this list, and an aliasing barrier that can reach it came after (depth_reuse.h):
     // its memory may be something else's by the time it is copied, after the batch (snapshot_depth).
@@ -402,7 +394,7 @@ struct Shared {
     // Found as the largest screen-shaped depth smaller than the world's to be finished before it each frame.
     ID3D12Resource* scene_depth{};
     ComPtr<ID3D12Resource> scene_depth_hold; // (held as main_depth_hold is)
-    std::uint64_t scene_source{};
+    std::uint64_t scene_source{}; // detect a change of selection while ExecuteCommandLists runs without our lock
     bool scene_stencil_known{};
     D3D12_RESOURCE_STATES scene_stencil_state{};
     bool scene_unsafe{};                     // this frame: a split barrier on it
@@ -412,8 +404,7 @@ struct Shared {
     ComPtr<ID3D12Resource> scene_frame_best; // that frame's largest smaller one finished before the world's (held till settled)
     std::uint64_t scene_frame_area{};
     bool scene_main_done{};                  // the world's depth finished in that frame: none after it counts
-    detail::SceneStencilChoice scene_choice;
-    std::array<UINT64, 4> scene_size_hint{}; // confirmed scene width/height, then its world's width/height
+    detail::SceneStencilChoice<ComPtr<ID3D12Resource>> scene_choice;
     bool depth_elsewhere{}; // a list for another queue changed the depth's state this frame
     bool main_seen{};      // the main depth went through a barrier since the last present
     unsigned main_missed{}; // presents in a row it did not: after 2 another of its size may take its place, after smaller_after a smaller one
@@ -715,14 +706,14 @@ void forget_scene_depth(Shared& s) {
     s.scene_stencil_known = false;
     s.scene_copied_frame = ~std::uint64_t{0};
     s.scene_frame_best.Reset();
-    s.scene_choice = {};
+    s.scene_choice.rest();
     s.scene_first_frame = ~std::uint64_t{0};
 }
 void settle_scene_depth(Shared& s) {
-    auto* const first = s.scene_frame_best.Get();
-    const auto desc = first ? first->GetDesc() : D3D12_RESOURCE_DESC{};
-    const std::array<UINT64, 4> size{desc.Width, desc.Height, s.depth_width, s.depth_height};
-    if (!s.scene_choice.change(s.scene_depth, first, s.frame, s.scene_copied_frame == s.frame, size == s.scene_size_hint)) return;
+    const auto decision = s.scene_choice.choose(s.scene_depth_hold, s.scene_frame_best, s.frame,
+                                                s.scene_copied_frame == s.frame, s.depth_width, s.depth_height);
+    if (decision == detail::SceneDecision::keep) return;
+    auto* const first = decision == detail::SceneDecision::take ? s.scene_frame_best.Get() : nullptr;
     retire(s, s.scene_depth_hold);
     s.scene_depth_hold = first;
     s.scene_depth = first;
@@ -732,7 +723,7 @@ void settle_scene_depth(Shared& s) {
     s.scene_copied_frame = ~std::uint64_t{0};
     s.said_stencil = false;
     if (first) {
-        s.scene_size_hint = size;
+        const auto desc = first->GetDesc();
         logging::printf(logging::Level::info, logging::Channel::graphics,
                         "World shader: the scene is drawn at %llux%u and upscaled: the skaters' stencil is taken from its own depth, "
                         "the world's (%ux%u) being an upscaled copy with none.",
@@ -927,7 +918,8 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
                 }
             }
         }
-        bool depth_finished = false, scene_finished = false, scene_aliased = false;
+        bool depth_finished = false;
+        detail::SceneBatch scene_batch;
         detail::BatchReuse depth_batch; // (depth_reuse.h)
         std::uint64_t depth_frame = 0; // the frame of the view the depth was drawn with (the last list's to move it)
         for (UINT i = 0; i < count; ++i) {
@@ -945,19 +937,7 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
                 s.stencil_state_known = true;
                 s.stencil_state = n.stencil_state;
             }
-            // The scene's depth's memory reused after it was finished in this batch: finished on an earlier list and any
-            // aliasing that can reach it on this one, or both on this one in that order.
-            if (n.scene.source == s.scene_source) {
-                if ((scene_finished && n.scene.aliasing) || n.scene.aliased_after) scene_aliased = true;
-                if (n.scene.known) {
-                    s.scene_stencil_known = true;
-                    s.scene_stencil_state = n.scene.state;
-                    if ((n.scene.state & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) &&
-                        !(n.scene.state & (D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_UNORDERED_ACCESS)))
-                        scene_finished = true;
-                }
-                if (n.scene.unsafe) s.scene_unsafe = true;
-            }
+            scene_batch.add(n.scene, s.scene_depth_hold);
             if (n.unsafe) s.unsafe = true;
             // A finished picture on a list that is not the screen's: kept for the screen's batch, if it comes later.
             // The last of the kind locked onto it finished, else the first of any (before one is locked).
@@ -988,14 +968,19 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             }
             s.notes.erase(found);
         }
+        if (scene_batch.known) {
+            s.scene_stencil_known = true;
+            s.scene_stencil_state = static_cast<D3D12_RESOURCE_STATES>(scene_batch.state);
+        }
+        if (scene_batch.unsafe) s.scene_unsafe = true;
         const auto scene_source = s.scene_source;
         forward();
         // The scene's own stencil first, as soon as the batch that finished it has gone (snapshot_scene_stencil); not from one
         // that reused its memory after it was finished (the last copy stands).
-        if (scene_finished && scene_aliased) {
+        if (scene_batch.reuse.reused) {
             std::lock_guard again(s.mutex);
             ++s.outcomes["the scene's stencil not copied: its memory reused after it was finished"];
-        } else if (scene_finished) {
+        } else if (scene_batch.readable()) {
             std::lock_guard again(s.mutex);
             if (s.queue == queue && s.scene_source == scene_source && active.load(std::memory_order_relaxed)) {
                 if (!s.said_scene_batch && s.scene_depth) {
@@ -3631,44 +3616,19 @@ void measure_heights(GroundTop ground_top) noexcept {
 }
 void allow(bool playing, bool in_menu) noexcept {
     const std::uint64_t now = GetTickCount64();
-    static std::uint64_t last_allowed{}; // when the shader was last allowed
-    static std::uint64_t stopped_since{}; // when the level stopped being in play (0: it is)
+    static detail::PlayClock timer;
     static bool said_off{};
-    static bool paused_in_play{};
-    if (!playing || in_menu) {
-        // Off only once it has been so for a quarter of a second: the game said so for a single frame
-        // now and then, and the shader went off, and its depth was given up and found again, so the snow
-        // blinked out for a moment (2026-11-12). A menu opened is off a moment later. The game not ready without a
-        // menu (a time of day's lighting loading as the weather changed, with the world still drawn) only after 2.5 s:
-        // a quarter of a second took the shader off and on again while the world went on (2026-11-16).
-        if (!stopped_since) {
-            stopped_since = now;
-            paused_in_play = playing && in_menu && allowed.load();
-        }
-        if (!playing) paused_in_play = false;
-        if (allowed.load() && now - stopped_since < (in_menu ? 250u : 2500u)) return;
-        if (allowed.load() && !said_off) {
-            said_off = true;
-            logging::printf(logging::Level::info, logging::Channel::graphics, "World shader: resting (%s).",
-                            in_menu ? "a game menu is open" : "the game is not ready");
-        }
-        playing_since = 0;
-        allowed.store(false);
-        return;
-    }
-    if (said_off && stopped_since) {
+    const auto stopped = timer.stopped;
+    const bool yes = timer.update(now, playing, in_menu);
+    if (!yes && allowed.load()) {
+        said_off = true;
+        logging::printf(logging::Level::info, logging::Channel::graphics, "World shader: resting (%s).",
+                        in_menu ? "a game menu is open" : "the game is not ready");
+    } else if (said_off && stopped && !timer.stopped) {
         said_off = false;
         logging::printf(logging::Level::info, logging::Channel::graphics, "World shader: back after %llu ms.",
-                        static_cast<unsigned long long>(now - stopped_since));
+                        static_cast<unsigned long long>(now - *stopped));
     }
-    stopped_since = 0;
-    // Closing a menu over a level already in play can resume immediately, however long it was open.
-    // Keep the warm-up for the front page and level loads.
-    const bool resume = paused_in_play || (last_allowed && now - last_allowed < 5000);
-    if (!playing_since) playing_since = resume ? now - 2000 : now;
-    paused_in_play = false;
-    const bool yes = now - playing_since >= 2000;
-    if (yes) last_allowed = now;
     allowed.store(yes);
 }
 bool on() noexcept { return wanted.load(); }
@@ -3716,6 +3676,8 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
                 s.depth_view = {};
                 s.view = {};
             }
+            // Only retain a confirmed texture across a pause while shaders still want it.
+            if (!ready || !wanted.load()) s.scene_choice = {};
             // The layers' memories let go of, once the GPU is done with them: resting, nothing is drawn, so ready_layers (which
             // lets go of a layer's as it goes) never runs. The last world shader turned off kept its two textures (about
             // 127 MiB at 4K) until the next one came (the review, 2026-12-08).
@@ -3907,7 +3869,7 @@ void release() noexcept {
         main_depth_now.store(nullptr);
         s.scene_depth_hold.Reset();
         forget_scene_depth(s);
-        s.scene_size_hint = {};
+        s.scene_choice = {};
         s.depth_state_known = false;
         s.failed = false;
     } catch (...) {}
@@ -3954,15 +3916,16 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
             // the batch (snapshot_scene_stencil), so not from a batch where this comes after it was finished (the review,
             // 2026-12-08). Before it was finished in the batch it is no reason (a placed resource is made active so).
             auto* const scene = scene_depth_now.load(std::memory_order_relaxed);
-            if (scene && (b.Aliasing.pResourceBefore == scene || b.Aliasing.pResourceAfter == scene || !b.Aliasing.pResourceBefore ||
-                          !b.Aliasing.pResourceAfter)) {
+            if (unnamed) {
                 auto& s = shared();
                 std::lock_guard lock(s.mutex);
-                if (s.scene_depth == scene) {
-                    auto& n = s.notes[list].scene_for(s.scene_source);
-                    n.aliasing = true;
-                    if (n.finished) n.aliased_after = true;
-                }
+                s.notes[list].scene.alias_any();
+            } else if (scene && (b.Aliasing.pResourceBefore == scene || b.Aliasing.pResourceAfter == scene)) {
+                auto& s = shared();
+                std::lock_guard lock(s.mutex);
+                auto& note = s.notes[list].scene;
+                note.select(scene);
+                note.reuse.aliased();
             }
             // One naming no resource can reach the colour too, but is not taken for it: if the game sends them every frame,
             // the shader would never draw. Counted, so the log says whether it does (2026-12-08).
@@ -4138,14 +4101,11 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
                     s.scene_unsafe = true; // another queue moves it: not copied this frame
                     return;
                 }
-                auto& n = s.notes[list].scene_for(s.scene_source);
+                auto& n = s.notes[list].scene;
+                n.select(s.scene_depth_hold);
                 if (b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE) n.unsafe = true;
                 if (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || b.Transition.Subresource == 1) {
-                    n.known = true;
-                    n.state = b.Transition.StateAfter;
-                    if ((b.Transition.StateAfter & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) &&
-                        !(b.Transition.StateAfter & (D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_UNORDERED_ACCESS)))
-                        n.finished = true;
+                    n.moved(b.Transition.StateAfter);
                 }
                 return;
             }

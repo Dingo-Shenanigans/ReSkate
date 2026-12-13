@@ -91,6 +91,7 @@
 #include "Extension/UI/Overlay/screen_look.h"
 #include "Extension/UI/Overlay/screen_shader.h"
 #include "Extension/UI/Overlay/world_shader.h"
+#include "Extension/UI/Overlay/world_shader_play.h"
 #include "Extension/UI/Overlay/viewmodel.h"
 #include "Extension/UI/Overlay/scripted_pad.h"
 #include "Engine/Game/Input/pad_output.h"
@@ -2565,7 +2566,8 @@ public:
         // replay editor, whose picture is the world, though the game counts it a menu.
         const bool replay = base && multiplayer::replay_editor_open(base);
         const bool in_menu = base && multiplayer::sample_game_ui_state(base).in_menu;
-        world_shader::allow(base && (world_playing || replay), in_menu && !replay);
+        const auto play = world_shader::detail::play_input(base != 0, world_playing, in_menu, replay);
+        world_shader::allow(play.playing, play.menu);
         if (multiplayer::party_spectating()) {
             // Spectate has the lease now, and gives the game's camera back itself.
             camera_shown_ = camera_releasing_ = false;

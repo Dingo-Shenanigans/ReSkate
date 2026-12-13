@@ -1,4 +1,5 @@
 #include "Extension/UI/Overlay/shader_layers.h"
+#include "Extension/UI/Overlay/world_shader_play.h"
 
 #include <cstdio>
 #include <string>
@@ -101,11 +102,46 @@ int main() {
         expect(!together.add({{1, 1.0}}, 4, 16.0), "61 ms over 4 frames is 15.25 a frame: within 16");
     }
     {
+        namespace world = dingosdk::world_shader::detail;
+        world::PlayClock timer;
+        const auto tick = [&](std::uint64_t now, bool skater, bool menu, bool loading = false, bool replay = false) {
+            const auto camera = world::camera_tick(13, loading, skater);
+            expect(camera.ready == skater, "camera still needs its skater");
+            const auto input = world::play_input(true, camera.world_playing, menu, replay);
+            return timer.update(now, input.playing, input.menu);
+        };
+        expect(!tick(0, true, false) && !tick(1999, true, false) && tick(2000, true, false), "initial warm-up");
+        expect(tick(2100, false, false) && tick(5100, false, false), "marker reset keeps the level visible");
+        expect(world::camera_tick(21, false, false).world_playing, "state 21 also survives a reset");
+        expect(!world::camera_tick(2, false, true).world_playing, "front page is not a level");
+        expect(tick(5200, true, true) && tick(5449, true, true) && !tick(5450, true, true), "menu grace period");
+        expect(tick(12500, true, false), "resume after a long menu");
+        expect(tick(12600, true, true, false, true) && tick(13000, true, true, false, true), "replay draws over menu");
+        expect(tick(13100, true, true) && !tick(13400, true, true) && !tick(14000, false, true, true),
+               "loading during a menu cancels immediate resume");
+        expect(!tick(21000, true, false) && !tick(22999, true, false) && tick(23000, true, false), "warm up again");
+        expect(tick(23100, false, true, true, true) && tick(26100, false, true, true, true),
+               "replay can draw even without a playable level");
+        expect(tick(26200, false, false, true) && tick(28699, false, false, true) && !tick(28700, false, false, true),
+               "brief interruptions outside menus get 2500 ms");
+        expect(tick(28800, true, false), "a short teleport resumes without another warm-up");
+    }
+    {
+        Budget budget;
+        constexpr double expected[] = {14, 8, 6, 5, 4.4, 1};
+        for (unsigned i = 0; i < 144; ++i) {
+            const double sample = i < 24 ? 14 : i < 120 ? 2 : 1;
+            const auto verdict = budget.add(sample, 120, 12.0, 100.0, 3, 24, 2);
+            if ((i + 1) % 24 == 0)
+                expect(verdict.average == expected[i / 24], "estimate averages the window so far and resets after 120");
+        }
+    }
+    {
         Budget budget;
         for (int frame = 1; frame <= 120; ++frame) {
             const auto verdict = budget.add(22.63, 120, 12.0, 100.0, 3, 24);
             expect(verdict.average.has_value() == (frame % 24 == 0), "report GPU estimates every 24 samples");
-            expect(verdict.over == (frame == 120), "reporting early does not change the refusal window");
+            expect(verdict.over == (frame == 120), "the default one-window rule refuses at 120");
         }
     }
     {

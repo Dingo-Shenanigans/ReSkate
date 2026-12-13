@@ -37,4 +37,56 @@ struct BatchReuse {
         if (n.finished_here) finished = true;
     }
 };
+
+// The texture can be selected again before a recorded list runs. Hold it until submission.
+// If selection changes within a single list, conservatively skip the copy for that frame.
+template <class Texture>
+struct SceneNote {
+    Texture texture{};
+    ReuseNote reuse;
+    std::uint32_t state{};
+    bool known{}, unsafe{}, mixed{}, unnamed{};
+
+    void select(const Texture& source) {
+        if (!texture) texture = source;
+        else if (texture != source) mixed = true;
+    }
+    void moved(std::uint32_t next) {
+        known = true;
+        state = next;
+        reuse.moved(next);
+    }
+    void alias_any() {
+        unnamed = true;
+        reuse.aliased();
+    }
+};
+
+struct SceneBatch {
+    BatchReuse reuse;
+    std::uint32_t state{};
+    bool known{}, unsafe{};
+
+    template <class Texture>
+    void add(const SceneNote<Texture>& note, const Texture& selected) {
+        if (note.mixed) {
+            unsafe = true;
+            return;
+        }
+        if (!selected || note.texture != selected) {
+            // Even a list recorded before selection can reuse an earlier list's finished depth.
+            if (note.unnamed && reuse.finished) reuse.reused = true;
+            return;
+        }
+        reuse.add(note.reuse);
+        if (note.unsafe) unsafe = true;
+        if (note.known) {
+            state = note.state;
+            known = true;
+        }
+    }
+    bool readable() const {
+        return reuse.finished && !reuse.reused && !unsafe && known && depth_readable(state);
+    }
+};
 } // namespace dingosdk::world_shader::detail
