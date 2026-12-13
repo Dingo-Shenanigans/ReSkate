@@ -1,5 +1,6 @@
 #include "gui.h"
 
+#include "frame_pacing.h"
 #include "gui_internal.h"
 #include "gui_renderer.h"
 #include "Engine/Core/Platform/path_text.h"
@@ -15,6 +16,8 @@
 #include <backends/imgui_impl_dx12.h>
 #include <backends/imgui_impl_win32.h>
 
+#include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <future>
 #include <memory>
@@ -515,6 +518,80 @@ bool game_window_shown(DWORD process) {
     return search.found;
 }
 
+// High-resolution waitable timer so frame pacing neither inherits Sleep()'s 15.6 ms jitter nor
+// raises the system timer resolution globally. Wakes immediately on Win32 input messages.
+class FrameTimer {
+public:
+    FrameTimer() {
+        handle_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!handle_) handle_ = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+    }
+    ~FrameTimer() { if (handle_) CloseHandle(handle_); }
+    FrameTimer(const FrameTimer&) = delete;
+    FrameTimer& operator=(const FrameTimer&) = delete;
+
+    // Returns true when woken by pending Win32 messages rather than timer expiration.
+    bool wait(FramePacer::Duration duration, bool wake_on_input = true) const {
+        if (duration.count() <= 0) return false;
+        if (handle_) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -static_cast<LONGLONG>(duration.count()) * 10;
+            if (SetWaitableTimer(handle_, &due, 0, nullptr, nullptr, FALSE)) {
+                if (!wake_on_input) {
+                    WaitForSingleObject(handle_, INFINITE);
+                    return false;
+                }
+                HANDLE handles[]{handle_};
+                const auto result = MsgWaitForMultipleObjectsEx(1, handles, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                return result == WAIT_OBJECT_0 + 1;
+            }
+        }
+        const DWORD ms = static_cast<DWORD>(std::max<std::int64_t>(1, (duration.count() + 999) / 1000));
+        if (!wake_on_input) {
+            Sleep(ms);
+            return false;
+        }
+        return MsgWaitForMultipleObjectsEx(0, nullptr, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0;
+    }
+
+private:
+    HANDLE handle_{};
+};
+
+bool is_activity_message(const MSG& message, LPARAM& last_mouse_pos) noexcept {
+    switch (message.message) {
+    case WM_MOUSEMOVE:
+        if (message.lParam == last_mouse_pos) return false;
+        last_mouse_pos = message.lParam;
+        return true;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP:
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONUP:
+    case WM_XBUTTONDOWN:
+    case WM_XBUTTONUP:
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL:
+    case WM_KEYDOWN:
+    case WM_KEYUP:
+    case WM_SYSKEYDOWN:
+    case WM_SYSKEYUP:
+    case WM_CHAR:
+    case WM_DROPFILES:
+    case WM_SIZE:
+    case WM_ACTIVATE:
+    case WM_SETFOCUS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+FramePacer::Duration monotonic_now() noexcept {
+    return std::chrono::duration_cast<FramePacer::Duration>(std::chrono::steady_clock::now().time_since_epoch());
+}
 
 } // namespace
 } // namespace detail
@@ -695,6 +772,11 @@ int run(const launcher_app::Session& session, const std::vector<std::wstring>& a
         HANDLE game{};
         DWORD game_id{};
         bool hidden{};
+        FramePacer pacer;
+        FrameTimer frame_timer;
+        LPARAM last_mouse_pos = -1;
+        bool pad_active{};
+        bool empty_wake{};
         bool drew{};
         UINT drawn_width = static_cast<UINT>(width), drawn_height = static_cast<UINT>(height);
         const auto paint = [&] {
@@ -704,6 +786,8 @@ int run(const launcher_app::Session& session, const std::vector<std::wstring>& a
             const auto client_width = static_cast<UINT>(client.right - client.left);
             const auto client_height = static_cast<UINT>(client.bottom - client.top);
             if (!client_width || !client_height) return;
+            const auto frame_start = monotonic_now();
+            pacer.note_frame(frame_start);
             g_painting = true;
             if (client_width != drawn_width || client_height != drawn_height) {
                 if (!renderer.resize(client_width, client_height)) {
@@ -720,7 +804,11 @@ int run(const launcher_app::Session& session, const std::vector<std::wstring>& a
             // A pad pressed while another window has the focus is not meant for us;
             // it reads as let go, so nothing stays held while we are in the background.
             const bool foreground = GetForegroundWindow() == window;
-            pad_feed.update(ImGui::GetIO(), foreground ? read_pad() : PadState{}, g_scale);
+            const PadState pad = foreground ? read_pad() : PadState{};
+            pad_active = pad.connected && (pad.buttons != 0 || std::abs(pad.left_y) > 4000 ||
+                std::abs(pad.right_x) > 4000 || std::abs(pad.right_y) > 4000 || pad_feed.pointing());
+            if (pad_active) pacer.note_input(frame_start);
+            pad_feed.update(ImGui::GetIO(), pad, g_scale);
             ImGui::NewFrame();
             pad_feed.after_new_frame();
             frame(launcher, fonts, window, ui, mods_panel);
@@ -744,12 +832,16 @@ int run(const launcher_app::Session& session, const std::vector<std::wstring>& a
         g_paint = paint;
         while (running) {
             MSG message;
+            bool drained_any{};
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                drained_any = true;
+                if (is_activity_message(message, last_mouse_pos)) pacer.note_input(monotonic_now());
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
                 if (message.message == WM_QUIT) running = false;
             }
             if (!running) break;
+            if (drained_any) empty_wake = false;
             if (launcher.restart_requested()) {
                 launcher.restart();
                 break;
@@ -783,6 +875,16 @@ int run(const launcher_app::Session& session, const std::vector<std::wstring>& a
                 }
             }
             if (hidden || IsIconic(window)) { Sleep(hidden ? 100 : 50); continue; }
+            const bool foreground = GetForegroundWindow() == window;
+            const bool animating = launcher.busy() || ui.background_loading || mods_panel.installing ||
+                mods_panel.removal.busy || !mods_panel.drag_name.empty() || pad_active || ImGui::GetIO().WantTextInput;
+            const auto wait = pacer.wait_duration(monotonic_now(), foreground, animating);
+            if (wait.count() > 0) {
+                const bool woken_by_input = frame_timer.wait(wait, !empty_wake);
+                empty_wake = woken_by_input;
+                continue;
+            }
+            empty_wake = false;
             // Finish pending photo changes between ImGui frames, including the file picker.
             update_background();
             paint();
