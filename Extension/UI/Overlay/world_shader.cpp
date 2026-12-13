@@ -16,6 +16,7 @@
 #include "shader_layers.h"
 #include "shader_choices.h"
 #include <d3dcompiler.h>
+#include <dxgi.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <atomic>
@@ -27,6 +28,7 @@
 #include <format>
 #include <map>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <set>
 #include <string>
@@ -247,6 +249,9 @@ void refuse_heavy(screen_shader::detail::Budget& budget, std::string_view name, 
     place(asked()); // (its place to one waiting; nothing left on: the hooks rest)
 }
 std::atomic<bool> wanted{};      // a world shader is on
+// The depth tap stops forwarding barriers when no shader wants them. A recording
+// spanning that gap is unknown until its next successful Reset.
+std::atomic<std::uint64_t> depth_generation{1};
 std::atomic<bool> body_wanted{}; // one asked for the body's coordinates (t5), and is not refused
 Shader* shader_of(Asked& a, std::string_view owner) {
     const auto found = std::find_if(a.shaders.begin(), a.shaders.end(), [&](const Shader& sh) { return sh.owner == owner; });
@@ -295,7 +300,7 @@ void place(Asked& a) {
     // Follow the x-ray pose while the body is asked for.
     if (body != body_wanted.load()) xray::prepare("world shader", body);
     body_wanted.store(body);
-    wanted.store(any);
+    if (wanted.exchange(any) && !any) ++depth_generation;
 }
 // After the layers changed (set, cleared, the player's order or choices): their order, then their places. Under asked()'s
 // lock.
@@ -316,13 +321,64 @@ bool hdr_format(DXGI_FORMAT f) {
     return f == DXGI_FORMAT_R11G11B10_FLOAT || f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R32G32B32A32_FLOAT;
 }
 
-// What one of the game's command lists did while it was recorded, as far as the shader cares.
+// A closed direct list may run repeatedly, even across a menu. Its private data
+// owns the barrier history until Reset or destruction, independently of the
+// frame notes below. No table keyed by a possibly recycled list address.
+constexpr GUID depth_history_key{0x606b2029, 0xa5ac, 0x4165, {0x8f, 0xe1, 0xc6, 0x26, 0x74, 0x58, 0xbd, 0x59}};
+struct ListDepth final : IUnknown {
+    detail::DepthRecording<ComPtr<ID3D12Resource>> recording;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid != __uuidof(IUnknown)) return E_NOINTERFACE;
+        *out = static_cast<IUnknown*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG left = --refs;
+        if (!left) delete this;
+        return left;
+    }
+
+private:
+    std::atomic<ULONG> refs{1};
+};
+
+// GetPrivateData returns an owned interface reference. Only this hook uses
+// depth_history_key. A failed lookup during recording must not let an earlier
+// read survive a missed write if a later lookup succeeds.
+ComPtr<ListDepth> list_depth(ID3D12CommandList* list) noexcept {
+    if (!list) return {};
+    ComPtr<IUnknown> value;
+    UINT size = sizeof(IUnknown*);
+    const HRESULT result = list->GetPrivateData(depth_history_key, &size, value.GetAddressOf());
+    ComPtr<ListDepth> depth;
+    if (SUCCEEDED(result) && value) depth.Attach(static_cast<ListDepth*>(value.Detach()));
+    else if (result != DXGI_ERROR_NOT_FOUND) ++depth_generation;
+    return depth;
+}
+
+void reset_depth(ID3D12GraphicsCommandList* list, bool succeeded) noexcept {
+    if (!succeeded) return;
+    const auto generation = depth_generation.load();
+    const bool observe = wanted.load();
+    auto depth = list_depth(list);
+    if (!depth && observe) {
+        depth.Attach(new (std::nothrow) ListDepth);
+        if (!depth || FAILED(list->SetPrivateDataInterface(depth_history_key, depth.Get()))) return;
+    }
+    if (depth) depth.Get()->recording.reset(succeeded, observe ? generation : 0);
+}
+
+// Picture and inside-draw bookkeeping belongs to one submission only.
 struct Notes {
     bool world{};          // drew with the world's depth and an HDR colour target
     ID3D12Resource* colour{};
     bool colour_state_known{};
     D3D12_RESOURCE_STATES colour_state{};
-    detail::DepthNote<ComPtr<ID3D12Resource>> depths;
     bool unsafe{};         // a split or aliasing barrier on the colour or depth: no shader this frame
     std::uint64_t last_written{}; // the kind (format, flags, compute or drawn) of the last full-size float picture written on it
     // The frame's last list: the screen goes from PRESENT to a render target on it, and the float
@@ -915,13 +971,19 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             }
         }
         detail::DepthBatch world, scene;
+        const auto generation = depth_generation.load();
         for (UINT i = 0; i < count; ++i) {
+            // Every list contributes, including an earlier execution's recording
+            // and lists with no picture or draw of ours.
+            const auto depth = list_depth(lists[i]);
+            const auto* history = depth ? depth.Get()->recording.history(generation) : nullptr;
+            world.add(history, s.main_depth_hold);
+            scene.add(history, s.scene_depth_hold);
+            if (world.incomplete) s.depth_done = false;
+            else if (world.depth.known) s.depth_done = detail::depth_readable(world.depth.state);
             const auto found = s.notes.find(static_cast<ID3D12GraphicsCommandList*>(lists[i]));
             if (found == s.notes.end()) continue;
             const auto& n = found->second;
-            world.add(n.depths, s.main_depth_hold);
-            scene.add(n.depths, s.scene_depth_hold);
-            if (world.depth.known) s.depth_done = detail::depth_readable(world.depth.state);
             if (n.unsafe) s.unsafe = true;
             // A finished picture on a list that is not the screen's: kept for the screen's batch, if it comes later.
             // The last of the kind locked onto it finished, else the first of any (before one is locked).
@@ -955,7 +1017,8 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
         const auto scene_source = s.scene_source;
         const auto frame = s.frame;
         const bool ordered = forward();
-        if (!ordered || s.queue != queue || s.scene_source != scene_source || s.frame != frame || !active.load(std::memory_order_relaxed)) {
+        if (!ordered || s.queue != queue || s.scene_source != scene_source || s.frame != frame ||
+            generation != depth_generation.load() || !active.load(std::memory_order_relaxed) || !wanted.load()) {
             s.depth_done = false;
             return;
         }
@@ -2793,10 +2856,11 @@ HRESULT STDMETHODCALLTYPE hooked_reset(ID3D12GraphicsCommandList* list, ID3D12Co
     detail::InsideSlots<inside_ring>::Reset thrown{};
     if (inside_unsubmitted.load(std::memory_order_relaxed) > 0 && list != our_list.load(std::memory_order_relaxed)) thrown = inside_list_resetting(list);
     const HRESULT result = original_reset.load()(list, allocator, pipeline);
+    const bool direct = list != our_list.load(std::memory_order_relaxed) && list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT;
+    if (direct) reset_depth(list, SUCCEEDED(result));
     if (thrown.any) {
         inside_list_reset(list, thrown, SUCCEEDED(result));
-    } else if (SUCCEEDED(result) && active.load(std::memory_order_relaxed) && list != our_list.load(std::memory_order_relaxed) &&
-               list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+    } else if (direct && SUCCEEDED(result) && active.load(std::memory_order_relaxed)) {
         // No draw inside is waiting. None of the discarded recording's barriers
         // or pictures belong to the list that replaces it.
         auto& s = shared();
@@ -3187,11 +3251,12 @@ static void ensure_hooks() noexcept {
         {
             HookBatch batch;
             ok = hook(queues, queue_execute, reinterpret_cast<void*>(&hooked_execute), original_execute, "ExecuteCommandLists");
-            // What the game sets on its lists, for a draw inside one (draw_inside). Without all of them it is never drawn
-            // inside one, and the shader goes on as before.
-            if (void** const lists = list_table.load(); ok && lists) {
+            // Reset is required to know which barriers still belong to a list.
+            // The remaining hooks are only needed for draw_inside.
+            void** const lists = list_table.load();
+            ok = ok && lists && hook(lists, list_reset, reinterpret_cast<void*>(&hooked_reset), original_reset, "Reset");
+            if (ok) {
                 bool all = true;
-                all = hook(lists, list_reset, reinterpret_cast<void*>(&hooked_reset), original_reset, "Reset") && all;
                 all = hook(lists, list_clear_state, reinterpret_cast<void*>(&hooked_clear_state), original_clear_state, "ClearState") && all;
                 all = hook(lists, list_topology, reinterpret_cast<void*>(&hooked_topology), original_topology, "IASetPrimitiveTopology") && all;
                 all = hook(lists, list_viewports, reinterpret_cast<void*>(&hooked_viewports), original_viewports, "RSSetViewports") && all;
@@ -3627,7 +3692,7 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
     try {
         auto& s = shared();
         std::lock_guard lock(s.mutex);
-        const bool ready = original_execute.load() && !s.failed && s.queue;
+        const bool ready = original_execute.load() && original_reset.load() && !s.failed && s.queue;
         active.store(ready && wanted.load() && allowed.load());
         tracking.store(active.load() && lists_followed.load());
         if (!active.load()) {
@@ -3766,6 +3831,7 @@ void release() noexcept {
         std::lock_guard lock(s.mutex);
         active.store(false);
         tracking.store(false);
+        ++depth_generation;
         // The overlay waits for the GPU before it tears down; ours went on the same queue.
         our_list.store(nullptr);
         s.list.Reset();
@@ -3900,17 +3966,24 @@ static std::optional<UINT> depth_layout(ID3D12Resource* resource) {
 }
 
 void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b, BarrierFn original) noexcept {
-    if (!active.load(std::memory_order_relaxed) || list == our_list.load(std::memory_order_relaxed)) return;
+    if (list == our_list.load(std::memory_order_relaxed)) return;
     try {
+        // Keep the recording complete through menus. Only the per-frame work
+        // below rests. The game records and resets a given list serially.
         const bool direct = list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT;
         auto* const colour = colour_now.load(std::memory_order_relaxed);
         if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
             auto* const before = b.Aliasing.pResourceBefore;
             auto* const after = b.Aliasing.pResourceAfter;
+            if (direct) {
+                const auto depth = list_depth(list);
+                auto* history = depth ? depth.Get()->recording.history(depth_generation.load()) : nullptr;
+                if (history) history->aliased(before, after, depth_layout);
+            }
+            if (!active.load(std::memory_order_relaxed)) return;
             const bool unnamed = !before || !after;
             auto& s = shared();
             std::lock_guard lock(s.mutex);
-            if (direct) s.notes[list].depths.aliased(before, after, depth_layout);
             // An unnamed barrier can reach the colour too. Count it for diagnostics without
             // suppressing every draw in games that issue one each frame.
             if (colour && (before == colour || after == colour)) s.notes[list].unsafe = true;
@@ -3927,11 +4000,12 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
         constexpr auto writes = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         if (direct && !((b.Transition.StateBefore | b.Transition.StateAfter) & writes)) {
             if (const auto plane = depth_layout(resource)) {
-                auto& s = shared();
-                std::lock_guard lock(s.mutex);
-                s.notes[list].depths.transition(resource, *plane, b.Transition.Subresource, b.Transition.StateAfter, split, xray::view_frame());
+                const auto depth = list_depth(list);
+                auto* history = depth ? depth.Get()->recording.history(depth_generation.load()) : nullptr;
+                if (history) history->transition(resource, *plane, b.Transition.Subresource, b.Transition.StateAfter, split, xray::view_frame());
             }
         }
+        if (!active.load(std::memory_order_relaxed)) return;
         // The frame's last list (Notes::composite): the screen made a render target, and the finished
         // scene's float picture moved from being written to being read on the same list.
         if (direct && !split) {
@@ -3974,9 +4048,12 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
                         const auto known_final = std::find(s.finals.begin(), s.finals.end(), resource);
                         const bool final_one = known_final != s.finals.end() &&
                                                s.frame - s.finals_frame[static_cast<std::size_t>(known_final - s.finals.begin())] <= 4;
-                        const auto* entry = n.depths.find(s.main_depth_hold);
-                        const bool depth_done = entry && entry->depth.known ? detail::depth_readable(entry->depth.state) : s.depth_done;
                         if (s.locked && kind == s.locked && final_one && !n.drawn_inside) {
+                            const auto depth = list_depth(list);
+                            const auto* history = depth ? depth.Get()->recording.history(depth_generation.load()) : nullptr;
+                            const auto* entry = history ? history->find(s.main_depth_hold) : nullptr;
+                            const bool depth_done = history && !history->incomplete &&
+                                (entry && entry->depth.known ? detail::depth_readable(entry->depth.state) : s.depth_done);
                             n.inside_why = s.drawn || s.inside_frame == s.frame ? "already drawn this frame"
                                          : !depth_done ? "the depth not done"
                                          : s.unsafe || n.unsafe || s.depth_elsewhere ? "a split or aliasing barrier, or another queue"

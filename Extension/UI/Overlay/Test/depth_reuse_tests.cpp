@@ -3,6 +3,8 @@
 
 #include <cstdio>
 #include <initializer_list>
+#include <memory>
+#include <vector>
 
 // The world's depth not copied from a batch that reused its memory after finishing it (depth_reuse.h). Every path that notes
 // the depth's state calls ReuseNote::moved: the depth already known, and one just found and taken as the world's; the review
@@ -143,6 +145,82 @@ int main() {
             expect(mask.at(frame) == (frame < 25 ? d::StencilSource::world : d::StencilSource::none),
                    "a depth-only world cannot keep an old fallback mask alive");
         }
+    }
+    {
+        // Only Reset starts a known recording. Frame bookkeeping can be thrown
+        // away independently while these closed lists wait or run again.
+        using Recording = d::DepthRecording<unsigned*>;
+        using Note = d::DepthNote<unsigned*>;
+        unsigned a = 1, colour = 0;
+        std::uint64_t generation = 1;
+        const auto record = [&](Recording& list, unsigned state) {
+            list.reset(true, generation);
+            list.history(generation)->transition(&a, a, Note::all_subresources, state, false);
+        };
+        const auto submit = [&](std::initializer_list<Recording*> lists, bool ready, const char* what) {
+            d::DepthBatch batch;
+            for (auto* list : lists) batch.add(list->history(generation), &a);
+            expect(batch.depth_ready() == ready && batch.stencil_ready() == ready, what);
+        };
+        Recording read, write, alias, empty, unknown;
+        record(read, readable);
+        record(write, written);
+        submit({&read, &write}, false, "a trailing write blocks both copies");
+        record(read, readable);
+        submit({&read, &write}, false, "a second execution still includes the original closed write");
+        write.reset(false, generation);
+        submit({&read, &write}, false, "a failed Reset leaves the write intact");
+        write.reset(true, generation);
+        submit({&read, &write}, true, "a successful Reset can replace the write with an empty list");
+        read.reset(true, generation);
+        submit({&read}, false, "a discarded read cannot authorise its empty replacement");
+
+        record(write, written);
+        alias.reset(true, generation);
+        alias.history(generation)->aliased(&a, &colour, [](unsigned* texture) { return *texture; });
+        // Rest with both lists held. A different list is recorded entirely during
+        // the rest. More than 4096 other lists cannot evict either recording.
+        Recording during;
+        record(during, written);
+        std::vector<Recording> others(4097);
+        for (auto& list : others) list.reset(true, generation);
+        record(read, readable);
+        submit({&read, &write}, false, "a held write survives a rest and frame note eviction");
+        submit({&read, &during}, false, "a write recorded during the rest blocks a later read");
+        submit({&read, &alias}, false, "a held named alias still reaches a finish before it");
+        submit({&alias, &read}, true, "a repeated alias before the finish is harmless");
+        submit({&read, &alias}, false, "replaying the alias after the finish still blocks the copy");
+        empty.reset(true, generation);
+        submit({&read, &empty}, true, "a fully observed empty list preserves the finish");
+        submit({&read, &unknown}, false, "a list whose Reset was never observed could contain a write");
+        submit({&unknown, &read}, false, "an unknown list makes either order ambiguous");
+        submit({&read}, true, "missing history only blocks the affected batch");
+        ++generation; // the depth tap stopped forwarding barriers
+        record(read, readable);
+        submit({&read, &empty}, false, "an unobserved interval invalidates even a previously empty list");
+        empty.reset(false, generation);
+        submit({&read, &empty}, false, "a failed Reset cannot repair missing history");
+        empty.reset(true, generation);
+        submit({&read, &empty}, true, "a fully observed recording restores copying");
+    }
+    {
+        using Texture = std::shared_ptr<int>;
+        std::weak_ptr<int> held;
+        {
+            d::DepthRecording<Texture> list;
+            list.reset(true, 1);
+            auto texture = std::make_shared<int>(1);
+            held = texture;
+            list.history(1)->transition(texture, 1, 0, readable, false);
+            texture.reset();
+            expect(!held.expired(), "the recording keeps the texture identity alive");
+            list.reset(true, 1);
+            expect(held.expired(), "replacing the recording releases its textures");
+            texture = std::make_shared<int>(2);
+            held = texture;
+            list.history(1)->transition(texture, 1, 0, readable, false);
+        }
+        expect(held.expired(), "destroying the list releases its barrier history");
     }
     {
         d::DepthSubmissions queue;

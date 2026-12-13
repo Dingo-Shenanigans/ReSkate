@@ -118,15 +118,43 @@ private:
     }
 };
 
+// Owned by the command list. An observed Reset starts a known, empty recording.
+// Executing it, resting the shader and dropping frame notes do not end it.
+// A gap in barrier tracking invalidates even a recording that looked complete.
+template <class Texture>
+struct DepthRecording {
+    void reset(bool succeeded, std::uint64_t generation) {
+        if (!succeeded) return;
+        note.entries.clear();
+        note.unnamed = note.incomplete = false;
+        observed = generation;
+    }
+    DepthNote<Texture>* history(std::uint64_t generation) {
+        return observed && observed == generation ? &note : nullptr;
+    }
+
+private:
+    DepthNote<Texture> note;
+    std::uint64_t observed{};
+};
+
 struct DepthBatch {
     BatchReuse depth, stencil;
     std::uint64_t view_frame{};
-    bool unsafe{};
+    bool unsafe{}, incomplete{};
+
+    // A missing recording can contain a write or reuse on either plane. Skip
+    // this batch's copies without suppressing a later fully observed batch.
+    template <class Texture>
+    void add(const DepthNote<Texture>* note, const Texture& selected) {
+        if (note) add(*note, selected);
+        else if (selected) incomplete = true;
+    }
 
     template <class Texture>
     void add(const DepthNote<Texture>& note, const Texture& selected) {
         if (!selected) return;
-        if (note.incomplete) unsafe = true;
+        if (note.incomplete) incomplete = true;
         if (note.unnamed) {
             if (depth.finished) depth.reused = true;
             if (stencil.finished) stencil.reused = true;
@@ -138,8 +166,8 @@ struct DepthBatch {
             if (entry->split) unsafe = true;
         }
     }
-    bool depth_ready() const { return !unsafe && depth.readable(); }
-    bool stencil_ready() const { return !unsafe && stencil.readable(); }
+    bool depth_ready() const { return !incomplete && !unsafe && depth.readable(); }
+    bool stencil_ready() const { return !incomplete && !unsafe && stencil.readable(); }
 };
 
 // ExecuteCommandLists runs without the renderer lock. If calls overlap, their
