@@ -1,5 +1,7 @@
 #pragma once
 #include <cstdint>
+#include <initializer_list>
+#include <vector>
 
 // Whether the world's depth's memory was reused after it was finished in a batch (world_shader.cpp): the depth is copied
 // after the batch (snapshot_depth), so from such a batch it is not, and the last copy stands. Each list keeps a note; the
@@ -38,27 +40,62 @@ struct BatchReuse {
     }
 };
 
-// The texture can be selected again before a recorded list runs. Hold it until submission.
-// If selection changes within a single list, conservatively skip the copy for that frame.
+// A list can be recorded before its scene is selected. Keep the last stencil state and
+// the order of finishes and aliases for each possible scene. Texture holds the resource
+// alive until submission so an address cannot be reused for another texture.
 template <class Texture>
 struct SceneNote {
-    Texture texture{};
-    ReuseNote reuse;
-    std::uint32_t state{};
-    bool known{}, unsafe{}, mixed{}, unnamed{};
+    struct Plane {
+        Texture texture;
+        ReuseNote reuse{};
+        std::uint32_t state{};
+        bool known{}, split{};
+    };
+    std::vector<Plane> planes;
+    bool unnamed{}, incomplete{};
 
-    void select(const Texture& source) {
-        if (!texture) texture = source;
-        else if (texture != source) mixed = true;
+    // Either endpoint can be the scene at submission. An unnamed endpoint reaches
+    // earlier lists as well as every plane already finished on this list.
+    template <class Resource, class StencilPlane>
+    void aliased(Resource* before, Resource* after, StencilPlane stencil_plane) {
+        if (!before || !after) {
+            unnamed = true;
+            for (auto& plane : planes) plane.reuse.aliased();
+            return;
+        }
+        for (auto* endpoint : {before, after}) {
+            if (!stencil_plane(endpoint)) continue;
+            if (auto* plane = record(endpoint)) plane->reuse.aliased();
+        }
     }
-    void moved(std::uint32_t next) {
-        known = true;
-        state = next;
-        reuse.moved(next);
+
+    void transition(const Texture& texture, std::uint32_t stencil_plane, std::uint32_t subresource,
+                    std::uint32_t next, bool split) {
+        const bool stencil = subresource == all_subresources || subresource == stencil_plane;
+        if (!stencil_plane || (!stencil && !split)) return;
+        auto* plane = record(texture);
+        if (!plane) return;
+        if (split) plane->split = true;
+        if (stencil) {
+            plane->known = true;
+            plane->state = next;
+            plane->reuse.moved(next);
+        }
     }
-    void alias_any() {
-        unnamed = true;
-        reuse.aliased();
+    static constexpr std::uint32_t all_subresources = ~std::uint32_t{0};
+
+private:
+    Plane* record(const Texture& texture) noexcept {
+        for (auto& plane : planes)
+            if (plane.texture == texture) return &plane;
+        try {
+            planes.push_back({texture});
+            return &planes.back();
+        } catch (...) {
+            // Skip a copy with missing history, but still track the world's depth and colour.
+            incomplete = true;
+            return nullptr;
+        }
     }
 };
 
@@ -69,20 +106,18 @@ struct SceneBatch {
 
     template <class Texture>
     void add(const SceneNote<Texture>& note, const Texture& selected) {
-        if (note.mixed) {
-            unsafe = true;
-            return;
-        }
-        if (!selected || note.texture != selected) {
-            // Even a list recorded before selection can reuse an earlier list's finished depth.
-            if (note.unnamed && reuse.finished) reuse.reused = true;
-            return;
-        }
-        reuse.add(note.reuse);
-        if (note.unsafe) unsafe = true;
-        if (note.known) {
-            state = note.state;
-            known = true;
+        if (!selected) return;
+        if (note.incomplete) unsafe = true;
+        if (note.unnamed && reuse.finished) reuse.reused = true;
+        for (const auto& plane : note.planes) {
+            if (plane.texture != selected) continue;
+            reuse.add(plane.reuse);
+            if (plane.split) unsafe = true;
+            if (plane.known) {
+                state = plane.state;
+                known = true;
+            }
+            break;
         }
     }
     bool readable() const {

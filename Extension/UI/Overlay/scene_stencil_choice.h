@@ -4,6 +4,25 @@
 
 namespace dingosdk::world_shader::detail {
 enum class SceneDecision { keep, drop, take };
+inline constexpr unsigned stencil_grace_frames = 24;
+
+// Finishing the depth plane identifies the scene but says nothing about the age of
+// its stencil. Only a submitted stencil copy refreshes the mask the shaders see.
+enum class StencilSource { none, world, scene };
+struct StencilCopy {
+    StencilSource source{};
+    std::uint64_t frame{};
+
+    StencilSource at(std::uint64_t now) const {
+        return now >= frame && now - frame < stencil_grace_frames ? source : StencilSource::none;
+    }
+    bool use_world(std::uint64_t now) const {
+        return at(now) != StencilSource::scene;
+    }
+    bool scene_this_frame(std::uint64_t now) const {
+        return source == StencilSource::scene && frame == now;
+    }
+};
 
 // Hold both textures while comparing identities. A recycled address or another 960x540 depth
 // must not inherit a confirmed scene's short warm-up. The renderer supplies ComPtr handles.
@@ -23,7 +42,8 @@ struct SceneStencilChoice {
             output_width = width;
             output_height = height;
         }
-        // The selected source can finish after the world's depth and still supply a good copy.
+        // Keep watching this texture even if only its depth finished. StencilCopy
+        // independently lets the world supply the mask until its stencil returns.
         if (selected && candidate == selected) {
             rest();
             misses = 0;
@@ -51,7 +71,7 @@ struct SceneStencilChoice {
         // Keep counting a genuine replacement through the intervening full-resolution frames.
         if (selected && copied) {
             misses = 0;
-        } else if ((selected || confirmed) && ++misses >= 24) {
+        } else if ((selected || confirmed) && ++misses >= stencil_grace_frames) {
             misses = 0;
             confirmed = nullptr;
             if (selected) return SceneDecision::drop;

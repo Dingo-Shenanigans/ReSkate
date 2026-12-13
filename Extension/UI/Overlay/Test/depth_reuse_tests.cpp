@@ -29,47 +29,73 @@ bool reused(std::initializer_list<ReuseNote> lists) {
 
 int main() {
     {
-        int a{}, b{};
-        using Note = d::SceneNote<int*>;
-        Note read, write, split, barrier, before, after;
-        read.select(&a);
-        read.moved(readable);
-        write.select(&a);
-        write.moved(written);
-        split.select(&a);
-        split.unsafe = true;
-        barrier.alias_any();
-        before = barrier;
-        before.select(&a);
-        before.moved(readable);
-        after = read;
-        after.alias_any();
-        const auto copy = [](int* selected, std::initializer_list<Note> lists) {
+        // Record before selecting a scene. A and B both have stencils, C is a colour texture.
+        unsigned a = 1, b = 1, c = 0;
+        using Note = d::SceneNote<unsigned*>;
+        const auto plane = [](unsigned* texture) { return *texture; };
+        const auto alias = [&](Note& list, unsigned* before, unsigned* after) { list.aliased(before, after, plane); };
+        const auto move = [&](Note& list, unsigned* texture, std::uint32_t state, unsigned subresource = 1, bool split = false) {
+            list.transition(texture, plane(texture), subresource, state, split);
+        };
+        const auto copy = [](unsigned* selected, std::initializer_list<Note> lists) {
             d::SceneBatch batch;
             for (const auto& note : lists) batch.add(note, selected);
             return batch.readable();
         };
-        expect(!copy(&a, {read, barrier}), "unnamed reuse recorded without a selection blocks a later submission");
-        barrier = {};
-        barrier.select(&b);
-        barrier.alias_any();
-        expect(!copy(&a, {read, barrier}), "unnamed reuse under B still follows A's finish");
-        expect(copy(&a, {barrier, read}), "reuse before the finish is harmless");
-        barrier = {};
-        barrier.select(&a);
-        barrier.alias_any();
-        expect(!copy(&a, {read, barrier}), "reuse under the current selection blocks the copy");
-        expect(copy(&a, {before}) && !copy(&a, {after}), "same-list barrier order matters");
-        expect(!copy(&a, {read, write}), "a queued write to reselected A is still the final state");
+
+        Note read, other;
+        move(read, &a, readable);
+        move(other, &b, readable);
+        const auto check_alias = [&](unsigned* from, unsigned* to) {
+            Note barrier;
+            alias(barrier, from, to);
+            expect(!copy(&a, {read, barrier}), "reuse recorded before selection still blocks a copy after A finishes");
+            expect(copy(&a, {barrier, read}), "reuse before A's finish is harmless");
+            Note before = barrier;
+            move(before, &a, readable);
+            Note after = read;
+            alias(after, from, to);
+            expect(copy(&a, {before}) && !copy(&a, {after}), "same-list alias order matters");
+            Note with_b = other;
+            alias(with_b, from, to);
+            expect(!copy(&a, {read, with_b}), "a list recording B can still alias A");
+        };
+        check_alias(nullptr, nullptr);
+        check_alias(&b, nullptr);
+        check_alias(nullptr, &b);
+        check_alias(&a, &c);
+        check_alias(&c, &a);
+        check_alias(&a, &b);
+        check_alias(&b, &a);
+        Note unrelated;
+        alias(unrelated, &b, &c);
+        expect(copy(&a, {read, unrelated}), "named B to C does not reach A");
+        expect(!copy(&b, {other, unrelated}), "the same barrier reaches B when B is selected");
+        Note both = read;
+        move(both, &b, readable);
+        alias(both, &c, &b);
+        expect(copy(&a, {both}) && !copy(&b, {both}), "one list keeps both textures' histories separate");
+
+        // A was forgotten. Its stencil can be written while its replacement is still being confirmed.
+        Note write, split;
+        move(write, &a, written);
+        move(split, &a, written, Note::all_subresources, true);
+        expect(!copy(&a, {read, write}), "a queued write during the selection gap is the final state");
         expect(copy(&a, {write, read}), "a later finish makes A readable again");
-        expect(!copy(&a, {read, split}), "a queued split on reselected A is unsafe");
+        expect(!copy(&a, {read, split}) && !copy(&a, {split, read}), "a split during the gap makes this batch unsafe");
         expect(!copy(&b, {read}), "an old read from A cannot authorise B");
-        Note other;
-        other.select(&b);
-        other.moved(readable);
         expect(copy(&b, {other, write, split}), "writes and splits on A do not change B");
-        write.select(&b);
-        expect(!copy(&b, {other, write}), "skip an ambiguous list spanning two selections");
+        Note mixed = read;
+        move(mixed, &b, written);
+        expect(copy(&a, {mixed}), "an unrelated write on the same list leaves A readable");
+        move(mixed, &a, written, Note::all_subresources);
+        expect(!copy(&a, {mixed}), "a whole-resource write includes A's stencil");
+        move(mixed, &a, readable, 0);
+        expect(!copy(&a, {mixed}), "finishing depth alone does not make the stencil readable");
+        move(mixed, &a, readable, Note::all_subresources);
+        expect(copy(&a, {mixed}), "a whole-resource finish includes the stencil");
+        mixed.incomplete = true;
+        expect(!copy(&a, {mixed}), "incomplete barrier history cannot authorise a copy");
     }
     {
         using Decision = d::SceneDecision;
@@ -117,6 +143,35 @@ int main() {
         choice.rest();
         for (int i = 0; i < 3; ++i)
             expect(step(nullptr, &a, false, 2560) == Decision::keep, "changed output requires full confirmation");
+    }
+    {
+        using Source = d::StencilSource;
+        d::SceneStencilChoice<int*> choice;
+        int a{};
+        for (unsigned frame = 1; frame <= 120; ++frame) choice.choose(nullptr, &a, frame, false, 1920, 1080);
+        d::StencilCopy mask{Source::scene, 120};
+        for (unsigned frame = 121; frame <= 720; ++frame) {
+            // A's depth finishes first every frame, but its stencil never becomes readable.
+            d::SceneNote<int*> depth_only;
+            depth_only.transition(&a, 1, 0, readable, false);
+            d::SceneBatch batch;
+            batch.add(depth_only, &a);
+            expect(!batch.readable(), "a depth-only finish cannot refresh the mask");
+            expect(choice.choose(&a, &a, frame, mask.scene_this_frame(frame), 1920, 1080) == d::SceneDecision::keep,
+                   "keep watching A for a stencil even while using the world's mask");
+            expect(mask.at(frame) == (frame < 144 ? Source::scene : Source::none), "a mask expires on miss 24");
+            expect(mask.use_world(frame) == (frame >= 144), "the world can supply a replacement after 24 misses");
+        }
+        mask = {Source::world, 720};
+        expect(mask.at(721) == Source::world && mask.use_world(721) && !mask.scene_this_frame(720),
+               "a world copy supplies a mask without refreshing the scene");
+        mask = {Source::scene, 722};
+        expect(mask.scene_this_frame(722) && !mask.use_world(722), "a successful scene copy takes over immediately");
+        expect(mask.at(745) == Source::scene, "keep the scene through 23 misses");
+        mask = {Source::scene, 745};
+        expect(mask.at(746) == Source::scene && !mask.use_world(768) && mask.use_world(769),
+               "a copy just before expiry starts a fresh grace period");
+        expect(d::StencilCopy{}.at(0) == Source::none, "no stale mask after a reset");
     }
     {
         // A depth just found, finished and then its memory reused on the same list: not copied.
