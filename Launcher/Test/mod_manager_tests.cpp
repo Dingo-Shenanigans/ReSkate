@@ -972,11 +972,12 @@ int main() {
                   "taken back, list held open: two uninstalls and the list open: the install is refused, both stay; closed, only its own is taken back");
         }
         {
-            // A start stopped between its two moves: the installed copy set aside ("<name>.replaced"), its update not in yet.
+            // A start stopped between its two moves: the installed copy set aside (.reskate-updating), its update not in yet.
             // The mod's folder is empty, but the mod was never uninstalled: the next start puts it back, then the update goes in.
             const auto at = make_case(L"stopped-start");
             check(update_waits(at, L"taken-v2.zip"), "taken back, stopped start: an update waits");
-            fs::rename(at.installed, at.queue / L"Taken Mod.replaced");
+            fs::create_directories(at.queue / L".reskate-updating");
+            fs::rename(at.installed, at.queue / L".reskate-updating" / L"Taken Mod");
             const auto lines = launcher_mods::apply_pending(at.mods);
             check(read(at.installed / L"layout.toc") == "v2" && !fs::exists(at.installed / L"v1-only.txt") && nothing_waits(at) &&
                       lines.size() == 2 && lines.front().find("Put back Taken Mod") != std::string::npos && lines.back().find("Updated") != std::string::npos,
@@ -987,7 +988,8 @@ int main() {
             // waits, and the start after finishes it.
             const auto at = make_case(L"stopped-start-held");
             check(update_waits(at, L"taken-v2.zip"), "taken back, stopped start held open: an update waits");
-            const auto aside = at.queue / L"Taken Mod.replaced";
+            const auto aside = at.queue / L".reskate-updating" / L"Taken Mod";
+            fs::create_directories(aside.parent_path());
             fs::rename(at.installed, aside);
             const auto held = hold(aside / L"v1-only.txt");
             const auto first = launcher_mods::apply_pending(at.mods);
@@ -1005,11 +1007,11 @@ int main() {
             // the next start deletes it, with the mod installed or not.
             const auto at = make_case(L"stale-aside");
             check(install(at.mods, sources / L"taken-v1.zip") == "Taken Mod", "taken back, left over: the mod is installed");
-            write(at.queue / L"Taken Mod.replaced" / L"left.txt", "left");
+            write(at.queue / L".reskate-updating" / L"Taken Mod" / L"left.txt", "left");
             check(launcher_mods::apply_pending(at.mods).empty() && read(at.installed / L"layout.toc") == "v1" && nothing_waits(at),
                   "taken back, left over: the next start deletes it and leaves the mod as it is");
-            write(at.queue / L"Taken Mod.replaced" / L"manifest.json", R"({"name":"Taken_Mod","version_number":"v0"})");
-            write(at.queue / L"Taken Mod.replaced" / L"layout.toc", "v0");
+            write(at.queue / L".reskate-updating" / L"Taken Mod" / L"manifest.json", R"({"name":"Taken_Mod","version_number":"v0"})");
+            write(at.queue / L".reskate-updating" / L"Taken Mod" / L"layout.toc", "v0");
             fs::rename(at.installed, at.root / L"Uninstalled");
             check(launcher_mods::apply_pending(at.mods).empty() && !fs::exists(at.installed) && nothing_waits(at),
                   "taken back, left over: with the mod uninstalled and nothing waiting for it, it is deleted, not put back");
@@ -1104,6 +1106,247 @@ int main() {
             check(refused.find("changed since the list was read") != std::string::npos && read(at.installed / L"layout.toc") == "3.0.0" &&
                       read(at.mods / L"Taken Mod-2.0.0 (1)" / L"layout.toc") == "copy",
                   "replace, out of date: with another copy installed since, Replace moves nothing");
+        }
+
+        // What a failed install leaves when it cannot put back the copy it set aside ("put back held open" above makes one for
+        // real): the copy in <folder>/.reskate-replaced, and its note, so the next start puts it back.
+        const auto leave_kept = [&](const fs::path& folder, const char* version) {
+            const auto copy = folder / L".reskate-replaced" / L"Taken Mod";
+            write(copy / L"manifest.json", std::string(R"({"name":"Taken_Mod","version_number":")") + version + R"("})");
+            write(copy / L"layout.toc", version);
+            write(fs::path(copy).concat(L".put-back"), "Taken Mod\n");
+            return copy;
+        };
+        const auto size_of = [](const fs::path& file) {
+            std::error_code error;
+            const auto size = fs::file_size(file, error);
+            return error ? static_cast<std::uintmax_t>(-1) : size;
+        };
+        {
+            // An update put aside in game that an install_later could not put back in the queue: installing the mod again
+            // calls it off. Left, the next start put it back in the queue and moved it over the newer install.
+            const auto at = make_case(L"kept-update");
+            check(install(at.mods, sources / L"taken-v1.zip") == "Taken Mod", "kept, an update: v1 is installed");
+            const auto copy = leave_kept(at.queue, "v2");
+            check(install(at.mods, sources / L"taken-v3.zip", true) == "Taken Mod" && !fs::exists(fs::path(copy).concat(L".put-back")) && !fs::exists(copy),
+                  "kept, an update: installing the mod again calls off the update set aside, and deletes it");
+            const auto first = launcher_mods::apply_pending(at.mods);
+            const auto second = launcher_mods::apply_pending(at.mods);
+            check(first.empty() && second.empty() && read(at.installed / L"layout.toc") == "v3" && nothing_waits(at),
+                  "kept, an update: two starts after it leave the install as it is");
+        }
+        {
+            // The same for the installed copy an install could not put back (the mod's folder is empty while it waits):
+            // installed again, then uninstalled before the next start, the mod stays uninstalled.
+            const auto at = make_case(L"kept-mod");
+            const auto copy = leave_kept(at.mods, "v1");
+            check(install(at.mods, sources / L"taken-v3.zip", true) == "Taken Mod" && read(at.installed / L"layout.toc") == "v3" &&
+                      !fs::exists(fs::path(copy).concat(L".put-back")) && !fs::exists(copy),
+                  "kept, the installed copy: installing the mod again calls off the copy set aside, and deletes it");
+            fs::rename(at.installed, at.root / L"Uninstalled");
+            const auto first = launcher_mods::apply_pending(at.mods);
+            const auto second = launcher_mods::apply_pending(at.mods);
+            check(first.empty() && second.empty() && !fs::exists(at.installed),
+                  "kept, the installed copy: uninstalled before the next start, it stays uninstalled");
+        }
+        {
+            // The same for Fix, which puts a mod into its empty folder without an install.
+            const auto at = make_case(L"kept-fix");
+            const auto copy = leave_kept(at.mods, "v1");
+            write(at.mods / L"Holder" / L"Taken Mod" / L"manifest.json", R"({"name":"Taken_Mod","version_number":"3.0.0"})");
+            write(at.mods / L"Holder" / L"Taken Mod" / L"layout.toc", "fixed");
+            std::string fixed;
+            try { fixed = launcher_mods::fix_skipped(at.mods, "Holder"); } catch (...) {}
+            check(fixed == "Taken Mod" && read(at.installed / L"layout.toc") == "fixed" && !fs::exists(fs::path(copy).concat(L".put-back")) && !fs::exists(copy),
+                  "kept, Fix: moving the mod in calls off the copy set aside, and deletes it");
+            fs::rename(at.installed, at.root / L"Uninstalled");
+            const auto first = launcher_mods::apply_pending(at.mods);
+            const auto second = launcher_mods::apply_pending(at.mods);
+            check(first.empty() && second.empty() && !fs::exists(at.installed), "kept, Fix: uninstalled before the next start, the mod stays uninstalled");
+        }
+        {
+            // Replace calls it off the same way, before the installed copy goes to the Recycle Bin, so a note that cannot come
+            // off stops it with nothing moved. (Only that refusal is run, as for Replace above, with a file of the installed
+            // copy held open too, so a build without it cannot send that copy to the Recycle Bin either.)
+            const auto at = make_case(L"kept-replace");
+            check(install(at.mods, sources / L"taken-v1.zip") == "Taken Mod", "kept, Replace: v1 is installed");
+            const auto copy = leave_kept(at.mods, "v0");
+            write(at.mods / L"Taken Mod-3.0.0 (1)" / L"manifest.json", R"({"name":"Taken_Mod","version_number":"3.0.0"})");
+            write(at.mods / L"Taken Mod-3.0.0 (1)" / L"layout.toc", "copy");
+            const auto held = hold(fs::path(copy).concat(L".put-back"));
+            const auto installed_held = hold(at.installed / L"layout.toc");
+            bool typed = false;
+            try { launcher_mods::replace_with_skipped(at.mods, offered_row(at.mods, "Taken Mod-3.0.0 (1)")); } catch (const launcher_mods::WaitingChangeInUse&) { typed = true; } catch (...) {}
+            CloseHandle(installed_held);
+            CloseHandle(held);
+            check(typed && read(at.installed / L"layout.toc") == "v1" && read(at.mods / L"Taken Mod-3.0.0 (1)" / L"layout.toc") == "copy" &&
+                      fs::exists(fs::path(copy).concat(L".put-back")) && read(copy / L"layout.toc") == "v0",
+                  "kept, Replace: with the note open, Replace is refused before the installed copy goes anywhere");
+        }
+        {
+            // An install that cannot call them off (a note is open) is refused before anything changes, and one that fails
+            // after calling them off puts the notes back: both copies still go back at the next start.
+            const auto at = make_case(L"kept-refused");
+            const auto mod_copy = leave_kept(at.mods, "v1"), update_copy = leave_kept(at.queue, "v2");
+            const auto mod_note = fs::path(mod_copy).concat(L".put-back"), update_note = fs::path(update_copy).concat(L".put-back");
+            const auto both_wait = [&] {
+                return fs::exists(mod_note) && fs::exists(update_note) && read(mod_copy / L"layout.toc") == "v1" && read(update_copy / L"layout.toc") == "v2" &&
+                       !fs::exists(at.installed);
+            };
+            for (const auto& note : {mod_note, update_note}) {
+                const auto held = hold(note);
+                bool typed = false;
+                std::string refused;
+                try { install(at.mods, sources / L"taken-v3.zip", true); } catch (const launcher_mods::WaitingChangeInUse& failure) {
+                    typed = true;
+                    refused = failure.what();
+                } catch (...) {}
+                CloseHandle(held);
+                check(held != INVALID_HANDLE_VALUE && typed && refused.find("could not put back") != std::string::npos && both_wait() &&
+                          !fs::exists(at.mods / L".reskate-install"),
+                      "kept, refused: with a note open, the install is refused and both copies still go back");
+            }
+            HANDLE stuck = INVALID_HANDLE_VALUE;
+            const auto staged = at.mods / L".reskate-install" / L"Taken Mod" / L"layout.toc";
+            const auto failure = error_of([&] {
+                launcher_mods::install(at.mods, sources / L"taken-v3.zip", true, [&](float fraction) {
+                    if (fraction >= 1.f && stuck == INVALID_HANDLE_VALUE) stuck = hold(staged);
+                }, cancel);
+            });
+            if (stuck != INVALID_HANDLE_VALUE) CloseHandle(stuck);
+            check(failure.find("Could not move the mod into the Mods folder") != std::string::npos && both_wait(),
+                  "kept, refused: an install that fails after calling them off puts both notes back");
+            check(install(at.mods, sources / L"taken-v3.zip", true) == "Taken Mod" && read(at.installed / L"layout.toc") == "v3" &&
+                      !fs::exists(mod_copy) && !fs::exists(update_copy) && !fs::exists(mod_note) && !fs::exists(update_note),
+                  "kept, refused: once nothing is open, the install goes in and calls both off");
+        }
+        {
+            // The installed copy an install could not put back, still in use at the next start: what waits for the mod waits
+            // with it. Its update went in over nothing and was dropped as if the mod were uninstalled, and the start after put
+            // the old copy back.
+            const auto at = make_case(L"kept-busy-update");
+            check(update_waits(at, L"taken-v2.zip"), "kept busy, an update: an update waits");
+            const auto copy = at.mods / L".reskate-replaced" / L"Taken Mod";
+            fs::create_directories(copy.parent_path());
+            fs::rename(at.installed, copy);
+            write(fs::path(copy).concat(L".put-back"), "Taken Mod\n");
+            const auto held = hold(copy / L"layout.toc");
+            const auto first = launcher_mods::apply_pending(at.mods);
+            CloseHandle(held);
+            check(!fs::exists(at.installed) && read(copy / L"layout.toc") == "v1" && launcher_mods::pending(at.mods).updates == std::vector<std::string>{"Taken Mod"} &&
+                      read(at.queue / L"Taken Mod" / L"layout.toc") == "v2" && fs::exists(at.queue / L"Taken Mod" / L"v2-only.txt") &&
+                      first.size() == 1 && first.front().find("waits until then") != std::string::npos,
+                  "kept busy, an update: the update waits whole while the copy set aside cannot go back, and the line says so");
+            const auto second = launcher_mods::apply_pending(at.mods);
+            const auto third = launcher_mods::apply_pending(at.mods);
+            check(read(at.installed / L"layout.toc") == "v2" && !fs::exists(at.installed / L"v1-only.txt") && second.size() == 2 && third.empty() &&
+                      nothing_waits(at) && !fs::exists(at.mods / L".reskate-replaced"),
+                  "kept busy, an update: once it is let go, the next start puts the mod back and the update goes in, and the start after does nothing");
+        }
+        {
+            const auto at = make_case(L"kept-busy-uninstall");
+            check(install(at.mods, sources / L"taken-v1.zip") == "Taken Mod", "kept busy, an uninstall: v1 is installed");
+            launcher_mods::remove_later(at.mods, "Taken Mod");
+            const auto copy = at.mods / L".reskate-replaced" / L"Taken Mod";
+            fs::create_directories(copy.parent_path());
+            fs::rename(at.installed, copy);
+            write(fs::path(copy).concat(L".put-back"), "Taken Mod\n");
+            const auto held = hold(copy / L"layout.toc");
+            const auto first = launcher_mods::apply_pending(at.mods);
+            CloseHandle(held);
+            check(!fs::exists(at.installed) && read(copy / L"layout.toc") == "v1" && launcher_mods::pending(at.mods).removals == std::vector<std::string>{"Taken Mod"} &&
+                      first.size() == 2 && first.back().find("goes back first") != std::string::npos,
+                  "kept busy, an uninstall: the uninstall waits while the copy set aside cannot go back, and the line says so");
+            // (The start after puts the mod back and uninstalls it, to the Recycle Bin, which a test does not fill.)
+        }
+        {
+            // What a start sets aside while an update goes in, left over from one that went in: an update put aside in game
+            // deletes it first, and while it cannot (a file of it is open) the update is refused. Left, a start after the mod
+            // was uninstalled took it for the mod set aside at a start that did not finish, and put it back.
+            const auto at = make_case(L"stale-updating-held");
+            check(install(at.mods, sources / L"taken-v1.zip") == "Taken Mod", "left over, held open: v1 is installed");
+            const auto stale = at.queue / L".reskate-updating" / L"Taken Mod";
+            write(stale / L"manifest.json", R"({"name":"Taken_Mod","version_number":"v0"})");
+            write(stale / L"layout.toc", "v0");
+            const auto held = hold(stale / L"layout.toc");
+            bool typed = false;
+            try { launcher_mods::install_later(at.mods, sources / L"taken-v2.zip", {}, cancel); } catch (const launcher_mods::WaitingChangeInUse&) { typed = true; } catch (...) {}
+            CloseHandle(held);
+            check(typed && launcher_mods::pending(at.mods).updates.empty() && read(stale / L"layout.toc") == "v0",
+                  "left over, held open: the update is refused while the copy left over cannot be deleted, and nothing waits");
+            check(launcher_mods::install_later(at.mods, sources / L"taken-v2.zip", {}, cancel) == "Taken Mod" && !fs::exists(stale),
+                  "left over, held open: once it is let go, the update deletes it and waits");
+            fs::rename(at.installed, at.root / L"Uninstalled");
+            launcher_mods::apply_pending(at.mods);
+            check(launcher_mods::apply_pending(at.mods).empty() && !fs::exists(at.installed) && nothing_waits(at),
+                  "left over, held open: the mod uninstalled after that stays uninstalled");
+        }
+        {
+            // A folder in the queue named as an older build's start set a mod aside ("<name>.replaced") is a mod's update like
+            // any other now. Held open while an update of the mod is put aside, then the mod uninstalled: the start took it for
+            // the mod set aside and put it back.
+            const auto at = make_case(L"named-like-aside-held");
+            check(install(at.mods, sources / L"taken-v1.zip") == "Taken Mod", "named like a copy set aside, held open: v1 is installed");
+            write(at.queue / L"Taken Mod.replaced" / L"manifest.json", R"({"name":"Taken_Mod","version_number":"v0"})");
+            write(at.queue / L"Taken Mod.replaced" / L"layout.toc", "v0");
+            const auto held = hold(at.queue / L"Taken Mod.replaced" / L"layout.toc");
+            std::string later;
+            try { later = launcher_mods::install_later(at.mods, sources / L"taken-v2.zip", {}, cancel); } catch (...) {}
+            CloseHandle(held);
+            fs::rename(at.installed, at.root / L"Uninstalled");
+            launcher_mods::apply_pending(at.mods);
+            launcher_mods::apply_pending(at.mods);
+            check(later == "Taken Mod" && !fs::exists(at.installed) && nothing_waits(at),
+                  "named like a copy set aside, held open: the mod uninstalled after its update was put aside stays uninstalled");
+        }
+        {
+            // Two mods, Taken Mod and Taken Mod.replaced (both good names), each with an update waiting, and Taken Mod
+            // uninstalled: the start took the other mod's update for Taken Mod set aside, put it in as Taken Mod, and that
+            // mod lost its update.
+            const auto at = make_case(L"named-like-aside");
+            write(at.root / L"source" / L"Taken Mod.replaced" / L"layout.toc", "other v1");
+            make_zip(sources / L"named-like-aside-v2.zip", {{"Taken Mod.replaced/layout.toc", "other v2"}});
+            check(install(at.mods, sources / L"taken-v1.zip") == "Taken Mod" && install(at.mods, at.root / L"source" / L"Taken Mod.replaced") == "Taken Mod.replaced",
+                  "named like a copy set aside: both mods are installed");
+            check(launcher_mods::install_later(at.mods, sources / L"taken-v2.zip", {}, cancel) == "Taken Mod" &&
+                      launcher_mods::install_later(at.mods, sources / L"named-like-aside-v2.zip", {}, cancel) == "Taken Mod.replaced",
+                  "named like a copy set aside: an update of each waits");
+            fs::rename(at.installed, at.root / L"Uninstalled");
+            launcher_mods::apply_pending(at.mods);
+            launcher_mods::apply_pending(at.mods);
+            check(!fs::exists(at.installed) && read(at.mods / L"Taken Mod.replaced" / L"layout.toc") == "other v2" && nothing_waits(at),
+                  "named like a copy set aside: Taken Mod stays uninstalled, and the other mod's update goes in");
+        }
+        {
+            // The list of mods to uninstall is read whole or not at all. Read up to its 1 MiB limit, a name crossing it was cut
+            // short into another mod's name ("Taken" for "Taken Mod"), and that mod went.
+            const auto at = make_case(L"list-limit");
+            write(at.root / L"source" / L"Taken" / L"layout.toc", "short");
+            check(install(at.mods, sources / L"taken-v1.zip") == "Taken Mod" && install(at.mods, at.root / L"source" / L"Taken") == "Taken",
+                  "list limit: Taken Mod and Taken are installed");
+            const auto removals = at.queue / L"remove.txt";
+            const std::string last = "Taken Mod\n";
+            constexpr std::size_t limit = std::size_t{1} << 20;
+            write(removals, std::string(limit - last.size(), '\n') + last);
+            check(size_of(removals) == limit && launcher_mods::pending(at.mods).removals == std::vector<std::string>{"Taken Mod"},
+                  "list limit: a list whose last name ends at the limit is read whole");
+            write(removals, std::string(limit - 5, '\n') + last);   // ("Taken" ends at the limit, and the rest of the name crosses it)
+            const auto size = size_of(removals);
+            bool typed = false;
+            std::string refused;
+            try { install(at.mods, at.root / L"source" / L"Taken", true); } catch (const launcher_mods::WaitingChangeInUse& failure) {
+                typed = true;
+                refused = failure.what();
+            } catch (...) {}
+            check(typed && refused.find("over 1 MiB") != std::string::npos && size_of(removals) == size && read(at.mods / L"Taken" / L"layout.toc") == "short",
+                  "list limit: with a name crossing it, an install is refused and the list is left as it is");
+            // (Only once refused: a start that still read it cut short would send Taken to the Recycle Bin, which a test does not fill.)
+            if (typed) {
+                const auto lines = launcher_mods::apply_pending(at.mods);
+                check(size_of(removals) == size && fs::exists(at.mods / L"Taken") && fs::exists(at.installed) && lines.size() == 1 &&
+                          lines.front().find("over 1 MiB") != std::string::npos,
+                      "list limit: and the start uninstalls nothing and leaves the list as it is");
+            }
         }
     }
 
@@ -1233,6 +1476,29 @@ int main() {
         check(later.empty() && seen && !uninstall_then && launcher_mods::pending(lock_mods).updates == std::vector<std::string>{"Lock Mod"} &&
                   launcher_mods::pending(lock_mods).removals.empty(),
               "queue lock: the moment an update's copy is in the queue, the uninstall it takes back is gone too");
+
+        // An update put aside in game that waits for the lock past its 30 s limit fails then, once: its cleanup only tries
+        // the lock. Waiting for it again, the cleanup made the player wait a minute for the same message.
+        {
+            std::atomic<int> stage{0};
+            std::thread other([&] {
+                const auto mutex = CreateMutexW(nullptr, FALSE, name.c_str());
+                WaitForSingleObject(mutex, INFINITE);
+                stage = 1;
+                while (stage.load() != 2) Sleep(10);
+                ReleaseMutex(mutex);
+                CloseHandle(mutex);
+            });
+            while (stage.load() != 1) Sleep(10);
+            const auto start = GetTickCount64();
+            const auto later_busy = error_of([&] { launcher_mods::install_later(lock_mods, sources / L"lock-v2.zip", {}, cancel); });
+            const auto later_took = GetTickCount64() - start;
+            stage = 2;
+            other.join();
+            check(later_busy.find("Try again in a moment") != std::string::npos && later_took < 45'000 &&
+                      read(lock_mods / launcher_mods::pending_folder / L"Lock Mod" / L"layout.toc") == "v1",
+                  "queue lock: an update put aside in game that waits past the limit says so once, at the limit, and the update waiting stays");
+        }
     }
 
     // Folder names are cut to 64 characters (thunderstore::folder_for), so two packages whose names start
