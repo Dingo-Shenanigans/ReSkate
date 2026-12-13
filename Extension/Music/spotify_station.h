@@ -79,6 +79,11 @@ void refresh_now_playing() noexcept;
 // Whether the game's music player is on one of them now, and which (-1: none). Any thread.
 bool active() noexcept;
 int current() noexcept;
+// Whether the game's Spotify device was given up on while one was on, and the first try at
+// starting the player's music again in Spotify's app is yet to be made (tick): what that try
+// starts is what is to play, and the game does not ask the app to play ahead of it as its own
+// music plays again (music_inject.cpp). Any thread.
+bool taking_over() noexcept;
 // Whether a menu of the game's is up (the music screen is one), as last seen while a station
 // is on (client_tick.cpp).
 void set_music_screen(bool open) noexcept;

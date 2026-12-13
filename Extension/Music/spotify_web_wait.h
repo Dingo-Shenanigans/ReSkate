@@ -181,7 +181,7 @@ inline Play play_of(std::string_view command) {
 // something else of their music since (`selection` is no longer the one it is good for: `no`).
 // While the game has their music paused (`game_paused`: music_inject.cpp pauses Spotify when the
 // game stops asking for the song's sound) it is not made, but is still the one meant: `later`,
-// kept for when the game plays again (PausedStart). A pick of the player's own is always
+// kept for when the game plays again (PlayHold's keep). A pick of the player's own is always
 // wanted: a newer one takes its place in line (line_up), and leaving lets go of it.
 enum class Wanted { yes, later, no };
 inline Wanted wanted(const Play& play, std::uint64_t selection, bool game_paused) {
@@ -212,89 +212,81 @@ template <class Token, class StillWanted, class Send> Sent send_start(Token&& to
     send(bearer);
     return Sent::sent;
 }
-// A start of the game's own whose turn came while the game had the music paused: kept, and
-// given back to be started once the game plays again. It was dropped, and with the station's
-// first try used up on it nothing named the playlist again: after the pause the app was only
-// asked to play what it had (the third review of 2026-12-12). Kept for two minutes at the most;
-// a pause, a pick or a sign-out of the player's meanwhile lets go of it when it is given back
-// (it is asked again whether it is wanted), and so does `clear`.
-class PausedStart {
-public:
-    static constexpr std::uint64_t most_kept_ms = 120'000, look_every_ms = 250;
-
-    // Kept from `now`; one given back and kept again (the game paused once more before it
-    // was sent) is kept from when it first was.
-    void keep(std::string play, std::uint64_t now) {
-        at_ = !given_.empty() && play == given_ ? given_at_ : now;
-        given_.clear();
-        kept_ = std::move(play);
-    }
-    // Given back (and no longer kept) once the game plays again; empty while it is paused, and
-    // let go of when kept too long.
-    std::string due(bool game_paused, std::uint64_t now) {
-        if (kept_.empty()) return {};
-        if (now - at_ > most_kept_ms) {
-            kept_.clear();
-            return {};
-        }
-        if (game_paused) return {};
-        given_ = kept_;
-        given_at_ = at_;
-        return std::exchange(kept_, {});
-    }
-    // When to look again: in a moment, there being nothing that says when the game plays again.
-    std::optional<std::uint64_t> wake_at(std::uint64_t now) const { return kept_.empty() ? std::nullopt : std::optional(now + look_every_ms); }
-    bool keeping() const { return !kept_.empty(); }
-    void clear() {
-        kept_.clear();
-        given_.clear();
-    }
-
-private:
-    std::string kept_, given_;
-    std::uint64_t at_{}, given_at_{};
-};
-
+// A start held: a playlist the player picked while Spotify's wait lasts (the top of this file),
+// and one of the game's own (wanted) through that wait and through a pause of the game's music.
+// One at a time, with the one time it has waited since: a newer pick takes its place whatever
+// it waits on, it is given back only once nothing it waits on is left, and going from one wait
+// to the other does not begin its two minutes again. (There were two of these, one for each
+// wait. A pick that had to wait for Spotify was thrown away along with an older start of the
+// game's kept through its pause; a start kept through the pause was made inside Spotify's wait
+// once the game played again; and one passed from one to the other was held for two minutes by
+// each. The fourth review of 2026-12-12.)
 class PlayHold {
 public:
     static constexpr std::uint64_t most_held_ms = 120'000;
+    // How often one of the game's own is looked at while it is held: nothing says when the game
+    // plays again, or that the player has asked something else of their music.
+    static constexpr std::uint64_t look_every_ms = 250;
 
     // A play picked at `now`: given back to be started now, or held (and empty given back) while
-    // the wait lasts. Either way, one held before is let go: this pick is the newer. (One whose
-    // wait is longer than a pick is held for is not held either: `holding()` says which.)
+    // the wait lasts. Either way, one held before is let go, whatever it waited on: this pick is
+    // the newer. (One whose wait is longer than a pick is held for is not held either:
+    // `holding()` says which.)
     std::string picked(std::string play, std::uint64_t now, std::uint64_t quiet_until) {
         given_.clear();
         return hold(std::move(play), now, quiet_until, now);
     }
     // The play last given back by `due`, asked for again because Spotify answered it with another
-    // wait: held from when the player picked it, not from now, so the two minutes still count from
-    // the pick. (Any other play is held as one picked now.)
+    // wait: held from when it first waited, not from now, so the two minutes still count from
+    // then. (Any other play is held as one picked now.)
     std::string again(std::string play, std::uint64_t now, std::uint64_t quiet_until) {
-        const auto at = !given_.empty() && play == given_ ? given_at_ : now;
+        const auto since = since_of(play, now);
         given_.clear();
-        return hold(std::move(play), now, quiet_until, at);
+        return hold(std::move(play), now, quiet_until, since);
     }
-    // The play held, given back once the wait is over (and no longer held); otherwise empty. One
-    // held too long is let go.
-    std::string due(std::uint64_t now, std::uint64_t quiet_until) {
+    // One of the game's own whose turn came while the game had the music paused (wanted's
+    // `later`): held for when it plays again, whatever Spotify's wait is, and from when it first
+    // waited, as `again` counts it. (It was dropped, and with the station's first try used up
+    // on it nothing named the playlist again: after the pause the app was only asked to play
+    // what it had. The third review of 2026-12-12.)
+    void keep(std::string play, std::uint64_t now) {
+        const auto since = since_of(play, now);
+        given_.clear();
+        set(std::move(play), since);
+    }
+    // Whether the play held is still wanted (wanted, above), for `due`: one of the game's own
+    // is not once the player's selection has moved on, and is for later while the game has
+    // their music paused. A pick of the player's own always is; so is nothing held.
+    Wanted held_wanted(std::uint64_t selection, bool game_paused) const {
+        return held_.empty() ? Wanted::yes : wanted(play_of(held_), selection, game_paused);
+    }
+    // The play held, given back (and no longer held) once nothing it waits on is left: Spotify's
+    // wait is over, and it is wanted now (`is`: held_wanted). Otherwise empty. One no longer
+    // wanted is let go, and so is one held too long, whatever it waits on.
+    std::string due(std::uint64_t now, std::uint64_t quiet_until, Wanted is = Wanted::yes) {
         if (held_.empty()) return {};
-        if (now - picked_at_ > most_held_ms) {
+        if (is == Wanted::no || now - since_ > most_held_ms) {
             held_.clear();
             return {};
         }
-        if (now < quiet_until) return {};
+        if (now < quiet_until || is == Wanted::later) return {};
         given_ = held_;
-        given_at_ = picked_at_;
+        given_since_ = since_;
         return std::exchange(held_, {});
     }
     // When to look again for a held play: the end of the wait, or when it has been held too long,
-    // whichever is first. None when nothing is held.
-    std::optional<std::uint64_t> wake_at(std::uint64_t quiet_until) const {
+    // whichever is first; and for one of the game's own in a moment, if that is sooner. None
+    // when nothing is held.
+    std::optional<std::uint64_t> wake_at(std::uint64_t now, std::uint64_t quiet_until) const {
         if (held_.empty()) return std::nullopt;
-        const auto expires = picked_at_ + most_held_ms + 1;
-        return quiet_until < expires ? quiet_until : expires;
+        auto at = quiet_until;
+        if (games_ && (now >= quiet_until || now + look_every_ms < quiet_until)) at = now + look_every_ms;
+        const auto expires = since_ + most_held_ms + 1;
+        return at < expires ? at : expires;
     }
     bool holding() const { return !held_.empty(); }
+    // Whether what is held is one of the game's own.
+    bool games() const { return !held_.empty() && games_; }
     // Let go of what is held (the player played something else, or signed out).
     void clear() {
         held_.clear();
@@ -302,20 +294,25 @@ public:
     }
 
 private:
-    // Held while the wait lasts, if it ends within two minutes of the pick (at `at`).
-    std::string hold(std::string play, std::uint64_t now, std::uint64_t quiet_until, std::uint64_t at) {
+    // Since when a play has waited: since it first did, for the one `due` last gave back.
+    std::uint64_t since_of(const std::string& play, std::uint64_t now) const { return !given_.empty() && play == given_ ? given_since_ : now; }
+    void set(std::string play, std::uint64_t since) {
+        games_ = play_of(play).wanted_for.has_value();
+        held_ = std::move(play);
+        since_ = since;
+    }
+    // Held while the wait lasts, if it ends within two minutes of when the play first waited.
+    std::string hold(std::string play, std::uint64_t now, std::uint64_t quiet_until, std::uint64_t since) {
         held_.clear();
         if (now < quiet_until) {
-            if (quiet_until - at <= most_held_ms) {
-                held_ = std::move(play);
-                picked_at_ = at;
-            }
+            if (quiet_until - since <= most_held_ms) set(std::move(play), since);
             return {};
         }
         return play;
     }
     std::string held_, given_;
-    std::uint64_t picked_at_{}, given_at_{};
+    std::uint64_t since_{}, given_since_{};
+    bool games_{};
 };
 
 // A command put in line for Spotify's thread ("play <id>", "unpick", "queue", ...). Of a pick and

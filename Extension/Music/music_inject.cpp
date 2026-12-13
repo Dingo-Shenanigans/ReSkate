@@ -4,7 +4,9 @@
 #include "external_audio.h"
 #include "youtube_music.h"
 #include "external_player.h"
+#include "external_player_policy.h"
 #include "spotify_station.h"
+#include "spotify_web.h"
 #include "music_listen_runtime.h"
 #include "Engine/Core/Hooks/hooks.h"
 #include "Engine/Core/Log/logging.h"
@@ -477,16 +479,24 @@ void tick() noexcept {
     // is paused, and kept down for the moment that takes; it plays again when the game does.
     if (started || device || tube) {
         static bool flowing{}, paused{};
+        static std::uint64_t paused_for{};
         const auto since = now - last_replaced.load(std::memory_order_relaxed);
         const bool flows = on && since < 700;
         if (flows != flowing) {
             flowing = flows;
             // (The game's own doing, not something the player asked of Spotify: external_player.h.)
             if (!flows && on) {
+                // (The music as the player has it now is what is paused, and what is played
+                // again below.)
+                paused_for = external_player::selection();
                 external_player::send(external_player::Command::pause, false);
                 paused = true;
             } else if (flows && paused) {
-                external_player::send(external_player::Command::play, false);
+                // (Not when the player has asked something else of their music meanwhile, a
+                // pause too, nor ahead of a playlist the game is about to start for them: it
+                // was asked to play whatever they had done. external_player_policy.h's resumes.)
+                if (external_player::policy::resumes(external_player::selection(), paused_for, spotify_station::taking_over() || spotify_web::start_kept()))
+                    external_player::send(external_player::Command::play, false);
                 paused = false;
             }
             if (!on) paused = false;

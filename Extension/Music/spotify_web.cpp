@@ -404,20 +404,19 @@ std::string await_callback(const std::string& expected_state) {
 constexpr std::uint64_t paced_ms = 200, longest_wait_s = 10;
 // (The worker's alone.)
 std::uint64_t last_asked{};
-// A playlist picked while Spotify's wait lasts, held until it is over (spotify_web_wait.h).
-// (The worker's alone.)
+// A playlist held to be started later (spotify_web_wait.h): one picked while Spotify's wait
+// lasts, until it is over, and one of the game's own through that and through a pause of the
+// game's music. (The worker's alone.)
 PlayHold hold;
 // Until when a playlist picked is held: Spotify's wait, or the sign-in's (token), which is
 // waited out the same way. A pick made while the sign-in was not being renewed was let go with
 // nothing said, there being no token to start it with.
 std::uint64_t wait_until() { return std::max(quiet_until, renew_after); }
 
-// A start of the game's own that met the game's music paused, kept for when it plays again
-// (spotify_web_wait.h). (The worker's alone.)
-PausedStart paused_start;
-// Whether one is kept, or is being started now that the game plays again: the station asks
-// nothing of the app meanwhile (start_kept).
+// Whether a start of the game's own is held, or is being started now that it is due: nothing
+// else is asked of the app meanwhile (start_kept). Said by the worker as it changes.
 std::atomic<bool> start_kept_value{};
+void note_kept() { start_kept_value.store(hold.games(), std::memory_order_relaxed); }
 
 // Starts a playlist. `play`: the start as it waited in line, asked once more whether it is
 // still wanted just before Spotify is told to play.
@@ -434,9 +433,13 @@ Wanted wanted_now(const Play& play) {
     if (is == Wanted::no) say(logging::Level::info, "the playlist the game was to start again in Spotify's app is let go: the player has asked something else of their music since.");
     return is;
 }
-void keep_for_resume(const std::string& command) {
-    paused_start.keep(command, GetTickCount64());
-    start_kept_value.store(true, std::memory_order_relaxed);
+// The play held, when it is due (PlayHold): Spotify's wait is over, and one of the game's own
+// is wanted now, the game's music playing. One of those that the player has asked something
+// else since is let go here, while it waits, as is one held too long.
+std::string due_now() {
+    const auto is = hold.held_wanted(external_player::selection(), external_player::game_paused());
+    if (is == Wanted::no) say(logging::Level::info, "the playlist the game was to start again in Spotify's app is let go: the player has asked something else of their music since.");
+    return hold.due(GetTickCount64(), wait_until(), is);
 }
 // Into the log: a playlist picked during Spotify's wait, held for its end or (a wait too long)
 // not.
@@ -459,27 +462,30 @@ void run_play(const std::string& command) {
     // for it, and again in start_playlist just before Spotify is told to play.)
     const auto play = play_of(command);
     switch (wanted_now(play)) {
-    case Wanted::no:
-        hold.clear();
-        return;
-    case Wanted::later: return keep_for_resume(command);
-    case Wanted::yes: break;
-    }
-    switch (start_playlist(play)) {
-    case Start::wait:
-        // (Asked again once the wait is over, unless the player picks another first.)
-        hold.again(command, GetTickCount64(), wait_until());
-        say_held();
+    // (This one alone is let go. What was held went with it, which by then could be a newer
+    // pick waiting for Spotify: the fourth review of 2026-12-12.)
+    case Wanted::no: break;
+    case Wanted::later: hold.keep(command, GetTickCount64()); break;
+    case Wanted::yes:
+        switch (start_playlist(play)) {
+        case Start::wait:
+            // (Asked again once the wait is over, unless the player picks another first.)
+            hold.again(command, GetTickCount64(), wait_until());
+            say_held();
+            break;
+        case Start::later: hold.keep(command, GetTickCount64()); break;
+        case Start::done: break;
+        }
         break;
-    case Start::later: keep_for_resume(command); break;
-    case Start::done: break;
     }
+    note_kept();
 }
 // A playlist the player picked: started now, or held while Spotify's wait lasts.
 void play_picked(std::string command) {
     command = hold.picked(std::move(command), GetTickCount64(), wait_until());
     if (!command.empty()) return run_play(command);
     say_held();
+    note_kept();
 }
 // A playlist the player picked while the playlists are fetched is started now, not after them;
 // so is one held through a wait that is now over. (One picked while a wait lasts is left in line
@@ -503,7 +509,8 @@ void start_waiting_play() {
     }
     if (!command.empty()) play_picked(std::move(command));
     else if (newer) hold.clear();
-    else if (auto due = hold.due(GetTickCount64(), wait_until()); !due.empty()) run_play(due);
+    else if (auto due = due_now(); !due.empty()) run_play(due);
+    note_kept();
 }
 // Asked at the pace above. A wait Spotify asked for (a 429's Retry-After) is waited out when it
 // is short, and the same is asked again, twice at the most; while a longer one lasts, Spotify is
@@ -975,14 +982,10 @@ void run() noexcept {
         if (!token().empty()) fetch_playlists();
     } catch (...) {}
     for (;;) {
-        // (A playlist held through Spotify's wait, which is now over, comes first.)
-        std::string command = hold.due(GetTickCount64(), wait_until());
-        // (Then one of the game's own kept through a pause of the game's music, which plays
-        // again. Kept too long, it is let go of.)
-        if (command.empty()) {
-            command = paused_start.due(external_player::game_paused(), GetTickCount64());
-            if (command.empty() && !paused_start.keeping()) start_kept_value.store(false, std::memory_order_relaxed);
-        }
+        // (A playlist held comes first, once nothing it waited on is left: Spotify's wait is
+        // over, and for one of the game's own the game's music plays. due_now.)
+        std::string command = due_now();
+        if (command.empty()) note_kept(); // (one let go of while it waited is no longer held)
         bool held{};
         {
             std::unique_lock lock(mutex);
@@ -994,11 +997,10 @@ void run() noexcept {
                 is_busy = false;
                 const auto ready = [] { return !commands.empty(); };
                 // (Woken for a play that is held, when its wait is over: Spotify's, or the
-                // sign-in's, which had no time to wake for.)
-                // (And to look whether the game plays again, for one kept through its pause.)
-                auto until = hold.wake_at(wait_until());
-                if (const auto look = paused_start.wake_at(GetTickCount64()); look && (!until || *look < *until)) until = look;
-                if (until) {
+                // sign-in's, which had no time to wake for. And in a moment for one of the
+                // game's own, to look whether the game plays again, and whether the player has
+                // asked something else meanwhile.)
+                if (const auto until = hold.wake_at(GetTickCount64(), wait_until())) {
                     const auto tick = GetTickCount64();
                     if (!wake.wait_for(lock, std::chrono::milliseconds(*until > tick ? *until - tick : 0), ready)) continue; // (the wait is over)
                 } else {
@@ -1012,10 +1014,7 @@ void run() noexcept {
         try {
             if (command == "login") sign_in();
             else if (command == "queue") fetch_queue();
-            else if (command == "unpick") {
-                hold.clear();
-                paused_start.clear();
-            }
+            else if (command == "unpick") hold.clear();
             else if (command == "refresh") fetch_playlists();
             else if (command.starts_with("client ")) {
                 {
@@ -1039,15 +1038,14 @@ void run() noexcept {
                 keep();
                 forget_saved();
                 hold.clear();
-                paused_start.clear();
             } else if (held) {
                 run_play(command); // (started as held: another wait counts from when it was picked)
             } else if (command.starts_with("play ")) {
                 play_picked(std::move(command));
             }
         } catch (...) {}
-        // (One kept through the game's pause has now been started, kept again, or let go of.)
-        start_kept_value.store(paused_start.keeping(), std::memory_order_relaxed);
+        // (One of the game's own that was held has now been started, held again, or let go of.)
+        note_kept();
     }
     if (initialized) CoUninitialize();
 }

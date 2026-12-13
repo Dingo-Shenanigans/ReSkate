@@ -46,6 +46,39 @@ int main() {
         for (const auto command : {Command::play, Command::next, Command::previous})
             check(!policy::stops(command, true) && !policy::stops(command, false), "a play or a skip: music asked for");
     }
+    {
+        // The one button for the game's own device: what it comes to is decided once, from one
+        // look at the device, and what the player is taken to have asked is asked of that same
+        // command (the fourth review of 2026-12-12: they were each read off the device, and a
+        // change of its state between the two made them differ). As external_player.cpp's send
+        // has it: `seen` is the device's state at that one look, `later` what it has become by
+        // the time the command is sent, which nothing asks any more.
+        const auto device = policy::route(false, false, true);
+        for (const bool seen : {false, true})
+            for (const bool later : {false, true}) {
+                const auto told = policy::resolved(device, Command::toggle, seen);
+                check(told == (seen ? Command::pause : Command::play), "the device is told a pause when it was playing at that look, a play when it was not");
+                check(policy::stops(told, later) == (told == Command::pause), "and the player is taken to have asked what the device is told, whatever its state has become");
+            }
+        check(policy::resolved(device, Command::toggle, false) == Command::play && !policy::stops(Command::play, true), "paused at the look, playing by the time it is sent: a play, and music asked for");
+        check(policy::resolved(device, Command::toggle, true) == Command::pause && policy::stops(Command::pause, false), "playing at the look, stopped by the time it is sent: a pause, and music stopped");
+        // The other players are given the one button as it is, and every other command goes as
+        // it was asked, wherever it goes.
+        for (const auto to : {policy::route(true, false, false), policy::route(false, false, false), policy::route(false, true, true)})
+            check(policy::resolved(to, Command::toggle, true) == Command::toggle && policy::resolved(to, Command::toggle, false) == Command::toggle, "YouTube Music and Windows' player: the one button, theirs to decide");
+        for (const auto command : {Command::play, Command::pause, Command::next, Command::previous})
+            for (const auto to : {device, policy::route(true, false, false), policy::route(false, false, false)})
+                check(policy::resolved(to, command, true) == command && policy::resolved(to, command, false) == command, "any other command: as it was asked");
+    }
+    {
+        // The game's own music plays again after it paused the player's music by itself: asked
+        // to play again only when it is still the music it paused, and no playlist of the game's
+        // own is about to start (the fourth review of 2026-12-12).
+        check(policy::resumes(5, 5, false), "nothing asked of it since the game paused it: asked to play again, as before");
+        check(!policy::resumes(6, 5, false), "the player asked something else of it meanwhile (a pause, a skip, a pick): theirs as they left it");
+        check(!policy::resumes(5, 5, true), "a playlist of the game's own is held to be started: that start is what plays");
+        check(!policy::resumes(6, 5, true), "both: not asked either");
+    }
 
     if (failures == 0) std::printf("external_player_policy: all passed\n");
     return failures == 0 ? 0 : 1;

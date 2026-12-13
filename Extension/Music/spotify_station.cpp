@@ -371,6 +371,10 @@ bool game_next() noexcept {
 }
 bool active() noexcept { return station_channel.load(std::memory_order_relaxed) != no_channel; }
 std::atomic<bool> screen_open{};
+// The game's device was given up on, and the first try at starting the player's music again in
+// Spotify's app is yet to be made (tick, which says it; taking_over).
+std::atomic<bool> take_over_to_come{};
+bool taking_over() noexcept { return take_over_to_come.load(std::memory_order_relaxed); }
 void set_music_screen(bool open) noexcept { screen_open.store(open, std::memory_order_relaxed); }
 bool music_screen() noexcept { return screen_open.load(std::memory_order_relaxed); }
 std::atomic<std::uint64_t> left_at{}, grabbed_at{};
@@ -574,7 +578,8 @@ void tick() noexcept {
                 // (Whether the app's sound comes is the game's own to know: what Windows says the
                 // app is doing can still be what the device was doing.)
                 // (Held while the game has the music paused, and while the playlist asked for on
-                // the first try, which met that pause, is yet to be started: spotify_web.h.)
+                // the first try is held to be started later, through that pause or a wait
+                // Spotify asked for: spotify_web.h's start_kept.)
                 const auto did = policy::take_over(policy::wanted(external_player::selection(), take_over_for, take_over_paused), external_player::game_paused() || spotify_web::start_kept(), app_sound_comes(take_over_seen), take_overs, [] {
                     switch (spotify_web::play_again_here(policy::picked_for_device_ms, take_over_for)) {
                     case spotify_web::Again::started: return policy::Playlist::started;
@@ -590,12 +595,15 @@ void tick() noexcept {
                 else if ((did == policy::TakeOver::playlist || did == policy::TakeOver::play) && ++take_overs < policy::most_take_overs) take_over_at = GetTickCount64() + policy::take_over_again_ms;
                 logging::log(did == policy::TakeOver::wait ? logging::Level::debug : logging::Level::info, logging::Channel::music, "Spotify station: the game's Spotify device has stopped (refused keys); {}.",
                     did == policy::TakeOver::let_go ? "the player had stopped their music, or has asked something else of it since, so nothing more is started for them"
-                    : did == policy::TakeOver::wait ? "the game has the music paused, or the playlist kept through that is being started, so nothing more is asked for now"
+                    : did == policy::TakeOver::wait ? "the game has the music paused, or the playlist is held to be started later, so nothing more is asked for now"
                     : did == policy::TakeOver::heard ? "the Spotify app's sound is coming"
                     : did == policy::TakeOver::playlist ? "Spotify is asked to start the playlist last picked in its app on this computer" : "the Spotify app is asked to play");
             } catch (...) {}
         }
     }
+    // (Said for music_inject.cpp: while the first of those tries is still to come, what it
+    // starts is what is to play.)
+    take_over_to_come.store(take_over_at != 0 && take_overs == 0, std::memory_order_relaxed);
     if (now < 0) {
         skip.store(false, std::memory_order_relaxed);
         player_queue.store(0, std::memory_order_relaxed);

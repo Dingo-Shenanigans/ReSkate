@@ -11,6 +11,35 @@ enum class Route { youtube, device, windows };
 constexpr Route route(bool youtube, bool others, bool device_connected) noexcept {
     return youtube ? Route::youtube : !others && device_connected ? Route::device : Route::windows;
 }
+// Whether a command of the player's own is for their music to stop: a pause, or the one button
+// pressed while it plays (`playing`: on whichever player the command goes to). The others ask
+// for music.
+constexpr bool stops(Command command, bool playing) noexcept {
+    return command == Command::pause || (command == Command::toggle && playing);
+}
+// The one button, as the command the player it goes to is told. For the game's own device it
+// is decided here, once: a pause when the device plays (`playing`), a play otherwise. What the
+// player is taken to have asked (stops) and what the device is told are then the same command.
+// They were each read off the device's state, one after the other, and a change of it between
+// the two told the device to pause for a player taken to want music, or to play what they were
+// taken to have stopped (the fourth review of 2026-12-12). The other players are given the one
+// button as it is, and decide by themselves.
+constexpr Command resolved(Route to, Command command, bool playing) noexcept {
+    return to == Route::device && command == Command::toggle ? (playing ? Command::pause : Command::play) : command;
+}
+// Whether the game, as its music plays again after it paused the player's music by itself
+// (music_inject.cpp), asks for that music to play again. Only the music it paused, as the
+// player had it then: their selection is still the one there was when the game paused it
+// (`paused_for`). When they have asked anything of it since (a pause, a skip, a pick, a station
+// left), it is theirs as they left it: a pause made while the game had it paused was played
+// over. Nor while a playlist is to be started for them in Spotify's app, the game's device
+// having been given up on (`start_to_come`: the station's first try is yet to be made,
+// spotify_station.h's taking_over, or the playlist it asked for is held or being started,
+// spotify_web.h's start_kept): that start is what plays, and a play asked first would be of
+// whatever song the app had. (The fourth review of 2026-12-12.)
+constexpr bool resumes(std::uint64_t selection, std::uint64_t paused_for, bool start_to_come) noexcept {
+    return selection == paused_for && !start_to_come;
+}
 // Whether the game's Spotify device is told that the player has gone on by themselves (its
 // "let-go", spotify_device.h), for a command that goes to Windows' player in the device's
 // place. The device's connection to Spotify has dropped then, and once it is on again it takes
@@ -19,12 +48,6 @@ constexpr Route route(bool youtube, bool others, bool device_connected) noexcept
 // a next or a previous: the song from before is not the one meant any longer. Only the pause
 // was told, and a song skipped while the connection was down stayed one to take back (the
 // second review of 2026-12-12). Not a play: that asks for the music, as the taking back does.
-// Whether a command of the player's own is for their music to stop: a pause, or the one button
-// pressed while it plays (`playing`: on whichever player the command goes to). The others ask
-// for music.
-constexpr bool stops(Command command, bool playing) noexcept {
-    return command == Command::pause || (command == Command::toggle && playing);
-}
 constexpr bool lets_device_go(Route to, Command command, bool app_playing) noexcept {
     if (to != Route::windows) return false;
     switch (command) {

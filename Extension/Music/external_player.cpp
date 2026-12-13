@@ -281,19 +281,28 @@ void sounds() noexcept { paused_by_player_value.store(false, std::memory_order_r
 bool game_paused() noexcept { return game_paused_value.load(std::memory_order_relaxed); }
 void game_paused(bool paused) noexcept { game_paused_value.store(paused, std::memory_order_relaxed); }
 void send(Command command, bool players) noexcept {
+    const auto to = policy::route(youtube_music::on(), others(), spotify_device::connected());
+    // (Whether the player it goes to is playing, for the one button: looked at once, and all
+    // that is decided by it below is decided by that one look. external_player_policy.h.)
+    bool playing{};
+    if (command == Command::toggle) {
+        try {
+            if (to == policy::Route::youtube) playing = youtube_music::now().playing;
+            else if (to == policy::Route::device) playing = spotify_device::now().playing;
+            else {
+                std::lock_guard lock(mutex);
+                playing = current.playing;
+            }
+        } catch (...) {}
+    }
+    // (The game's own device is told which of the two the one button is: resolved.)
+    command = policy::resolved(to, command, playing);
     if (players) {
-        // (Whether they have stopped their music, or asked for it: external_player_policy.h.
-        // Said before it is counted: picked.)
-        bool playing{};
-        if (command == Command::toggle) {
-            try {
-                playing = now().playing;
-            } catch (...) {}
-        }
+        // (Whether they have stopped their music, or asked for it. Said before it is counted:
+        // picked.)
         paused_by_player_value.store(policy::stops(command, playing), std::memory_order_relaxed);
         selected();
     }
-    const auto to = policy::route(youtube_music::on(), others(), spotify_device::connected());
     if (to == policy::Route::youtube) return youtube_music::send(command);
     if (to == policy::Route::device) return spotify_device::send(command);
     try {
@@ -301,12 +310,7 @@ void send(Command command, bool players) noexcept {
         // its connection to Spotify dropped, SpotifyHelper/src/lib.rs. Not what was paused or
         // skipped meanwhile: that comes here, the device having no account on it, and the
         // device is told of it. external_player_policy.h.)
-        bool app_playing{};
-        {
-            std::lock_guard lock(mutex);
-            app_playing = current.playing;
-        }
-        if (policy::lets_device_go(to, command, app_playing)) spotify_device::let_go();
+        if (policy::lets_device_go(to, command, playing)) spotify_device::let_go();
         {
             std::lock_guard lock(mutex);
             std::string app;
