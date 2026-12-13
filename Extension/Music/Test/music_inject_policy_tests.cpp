@@ -1,7 +1,10 @@
 #include "Extension/Music/music_inject_policy.h"
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
+#include <thread>
+#include <vector>
 
 namespace policy = dingosdk::music_inject::policy;
 using policy::OwnSong;
@@ -126,6 +129,89 @@ int main() {
         blocks(unproven, 1'000, 1'200);
         unproven.begun();
         check(always(unproven, 1'200, 60'000, true, false) && always(unproven, 1'200, 60'000, false, false), "named after a song that had not counted: nothing is held by it");
+    }
+
+    {
+        // The sixth review of 2026-12-13. A has played and counted, B is named, and a speaker
+        // goes on for 900 ms while B loads: A's last sound is old by then. B's first block
+        // puts B in A's place in one step. Before it the song is loading, after it the song
+        // is B, with nothing proven and its sound just taken: at neither is it stopped, and
+        // no look comes between. (Between "loading" being cleared and A's proof being
+        // cleared, A's proof and A's old last sound read as a stop.)
+        OwnSong song;
+        song.begun();
+        blocks(song, 1'000, 2'500);
+        song.begun();
+        check(always(song, 2'500, 3'400, false, false), "B loading with a speaker going: no pause comes of it");
+        check(song.stopped(3'400, true), "(and a pause there already was would be left as it was)");
+        song.taken(3'400);
+        check(!song.stopped(3'400, false) && !song.stopped(3'400, true) && !song.stopped(3'416, false), "B's first block: not stopped, so neither a pause nor a play comes of it");
+        check(always(song, 3'400, 30'000, false, false) && always(song, 3'400, 30'000, true, false), "nor later of that one block: B has proven nothing yet");
+        // (A stamp a moment behind the last one taken does not take the last sound back.)
+        blocks(song, 3'410, 4'500);
+        song.taken(4'480);
+        check(!song.stopped(5'199, false) && song.stopped(5'200, false), "a block stamped behind the one before it: the last sound is still the later of the two");
+    }
+    {
+        // The same with the client thread looking all the while, on other songs each time: it
+        // sees each one from when B was named, as B's first block is taken beside it, and
+        // none may read as stopped.
+        constexpr int songs = 20'000;
+        std::vector<OwnSong> each(songs);
+        std::atomic<int> named{-1}, stops{};
+        std::atomic<bool> over{};
+        std::thread client([&] {
+            while (!over.load(std::memory_order_acquire))
+                if (const int at = named.load(std::memory_order_acquire); at >= 0 && each[static_cast<std::size_t>(at)].stopped(3'400, false)) stops.fetch_add(1);
+        });
+        for (int at = 0; at < songs; ++at) {
+            auto& song = each[static_cast<std::size_t>(at)];
+            song.begun();
+            for (const std::uint64_t taken : {1'000ull, 1'500ull, 2'000ull, 2'500ull}) song.taken(taken);
+            song.begun();
+            named.store(at, std::memory_order_release);
+            song.taken(3'400);
+        }
+        over.store(true, std::memory_order_release);
+        client.join();
+        check(stops.load() == 0, "looked at all through the change of song, twenty thousand times: never stopped");
+    }
+    {
+        // A file begun while a block is being counted is the next song's: it is not lost,
+        // and what the song before had proven is not kept for it. An audio thread takes
+        // blocks all the while, of a song that has counted; the file is begun beside it, and
+        // two blocks later the song is one that has proven nothing.
+        constexpr int songs = 2'000;
+        std::vector<OwnSong> each(songs);
+        std::atomic<int> playing{-1};
+        std::atomic<std::uint64_t> blocks_taken{};
+        std::atomic<bool> over{};
+        std::thread audio([&] {
+            while (!over.load(std::memory_order_acquire)) {
+                if (const int at = playing.load(std::memory_order_acquire); at >= 0) each[static_cast<std::size_t>(at)].taken(3'000);
+                blocks_taken.fetch_add(1, std::memory_order_release);
+            }
+        });
+        const auto two_more = [&] {
+            const auto from = blocks_taken.load(std::memory_order_acquire);
+            while (blocks_taken.load(std::memory_order_acquire) < from + 2) std::this_thread::yield();
+        };
+        int kept = 0, lost = 0;
+        for (int at = 0; at < songs; ++at) {
+            auto& song = each[static_cast<std::size_t>(at)];
+            song.begun();
+            for (const std::uint64_t taken : {1'000ull, 1'500ull, 2'000ull, 2'500ull, 3'000ull}) song.taken(taken);
+            if (!song.stopped(60'000, true)) ++lost; // (it has counted: one that can stop)
+            playing.store(at, std::memory_order_release);
+            two_more();
+            song.begun();
+            two_more();
+            if (song.stopped(60'000, true) || song.stopped(60'000, false)) ++kept;
+        }
+        over.store(true, std::memory_order_release);
+        audio.join();
+        check(lost == 0, "(each song had counted before its next was named)");
+        check(kept == 0, "a file begun beside a block being counted, two thousand times: the song after it has proven nothing");
     }
 
     if (failures == 0) std::printf("music_inject_policy: all passed\n");

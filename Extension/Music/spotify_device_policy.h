@@ -39,6 +39,16 @@ constexpr int key_error(std::string_view line) noexcept {
 // Whether a line of librespot's log ("ERROR: error audio key 0 1") is a song's key refused.
 constexpr bool key_refused(std::string_view line) noexcept { return key_error(line) == 1; }
 
+// Whether a line the game asks of the device (SpotifyHelper/src/lib.rs) asks it for music: to
+// play, to go to another song, to bring over what Spotify plays elsewhere, or something to
+// play. A device asked for one of those may be giving sound a moment later, whatever it last
+// said of itself (external_player_policy.h's OwnStop). Not a pause, nor being made the one
+// playing with nothing in it, nor being told that the player has gone on or to end.
+constexpr bool asks_for_music(std::string_view line) noexcept {
+    const auto word = line.substr(0, line.find(' '));
+    return word == "play" || word == "next" || word == "prev" || word == "transfer" || word == "load" || word == "tracks" || word == "shuffle";
+}
+
 // The game asking the device for the same pick again within this many seconds is that pick, not
 // another (the game asks twice for one pick at times).
 inline constexpr double same_pick_seconds = 2.0;

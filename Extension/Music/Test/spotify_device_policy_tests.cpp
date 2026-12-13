@@ -369,6 +369,16 @@ int main() {
         check(policy::kept_of(policy::kept_line(Kept::Why::keys_refused, "an account")).account == "an account", "a name with a space in it is kept whole");
     }
 
+    {
+        // Which of the lines the game asks of the device ask it for music (the sixth review of
+        // 2026-12-13: a device asked for music may be giving sound a moment later, whatever
+        // it last said of itself).
+        for (const std::string_view line : {"play", "next", "prev", "transfer", "load spotify:playlist:q", "load spotify:playlist:q spotify:track:a", "tracks 0 spotify:track:a spotify:track:b", "shuffle spotify:user:u:collection"})
+            check(policy::asks_for_music(line), "to play, to skip, to bring the playing over, or something to play: music asked for");
+        for (const std::string_view line : {"pause", "activate", "let-go", "quit", "", "player", "playing", "loaded", " play"})
+            check(!policy::asks_for_music(line), "a pause, being made the one playing, being let go or ended, and anything else: not");
+    }
+
     if (failures == 0) std::printf("spotify_device_policy: all passed\n");
     return failures == 0 ? 0 : 1;
 }

@@ -32,7 +32,8 @@ Track current;
 // another's by the time it is done, and a pause for the one left is still for it.)
 std::deque<std::pair<Command, std::string>> commands;
 std::atomic<std::uint64_t> revision_value{}, selection_value{};
-std::atomic<bool> game_paused_value{}, paused_by_player_value{};
+std::atomic<bool> game_paused_value{};
+policy::OwnStop own_stop;
 std::atomic<bool> running{}, stopping{};
 std::thread worker;
 
@@ -269,15 +270,17 @@ std::int64_t position_now(const Track& track) noexcept {
 std::uint64_t revision() noexcept { return revision_value.load() + (spotify_device::revision() << 24) + (youtube_music::revision() << 40) + (youtube_music::on() ? 1ull << 62 : 0); }
 std::uint64_t selection() noexcept { return selection_value.load(std::memory_order_acquire); }
 void selected() noexcept { selection_value.fetch_add(1, std::memory_order_release); }
-bool paused_by_player() noexcept { return paused_by_player_value.load(std::memory_order_relaxed); }
+bool paused_by_player() noexcept { return own_stop.stopped(); }
 // (Said before the selection is counted, here and in send: one who reads the selection and
 // then this, as the device does when it is given up on, never has the newer selection with the
 // older answer. With the older selection, what it starts is let go as for any that changed.)
 void picked() noexcept {
-    paused_by_player_value.store(false, std::memory_order_relaxed);
+    own_stop.asked(false);
     selected();
 }
-void sounds() noexcept { paused_by_player_value.store(false, std::memory_order_relaxed); }
+void device_asked() noexcept { own_stop.device_asked(); }
+void device_said(bool plays) noexcept { own_stop.device_said(plays); }
+void device_sound() noexcept { own_stop.device_sound(); }
 bool game_paused() noexcept { return game_paused_value.load(std::memory_order_relaxed); }
 void game_paused(bool paused) noexcept { game_paused_value.store(paused, std::memory_order_relaxed); }
 void send(Command command, bool players) noexcept {
@@ -300,7 +303,7 @@ void send(Command command, bool players) noexcept {
     if (players) {
         // (Whether they have stopped their music, or asked for it. Said before it is counted:
         // picked.)
-        paused_by_player_value.store(policy::stops(command, playing), std::memory_order_relaxed);
+        own_stop.asked(policy::stops(command, playing));
         selected();
     }
     if (to == policy::Route::youtube) return youtube_music::send(command);

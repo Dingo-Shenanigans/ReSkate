@@ -11,6 +11,7 @@
 
 using dingosdk::spotify_web::Device;
 using dingosdk::spotify_web::DevicePick;
+using dingosdk::spotify_web::OwnStart;
 using dingosdk::spotify_web::OwnStarts;
 using dingosdk::spotify_web::PlayHold;
 using dingosdk::spotify_web::own_start;
@@ -28,6 +29,11 @@ namespace station = dingosdk::spotify_station::policy;
 namespace player = dingosdk::external_player::policy;
 
 namespace {
+// Whether a start of the game's own is on its way for a selection, at a time (spotify_web's
+// start_kept). At 0, before any was asked for, none is too late.
+bool on(const OwnStarts& own, std::uint64_t selection, std::uint64_t now = 0) {
+    return own.any(selection, [now] { return now; });
+}
 // Spotify's thread as spotify_web.cpp's run() takes its line: what is held and is due first
 // (unless a pick or let-go waits in line), then each command in turn. `sent` is every play that
 // reached Spotify ("play <playlist>").
@@ -48,6 +54,8 @@ struct Line {
     // taken past its renewal), once; and how many starts got as far as each.
     std::function<void()> during_lookup, during_renewal;
     int lookups{}, renewals{};
+    // And while the request that starts it is out, once.
+    std::function<void()> during_send;
     // Spotify answers the next list of players with a wait until then (a 429), once; and the
     // wait it has asked for that way.
     std::optional<std::uint64_t> lookup_refused_until;
@@ -81,14 +89,24 @@ struct Line {
             hold.again(command, now, quiet(quiet_until));
             return;
         }
-        // (start_playlist: the token, then the look, then the request with that token.)
+        // (start_playlist: the token, then the look, then the request with that token. The
+        // last look at its time is OwnStarts' own: from a yes there it is being sent, until
+        // the request is over.)
         const auto did = send_start(
             [&] {
                 ++renewals;
                 if (during_renewal) std::exchange(during_renewal, {})();
                 return std::string("token");
             },
-            [&] { return wanted(play, now); }, [&](const std::string&) { sent.push_back(play_command(play.playlist, play.track)); });
+            [&] {
+                const auto is = wanted(play, now);
+                return is == Wanted::yes && !own.sends(play, [&] { return now; }) ? Wanted::no : is;
+            },
+            [&](const std::string&) {
+                if (during_send) std::exchange(during_send, {})();
+                sent.push_back(play_command(play.playlist, play.track));
+            });
+        own.sent();
         if (did == Sent::later) hold.keep(command, now);
     }
     // (run: what was held and is due comes first, unless a newer pick or a let-go waits in
@@ -101,7 +119,7 @@ struct Line {
             auto doing = hold.due(now, quiet(quiet_until), hold.held_wanted(selection ? *selection : 0, game_is_paused()));
             own.taken(doing);
             if (!doing.empty() && !newer()) send(doing, now, quiet_until);
-            own.held(hold.games_for());
+            own.held(hold.games_for(), hold.since());
             own.done(doing);
             if (commands.empty()) return;
             doing = std::move(commands.front());
@@ -113,7 +131,7 @@ struct Line {
             } else if (doing.starts_with("play ")) {
                 if (auto play = hold.picked(doing, now, quiet(quiet_until)); !play.empty()) send(play, now, quiet_until);
             }
-            own.held(hold.games_for());
+            own.held(hold.games_for(), hold.since());
             own.done(doing);
             if (one) return;
         }
@@ -184,15 +202,16 @@ struct Game {
     // for the selection there is now). The same is asked of the game's own device while that
     // is the player (`asked_of_device`).
     std::vector<std::string> asked_of_device;
-    bool on_its_way() const { return line.own.any(selection); }
+    // (`now`: the time it is, by which one asked for too long ago is not. At 0 none is.)
+    bool on_its_way(std::uint64_t now = 0) const { return on(line.own, selection, now); }
     void game_pauses() {
         paused_for = selection;
         paused_stopped = paused;
         (device ? asked_of_device : app).push_back("pause");
         game_paused = true;
     }
-    void game_plays() {
-        if (player::resumes(selection, paused_for, (trying && tries == 0) || on_its_way(), paused_stopped || paused)) (device ? asked_of_device : app).push_back("play");
+    void game_plays(std::uint64_t now = 0) {
+        if (player::resumes(selection, paused_for, (trying && tries == 0) || on_its_way(now), paused_stopped || paused)) (device ? asked_of_device : app).push_back("play");
         game_paused = false;
     }
     void leave() {
@@ -225,7 +244,7 @@ struct Game {
         // (Held while the game has the music paused, and while the playlist of the first try
         // is on its way: in line, being started, or held through that pause or a wait of
         // Spotify's. spotify_web::start_kept.)
-        const auto did = station::take_over(station::wanted(selection, stopped_for, stopped_paused), game_paused || line.own.any(stopped_for), heard, tries, [&] {
+        const auto did = station::take_over(station::wanted(selection, stopped_for, stopped_paused), game_paused || on(line.own, stopped_for, now), heard, tries, [&] {
             // (play_again_here)
             if (selection != stopped_for) return station::Playlist::cancelled;
             if (!signed_in) return station::Playlist::none;
@@ -1101,8 +1120,9 @@ int main() {
         const auto asked = play_of(play_command("A", {}, 7, 6'500));
         check(!too_late(asked, 6'500) && !too_late(asked, 6'500 + start_within_ms) && too_late(asked, 6'500 + start_within_ms + 1), "too late a moment past two minutes from when it was asked for, not at them");
         check(!too_late(asked, 0) && !too_late(play_of("play A for=7"), 1'000'000'000), "a clock behind its time, and a start with no time: never too late");
-        check(own_start(play_command("A", {}, 7, 6'500)) == 7u && !own_start(play_command("A", {}, std::nullopt, 6'500)) && !own_start("unpick") && !own_start("queue") && !own_start("logout"),
-            "the game's own starts are told from the player's picks and from other commands, with the selection they are good for");
+        check(own_start(play_command("A", {}, 7, 6'500)) == OwnStart{7, 6'500} && own_start("play A for=7") == OwnStart{7, std::nullopt} && !own_start(play_command("A", {}, std::nullopt, 6'500)) &&
+                  !own_start("unpick") && !own_start("queue") && !own_start("logout"),
+            "the game's own starts are told from the player's picks and from other commands, with the selection they are good for and the time they were asked at");
 
         // On its way, part by part: in line, being done, held; and one ending does not hide
         // another that came since.
@@ -1110,41 +1130,41 @@ int main() {
             const auto a = play_command("A", {}, 7, 1'000), b = play_command("B", {}, 9, 2'000), mine = play_command("C", {}, std::nullopt, 3'000);
             OwnStarts own;
             std::deque<std::string> line{a};
-            check(!own.any(7) && !own.any(0), "nothing said: nothing on its way");
+            check(!on(own, 7) && !on(own, 0), "nothing said: nothing on its way");
             own.lined(line);
-            check(own.any(7), "one of the game's own in line: on its way");
-            check(!own.any(8) && !own.any(9), "for the selection it is good for, and no other");
+            check(on(own, 7), "one of the game's own in line: on its way");
+            check(!on(own, 8) && !on(own, 9), "for the selection it is good for, and no other");
             own.taken(a);
             line.clear();
             own.lined(line);
-            check(own.any(7), "taken from the line to be started: still on its way");
+            check(on(own, 7), "taken from the line to be started: still on its way");
             line.push_back(b);
             own.lined(line);
-            own.held(std::nullopt);
+            own.held(std::nullopt, 0);
             own.done(a);
-            check(!own.any(7) && own.any(9), "the first is done with, with another put in line meanwhile: that one is on its way, for its own selection");
+            check(!on(own, 7) && on(own, 9), "the first is done with, with another put in line meanwhile: that one is on its way, for its own selection");
             own.taken(b);
             line.clear();
             own.lined(line);
-            own.held(9);
+            own.held(9, 2'000);
             own.done(b);
-            check(own.any(9) && !own.any(7), "held for later: on its way");
-            own.held(std::nullopt);
-            check(!own.any(9), "let go of: nothing on its way");
+            check(on(own, 9) && !on(own, 7), "held for later: on its way");
+            own.held(std::nullopt, 0);
+            check(!on(own, 9), "let go of: nothing on its way");
             line.push_back(mine);
             own.lined(line);
             own.taken(mine);
-            check(!own.any(0) && !own.any(7) && !own.any(9), "a pick of the player's own is not one, in line or being started");
+            check(!on(own, 0) && !on(own, 7) && !on(own, 9), "a pick of the player's own is not one, in line or being started");
             own.done(mine);
-            check(!own.any(0) && !own.any(9), "nor does it take one away as it ends");
+            check(!on(own, 0) && !on(own, 9), "nor does it take one away as it ends");
             // (Two for the same selection: one ending leaves the other.)
             own.taken(a);
             own.taken(a);
             own.done(a);
-            check(own.any(7), "two being done for one selection, one done with: the other is on its way");
+            check(on(own, 7), "two being done for one selection, one done with: the other is on its way");
             own.done(a);
             own.done(a);
-            check(!own.any(7), "both done with: none, and one more ending takes nothing away");
+            check(!on(own, 7), "both done with: none, and one more ending takes nothing away");
         }
 
         // Must-fix 1. The device gives up and the station's first try puts A in line. Until A
@@ -1221,7 +1241,7 @@ int main() {
             cancelled.pause();
             check(!cancelled.on_its_way(), "paused by the player with A in line: A is not on its way for the music as they have it now");
             cancelled.line.take(8'000, 0);
-            check(cancelled.line.sent.empty() && !cancelled.on_its_way() && !cancelled.line.own.any(cancelled.stopped_for), "and is let go when its turn comes");
+            check(cancelled.line.sent.empty() && !cancelled.on_its_way() && !on(cancelled.line.own, cancelled.stopped_for), "and is let go when its turn comes");
             // (So a start the player has moved on from holds nothing back: A still in line,
             // Spotify's thread being busy, they skip, and the game pauses and plays. Its play
             // is asked, for the music they skipped to.)
@@ -1275,9 +1295,9 @@ int main() {
             line.ask(play_command("A", {}, 4, 1'000));
             line.during_lookup = [&] { line.ask(play_command("B", {}, 4, 1'500)); };
             line.take(1'600, 0, true);
-            check(line.sent == a_once && line.own.any(4), "A started with B put in line during its lookup: B is on its way");
+            check(line.sent == a_once && on(line.own, 4), "A started with B put in line during its lookup: B is on its way");
             line.take(1'700, 0);
-            check(line.sent == std::vector<std::string>({"play A", "play B"}) && !line.own.any(4), "B started too: nothing is on its way");
+            check(line.sent == std::vector<std::string>({"play A", "play B"}) && !on(line.own, 4), "B started too: nothing is on its way");
         }
 
         // Must-fix 2. The game plays again only music it paused for the player, not music the
@@ -1374,6 +1394,135 @@ int main() {
             PlayHold hold;
             check(hold.picked(play_command("A", {}, 7, 1'000), 6'000, 121'000).empty() && hold.holding(), "held for a wait that ends at two minutes from when it was asked for, not from when it came to be held");
             check(hold.picked(play_command("A", {}, 7, 1'000), 6'000, 121'001).empty() && !hold.holding(), "and not for one that ends a moment later");
+        }
+    }
+
+    {
+        // The sixth review of 2026-12-13. A start asked for too long ago is not on its way,
+        // wherever it is, from the moment its two minutes are over: Spotify's thread lets go
+        // of it once it comes to it, which a sign-in in the browser can keep it from for
+        // minutes, and until then it held back the game's play and the station's tries.
+        const std::vector<std::string> a_once{"play A"}, one_pause{"pause"}, pause_play{"pause", "play"};
+        // (The device gives up and the station's first try puts A in line, asked for at 6'500.)
+        const auto refused = [](Game& game) {
+            game.play("A", 1'000);
+            game.stopped();
+            game.try_again(6'500);
+        };
+        const std::uint64_t last = 6'500 + start_within_ms;
+        {
+            // In line, Spotify's thread busy all along; the game pauses, and plays again at
+            // two minutes: A is still to start, and no play is asked ahead of it.
+            Game game;
+            refused(game);
+            game.game_pauses();
+            game.game_plays(last);
+            check(game.on_its_way(last) && game.app == one_pause, "in line at two minutes, the thread still busy: on its way, and no play is asked ahead of it");
+            game.line.take(last, 0);
+            check(game.line.sent == a_once, "and it is started when the thread comes to it then");
+        }
+        {
+            // The thread has come to it a moment past the two minutes, before the game plays.
+            Game game;
+            refused(game);
+            game.game_pauses();
+            game.line.take(last + 1, 0);
+            game.game_plays(last + 1);
+            check(game.app == pause_play && game.line.sent.empty(), "let go of by the thread a moment past two minutes: the game's play is asked");
+        }
+        {
+            // The same moment, with the thread still busy: A is not on its way either, and
+            // the game's play is asked. So is the app's, by the station's next try.
+            Game game;
+            refused(game);
+            game.game_pauses();
+            check(!game.on_its_way(last + 1), "in line a moment past two minutes, the thread still busy: not on its way");
+            game.game_plays(last + 1);
+            check(game.app == pause_play, "and the game's play is asked");
+            game.try_again(last + 3'001);
+            check(game.pressed == 1 && game.tries == 2, "the station's next try asks the app to play too");
+            game.line.take(last + 4'000, 0);
+            check(game.line.sent.empty() && game.line.lookups == 0, "and the thread, free at last, lets go of A with nothing done for it");
+        }
+        {
+            // Held through a pause of the game's, and the thread then busy.
+            Game at_them;
+            refused(at_them);
+            at_them.game_pauses();
+            at_them.line.take(8'000, 0);
+            check(at_them.line.hold.games() && at_them.on_its_way(last), "held through the game's pause, at two minutes: on its way");
+            at_them.game_plays(last);
+            at_them.line.take(last, 0);
+            check(at_them.app == one_pause && at_them.line.sent == a_once, "the game plays then: no play ahead of A, which is started");
+            Game past;
+            refused(past);
+            past.game_pauses();
+            past.line.take(8'000, 0);
+            check(past.line.hold.games() && !past.on_its_way(last + 1), "held a moment past two minutes, the thread not having looked since: not on its way");
+            past.game_plays(last + 1);
+            check(past.app == pause_play, "and the game's play is asked");
+            past.line.take(last + 2'000, 0);
+            check(past.line.sent.empty() && !past.line.hold.holding(), "the thread lets go of it when it looks");
+        }
+        {
+            // Taken in time, and its two minutes end while its players are listed: not on its
+            // way from then, and the look before the request finds the same.
+            Game game;
+            refused(game);
+            game.line.lookup_takes = 1;
+            game.line.during_lookup = [&] {
+                check(game.on_its_way(last), "its players being listed at two minutes: on its way");
+                check(!game.on_its_way(last + 1), "and a moment past them: not");
+                game.game_pauses();
+                game.game_plays(last + 1);
+            };
+            game.line.take(last, 0);
+            check(game.app == pause_play && game.line.sent.empty() && game.line.lookups == 1, "the game's play is asked during the lookup, and A is not sent after it");
+        }
+        {
+            // The request itself is on its way until it is over, whatever the time by then.
+            Game game;
+            refused(game);
+            game.line.during_send = [&] {
+                check(game.on_its_way(last + 5'000), "the request out, five seconds past the two minutes: on its way");
+                game.game_pauses();
+                game.game_plays(last + 5'000);
+            };
+            game.line.take(last, 0);
+            check(game.app == one_pause && game.line.sent == a_once, "the game plays while the request is out: no play is asked over it, and A is started once");
+            check(!game.on_its_way(last + 5'000) && !game.on_its_way(), "the request over: on its way no longer");
+        }
+        {
+            // The two looks agree, each taking the time as it is asked: one found too late
+            // is not sent afterwards, and one being sent is found on its way.
+            const auto a = play_command("A", {}, 7, 1'000);
+            const auto play = play_of(a);
+            const auto at = [](std::uint64_t now) { return [now] { return now; }; };
+            OwnStarts own;
+            own.taken(a);
+            check(on(own, 7, 1'000 + start_within_ms) && !on(own, 7, 1'000 + start_within_ms + 1), "being done: on its way at two minutes, not a moment past them");
+            check(!own.sends(play, at(1'000 + start_within_ms + 1)) && !on(own, 7, 1'000 + start_within_ms + 1), "the look before the request, a moment past them: not sent, nor on its way");
+            check(own.sends(play, at(1'000 + start_within_ms)) && on(own, 7, 500'000), "at them: sent, and on its way while the request is out, however long");
+            check(!on(own, 8, 500'000) && !on(own, 8), "for its own selection, and no other");
+            own.sent();
+            check(!on(own, 7, 500'000) && on(own, 7, 2'000), "the request over: by its time again");
+            own.done(a);
+            check(!on(own, 7, 2'000), "done with: not on its way");
+            // (A pick of the player's own is looked at the same, and is never one of these.)
+            const auto mine = play_of(play_command("C", {}, std::nullopt, 1'000));
+            check(own.sends(mine, at(1'000 + start_within_ms)) && !on(own, 0, 2'000) && !own.sends(mine, at(1'000 + start_within_ms + 1)), "a pick of the player's own: in time or not, and not counted");
+            own.sent();
+            // (Two for one selection, the older past its time: the newer is on its way.)
+            const auto b = play_command("B", {}, 7, 100'000);
+            own.lined({a, b});
+            check(on(own, 7, 1'000 + start_within_ms + 1) && on(own, 7, 100'000 + start_within_ms) && !on(own, 7, 100'000 + start_within_ms + 1), "an older one past its time in line with a newer: on its way by the newer's time");
+            own.lined({});
+            // (Held, counted from when it has waited; and a start with no time is never too late.)
+            own.held(7, 1'000);
+            check(on(own, 7, 1'000 + start_within_ms) && !on(own, 7, 1'000 + start_within_ms + 1) && !on(own, 9, 2'000), "held: on its way for two minutes from when it has waited, for its selection");
+            own.held(std::nullopt, 0);
+            own.lined({"play A for=7"});
+            check(on(own, 7, 1'000'000'000), "a start that says no time: never too late");
         }
     }
 

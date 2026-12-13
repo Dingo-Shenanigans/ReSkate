@@ -1,5 +1,6 @@
 #pragma once
 #include "Extension/Music/external_player.h"
+#include <atomic>
 
 // Where a command of the game's for the music goes, and what else is told for it. By themselves,
 // so that they can be tested: external_player.cpp's send does as they say.
@@ -46,6 +47,67 @@ constexpr Command resolved(Route to, Command command, bool playing) noexcept {
 constexpr bool resumes(std::uint64_t selection, std::uint64_t paused_for, bool start_to_come, bool stopped) noexcept {
     return selection == paused_for && !start_to_come && !stopped;
 }
+// Whether the player has stopped their music themselves (external_player.h's
+// paused_by_player), and what ends that. They stop it through the game (`asked`, with stops
+// above), and ask for it again through the game, which is known as it is asked. Or they play
+// it again from Spotify's own app, which the game is not told of: its own Spotify device then
+// plays again, and that is what is gone by. The device has stopped since they asked (it said
+// so, or was still when they asked) and after that says that it plays, or gives sound.
+//
+// Not sound by itself, nor the device saying that it plays. A pause takes a moment to reach
+// the device (it is put in line for it, SpotifyHelper/src/lib.rs), and the song they asked to
+// stop goes on meanwhile; so does music the game asked the device for just before, or
+// decided to ask for before their pause and asked just after (`device_asked`), which is why
+// a device asked for music is neither still nor one that has stopped since, until it says
+// that it has stopped. A song's first second of sound ended the stop, whenever it came: one
+// that came after their pause was asked and before the device acted on it left music they
+// had paused to be played again at the game's next pause (the sixth review of 2026-12-13).
+//
+// What is left of that: a stop and a start of the device's, both from before their pause
+// reached it and both said after it was asked, are taken for their playing it again; so is a
+// start asked from another device that the game's had not said, nor given sound for, when
+// they paused. And a pause asked of a device that was asked for music and never played is not
+// one it says it has acted on: playing it from Spotify's app is then not seen, until they ask
+// anything of their music through the game.
+//
+// One value, changed in one step: said from any thread, the device's sound thread among
+// them, and nothing waits.
+class OwnStop {
+public:
+    // The player asked something of their music through the game: for it to stop, or not.
+    void asked(bool stops) noexcept {
+        change([stops](unsigned was) { return (was & still) | (stops ? stopped_now | ((was & still) != 0 ? since : 0u) : 0u); });
+    }
+    // The game's own device was asked for music (by the player or by the game).
+    void device_asked() noexcept {
+        change([](unsigned was) { return was & ~(still | since); });
+    }
+    // It said whether it plays.
+    void device_said(bool plays) noexcept {
+        if (plays) return device_sound();
+        change([](unsigned was) { return was | still | ((was & stopped_now) != 0 ? since : 0u); });
+    }
+    // It gave sound.
+    void device_sound() noexcept {
+        change([](unsigned was) { return (was & stopped_now) != 0 && (was & since) != 0 ? 0u : was & ~still; });
+    }
+    bool stopped() const noexcept { return (state_.load(std::memory_order_acquire) & stopped_now) != 0; }
+
+private:
+    // The player has stopped their music; the device has stopped since they asked, with no
+    // music asked of it after that; and the device is still: the last it said was that it
+    // does not play, with no sound given and no music asked of it since (as it is before it
+    // has ever played).
+    static constexpr unsigned stopped_now = 1, since = 2, still = 4;
+    template <class Next> void change(Next&& next) noexcept {
+        auto was = state_.load(std::memory_order_acquire);
+        for (;;) {
+            const unsigned to = next(was);
+            if (to == was || state_.compare_exchange_weak(was, to, std::memory_order_acq_rel, std::memory_order_acquire)) return;
+        }
+    }
+    std::atomic<unsigned> state_{still};
+};
 // Whether the game's Spotify device is told that the player has gone on by themselves (its
 // "let-go", spotify_device.h), for a command that goes to Windows' player in the device's
 // place. The device's connection to Spotify has dropped then, and once it is on again it takes

@@ -83,7 +83,10 @@ void say(logging::Level level, const std::string& text) noexcept {
 }
 void ask(const std::string& line) noexcept {
 #if DINGOSDK_SPOTIFY_DEVICE
-    if (running.load(std::memory_order_relaxed)) reskate_spotify_ask(line.c_str());
+    if (!running.load(std::memory_order_relaxed)) return;
+    // (Said before it is asked: the device may act on it at once. external_player.h.)
+    if (policy::asks_for_music(line)) external_player::device_asked();
+    reskate_spotify_ask(line.c_str());
 #else
     (void)line;
 #endif
@@ -121,8 +124,12 @@ void keep_through_app(policy::Kept::Why why, std::string_view of_account) noexce
 // account its keys here. The refusals in a row start again (spotify_device_policy.h), and an
 // account kept as one Spotify would not play on the device is one it does: the device is the
 // player again, from now and at the next start. (On the device's sound thread, once for a song.)
+// It says nothing of whether the player has stopped their music: the song may be one they have
+// just asked to stop, the pause not having reached the device yet. That is gone by what the
+// device says and gives after it has stopped (external_player.h, as `told` and `sound` say it);
+// this second ended their stop, and a pause asked just before it was played over at the
+// game's next (the sixth review of 2026-12-13).
 void song_plays() noexcept {
-    external_player::sounds(); // (their music plays: a pause from before it is over)
     try {
         {
             const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -292,8 +299,10 @@ void told(const char* text) {
             changes.fetch_add(1, std::memory_order_relaxed);
             if (parts.size() > 4 && !parts[4].empty()) std::thread(fetch_cover, parts[4], of).detach();
         } else if (parts[0] == "STATE" && parts.size() >= 2) {
+            const bool plays = parts[1] == "playing";
+            external_player::device_said(plays); // (whether their music has stopped, or plays again)
             std::lock_guard lock(mutex);
-            track.playing = parts[1] == "playing";
+            track.playing = plays;
             if (parts.size() > 2) place(parts[2]);
             changes.fetch_add(1, std::memory_order_relaxed);
         } else if (parts[0] == "AT" && parts.size() >= 2) {
@@ -321,6 +330,8 @@ void sound(const float* samples, std::uint32_t frames) {
     // (Given up on over refused keys: the game's sound is the Spotify app's from then on, which
     // another thread writes, and what the device still has to say as it ends is let go by.)
     if (keys_refused.load(std::memory_order_relaxed)) return;
+    // (It gives sound: music the player had stopped, and that has stopped since, plays again.)
+    external_player::device_sound();
     // (A second of the song's sound, counted as it comes whether or not the game is listening: the
     // song plays. That a song was loaded does not say so: one whose key did not come can load, and
     // gives no sound.)

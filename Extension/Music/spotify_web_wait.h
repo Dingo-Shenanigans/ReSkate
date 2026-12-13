@@ -153,7 +153,7 @@ private:
 // and not looked at after the wait: the fifth review of 2026-12-13.)
 struct Play {
     std::string playlist, track;
-    std::optional<std::uint64_t> wanted_for, at;
+    std::optional<std::uint64_t> wanted_for{}, at{};
 };
 inline std::string play_command(const std::string& playlist, const std::string& track, std::optional<std::uint64_t> wanted_for = std::nullopt,
     std::optional<std::uint64_t> at = std::nullopt) {
@@ -209,9 +209,21 @@ inline Wanted wanted(const Play& play, std::uint64_t selection, bool game_paused
 // A start with no time on it is never too late here (PlayHold counts for it from when it
 // first waited).
 inline constexpr std::uint64_t start_within_ms = 120'000;
-inline bool too_late(const Play& play, std::uint64_t now) { return play.at && now > *play.at && now - *play.at > start_within_ms; }
-// The selection a command is good for when it is a start of the game's own; none for any other.
-inline std::optional<std::uint64_t> own_start(std::string_view command) { return command.starts_with("play ") ? play_of(command).wanted_for : std::nullopt; }
+inline bool too_late(std::optional<std::uint64_t> at, std::uint64_t now) { return at && now > *at && now - *at > start_within_ms; }
+inline bool too_late(const Play& play, std::uint64_t now) { return too_late(play.at, now); }
+// A start of the game's own, as it is counted while on its way (OwnStarts): the selection it
+// is good for, and the time it was asked at, when it says one.
+struct OwnStart {
+    std::uint64_t selection{};
+    std::optional<std::uint64_t> at{};
+    friend bool operator==(const OwnStart&, const OwnStart&) = default;
+};
+// That of a command when it is a start of the game's own; none for any other.
+inline std::optional<OwnStart> own_start(std::string_view command) {
+    if (!command.starts_with("play ")) return std::nullopt;
+    const auto play = play_of(command);
+    return play.wanted_for ? std::optional(OwnStart{*play.wanted_for, play.at}) : std::nullopt;
+}
 // Whether a start of the game's own is on its way for a selection of the player's: from when
 // it is put in line for Spotify's thread, through that thread taking it, the look for the
 // player to start it on, the token's renewal and whatever it is held for, to the request that
@@ -225,46 +237,76 @@ inline std::optional<std::uint64_t> own_start(std::string_view command) { return
 // Each part is said as it changes and none is counted twice, so one start ending does not hide
 // another that has come since. `taken` is said before the line it was taken from is said
 // again, and `held` before `done`: a start is then on its way at every moment between.
+//
+// Not one asked for too long ago (too_late), wherever it is on that way: Spotify's thread
+// lets go of it once it comes to it, and nothing is to play for it. Each is counted with the
+// time it was asked at, so that those who ask know it as that time passes, without Spotify's
+// thread having to come to it first, which a sign-in in the browser can keep it from for
+// minutes. (Counted by its selection alone, one past its two minutes held back the game's
+// play, and the station's next try, until the thread was free to let go of it: the sixth
+// review of 2026-12-13.) But for the request that starts it: the last look at its time is
+// `sends`, and from a yes there to `sent` it is on its way whatever the time. That look and
+// `any` take the time (`clock`) with the lock held, so the two agree: a start `any` found too
+// late is found so by `sends` after it, and is not sent after something else was played in
+// its place.
 // Any thread.
 class OwnStarts {
 public:
     // The line as it is now: said under its lock, each time it changes.
     void lined(const std::deque<std::string>& commands) {
-        std::vector<std::uint64_t> starts;
+        std::vector<OwnStart> starts;
         for (const auto& waiting : commands)
-            if (const auto selection = own_start(waiting)) starts.push_back(*selection);
+            if (const auto start = own_start(waiting)) starts.push_back(*start);
         std::lock_guard lock(mutex_);
         in_line_ = std::move(starts);
     }
     // A command taken to be done, from the line or from what was held; and done with, however
     // it ended.
     void taken(std::string_view command) {
-        const auto selection = own_start(command);
-        if (!selection) return;
+        const auto start = own_start(command);
+        if (!start) return;
         std::lock_guard lock(mutex_);
-        doing_.push_back(*selection);
+        doing_.push_back(*start);
     }
     void done(std::string_view command) {
-        const auto selection = own_start(command);
-        if (!selection) return;
+        const auto start = own_start(command);
+        if (!start) return;
         std::lock_guard lock(mutex_);
-        if (const auto found = std::find(doing_.begin(), doing_.end(), *selection); found != doing_.end()) doing_.erase(found);
+        if (const auto found = std::find(doing_.begin(), doing_.end(), *start); found != doing_.end()) doing_.erase(found);
     }
-    // What is held now, when it is one (PlayHold's games_for).
-    void held(std::optional<std::uint64_t> selection) {
+    // What is held now, when it is one of the game's own (PlayHold's games_for), and since
+    // when it has waited (PlayHold's since: the time it was asked at, when it says one).
+    void held(std::optional<std::uint64_t> selection, std::uint64_t since) {
         std::lock_guard lock(mutex_);
-        held_ = selection;
+        held_ = selection ? std::optional(OwnStart{*selection, since}) : std::nullopt;
     }
-    bool any(std::uint64_t selection) const {
+    // The last look at a start's time, just before Spotify is told to play: whether it is
+    // still in time. When it is, and is one of the game's own, it is being sent from here
+    // until `sent` is said (once the request is over, however it went).
+    template <class Clock> bool sends(const Play& play, Clock&& clock) {
         std::lock_guard lock(mutex_);
-        const auto has = [&](const std::vector<std::uint64_t>& starts) { return std::find(starts.begin(), starts.end(), selection) != starts.end(); };
-        return has(in_line_) || has(doing_) || held_ == selection;
+        if (too_late(play, clock())) return false;
+        if (play.wanted_for) sending_ = *play.wanted_for;
+        return true;
+    }
+    void sent() {
+        std::lock_guard lock(mutex_);
+        sending_.reset();
+    }
+    template <class Clock> bool any(std::uint64_t selection, Clock&& clock) const {
+        std::lock_guard lock(mutex_);
+        if (sending_ == selection) return true;
+        const std::uint64_t now = clock();
+        const auto on_its_way = [&](const OwnStart& start) { return start.selection == selection && !too_late(start.at, now); };
+        return std::any_of(in_line_.begin(), in_line_.end(), on_its_way) || std::any_of(doing_.begin(), doing_.end(), on_its_way) || (held_ && on_its_way(*held_));
     }
 
 private:
     mutable std::mutex mutex_;
-    std::vector<std::uint64_t> in_line_, doing_;
-    std::optional<std::uint64_t> held_;
+    std::vector<OwnStart> in_line_, doing_;
+    std::optional<OwnStart> held_;
+    // (Spotify's thread sends one at a time.)
+    std::optional<std::uint64_t> sending_;
 };
 // The last of a start, in the order that matters. The token it is sent with is had first
 // (`token`: a renewal takes a moment, in which the player may ask something else). Then it is
@@ -366,6 +408,8 @@ public:
     // Whether what is held is one of the game's own; and the selection it is good for.
     bool games() const { return !held_.empty() && games_; }
     std::optional<std::uint64_t> games_for() const { return held_.empty() ? std::nullopt : play_of(held_).wanted_for; }
+    // Since when what is held has waited, from which its two minutes are counted (since_of).
+    std::uint64_t since() const { return since_; }
     // Let go of what is held (the player played something else, or signed out).
     void clear() {
         held_.clear();

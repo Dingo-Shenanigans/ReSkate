@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 
@@ -34,37 +35,57 @@ constexpr bool asked_lately(std::uint64_t now, std::uint64_t at) noexcept { retu
 // undid a pause: the fifth review of 2026-12-13.)
 //
 // `begun` is said by the game's thread that asks for the file, `taken` by the audio threads,
-// and `stopped` asked by the client thread; each value is one that can be read alone.
+// and `stopped` asked by the client thread. All that is known of the song is one value, and
+// each of them reads or changes it in one step: whether it is loading, whether it has counted,
+// for how long its sound has been taken without a stop (up to what counting takes), and when
+// the last of it was. What is read is then always of one song, and nothing waits, on the audio
+// threads or any other. (They were four values, changed one after the other: between a new
+// song's first block clearing "loading" and clearing what the song before it had proven, that
+// song's proof and its last sound, by then old, read as a stop, and Spotify was paused for a
+// tick with the new song's sound already taken. The sixth review of 2026-12-13.)
 class OwnSong {
 public:
     static constexpr std::uint64_t proven_ms = 1'000;
 
     // Its sound file was begun: another song, or the same one again.
-    void begun() noexcept { loading_.store(true, std::memory_order_release); }
+    void begun() noexcept { state_.fetch_or(loading, std::memory_order_acq_rel); }
     // A block of its sound was taken.
     void taken(std::uint64_t now) noexcept {
-        const auto last = last_.load(std::memory_order_relaxed);
-        if (loading_.exchange(false, std::memory_order_acq_rel)) {
-            // (The first of a song: its time starts here.)
-            proven_.store(false, std::memory_order_relaxed);
-            since_.store(now, std::memory_order_relaxed);
-        } else if (!proven_.load(std::memory_order_relaxed) && (last == 0 || !asked_lately(now, last))) {
-            since_.store(now, std::memory_order_relaxed); // (it had stopped before it counted: from the start)
+        auto was = state_.load(std::memory_order_acquire);
+        // (Whether it is a song's first block is as things were when the block came. A file
+        // begun while this block is being counted is of a song after it: left as loading, for
+        // that song's own first block.)
+        const bool came_loading = (was & loading) != 0;
+        for (;;) {
+            // (Another audio thread may have taken the song's first block meanwhile.)
+            const bool first = came_loading && (was & loading) != 0;
+            const auto last = was >> last_shift;
+            const bool had_proven = !first && (was & proven) != 0;
+            // (The first of a song: its time starts here. So it does for one that had stopped
+            // before it counted.)
+            const bool anew = first || (!had_proven && (last == 0 || !asked_lately(now, last)));
+            const auto run = anew ? 0 : std::min<std::uint64_t>(((was >> run_shift) & run_most) + elapsed(now, last), run_most);
+            const auto to = (std::max(last, now & last_most) << last_shift) | (run << run_shift) | (had_proven || run >= proven_ms ? proven : 0) |
+                            (came_loading ? 0 : was & loading);
+            if (state_.compare_exchange_weak(was, to, std::memory_order_acq_rel, std::memory_order_acquire)) return;
         }
-        if (elapsed(now, since_.load(std::memory_order_relaxed)) >= proven_ms) proven_.store(true, std::memory_order_relaxed);
-        last_.store(now, std::memory_order_relaxed);
     }
     // Whether it has stopped, by which Spotify is paused. `paused`: Spotify is paused by the
     // game now, which a song that is loading leaves as it is: what is said then is of the
     // song before it, whose sound was the last taken.
     bool stopped(std::uint64_t now, bool paused) const noexcept {
-        if (!paused && loading_.load(std::memory_order_acquire)) return false;
-        const auto last = last_.load(std::memory_order_relaxed);
-        return last != 0 && proven_.load(std::memory_order_relaxed) && !asked_lately(now, last);
+        const auto is = state_.load(std::memory_order_acquire);
+        if (!paused && (is & loading) != 0) return false;
+        const auto last = is >> last_shift;
+        return last != 0 && (is & proven) != 0 && !asked_lately(now, last);
     }
 
 private:
-    std::atomic<std::uint64_t> since_{}, last_{};
-    std::atomic<bool> loading_{}, proven_{};
+    // From the lowest bit: loading, counted, the run in milliseconds (11 bits: to 2047, which
+    // is past proven_ms), and the time of the last block in what is left (51 bits of
+    // milliseconds since the computer started; 0 while none was taken).
+    static constexpr std::uint64_t loading = 1, proven = 2, run_shift = 2, run_most = 0x7ff, last_shift = 13, last_most = (std::uint64_t{1} << 51) - 1;
+    static_assert(proven_ms <= run_most);
+    std::atomic<std::uint64_t> state_{};
 };
 } // namespace dingosdk::music_inject::policy

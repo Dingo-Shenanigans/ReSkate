@@ -414,10 +414,11 @@ PlayHold hold;
 std::uint64_t wait_until() { return std::max(quiet_until, renew_after); }
 
 // The starts of the game's own that are on its way (OwnStarts, spotify_web_wait.h): in line,
-// being started, or held. Nothing else is asked of the app meanwhile (start_kept). What is
-// held is said by the worker as it changes; the line where it changes, under its lock.
+// being started, or held, and not asked for too long ago. Nothing else is asked of the app
+// meanwhile (start_kept). What is held is said by the worker as it changes; the line where
+// it changes, under its lock.
 OwnStarts own_starts;
-void note_kept() { own_starts.held(hold.games_for()); }
+void note_kept() { own_starts.held(hold.games_for(), hold.since()); }
 // A command the worker has taken to do, until it is done with: counted as on its way.
 class Doing {
 public:
@@ -449,10 +450,11 @@ enum class Start {
 };
 Start start_playlist(const Play& play);
 // Whether a start is still wanted now (spotify_web_wait.h); said in the log when it is not.
+void say_too_late() { say(logging::Level::info, "the playlist is not started: it was asked for more than two minutes ago."); }
 Wanted wanted_now(const Play& play) {
     // (Nor one asked for too long ago, wherever the time went: start_within_ms.)
     if (too_late(play, GetTickCount64())) {
-        say(logging::Level::info, "the playlist is not started: it was asked for more than two minutes ago.");
+        say_too_late();
         return Wanted::no;
     }
     const auto is = wanted(play, external_player::selection(), external_player::game_paused());
@@ -944,7 +946,20 @@ Start start_playlist(const Play& play) {
     std::optional<Start> ended;
     const auto put = [&](const std::string& path) {
         Reply sent{};
-        switch (send_start([] { return token(); }, [&] { return wanted_now(play); }, [&](const std::string& bearer) { sent = api_with(bearer, L"PUT", path, body); })) {
+        // (The last look at its time is taken where those who ask whether it is on its way
+        // take theirs, OwnStarts' sends: from a yes there until the request is over it is
+        // being sent, whatever the time by then.)
+        const auto still_wanted = [&] {
+            const auto is = wanted_now(play);
+            if (is != Wanted::yes) return is;
+            if (own_starts.sends(play, [] { return GetTickCount64(); })) return Wanted::yes;
+            say_too_late();
+            return Wanted::no;
+        };
+        struct Sending {
+            ~Sending() { own_starts.sent(); }
+        } sending;
+        switch (send_start([] { return token(); }, still_wanted, [&](const std::string& bearer) { sent = api_with(bearer, L"PUT", path, body); })) {
         case Sent::later: ended = Start::later; break;
         case Sent::cancelled: ended = Start::done; break;
         case Sent::sent:
@@ -1199,7 +1214,7 @@ Again play_again_here(std::uint64_t within_ms, std::uint64_t selection) {
 }
 bool start_kept(std::uint64_t selection) noexcept {
     try {
-        return own_starts.any(selection);
+        return own_starts.any(selection, [] { return GetTickCount64(); });
     } catch (...) {
         return false;
     }
