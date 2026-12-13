@@ -57,7 +57,7 @@ float axis(std::int16_t value) { return std::clamp(static_cast<float>(value) / 3
 // ImGui's own stick scrolling only ever moves the focused window, which under a
 // pointer is usually the page itself, with nothing to scroll. It scrolls the
 // panel directly: wheel events would queue behind the pointer's moves and lag.
-void scroll(const ImGuiIO& io, float tilt, float scale) {
+void scroll(float tilt, float scale, float dt) {
     const float amount = std::copysign(std::clamp((std::abs(tilt) - left_dead_zone) / (1 - left_dead_zone), 0.0f, 1.0f), tilt);
     if (amount == 0.0f) return;
     const ImGuiContext& g = *GImGui;
@@ -65,7 +65,7 @@ void scroll(const ImGuiIO& io, float tilt, float scale) {
     // The nearest panel around it that can scroll.
     while (window && window->ScrollMax.y <= 0 && (window->Flags & ImGuiWindowFlags_ChildWindow)) window = window->ParentWindow;
     if (window && window->ScrollMax.y > 0)
-        ImGui::SetScrollY(window, window->Scroll.y - amount * scroll_speed * scale * io.DeltaTime);
+        ImGui::SetScrollY(window, window->Scroll.y - amount * scroll_speed * scale * dt);
 }
 
 // B goes to ImGui's own cancel while ImGui has something to cancel: a combo or
@@ -85,26 +85,74 @@ bool moved_away(ImVec2 position, ImVec2 before) {
 
 } // namespace
 
-void PadFeed::update(ImGuiIO& io, const PadState& input, float scale) {
+bool PadFeed::sample_idle(const PadState& input, float sample_dt) {
+    if (!input.connected) {
+        steady_ = 0;
+        rest_known_ = false;
+        pointing_ = false;
+        was_scrolling_ = false;
+        was_steering_ = false;
+        sampled_buttons_ = 0;
+        latched_presses_ = 0;
+        idle_sampled_ = false;
+        return buttons_ != 0;
+    }
+    const float dt = std::clamp(sample_dt, 0.0f, active_sample_dt);
+    const auto newly_pressed = static_cast<std::uint16_t>(input.buttons & ~sampled_buttons_);
+    latched_presses_ |= newly_pressed;
+    sampled_buttons_ = input.buttons;
+
+    const PointerFeel& feel = trackpad_ ? trackpad_feel : stick_feel;
+    const float raw_x = axis(input.right_x), raw_y = -axis(input.right_y);
+    if (std::abs(raw_x - last_x_) < rest_jitter && std::abs(raw_y - last_y_) < rest_jitter &&
+        std::sqrt(raw_x * raw_x + raw_y * raw_y) < rest_limit) {
+        steady_ += dt;
+        if (steady_ >= rest_seconds) {
+            rest_ = ImVec2(raw_x, raw_y);
+            rest_known_ = true;
+        }
+    } else {
+        steady_ = 0;
+    }
+    last_x_ = raw_x;
+    last_y_ = raw_y;
+
+    const float left_y = axis(input.left_y);
+    const bool scrolling = std::abs(left_y) > left_dead_zone;
+    const float x = raw_x - rest_.x, y = raw_y - rest_.y;
+    const float tilt = std::min(1.0f, std::sqrt(x * x + y * y));
+    const bool steering = rest_known_ && tilt > feel.dead_zone;
+    idle_sampled_ = true;
+    return input.buttons != 0 || input.buttons != buttons_ || latched_presses_ != 0 || scrolling || steering;
+}
+
+bool PadFeed::update(ImGuiIO& io, const PadState& input, float scale) {
     // A pad that went away lets go of everything it held.
     const PadState pad = input.connected ? input : PadState{};
-    const auto changed = static_cast<std::uint16_t>(pad.buttons ^ buttons_);
-    const auto pressed = static_cast<std::uint16_t>(pad.buttons & changed);
+    const auto effective_buttons = pad.connected ? static_cast<std::uint16_t>(pad.buttons | latched_presses_) : std::uint16_t{0};
+    latched_presses_ = 0;
+    sampled_buttons_ = pad.connected ? pad.buttons : std::uint16_t{0};
+    const auto changed = static_cast<std::uint16_t>(effective_buttons ^ buttons_);
+    const auto pressed = static_cast<std::uint16_t>(effective_buttons & changed);
     if (pad.connected) io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
     else io.BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
 
     // Only changes are sent: the keyboard shares Escape and the mouse shares the
     // left button, and a pad repeating "up" every frame would cancel them.
     for (const auto& button : focus_buttons)
-        if (changed & button.bit) io.AddKeyEvent(button.key, (pad.buttons & button.bit) != 0);
+        if (changed & button.bit) io.AddKeyEvent(button.key, (effective_buttons & button.bit) != 0);
     if (changed & button_b) {
-        const bool down = (pad.buttons & button_b) != 0;
+        const bool down = (effective_buttons & button_b) != 0;
         // The release goes to whichever key the press went to.
         if (down) back_key_ = imgui_cancels() ? ImGuiKey_GamepadFaceRight : ImGuiKey_Escape;
         io.AddKeyEvent(back_key_, down);
     }
-    scroll(io, axis(pad.left_y), scale);
-    buttons_ = pad.buttons;
+    const float left_y = axis(pad.left_y);
+    const bool scrolling = std::abs(left_y) > left_dead_zone;
+    const float scroll_dt = (!was_scrolling_ || idle_sampled_) ? std::min(io.DeltaTime, active_sample_dt) : io.DeltaTime;
+    scroll(left_y, scale, scroll_dt);
+    was_scrolling_ = pad.connected && scrolling;
+    buttons_ = effective_buttons;
 
     // Moving the focus hands the screen back to it: ImGui hides the focus while
     // a pointer moves, so the pointer goes away instead. Scrolling keeps both.
@@ -120,9 +168,10 @@ void PadFeed::update(ImGuiIO& io, const PadState& input, float scale) {
         steady_ = 0;
         rest_known_ = false;
         pointing_ = false;
+        was_steering_ = false;
     } else if (std::abs(raw_x - last_x_) < rest_jitter && std::abs(raw_y - last_y_) < rest_jitter &&
         std::sqrt(raw_x * raw_x + raw_y * raw_y) < rest_limit) {
-        steady_ += io.DeltaTime;
+        steady_ += idle_sampled_ ? std::min(io.DeltaTime, active_sample_dt) : io.DeltaTime;
         if (steady_ >= rest_seconds) {
             rest_ = ImVec2(raw_x, raw_y);
             rest_known_ = true;
@@ -147,11 +196,14 @@ void PadFeed::update(ImGuiIO& io, const PadState& input, float scale) {
                                                         : ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f);
     }
     if (pointing_ && steering) {
+        const float move_dt = (!was_steering_ || idle_sampled_) ? std::min(io.DeltaTime, active_sample_dt) : io.DeltaTime;
         const float speed = (tilt - feel.dead_zone) / (1 - feel.dead_zone);
-        const float step = (feel.squared ? speed * speed : speed) * feel.speed * scale * io.DeltaTime / tilt;
+        const float step = (feel.squared ? speed * speed : speed) * feel.speed * scale * move_dt / tilt;
         pointer_.x += x * step;
         pointer_.y += y * step;
     }
+    was_steering_ = pad.connected && pointing_ && steering;
+    idle_sampled_ = false;
     if (pointing_) {
         pointer_.x = std::clamp(pointer_.x, 0.0f, std::max(0.0f, io.DisplaySize.x - 1));
         pointer_.y = std::clamp(pointer_.y, 0.0f, std::max(0.0f, io.DisplaySize.y - 1));
@@ -166,6 +218,7 @@ void PadFeed::update(ImGuiIO& io, const PadState& input, float scale) {
         io.AddMouseButtonEvent(ImGuiMouseButton_Left, click);
     }
     io.MouseDrawCursor = pointing_;
+    return pad.connected && (effective_buttons != 0 || changed != 0 || scrolling || steering);
 }
 
 namespace {
