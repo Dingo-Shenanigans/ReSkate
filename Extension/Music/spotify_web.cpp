@@ -413,10 +413,32 @@ PlayHold hold;
 // nothing said, there being no token to start it with.
 std::uint64_t wait_until() { return std::max(quiet_until, renew_after); }
 
-// Whether a start of the game's own is held, or is being started now that it is due: nothing
-// else is asked of the app meanwhile (start_kept). Said by the worker as it changes.
-std::atomic<bool> start_kept_value{};
-void note_kept() { start_kept_value.store(hold.games(), std::memory_order_relaxed); }
+// The starts of the game's own that are on its way (OwnStarts, spotify_web_wait.h): in line,
+// being started, or held. Nothing else is asked of the app meanwhile (start_kept). What is
+// held is said by the worker as it changes; the line where it changes, under its lock.
+OwnStarts own_starts;
+void note_kept() { own_starts.held(hold.games_for()); }
+// A command the worker has taken to do, until it is done with: counted as on its way.
+class Doing {
+public:
+    Doing() = default;
+    explicit Doing(std::string_view command) { take(command); }
+    Doing(const Doing&) = delete;
+    Doing& operator=(const Doing&) = delete;
+    ~Doing() { end(); }
+    void take(std::string_view command) {
+        end();
+        command_ = command;
+        own_starts.taken(command_);
+    }
+    void end() noexcept {
+        if (!command_.empty()) own_starts.done(command_);
+        command_.clear();
+    }
+
+private:
+    std::string command_;
+};
 
 // Starts a playlist. `play`: the start as it waited in line, asked once more whether it is
 // still wanted just before Spotify is told to play.
@@ -428,6 +450,11 @@ enum class Start {
 Start start_playlist(const Play& play);
 // Whether a start is still wanted now (spotify_web_wait.h); said in the log when it is not.
 Wanted wanted_now(const Play& play) {
+    // (Nor one asked for too long ago, wherever the time went: start_within_ms.)
+    if (too_late(play, GetTickCount64())) {
+        say(logging::Level::info, "the playlist is not started: it was asked for more than two minutes ago.");
+        return Wanted::no;
+    }
     const auto is = wanted(play, external_player::selection(), external_player::game_paused());
     if (is == Wanted::later) say(logging::Level::info, "the playlist the game was to start again in Spotify's app is kept for when the game plays again: the game has the music paused.");
     if (is == Wanted::no) say(logging::Level::info, "the playlist the game was to start again in Spotify's app is let go: the player has asked something else of their music since.");
@@ -493,6 +520,7 @@ void play_picked(std::string command) {
 void start_waiting_play() {
     if (GetTickCount64() < wait_until()) return;
     std::string command;
+    Doing doing;
     bool newer{};
     {
         std::lock_guard lock(mutex);
@@ -502,6 +530,8 @@ void start_waiting_play() {
         if (found != commands.end() && found->starts_with("play ")) {
             command = std::move(*found);
             commands.erase(found);
+            doing.take(command); // (before the line is said again: OwnStarts)
+            own_starts.lined(commands);
         }
         // (A pick or a let-go waiting in line is newer than the one held. A pick taken here is the
         // last of them: line_up keeps no other with it.)
@@ -509,8 +539,11 @@ void start_waiting_play() {
     }
     if (!command.empty()) play_picked(std::move(command));
     else if (newer) hold.clear();
-    else if (auto due = due_now(); !due.empty()) run_play(due);
-    note_kept();
+    else if (auto due = due_now(); !due.empty()) {
+        doing.take(due); // (it was held until now, and is said held until the next note_kept)
+        run_play(due);
+    }
+    note_kept(); // (before `doing` ends)
 }
 // Asked at the pace above. A wait Spotify asked for (a 429's Retry-After) is waited out when it
 // is short, and the same is asked again, twice at the most; while a longer one lasts, Spotify is
@@ -985,13 +1018,19 @@ void run() noexcept {
         // (A playlist held comes first, once nothing it waited on is left: Spotify's wait is
         // over, and for one of the game's own the game's music plays. due_now.)
         std::string command = due_now();
+        // (On its way from here until this turn of the loop is over, whatever it comes to:
+        // said held until the note_kept below, and counted as being done from now.)
+        Doing doing(command);
         if (command.empty()) note_kept(); // (one let go of while it waited is no longer held)
         bool held{};
         {
             std::unique_lock lock(mutex);
             // (One picked since, waiting in line, is the newer: it is started instead. A let-go
             // waiting means the player has played something else.)
-            if (!command.empty() && std::any_of(commands.begin(), commands.end(), [](const std::string& waiting) { return waiting.starts_with("play ") || waiting == "unpick"; })) command.clear();
+            if (!command.empty() && std::any_of(commands.begin(), commands.end(), [](const std::string& waiting) { return waiting.starts_with("play ") || waiting == "unpick"; })) {
+                command.clear();
+                doing.end();
+            }
             held = !command.empty();
             if (command.empty()) {
                 is_busy = false;
@@ -1008,6 +1047,8 @@ void run() noexcept {
                 }
                 command = std::move(commands.front());
                 commands.pop_front();
+                doing.take(command); // (before the line is said again: OwnStarts)
+                own_starts.lined(commands);
             }
             is_busy = command != "queue" && command != "unpick"; // (a look at the queue is not something the player waits on)
         }
@@ -1055,6 +1096,7 @@ void ask(std::string command) {
         std::lock_guard lock(mutex);
         // (Of picks and let-gos, only the last asked for matters: spotify_web_wait.h.)
         line_up(commands, std::move(command));
+        own_starts.lined(commands);
     }
     wake.notify_one();
 }
@@ -1125,7 +1167,8 @@ void start_picked(const std::string& playlist, const std::string& track, std::op
     // (Played in Spotify's app: a device whose connection to Spotify has dropped is not to take
     // the playing back over it once it is on again, spotify_device.h.)
     spotify_device::let_go();
-    ask(play_command(playlist, track, wanted_for));
+    // (With the time it is asked at: it is made within two minutes of now, or not at all.)
+    ask(play_command(playlist, track, wanted_for, GetTickCount64()));
 }
 } // namespace
 void play(const std::string& playlist, const std::string& track) {
@@ -1154,7 +1197,13 @@ Again play_again_here(std::uint64_t within_ms, std::uint64_t selection) {
     start_picked(pick->playlist, pick->track, selection);
     return Again::started;
 }
-bool start_kept() noexcept { return start_kept_value.load(std::memory_order_relaxed); }
+bool start_kept(std::uint64_t selection) noexcept {
+    try {
+        return own_starts.any(selection);
+    } catch (...) {
+        return false;
+    }
+}
 std::vector<Playlist> playlists() {
     std::lock_guard lock(mutex);
     return known;

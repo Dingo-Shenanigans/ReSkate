@@ -5,6 +5,7 @@
 #include "youtube_music.h"
 #include "external_player.h"
 #include "external_player_policy.h"
+#include "music_inject_policy.h"
 #include "spotify_station.h"
 #include "spotify_web.h"
 #include "music_listen_runtime.h"
@@ -39,10 +40,9 @@ std::atomic<float> loudness{1.0f};
 std::atomic<std::uint64_t> expect_until{};
 char station_file[120]{};
 std::atomic<std::uint64_t> last_replaced{}; // GetTickCount64 of the last block replaced
-// The same for the station's own song (0: none yet), when the blocks that one belongs to began
-// to come without a stop, and when its sound file was last begun: by these the song is known
-// to have stopped while a speaker's goes on (external_player_policy.h's own_stopped).
-std::atomic<std::uint64_t> own_replaced{}, own_since{}, own_begun{};
+// The station's own song as its sound is taken and its file begun, by which it is known to
+// have stopped while a speaker's goes on (music_inject_policy.h).
+policy::OwnSong own_song;
 std::atomic<std::uint64_t> replaced_blocks{}, replaced_frames{};
 
 // The game's players of sound files seen so far, for the log and the console: what each was
@@ -319,10 +319,7 @@ std::uint64_t process_hook(std::uintptr_t player, std::uintptr_t mixer) {
             if (replace(reader, buffer, frames, channels, rate)) {
                 const auto replaced_at = GetTickCount64();
                 last_replaced.store(replaced_at, std::memory_order_relaxed);
-                if (stations_own) {
-                    if (replaced_at - own_replaced.load(std::memory_order_relaxed) >= external_player::policy::asked_within_ms) own_since.store(replaced_at, std::memory_order_relaxed);
-                    own_replaced.store(replaced_at, std::memory_order_relaxed);
-                }
+                if (stations_own) own_song.taken(replaced_at);
                 replaced_blocks.fetch_add(1, std::memory_order_relaxed);
                 replaced_frames.fetch_add(frames, std::memory_order_relaxed);
                 if (seen) seen->replaced.fetch_add(1, std::memory_order_relaxed);
@@ -364,7 +361,7 @@ void command_hook(std::uintptr_t player, int command, std::uintptr_t arguments) 
                 if (const auto until = expect_until.load(std::memory_order_relaxed); until && GetTickCount64() < until && length) {
                     expect_until.store(0, std::memory_order_relaxed);
                     std::memcpy(station_file, seen->name, sizeof(station_file));
-                    own_begun.store(GetTickCount64(), std::memory_order_relaxed);
+                    own_song.begun();
                 }
                 seen->seconds.store(0, std::memory_order_relaxed);
                 seen->requests.fetch_add(1, std::memory_order_relaxed);
@@ -458,7 +455,7 @@ bool spatial_active() noexcept {
 bool flowing() noexcept {
     // (As tick() tells it, to turn Spotify's own output down.)
     return hooked.load(std::memory_order_relaxed) && spotify_station::active() && which.load(std::memory_order_relaxed) != 0 &&
-           GetTickCount64() - last_replaced.load(std::memory_order_relaxed) < 700;
+           policy::asked_lately(GetTickCount64(), last_replaced.load(std::memory_order_relaxed));
 }
 
 void tick() noexcept {
@@ -488,31 +485,31 @@ void tick() noexcept {
     // the game stops asking for the song's sound (the player paused the game's music), Spotify
     // is paused, and kept down for the moment that takes; it plays again when the game does.
     // (The station's own song's sound, when a speaker's in the world goes on asking for it:
-    // external_player_policy.h's own_stopped. The times are the audio thread's, which may be
-    // a moment ahead of this one's.)
+    // music_inject_policy.h's OwnSong. The times are the audio threads', which may be a moment
+    // ahead of this one's: elapsed.)
     if (started || device || tube) {
-        static bool flowing{}, paused{};
+        static bool flowing{}, paused{}, paused_stopped{};
         static std::uint64_t paused_for{};
-        const auto since = now - last_replaced.load(std::memory_order_relaxed);
-        const auto own = own_replaced.load(std::memory_order_relaxed), own_from = own_since.load(std::memory_order_relaxed);
-        // (Begun in the same moment as its last sound counts as begun since: the song before it
-        // gave that sound, and this one's is yet to come.)
-        const bool own_stopped = own && external_player::policy::own_stopped(now > own ? now - own : 0, own > own_from ? own - own_from : 0, own_begun.load(std::memory_order_relaxed) >= own);
-        const bool flows = on && since < external_player::policy::asked_within_ms && !own_stopped;
+        const auto since = policy::elapsed(now, last_replaced.load(std::memory_order_relaxed));
+        const bool flows = on && since < policy::asked_within_ms && !own_song.stopped(now, paused);
         if (flows != flowing) {
             flowing = flows;
             // (The game's own doing, not something the player asked of Spotify: external_player.h.)
             if (!flows && on) {
                 // (The music as the player has it now is what is paused, and what is played
-                // again below.)
+                // again below; not music they had stopped themselves before this.)
                 paused_for = external_player::selection();
+                paused_stopped = external_player::paused_by_player();
                 external_player::send(external_player::Command::pause, false);
                 paused = true;
             } else if (flows && paused) {
                 // (Not when the player has asked something else of their music meanwhile, a
-                // pause too, nor ahead of a playlist the game is about to start for them: it
-                // was asked to play whatever they had done. external_player_policy.h's resumes.)
-                if (external_player::policy::resumes(external_player::selection(), paused_for, spotify_station::taking_over() || spotify_web::start_kept()))
+                // pause too, nor music they had stopped before the game paused it, nor ahead
+                // of a playlist the game is about to start for them: it was asked to play
+                // whatever they had done. external_player_policy.h's resumes.)
+                const auto selection = external_player::selection();
+                if (external_player::policy::resumes(selection, paused_for, spotify_station::taking_over() || spotify_web::start_kept(selection),
+                        paused_stopped || external_player::paused_by_player()))
                     external_player::send(external_player::Command::play, false);
                 paused = false;
             }

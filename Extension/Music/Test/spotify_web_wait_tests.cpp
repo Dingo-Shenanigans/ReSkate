@@ -11,7 +11,11 @@
 
 using dingosdk::spotify_web::Device;
 using dingosdk::spotify_web::DevicePick;
+using dingosdk::spotify_web::OwnStarts;
 using dingosdk::spotify_web::PlayHold;
+using dingosdk::spotify_web::own_start;
+using dingosdk::spotify_web::start_within_ms;
+using dingosdk::spotify_web::too_late;
 using dingosdk::spotify_web::device_to_start;
 using dingosdk::spotify_web::line_up;
 using dingosdk::spotify_web::Play;
@@ -30,6 +34,10 @@ namespace {
 struct Line {
     std::deque<std::string> commands;
     PlayHold hold;
+    // (Whether a start of the game's own is on its way, said as the thread says it: the line
+    // each time it changes, what is being done from when it is taken until it is done with,
+    // and what is held, before that.)
+    OwnStarts own;
     std::vector<std::string> sent;
     // (For a start the game asked for by itself, as run_play and start_playlist have them: the
     // player's selection now, and whether the game has their music paused. Null: neither.)
@@ -44,21 +52,30 @@ struct Line {
     // wait it has asked for that way.
     std::optional<std::uint64_t> lookup_refused_until;
     std::uint64_t refused_until{};
+    // How long the next list of players takes to come, once.
+    std::uint64_t lookup_takes{};
 
-    void ask(std::string command) { line_up(commands, std::move(command)); }
-    Wanted wanted(const Play& play) const { return dingosdk::spotify_web::wanted(play, selection ? *selection : 0, game_paused && *game_paused); }
+    void ask(std::string command) {
+        line_up(commands, std::move(command));
+        own.lined(commands);
+    }
+    // (wanted_now: not one asked for too long ago either.)
+    Wanted wanted(const Play& play, std::uint64_t now) const {
+        return too_late(play, now) ? Wanted::no : dingosdk::spotify_web::wanted(play, selection ? *selection : 0, game_paused && *game_paused);
+    }
     bool game_is_paused() const { return game_paused && *game_paused; }
     // (wait_until: the wait there is, the one asked here with it.)
     std::uint64_t quiet(std::uint64_t quiet_until) const { return std::max(quiet_until, refused_until); }
     void send(const std::string& command, std::uint64_t now, std::uint64_t quiet_until) {
         const auto play = play_of(command);
-        switch (wanted(play)) { // (run_play)
+        switch (wanted(play, now)) { // (run_play)
         case Wanted::no: return;
         case Wanted::later: return hold.keep(command, now);
         case Wanted::yes: break;
         }
         ++lookups;
         if (during_lookup) std::exchange(during_lookup, {})();
+        now += std::exchange(lookup_takes, 0);
         if (lookup_refused_until) { // (start_playlist's Start::wait)
             refused_until = *std::exchange(lookup_refused_until, std::nullopt);
             hold.again(command, now, quiet(quiet_until));
@@ -71,22 +88,34 @@ struct Line {
                 if (during_renewal) std::exchange(during_renewal, {})();
                 return std::string("token");
             },
-            [&] { return wanted(play); }, [&](const std::string&) { sent.push_back(play_command(play.playlist, play.track)); });
+            [&] { return wanted(play, now); }, [&](const std::string&) { sent.push_back(play_command(play.playlist, play.track)); });
         if (did == Sent::later) hold.keep(command, now);
     }
-    void take(std::uint64_t now, std::uint64_t quiet_until) {
+    // (run: what was held and is due comes first, unless a newer pick or a let-go waits in
+    // line; then each command in turn. `one`: no more than the first of those, so that what
+    // happens between two of them can be said.)
+    void take(std::uint64_t now, std::uint64_t quiet_until, bool one = false) {
         const auto newer = [&] { return std::any_of(commands.begin(), commands.end(), [](const std::string& waiting) { return waiting.starts_with("play ") || waiting == "unpick"; }); };
         for (;;) {
             // (due_now: one of the game's own is due only while it is wanted.)
-            if (auto due = hold.due(now, quiet(quiet_until), hold.held_wanted(selection ? *selection : 0, game_is_paused())); !due.empty() && !newer()) send(due, now, quiet_until);
+            auto doing = hold.due(now, quiet(quiet_until), hold.held_wanted(selection ? *selection : 0, game_is_paused()));
+            own.taken(doing);
+            if (!doing.empty() && !newer()) send(doing, now, quiet_until);
+            own.held(hold.games_for());
+            own.done(doing);
             if (commands.empty()) return;
-            auto command = std::move(commands.front());
+            doing = std::move(commands.front());
             commands.pop_front();
-            if (command == "unpick" || command == "logout") {
+            own.taken(doing);
+            own.lined(commands);
+            if (doing == "unpick" || doing == "logout") {
                 hold.clear();
-            } else if (command.starts_with("play ")) {
-                if (auto play = hold.picked(std::move(command), now, quiet(quiet_until)); !play.empty()) send(play, now, quiet_until);
+            } else if (doing.starts_with("play ")) {
+                if (auto play = hold.picked(doing, now, quiet(quiet_until)); !play.empty()) send(play, now, quiet_until);
             }
+            own.held(hold.games_for());
+            own.done(doing);
+            if (one) return;
         }
     }
 };
@@ -104,7 +133,7 @@ struct Game {
     DevicePick device_pick;
     std::uint64_t selection{};
     // (`paused`: external_player's paused_by_player, the last they asked being for it to stop.)
-    bool device{true}, game_paused{}, signed_in{true}, paused{}, stopped_paused{};
+    bool device{true}, game_paused{}, signed_in{true}, paused{}, stopped_paused{}, paused_stopped{};
     std::vector<std::string> loaded, app;
     std::uint64_t stopped_for{}, paused_for{};
     int tries{}, pressed{};
@@ -124,7 +153,7 @@ struct Game {
             device_pick.picked(playlist, {}, now, selection);
             loaded.push_back(playlist);
         } else {
-            line.ask(play_command(playlist, {}, wanted_for));
+            line.ask(play_command(playlist, {}, wanted_for, now));
         }
     }
     // (Whether they stopped it is said before the selection is counted, as external_player.cpp
@@ -142,23 +171,28 @@ struct Game {
     }
     void pause() {
         asked(true);
-        if (!device) app.push_back("pause");
+        (device ? asked_of_device : app).push_back("pause");
     }
     // Skipped, or asked to play what there is: counted, and music asked for.
     void skip() { asked(false); }
     // The game's own music pauses (it stops asking for the song's sound), and plays again:
     // music_inject.cpp, which pauses the player's music and asks for it to play again when it
-    // is still the music it paused, and no playlist of the game's own is about to start: the
-    // station's first try is yet to be made (spotify_station::taking_over), or the playlist it
-    // asked for is held (spotify_web::start_kept, said by Spotify's thread: the line's hold as
-    // it is).
+    // is still the music it paused, the player had not stopped it themselves, and no playlist
+    // of the game's own is about to start: the station's first try is yet to be made
+    // (spotify_station::taking_over), or the playlist it asked for is on its way
+    // (spotify_web::start_kept, as Spotify's thread and the line say it: the line's `own`,
+    // for the selection there is now). The same is asked of the game's own device while that
+    // is the player (`asked_of_device`).
+    std::vector<std::string> asked_of_device;
+    bool on_its_way() const { return line.own.any(selection); }
     void game_pauses() {
         paused_for = selection;
-        if (!device) app.push_back("pause");
+        paused_stopped = paused;
+        (device ? asked_of_device : app).push_back("pause");
         game_paused = true;
     }
     void game_plays() {
-        if (player::resumes(selection, paused_for, (trying && tries == 0) || line.hold.games()) && !device) app.push_back("play");
+        if (player::resumes(selection, paused_for, (trying && tries == 0) || on_its_way(), paused_stopped || paused)) (device ? asked_of_device : app).push_back("play");
         game_paused = false;
     }
     void leave() {
@@ -189,9 +223,9 @@ struct Game {
     void try_again(std::uint64_t now, bool heard = false) {
         if (!trying) return;
         // (Held while the game has the music paused, and while the playlist of the first try
-        // is held to be started, through that pause or a wait of Spotify's:
-        // spotify_web::start_kept.)
-        const auto did = station::take_over(station::wanted(selection, stopped_for, stopped_paused), game_paused || line.hold.games(), heard, tries, [&] {
+        // is on its way: in line, being started, or held through that pause or a wait of
+        // Spotify's. spotify_web::start_kept.)
+        const auto did = station::take_over(station::wanted(selection, stopped_for, stopped_paused), game_paused || line.own.any(stopped_for), heard, tries, [&] {
             // (play_again_here)
             if (selection != stopped_for) return station::Playlist::cancelled;
             if (!signed_in) return station::Playlist::none;
@@ -550,7 +584,7 @@ int main() {
         game.play("A", 1'000);
         game.stopped();
         game.try_again(6'500);
-        check(game.line.commands == std::deque<std::string>{play_command("A", {}, game.stopped_for)}, "the first try puts A in line, with the selection it is good for");
+        check(game.line.commands == std::deque<std::string>{play_command("A", {}, game.stopped_for, 6'500)}, "the first try puts A in line, with the selection it is good for and the time it was asked at");
         game.play("B", 6'600);
         game.line.take(8'000, 0);
         game.try_again(9'500);
@@ -709,7 +743,7 @@ int main() {
         out_behind.stopped();
         out_behind.try_again(6'500);
         out_behind.logout();
-        check(out_behind.line.commands == std::deque<std::string>{play_command("A", {}, out_behind.stopped_for), "logout"}, "A is in line before the sign-out");
+        check(out_behind.line.commands == std::deque<std::string>{play_command("A", {}, out_behind.stopped_for, 6'500), "logout"}, "A is in line before the sign-out");
         out_behind.line.take(8'000, 0);
         out_behind.logged_out();
         out_behind.try_again(9'500);
@@ -990,9 +1024,10 @@ int main() {
         Game late;
         kept(late);
         late.game_plays();
-        late.line.take(8'000 + PlayHold::most_held_ms, 500'000);
+        // (Two minutes from when A was asked for, at 6'500: kept.)
+        late.line.take(6'500 + PlayHold::most_held_ms, 500'000);
         check(late.line.hold.holding(), "a wait of Spotify's that goes on: A is held for two minutes");
-        late.line.take(8'000 + PlayHold::most_held_ms + 1, 500'000);
+        late.line.take(6'500 + PlayHold::most_held_ms + 1, 500'000);
         late.line.take(500'000, 500'000);
         check(!late.line.hold.holding() && late.line.lookups == 0 && late.line.sent.empty(), "and let go past them, nothing started when the wait ends");
 
@@ -1027,11 +1062,11 @@ int main() {
         plain.game_plays();
         check(plain.app == std::vector<std::string>{"pause", "play", "pause"}, "skipped while the game had it paused: theirs as they left it, and not asked to play");
 
-        // From one wait to the other, two minutes in all, counted from the first: at two
-        // minutes A is started, a moment past them it is not, nor after 90 s of each (which
-        // made 180 s, each wait counting its own).
+        // From one wait to the other, two minutes in all, counted from when A was asked for
+        // (at 6'500): at two minutes A is started, a moment past them it is not, nor after
+        // 90 s of each (which made 180 s, each wait counting its own).
         for (const std::uint64_t over : {0ull, 1ull, 60'000ull}) {
-            // Spotify's wait first (A is held from 6'600, for 90 s), then the game's pause.
+            // Spotify's wait first (for 90 s), then the game's pause.
             Game first;
             first.play("A", 1'000);
             first.stopped();
@@ -1041,17 +1076,304 @@ int main() {
             first.line.take(96'600, 96'600);
             check(first.line.sent.empty() && first.line.hold.games(), "Spotify's wait over with the game paused: A is held on");
             first.game_plays();
-            first.line.take(6'600 + PlayHold::most_held_ms + over, 96'600);
+            first.line.take(6'500 + PlayHold::most_held_ms + over, 96'600);
             check(first.line.sent == (over ? none : a_once), over ? "Spotify's wait, then the game's pause, past two minutes: A is not started" : "Spotify's wait, then the game's pause, two minutes in all: A is started");
-            // The game's pause first (A is held from 8'000), then Spotify's wait.
+            // The game's pause first, then Spotify's wait.
             Game second;
             kept(second);
             second.game_plays();
-            second.line.lookup_refused_until = 8'000 + PlayHold::most_held_ms + over;
+            second.line.lookup_refused_until = 6'500 + PlayHold::most_held_ms + over;
             second.line.take(98'000, 0);
             check(second.line.hold.holding() == !over, over ? "the game's pause, then a wait of Spotify's that ends past two minutes: A is not held for it" : "the game's pause, then a wait of Spotify's that ends at two minutes: A is held for it");
-            second.line.take(8'000 + PlayHold::most_held_ms + over, 0);
+            second.line.take(6'500 + PlayHold::most_held_ms + over, 0);
             check(second.line.sent == (over ? none : a_once), over ? "and is not started when that wait ends" : "and is started when it ends");
+        }
+    }
+    {
+        // The fifth review of 2026-12-13.
+        const std::vector<std::string> none, a_once{"play A"}, one_pause{"pause"}, two_pauses{"pause", "pause"}, three_pauses{"pause", "pause", "pause"}, pause_play{"pause", "play"};
+        // A start says when it was asked for, and is read back with it.
+        check(play_command("A", {}, 7, 6'500) == "play A for=7 at=6500" && play_command("A", "spotify:track:a", std::nullopt, 5) == "play A spotify:track:a at=5", "a start with its time: written last");
+        const auto timed = play_of("play A spotify:track:a for=7 at=6500");
+        check(timed.playlist == "A" && timed.track == "spotify:track:a" && timed.wanted_for == 7u && timed.at == 6'500u, "and read back, with all it had");
+        check(play_of("play A at=9").at == 9u && !play_of("play A at=9").wanted_for && play_of("play A at=9").track.empty() && !play_of("play A for=7").at, "the time alone, and none");
+        // Two minutes from then, to the millisecond, wherever they went.
+        const auto asked = play_of(play_command("A", {}, 7, 6'500));
+        check(!too_late(asked, 6'500) && !too_late(asked, 6'500 + start_within_ms) && too_late(asked, 6'500 + start_within_ms + 1), "too late a moment past two minutes from when it was asked for, not at them");
+        check(!too_late(asked, 0) && !too_late(play_of("play A for=7"), 1'000'000'000), "a clock behind its time, and a start with no time: never too late");
+        check(own_start(play_command("A", {}, 7, 6'500)) == 7u && !own_start(play_command("A", {}, std::nullopt, 6'500)) && !own_start("unpick") && !own_start("queue") && !own_start("logout"),
+            "the game's own starts are told from the player's picks and from other commands, with the selection they are good for");
+
+        // On its way, part by part: in line, being done, held; and one ending does not hide
+        // another that came since.
+        {
+            const auto a = play_command("A", {}, 7, 1'000), b = play_command("B", {}, 9, 2'000), mine = play_command("C", {}, std::nullopt, 3'000);
+            OwnStarts own;
+            std::deque<std::string> line{a};
+            check(!own.any(7) && !own.any(0), "nothing said: nothing on its way");
+            own.lined(line);
+            check(own.any(7), "one of the game's own in line: on its way");
+            check(!own.any(8) && !own.any(9), "for the selection it is good for, and no other");
+            own.taken(a);
+            line.clear();
+            own.lined(line);
+            check(own.any(7), "taken from the line to be started: still on its way");
+            line.push_back(b);
+            own.lined(line);
+            own.held(std::nullopt);
+            own.done(a);
+            check(!own.any(7) && own.any(9), "the first is done with, with another put in line meanwhile: that one is on its way, for its own selection");
+            own.taken(b);
+            line.clear();
+            own.lined(line);
+            own.held(9);
+            own.done(b);
+            check(own.any(9) && !own.any(7), "held for later: on its way");
+            own.held(std::nullopt);
+            check(!own.any(9), "let go of: nothing on its way");
+            line.push_back(mine);
+            own.lined(line);
+            own.taken(mine);
+            check(!own.any(0) && !own.any(7) && !own.any(9), "a pick of the player's own is not one, in line or being started");
+            own.done(mine);
+            check(!own.any(0) && !own.any(9), "nor does it take one away as it ends");
+            // (Two for the same selection: one ending leaves the other.)
+            own.taken(a);
+            own.taken(a);
+            own.done(a);
+            check(own.any(7), "two being done for one selection, one done with: the other is on its way");
+            own.done(a);
+            own.done(a);
+            check(!own.any(7), "both done with: none, and one more ending takes nothing away");
+        }
+
+        // Must-fix 1. The device gives up and the station's first try puts A in line. Until A
+        // is started nothing else is asked of the app, wherever A is on its way.
+        const auto refused = [](Game& game) {
+            game.play("A", 1'000);
+            game.stopped();
+            game.try_again(6'500);
+        };
+        {
+            // Spotify's thread takes A while the game has the music paused, then the game plays.
+            Game game;
+            refused(game);
+            game.game_pauses();
+            game.line.take(8'000, 0);
+            game.game_plays();
+            check(game.app == one_pause, "A taken while the game was paused, then the game plays: no play is asked ahead of A");
+            game.line.take(8'300, 0);
+            check(game.line.sent == a_once && game.app == one_pause && !game.on_its_way(), "A is started once, and is on its way no longer");
+        }
+        {
+            // The game plays again before Spotify's thread has taken A from the line.
+            Game game;
+            refused(game);
+            check(game.on_its_way(), "A in line: on its way from the moment it was asked for");
+            game.game_pauses();
+            game.game_plays();
+            check(game.app == one_pause, "the game pauses and plays with A still in line: no play is asked ahead of A");
+            game.try_again(9'500);
+            check(game.pressed == 0 && game.tries == 1, "nor by the station's next try");
+            game.line.take(9'600, 0);
+            check(game.line.sent == a_once && game.app == one_pause, "A is started once");
+        }
+        {
+            // The game pauses and plays while A's players are listed.
+            Game game;
+            refused(game);
+            game.line.during_lookup = [&] {
+                check(game.on_its_way(), "A's players being listed: on its way");
+                game.game_pauses();
+                game.game_plays();
+            };
+            game.line.take(6'600, 0);
+            check(game.app == one_pause && game.line.sent == a_once, "the game pauses and plays during A's lookup: no play is asked ahead of A, which is started once");
+        }
+        {
+            // The list of players takes longer than the time between two tries: the station's
+            // next try comes with it still out, and no game pause at all.
+            Game game;
+            refused(game);
+            game.line.during_lookup = [&] { game.try_again(9'500); };
+            game.line.take(6'600, 0);
+            check(game.pressed == 0 && game.tries == 1 && game.app == none, "the station's next try with A's lookup still out: the app is not asked to play");
+            check(game.line.sent == a_once, "A is started once");
+            game.try_again(12'500, true);
+            check(!game.trying && game.app == none, "and with its sound coming, nothing else was ever asked of the app");
+        }
+        {
+            // The same slow list after A was held through a game pause.
+            Game game;
+            refused(game);
+            game.game_pauses();
+            game.line.take(8'000, 0);
+            game.game_plays();
+            game.line.during_lookup = [&] { game.try_again(18'500); };
+            game.line.take(15'600, 0);
+            check(game.pressed == 0 && game.app == one_pause && game.line.sent == a_once, "held through a game pause, then a slow lookup with a try in it: only the game's pause, and A once");
+        }
+        {
+            // On its way no longer once it is let go, replaced, too late or done: the game's
+            // own pause and play are then as they always were.
+            Game cancelled;
+            refused(cancelled);
+            cancelled.pause();
+            check(!cancelled.on_its_way(), "paused by the player with A in line: A is not on its way for the music as they have it now");
+            cancelled.line.take(8'000, 0);
+            check(cancelled.line.sent.empty() && !cancelled.on_its_way() && !cancelled.line.own.any(cancelled.stopped_for), "and is let go when its turn comes");
+            // (So a start the player has moved on from holds nothing back: A still in line,
+            // Spotify's thread being busy, they skip, and the game pauses and plays. Its play
+            // is asked, for the music they skipped to.)
+            Game moved;
+            refused(moved);
+            moved.skip();
+            moved.game_pauses();
+            moved.game_plays();
+            check(moved.app == pause_play, "skipped with A still in line, then the game pauses and plays: its play is asked");
+            moved.line.take(9'000, 0);
+            check(moved.line.sent.empty(), "and A is not started");
+            Game replaced;
+            refused(replaced);
+            replaced.play("B", 7'000);
+            check(!replaced.on_its_way(), "B picked with A in line: A is replaced in it, at once");
+            Game expired;
+            refused(expired);
+            expired.game_pauses();
+            expired.line.take(6'600, 0);
+            expired.line.take(6'500 + start_within_ms, 0);
+            check(expired.on_its_way(), "A held through a pause of the game's, at two minutes: on its way");
+            expired.line.take(6'500 + start_within_ms + 1, 0);
+            check(!expired.on_its_way() && expired.line.sent.empty(), "held past its two minutes: let go, and on its way no longer");
+            expired.game_plays();
+            check(expired.app == pause_play, "and the game asks for its music again as it plays: nothing else is to start");
+            Game too_long;
+            refused(too_long);
+            too_long.line.take(6'600, 500'000);
+            check(!too_long.on_its_way() && !too_long.line.hold.holding(), "a wait of Spotify's that ends past its two minutes: not held, and on its way no longer");
+            Game done;
+            refused(done);
+            done.line.take(6'600, 0);
+            done.try_again(9'500, true);
+            done.game_pauses();
+            done.game_plays();
+            check(done.line.sent == a_once && done.app == pause_play, "A started, then the game pauses and plays: its play is asked, as before");
+            // (And with no playlist to start, the app does need its Play.)
+            Game bare;
+            bare.stopped();
+            bare.try_again(6'500);
+            check(bare.pressed == 1 && !bare.on_its_way(), "no playlist to start again: the app is asked to play, and nothing is on its way");
+            bare.game_pauses();
+            bare.game_plays();
+            check(bare.app == std::vector<std::string>({"play", "pause", "play"}), "and the game's own pause and play go on as before");
+        }
+        {
+            // An older start ending does not end a newer one's being on its way.
+            Line line;
+            std::uint64_t selection = 4;
+            line.selection = &selection;
+            line.ask(play_command("A", {}, 4, 1'000));
+            line.during_lookup = [&] { line.ask(play_command("B", {}, 4, 1'500)); };
+            line.take(1'600, 0, true);
+            check(line.sent == a_once && line.own.any(4), "A started with B put in line during its lookup: B is on its way");
+            line.take(1'700, 0);
+            check(line.sent == std::vector<std::string>({"play A", "play B"}) && !line.own.any(4), "B started too: nothing is on its way");
+        }
+
+        // Must-fix 2. The game plays again only music it paused for the player, not music the
+        // player had stopped: through Spotify's app, and on the game's own device.
+        for (const bool on_device : {false, true}) {
+            const auto begin = [&](Game& game) {
+                game.device = on_device;
+                game.play("A", 1'000);
+                game.line.take(1'100, 0);
+            };
+            const auto told = [&](const Game& game) { return on_device ? game.asked_of_device : game.app; };
+            Game alone;
+            begin(alone);
+            alone.game_pauses();
+            alone.game_plays();
+            check(told(alone) == pause_play && !alone.game_paused, "paused by the game alone: asked to play again");
+            alone.game_pauses();
+            alone.game_plays();
+            check(told(alone) == std::vector<std::string>({"pause", "play", "pause", "play"}), "and again the next time");
+            Game inside;
+            begin(inside);
+            inside.game_pauses();
+            inside.pause();
+            inside.game_plays();
+            check(told(inside) == two_pauses && !inside.game_paused, "paused by the player during the game's pause: not asked to play");
+            inside.game_pauses();
+            inside.game_plays();
+            check(told(inside) == three_pauses && inside.paused && !inside.game_paused, "nor when the game pauses and plays a second time: it is still music they stopped");
+            Game before;
+            begin(before);
+            before.pause();
+            before.game_pauses();
+            before.game_plays();
+            check(told(before) == two_pauses && !before.game_paused, "paused by the player just before the game's pause: not asked to play");
+            before.game_pauses();
+            before.game_plays();
+            check(told(before) == three_pauses && before.paused, "nor at the game's second pause and play");
+            // (Music asked for again is the game's to pause and play again.)
+            before.skip();
+            before.game_pauses();
+            before.game_plays();
+            check(told(before) == std::vector<std::string>({"pause", "pause", "pause", "pause", "play"}), "asked for again by the player, then paused by the game: asked to play again");
+            // (Stopped by the player at the very moment the game plays again: as it is now.)
+            Game last;
+            begin(last);
+            last.game_pauses();
+            last.paused = true; // (said before the selection is counted: external_player.cpp)
+            last.game_plays();
+            check(told(last) == one_pause, "stopped by the player as the game plays again, their selection not yet counted: not asked to play");
+        }
+
+        // Should-fix 3. The two minutes run from when the start was asked for, through the
+        // line and the look for the player too, and are looked at once more before it is sent.
+        {
+            // (Asked for at 6'500. Spotify's thread is busy and takes it late.)
+            Game on_time;
+            refused(on_time);
+            on_time.line.take(6'500 + start_within_ms, 0);
+            check(on_time.line.sent == a_once, "taken from the line at two minutes: started");
+            Game queued;
+            refused(queued);
+            queued.line.take(6'500 + start_within_ms + 1, 0);
+            check(queued.line.sent.empty() && queued.line.lookups == 0 && !queued.on_its_way(), "taken from the line a moment past them: not started, and nothing is done for it");
+            // (Taken five seconds late, and its list of players answered with a wait of 119 s:
+            // that ends past the two minutes, which were counted from the answer.)
+            Game busy;
+            refused(busy);
+            busy.line.lookup_refused_until = 11'500 + 119'000;
+            busy.line.take(11'500, 0);
+            check(!busy.line.hold.holding() && !busy.on_its_way(), "taken late, then a wait that ends past its two minutes: not held for it");
+            busy.line.take(11'500 + 119'000, 0);
+            check(busy.line.sent.empty(), "and not started when the wait ends");
+            // (Taken at once, and the wait of 119 s ends inside the two minutes; the list of
+            // players then takes its time.)
+            for (const std::uint64_t takes : {900ull, 901ull, 2'000ull}) {
+                Game slow;
+                refused(slow);
+                slow.line.lookup_refused_until = 6'600 + 119'000;
+                slow.line.take(6'600, 0);
+                check(slow.line.hold.games(), "a wait that ends inside the two minutes: held for it");
+                slow.line.lookup_takes = takes;
+                slow.line.take(6'600 + 119'000, 0);
+                const bool in_time = 6'600 + 119'000 + takes <= 6'500 + start_within_ms;
+                check(slow.line.lookups == 2 && slow.line.sent == (in_time ? a_once : none), in_time ? "the list comes at two minutes: started" : "the list comes past the two minutes: not started");
+                check(!slow.on_its_way(), "and on its way no longer either way");
+            }
+            // (A pick of the player's own is counted the same.)
+            Line line;
+            line.ask(play_command("A", {}, std::nullopt, 1'000));
+            line.take(1'000 + start_within_ms + 1, 0);
+            line.ask(play_command("B", {}, std::nullopt, 200'000));
+            line.take(200'000 + start_within_ms, 0);
+            check(line.sent == std::vector<std::string>{"play B"}, "a pick of the player's own: not started past its two minutes, started at them");
+            PlayHold hold;
+            check(hold.picked(play_command("A", {}, 7, 1'000), 6'000, 121'000).empty() && hold.holding(), "held for a wait that ends at two minutes from when it was asked for, not from when it came to be held");
+            check(hold.picked(play_command("A", {}, 7, 1'000), 6'000, 121'001).empty() && !hold.holding(), "and not for one that ends a moment later");
         }
     }
 

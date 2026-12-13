@@ -77,7 +77,7 @@ enum class Playlist { started, none, cancelled };
 constexpr bool wanted(std::uint64_t selection, std::uint64_t stopped_for, bool stopped_paused) noexcept { return selection == stopped_for && !stopped_paused; }
 enum class TakeOver {
     let_go,   // the player has asked something else of their music since: nothing, and no more tries
-    wait,     // the game has the music paused, or the playlist is held to be started later: nothing for now, not counted as a try
+    wait,     // the game has the music paused, or the playlist is on its way: nothing for now, not counted as a try
     heard,    // the app's sound is coming: nothing to do, and no more tries
     playlist, // the playlist the game last asked the device for is asked to be started in the app
     play,     // the app is asked to play what it has
@@ -87,9 +87,11 @@ enum class TakeOver {
 // picked or left: external_player's selection is as it was); otherwise the tries are over, and
 // their music is left as they have it. `held`: the game has their music paused by itself
 // (external_player::game_paused: the game's music is paused, a menu say), or the playlist of the
-// first try is held to be started later, having met that pause or a wait Spotify asked for
-// (spotify_web::start_kept); nothing is started under that, nor is the app asked to play another
-// song ahead of the playlist, and the try is made again later. `heard` when the app's sound is coming;
+// first try is still on its way: in line for Spotify's thread, being started (the look for the
+// player to start it on can take longer than the time between two tries), or held for later,
+// having met that pause or a wait Spotify asked for (spotify_web::start_kept). Nothing is
+// started under that, nor is the app asked to play another song ahead of the playlist, and the
+// try is made again later. `heard` when the app's sound is coming;
 // `start_playlist` is asked on the first try only (a second start would begin the playlist's
 // song over), and says what came of it: with none to start the app is asked to play what it
 // has, and one cancelled ends the tries like `wanted` being false (the player asked something

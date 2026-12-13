@@ -58,12 +58,16 @@ void play(const std::string& playlist, const std::string& track = {});
 // player has asked something else of their music since `selection`: nothing is to be started.
 enum class Again { started, none, cancelled };
 Again play_again_here(std::uint64_t within_ms, std::uint64_t selection);
-// Whether a playlist started that way is held to be started later, or is being started now
-// that it can be: it met the game's music paused, or a wait Spotify asked for (two minutes at
-// the most, both together). The app is not asked to play what it has meanwhile, by the
-// station's tries or by the game as its music plays again (music_inject.cpp): that would be
-// another song than the one about to start. Any thread.
-bool start_kept() noexcept;
+// Whether a playlist started that way for `selection` is on its way: from the moment it is
+// asked for here, while it waits in line for Spotify's thread, is being started (the look for
+// the player to start it on, the token's renewal, the request), or is held for later, having
+// met the game's music paused or a wait Spotify asked for; until it is started, let go,
+// replaced, too late (two minutes from when it was asked for) or failed. The app is not asked
+// to play what it has meanwhile, by the station's tries or by the game as its music plays
+// again (music_inject.cpp): that would be another song than the one about to start. One asked
+// for before the player asked something else of their music is not on its way for the
+// selection they have now: it is let go when its turn comes. Any thread.
+bool start_kept(std::uint64_t selection) noexcept;
 // Lets go of a playlist picked while Spotify asked for a wait (a 429), held to be started when the
 // wait is over, and of the one kept to be started again in Spotify's app: the player has played
 // something else since (another station), or left. Any thread.

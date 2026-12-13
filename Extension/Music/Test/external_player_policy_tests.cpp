@@ -73,28 +73,13 @@ int main() {
     {
         // The game's own music plays again after it paused the player's music by itself: asked
         // to play again only when it is still the music it paused, and no playlist of the game's
-        // own is about to start (the fourth review of 2026-12-12).
-        check(policy::resumes(5, 5, false), "nothing asked of it since the game paused it: asked to play again, as before");
-        check(!policy::resumes(6, 5, false), "the player asked something else of it meanwhile (a pause, a skip, a pick): theirs as they left it");
-        check(!policy::resumes(5, 5, true), "a playlist of the game's own is held to be started: that start is what plays");
-        check(!policy::resumes(6, 5, true), "both: not asked either");
-    }
-
-    {
-        // The player pauses the game's music while a speaker in the world goes on taking
-        // Spotify's sound: the station's own song has stopped, and Spotify is paused for it
-        // (reported 2026-12-12: the game went quiet and Spotify played on).
-        check(!policy::own_stopped(0, 60'000, false) && !policy::own_stopped(policy::asked_within_ms - 1, 60'000, false), "the station's own song is asked for: it has not stopped");
-        check(policy::own_stopped(policy::asked_within_ms, 60'000, false) && policy::own_stopped(30'000, 60'000, false), "not asked for in that long, after playing: it has stopped, however long ago");
-        check(!policy::own_stopped(5'000, 60'000, true), "its sound file was begun since (the next song, being loaded): it has not stopped");
-        check(!policy::own_stopped(1'900, 200, false) && !policy::own_stopped(1'900, policy::own_ran_ms - 1, false), "asked for no longer than a moment before (a station gone to): not a pause of the player's");
-        check(policy::own_stopped(1'900, policy::own_ran_ms, false), "asked for that long before: one");
-        // (As music_inject.cpp's tick reads them: the song's sound taken again is not stopped at
-        // once, and a pause comes that long after the last of it.)
-        for (std::uint64_t at = 0; at <= 5'000; at += 50) {
-            const std::uint64_t last = 10'000, began = 4'000, now = last + at;
-            check(policy::own_stopped(now - last, last - began, false) == (at >= policy::asked_within_ms), "a song that played for six seconds: stopped that long after its last sound, and from then on");
-        }
+        // own is about to start (the fourth review of 2026-12-12). Nor music the player had
+        // stopped themselves, before the game paused it or since (the fifth, 2026-12-13).
+        check(policy::resumes(5, 5, false, false), "nothing asked of it since the game paused it: asked to play again, as before");
+        check(!policy::resumes(6, 5, false, false), "the player asked something else of it meanwhile (a pause, a skip, a pick): theirs as they left it");
+        check(!policy::resumes(5, 5, true, false), "a playlist of the game's own is on its way: that start is what plays");
+        check(!policy::resumes(5, 5, false, true), "music the player had stopped themselves: not played again for them");
+        check(!policy::resumes(6, 5, true, true) && !policy::resumes(6, 5, true, false) && !policy::resumes(6, 5, false, true) && !policy::resumes(5, 5, true, true), "any two, or all three: not asked either");
     }
 
     if (failures == 0) std::printf("external_player_policy: all passed\n");

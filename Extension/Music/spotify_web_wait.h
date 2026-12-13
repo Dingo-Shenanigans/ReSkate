@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cstdint>
 #include <deque>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -139,20 +140,27 @@ private:
     Pick pick_;
     std::uint64_t at_{}, selection_{};
 };
-// A start as it waits in line for Spotify's thread: "play <playlist> [<track>] [for=<selection>]".
+// A start as it waits in line for Spotify's thread:
+// "play <playlist> [<track>] [for=<selection>] [at=<time>]".
 // One the game asks for by itself (the playlist above, started again) carries the selection of
 // the player's it is good for, so that what it is good for goes with it wherever it waits: in
 // line, held through a wait of Spotify's or of the sign-in's, and through the look for the
 // player to start it on. (It was kept beside the line, and looked at once, before that look:
 // the review of 2026-12-12 found a pause made during it played over.)
+// Any start carries the time it was asked for (`at`, as GetTickCount64 has it), from which the
+// two minutes it may take are counted, wherever it spends them: start_within_ms, below. (They
+// were counted from when Spotify's thread came to it, or from the answer that made it wait,
+// and not looked at after the wait: the fifth review of 2026-12-13.)
 struct Play {
     std::string playlist, track;
-    std::optional<std::uint64_t> wanted_for;
+    std::optional<std::uint64_t> wanted_for, at;
 };
-inline std::string play_command(const std::string& playlist, const std::string& track, std::optional<std::uint64_t> wanted_for = std::nullopt) {
+inline std::string play_command(const std::string& playlist, const std::string& track, std::optional<std::uint64_t> wanted_for = std::nullopt,
+    std::optional<std::uint64_t> at = std::nullopt) {
     auto command = "play " + playlist;
     if (!track.empty()) command += " " + track;
     if (wanted_for) command += " for=" + std::to_string(*wanted_for);
+    if (at) command += " at=" + std::to_string(*at);
     return command;
 }
 inline Play play_of(std::string_view command) {
@@ -165,13 +173,17 @@ inline Play play_of(std::string_view command) {
         if (space != 0) words.push_back(command.substr(0, space));
         command.remove_prefix(space == std::string_view::npos ? command.size() : space + 1);
     }
-    if (!words.empty() && words.back().starts_with("for=")) {
-        const auto number = words.back().substr(4);
-        std::uint64_t selection{};
-        const auto [end, error] = std::from_chars(number.data(), number.data() + number.size(), selection);
-        if (error == std::errc() && end == number.data() + number.size() && !number.empty()) play.wanted_for = selection;
+    // (The two at the end, in the order play_command writes them.)
+    const auto number_of = [&](std::string_view key, std::optional<std::uint64_t>& into) {
+        if (words.empty() || !words.back().starts_with(key)) return;
+        const auto number = words.back().substr(key.size());
+        std::uint64_t value{};
+        const auto [end, error] = std::from_chars(number.data(), number.data() + number.size(), value);
+        if (error == std::errc() && end == number.data() + number.size() && !number.empty()) into = value;
         words.pop_back();
-    }
+    };
+    number_of("at=", play.at);
+    number_of("for=", play.wanted_for);
     if (!words.empty()) play.playlist = words[0];
     if (words.size() > 1) play.track = words[1];
     return play;
@@ -189,6 +201,71 @@ inline Wanted wanted(const Play& play, std::uint64_t selection, bool game_paused
     if (*play.wanted_for != selection) return Wanted::no;
     return game_paused ? Wanted::later : Wanted::yes;
 }
+// How long after it was asked for a start is still made: a playlist that begins to play long
+// after the pick or the device's stop it answers is a surprise. Counted from the asking
+// (Play's `at`), through the line, a wait of Spotify's or of the sign-in's, a pause of the
+// game's music, the look for the player to start it on and the token's renewal: asked where
+// it is held (PlayHold), and once more with `wanted` just before Spotify is told to play.
+// A start with no time on it is never too late here (PlayHold counts for it from when it
+// first waited).
+inline constexpr std::uint64_t start_within_ms = 120'000;
+inline bool too_late(const Play& play, std::uint64_t now) { return play.at && now > *play.at && now - *play.at > start_within_ms; }
+// The selection a command is good for when it is a start of the game's own; none for any other.
+inline std::optional<std::uint64_t> own_start(std::string_view command) { return command.starts_with("play ") ? play_of(command).wanted_for : std::nullopt; }
+// Whether a start of the game's own is on its way for a selection of the player's: from when
+// it is put in line for Spotify's thread, through that thread taking it, the look for the
+// player to start it on, the token's renewal and whatever it is held for, to the request that
+// starts it, or to its being let go, replaced, too late or failed. Until then it is what is to
+// play, and nothing else is asked of the app: neither by the game as its own music plays again
+// (music_inject.cpp) nor by the station's next try (spotify_station.cpp). Only the held part
+// of that way was known of: a start still in line, or with its look for the player still out,
+// was played ahead of (the fifth review of 2026-12-13).
+// For that selection alone: one asked for before the player asked something else of their
+// music is not what is to play, and is let go once Spotify's thread comes to it.
+// Each part is said as it changes and none is counted twice, so one start ending does not hide
+// another that has come since. `taken` is said before the line it was taken from is said
+// again, and `held` before `done`: a start is then on its way at every moment between.
+// Any thread.
+class OwnStarts {
+public:
+    // The line as it is now: said under its lock, each time it changes.
+    void lined(const std::deque<std::string>& commands) {
+        std::vector<std::uint64_t> starts;
+        for (const auto& waiting : commands)
+            if (const auto selection = own_start(waiting)) starts.push_back(*selection);
+        std::lock_guard lock(mutex_);
+        in_line_ = std::move(starts);
+    }
+    // A command taken to be done, from the line or from what was held; and done with, however
+    // it ended.
+    void taken(std::string_view command) {
+        const auto selection = own_start(command);
+        if (!selection) return;
+        std::lock_guard lock(mutex_);
+        doing_.push_back(*selection);
+    }
+    void done(std::string_view command) {
+        const auto selection = own_start(command);
+        if (!selection) return;
+        std::lock_guard lock(mutex_);
+        if (const auto found = std::find(doing_.begin(), doing_.end(), *selection); found != doing_.end()) doing_.erase(found);
+    }
+    // What is held now, when it is one (PlayHold's games_for).
+    void held(std::optional<std::uint64_t> selection) {
+        std::lock_guard lock(mutex_);
+        held_ = selection;
+    }
+    bool any(std::uint64_t selection) const {
+        std::lock_guard lock(mutex_);
+        const auto has = [&](const std::vector<std::uint64_t>& starts) { return std::find(starts.begin(), starts.end(), selection) != starts.end(); };
+        return has(in_line_) || has(doing_) || held_ == selection;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<std::uint64_t> in_line_, doing_;
+    std::optional<std::uint64_t> held_;
+};
 // The last of a start, in the order that matters. The token it is sent with is had first
 // (`token`: a renewal takes a moment, in which the player may ask something else). Then it is
 // asked once more whether the start is still wanted (`still_wanted`), and only then is it sent
@@ -223,7 +300,7 @@ template <class Token, class StillWanted, class Send> Sent send_start(Token&& to
 // each. The fourth review of 2026-12-12.)
 class PlayHold {
 public:
-    static constexpr std::uint64_t most_held_ms = 120'000;
+    static constexpr std::uint64_t most_held_ms = start_within_ms;
     // How often one of the game's own is looked at while it is held: nothing says when the game
     // plays again, or that the player has asked something else of their music.
     static constexpr std::uint64_t look_every_ms = 250;
@@ -234,7 +311,8 @@ public:
     // `holding()` says which.)
     std::string picked(std::string play, std::uint64_t now, std::uint64_t quiet_until) {
         given_.clear();
-        return hold(std::move(play), now, quiet_until, now);
+        const auto since = since_of(play, now);
+        return hold(std::move(play), now, quiet_until, since);
     }
     // The play last given back by `due`, asked for again because Spotify answered it with another
     // wait: held from when it first waited, not from now, so the two minutes still count from
@@ -265,7 +343,7 @@ public:
     // wanted is let go, and so is one held too long, whatever it waits on.
     std::string due(std::uint64_t now, std::uint64_t quiet_until, Wanted is = Wanted::yes) {
         if (held_.empty()) return {};
-        if (is == Wanted::no || now - since_ > most_held_ms) {
+        if (is == Wanted::no || (now > since_ && now - since_ > most_held_ms)) {
             held_.clear();
             return {};
         }
@@ -285,8 +363,9 @@ public:
         return at < expires ? at : expires;
     }
     bool holding() const { return !held_.empty(); }
-    // Whether what is held is one of the game's own.
+    // Whether what is held is one of the game's own; and the selection it is good for.
     bool games() const { return !held_.empty() && games_; }
+    std::optional<std::uint64_t> games_for() const { return held_.empty() ? std::nullopt : play_of(held_).wanted_for; }
     // Let go of what is held (the player played something else, or signed out).
     void clear() {
         held_.clear();
@@ -294,8 +373,12 @@ public:
     }
 
 private:
-    // Since when a play has waited: since it first did, for the one `due` last gave back.
-    std::uint64_t since_of(const std::string& play, std::uint64_t now) const { return !given_.empty() && play == given_ ? given_since_ : now; }
+    // Since when a play has waited: since it was asked for, which it says itself (Play's `at`).
+    // For one that does not: since it first waited, for the one `due` last gave back.
+    std::uint64_t since_of(const std::string& play, std::uint64_t now) const {
+        if (const auto at = play_of(play).at) return *at;
+        return !given_.empty() && play == given_ ? given_since_ : now;
+    }
     void set(std::string play, std::uint64_t since) {
         games_ = play_of(play).wanted_for.has_value();
         held_ = std::move(play);
@@ -305,7 +388,7 @@ private:
     std::string hold(std::string play, std::uint64_t now, std::uint64_t quiet_until, std::uint64_t since) {
         held_.clear();
         if (now < quiet_until) {
-            if (quiet_until - since <= most_held_ms) set(std::move(play), since);
+            if (quiet_until <= since || quiet_until - since <= most_held_ms) set(std::move(play), since);
             return {};
         }
         return play;
