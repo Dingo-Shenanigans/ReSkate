@@ -2007,13 +2007,9 @@ void start_removal(ModsPanel& panel, std::vector<std::string> names) {
 }
 
 void prepare_mods(ModsPanel& panel, const launcher_app::Session& session) {
-    if (panel.root.empty()) {
-        panel.root = launcher_mods::mods_root(session.paths.directory);
-        panel.list = mods::scan_mods(panel.root.parent_path());
-        panel.skipped = launcher_mods::skipped_folders(panel.list);
-        want_conflict_check(panel, 0);
-        read_conflict_choices(panel);
-    }
+    // Defer the full Mods scan and multi-threaded conflict check until Mod Manager actually opens,
+    // so launching the game does not spin up worker threads on frame 1.
+    if (panel.root.empty()) panel.root = launcher_mods::mods_root(session.paths.directory);
     pump_conflict_check(panel);
     // Mods go on installing with the page closed; their outcome is taken in here, so PLAY, held
     // until they are in, comes back.
