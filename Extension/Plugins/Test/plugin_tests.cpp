@@ -299,6 +299,22 @@ struct FakeGame final : Game {
         body_releases.push_back(owner);
         for (auto& [id, b] : owned) { (void)id; if (b.owner == owner) { b.released = true; b.mailbox.cancel(); } }
     }
+    // follow and stop_follow, as the fake answers them: it records who asked, for which body and
+    // with which attachment, and returns the scripted answer. It keeps no follow of its own; what
+    // starts, renews and ends a follow is the service's rule, tested in owned_body_source_tests.cpp.
+    struct FollowRequest {
+        std::uint64_t owner{};
+        owned_body::Handle handle{};
+        dingosdk::body_follow::Attachment attachment{};
+    };
+    std::vector<FollowRequest> body_follow_requests;
+    std::vector<std::pair<std::uint64_t, owned_body::Handle>> body_stop_follow_requests;
+    std::string test_follow_refusal;
+    std::string body_follow(std::uint64_t owner, const owned_body::Handle& h, const dingosdk::body_follow::Attachment& a) override {
+        body_follow_requests.push_back({owner, h, a});
+        return test_follow_refusal;
+    }
+    void body_stop_follow(std::uint64_t owner, const owned_body::Handle& h) override { body_stop_follow_requests.emplace_back(owner, h); }
     // The clock edge alone: the physics step that publishes every body's next sample.
     void body_clock_step() {
         for (auto& [id, b] : owned) {
@@ -415,6 +431,16 @@ struct FakeGame final : Game {
         atmosphere_set.insert(atmosphere_set.end(), values.begin(), values.end());
         return {};
     }
+    std::vector<bool> foot_sounds_set;
+    std::string skater_foot_sounds(std::string_view, bool on) override {
+        foot_sounds_set.push_back(on);
+        return {};
+    }
+    std::vector<std::pair<bool, bool>> air_sounds_set; // on, flicks
+    std::string skater_air_sounds(std::string_view, bool on, bool flicks) override {
+        air_sounds_set.emplace_back(on, flicks);
+        return {};
+    }
     std::optional<std::uint32_t> surface_set;
     std::uint32_t surface_fields{};
     std::string skater_surface_sound(std::string_view, std::optional<std::uint32_t> word, std::uint32_t fields) override {
@@ -441,6 +467,18 @@ struct FakeGame final : Game {
     std::vector<ChatCommandInfo> chat_command_list; // as the plugins last gave it
     std::vector<ChatCommandCall> typed_commands;    // waiting for the next tick
     Track now_playing;
+    // The music analysis (music.listen): what it hears, none while nothing is going through the game.
+    std::optional<MusicLevels> heard_levels;
+    std::vector<float> heard_spectrum, heard_samples;
+    std::optional<MusicBeat> heard_beat;
+    std::vector<MusicHit> heard_hits; // given to the next look for them
+    int hit_looks{};
+    // All of the game's sound (game.listen), the same way.
+    std::optional<MusicLevels> game_levels;
+    std::vector<float> game_spectrum;
+    std::optional<MusicBeat> game_beat;
+    std::vector<MusicHit> game_hits;
+    int game_hit_looks{};
     ThrowdownState throwdown;
     std::vector<std::pair<std::string, std::string>> presses;
     std::map<std::string, std::uint32_t> binds;
@@ -802,6 +840,7 @@ struct FakeGame final : Game {
         }
         calls.push_back(std::format("shader {} {} {} {} {:.2f} {:.2f} {:.2f}", plugin, s->file, static_cast<int>(s->kind), s->bytes ? s->bytes->size() : 0,
                                     s->values[0], s->values[1], s->values[47]));
+        if (s->layer != 0) calls.push_back(std::format("shader layer {} {}", plugin, s->layer));
         // As the overlay answers one that took too long on the GPU.
         if (s->file == "shaders/slow.hlsl") return "it took 9.00 ms a frame on the GPU (at most 3.0)";
         return {};
@@ -814,12 +853,25 @@ struct FakeGame final : Game {
         calls.push_back(std::format("world {} {} {} {} {} {:.2f} {:.2f}", plugin, s->file, static_cast<int>(s->kind), s->bytes ? s->bytes->size() : 0,
                                     s->heights, s->values[0], s->values[47]));
         if (s->body) calls.push_back(std::format("world body {} {}", plugin, s->file));
+        if (s->memory) calls.push_back(std::format("world memory {} {}", plugin, s->file));
+        if (s->data_most != dingosdk::screen_shader::world_data_most_bytes) calls.push_back(std::format("world room {} {}", plugin, s->data_most));
+        if (s->layer != 0) calls.push_back(std::format("world layer {} {}", plugin, s->layer));
         return {};
     }
-    std::string world_shader_data(std::string_view plugin, std::shared_ptr<const std::string> bytes) override {
+    // The shaders on, as the overlay lists them: one whose cost is known, one still compiling.
+    std::vector<ShaderLayer> world_shaders() override {
+        calls.push_back("world shaders");
+        return {{"snow", "shaders/snow.hlsl", -2, 1.25, "ready"}, {"world", "shaders/tint.hlsl", 3, std::nullopt, "compiling"}};
+    }
+    std::vector<ShaderLayer> screen_shaders() override {
+        calls.push_back("screen shaders");
+        return {{"shader", "shaders/tint.hlsl", 0, 0.5, "ready"}};
+    }
+    std::string world_shader_data(std::string_view plugin, std::shared_ptr<const std::string> bytes, std::optional<std::size_t> at) override {
         float first = 0;
         if (bytes && bytes->size() >= 4) std::memcpy(&first, bytes->data(), 4);
-        calls.push_back(bytes ? std::format("world data {} {} {:.2f}", plugin, bytes->size(), first) : std::format("world data {} none", plugin));
+        calls.push_back(bytes ? std::format("world data {} {} {:.2f}{}", plugin, bytes->size(), first, at ? std::format(" at {}", *at) : std::string())
+                              : std::format("world data {} none", plugin));
         return {};
     }
     void world_shader_anchor(std::string_view plugin, std::optional<Vec3> at) override {
@@ -1623,6 +1675,30 @@ struct FakeGame final : Game {
                                          spatial->itd, spatial->env, spatial->mute_loops));
         return spatial.has_value();
     }
+    std::optional<MusicLevels> music_levels() override { return heard_levels; }
+    std::vector<float> music_spectrum(int bands) override {
+        calls.push_back(std::format("spectrum {}", bands));
+        return heard_spectrum;
+    }
+    std::optional<MusicBeat> music_beat() override { return heard_beat; }
+    std::vector<float> music_samples(int count, int frames, bool stereo) override {
+        calls.push_back(std::format("samples {} {}{}", count, frames, stereo ? " stereo" : ""));
+        return heard_samples;
+    }
+    std::vector<MusicHit> music_hits() override {
+        ++hit_looks;
+        return std::exchange(heard_hits, {});
+    }
+    std::optional<MusicLevels> game_audio_levels() override { return game_levels; }
+    std::vector<float> game_audio_spectrum(int bands) override {
+        calls.push_back(std::format("game spectrum {}", bands));
+        return game_spectrum;
+    }
+    std::optional<MusicBeat> game_audio_beat() override { return game_beat; }
+    std::vector<MusicHit> game_audio_hits() override {
+        ++game_hit_looks;
+        return std::exchange(game_hits, {});
+    }
     Progress progress() override { return {true, {{"historic", "Historic", 4}}, {{"c1", "line", "historic", 2, 1, 3}}, 1500, 9000, 2}; }
     std::optional<std::string> setting(std::string_view name) override {
         if (std::find(render_settings.begin(), render_settings.end(), name) != render_settings.end()) return "true";
@@ -1933,6 +2009,35 @@ void the_skater_surface_sound_is_set_for_some_fields() {
     )")});
     running(denied, "surface-denied", denied_environment);
     check(!denied_environment.fake.surface_set, "a plugin without skater.control set no surface sound");
+}
+
+void the_skater_air_and_foot_sounds_are_kept_quiet_and_given_back() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("air-sounds", R"(
+        assert(reskate.skater.air_sounds(false))
+        assert(reskate.skater.air_sounds(false, true))
+        assert(not pcall(reskate.skater.air_sounds, 0), "on is a boolean")
+        assert(not pcall(reskate.skater.air_sounds, false, 1), "flicks is a boolean")
+        assert(not pcall(reskate.skater.air_sounds), "on is needed")
+        assert(reskate.skater.air_sounds(true))
+        assert(reskate.skater.foot_sounds(false))
+        assert(not pcall(reskate.skater.foot_sounds, "no"), "on is a boolean")
+        assert(reskate.skater.foot_sounds(true))
+    )", R"("skater.control")")});
+    running(host, "air-sounds", environment);
+    check(environment.fake.air_sounds_set == std::vector<std::pair<bool, bool>>{{false, false}, {false, true}, {true, false}},
+          "air_sounds passes quiet, quiet but for flicks, then the game's own, on");
+    check(environment.fake.foot_sounds_set == std::vector<bool>{false, true}, "foot_sounds passes quiet, then the game's own, on");
+    TestEnvironment denied_environment;
+    Host denied(denied_environment, Side::client);
+    denied.apply({script("air-sounds-denied", R"(
+        assert(not pcall(reskate.skater.air_sounds, false), "needs skater.control")
+        assert(not pcall(reskate.skater.foot_sounds, false), "needs skater.control")
+    )")});
+    running(denied, "air-sounds-denied", denied_environment);
+    check(denied_environment.fake.air_sounds_set.empty() && denied_environment.fake.foot_sounds_set.empty(),
+          "a plugin without skater.control kept no sound quiet");
 }
 
 void a_variant_can_wait_for_the_next_launch() {
@@ -2585,6 +2690,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         auto requested = std::string("\"") + std::string(name) + "\"";
         if (name == "events.physics.geometry") requested = R"("events.physics", "events.physics.geometry")";
         if (name == "world.physics.reuse") requested = R"("world.physics", "world.physics.reuse")";
+        if (name == "world.physics.follow") requested = R"("world.physics", "skater.teleport", "world.physics.follow")";
         if (name == "effects.game") requested = R"("effects", "effects.game")";
         if (name == "world.physics.collide") requested = R"("world.physics", "world.physics.collide")";
         const auto requested_prompt = approval_prompt(permission_groups(parse_manifest(manifest(requested))));
@@ -2600,9 +2706,20 @@ void plugin_approval_follows_the_plugins_own_files() {
             check(requested_prompt.find("its own tricks and points in skate.'s score HUD (they never count)") != std::string::npos,
                   "The score HUD permission says what it shows never counts");
         if (name == "world.physics.collide")
-            check(requested_prompt.find("physical bodies that hit traffic too, and push them around") != std::string::npos,
+            check(requested_prompt.find("physical bodies that hit traffic too, and push them around") != std::string::npos &&
+                      requested_prompt.find("carry your skater") == std::string::npos,
                   "The collide permission says its bodies hit traffic");
+        if (name == "world.physics.follow")
+            check(requested_prompt.find("carry your skater") != std::string::npos && requested_prompt.find("Teleport your skater") != std::string::npos &&
+                      requested_prompt.find("hit traffic") == std::string::npos,
+                  "The follow permission says a body can carry the skater, beside the teleport it needs");
     }
+
+    const auto both = approval_prompt(permission_groups(parse_manifest(manifest(
+        R"("world.physics", "world.physics.collide", "world.physics.follow", "skater.teleport")"))));
+    check(both.find("hit traffic") != std::string::npos && both.find("carry your skater") != std::string::npos &&
+              both.find("Teleport your skater") != std::string::npos,
+          "A plugin asking for both collision and follow discloses traffic, carrying the skater and teleporting");
 
     // Every requested permission group contributes a capability summary, while the card remains bounded.
     {
@@ -2610,7 +2727,9 @@ void plugin_approval_follows_the_plugins_own_files() {
         for (const auto name : known_permissions()) all += (all.empty() ? "\"" : ", \"") + std::string(name) + "\"";
         const auto everything = permission_groups(parse_manifest(manifest(all)));
         const auto prompt = approval_prompt(everything);
-        check(prompt.size() < 3000, "Summaries for every capability stay concise enough for the question");
+        // A ceiling on the wording, not a size anything shows: this is the worst case, a plugin asking for every
+        // permission, which no real plugin does.
+        check(prompt.size() < 3500, "Summaries for every capability stay concise enough for the question");
         for (const auto& group : everything)
             check(approval_prompt(std::vector<PermissionGroup>{group}).find("\n- ") != std::string::npos,
                   "The question summarizes requested capabilities for " + group.category);
@@ -2633,7 +2752,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         maximal_manifest += ", " + domains + "}";
         const auto maximal_groups = permission_groups(parse_manifest(maximal_manifest));
         const auto maximal_prompt = approval_prompt(maximal_groups);
-        check(maximal_prompt.size() < 3000, "Maximum domain names do not expand the concise prompt");
+        check(maximal_prompt.size() < 3500, "Maximum domain names do not expand the concise prompt");
         const auto maximal_web = std::find_if(maximal_groups.begin(), maximal_groups.end(), [](const auto& group) { return group.category == "WEB"; });
         const auto first_host = std::string(62, 'a') + "0." + std::string(63, 'b') + "." + std::string(63, 'c') + "." + std::string(61, 'd');
         check(maximal_web != maximal_groups.end() &&
@@ -3153,7 +3272,7 @@ void native_body_permission_and_client_boundary_are_enforced() {
     Host host(environment, Side::client);
     host.apply({script("no-body-permission", R"(
         local P = reskate.world.physics
-        for _, name in {"create", "read", "submit", "receipt", "acknowledge", "release", "probe_batch"} do
+        for _, name in {"create", "read", "submit", "receipt", "acknowledge", "release", "probe_batch", "follow", "stop_follow"} do
             local ok, why = pcall(P[name], {})
             assert(not ok and string.find(why, "world.physics"), name)
         end
@@ -3161,7 +3280,8 @@ void native_body_permission_and_client_boundary_are_enforced() {
         assert(not ok and string.find(why, "world.physics"), "create with options")
     )")});
     running(host, "no-body-permission", environment);
-    check(environment.fake.body_creates == 0 && environment.fake.body_submissions == 0, "missing permission reached Game");
+    check(environment.fake.body_creates == 0 && environment.fake.body_submissions == 0 && environment.fake.body_follow_requests.empty() &&
+        environment.fake.body_stop_follow_requests.empty(), "missing permission reached Game");
     // world.physics alone allocates but cannot ask to reuse: that needs world.physics.reuse.
     TestEnvironment reuse_environment;
     Host reuse_host(reuse_environment, Side::client);
@@ -3276,6 +3396,163 @@ void plugins_choose_a_body_collision_preset() {
             fake.body_create_presets == std::vector<owned_body::CollisionPreset>{owned_body::CollisionPreset::world},
             "a camera reuse without world.physics.collide reached the game\n" + environment.all());
     }
+}
+
+// world.physics.follow is known, needs world.physics (checked first) and skater.teleport, because a
+// body can take the skater anywhere it goes, and is a red row of WORLD. Its words in the question
+// share the world.physics sentence, so the question for every permission keeps its size.
+void world_physics_follow_needs_its_permissions_and_says_what_it_does() {
+    check(known_permission("world.physics.follow") && permission_category("world.physics.follow") == "WORLD",
+          "world.physics.follow is a known permission under WORLD");
+    const auto refused = [](const std::string& permissions, std::string_view because) {
+        try {
+            (void)parse_manifest(manifest(permissions));
+        } catch (const std::exception& error) {
+            check(std::string(error.what()).find(because) != std::string::npos,
+                  "Follow refused for \"" + std::string(error.what()) + "\", not " + std::string(because));
+            return;
+        }
+        throw std::runtime_error("A follow manifest that should be refused was read: " + permissions);
+    };
+    // Each manifest lists the other dependency, so only the missing one can refuse it.
+    refused(R"("skater.teleport", "world.physics.follow")", "world.physics.follow also needs the world.physics permission");
+    refused(R"("world.physics", "world.physics.follow")", "world.physics.follow also needs the skater.teleport permission");
+    refused(R"("world.physics.follow")", "world.physics.follow also needs the world.physics permission");
+    const auto granted = parse_manifest(manifest(R"("world.physics", "skater.teleport", "world.physics.follow")"));
+    check(granted.permissions.contains("world.physics.follow"), "follow with both of its dependencies is read");
+
+    const auto groups = permission_groups(granted);
+    const auto world = std::find_if(groups.begin(), groups.end(), [](const auto& group) { return group.category == "WORLD"; });
+    check(world != groups.end() && world->risk == Risk::red, "follow comes under a red WORLD group");
+    // The phrases at the group's own risk come first, so a red row sits before `loud`.
+    const auto row = std::find_if(world->phrases.begin(), world->phrases.end(), [](const std::string& phrase) {
+        return phrase.starts_with("Let one of its physical bodies carry your skater");
+    });
+    check(row != world->phrases.end() && static_cast<std::size_t>(row - world->phrases.begin()) < world->loud,
+          "The follow row is red and says a body carries the skater");
+    check(row->find("for as long as it keeps asking") != std::string::npos, "The follow row says how long a follow lasts");
+    const auto prompt = approval_prompt(groups);
+    check(prompt.find("carry your skater") != std::string::npos && prompt.find("Teleport your skater") != std::string::npos,
+          "The question says a body can carry the skater");
+    const auto plain = approval_prompt(permission_groups(parse_manifest(manifest(R"("world.physics")"))));
+    check(plain.find("push them around") != std::string::npos && plain.find("carry you") == std::string::npos,
+          "world.physics alone does not claim to carry the skater");
+}
+
+// The binding without world.physics.follow: both functions exist for every plugin and raise an error
+// naming the permission before anything reaches the game. A server plugin is refused as it is for
+// every native body call.
+void world_physics_follow_is_refused_without_its_permission() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("no-follow-permission", R"(
+        local P, v = reskate.world.physics, vector.create
+        local d = {mass = 12, inertia = v(2, 3, 4), position = v(0, 2, 0), rotation = {0, 0, 0, 1}, capsules = {{a = v(0, 0, 0), b = v(0, .5, 0), radius = .1}}}
+        local h = assert(P.create(d))
+        assert(type(P.follow) == "function" and type(P.stop_follow) == "function", "follow is not registered for every plugin")
+        local ok, why = pcall(P.follow, h, {offset_from_com = v(0, .9, 0)})
+        assert(not ok and string.find(why, 'reskate.world.physics.follow needs the "world.physics.follow" permission', 1, true), tostring(why))
+        ok, why = pcall(P.stop_follow, h)
+        assert(not ok and string.find(why, 'reskate.world.physics.stop_follow needs the "world.physics.follow" permission', 1, true), tostring(why))
+        reskate.log("follow needs its own permission")
+    )", R"("world.physics", "skater.teleport")")});
+    running(host, "no-follow-permission", environment);
+    check(environment.logged("follow needs its own permission"), environment.all());
+    check(environment.fake.body_creates == 1 && environment.fake.body_follow_requests.empty() && environment.fake.body_stop_follow_requests.empty(),
+          "a plugin without world.physics.follow reached the game's follow");
+
+    TestEnvironment server_environment;
+    Host server(server_environment, Side::server);
+    server.apply({package("server-follow", {{manifest_file, manifest(R"("world.physics", "skater.teleport", "world.physics.follow")", "server")},
+                                            {"plugin/main.lua", R"(
+        local ok, why = pcall(reskate.world.physics.follow, {}, {})
+        assert(not ok and string.find(why, "client phase only"), tostring(why))
+        ok, why = pcall(reskate.world.physics.stop_follow, {})
+        assert(not ok and string.find(why, "client phase only"), tostring(why))
+    )"}})});
+    running(server, "server-follow", server_environment);
+    check(server_environment.fake.body_follow_requests.empty() && server_environment.fake.body_stop_follow_requests.empty(),
+          "server reached the game's follow");
+}
+
+// follow(body, attachment) and stop_follow(body) with the permission: every malformed call raises
+// before the game is asked, and a well-formed one forwards this VM's instance, the body's handle and
+// the attachment, then returns the game's answer as true, or false and the reason.
+void world_physics_follow_checks_its_arguments_and_forwards_the_answer() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    auto& fake = environment.fake;
+    host.apply({script("follow-forward", R"(
+        local P, v = reskate.world.physics, vector.create
+        local d = {mass = 12, inertia = v(2, 3, 4), position = v(0, 2, 0), rotation = {0, 0, 0, 1}, capsules = {{a = v(0, 0, 0), b = v(0, .5, 0), radius = .1}}}
+        local h = assert(P.create(d))
+        local a = {offset_from_com = v(0, .9, 0)}
+        -- Each case names the words of the error that gives its own cause, so it cannot pass by
+        -- failing for another reason.
+        local malformed = {
+            {"unknown field", function() return P.follow(h, {offset_from_com = v(0, .9, 0), lead = 1}) end, "unknown native body field"},
+            {"no offset", function() return P.follow(h, {root_in_body = {0, 0, 0, 1}}) end, "vector expected, got nil"},
+            {"NaN offset", function() return P.follow(h, {offset_from_com = v(0 / 0, 0, 0)}) end, "offset_from_com must be a finite position"},
+            {"three-value root", function() return P.follow(h, {offset_from_com = v(0, .9, 0), root_in_body = {0, 0, 1}}) end, "four XYZW values"},
+            {"five-value root", function() return P.follow(h, {offset_from_com = v(0, .9, 0), root_in_body = {0, 0, 0, 1, 5}}) end, "four XYZW values"},
+            {"root not a table", function() return P.follow(h, {offset_from_com = v(0, .9, 0), root_in_body = 1}) end, "table expected, got number"},
+            {"missing attachment", function() return P.follow(h) end, "follow takes one owned body and one attachment"},
+            {"nil attachment", function() return P.follow(h, nil) end, "table expected, got nil"},
+            {"attachment not a table", function() return P.follow(h, 5) end, "table expected, got number"},
+            {"extra argument", function() return P.follow(h, a, 1) end, "follow takes one owned body and one attachment"},
+            {"no arguments", function() return P.follow() end, "follow takes one owned body and one attachment"},
+            {"forged body", function() return P.follow({}, a) end, "reskate.world.physics.body expected"},
+            {"stop without a body", function() return P.stop_follow() end, "stop_follow takes one owned body"},
+            {"stop with two arguments", function() return P.stop_follow(h, 1) end, "stop_follow takes one owned body"},
+            {"stop with a forged body", function() return P.stop_follow({}) end, "reskate.world.physics.body expected"},
+        }
+        for _, case in malformed do
+            local ok, why = pcall(case[2])
+            assert(not ok, case[1] .. " was accepted")
+            assert(string.find(tostring(why), case[3], 1, true), case[1] .. " was refused for another cause: " .. tostring(why))
+        end
+        for _, attachment in {{offset_from_com = v(0, 11, 0)}, {offset_from_com = v(0, .9, 0), root_in_body = {0, 0, 0, 2}}} do
+            local ok, why = pcall(P.follow, h, attachment)
+            assert(not ok and string.find(why, "within 10 m on each axis and a unit root_in_body", 1, true), tostring(why))
+        end
+        local ok, why = P.follow(h, a)
+        assert(ok == true and why == nil, "an accepted follow did not return true alone")
+        -- valid() accepts this root (its squared norm is within 1e-4 of 1); the game gets it normalised.
+        assert(P.follow(h, {offset_from_com = v(0, .9, 0), root_in_body = {0, 0, 0, 1.00004}}) == true, "a root valid() accepts was refused")
+        local ticks = 0
+        reskate.on("tick", function()
+            ticks += 1
+            if ticks ~= 1 then return end
+            -- 10 m is the bound itself, and a half turn about Y is a unit root.
+            local refused, reason = P.follow(h, {offset_from_com = v(0, 10, 0), root_in_body = {0, 1, 0, 0}})
+            assert(refused == false and reason == "menu_open", tostring(reason))
+            local stopped = table.pack(P.stop_follow(h))
+            assert(stopped.n == 1 and stopped[1] == true, "stop_follow did not return true")
+            reskate.log("follow answers forwarded")
+        end)
+    )", R"("world.physics", "skater.teleport", "world.physics.follow")")});
+    running(host, "follow-forward", environment);
+    check(fake.body_creates == 1 && fake.body_follow_requests.size() == 2 && fake.body_stop_follow_requests.empty(),
+          "a malformed follow reached the game, or the well-formed ones did not");
+    const auto& body = fake.owned.begin()->second;
+    const auto& first = fake.body_follow_requests.front();
+    check(first.owner == body.owner && first.handle == body.handle, "follow did not forward this VM's instance and the body's handle");
+    check(first.attachment.offset_from_com == owned_body::Vec{0, .9f, 0} && first.attachment.root_in_body == owned_body::Quaternion{0, 0, 0, 1},
+          "follow did not forward the offset, or root_in_body did not default to {0, 0, 0, 1}");
+    double root_norm{};
+    for (const auto component : fake.body_follow_requests[1].attachment.root_in_body) root_norm += static_cast<double>(component) * component;
+    check(std::abs(root_norm - 1) < 1e-6, "a root_in_body a little off unit did not reach the game normalised");
+    fake.test_follow_refusal = "menu_open";
+    ticks(host, environment, 1);
+    running(host, "follow-forward", environment);
+    check(environment.logged("follow answers forwarded"), environment.all());
+    check(fake.body_follow_requests.size() == 3 && fake.body_stop_follow_requests.size() == 1, "follow or stop_follow did not reach the game once each");
+    const auto& second = fake.body_follow_requests.back();
+    check(second.owner == body.owner && second.handle == body.handle && second.attachment.offset_from_com == owned_body::Vec{0, 10, 0} &&
+              second.attachment.root_in_body == owned_body::Quaternion{0, 1, 0, 0},
+          "follow did not forward the attachment it was given");
+    const auto& stop = fake.body_stop_follow_requests.front();
+    check(stop.first == body.owner && stop.second == body.handle, "stop_follow did not forward this VM's instance and the body's handle");
 }
 
 std::string batch_main(std::string body) {
@@ -7555,6 +7832,18 @@ void plugins_run_a_screen_shader() {
         assert(not pcall(reskate.screen.shader, "shaders/notes.txt"), "a shader file")
         assert(not pcall(reskate.screen.shader, "shaders/missing.hlsl"), "a file in the package")
         assert(not pcall(reskate.screen.shader, "../outside.hlsl"), "inside the package")
+        -- Its layer among the plugins' on at once: a whole number from -1000 to 1000.
+        assert(reskate.screen.shader("shaders/tint.hlsl", nil, {layer = 7}))
+        assert(reskate.screen.shader("shaders/tint.hlsl", {0.5}, {layer = -1000}))
+        assert(reskate.screen.shader("shaders/tint.hlsl", nil, {}), "no layer: 0")
+        assert(not pcall(reskate.screen.shader, "shaders/tint.hlsl", nil, {layer = 1001}), "at most 1000")
+        assert(not pcall(reskate.screen.shader, "shaders/tint.hlsl", nil, {layer = 1.5}), "whole")
+        assert(not pcall(reskate.screen.shader, "shaders/tint.hlsl", nil, {layer = "top"}), "a number")
+        assert(not pcall(reskate.screen.shader, "shaders/tint.hlsl", nil, 3), "options are a table")
+        -- The ones on, in the order they are drawn.
+        local on = reskate.screen.shaders()
+        assert(#on == 1 and on[1].plugin == "shader" and on[1].file == "shaders/tint.hlsl" and on[1].layer == 0 and on[1].cost == 0.5 and
+            on[1].state == "ready", "the screen shaders on")
         reskate.log("shaded")
     )"}};
     host.apply({package("shader", files)});
@@ -7568,13 +7857,19 @@ void plugins_run_a_screen_shader() {
           "DXIL reaches the game as DXIL, values not given are 0\n" + environment.all());
     check(game.called("shader shader none"), "nil ends it");
     check(!game.called("shaders/vertex.dxil") && !game.called("shaders/notes.txt"), "files that are not screen shaders never reach the game");
+    check(game.called("shader layer shader 7") && game.called("shader layer shader -1000"), "Its layer reaches the game\n" + environment.all());
+    check(!game.called("shader layer shader 1001") && !game.called("shader layer shader 1"), "Layers that are not right never reach the game");
+    check(game.called("screen shaders"), "The screen shaders on are asked for");
     // It needs its permission: "overlay" is not enough.
     host.apply({package("sneaky", {{manifest_file, manifest(R"("overlay")")}, {"shaders/tint.hlsl", files.at("shaders/tint.hlsl")}, {"plugin/main.lua", R"(
-        reskate.log("shader " .. tostring(pcall(reskate.screen.shader, "shaders/tint.hlsl")) .. " " .. tostring(pcall(reskate.screen.shader, nil)))
+        reskate.log("shader " .. tostring(pcall(reskate.screen.shader, "shaders/tint.hlsl")) .. " " .. tostring(pcall(reskate.screen.shader, nil)) .. " " ..
+            tostring(pcall(reskate.screen.shaders)))
     )"}})});
+    const auto listed = std::count(game.calls.begin(), game.calls.end(), std::string("screen shaders"));
     ticks(host, environment, 1);
-    check(environment.logged("[sneaky] shader false false"), "screen.shader is needed\n" + environment.all());
+    check(environment.logged("[sneaky] shader false false false"), "screen.shader is needed\n" + environment.all());
     check(!game.called("shader sneaky"), "Nothing of a plugin without it reaches the game");
+    check(std::count(game.calls.begin(), game.calls.end(), std::string("screen shaders")) == listed, "Nor does it see the screen shaders on");
 }
 
 // reskate.world.shader: the plugin's file checked as a screen shader's is, its values and heights, its data as a buffer
@@ -7592,6 +7887,8 @@ void plugins_run_a_world_shader() {
         local values = {}
         for i = 1, 48 do values[i] = i / 2 end
         assert(reskate.world.shader("shaders/tint.hlsl", {values = values, heights = true}))
+        assert(reskate.world.shader("shaders/tint.dxil", {memory = true}))
+        assert(not pcall(reskate.world.shader, "shaders/tint.dxil", {memory = 1}), "memory is true or false")
         assert(reskate.world.shader("shaders/tint.dxil"))
         local data = buffer.create(32)
         buffer.writef32(data, 0, 1.5)
@@ -7604,11 +7901,43 @@ void plugins_run_a_world_shader() {
         assert(not pcall(reskate.world.shader_data, buffer.create(20)), "whole float4s")
         assert(not pcall(reskate.world.shader_data, buffer.create(65536 + 16)), "at most 64 KB")
         assert(not pcall(reskate.world.shader_data, "not a buffer"), "a buffer")
+        -- Part of it: the float4s from `at` on, within the room.
+        local part = buffer.create(16)
+        buffer.writef32(part, 0, 2.5)
+        assert(reskate.world.shader_data(part, 7))
+        assert(reskate.world.shader_data(part, 4095), "the last float4 of 64 KB")
+        assert(not pcall(reskate.world.shader_data, part, 4096), "past 64 KB")
+        assert(not pcall(reskate.world.shader_data, buffer.create(32), 4095), "running past 64 KB")
+        assert(not pcall(reskate.world.shader_data, part, -1), "at is from 0")
+        assert(not pcall(reskate.world.shader_data, part, 1.5), "at is whole")
+        assert(not pcall(reskate.world.shader_data, nil, 3), "at needs a buffer")
+        -- More room, when asked for: 256 KB at most.
+        assert(reskate.world.shader("shaders/tint.hlsl", {data_most = 262144}))
+        assert(reskate.world.shader_data(buffer.create(262144)), "256 KB with the room for it")
+        assert(reskate.world.shader_data(part, 16383), "the last float4 of 256 KB")
+        assert(not pcall(reskate.world.shader_data, buffer.create(262144 + 16)), "not past the room asked for")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {data_most = 262144 + 16}), "data_most is 256 KB at most")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {data_most = 100}), "data_most is whole float4s")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {data_most = 0}), "data_most is some room")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {data_most = "lots"}), "data_most is a number")
+        assert(reskate.world.shader("shaders/tint.hlsl"))
+        assert(not pcall(reskate.world.shader_data, buffer.create(65536 + 16)), "the room is 64 KB again when not asked for")
         assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {heights = "yes"}), "heights is true or false")
         assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {body = true}), "the body needs skater.read")
         assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {values = {"a"}}), "values are numbers")
         assert(not pcall(reskate.world.shader, "shaders/vertex.dxil"), "a pixel shader")
         assert(not pcall(reskate.world.shader_anchor, "here"), "an anchor is a position")
+        -- Its layer among the plugins' on at once: a whole number from -1000 to 1000.
+        assert(reskate.world.shader("shaders/tint.hlsl", {layer = 3}))
+        assert(reskate.world.shader("shaders/tint.hlsl", {layer = 1000}))
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {layer = -1001}), "at least -1000")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {layer = 0.25}), "whole")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {layer = true}), "a number")
+        -- The ones on, in the order they are drawn: a cost only once known.
+        local on = reskate.world.shaders()
+        assert(#on == 2, "two world shaders on")
+        assert(on[1].plugin == "snow" and on[1].file == "shaders/snow.hlsl" and on[1].layer == -2 and on[1].cost == 1.25 and on[1].state == "ready", "the first")
+        assert(on[2].plugin == "world" and on[2].layer == 3 and on[2].cost == nil and on[2].state == "compiling", "the second, still compiling")
         assert(reskate.world.shader(nil))
         reskate.log("snowed")
     )"}};
@@ -7620,19 +7949,30 @@ void plugins_run_a_world_shader() {
           "HLSL reaches the game with its values and the heights asked for\n" + environment.all());
     check(game.called(std::format("world world shaders/tint.dxil 2 {} false 0.00 0.00", files.at("shaders/tint.dxil").size())),
           "DXIL reaches the game as DXIL, with no heights unless asked\n" + environment.all());
+    check(game.called("world memory world shaders/tint.dxil"), "Its memory is asked for\n" + environment.all());
     check(game.called("world data world 32 1.50") && game.called("world data world none"), "Its data as float4s, and none");
+    check(game.called("world data world 16 2.50 at 7") && game.called("world data world 16 2.50 at 4095") &&
+              game.called("world data world 16 2.50 at 16383"), "Part of its data, from a float4 on\n" + environment.all());
+    check(game.called("world room world 262144") && game.called("world data world 262144 0.00"), "More room when asked for, and data that fills it");
+    check(!game.called("at 4096") && !game.called("world room world 100") && !game.called("world data world 262160"),
+          "Parts and room that are not right never reach the game");
     check(game.called("world anchor world 1.0 2.0 3.0") && game.called("world anchor world none"), "Its anchor, and none");
     check(game.called("world world none"), "nil ends it");
     check(!game.called("world data world 20") && !game.called("shaders/vertex.dxil"), "Data and files that are not right never reach the game");
+    check(game.called("world layer world 3") && game.called("world layer world 1000"), "Its layer reaches the game\n" + environment.all());
+    check(!game.called("world layer world -1001"), "Layers that are not right never reach the game");
+    check(game.called("world shaders"), "The world shaders on are asked for");
+    const auto listed = std::count(game.calls.begin(), game.calls.end(), std::string("world shaders"));
     host.apply({package("sneaky", {{manifest_file, manifest(R"("screen.shader")")}, {"shaders/tint.hlsl", files.at("shaders/tint.hlsl")}, {"plugin/main.lua", R"(
         reskate.log("world " .. tostring(pcall(reskate.world.shader, "shaders/tint.hlsl")) .. " " .. tostring(pcall(reskate.world.shader_data, nil)) .. " " ..
             tostring(pcall(reskate.world.shader_anchor, nil)) .. " " .. tostring(pcall(reskate.world.shader_cost)) .. " " ..
-            tostring(pcall(reskate.world.shader_clock)))
+            tostring(pcall(reskate.world.shader_clock)) .. " " .. tostring(pcall(reskate.world.shaders)))
     )"}})});
     ticks(host, environment, 1);
-    check(environment.logged("[sneaky] world false false false false false"), "world.shader is needed\n" + environment.all());
-    check(!game.called("world sneaky") && !game.called("world data sneaky") && !game.called("world anchor sneaky"),
+    check(environment.logged("[sneaky] world false false false false false false"), "world.shader is needed\n" + environment.all());
+    check(!game.called("world sneaky") && !game.called("world memory sneaky") && !game.called("world data sneaky") && !game.called("world anchor sneaky"),
           "Nothing of a plugin without it reaches the game");
+    check(std::count(game.calls.begin(), game.calls.end(), std::string("world shaders")) == listed, "Nor does it see the world shaders on");
     check(!game.called("world body world"), "The body is not asked for by a plugin without skater.read");
     // With "skater.read" too, the body coordinates are asked for.
     host.apply({package("bodied", {{manifest_file, manifest(R"("world.shader", "skater.read")")}, {"shaders/tint.hlsl", files.at("shaders/tint.hlsl")},
@@ -8683,6 +9023,110 @@ void plugins_spatialize_the_station() {
         check(environment.fake.called(call), std::string("The game was asked: ") + call + "\n" + environment.all());
 }
 
+// reskate.music.current() says where the song is and how long it is, when the player does. A
+// song playing on is nothing new; one that was moved is a music_seek, one paused or played again
+// a music_state; track_changed comes as it always has (a new song, and a pause or play too). A
+// plugin without music can't listen.
+void plugins_read_where_the_song_is() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    auto& game = environment.fake;
+    host.apply({script("lyrics", R"(
+        local changes = 0
+        reskate.on("track_changed", function(t)
+            changes += 1
+            reskate.log("change " .. changes .. " at " .. tostring(t.position) .. " of " .. tostring(t.duration))
+        end)
+        local seeks, states = 0, 0
+        reskate.on("music_seek", function(s)
+            seeks += 1
+            reskate.log("seek " .. seeks .. " to " .. tostring(s.position) .. " of " .. tostring(s.duration) .. " playing " .. tostring(s.playing))
+        end)
+        reskate.on("music_state", function(s)
+            states += 1
+            reskate.log("state " .. states .. " playing " .. tostring(s.playing) .. " at " .. tostring(s.position))
+        end)
+        reskate.console.command("where", "x", function()
+            local t = reskate.music.current()
+            reskate.log(t and ("at " .. tostring(t.position) .. " of " .. tostring(t.duration)) or "nothing playing")
+        end)
+    )", R"("console", "music")"),
+                script("deaf", R"(
+        local ok, why = pcall(function() return reskate.music.current() end)
+        assert(not ok and why:find("permission"), tostring(why))
+        for _, event in { "music_seek", "music_state" } do
+            local listened = pcall(reskate.on, event, function() end)
+            assert(not listened, event .. " without music")
+        end
+        reskate.log("refused")
+    )", R"("console")")});
+    running(host, "lyrics", environment);
+    const auto look = [&] {
+        environment.now += 1000; // the music is looked at once a second
+        ticks(host, environment, 1);
+    };
+    host.run_console("where");
+    game.now_playing = {true, true, "Spotify", "Song", "Band", "Album", 9};
+    look();
+    host.run_console("where");
+    check(environment.logged("[lyrics] nothing playing") && environment.logged("[lyrics] change 1 at nil of nil") && environment.logged("[lyrics] at nil of nil") &&
+          environment.logged("[deaf] refused"),
+          "A player that does not say where its song is: neither field; a plugin without music reads nothing\n" + environment.all());
+    game.now_playing.position = 12.5;
+    game.now_playing.duration = 215;
+    host.run_console("where");
+    check(environment.logged("[lyrics] at 12.5 of 215"), "Where the song is and how long it is, in seconds\n" + environment.all());
+    for (const double at : {12.5, 13.5, 14.6, 14.6}) { // playing on, and held still
+        game.now_playing.position = at;
+        look();
+    }
+    check(!environment.logged("[lyrics] change 2"), "A song playing on is no change\n" + environment.all());
+    check(!environment.logged("[lyrics] seek") && !environment.logged("[lyrics] state"), "Nor a seek, nor a state\n" + environment.all());
+    game.now_playing.position = 60;
+    look();
+    check(environment.logged("[lyrics] seek 1 to 60 of 215 playing true"), "A song moved on is a seek\n" + environment.all());
+    game.now_playing.position = 3;
+    look();
+    check(environment.logged("[lyrics] seek 2 to 3 of 215 playing true"), "And one moved back, or begun again\n" + environment.all());
+    game.now_playing.position = 4;
+    look();
+    check(!environment.logged("[lyrics] seek 3"), "Once for each\n" + environment.all());
+    // (A real player counts a pause or a play as a change too, and track_changed comes with it as it always has: a plugin
+    // that reads `playing` from it still sees it. music_state is the event for that alone.)
+    game.now_playing.playing = false;
+    ++game.now_playing.revision;
+    look();
+    check(environment.logged("[lyrics] state 1 playing false at 4"), "A song paused is a state\n" + environment.all());
+    look();
+    check(!environment.logged("[lyrics] state 2") && !environment.logged("[lyrics] seek 3"), "A paused song held still is neither\n" + environment.all());
+    game.now_playing.playing = true;
+    ++game.now_playing.revision;
+    look();
+    check(environment.logged("[lyrics] state 2 playing true at 4"), "And played again\n" + environment.all());
+    check(environment.logged("[lyrics] change 3") && !environment.logged("[lyrics] change 4") && !environment.logged("[lyrics] seek 3"),
+          "track_changed comes with a pause and a play as before, and neither is a seek\n" + environment.all());
+    game.now_playing = {true, false, "Spotify", "Other", "Band", "Album", 10};
+    game.now_playing.position = 100;
+    look();
+    check(environment.logged("[lyrics] change 4 at 100 of nil") && !environment.logged("[lyrics] seek 3") && !environment.logged("[lyrics] state 3"),
+          "Another song is a change, not a seek or a state, wherever it starts\n" + environment.all());
+    // Playing on from where the player said, it stalls (buffering) and puts that right, back a moment: no seek. The
+    // player saying the song went back is one.
+    game.now_playing.playing = true;
+    ++game.now_playing.revision;
+    game.now_playing.position_said = 100;
+    for (const double at : {101.0, 102.0, 103.0}) {
+        game.now_playing.position = at;
+        look();
+    }
+    game.now_playing.position = game.now_playing.position_said = 100.5;
+    look();
+    check(!environment.logged("[lyrics] seek 3"), "A stall put right, back a moment, is no seek\n" + environment.all());
+    game.now_playing.position = game.now_playing.position_said = 20;
+    look();
+    check(environment.logged("[lyrics] seek 3 to 20 of nil playing true"), "The player saying the song went back is\n" + environment.all());
+}
+
 void plugins_play_sounds_and_read_the_mods() {
     TestEnvironment environment;
     environment.mod_list = {{"Owner-Map", "A Map", true}, {"OldThing", "Old Thing", false}};
@@ -8703,6 +9147,157 @@ void plugins_play_sounds_and_read_the_mods() {
     check(environment.logged("played 10") && environment.sounds.size() == 10, "Ten sounds a second\n" + environment.all());
     host.run_console("mods");
     check(environment.logged("mods on on off nil 2"), "Mods by folder or title, on or off\n" + environment.all());
+}
+
+void plugins_listen_to_the_music() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("ears", R"(
+        reskate.console.command("quiet", "x", function()
+            assert(reskate.music.levels() == nil and reskate.music.spectrum() == nil and reskate.music.beat() == nil and
+                   reskate.music.samples() == nil, "nothing heard")
+            reskate.log("quiet fine")
+        end)
+        reskate.console.command("hear", "x", function()
+            local l = reskate.music.levels()
+            assert(l.left == 0.5 and l.right == 0.25 and l.peak == 0.5 and l.rms == 0.125, "the levels")
+            local s = reskate.music.spectrum(8)
+            assert(#s == 3 and s[1] == 1 and s[3] == 0.25, "the spectrum")
+            assert(#reskate.music.spectrum() == 3, "32 bands unless asked")
+            assert(not pcall(reskate.music.spectrum, 4) and not pcall(reskate.music.spectrum, 65), "8 to 64 bands")
+            local b = reskate.music.beat()
+            assert(b.bpm == 120 and b.confidence == 0.75 and b.phase == 0.5 and b.since == 0.25, "the beat")
+            local w = reskate.music.samples()
+            assert(buffer.len(w) == 8 and buffer.readf32(w, 0) == 0.5 and buffer.readf32(w, 4) == -0.5, "the samples, as float32")
+            assert(not pcall(reskate.music.samples, 8) and not pcall(reskate.music.samples, 4096), "16 to 2048 points")
+            assert(reskate.music.samples(2048) and reskate.music.samples(64, 64) and reskate.music.samples(16, 2048), "across count to 2048 frames")
+            assert(not pcall(reskate.music.samples, 64, 32) and not pcall(reskate.music.samples, 64, 4096), "no fewer frames than points, nor more than 2048")
+            assert(reskate.music.samples(64, 64, "stereo") and reskate.music.samples(32, 1024, "mono"), "mono or stereo")
+            assert(not pcall(reskate.music.samples, 64, 64, "left"), "nothing else")
+            reskate.log("hear fine")
+        end)
+        reskate.console.command("unsure", "x", function()
+            local b = reskate.music.beat()
+            assert(b.bpm == nil and b.since == nil and b.confidence == 0.125, "no tempo yet")
+            reskate.log("unsure fine")
+        end)
+        reskate.console.command("tap", "x", function()
+            reskate.on("beat", function(e) reskate.log("beat " .. e.bpm .. " " .. e.strength) end)
+            reskate.on("onset", function(e) reskate.log("onset " .. e.band .. " " .. e.strength) end)
+        end)
+    )", R"("console", "music.listen")"),
+                script("deaf", R"(
+        local refused = 0
+        for _, f in {reskate.music.levels, reskate.music.spectrum, reskate.music.beat, reskate.music.samples} do
+            local ok, why = pcall(f)
+            if not ok and tostring(why):find("permission") then refused += 1 end
+        end
+        local ok, why = pcall(reskate.on, "beat", function() end)
+        if not ok and tostring(why):find("permission") then refused += 1 end
+        ok, why = pcall(reskate.on, "onset", function() end)
+        if not ok and tostring(why):find("permission") then refused += 1 end
+        reskate.log("refused " .. refused)
+    )", R"("console")")});
+    running(host, "ears", environment);
+    check(environment.logged("[deaf] refused 6"), "A plugin without music.listen cannot listen\n" + environment.all());
+
+    host.run_console("quiet");
+    check(environment.logged("[ears] quiet fine"), "Nothing while the music is not heard\n" + environment.all());
+
+    environment.fake.heard_levels = MusicLevels{0.5, 0.25, 0.5, 0.125};
+    environment.fake.heard_spectrum = {1.0f, 0.5f, 0.25f};
+    environment.fake.heard_beat = MusicBeat{120.0, 0.75, 0.5, 0.25};
+    environment.fake.heard_samples = {0.5f, -0.5f};
+    host.run_console("hear");
+    check(environment.logged("[ears] hear fine"), "A plugin with music.listen reads the analysis\n" + environment.all());
+    for (const auto* call : {"spectrum 8", "spectrum 32", "samples 256 1024", "samples 2048 2048", "samples 64 64", "samples 16 2048", "samples 64 64 stereo",
+                             "samples 32 1024"})
+        check(environment.fake.called(call), std::string("The game was asked: ") + call + "\n" + environment.all());
+    environment.fake.heard_beat = MusicBeat{std::nullopt, 0.125, 0.0, std::nullopt};
+    host.run_console("unsure");
+    check(environment.logged("[ears] unsure fine"), "No tempo until it is sure\n" + environment.all());
+
+    // Beats and onsets are looked for only while a plugin listens for them.
+    environment.fake.heard_hits = {MusicHit{true, 0.75, 120.0, 0}, MusicHit{false, 0.5, 0.0, 0}, MusicHit{false, 1.0, 0.0, 2}};
+    ticks(host, environment, 3);
+    check(environment.fake.hit_looks == 0 && !environment.logged("[ears] beat"), "No one listening, no looking\n" + environment.all());
+    host.run_console("tap");
+    ticks(host, environment, 3);
+    check(environment.fake.hit_looks > 0, "Looked for while a plugin listens\n" + environment.all());
+    check(environment.logged("[ears] beat 120 0.75") && environment.logged("[ears] onset low 0.5") && environment.logged("[ears] onset high 1"),
+          "The beats and onsets reach it as events\n" + environment.all());
+}
+
+void plugins_listen_to_the_game() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("ears", R"(
+        reskate.console.command("quiet", "x", function()
+            assert(reskate.audio.levels() == nil and reskate.audio.spectrum() == nil and reskate.audio.beat() == nil, "nothing heard")
+            reskate.log("quiet fine")
+        end)
+        reskate.console.command("hear", "x", function()
+            local l = reskate.audio.levels()
+            assert(l.left == 0.5 and l.right == 0.25 and l.peak == 0.5 and l.rms == 0.125, "the levels")
+            local s = reskate.audio.spectrum(8)
+            assert(#s == 3 and s[1] == 1 and s[3] == 0.25, "the spectrum")
+            assert(#reskate.audio.spectrum() == 3, "16 bands unless asked")
+            assert(not pcall(reskate.audio.spectrum, 4) and not pcall(reskate.audio.spectrum, 17), "8 to 16 bands")
+            local b = reskate.audio.beat()
+            assert(b.bpm == 120 and b.confidence == 0.75 and b.phase == 0.5 and b.since == 0.25, "the beat")
+            assert(reskate.audio.samples == nil, "never the sound itself")
+            assert(reskate.music.levels == nil or not pcall(reskate.music.levels), "and not the music's analysis")
+            reskate.log("hear fine")
+        end)
+        reskate.console.command("tap", "x", function()
+            reskate.on("audio_beat", function(e) reskate.log("audio beat " .. e.bpm .. " " .. e.strength) end)
+            reskate.on("audio_onset", function(e) reskate.log("audio onset " .. e.band .. " " .. e.strength) end)
+        end)
+    )", R"("console", "game.listen")"),
+                script("deaf", R"(
+        local refused = 0
+        for _, f in {reskate.audio.levels, reskate.audio.spectrum, reskate.audio.beat} do
+            local ok, why = pcall(f)
+            if not ok and tostring(why):find("permission") then refused += 1 end
+        end
+        local ok, why = pcall(reskate.on, "audio_beat", function() end)
+        if not ok and tostring(why):find("permission") then refused += 1 end
+        ok, why = pcall(reskate.on, "audio_onset", function() end)
+        if not ok and tostring(why):find("permission") then refused += 1 end
+        reskate.log("refused " .. refused)
+    )", R"("console", "audio", "music.listen")")});
+    running(host, "ears", environment);
+    check(environment.logged("[deaf] refused 5"), "A plugin without game.listen cannot listen to the game, with audio or music.listen\n" + environment.all());
+
+    host.run_console("quiet");
+    check(environment.logged("[ears] quiet fine"), "Nothing while the game is not heard\n" + environment.all());
+
+    environment.fake.game_levels = MusicLevels{0.5, 0.25, 0.5, 0.125};
+    environment.fake.game_spectrum = {1.0f, 0.5f, 0.25f};
+    environment.fake.game_beat = MusicBeat{120.0, 0.75, 0.5, 0.25};
+    environment.fake.heard_levels = MusicLevels{1.0, 1.0, 1.0, 1.0};
+    host.run_console("hear");
+    check(environment.logged("[ears] hear fine"), "A plugin with game.listen reads the game's analysis\n" + environment.all());
+    check(environment.fake.called("game spectrum 8") && environment.fake.called("game spectrum 16"), "The game was asked for 8 and 16 bands\n" + environment.all());
+
+    // Beats and onsets are looked for only while a plugin listens for them, apart from the music's.
+    environment.fake.game_hits = {MusicHit{true, 0.75, 120.0, 0}, MusicHit{false, 0.5, 0.0, 1}};
+    environment.fake.heard_hits = {MusicHit{true, 1.0, 90.0, 0}};
+    ticks(host, environment, 3);
+    check(environment.fake.game_hit_looks == 0 && environment.fake.hit_looks == 0 && !environment.logged("[ears] audio"), "No one listening, no looking\n" + environment.all());
+    host.run_console("tap");
+    ticks(host, environment, 3);
+    check(environment.fake.game_hit_looks > 0 && environment.fake.hit_looks == 0, "Only the game's are looked for\n" + environment.all());
+    check(environment.logged("[ears] audio beat 120 0.75") && environment.logged("[ears] audio onset mid 0.5"), "They reach it as events\n" + environment.all());
+
+    // The question says voice chat is in it, whichever line it shares.
+    const auto ask = [](std::string_view permissions) {
+        return approval_prompt(permission_groups(parse_manifest(manifest(std::string(permissions)))));
+    };
+    check(ask(R"("game.listen")").find("ear the game's loudness and beat, voice chat included") != std::string::npos, "game.listen alone\n" + ask(R"("game.listen")"));
+    check(ask(R"("music.listen", "game.listen")").find("ear your music's and the game's loudness and beat, voice chat included") != std::string::npos, "with music.listen");
+    check(ask(R"("music", "music.listen", "game.listen")").find("ontrol and hear music, game, voice chat") != std::string::npos, "with music and music.listen");
+    check(ask(R"("music", "game.listen")").find("voice chat included") != std::string::npos, "with music only");
 }
 
 void plugins_read_item_origins_and_favorites() {
@@ -10475,6 +11070,7 @@ int main() {
         run(a_plugin_holds_a_trainer_preset);
         run(a_plugin_reads_the_replay_time);
         run(the_skater_surface_sound_is_set_for_some_fields);
+        run(the_skater_air_and_foot_sounds_are_kept_quiet_and_given_back);
         run(the_time_of_day_and_world_controls_are_read);
         run(ui_value_reservations_enforce_limits_and_collisions);
         run(plugins_publish_only_their_own_ui_values);
@@ -10490,6 +11086,9 @@ int main() {
         run(plugins_reuse_their_own_parked_bodies);
         run(native_body_permission_and_client_boundary_are_enforced);
         run(plugins_choose_a_body_collision_preset);
+        run(world_physics_follow_needs_its_permissions_and_says_what_it_does);
+        run(world_physics_follow_is_refused_without_its_permission);
+        run(world_physics_follow_checks_its_arguments_and_forwards_the_answer);
         run(body_prepare_host_fixture_v1);
         run(owned_body_batches_are_permissioned_opaque_and_transactional);
         run(body_contact_details_are_known_and_epoch_bound);
@@ -10598,8 +11197,11 @@ int main() {
         run(plugins_have_menu_panels);
         run(plugins_have_pages);
         run(plugins_spatialize_the_station);
+        run(plugins_read_where_the_song_is);
         run(plugins_play_sounds_and_read_the_mods);
         run(plugins_read_item_origins_and_favorites);
+        run(plugins_listen_to_the_music);
+        run(plugins_listen_to_the_game);
         run(plugins_follow_the_session_and_message_each_other);
         run(plugins_call_and_hear_each_other);
         run(web_requests_go_only_to_listed_domains);

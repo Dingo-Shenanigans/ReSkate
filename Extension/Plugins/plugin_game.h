@@ -13,6 +13,7 @@
 #include "Extension/World/traffic_vehicles.h"
 #include "Engine/Core/Json/json.h"
 #include "Engine/Game/World/body_query.h"
+#include "Engine/Game/World/body_follow.h"
 #include "Extension/AnimationStudio/anim_core.h"
 #include "Extension/Skater/pose_place.h"
 #include "Extension/Throwdowns/throwdown_kit.h"
@@ -232,6 +233,13 @@ struct Track {
     bool available{}, playing{};
     std::string app, title, artist, album;
     std::uint64_t revision{};
+    // Where the song is now and how long it is, in seconds, from a player that says. Not part of
+    // `revision`: a song playing on is no change.
+    std::optional<double> position, duration;
+    // Where the player last said the song was, in seconds: `position` goes on from it while the song plays. Only the
+    // player moves it (a start, a pause, a seek, or putting right where it is after a stall), so a seek can be told
+    // from the guess at `position` being put right.
+    std::optional<double> position_said;
 };
 // reskate.spatialize_music: the Spotify station's song between the speakers (each side's gain 0 to
 // 4, low-pass 0.04 to 1, the delay between ears -32 to 32 samples, room 0 to 0.65), and short world
@@ -241,6 +249,23 @@ struct MusicSpatial {
     int itd{};
     float env{};
     bool mute_loops{true};
+};
+// reskate.music.levels, beat and the beat and onset events (music.listen): the music as the game plays
+// it, analysed once for every plugin (Extension/Music/music_listen.h).
+struct MusicLevels {
+    double left{}, right{}, peak{}, rms{}; // 0 to 1
+};
+struct MusicBeat {
+    std::optional<double> bpm;   // none while no steady beat is heard
+    double confidence{};         // 0 to 1
+    double phase{};              // 0 at a beat, to 1 at the next
+    std::optional<double> since; // seconds since the last beat
+};
+struct MusicHit {
+    bool beat{};       // a beat reached, or else an onset (a sharp hit)
+    double strength{}; // 0 to 1
+    double bpm{};      // a beat's tempo
+    int band{};        // an onset's: 0 low, 1 mid, 2 high
 };
 struct ThrowdownState {
     bool active{}, host{};
@@ -344,6 +369,10 @@ public:
     virtual std::string body_release(std::uint64_t, const owned_body::Handle&) { return unavailable; }
     // When the VM closes: every body it still owns is released (retained and parked).
     virtual void body_release_all(std::uint64_t) {}
+    // The local skater follows the body for body_follow::lease_ms after each accepted call: "" or one
+    // body_follow::Reason name (owned_bodies::follow). Stopping leaves the body active and owned.
+    virtual std::string body_follow(std::uint64_t, const owned_body::Handle&, const dingosdk::body_follow::Attachment&) { return unavailable; }
+    virtual void body_stop_follow(std::uint64_t, const owned_body::Handle&) {}
     // Client-only particles and projected materials. Handles are owned by their plugin.
     virtual std::uint64_t effect_create(std::string_view, const EffectRequest&) { return 0; }
     // Asks for one of the game's effect bundles, so the named effect in it can be played.
@@ -864,6 +893,24 @@ public:
     // then the outside player's song is the one heard), and "next" for it.
     virtual std::optional<Track> game_track() { return std::nullopt; }
     virtual std::string game_music(std::string_view) { return unavailable; }
+    // The music as the game plays it, analysed (music.listen): the station's sound while it goes
+    // through the game, else the game's own songs; none (or empty) while neither is heard. Each one
+    // asked keeps the analysis running for 2 s. The spectrum in
+    // `bands` (8 to 64) log-spaced bands, lowest first; the samples, `count` (16 to 2048) points across
+    // the newest `frames` (count to 2048) frames as they are heard now (mono, or with `stereo` each
+    // point as left then right); the beats and onsets heard since last asked.
+    virtual std::optional<MusicLevels> music_levels() { return std::nullopt; }
+    virtual std::vector<float> music_spectrum(int /*bands*/) { return {}; }
+    virtual std::optional<MusicBeat> music_beat() { return std::nullopt; }
+    virtual std::vector<float> music_samples(int /*count*/, int /*frames*/, bool /*stereo*/) { return {}; }
+    virtual std::vector<MusicHit> music_hits() { return {}; }
+    // All of the game's sound as it is played, voice chat included, analysed apart from the music
+    // (game.listen; Extension/Music/game_listen_runtime.h): the same, but never the sound itself, and
+    // the spectrum in 8 to 16 bands. None (or empty) while nothing is heard.
+    virtual std::optional<MusicLevels> game_audio_levels() { return std::nullopt; }
+    virtual std::vector<float> game_audio_spectrum(int /*bands*/) { return {}; }
+    virtual std::optional<MusicBeat> game_audio_beat() { return std::nullopt; }
+    virtual std::vector<MusicHit> game_audio_hits() { return {}; }
     // The station's song spatialized for about 2 s (a plugin renews it each tick), or off for none;
     // whether it is on now.
     virtual bool spatialize_music(std::optional<MusicSpatial>) { return false; }
@@ -902,6 +949,12 @@ public:
     virtual std::string skater_surface_sound(std::string_view /*plugin*/, std::optional<std::uint32_t>, std::uint32_t /*fields*/ = ~0U) {
         return unavailable;
     }
+    // The local skater's board sounds while it is in the air (the bearings spinning, a flick): quiet while any plugin asks
+    // (on false), the game's own once none does; with flicks, a flick's sound still plays (unless another plugin asks
+    // for none).
+    virtual std::string skater_air_sounds(std::string_view /*plugin*/, bool /*on*/, bool /*flicks*/ = false) { return unavailable; }
+    // The local skater's footsteps as they walk: quiet while any plugin asks (on false), the game's own once none does.
+    virtual std::string skater_foot_sounds(std::string_view /*plugin*/, bool /*on*/) { return unavailable; }
     // ---- the session's authority (plugins' server copies) --------------------------------------------
     // Drops a player from the session; a chat line to everyone; one to one player (a dedicated
     // server's only: a lobby has no private chat); moves a player's skater (their game does the move).
@@ -1294,17 +1347,20 @@ public:
     virtual std::string screen_look(std::string_view /*plugin*/, std::optional<ScreenLook>) { return unavailable; }
     // The plugin's own pixel shader over the game's picture (reskate.screen.shader; Extension/UI/Overlay/screen_shader.h):
     // `file` its path in the package, `bytes` its content as checked (screen_shader::check_file), `values` the numbers
-    // it is given. None: the plugin's ends. Empty, or why it is not drawn.
+    // it is given, `layer` its place among the plugins' screen shaders on (lower drawn first). None: the plugin's ends.
+    // Empty, or why it is not drawn.
     struct ScreenShader {
         std::string file;
         std::shared_ptr<const std::string> bytes;
         screen_shader::Kind kind{};
         std::array<float, screen_shader::value_count> values{};
+        int layer{};
     };
     virtual std::string screen_shader(std::string_view /*plugin*/, std::optional<ScreenShader>) { return unavailable; }
     // The plugin's own pixel shader in the game's lit picture of the world, before its UI (reskate.world.shader;
     // Extension/UI/Overlay/world_shader.h): as ScreenShader, whether the ground heights are measured for it, and whether
-    // the local skater's body coordinates are drawn for it. On until none. Empty, or why it is not drawn.
+    // the local skater's body coordinates are drawn for it, and the room for its data (bytes). On until none. Empty, or
+    // why it is not drawn.
     struct WorldShader {
         std::string file;
         std::shared_ptr<const std::string> bytes;
@@ -1312,11 +1368,27 @@ public:
         std::array<float, screen_shader::value_count> values{};
         bool heights{};
         bool body{};
+        std::size_t data_most{screen_shader::world_data_most_bytes};
+        int layer{};
+        bool memory{}; // what it writes through SV_Target1 kept for it, read back next frame (t7)
     };
     virtual std::string world_shader(std::string_view /*plugin*/, std::optional<WorldShader>) { return unavailable; }
-    // Its data (float4s, at most 64 KB; none: none), where its near distance is measured (for 300 ms), and its average
-    // time a frame on the GPU (milliseconds), once known.
-    virtual std::string world_shader_data(std::string_view /*plugin*/, std::shared_ptr<const std::string>) { return unavailable; }
+    // The plugins' shaders on (reskate.world.shaders, reskate.screen.shaders), in the order they are drawn: whose, its
+    // file, its layer, its average time a frame on the GPU once known, and whether it is "compiling", "ready",
+    // "refused" or "off" (the player turned it off in the menu: still on for the plugin, not drawn).
+    struct ShaderLayer {
+        std::string plugin, file;
+        int layer{};
+        std::optional<double> cost_ms;
+        std::string state;
+    };
+    virtual std::vector<ShaderLayer> world_shaders() { return {}; }
+    virtual std::vector<ShaderLayer> screen_shaders() { return {}; }
+    // Its data (float4s, within its room; none: none; with `at`, the float4s from that one on, the rest kept), where its
+    // near distance is measured (for 300 ms), and its average time a frame on the GPU (milliseconds), once known.
+    virtual std::string world_shader_data(std::string_view /*plugin*/, std::shared_ptr<const std::string>, std::optional<std::size_t> /*at*/) {
+        return unavailable;
+    }
     virtual void world_shader_anchor(std::string_view /*plugin*/, std::optional<Vec3>) {}
     virtual std::optional<double> world_shader_cost(std::string_view /*plugin*/) { return std::nullopt; }
     // The world shader's clock (its reskate_clock.x): seconds, from 0 again every 1000.

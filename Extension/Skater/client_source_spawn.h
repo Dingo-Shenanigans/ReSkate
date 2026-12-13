@@ -52,6 +52,12 @@ void set_plugin_flight(const std::array<float, 3>& velocity, bool on) noexcept;
 void set_noclip_hold(bool held) noexcept;
 // Noclip is on now (read without the lock: for asking again, not for deciding anything exact).
 bool noclip_active() noexcept;
+// The skater motion hook is installed and enabled (a plugin's body follow needs it).
+bool client_motion_hook_active() noexcept;
+// Client thread: no jump scale and no plugin velocity waits for a physics step. Never blocks.
+bool client_motion_writers_idle() noexcept;
+// Client thread: noclip and the park editor are off and no off-board boost holds the skater.
+bool client_debug_motion_clear() noexcept;
 // Trainer: gravity in the air on the board as a multiple of the game's own (1 leaves the skater alone). Publish every
 // client tick: it expires after 500 ms. `air_gravity_steps` counts the physics steps it acted on.
 // landing: the gravity the game plans landings with, as a multiple of its own (0: the same as factor). timing: 0 the game's

@@ -22,7 +22,7 @@ struct Track {
 struct Playlist {
     std::string id, name;
     std::string artwork;       // served by the artwork server (music_artwork.h), or empty
-    std::vector<Track> tracks; // its first fifty
+    std::vector<Track> tracks; // as many as the music screen has room for (spotify_web.cpp)
 };
 // A song of what Spotify has lined up, with where its album's picture is (Spotify's address).
 struct Queued {
@@ -46,6 +46,9 @@ std::vector<Playlist> playlists();
 // Starts a playlist in the player's Spotify app, at one of its tracks when `track` (its
 // Spotify address) is given.
 void play(const std::string& playlist, const std::string& track = {});
+// Lets go of a playlist picked while Spotify asked for a wait (a 429), held to be started when the
+// wait is over: the player has played something else since (another station). Any thread.
+void forget_pick() noexcept;
 // What Spotify has lined up, as last fetched: the song that is playing, then those after it
 // (Spotify tells of twenty or so). Empty when the player has not signed in. `want_queue` has
 // it fetched again, no more often than every few seconds unless `now`; any thread.

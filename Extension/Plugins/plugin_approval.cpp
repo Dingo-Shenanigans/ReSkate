@@ -63,6 +63,8 @@ constexpr Capability capabilities[] = {
     // Amber: only its own parked bodies, but each comes back at any place it asks, every few ticks,
     // where world.physics alone sets a body's place once, at one of eight creations.
     {"world.physics.reuse", "WORLD", Risk::amber, "Bring its own physical bodies back, anywhere in your world"},
+    // Red: while the plugin keeps asking, one of its bodies decides where your skater is, wherever it goes.
+    {"world.physics.follow", "WORLD", Risk::red, "Let one of its physical bodies carry your skater, anywhere it goes, for as long as it keeps asking"},
     {"objects.physics", "WORLD", Risk::red, "Make your own park's objects fall, roll and get knocked over (offline)"},
     {"travel", "WORLD", Risk::red, "Travel to locations and levels"},
     {"world.environment", "WORLD", Risk::red, "Change the time of day, world controls and parks"},
@@ -92,6 +94,9 @@ constexpr Capability capabilities[] = {
     {"ui.models", "SCREEN", Risk::grey, "Send numbers to its own mod's menus and HUD"},
     {"menu", "SCREEN", Risk::grey, "Edit the game's menu and add its own menu page"},
     {"music", "SOUND", Risk::amber, "Read and control your music playback"},
+    {"music.listen", "SOUND", Risk::grey, "Read your music's loudness, spectrum and beat"},
+    // Amber, though it only reads: other players' voice chat is in the game's sound.
+    {"game.listen", "SOUND", Risk::amber, "Read the loudness, spectrum and beat of all the game's sound, voice chat included"},
     {"audio", "SOUND", Risk::grey, "Play, stop and adjust sounds"},
     {"audio.ui", "SOUND", Risk::grey, "Play interface sounds"},
     {"files", "FILES", Risk::amber, "Read and write files in its own data folder"},
@@ -304,11 +309,17 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
             if (has("marker.read")) actions.push_back("see when you save and return to your marker");
         } else if (group.category == "WORLD") {
             if (has("world.objects")) actions.push_back("list and edit park objects");
-            // world.physics.collide only widens what world.physics creates (the manifest refuses it alone),
-            // so it is said in the same sentence: the card for every permission has no room for another.
-            if (has("world.physics")) actions.push_back(has("world.physics.collide")
-                ? "create physical bodies that hit traffic too, and push them around"
-                : "create physical bodies in your world and push them around");
+            // Both permissions require world.physics. Mention each one requested in the same
+            // sentence so the full question stays short even when a body can do both.
+            if (has("world.physics")) {
+                const bool collide = has("world.physics.collide");
+                if (has("world.physics.follow"))
+                    actions.push_back(collide ? "create physical bodies that hit traffic, push them, and let them carry your skater"
+                                              : "create physical bodies, push them, carry your skater");
+                else
+                    actions.push_back(collide ? "create physical bodies that hit traffic too, and push them around"
+                                              : "create physical bodies in your world and push them around");
+            }
             if (has("world.physics.observe")) actions.push_back("see what its rays hit, other skaters' shapes included");
             if (has("world.physics.reuse")) actions.push_back("reuse its own parked bodies");
             if (has("objects.physics")) actions.push_back("make your own park's objects fall, roll, and get knocked over (offline)");
@@ -342,7 +353,12 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
             if (has("ui.models")) actions.push_back("send numbers to its own mod's menus and HUD");
             if (has("menu")) actions.push_back("edit the game's menu and add menu pages");
         } else if (group.category == "SOUND") {
-            if (has("music")) actions.push_back("read and control music playback");
+            // (In one line: the question with every permission stays under 3500 characters.)
+            const bool game_too = has("game.listen");
+            if (has("music") && has("music.listen")) actions.push_back(game_too ? "control and hear music, game, voice chat" : "read, control and hear music playback");
+            else if (has("music")) actions.push_back("read and control music playback");
+            else if (has("music.listen")) actions.push_back(game_too ? "hear your music's and the game's loudness and beat, voice chat included" : "hear your music's loudness and beat");
+            if (game_too && !has("music.listen")) actions.push_back("hear the game's loudness and beat, voice chat included");
             if (has("audio")) actions.push_back("play, stop, and adjust sounds");
             if (has("audio.ui")) actions.push_back("play interface sounds");
         } else if (group.category == "FILES") {

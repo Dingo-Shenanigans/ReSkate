@@ -12,6 +12,7 @@
 #include "Engine/Game/Build/20260929/offboard_flight.h"
 #include "free_flight.h"
 #include "Engine/Game/Multiplayer/session_competition.h"
+#include "Extension/World/owned_bodies.h"
 #include <cmath>
 
 namespace dingosdk::client_source::detail {
@@ -1196,7 +1197,12 @@ void noclip_skater_motion(std::uintptr_t rig, std::uintptr_t context,
     const std::array<float,16>* supplied, std::uint8_t flags) {
     const auto original = source_state().motion_original.load(std::memory_order_acquire);
     alignas(16) std::array<float,16> target{};
-    const auto* motion = noclip_motion_target(rig, context, supplied, target) ? &target : supplied;
+    // ReSkate's own flight and boost choose first; a plugin's follow fills the target only when they
+    // do not, and costs every other rig one relaxed load.
+    const std::array<float,16>* motion = supplied;
+    if (noclip_motion_target(rig, context, supplied, target)) motion = &target;
+    else if (rig == owned_bodies::followed_rig.load(std::memory_order_relaxed) &&
+        owned_bodies::follow_target(rig, context, supplied, target)) motion = &target;
     if (original) original(rig, context, motion, flags);
     if (source_state().offboard_boost_core.load(std::memory_order_acquire)) {
         std::uintptr_t core{};
@@ -1237,8 +1243,10 @@ bool queue_jump_scale(std::uintptr_t client, std::uintptr_t entity, float factor
     try {
         auto& state = source_state();
         auto& j = jump_scale();
+        // A follow sets the skater's motion each step, so a jump scale would fight it.
         if (!state.initialized.load(std::memory_order_acquire) || !state.velocity_guard_active.load(std::memory_order_acquire) ||
-            !std::isfinite(factor) || factor <= 0 || factor > 20 || j.pending.load(std::memory_order_acquire)) return false;
+            !std::isfinite(factor) || factor <= 0 || factor > 20 || j.pending.load(std::memory_order_acquire) ||
+            owned_bodies::following()) return false;
         const auto bodies = debug_noclip_bodies(state.trial.base, client, entity);
         j.client = client;
         j.entity = entity;
@@ -1270,6 +1278,24 @@ void set_plugin_flight(const std::array<float, 3>& velocity, bool on) noexcept {
 }
 void set_noclip_hold(bool held) noexcept { client_source::detail::noclip_hold_flag().store(held, std::memory_order_release); }
 bool noclip_active() noexcept { return client_source::detail::source_state().trial.debug.noclip; }
+bool client_motion_hook_active() noexcept {
+    return client_source::detail::source_state().velocity_guard_active.load(std::memory_order_acquire);
+}
+bool client_motion_writers_idle() noexcept {
+    if (client_source::detail::jump_scale().pending.load(std::memory_order_acquire)) return false;
+    auto& v = client_source::detail::plugin_velocity();
+    if (!v.pending.load(std::memory_order_acquire)) return true;
+    // Never wait for the physics step that holds it: busy now is not idle.
+    std::unique_lock lock(v.mutex, std::try_to_lock);
+    if (!lock) return false;
+    // One past its expiry is dropped by the next step without being written.
+    return !v.pending.load(std::memory_order_acquire) || GetTickCount64() >= v.expires;
+}
+bool client_debug_motion_clear() noexcept {
+    const auto& state = client_source::detail::source_state();
+    const auto& debug = state.trial.debug;
+    return !debug.noclip && !debug.park_editor && state.offboard_boost_core.load(std::memory_order_acquire) == 0;
+}
 void set_plugin_cruise(float speed, bool may_slow) noexcept {
     auto& p = push_speed();
     p.plugin.store(speed > 0 && speed <= 30 ? speed : 0.0f, std::memory_order_relaxed);

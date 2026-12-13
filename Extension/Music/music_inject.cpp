@@ -5,6 +5,7 @@
 #include "youtube_music.h"
 #include "external_player.h"
 #include "spotify_station.h"
+#include "music_listen_runtime.h"
 #include "Engine/Core/Hooks/hooks.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/memory.h"
@@ -92,6 +93,20 @@ bool replace(std::uint64_t reader, std::uintptr_t buffer, std::uint32_t frames, 
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+// A block of one of the game's own songs, as the player made it (before the speaker), handed to
+// the music analysis (music_listen_runtime.h). The audio thread: no locks, no allocation.
+void listen_to(std::uint64_t reader, std::uintptr_t buffer, std::uint32_t frames, float rate) noexcept {
+    __try {
+        const auto data = at<std::uintptr_t>(buffer + ac::buffer_data);
+        const bool together = at<std::uint8_t>(buffer + ac::buffer_together) != 0;
+        const auto stride = at<std::uint16_t>(buffer + ac::buffer_stride);
+        if (!data || (together && stride < frames)) return;
+        const float* const left = together ? reinterpret_cast<const float*>(data) : at<const float*>(data);
+        const float* const right = together ? reinterpret_cast<const float*>(data + std::size_t{stride} * 4) : at<const float*>(data + 8);
+        if (left && right) music_listen::feed_game(reader, left, right, frames, static_cast<std::uint32_t>(rate));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
 std::atomic<bool> sp_active{false}, sp_mute_loops{true};
@@ -278,6 +293,11 @@ std::uint64_t process_hook(std::uintptr_t player, std::uintptr_t mixer) {
             seen->rate.store(static_cast<std::uint32_t>(rate), std::memory_order_relaxed);
             if (seconds) seen->seconds.store(seconds, std::memory_order_relaxed);
         }
+        // A song of the game's own (a minute or more, both sides), for plugins listening to the
+        // music, while the station's sound is not going through the game in its place.
+        if (channels >= 2 && rate >= 8000.0f && music_listen::wanted() && !flowing() &&
+            (seen ? seen->seconds.load(std::memory_order_relaxed) : seconds) >= 60)
+            listen_to(reader, buffer, frames, rate);
         const int mode = which.load(std::memory_order_relaxed);
         const bool sp = spatial_active();
         if ((!mode || !spotify_station::active()) && !sp) return result;
@@ -423,6 +443,11 @@ bool spatial_active() noexcept {
     return sp_active.load(std::memory_order_acquire) && GetTickCount64() <= sp_expires_at.load(std::memory_order_relaxed);
 }
 
+bool flowing() noexcept {
+    // (As tick() tells it, to turn Spotify's own output down.)
+    return hooked.load(std::memory_order_relaxed) && spotify_station::active() && which.load(std::memory_order_relaxed) != 0 &&
+           GetTickCount64() - last_replaced.load(std::memory_order_relaxed) < 700;
+}
 
 void tick() noexcept {
     if (!hooked.load(std::memory_order_relaxed)) return;

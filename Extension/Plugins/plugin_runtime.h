@@ -72,6 +72,8 @@ struct Installed {
     bool server_only{}, required{};
 };
 std::vector<Installed> installed();
+// The fingerprint of an installed plugin's files, as its approval is kept by (empty: not found yet). Any thread.
+std::string fingerprint_of(std::string_view id);
 // The player turning a plugin on or off (it is applied on the next client tick). Any thread.
 void set_enabled(std::string_view id, bool on);
 // The player making a plugin a server's (it runs only on servers that require it) or their own (it

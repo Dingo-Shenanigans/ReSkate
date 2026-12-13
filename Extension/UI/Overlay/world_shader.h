@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // A plugin's own pixel shader drawn into the game's lit picture of the world (reskate.world.shader): before the
 // game's post-processing and its UI, so menus, the HUD and the overlay are never under it, and the game's grading,
@@ -30,7 +31,8 @@
 // plugin_shader_compile.h says with what), or a compiled pixel shader container (.cso or .dxbc: DXBC; .dxil: DXIL, signed), as screen_shader_file.h
 // checks. Its bindings, which ReSkate gives it and nothing else:
 //   b0  the cbuffer in `prelude` (the camera the picture was drawn with, last frame's, the measured near distance,
-//       an anchor, a clock, the plugin's 48 values, and the picture's brightness eased);
+//       an anchor, a clock, the plugin's 48 values, the picture's brightness eased, the game's view and the size
+//       the scene is drawn at: below the picture's with an upscaler);
 //   t0  a copy of the world's picture before the shader (float, linear, not tone-mapped);
 //   t1  the world's depth, copied (R32_FLOAT, reversed: 1 at the near plane, 0 far away, 0 the sky; a pixel's
 //       distance along the view is near / depth);
@@ -48,20 +50,43 @@
 //       Extension/Skater/xray.h) posed by the skinning and seen by the camera the game drew that very picture with, grown
 //       by body_reach over its surface to take in the clothes, and drawn front-most first: so a mark kept by it stays on
 //       the body as the skater and the camera move, which a place found from the depth and the camera cannot;
+//   t7  its memory (when asked for: `memory`): what it wrote through SV_Target1 the last time it was drawn (float4 a pixel,
+//       16-bit floats, the picture's size; all 0 when new), each layer its own. Last frame's only while
+//       reskate_last_right.w is 1 (it was drawn last frame); read it where the pixel was then (reskate_last_*) to keep
+//       something from frame to frame, as a game's temporal anti-aliasing does. A shader that asks for it writes
+//       SV_Target1 at every pixel: one it leaves out is not defined next frame;
 //   s0  linear filtering, clamped; s1 the nearest pixel, clamped.
 // Its input: SV_Position (pixels) and TEXCOORD0 (0..1 across, y down); its output one float4 at SV_Target0, which
-// replaces the pixel of the world's picture (alpha is not blended).
+// replaces the pixel of the world's picture (alpha is not blended), and with `memory` one at SV_Target1 too (t7 next frame).
 //
-// It runs on the GPU in the game's frame, so it is watched there: each frame is timed, and one that takes more than
-// world_budget_ms a frame on average (or world_long_frames frames over world_frame_most_ms in one stretch: one alone
+// More than one plugin's can be on at once (up to most_layers), each a layer: drawn one after another in the same
+// moment, lowest `layer` first (the one turned on first, of the same layer), each one's t0 the picture as the one before
+// it left it. The depth, the stencil, the ground heights and the body's coordinates are the same for all of them, and
+// made once.
+//
+// It runs on the GPU in the game's frame, so it is watched there: each frame each layer is timed, and one that takes more
+// than world_budget_ms a frame on average (or world_long_frames frames over world_frame_most_ms in one stretch: one alone
 // can be the game's window left and come back to) is turned off for the rest of the run, as is one that does not
-// compile or that the driver refuses. Nothing it draws is read back for the plugin.
+// compile or that the driver refuses; the others go on. All the layers together have a budget too (world_together_ms):
+// when they take more than that a frame on average, the one that took the most is turned off. Each plugin's layer is
+// timed, and turned off for its time, as its own, even when two plugins ship the same file (they share the compiled
+// program, not its time). A layer turned off
+// (refused) gives back its place among the most_layers, its room for data and the ground heights it asked for. Nothing it
+// draws is read back for the plugin.
 namespace dingosdk::world_shader {
 inline constexpr double world_budget_ms = 12.0;     // on average, over world_budget_frames frames
+inline constexpr double world_together_ms = 16.0;   // all the layers together, likewise
 inline constexpr unsigned world_budget_frames = 120;
 inline constexpr double world_frame_most_ms = 100.0; // a long frame: left out of the average, and counted
 inline constexpr unsigned world_long_frames = 3;     // long frames in one stretch of world_budget_frames that turn it off
-inline constexpr std::size_t most_data_bytes = screen_shader::world_data_most_bytes; // the plugin's data: 4096 float4s
+// The plugin's data: 4096 float4s, unless it asks for more room (set's data_most), up to 16384.
+inline constexpr std::size_t most_data_bytes = screen_shader::world_data_most_bytes;
+inline constexpr std::size_t largest_data_bytes = screen_shader::world_data_largest_bytes;
+// Plugins' world shaders on at once, and the room all their data shares (each one's data_most, in steps of 256 bytes).
+inline constexpr std::size_t most_layers = 4;
+inline constexpr std::size_t data_pool_bytes = 512u * 1024u;
+// A layer's place: lower drawn first (under the others).
+inline constexpr int lowest_layer = screen_shader::lowest_layer, highest_layer = screen_shader::highest_layer;
 inline constexpr float body_reach = 0.08f; // metres the skeleton is grown by over its surface for t5 (bone to cloth)
 
 // In front of a plugin's HLSL source. A compiled shader declares the same itself (the bindings are what count).
@@ -86,6 +111,9 @@ cbuffer ReSkateWorld : register(b0) {
     float4 reskate_view;         // with the body (t5): the game's own view the skater was drawn with, read from it: its near
                                  // plane's distance (the depth is near / distance along the view, exactly), its far plane's,
                                  // its vertical field of view (radians), 1 then; 0 without
+    float4 reskate_scene;        // the size the game drew the scene at (pixels) and its width against the picture's: below 1
+                                 // with an upscaler (DLSS, FSR), whose picture is that scene made bigger, 1 without; w 1
+                                 // (all 0 from a ReSkate before it)
 };
 Texture2D<float4> reskate_picture : register(t0);
 Texture2D<float> reskate_depth : register(t1);
@@ -94,6 +122,7 @@ StructuredBuffer<float4> reskate_heights : register(t3);
 Texture2D<uint> reskate_stencil : register(t4);
 Texture2D<float4> reskate_body : register(t5);
 Texture2D<float4> reskate_body_ray : register(t6);
+Texture2D<float4> reskate_memory : register(t7);
 // reskate_body's w: 1 + the part of the body (Engine/Game/Skater/skater_body.h), 0 off the skater.
 static const float reskate_body_head = 2, reskate_body_left_hand = 4, reskate_body_right_hand = 8;
 // The game's mark in the stencil on every skater and every board: the player's, other players', one dropped on the
@@ -126,14 +155,40 @@ inline constexpr std::size_t value_count = screen_shader::value_count;
 
 // Client thread. The plugin's shader, on until clear(owner) (or the plugin goes): `name` its file, `bytes` its content
 // as check_file found it to be `kind`, `values` its numbers, `heights` whether the ground heights are measured for it,
-// `body` whether the local skater's body coordinates are drawn for it (t5).
-// Empty, or why it is not drawn (another plugin's is on; it did not compile, the driver refused it, or it took too long
-// on the GPU, which keeps the same file off for the rest of the run).
+// `body` whether the local skater's body coordinates are drawn for it (t5), `data_most` the room for its data (t2) in
+// bytes: whole float4s, most_data_bytes unless it asks for more, largest_data_bytes at most (data already set past a
+// smaller room is cut to it), `layer` its place among the plugins' world shaders on (lowest_layer..highest_layer),
+// `memory` whether what it writes through SV_Target1 is kept for it (t7).
+// Empty, or why it is not drawn (most_layers others are on, or their data leaves too little room for its; it did not
+// compile, the driver refused it, or it took too long on the GPU, which keeps the same file off for the rest of the run).
 std::string set(std::string_view owner, std::string_view name, std::shared_ptr<const std::string> bytes, Kind kind,
-                const std::array<float, value_count>& values, bool heights, bool body = false) noexcept;
+                const std::array<float, value_count>& values, bool heights, bool body = false,
+                std::size_t data_most = most_data_bytes, int layer = 0, bool memory = false) noexcept;
 void clear(std::string_view owner = {}) noexcept;
-// The owner's data (t2): float4s, at most most_data_bytes; kept until replaced. Empty, or why not.
-std::string set_data(std::string_view owner, std::shared_ptr<const std::string> bytes) noexcept;
+// The world shaders on, in the order they are drawn.
+struct Layer {
+    std::string owner, name;
+    int layer{};
+    std::optional<double> cost_ms; // its average time a frame on the GPU, once known
+    enum class State : std::uint8_t { compiling, ready, refused, no_room } state{}; // no_room: on, waiting for a place (most_layers)
+    bool off{}; // turned off by the player: on for its plugin, not drawn
+    std::string why; // refused: why
+};
+std::vector<Layer> layers() noexcept;
+// The player's say (shader_choices.h): plugins in the order they put them (first under the others; empty: the mods'
+// own `layer`s), and those whose shader they turned off. A shader turned off stays on for its plugin (set still takes it)
+// and is not drawn, nor timed, nor asks for the heights or the body, and takes no place among the most_layers nor room
+// for its data. Turned back on, it takes a place still free, else waits for one (Layer::State::no_room).
+void set_choices(std::vector<std::string> order, std::vector<std::string> off) noexcept;
+// The player turned off stopping shaders for their GPU time (shader_choices::set_stop_heavy): those stopped for it come
+// back into a place still free (and room for their data), else wait for one (those that did not compile or that the
+// driver refused stay refused).
+void allow_heavy() noexcept;
+// The owner's data (t2): float4s, within its room (set's data_most); kept until replaced. With `at`, the float4s from
+// that one on (0 the first) are replaced and the rest kept: the data grows to take them (any float4s between its end and
+// `at` are 0). None (nullptr): no data. Empty, or why not.
+std::string set_data(std::string_view owner, std::shared_ptr<const std::string> bytes,
+                     std::optional<std::size_t> at = std::nullopt) noexcept;
 // Where the depth's near distance is measured (on screen, at a known place: the skater, standing), for the next 300 ms
 // (set it every tick); none: not measured (the distance measured last is kept).
 void set_anchor(std::string_view owner, std::optional<std::array<float, 3>> at) noexcept;

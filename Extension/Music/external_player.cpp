@@ -127,6 +127,16 @@ Track look(const control::GlobalSystemMediaTransportControlsSessionManager& mana
         track.can_pause = controls.IsPauseEnabled();
         track.can_play = controls.IsPlayEnabled();
     }
+    // Where the song is, from a player that says: its timeline is the position as of the time it
+    // last set it, which a player does when the song starts, pauses or is moved rather than as it
+    // plays. One that sets no timeline leaves that time at zero.
+    if (const auto timeline = session.GetTimelineProperties(); timeline && timeline.LastUpdatedTime().time_since_epoch().count() > 0) {
+        const auto milliseconds = [](winrt::Windows::Foundation::TimeSpan span) { return std::chrono::duration_cast<std::chrono::milliseconds>(span).count(); };
+        track.position_ms = std::max<std::int64_t>(milliseconds(timeline.Position() - timeline.StartTime()), 0);
+        if (timeline.EndTime() > timeline.StartTime()) track.duration_ms = milliseconds(timeline.EndTime() - timeline.StartTime());
+        const auto age = std::max<std::int64_t>(milliseconds(winrt::clock::now() - timeline.LastUpdatedTime()), 0);
+        track.position_at = std::chrono::steady_clock::now() - std::chrono::milliseconds(age);
+    }
     const auto properties = session.TryGetMediaPropertiesAsync().get();
     if (!properties) return track;
     track.title = winrt::to_string(properties.Title());
@@ -197,12 +207,11 @@ void watch() noexcept {
                 }
                 for (const auto& [command, app] : todo) run_command(manager, command, app);
                 auto track = look(manager, before);
-                if (!same(track, before)) {
-                    track.revision = before.revision + 1;
-                    std::lock_guard lock(mutex);
-                    current = std::move(track);
-                    revision_value.store(current.revision);
-                }
+                // (Kept at every look: where the song is moves on when nothing else has changed.)
+                track.revision = before.revision + (same(track, before) ? 0 : 1);
+                std::lock_guard lock(mutex);
+                current = std::move(track);
+                revision_value.store(current.revision);
             } catch (const winrt::hresult_error&) {
                 manager = nullptr; // asked for again on the next look
             }
@@ -248,6 +257,12 @@ Track now() {
     if (!others() && spotify_device::connected()) return spotify_device::now();
     std::lock_guard lock(mutex);
     return current;
+}
+std::int64_t position_now(const Track& track) noexcept {
+    if (track.position_ms < 0) return -1;
+    auto at = track.position_ms;
+    if (track.playing) at += std::max<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - track.position_at).count(), 0);
+    return track.duration_ms >= 0 ? std::min(at, track.duration_ms) : at;
 }
 std::uint64_t revision() noexcept { return revision_value.load() + (spotify_device::revision() << 24) + (youtube_music::revision() << 40) + (youtube_music::on() ? 1ull << 62 : 0); }
 void send(Command command) noexcept {

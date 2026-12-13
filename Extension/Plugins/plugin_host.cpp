@@ -425,11 +425,61 @@ void Host::follow_game() {
     if (wants("music") && now >= next_track_) {
         next_track_ = now + 1000;
         const auto track = game.track();
+        // The same song as at the last look: one that is behind where it was then, or further on
+        // than it can have played to since, was moved (music_seek: a seek, or the song begun
+        // again), and one that started or stopped playing is told so (music_state). A song merely
+        // playing on is neither. track_changed is as it was. Behind is a seek only when the player
+        // itself says the song is further back than it said before: while a song plays its position
+        // is a guess on from what the player said, and a player that stalled (buffering) puts it
+        // right, back a moment, without anyone moving the song.
+        const auto song = track.available ? track.app + '\n' + track.title + '\n' + track.artist : std::string();
+        const bool same_song = track.available && song == track_song_;
+        const bool said_back = !track.position_said || !track_said_ || *track.position_said < *track_said_ - 2;
+        const bool moved = same_song && track.position && track_position_ &&
+                           ((*track.position < *track_position_ - 2 && said_back) ||
+                            *track.position > *track_position_ + (now - track_looked_) / 1000 + 2);
+        const bool toggled = same_song && track_playing_ != track.playing;
+        track_song_ = song;
+        track_position_ = track.position;
+        track_said_ = track.position_said;
+        track_playing_ = track.playing;
+        track_looked_ = now;
         if (track.available && track.revision != track_revision_) {
             track_revision_ = track.revision;
             each([&](Plugin& plugin, const std::string&) { plugin.track_changed(track); });
         }
+        if (toggled) each([&](Plugin& plugin, const std::string&) { plugin.music_state(track); });
+        if (moved) each([&](Plugin& plugin, const std::string&) { plugin.music_seek(track); });
     }
+    // The music's beats and onsets (music.listen), as they are heard: looked for only while a plugin
+    // listens for them, as looking keeps the music analysis running.
+    const auto listening = [&](std::string_view event) {
+        return std::any_of(entries_.begin(), entries_.end(), [&](const auto& item) {
+            return item.second.plugin && item.second.plugin->has("music.listen") && item.second.plugin->listens(event);
+        });
+    };
+    if (listening("beat") || listening("onset"))
+        for (const auto& hit : game.music_hits()) {
+            auto data = Json::object();
+            data["strength"] = hit.strength;
+            if (hit.beat) data["bpm"] = hit.bpm;
+            else data["band"] = hit.band == 0 ? "low" : hit.band == 1 ? "mid" : "high";
+            each([&](Plugin& plugin, const std::string&) { plugin.game_event(hit.beat ? "beat" : "onset", "music.listen", data); });
+        }
+    // The same for all of the game's sound (game.listen): looking keeps its capture running.
+    const auto hearing = [&](std::string_view event) {
+        return std::any_of(entries_.begin(), entries_.end(), [&](const auto& item) {
+            return item.second.plugin && item.second.plugin->has("game.listen") && item.second.plugin->listens(event);
+        });
+    };
+    if (hearing("audio_beat") || hearing("audio_onset"))
+        for (const auto& hit : game.game_audio_hits()) {
+            auto data = Json::object();
+            data["strength"] = hit.strength;
+            if (hit.beat) data["bpm"] = hit.bpm;
+            else data["band"] = hit.band == 0 ? "low" : hit.band == 1 ? "mid" : "high";
+            each([&](Plugin& plugin, const std::string&) { plugin.game_event(hit.beat ? "audio_beat" : "audio_onset", "game.listen", data); });
+        }
     // The trick feed (tricks.feed): what the trick list wrote, to plugins that read tricks.
     if (wants("events.tricks"))
         if (const auto notes = game.take_trick_notes(); !notes.empty()) {

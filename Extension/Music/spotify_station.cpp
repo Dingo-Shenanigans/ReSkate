@@ -1,4 +1,5 @@
 #include "spotify_station.h"
+#include "spotify_station_policy.h"
 #include "music_inject.h"
 #include "external_player.h"
 #include "spotify_cover.h"
@@ -360,7 +361,28 @@ void tick() noexcept {
     static int was{-1};
     static std::uint64_t said{}, entered{}, picked_at{}, tube_start_at{};
     static std::size_t tube_start{};
+    static policy::Picked picked_was{};
     const int now = active() ? station_index.load(std::memory_order_relaxed) : -1;
+    // What the row picked last does (spotify_station_policy.h), as the picked row is handled
+    // below: with no menu up Spotify is left as it is; the row of the song Spotify is on is left
+    // to play; a row with a track starts Spotify at it; any other starts nothing.
+    const auto pick_of_row = [&]() -> policy::Picked {
+        if (!music_screen()) return policy::Picked::started;
+        std::array<unsigned char, 16> row{};
+        bool has_track{};
+        {
+            std::lock_guard lock(mutex);
+            row = picked_row;
+            for (const auto& station : stations)
+                for (std::size_t i = 0; i < station.rows.size() && i < station.tracks.size() && !has_track; ++i)
+                    has_track = station.rows[i] == picked_row && !station.tracks[i].empty();
+        }
+        try {
+            if (const auto playing = external_player::now(); playing.available && now >= 0 && spotify_rows::id_of(row.data()) == playing.artist + " - " + playing.title)
+                return policy::Picked::current;
+        } catch (...) {}
+        return has_track ? policy::Picked::started : policy::Picked::none;
+    };
     if (now != was) {
         const bool first = was < 0;
         was = now;
@@ -381,6 +403,7 @@ void tick() noexcept {
             const bool others = playlist == external_audio::station, tube = playlist.starts_with(youtube_music::station_prefix);
             if (others != external_audio::on() || tube != youtube_music::on()) {
                 external_player::send(external_player::Command::pause);
+                if (others || tube) spotify_web::forget_pick(); // (a Spotify pick held through a wait is not started over it)
                 external_audio::set_on(others);
                 youtube_music::set_on(tube);
             }
@@ -390,11 +413,19 @@ void tick() noexcept {
                 tube_start_at = GetTickCount64();
             } else if (others) external_player::send(external_player::Command::play);
             // (On the game's own device, Spotify is had to play there, wherever it was playing.)
-            else if (!playlist.empty() && GetTickCount64() - picked_at > 1500) {
+            // (A row picked since the last tick, and handled below, counts as picked just now.
+            // What the row does decides: spotify_station_policy.h.)
+            else switch (policy::on_entry(!playlist.empty(), row_picked.load(std::memory_order_acquire) ? pick_of_row() : policy::lately(picked_was, GetTickCount64() - picked_at),
+                         spotify_device::connected(), first)) {
+            case policy::OnEntry::start_playlist:
                 if (spotify_device::connected()) spotify_device::activate();
                 spotify_web::play(playlist);
-            } else if (spotify_device::connected()) spotify_device::start_radio();
-            else if (first) external_player::send(external_player::Command::play);
+                break;
+            case policy::OnEntry::start_radio: spotify_device::start_radio(); break;
+            case policy::OnEntry::play: external_player::send(external_player::Command::play); break;
+            case policy::OnEntry::leave: // (a row of it was just picked, which started Spotify at its track)
+            case policy::OnEntry::nothing: break;
+            }
             entered = GetTickCount64();
             try {
                 logging::log(logging::Level::debug, logging::Channel::music, "Spotify station: station {} is on{}.", now,
@@ -402,12 +433,14 @@ void tick() noexcept {
             } catch (...) {}
         } else {
             external_player::send(external_player::Command::pause);
+            spotify_web::forget_pick(); // (nor once the station is left)
         }
     }
     // A row the player picked: Spotify is started at its track, and the game is had to go on
     // to the station's own song (the row's is a copy of some song of the game's, which would
     // otherwise play out under its own name).
     if (row_picked.exchange(false, std::memory_order_acquire)) {
+        picked_was = pick_of_row();
         // (The row is looked for in the station that is on first, then in the others: the game
         // may ask for it a moment before it binds the playlist.)
         std::string playlist, track;
@@ -504,11 +537,9 @@ void tick() noexcept {
         const auto track = external_player::now();
         if (!track.available) return;
         // Its cover is made ready for the music screen as Windows comes to have it.
-        static std::uint64_t cover{~0ull};
-        if (!track.artwork.empty() && track.artwork_revision != cover) {
-            cover = track.artwork_revision;
-            spotify_cover::want(track.artwork, track.artwork_revision);
-        }
+        // (Asked at every look: it is made once for each revision, and one asked for while another
+        // is being made is asked for again, rather than left out for the whole song.)
+        if (!track.artwork.empty()) spotify_cover::want(track.artwork, track.artwork_revision);
         bool unshown{};
         {
             std::lock_guard lock(mutex);

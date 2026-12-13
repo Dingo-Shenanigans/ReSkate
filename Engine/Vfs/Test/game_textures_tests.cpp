@@ -1,11 +1,14 @@
 // Game textures read from an installed game: dingosdk_game_textures_tests <Skate folder>.
 // Without a folder there is nothing to read, and it passes.
 #include "Engine/Vfs/game_textures.h"
+#include "Engine/Vfs/item_thumbnails.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/ui_textures.h"
 #include <algorithm>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 using namespace dingosdk;
 namespace {
@@ -84,6 +87,23 @@ void the_map_pictures_read(const char* game_root) {
         check(varied, "a map's loading screen picture has something in it");
     }
 }
+
+// The customization menu's category icons, from where the overlay reads them (game_images.cpp): the
+// core game assets hold all but the VFX cosmetics' one, which only the configuration bundle has.
+void the_menus_category_icons_read(const char* game_root) {
+    namespace ui = addr::ui_textures;
+    std::vector<std::string> icons;
+    for (const auto* icon : {"tops", "bottoms", "shoes", "outfit", "fullbody", "headwear", "headaccessories", "eyewear", "handwear", "socks",
+                             "deck", "trucks", "wheels", "gripcolor", "grippattern", "sticker", "decorator_vfxcosmetic"})
+        icons.push_back(std::string("ui/textures/icons/cas/img_cas_") + icon + "_128_128_128");
+    const auto core = vfs::read_ui_textures(game_root, "win32/levels/game/bam_levelroot/bam_coregameassets", icons, 96);
+    check(core.thumbnails.size() == icons.size() - 1 && !core.failed, "all but one category icon are with the core game assets");
+    check(std::none_of(core.thumbnails.begin(), core.thumbnails.end(), [&](const vfs::ItemThumbnail& read) { return read.item == icons.back(); }),
+          "the VFX cosmetics' icon is not with the core game assets");
+    vfs::GameTextures textures(game_root);
+    const auto vfx = textures.read(ui::scoring_toc, ui::scoring_bundle, icons.back(), 96);
+    check(vfx.width == 96 && vfx.height == 96 && vfx.rgba.size() == 96 * 96 * 4, "the VFX cosmetics' icon is in the configuration bundle");
+}
 }
 
 int main(int argc, char** argv) {
@@ -92,6 +112,7 @@ int main(int argc, char** argv) {
             the_overlays_textures_read(argv[1]);
             the_ui_shapes_read(argv[1]);
             the_map_pictures_read(argv[1]);
+            the_menus_category_icons_read(argv[1]);
         }
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';

@@ -6,6 +6,8 @@
 // and dxil.dll, whose validator signs what it makes): DXIL, ps_6_0, as ReSkate Studio compiles a mod's material
 // shaders. It is far quicker than the older compiler on a large shader (the Snow Skate mod's snow took 65 s with it,
 // 2026-11-15). Where those cannot be loaded, the older compiler in d3dcompiler (DXBC, ps_5_0).
+// What compiled is kept in ReSkate's cache folder (cache\shaders) and taken from there the next time the same source is
+// compiled with the same compiler, so a plugin's shader is not compiled again at every launch.
 namespace dingosdk::plugin_shader_compile {
 struct Result {
     std::string code;  // the compiled shader: DXIL when `dxil`, else DXBC; empty when it failed

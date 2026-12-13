@@ -300,6 +300,9 @@ public:
     std::optional<float> touch_reach() const noexcept { return touch_reach_; }
     void touch_tick(const std::vector<Body>& bodies);
     void track_changed(const Track& track);
+    // music: the same song started or stopped playing (music_state), or was moved (music_seek).
+    void music_state(const Track& track);
+    void music_seek(const Track& track);
     void throwdown_phase(const char* phase);
     void action(const std::string& name);
     // menu: the player's starred items changed (reskate.menu.favorites). No arguments.
@@ -333,6 +336,8 @@ public:
     // function): the name, its arguments as help shows them, and its help.
     std::vector<CommandInfo> commands() const;
     bool has(std::string_view permission) const { return manifest_.permissions.contains(permission); }
+    // Whether it has a handler for `event` (reskate.on).
+    bool listens(std::string_view event) const { return handlers_.contains(event); }
     // Its own fonts (the manifest's "fonts"). The number a text's style carries for the one at `path`
     // in the package (plugin_ui::own_fonts on), or 0 for a path the manifest does not list.
     int font_number(std::string_view path) const noexcept;
@@ -488,6 +493,8 @@ private:
         screen_shader::Kind kind{};
     };
     std::map<std::string, CachedShader, std::less<>> shader_files_;
+    // reskate.world.shader's data_most, as last asked (the room world.shader_data is checked against).
+    std::size_t world_data_most_{screen_shader::world_data_most_bytes};
     std::size_t wave_bytes_{};
     std::uint64_t wave_plays_{};
     // reskate.animation.preload and reskate.audio.preload: a package file read and decoded on a

@@ -1,5 +1,8 @@
 #pragma once
+#include "Engine/Game/World/body_follow.h"
 #include "Engine/Game/World/body_query.h"
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -9,6 +12,8 @@
 // own body synchronizer. owner is the plugin VM instance, never a plugin name. A released body
 // is parked, never destroyed; only the VM instance that owns it can re-activate it, in the same
 // world generation and with the same capsules, mass and inertia (create with reuse_own_parked).
+// An active body may also carry the local skater while its VM keeps asking (follow), and every
+// retirement of that body ends it.
 namespace dingosdk::owned_bodies {
 // Client thread only. Tick grants no plugin ownership and never creates bodies;
 // a previously requested producer setup may install generic hooks.
@@ -40,4 +45,28 @@ std::string receipt(std::uint64_t owner, const owned_body::Handle&, std::uint64_
 std::string acknowledge(std::uint64_t owner, const owned_body::Handle&, std::uint64_t sequence) noexcept;
 std::string release(std::uint64_t owner, const owned_body::Handle&) noexcept;
 void release_all(std::uint64_t owner) noexcept;
+
+// Non-zero only while a body carries the local skater: that skater's rig. The motion callback's
+// one relaxed load, so every other rig, and every idle player, pays nothing more.
+inline std::atomic<std::uintptr_t> followed_rig{};
+inline bool following() noexcept { return followed_rig.load(std::memory_order_relaxed) != 0; }
+// Client thread. "" when the local skater follows this body until lease_ms after this call;
+// otherwise one body_follow::Reason name. A follow ended by anything but stop_follow reports
+// its reason once, to the owner's next call for that body.
+std::string follow(std::uint64_t owner, const owned_body::Handle&, const body_follow::Attachment&,
+    const body_follow::Facts&) noexcept;
+// Client thread. Ends this owner's follow of this body, if any; the body stays as it is.
+void stop_follow(std::uint64_t owner, const owned_body::Handle&) noexcept;
+// Client thread, once a tick while following(): ends a follow whose lease ran out or whose facts
+// no longer hold.
+void follow_check(const body_follow::Facts&) noexcept;
+// Any thread, from the game's skater motion callback. True when target was filled for this rig's
+// step. Never blocks, never ends a follow: a step it cannot serve is skipped.
+bool follow_target(std::uintptr_t rig, std::uintptr_t context, const std::array<float, 16>* supplied,
+    std::array<float, 16>& target) noexcept;
+// steps and skipped are the counts of the follow that ended last, copied when it ended, so a
+// follow started since cannot change them; ends counts ended follows for the process, and
+// last_reason is the reason of the last end (none for stop_follow).
+struct FollowStats { std::uint64_t ends{}, steps{}, skipped{}; body_follow::Reason last_reason{}; };
+FollowStats follow_stats() noexcept;
 } // namespace dingosdk::owned_bodies

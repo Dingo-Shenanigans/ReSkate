@@ -424,6 +424,26 @@ std::uint64_t ahead_frames() noexcept {
     if (furthest < 0) return ~0ull;
     return static_cast<double>(end) > furthest ? end - static_cast<std::uint64_t>(furthest) : 0;
 }
+Look look(std::uint64_t since, float* interleaved, unsigned most) noexcept {
+    Look out;
+    out.end = written.load(std::memory_order_acquire);
+    out.rate = source_rate.load(std::memory_order_relaxed);
+    // (No more than the last half second: older frames may be written over while they are copied.)
+    const std::uint64_t oldest = out.end > out.rate / 2 ? out.end - out.rate / 2 : 0;
+    std::uint64_t from = std::max(since, oldest);
+    if (out.end > most && from < out.end - most) from = out.end - most;
+    out.skipped = from > since;
+    if (from >= out.end || !interleaved) return out;
+    out.frames = static_cast<unsigned>(out.end - from);
+    for (unsigned i = 0; i < out.frames; ++i) {
+        const auto at = ((from + i) & (ring_frames - 1)) * 2;
+        interleaved[i * 2] = ring[at];
+        interleaved[i * 2 + 1] = ring[at + 1];
+    }
+    return out;
+}
+
+IAudioClient* open_loopback(unsigned long process, long& result) { return loopback_of(process, result); }
 
 State state() {
     State out;

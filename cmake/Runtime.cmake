@@ -95,6 +95,8 @@ add_library(dingosdk_runtime SHARED
     Extension/Music/spotify_rows.cpp
     Extension/Music/app_audio_capture.cpp
     Extension/Music/music_inject.cpp
+    Extension/Music/music_listen_runtime.cpp
+    Extension/Music/game_listen_runtime.cpp
     Extension/World/mesh_unload_guard.cpp
     Extension/World/mesh_settings_guard.cpp
     Extension/World/shader_permutation_guard.cpp

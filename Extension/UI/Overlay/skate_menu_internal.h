@@ -177,6 +177,8 @@ void graphics_page(SkateMenu&, const Model&, const CallbacksV3&);
 void music_page(SkateMenu&, const Model&, const CallbacksV3&);
 // Settings > REPLAYS (skate_menu_settings.cpp): the replay editor's keyframe smoothing and export quality.
 void replays_page(SkateMenu&, const Model&, const CallbacksV3&);
+// Settings > Performance > SHADERS (skate_menu_shaders.cpp): the plugins' shaders on, turned off and put in order by the player.
+void shaders_card(SkateMenu&);
 // Extension/Trainer/trainer_page.cpp: the SANDBOX page (once the Trainer).
 void trainer_page(SkateMenu&, const Model&, const CallbacksV3&);
 bool trainer_page_wanted();
