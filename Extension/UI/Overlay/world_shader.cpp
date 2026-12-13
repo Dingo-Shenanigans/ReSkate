@@ -27,6 +27,7 @@
 #include <format>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -321,17 +322,8 @@ struct Notes {
     ID3D12Resource* colour{};
     bool colour_state_known{};
     D3D12_RESOURCE_STATES colour_state{};
-    bool depth_state_known{};
-    D3D12_RESOURCE_STATES depth_state{}; // the main depth's state when the list ends
-    std::uint64_t depth_frame{}; // the renderer's main view frame (xray::view_frame) as that barrier was recorded: the depth's
-    bool stencil_state_known{};
-    D3D12_RESOURCE_STATES stencil_state{}; // and its stencil plane's (the game moves the planes apart at times)
-    // Resolve the scene texture when the list runs, including lists recorded before selection.
-    detail::SceneNote<ComPtr<ID3D12Resource>> scene;
+    detail::DepthNote<ComPtr<ID3D12Resource>> depths;
     bool unsafe{};         // a split or aliasing barrier on the colour or depth: no shader this frame
-    // Whether the world's depth finished on this list, and an aliasing barrier that can reach it came after (depth_reuse.h):
-    // its memory may be something else's by the time it is copied, after the batch (snapshot_depth).
-    detail::ReuseNote depth_reuse;
     std::uint64_t last_written{}; // the kind (format, flags, compute or drawn) of the last full-size float picture written on it
     // The frame's last list: the screen goes from PRESENT to a render target on it, and the float
     // picture of the finished scene it puts there (with the UI, from a layer of its own) is moved from
@@ -382,10 +374,8 @@ struct Shared {
     DXGI_FORMAT colour_format{};
     bool colour_state_known{};
     D3D12_RESOURCE_STATES colour_state{};
-    bool depth_state_known{};
-    D3D12_RESOURCE_STATES depth_state{}; // the main depth's state after the lists submitted so far
-    bool stencil_state_known{};
-    D3D12_RESOURCE_STATES stencil_state{}; // and its stencil plane's
+    bool depth_done{}; // the world's depth finished, for choosing the picture
+    detail::DepthSubmissions submissions;
     // The scene's own depth, where the game marks the skaters in the stencil, when it is not the world's depth above
     // (2026-12-07): with an upscaler (DLSS, FSR) the game draws the scene smaller (960x540 at 1080p with DLSS's
     // performance mode) and the only screen-sized depth is an upscaled copy whose stencil is all 0 (`capture depth`): the
@@ -395,8 +385,6 @@ struct Shared {
     ID3D12Resource* scene_depth{};
     ComPtr<ID3D12Resource> scene_depth_hold; // (held as main_depth_hold is)
     std::uint64_t scene_source{}; // detect a change of selection while ExecuteCommandLists runs without our lock
-    bool scene_stencil_known{};
-    D3D12_RESOURCE_STATES scene_stencil_state{};
     bool scene_unsafe{};                     // this frame: a split barrier on it
     detail::StencilCopy stencil_copy_age; // last successful write to t4, from either depth
     bool said_scene_batch{};                 // whether it is finished in a batch of its own has been said
@@ -468,7 +456,7 @@ struct Shared {
     // frame found none free (2026-11-10).
     std::array<ComPtr<ID3D12CommandAllocator>, allocator_count> allocators;
     detail::AllocatorRing<allocator_count> shader_ring; // the shader draw's allocators (allocator_rings.h)
-    // The copies' own (snapshot_depth, snapshot_scene_stencil), so they never take the shader's.
+    // The copies' own (snapshot_depth, snapshot_stencil), so they never take the shader's.
     std::array<ComPtr<ID3D12CommandAllocator>, copy_allocator_count> copy_allocators;
     detail::AllocatorRing<copy_allocator_count> copy_ring;
     // The measurements (ps_measure): drawn into `measure`, copied to this allocator's part of the
@@ -703,7 +691,6 @@ void forget_scene_depth(Shared& s) {
     s.scene_depth = nullptr;
     scene_depth_now.store(nullptr);
     ++s.scene_source;
-    s.scene_stencil_known = false;
     s.stencil_copy_age = {};
     s.scene_frame_best.Reset();
     s.scene_choice.rest();
@@ -719,7 +706,6 @@ void settle_scene_depth(Shared& s) {
     s.scene_depth = first;
     scene_depth_now.store(first);
     ++s.scene_source;
-    s.scene_stencil_known = false;
     if (s.stencil_copy_age.source == detail::StencilSource::scene) s.stencil_copy_age = {};
     s.said_stencil = false;
     if (first) {
@@ -769,8 +755,8 @@ DXGI_FORMAT hdr_view_format(DXGI_FORMAT f) {
 }
 
 bool record_shader(Shared& s);
-bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, std::uint64_t depth_frame);
-bool snapshot_scene_stencil(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original);
+bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, std::uint64_t depth_frame, bool stencil_ready);
+bool snapshot_stencil(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, detail::StencilSource source);
 bool depth_shaped(const D3D12_RESOURCE_DESC& d, std::uint32_t width, std::uint32_t height);
 void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) {
     const auto original = original_execute.load();
@@ -798,10 +784,18 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             const auto fence = submitted ? s.fence : ComPtr<ID3D12Fence>{};
             // Made without the lock; the memories those draws swapped stay waiting until the call has returned, so no later
             // draw of the same layer reaches the queue before them (layer_memories.h). The lock is held again after it.
-            s.memories.submit(lock, recordings, [&] {
-                forwarded = true;
-                original(queue, count, lists);
-            });
+            s.submissions.begin();
+            try {
+                s.memories.submit(lock, recordings, [&] {
+                    forwarded = true;
+                    original(queue, count, lists);
+                });
+            } catch (...) {
+                if (!lock.owns_lock()) lock.lock();
+                s.submissions.finish();
+                throw;
+            }
+            const bool ordered = s.submissions.finish();
             if (fence && s.queue == queue && s.fence.Get() == fence.Get()) {
                 const auto value = s.fence_value + 1;
                 if (SUCCEEDED(queue->Signal(fence.Get(), value))) {
@@ -811,7 +805,9 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
                     settle_retiring(s);
                 }
             }
-            lock.unlock();
+            // Keep the lock through both copies. Otherwise another submission can
+            // reuse either texture between this call returning and our copy.
+            return ordered;
         };
         if (!active.load(std::memory_order_relaxed)) {
             forward();
@@ -918,26 +914,14 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
                 }
             }
         }
-        bool depth_finished = false;
-        detail::SceneBatch scene_batch;
-        detail::BatchReuse depth_batch; // (depth_reuse.h)
-        std::uint64_t depth_frame = 0; // the frame of the view the depth was drawn with (the last list's to move it)
+        detail::DepthBatch world, scene;
         for (UINT i = 0; i < count; ++i) {
             const auto found = s.notes.find(static_cast<ID3D12GraphicsCommandList*>(lists[i]));
             if (found == s.notes.end()) continue;
             const auto& n = found->second;
-            depth_batch.add(n.depth_reuse); // (its depth's memory reused after it was finished in this batch, or not)
-            if (n.depth_state_known) {
-                s.depth_state_known = true;
-                s.depth_state = n.depth_state;
-                depth_finished = true; // copied once this batch has run, if it is readable now
-                depth_frame = n.depth_frame;
-            }
-            if (n.stencil_state_known) {
-                s.stencil_state_known = true;
-                s.stencil_state = n.stencil_state;
-            }
-            scene_batch.add(n.scene, s.scene_depth_hold);
+            world.add(n.depths, s.main_depth_hold);
+            scene.add(n.depths, s.scene_depth_hold);
+            if (world.depth.known) s.depth_done = detail::depth_readable(world.depth.state);
             if (n.unsafe) s.unsafe = true;
             // A finished picture on a list that is not the screen's: kept for the screen's batch, if it comes later.
             // The last of the kind locked onto it finished, else the first of any (before one is locked).
@@ -953,9 +937,7 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             // A picture counts only once the world's depth is done and readable: one written before
             // that is not the lit world (the game writes one then, and the shader could never read the
             // depth at its moment, 2026-11-10). The last one written after it is kept for the vote.
-            const bool depth_done = s.depth_state_known && (s.depth_state & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) &&
-                                    !(s.depth_state & D3D12_RESOURCE_STATE_DEPTH_WRITE);
-            if (n.last_written && depth_done) s.frame_last = n.last_written;
+            if (n.last_written && s.depth_done) s.frame_last = n.last_written;
             if (s.locked && n.last_written == s.locked) s.locked_seen = true;
             if (n.world) {
                 s.colour = n.colour;
@@ -968,39 +950,35 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             }
             s.notes.erase(found);
         }
-        if (scene_batch.known) {
-            s.scene_stencil_known = true;
-            s.scene_stencil_state = static_cast<D3D12_RESOURCE_STATES>(scene_batch.state);
-        }
-        if (scene_batch.unsafe) s.scene_unsafe = true;
+        if (scene.unsafe) s.scene_unsafe = true;
+        if (world.unsafe) s.unsafe = true;
         const auto scene_source = s.scene_source;
-        forward();
-        // The scene's own stencil first, as soon as the batch that finished it has gone (snapshot_scene_stencil); not from one
-        // that reused its memory after it was finished (the last copy stands).
-        if (scene_batch.reuse.reused) {
-            std::lock_guard again(s.mutex);
-            ++s.outcomes["the scene's stencil not copied: its memory reused after it was finished"];
-        } else if (scene_batch.readable()) {
-            std::lock_guard again(s.mutex);
-            if (s.queue == queue && s.scene_source == scene_source && active.load(std::memory_order_relaxed)) {
-                if (!s.said_scene_batch && s.scene_depth) {
-                    s.said_scene_batch = true;
-                    logging::write(logging::Level::info, logging::Channel::graphics,
-                                   depth_finished ? "World shader: the scene's own depth is finished in the same batch as the world's; its stencil is copied after it."
-                                                  : "World shader: the scene's own depth is finished in a batch before the world's; its stencil is copied straight after it.");
-                }
-                (void)snapshot_scene_stencil(s, queue, original);
-            }
+        const auto frame = s.frame;
+        const bool ordered = forward();
+        if (!ordered || s.queue != queue || s.scene_source != scene_source || s.frame != frame || !active.load(std::memory_order_relaxed)) {
+            s.depth_done = false;
+            return;
         }
-        // Not copied from a batch that reused its memory after it was finished: the last copy stands (as for a frame where it
-        // is not readable).
-        if (depth_finished && depth_batch.reused) {
-            std::lock_guard again(s.mutex);
+        // The scene's stencil first, as soon as the batch that finished it has gone.
+        if (scene.stencil.reused) {
+            ++s.outcomes["the scene's stencil not copied: its memory reused after it was finished"];
+        } else if (scene.stencil_ready() && !s.scene_unsafe) {
+            if (!s.said_scene_batch && s.scene_depth) {
+                s.said_scene_batch = true;
+                logging::write(logging::Level::info, logging::Channel::graphics,
+                               world.depth.known ? "World shader: the scene's own depth is finished in the same batch as the world's; its stencil is copied after it."
+                                                 : "World shader: the scene's own depth is finished in a batch before the world's; its stencil is copied straight after it.");
+            }
+            (void)snapshot_stencil(s, queue, original, detail::StencilSource::scene);
+        }
+        // The game can finish the world's planes in either order. Copy them together
+        // when possible. A later depth-only batch must never refresh an old mask.
+        if (world.depth.reused) {
             ++s.outcomes["the depth not copied: its memory reused after it was finished"];
-        } else if (depth_finished) {
-            std::lock_guard again(s.mutex);
-            if (s.queue == queue && active.load(std::memory_order_relaxed))
-                (void)snapshot_depth(s, queue, original, depth_frame);
+        } else if (world.depth_ready()) {
+            (void)snapshot_depth(s, queue, original, world.view_frame, world.stencil_ready());
+        } else if (world.stencil_ready() && !s.depth_elsewhere && s.stencil_copy_age.use_world(s.frame)) {
+            (void)snapshot_stencil(s, queue, original, detail::StencilSource::world);
         }
     } catch (...) {
         if (!forwarded) original(queue, count, lists);
@@ -1829,10 +1807,8 @@ DXGI_FORMAT stencil_read_format(Shared& s, const D3D12_RESOURCE_DESC& d) {
 // draws it into our copy (read where it is, in the state the game left it; nothing of the game's is
 // moved or written). The cover reads the copy later in the frame. The copy taken last before the
 // cover is the one it reads.
-bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, std::uint64_t depth_frame) {
-    if (s.failed || !s.main_depth || !s.device || !s.depth_state_known || !(s.depth_state & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) ||
-        (s.depth_state & (D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) || s.depth_elsewhere)
-        return false;
+bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, std::uint64_t depth_frame, bool stencil_ready) {
+    if (s.failed || !s.main_depth || !s.device || s.depth_elsewhere) return false;
     const auto d = s.main_depth->GetDesc();
     // Still the depth buffer it was found as.
     if (!depth_shaped(d, s.depth_width, s.depth_height) || d.Width != s.depth_width || d.Height != s.depth_height) return false;
@@ -1883,15 +1859,13 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, st
     // mask after the grace period, but keep watching the scene for a successful copy.
     const bool use_world = s.stencil_copy_age.use_world(s.frame);
     const DXGI_FORMAT stencil_read = stencil_read_format(s, d);
-    const bool stencil_readable = use_world && stencil_read != DXGI_FORMAT_UNKNOWN && s.stencil_state_known &&
-                                  (s.stencil_state & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) &&
-                                  !(s.stencil_state & (D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    const bool stencil_readable = use_world && stencil_read != DXGI_FORMAT_UNKNOWN && stencil_ready;
     if (use_world && !stencil_readable && !s.said_stencil) {
         s.said_stencil = true;
         logging::printf(logging::Level::info, logging::Channel::graphics,
                         "World shader: the game's stencil is not copied this time (format %u, the world's depth, its plane %s); world shaders use a recent copy or an empty mask.",
                         static_cast<unsigned>(d.Format),
-                        stencil_read == DXGI_FORMAT_UNKNOWN ? "not readable" : s.stencil_state_known ? "not in a readable state" : "not seen moved yet");
+                        stencil_read == DXGI_FORMAT_UNKNOWN ? "not readable" : "not ready this frame");
     }
     if (!s.copy_ring.next_free(s.fence->GetCompletedValue())) {
         ++s.outcomes["depth copies not made: none of the copies' allocators free"];
@@ -2027,38 +2001,28 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, st
     return true;
 }
 
-// The skaters' stencil from the scene's own depth (an upscaler: Shared::scene_depth), straight after each batch that finished
-// it. The game finishes it two or three times a frame (1200 to 1800 times in 600 frames, 2026-12-07): copied once a frame,
+// The skaters' stencil when it finishes separately from the world's depth. With an upscaler
+// the scene finishes it two or three times a frame (1200 to 1800 times in 600 frames, 2026-12-07): copied once a frame,
 // the copy was the first, and the skaters' marks were not all in it yet; each copy now replaces the one before, so the
 // shader reads the last one before it, in the queue's own order (no frame counting). Read later, with the world's depth (snapshot_depth), the game had at times already put something else in
 // its memory (it is reused within the frame): the stencil came out as noise over most of the screen for a frame, all of it
 // taken for skaters, and the snow blinked off (a video, 2026-12-07). Into our stencil copy (made by snapshot_depth, the
 // world's size), each pixel of ours from the one under it. Under the lock.
-bool snapshot_scene_stencil(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original) {
-    if (s.failed || !s.scene_depth || !s.device || !s.stencil_copy || !build_list(s) || !build_depth_pipeline(s)) return false;
-    const auto desc = s.scene_depth->GetDesc();
+bool snapshot_stencil(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, detail::StencilSource source) {
+    auto* const texture = source == detail::StencilSource::scene ? s.scene_depth : s.main_depth;
+    if (s.failed || !texture || !s.device || !s.stencil_copy || !build_list(s) || !build_depth_pipeline(s)) return false;
+    const auto desc = texture->GetDesc();
     const DXGI_FORMAT read = stencil_read_format(s, desc);
-    const bool readable = read != DXGI_FORMAT_UNKNOWN && s.scene_stencil_known && !s.scene_unsafe &&
-                          (s.scene_stencil_state & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) &&
-                          !(s.scene_stencil_state & (D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-    if (!readable) {
-        if (!s.said_stencil && s.scene_stencil_known) {
-            s.said_stencil = true;
-            logging::printf(logging::Level::info, logging::Channel::graphics,
-                            "World shader: the game's stencil is not copied this time (format %u, the scene's own depth, its plane %s); world shaders use a recent copy or an empty mask.",
-                            static_cast<unsigned>(desc.Format), read == DXGI_FORMAT_UNKNOWN ? "not readable" : "not in a readable state");
-        }
-        return false;
-    }
+    if (read == DXGI_FORMAT_UNKNOWN) return false;
     if (!s.copy_ring.next_free(s.fence->GetCompletedValue())) {
-        ++s.outcomes["scene stencil copies not made: none of the copies' allocators free"];
+        ++s.outcomes["stencil copies not made: none of the copies' allocators free"];
         return false;
     }
     const std::size_t at = s.copy_ring.peek();
     if (FAILED(s.copy_allocators[at]->Reset()) || FAILED(s.list->Reset(s.copy_allocators[at].Get(), nullptr))) return false;
     s.copy_ring.take();
     const std::size_t views_at = detail::copy_views_part(at); // (its own views: a shader draw may hold the same number)
-    // This allocator's views: t4 the scene's stencil plane, the others null (every view the table holds is a valid one).
+    // This allocator's views: t4 the stencil plane, the others null (every view the table holds is a valid one).
     const UINT view_step = s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     auto view = s.views->GetCPUDescriptorHandleForHeapStart();
     view.ptr += SIZE_T{view_step} * views_each * views_at;
@@ -2078,7 +2042,7 @@ bool snapshot_scene_stencil(Shared& s, ID3D12CommandQueue* queue, ExecuteFn orig
             D3D12_SHADER_RESOURCE_VIEW_DESC stencil_view = null_view;
             stencil_view.Format = read;
             stencil_view.Texture2D.PlaneSlice = 1;
-            s.device->CreateShaderResourceView(s.scene_depth, &stencil_view, view);
+            s.device->CreateShaderResourceView(texture, &stencil_view, view);
         } else {
             null_view.Format = null_formats[i];
             s.device->CreateShaderResourceView(nullptr, &null_view, view);
@@ -2115,7 +2079,7 @@ bool snapshot_scene_stencil(Shared& s, ID3D12CommandQueue* queue, ExecuteFn orig
     original(queue, 1, ours);
     queue->Signal(s.fence.Get(), ++s.fence_value);
     s.copy_ring.fenced(at, s.fence_value);
-    s.stencil_copy_age = {detail::StencilSource::scene, s.frame};
+    s.stencil_copy_age = {source, s.frame};
     return true;
 }
 
@@ -2833,11 +2797,11 @@ HRESULT STDMETHODCALLTYPE hooked_reset(ID3D12GraphicsCommandList* list, ID3D12Co
         inside_list_reset(list, thrown, SUCCEEDED(result));
     } else if (SUCCEEDED(result) && active.load(std::memory_order_relaxed) && list != our_list.load(std::memory_order_relaxed) &&
                list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
-        // A discarded recording may hold a readable stencil for a future selection.
-        // Never replay its barriers when the game submits the replacement recording.
+        // No draw inside is waiting. None of the discarded recording's barriers
+        // or pictures belong to the list that replaces it.
         auto& s = shared();
         std::lock_guard lock(s.mutex);
-        if (const auto note = s.notes.find(list); note != s.notes.end()) note->second.scene = {};
+        s.notes.erase(list);
     }
     if (following()) {
         check_copies(list);
@@ -3681,7 +3645,7 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
                 s.finals = {}; // (pictures known from before are not trusted after a rest)
                 s.far_known = false; // (and the sky's light settles afresh when it is back)
                 main_depth_now.store(nullptr);
-                s.depth_state_known = false;
+                s.depth_done = false;
                 s.depth_width = s.depth_height = 0;
                 s.main_missed = 0;
                 s.colour = nullptr;
@@ -3883,7 +3847,7 @@ void release() noexcept {
         s.scene_depth_hold.Reset();
         forget_scene_depth(s);
         s.scene_choice = {};
-        s.depth_state_known = false;
+        s.depth_done = false;
         s.failed = false;
     } catch (...) {}
 }
@@ -3913,22 +3877,25 @@ void note_finished_depth(Shared& s, ID3D12Resource* resource) {
         s.scene_frame_best = resource;
     }
 }
-// The possible scene may change between recording and submission. Filter only on
-// immutable properties shared by the depths that note_finished_depth can select.
-// For a single array slice the stencil's first subresource follows all depth mips.
-static UINT scene_stencil_plane(ID3D12Resource* resource) {
+// Either depth can change before the list runs. Only filter on immutable properties.
+// For a single slice the stencil follows all depth mips. Zero means a depth without
+// stencil, nullopt a texture which cannot be selected as either depth.
+static std::optional<UINT> depth_layout(ID3D12Resource* resource) {
     const auto d = resource->GetDesc();
     if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
         d.DepthOrArraySize != 1 || d.SampleDesc.Count != 1)
-        return 0;
+        return std::nullopt;
     switch (d.Format) {
     case DXGI_FORMAT_R32G8X24_TYPELESS:
     case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
     case DXGI_FORMAT_R24G8_TYPELESS:
     case DXGI_FORMAT_D24_UNORM_S8_UINT:
         return d.MipLevels;
-    default:
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT:
         return 0;
+    default:
+        return std::nullopt;
     }
 }
 
@@ -3943,28 +3910,26 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
             const bool unnamed = !before || !after;
             auto& s = shared();
             std::lock_guard lock(s.mutex);
-            if (direct) s.notes[list].scene.aliased(before, after, scene_stencil_plane);
+            if (direct) s.notes[list].depths.aliased(before, after, depth_layout);
             // An unnamed barrier can reach the colour too. Count it for diagnostics without
             // suppressing every draw in games that issue one each frame.
             if (colour && (before == colour || after == colour)) s.notes[list].unsafe = true;
             if (colour && unnamed) s.unnamed_aliasing = true;
-            if (s.main_depth && (before == s.main_depth || after == s.main_depth || unnamed))
-                s.notes[list].depth_reuse.aliased();
             return;
         }
         if (b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !b.Transition.pResource) return;
         auto* const resource = b.Transition.pResource;
-        // Keep writes and splits even while no scene is selected. A list recorded in
-        // that gap may run after another list has made the new scene readable.
+        // Keep writes and splits even before selection. Resolve both planes for
+        // the textures actually in use when this batch reaches the queue.
         const bool split = b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE;
         // Render targets and UAVs cannot be depth-stencil textures. Avoid another
         // GetDesc on the colour passes below.
         constexpr auto writes = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        if (direct && (split || b.Transition.Subresource != 0) && !((b.Transition.StateBefore | b.Transition.StateAfter) & writes)) {
-            if (const UINT plane = scene_stencil_plane(resource)) {
+        if (direct && !((b.Transition.StateBefore | b.Transition.StateAfter) & writes)) {
+            if (const auto plane = depth_layout(resource)) {
                 auto& s = shared();
                 std::lock_guard lock(s.mutex);
-                s.notes[list].scene.transition(resource, plane, b.Transition.Subresource, b.Transition.StateAfter, split);
+                s.notes[list].depths.transition(resource, *plane, b.Transition.Subresource, b.Transition.StateAfter, split, xray::view_frame());
             }
         }
         // The frame's last list (Notes::composite): the screen made a render target, and the finished
@@ -4009,9 +3974,8 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
                         const auto known_final = std::find(s.finals.begin(), s.finals.end(), resource);
                         const bool final_one = known_final != s.finals.end() &&
                                                s.frame - s.finals_frame[static_cast<std::size_t>(known_final - s.finals.begin())] <= 4;
-                        const auto depth_state = n.depth_state_known ? n.depth_state : s.depth_state;
-                        const bool depth_done = (n.depth_state_known || s.depth_state_known) && (depth_state & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) &&
-                                                !(depth_state & D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                        const auto* entry = n.depths.find(s.main_depth_hold);
+                        const bool depth_done = entry && entry->depth.known ? detail::depth_readable(entry->depth.state) : s.depth_done;
                         if (s.locked && kind == s.locked && final_one && !n.drawn_inside) {
                             n.inside_why = s.drawn || s.inside_frame == s.frame ? "already drawn this frame"
                                          : !depth_done ? "the depth not done"
@@ -4099,7 +4063,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
         // A depth finished: the scene's own is found among them (note_finished_depth).
         const bool finished = (b.Transition.StateBefore & D3D12_RESOURCE_STATE_DEPTH_WRITE) && (b.Transition.StateAfter & read_states) &&
                               !split && direct && (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || b.Transition.Subresource == 0);
-        // Track the selected scene's depth for the picker. Its stencil transitions are already recorded above.
+        // Track the selected scene for the picker. Both planes were recorded above.
         if (resource != nullptr && resource == scene_depth_now.load(std::memory_order_relaxed) &&
             resource != main_depth_now.load(std::memory_order_relaxed)) {
             auto& s = shared();
@@ -4125,6 +4089,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
         if (resource == main_depth_now.load(std::memory_order_relaxed)) {
             auto& s = shared();
             std::lock_guard lock(s.mutex);
+            if (resource != s.main_depth) return;
             // Seen only as it is finished (from being written to being read): the game went on moving the one it had
             // made before for something else after making the world's anew, so it was never missed, the new one never
             // took over, and the shader went without a copy of the depth for the 300 presents a smaller one waits, then
@@ -4137,22 +4102,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
                 s.depth_elsewhere = true; // another queue moves it: not this frame
                 return;
             }
-            auto& n = s.notes[list];
-            if (split) n.unsafe = true;
-            // The depth plane (subresource 0) where the barrier takes it: one on the stencil plane alone leaves the depth's
-            // state as it was. Taken from any barrier on the buffer, the stencil made readable while the depth was still
-            // being written counted the depth as done, and it could be read in the wrong state.
-            if (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || b.Transition.Subresource == 0) {
-                n.depth_state_known = true;
-                n.depth_state = b.Transition.StateAfter;
-                n.depth_frame = xray::view_frame();
-                n.depth_reuse.moved(b.Transition.StateAfter);
-            }
-            // The stencil plane (subresource 1: one mip, no array) where the barrier takes it.
-            if (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || b.Transition.Subresource == 1) {
-                n.stencil_state_known = true;
-                n.stencil_state = b.Transition.StateAfter;
-            }
+            if (split) s.notes[list].unsafe = true;
             return;
         }
         // Which depth buffer is the world's: the first screen-shaped one each frame that goes from being
@@ -4202,8 +4152,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
         s.main_depth_hold = resource;
         s.main_depth = resource;
         main_depth_now.store(resource);
-        s.depth_state_known = false;
-        s.stencil_state_known = false;
+        s.depth_done = false;
         s.said_stencil = false;
         s.main_seen = true;
         s.main_missed = 0;
@@ -4214,17 +4163,6 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
                         static_cast<unsigned long long>(desc.Width), desc.Height, static_cast<unsigned>(desc.Format), static_cast<unsigned>(desc.MipLevels),
                         b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ? "all" : "0",
                         static_cast<unsigned>(b.Transition.StateAfter));
-        auto& n = s.notes[list];
-        n.depth_state_known = true;
-        n.depth_state = b.Transition.StateAfter;
-        n.depth_frame = xray::view_frame();
-        // (As for the depth already known: taken here, finishing it on this list was not noted, and its memory reused after
-        // that later in the batch still had it copied; the review of #510.)
-        n.depth_reuse.moved(b.Transition.StateAfter);
-        if (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
-            n.stencil_state_known = true;
-            n.stencil_state = b.Transition.StateAfter;
-        }
     } catch (...) {}
 }
 } // namespace dingosdk::world_shader

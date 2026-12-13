@@ -31,16 +31,16 @@ int main() {
     {
         // Record before selecting a scene. A and B both have stencils, C is a colour texture.
         unsigned a = 1, b = 1, c = 0;
-        using Note = d::SceneNote<unsigned*>;
+        using Note = d::DepthNote<unsigned*>;
         const auto plane = [](unsigned* texture) { return *texture; };
         const auto alias = [&](Note& list, unsigned* before, unsigned* after) { list.aliased(before, after, plane); };
         const auto move = [&](Note& list, unsigned* texture, std::uint32_t state, unsigned subresource = 1, bool split = false) {
             list.transition(texture, plane(texture), subresource, state, split);
         };
         const auto copy = [](unsigned* selected, std::initializer_list<Note> lists) {
-            d::SceneBatch batch;
+            d::DepthBatch batch;
             for (const auto& note : lists) batch.add(note, selected);
-            return batch.readable();
+            return batch.stencil_ready();
         };
 
         Note read, other;
@@ -98,6 +98,66 @@ int main() {
         expect(!copy(&a, {mixed}), "incomplete barrier history cannot authorise a copy");
     }
     {
+        // A list can be recorded with A as the world and submitted after B replaces it.
+        unsigned a = 1, b = 3;
+        using Note = d::DepthNote<unsigned*>;
+        const auto batch = [](unsigned* selected, std::initializer_list<Note> lists) {
+            d::DepthBatch result;
+            for (const auto& list : lists) result.add(list, selected);
+            return result;
+        };
+        Note old, current, depth, stencil, mip;
+        old.transition(&a, a, Note::all_subresources, readable, false, 10);
+        current.transition(&b, b, Note::all_subresources, written, false, 20);
+        depth.transition(&b, b, 0, readable, false, 21);
+        stencil.transition(&b, b, b, readable, false, 22);
+        mip.transition(&b, b, 1, readable, false, 23);
+        const auto blocked = batch(&b, {current, old});
+        expect(!blocked.depth_ready() && !blocked.stencil_ready(), "a delayed read on A cannot override either write on B");
+        const auto only_depth = batch(&b, {current, depth, old, mip});
+        expect(only_depth.depth_ready() && !only_depth.stencil_ready(), "a lower depth mip cannot make B's stencil readable");
+        expect(only_depth.view_frame == 21, "the view belongs to B's depth finish");
+        const auto only_stencil = batch(&b, {stencil});
+        expect(only_stencil.stencil_ready() && !only_stencil.depth_ready(), "B's stencil can finish in its own batch");
+        const auto together = batch(&b, {depth, stencil, old});
+        expect(together.depth_ready() && together.stencil_ready() && together.view_frame == 21,
+               "the separate planes can also finish together without changing the depth's view");
+        const auto reversed = batch(&b, {stencil, depth});
+        expect(reversed.stencil_ready() && reversed.depth_ready(), "the stencil may finish first");
+        Note reused_b, split, no_stencil;
+        reused_b.aliased(&b, &a, [](unsigned* texture) { return *texture; });
+        split.transition(&b, b, 0, readable, true);
+        no_stencil.transition(&b, 0, Note::all_subresources, readable, false);
+        const auto aliased = batch(&b, {depth, stencil, reused_b});
+        expect(!aliased.depth_ready() && !aliased.stencil_ready(), "an alias after the world finishes blocks both planes");
+        const auto before = batch(&b, {reused_b, depth, stencil});
+        expect(before.depth_ready() && before.stencil_ready(), "an alias before the world finishes is harmless");
+        const auto unsafe = batch(&b, {stencil, split});
+        expect(!unsafe.depth_ready() && !unsafe.stencil_ready(), "a pending split cannot permit a world copy");
+        const auto plain = batch(&b, {no_stencil});
+        expect(plain.depth_ready() && !plain.stencil_ready(), "depth formats without a stencil can still supply depth");
+        d::StencilCopy mask{d::StencilSource::world, 1};
+        for (unsigned frame = 2; frame <= 601; ++frame) {
+            const auto world = batch(&b, {depth});
+            if (world.stencil_ready()) mask = {d::StencilSource::world, frame};
+            expect(mask.at(frame) == (frame < 25 ? d::StencilSource::world : d::StencilSource::none),
+                   "a depth-only world cannot keep an old fallback mask alive");
+        }
+    }
+    {
+        d::DepthSubmissions queue;
+        queue.begin();
+        expect(queue.finish(), "an isolated submission can be copied");
+        queue.begin(); // a read
+        queue.begin(); // a write or alias on another thread
+        expect(!queue.finish(), "the first return cannot establish the queue order");
+        queue.begin();
+        expect(!queue.finish(), "another submission during the overlap is also ambiguous");
+        expect(!queue.finish(), "the last return cannot establish the queue order either");
+        queue.begin();
+        expect(queue.finish(), "the next isolated finish can be copied again");
+    }
+    {
         using Decision = d::SceneDecision;
         d::SceneStencilChoice<int*> choice;
         int a{}, b{};
@@ -152,11 +212,11 @@ int main() {
         d::StencilCopy mask{Source::scene, 120};
         for (unsigned frame = 121; frame <= 720; ++frame) {
             // A's depth finishes first every frame, but its stencil never becomes readable.
-            d::SceneNote<int*> depth_only;
+            d::DepthNote<int*> depth_only;
             depth_only.transition(&a, 1, 0, readable, false);
-            d::SceneBatch batch;
+            d::DepthBatch batch;
             batch.add(depth_only, &a);
-            expect(!batch.readable(), "a depth-only finish cannot refresh the mask");
+            expect(!batch.stencil_ready(), "a depth-only finish cannot refresh the mask");
             expect(choice.choose(&a, &a, frame, mask.scene_this_frame(frame), 1920, 1080) == d::SceneDecision::keep,
                    "keep watching A for a stencil even while using the world's mask");
             expect(mask.at(frame) == (frame < 144 ? Source::scene : Source::none), "a mask expires on miss 24");

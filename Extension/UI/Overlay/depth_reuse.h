@@ -14,15 +14,17 @@ inline constexpr std::uint32_t state_unordered_access = 0x8, state_depth_write =
 constexpr bool depth_readable(std::uint32_t state) {
     return (state & state_pixel_shader_resource) && !(state & (state_depth_write | state_unordered_access));
 }
-// One list's note.
+// One plane's state and reuse on a single list.
 struct ReuseNote {
     bool finished_here{}; // the depth finished on this list
     bool aliased_after{}; // an aliasing barrier that can reach it came on this list after that
     bool aliasing{};      // one came anywhere on this list (for a finish on an earlier list of the batch)
-    // A barrier took the depth plane (subresource 0, or all) to `state`: every path that notes the depth's state comes here,
-    // the depth already known and one just found (the review of #510: the second did not, and its reuse was missed).
-    void moved(std::uint32_t state) {
-        if (depth_readable(state)) finished_here = true;
+    bool known{};
+    std::uint32_t state{};
+    void moved(std::uint32_t next) {
+        known = true;
+        state = next;
+        if (depth_readable(next)) finished_here = true;
     }
     // An aliasing barrier that can reach the depth (naming it, or naming no resource).
     void aliased() {
@@ -34,94 +36,126 @@ struct ReuseNote {
 struct BatchReuse {
     bool finished{}; // the depth finished on a list so far
     bool reused{};   // and its memory reused after that: not copied from this batch
+    bool known{};
+    std::uint32_t state{};
     void add(const ReuseNote& n) {
         if ((finished && n.aliasing) || n.aliased_after) reused = true;
         if (n.finished_here) finished = true;
+        if (n.known) {
+            known = true;
+            state = n.state;
+        }
     }
+    bool readable() const { return known && !reused && depth_readable(state); }
 };
 
-// A list can be recorded before its scene is selected. Keep the last stencil state and
-// the order of finishes and aliases for each possible scene. Texture holds the resource
-// alive until submission so an address cannot be reused for another texture.
+// A list can be recorded before either depth is selected. Resolve both planes by
+// texture at submission. The handle keeps a recycled address from matching.
 template <class Texture>
-struct SceneNote {
-    struct Plane {
+struct DepthNote {
+    struct Entry {
         Texture texture;
-        ReuseNote reuse{};
-        std::uint32_t state{};
-        bool known{}, split{};
+        ReuseNote depth{}, stencil{};
+        std::uint64_t view_frame{};
+        bool split{};
+
+        void aliased() {
+            depth.aliased();
+            stencil.aliased();
+        }
     };
-    std::vector<Plane> planes;
+    std::vector<Entry> entries;
     bool unnamed{}, incomplete{};
 
-    // Either endpoint can be the scene at submission. An unnamed endpoint reaches
+    // Either endpoint can be selected at submission. An unnamed endpoint reaches
     // earlier lists as well as every plane already finished on this list.
-    template <class Resource, class StencilPlane>
-    void aliased(Resource* before, Resource* after, StencilPlane stencil_plane) {
+    template <class Resource, class Layout>
+    void aliased(Resource* before, Resource* after, Layout layout) {
         if (!before || !after) {
             unnamed = true;
-            for (auto& plane : planes) plane.reuse.aliased();
+            for (auto& entry : entries) entry.aliased();
             return;
         }
         for (auto* endpoint : {before, after}) {
-            if (!stencil_plane(endpoint)) continue;
-            if (auto* plane = record(endpoint)) plane->reuse.aliased();
+            if (!layout(endpoint)) continue;
+            if (auto* entry = record(endpoint)) entry->aliased();
         }
     }
 
     void transition(const Texture& texture, std::uint32_t stencil_plane, std::uint32_t subresource,
-                    std::uint32_t next, bool split) {
-        const bool stencil = subresource == all_subresources || subresource == stencil_plane;
-        if (!stencil_plane || (!stencil && !split)) return;
-        auto* plane = record(texture);
-        if (!plane) return;
-        if (split) plane->split = true;
-        if (stencil) {
-            plane->known = true;
-            plane->state = next;
-            plane->reuse.moved(next);
+                    std::uint32_t next, bool split, std::uint64_t view_frame = 0) {
+        const bool depth = subresource == all_subresources || subresource == 0;
+        const bool stencil = stencil_plane && (subresource == all_subresources || subresource == stencil_plane);
+        if (!depth && !stencil && !split) return;
+        auto* entry = record(texture);
+        if (!entry) return;
+        if (split) entry->split = true;
+        if (depth) {
+            entry->depth.moved(next);
+            entry->view_frame = view_frame;
         }
+        if (stencil) entry->stencil.moved(next);
     }
     static constexpr std::uint32_t all_subresources = ~std::uint32_t{0};
 
+    const Entry* find(const Texture& texture) const {
+        for (const auto& entry : entries)
+            if (entry.texture == texture) return &entry;
+        return nullptr;
+    }
+
 private:
-    Plane* record(const Texture& texture) noexcept {
-        for (auto& plane : planes)
-            if (plane.texture == texture) return &plane;
+    Entry* record(const Texture& texture) noexcept {
+        for (auto& entry : entries)
+            if (entry.texture == texture) return &entry;
         try {
-            planes.push_back({texture});
-            return &planes.back();
+            entries.push_back({texture});
+            return &entries.back();
         } catch (...) {
-            // Skip a copy with missing history, but still track the world's depth and colour.
             incomplete = true;
             return nullptr;
         }
     }
 };
 
-struct SceneBatch {
-    BatchReuse reuse;
-    std::uint32_t state{};
-    bool known{}, unsafe{};
+struct DepthBatch {
+    BatchReuse depth, stencil;
+    std::uint64_t view_frame{};
+    bool unsafe{};
 
     template <class Texture>
-    void add(const SceneNote<Texture>& note, const Texture& selected) {
+    void add(const DepthNote<Texture>& note, const Texture& selected) {
         if (!selected) return;
         if (note.incomplete) unsafe = true;
-        if (note.unnamed && reuse.finished) reuse.reused = true;
-        for (const auto& plane : note.planes) {
-            if (plane.texture != selected) continue;
-            reuse.add(plane.reuse);
-            if (plane.split) unsafe = true;
-            if (plane.known) {
-                state = plane.state;
-                known = true;
-            }
-            break;
+        if (note.unnamed) {
+            if (depth.finished) depth.reused = true;
+            if (stencil.finished) stencil.reused = true;
+        }
+        if (const auto* entry = note.find(selected)) {
+            depth.add(entry->depth);
+            stencil.add(entry->stencil);
+            if (entry->depth.known) view_frame = entry->view_frame;
+            if (entry->split) unsafe = true;
         }
     }
-    bool readable() const {
-        return reuse.finished && !reuse.reused && !unsafe && known && depth_readable(state);
+    bool depth_ready() const { return !unsafe && depth.readable(); }
+    bool stencil_ready() const { return !unsafe && stencil.readable(); }
+};
+
+// ExecuteCommandLists runs without the renderer lock. If calls overlap, their
+// return order cannot tell us which barriers reached the queue last.
+struct DepthSubmissions {
+    void begin() {
+        if (++pending > 1) overlap = true;
     }
+    bool finish() {
+        const bool ordered = !overlap;
+        if (--pending == 0) overlap = false;
+        return ordered;
+    }
+
+private:
+    unsigned pending{};
+    bool overlap{};
 };
 } // namespace dingosdk::world_shader::detail
