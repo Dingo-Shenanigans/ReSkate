@@ -39,6 +39,10 @@ std::atomic<float> loudness{1.0f};
 std::atomic<std::uint64_t> expect_until{};
 char station_file[120]{};
 std::atomic<std::uint64_t> last_replaced{}; // GetTickCount64 of the last block replaced
+// The same for the station's own song (0: none yet), when the blocks that one belongs to began
+// to come without a stop, and when its sound file was last begun: by these the song is known
+// to have stopped while a speaker's goes on (external_player_policy.h's own_stopped).
+std::atomic<std::uint64_t> own_replaced{}, own_since{}, own_begun{};
 std::atomic<std::uint64_t> replaced_blocks{}, replaced_frames{};
 
 // The game's players of sound files seen so far, for the log and the console: what each was
@@ -313,7 +317,12 @@ std::uint64_t process_hook(std::uintptr_t player, std::uintptr_t mixer) {
         const std::uint32_t dur = seen ? seen->seconds.load(std::memory_order_relaxed) : seconds;
         if (mode && spotify_station::active() && !(mode == 1 && !stations_own && dur < 60) && !(mode == 3 && !stations_own)) {
             if (replace(reader, buffer, frames, channels, rate)) {
-                last_replaced.store(GetTickCount64(), std::memory_order_relaxed);
+                const auto replaced_at = GetTickCount64();
+                last_replaced.store(replaced_at, std::memory_order_relaxed);
+                if (stations_own) {
+                    if (replaced_at - own_replaced.load(std::memory_order_relaxed) >= external_player::policy::asked_within_ms) own_since.store(replaced_at, std::memory_order_relaxed);
+                    own_replaced.store(replaced_at, std::memory_order_relaxed);
+                }
                 replaced_blocks.fetch_add(1, std::memory_order_relaxed);
                 replaced_frames.fetch_add(frames, std::memory_order_relaxed);
                 if (seen) seen->replaced.fetch_add(1, std::memory_order_relaxed);
@@ -355,6 +364,7 @@ void command_hook(std::uintptr_t player, int command, std::uintptr_t arguments) 
                 if (const auto until = expect_until.load(std::memory_order_relaxed); until && GetTickCount64() < until && length) {
                     expect_until.store(0, std::memory_order_relaxed);
                     std::memcpy(station_file, seen->name, sizeof(station_file));
+                    own_begun.store(GetTickCount64(), std::memory_order_relaxed);
                 }
                 seen->seconds.store(0, std::memory_order_relaxed);
                 seen->requests.fetch_add(1, std::memory_order_relaxed);
@@ -477,11 +487,18 @@ void tick() noexcept {
     // Spotify's own output is down only while its sound is in fact going through the game. When
     // the game stops asking for the song's sound (the player paused the game's music), Spotify
     // is paused, and kept down for the moment that takes; it plays again when the game does.
+    // (The station's own song's sound, when a speaker's in the world goes on asking for it:
+    // external_player_policy.h's own_stopped. The times are the audio thread's, which may be
+    // a moment ahead of this one's.)
     if (started || device || tube) {
         static bool flowing{}, paused{};
         static std::uint64_t paused_for{};
         const auto since = now - last_replaced.load(std::memory_order_relaxed);
-        const bool flows = on && since < 700;
+        const auto own = own_replaced.load(std::memory_order_relaxed), own_from = own_since.load(std::memory_order_relaxed);
+        // (Begun in the same moment as its last sound counts as begun since: the song before it
+        // gave that sound, and this one's is yet to come.)
+        const bool own_stopped = own && external_player::policy::own_stopped(now > own ? now - own : 0, own > own_from ? own - own_from : 0, own_begun.load(std::memory_order_relaxed) >= own);
+        const bool flows = on && since < external_player::policy::asked_within_ms && !own_stopped;
         if (flows != flowing) {
             flowing = flows;
             // (The game's own doing, not something the player asked of Spotify: external_player.h.)

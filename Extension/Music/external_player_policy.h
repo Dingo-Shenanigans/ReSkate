@@ -27,6 +27,20 @@ constexpr bool stops(Command command, bool playing) noexcept {
 constexpr Command resolved(Route to, Command command, bool playing) noexcept {
     return to == Route::device && command == Command::toggle ? (playing ? Command::pause : Command::play) : command;
 }
+// Whether the station's own song has stopped being asked for while another of the game's sounds
+// goes on taking Spotify's sound (a speaker's in the world, which has it too while a station is
+// on): the player paused the game's music, and Spotify is paused for it as it is when nothing
+// asks for the sound at all (music_inject.cpp). With a speaker's sound going on, nothing was
+// paused: the game went quiet while Spotify, and what the game shows of it, played on (reported
+// 2026-12-12). `own_ms`: how long ago the station's own song was last asked for. `ran_ms`: how
+// long it had been asked for without a stop before that. `begun_since`: its sound file was
+// begun since. A song that is only being loaded is not one that stopped (the game has begun
+// it, and its sound is yet to come), nor is one that was asked for no longer than a moment,
+// as the first is when a station is gone to.
+inline constexpr std::uint64_t asked_within_ms = 700, own_ran_ms = 1'000;
+constexpr bool own_stopped(std::uint64_t own_ms, std::uint64_t ran_ms, bool begun_since) noexcept {
+    return own_ms >= asked_within_ms && ran_ms >= own_ran_ms && !begun_since;
+}
 // Whether the game, as its music plays again after it paused the player's music by itself
 // (music_inject.cpp), asks for that music to play again. Only the music it paused, as the
 // player had it then: their selection is still the one there was when the game paused it
