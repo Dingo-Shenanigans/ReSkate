@@ -37,6 +37,8 @@ void the_world_preset_writes_and_checks_todays_mask() {
     check(collides_of(f, 0) == world_mask && category_of(f, 0) == 0 && accepted(s), "a world body does not carry and keep 0x101");
     Sample sample;
     check(read(owner, out, sample).empty(), "a world body could not be read");
+    set_collides(f, 0, 0);
+    check(refused(s) && !read(owner, out, sample).empty(), "an active world body with a zero mask was taken as current");
     // The camera mask is not a world body's: refused as any wrong mask is.
     set_collides(f, 0, camera_mask);
     check(refused(s) && !read(owner, out, sample).empty(), "a world body with the camera mask was taken as current");
@@ -76,6 +78,8 @@ void the_camera_preset_writes_and_checks_its_own_mask() {
     produce(&incoming, s.anchor.wrappers[0]);
     check_calls({"force 0", "torque 0"}, "a camera body's command was not produced");
     check(s.active && !s.quarantined, "producing a camera body's command quarantined it");
+    set_collides(f, 0, 0);
+    check(refused(s) && !read(owner, out, sample).empty(), "an active camera body with a zero mask was taken as current");
     for (const auto wrong : {world_mask, camera_mask | 4U, camera_mask & ~1U, 0xFFFFFFFFU}) {
         set_collides(f, 0, wrong);
         check(refused(s), "a camera body with another mask was taken as current");
@@ -84,10 +88,11 @@ void the_camera_preset_writes_and_checks_its_own_mask() {
     check(accepted(s), "a camera body with its own mask back was refused");
 }
 
-// The check after the arming write is the slot's own preset's: a setter that left the other
-// preset's mask fails the creation, whichever preset was asked for.
+// A setter can return normally but leave the shape parked or armed with the wrong preset.
 void an_arming_write_that_did_not_hold_is_refused() {
-    const std::pair<CollisionPreset, std::uint32_t> arming[] = {{CollisionPreset::world, camera_mask}, {CollisionPreset::camera, world_mask}};
+    const std::pair<CollisionPreset, std::uint32_t> arming[] = {
+        {CollisionPreset::world, camera_mask}, {CollisionPreset::camera, world_mask},
+        {CollisionPreset::world, 0}, {CollisionPreset::camera, 0}};
     for (const auto& c : arming) {
         ReuseFixture f;
         auto d = f.definition;
@@ -97,10 +102,60 @@ void an_arming_write_that_did_not_hold_is_refused() {
         reuse_native.after = [&f, armed, left](const std::string& call) { if (call == armed) set_collides(f, 0, left); };
         Handle out{9, 9};
         check(create(owner, d, out).starts_with("partial native body creation") && out == Handle{},
-            "an arming write that left the other preset's mask was accepted");
+            "an arming write that left a zero or incorrect collision mask was accepted");
         reuse_native.after = {};
+        for (const auto& call : reuse_native.calls)
+            check(call != "motion 0 3" && call != "wake 0", "a new body was made dynamic with the wrong mask");
         const auto& s = service.slots[1];
         check(s.creation_failed && !s.active && s.retained, "a failed arming write left an active body");
+    }
+}
+
+// A parked shape already has a zero mask. A setter that silently leaves it there must
+// fail re-activation before the body moves, without falling back to a new allocation.
+void reuse_refuses_an_arming_write_that_left_zero() {
+    for (const auto preset : {CollisionPreset::world, CollisionPreset::camera}) {
+        ReuseFixture f;
+        f.park_slot();
+        auto d = f.definition;
+        d.collision = preset;
+        const auto armed = "collides " + std::to_string(shape_index) + " " + std::to_string(collision_mask(preset));
+        reuse_native.after = [&f, armed](const std::string& call) { if (call == armed) set_collides(f, shape_index, 0); };
+        Handle out{9, 9};
+        CreateReport report;
+        check(create(owner, d, out, true, report) == "body_reactivation_failed" && out == Handle{},
+            "a parked body came back with a zero collision mask");
+        reuse_native.after = {};
+        for (const auto& call : reuse_native.calls)
+            check(call != "motion 3 3" && call != "wake 3", "a reused body was made dynamic with a zero mask");
+        const auto& s = f.slot();
+        check(s.creation_failed && !s.active && s.retained && s.quarantined && s.reuse_barred && no_slot_beyond(1),
+            "a failed arming write on reuse escaped quarantine or allocated another body");
+    }
+}
+
+// A later write can undo a mask that already passed its own readback.
+void arming_rechecks_every_shape_through_wake() {
+    struct Loss { const char* after; std::uint32_t shape; const char* forbidden; };
+    const Loss losses[] = {{"collides 1 257", 0, "motion 0 3"}, {"motion 0 3", 1, "wake 0"}, {"wake 0", 1, nullptr}};
+    for (const auto& loss : losses) {
+        ReuseFixture f;
+        auto d = f.definition;
+        d.count = 2;
+        d.capsules[1] = d.capsules[0];
+        bool changed{};
+        reuse_native.after = [&](const std::string& call) {
+            if (call == loss.after) {
+                set_collides(f, loss.shape, 0);
+                changed = true;
+            }
+        };
+        Handle out{9, 9};
+        check_case(create(owner, d, out).starts_with("partial native body creation") && changed && out == Handle{},
+            loss.after, "a shape lost its mask during arming without failing creation");
+        reuse_native.after = {};
+        if (loss.forbidden) for (const auto& call : reuse_native.calls)
+            check_case(call != loss.forbidden, loss.after, "arming continued after a shape lost its mask");
     }
 }
 

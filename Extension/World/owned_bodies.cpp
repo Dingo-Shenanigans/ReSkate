@@ -367,9 +367,13 @@ std::uint32_t collision_mask(CollisionPreset preset) noexcept {
     return 0;
 }
 std::uint32_t collision_mask(const Slot& s) noexcept { return collision_mask(s.definition.collision); }
-bool shape_current(const Slot& s, std::size_t i, bool masks = true) noexcept {
+
+// A shape can have a zero mask during setup or parking. arm() must see the requested
+// mask even before it marks the slot active.
+enum class ShapeCheck { handle_only, allow_zero, armed };
+bool shape_current(const Slot& s, std::size_t i, ShapeCheck check = ShapeCheck::armed) noexcept {
     if (i >= s.made || !body_current(s) || s.shapes[i].world != s.anchor.world || !valid_handle(service.api.shape_valid, s.shapes[i])) return false;
-    if (!masks) return anchor_current(s.anchor);
+    if (check == ShapeCheck::handle_only) return anchor_current(s.anchor);
     std::uintptr_t owners{}, categories{}, with{};
     std::uint32_t owner{}, category{}, collides{};
     const auto offset = std::uintptr_t{s.shapes[i].index} * 4;
@@ -377,21 +381,19 @@ bool shape_current(const Slot& s, std::size_t i, bool masks = true) noexcept {
         owner == r::unassigned_shape_owner &&
         peek(s.anchor.state + r::shape_categories, categories) && pointer(categories) && peek(categories + offset, category) && category == r::safe_categories &&
         peek(s.anchor.state + r::shape_collides, with) && pointer(with) && peek(with + offset, collides) &&
-        (collides == 0 || collides == collision_mask(s)) && body_current(s);
+        (collides == 0 ? check == ShapeCheck::allow_zero : collides == collision_mask(s)) && body_current(s);
+}
+bool shapes_current(const Slot& s, ShapeCheck check) noexcept {
+    for (std::size_t i = 0; i < s.made; ++i) if (!shape_current(s, i, check)) return false;
+    return true;
 }
 bool pool_current(const Slot& s, bool dynamic = false) noexcept {
     if (!body_current(s, dynamic) || s.made != s.definition.count || !configured(s)) return false;
-    for (std::size_t i = 0; i < s.made; ++i) if (!shape_current(s, i)) return false;
-    return body_current(s, dynamic);
+    const auto check = dynamic || s.active ? ShapeCheck::armed : ShapeCheck::allow_zero;
+    return shapes_current(s, check) && body_current(s, dynamic);
 }
 bool producer_owner(const Slot& s, const NativeHandle& incoming) noexcept {
     if (!pool_current(s, true) || incoming.world != s.anchor.world || !allocated(s.anchor.state, incoming.index) || !valid_handle(service.api.body_valid, incoming)) return false;
-    for (std::size_t i = 0; i < s.made; ++i) {
-        std::uintptr_t masks{};
-        std::uint32_t collides{};
-        if (!peek(s.anchor.state + r::shape_collides, masks) || !pointer(masks) ||
-            !peek(masks + std::uintptr_t{s.shapes[i].index} * 4, collides) || !collision_mask(s) || collides != collision_mask(s)) return false;
-    }
     return pool_current(s, true) && allocated(s.anchor.state, incoming.index) && valid_handle(service.api.body_valid, incoming);
 }
 bool pending_zero(const Slot& s) noexcept {
@@ -404,15 +406,16 @@ bool park(Slot& s) noexcept {
     s.mailbox.cancel();
     if (!body_current(s)) return false;
     for (std::size_t i = 0; i < s.made; ++i)
-        if (!shape_current(s, i) || !mask(service.api.categories, s.shapes[i], 0) || !shape_current(s, i) ||
-            !mask(service.api.collides, s.shapes[i], 0) || !shape_current(s, i)) return false;
+        if (!shape_current(s, i, ShapeCheck::allow_zero) || !mask(service.api.categories, s.shapes[i], 0) ||
+            !shape_current(s, i, ShapeCheck::allow_zero) || !mask(service.api.collides, s.shapes[i], 0) ||
+            !shape_current(s, i, ShapeCheck::allow_zero)) return false;
     for (std::size_t i = 0; i < s.made; ++i) {
         std::uintptr_t categories{}, with{};
         std::uint32_t category{}, collides{};
         const auto offset = std::uintptr_t{s.shapes[i].index} * 4;
         if (!body_current(s) || !peek(s.anchor.state + r::shape_categories, categories) || !pointer(categories) ||
             !peek(categories + offset, category) || category != 0 || !peek(s.anchor.state + r::shape_collides, with) || !pointer(with) ||
-            !peek(with + offset, collides) || collides != 0 || !shape_current(s, i)) return false;
+            !peek(with + offset, collides) || collides != 0 || !shape_current(s, i, ShapeCheck::allow_zero)) return false;
     }
     alignas(16) const V4 zero{};
     if (allocated(s.anchor.state, s.body.index, true) && (!vector(service.api.clear_force, s.body, zero.data()) || !body_current(s) ||
@@ -674,7 +677,9 @@ bool arm(Slot& s) noexcept {
     if (!pool_current(s) || !pending_zero(s) || !vector(service.api.transform, s.body, pose.data()) || !pool_current(s)) return false;
     for (std::size_t i = 0; i < s.made; ++i)
         if (!collision_mask(s) || !mask(service.api.collides, s.shapes[i], collision_mask(s)) || !shape_current(s, i)) return false;
-    if (!set_int(service.api.motion, s.body, 3) || !pool_current(s, true) || !touch(service.api.wake, s.body) || !pool_current(s, true)) return false;
+    // A later setter may have changed an earlier shape. Check them together before motion.
+    if (!shapes_current(s, ShapeCheck::armed) || !set_int(service.api.motion, s.body, 3) || !pool_current(s, true) ||
+        !touch(service.api.wake, s.body) || !pool_current(s, true)) return false;
     s.active = true;
     return true;
 }
@@ -712,9 +717,10 @@ bool create_native(Slot& s) noexcept {
         ++s.made;
         ++s.allocation.shapes_confirmed;
         for (std::size_t j = 0; j < i; ++j) if (s.shapes[i] == s.shapes[j]) return false;
-        if (!shape_current(s, i, false) || !clear_owner(service.api.owner, s.shapes[i]) || !shape_current(s, i, false) ||
-            !mask(service.api.categories, s.shapes[i], r::safe_categories) || !shape_current(s, i, false) ||
-            !mask(service.api.collides, s.shapes[i], 0) || !shape_current(s, i)) return false;
+        if (!shape_current(s, i, ShapeCheck::handle_only) || !clear_owner(service.api.owner, s.shapes[i]) ||
+            !shape_current(s, i, ShapeCheck::handle_only) || !mask(service.api.categories, s.shapes[i], r::safe_categories) ||
+            !shape_current(s, i, ShapeCheck::handle_only) || !mask(service.api.collides, s.shapes[i], 0) ||
+            !shape_current(s, i, ShapeCheck::allow_zero)) return false;
     }
     return arm(s);
 }

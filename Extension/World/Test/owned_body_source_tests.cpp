@@ -1348,6 +1348,8 @@ int main() {
         run("the_world_preset_writes_and_checks_todays_mask", the_world_preset_writes_and_checks_todays_mask);
         run("the_camera_preset_writes_and_checks_its_own_mask", the_camera_preset_writes_and_checks_its_own_mask);
         run("an_arming_write_that_did_not_hold_is_refused", an_arming_write_that_did_not_hold_is_refused);
+        run("reuse_refuses_an_arming_write_that_left_zero", reuse_refuses_an_arming_write_that_left_zero);
+        run("arming_rechecks_every_shape_through_wake", arming_rechecks_every_shape_through_wake);
         run("release_parks_a_camera_body_to_zero_masks", release_parks_a_camera_body_to_zero_masks);
         run("reuse_arms_the_preset_asked_for_now", reuse_arms_the_preset_asked_for_now);
         run("an_unnamed_preset_is_refused_before_anything", an_unnamed_preset_is_refused_before_anything);
