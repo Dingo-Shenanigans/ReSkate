@@ -438,9 +438,10 @@ std::string install_one(const ts::Package& wanted, std::size_t at, std::size_t o
         return {};
     } catch (const launcher_mods::OtherPackageInstalled&) {
         throw;   // (another package's folder: no update the game holds up, and no try at the next start)
-    } catch (const launcher_mods::WaitingUpdateInUse&) {
-        // (An update of it waits from earlier and a file of that copy is open: putting this one aside would have to
-        // replace that same copy, so the player is told what is in use instead.)
+    } catch (const launcher_mods::WaitingChangeInUse&) {
+        // (A change of it waits from earlier and cannot be taken back: a file of that copy, or the list of mods to
+        // uninstall, is open. Putting this one aside would have to change that same queue, so the player is told what
+        // is in use instead.)
         throw;
     } catch (const std::exception& failure) {
         if (!update || stop.load()) throw;
