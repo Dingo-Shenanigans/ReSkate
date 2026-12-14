@@ -3410,6 +3410,28 @@ static void test_bug009_guest_spawn_placement() {
     std::cout << "  [PASS] BUG-009 per-slot spawn placement (left/right/behind) and initial teleport gating\n";
 }
 
+static void test_bug010_world_detail_preserved_in_options() {
+    // World Detail ("Scalablearchitecture") must round-trip independently of Mesh Quality
+    // when options strings are parsed and updated (BUG-010).
+    const std::string raw =
+        "Global Graphics Quality;Custom|"
+        "Mesh Quality;mesh_quality_low|"
+        "Scalablearchitecture;scalable_architecture_ultra|"
+        "Texture Quality;texture_quality_high";
+    auto opts = dingosdk::launcher_game_settings::parse_options(raw);
+    std::string found_mesh;
+    std::string found_world_detail;
+    for (const auto& o : opts) {
+        if (o.name == "Mesh Quality") found_mesh = o.value;
+        if (o.name == "Scalablearchitecture") found_world_detail = o.value;
+    }
+    CHECK(found_mesh == "mesh_quality_low");
+    CHECK(found_world_detail == "scalable_architecture_ultra");
+    const std::string rejoined = dingosdk::launcher_game_settings::join_options(opts);
+    CHECK(rejoined.find("Scalablearchitecture;scalable_architecture_ultra") != std::string::npos);
+    std::cout << "  [PASS] BUG-010 World Detail (Scalablearchitecture) preserved independently of Mesh Quality\n";
+}
+
 int main() {
     test_horizontal_split();
     test_horizontal_split_preserve_16_9();
@@ -3470,6 +3492,7 @@ int main() {
     test_bug007_menu_press_latch();
     test_bug008_offline_loopback_transport();
     test_bug009_guest_spawn_placement();
+    test_bug010_world_detail_preserved_in_options();
     std::cout << "All splitscreen unit tests passed!\n";
     return 0;
 }

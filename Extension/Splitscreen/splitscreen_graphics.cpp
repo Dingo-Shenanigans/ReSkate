@@ -464,6 +464,7 @@ bool apply_profile_container_settings_impl(bool splitscreen) noexcept {
         } catch (...) {}
 
         const auto is_graphics_category_setting = [](std::string_view name) noexcept {
+            if (name == "Scalablearchitecture") return true;
             for (const auto& s : launcher_game_settings::graphics_options()) {
                 if (s.name == name) return std::string_view(s.category) == "GRAPHICS";
             }
@@ -471,6 +472,8 @@ bool apply_profile_container_settings_impl(bool splitscreen) noexcept {
         };
 
         // Pass 2a: Apply GRAPHICS category settings (always applied to keep TierManager exact and parity across instances)
+        // World Detail ("Scalablearchitecture") is applied independently from its own saved value;
+        // never overwrite it from "Mesh Quality" (BUG-010).
         for (const auto& opt : parsed_opts) {
             if (!is_graphics_category_setting(opt.name)) continue;
 
@@ -479,18 +482,6 @@ bool apply_profile_container_settings_impl(bool splitscreen) noexcept {
                 tier_val = "ambient_occlusion_ssao";
             }
             (void)apply_tier_user_setting(opt.name, tier_val);
-
-            if (opt.name == "Mesh Quality") {
-                if (opt.value.find("ultra") != std::string::npos) {
-                    (void)apply_tier_user_setting("Scalablearchitecture", "scalable_architecture_ultra");
-                } else if (opt.value.find("high") != std::string::npos) {
-                    (void)apply_tier_user_setting("Scalablearchitecture", "scalable_architecture_high");
-                } else if (opt.value.find("medium") != std::string::npos) {
-                    (void)apply_tier_user_setting("Scalablearchitecture", "scalable_architecture_medium");
-                } else {
-                    (void)apply_tier_user_setting("Scalablearchitecture", "scalable_architecture_low");
-                }
-            }
         }
 
         // Compute viewport-megapixel-aware tier offset for asymmetric multi-monitor 3P/4P setups
@@ -1108,18 +1099,6 @@ bool splitscreen_apply_tier_setting(std::string_view key, std::string_view value
     }
 
     const bool ok = apply_tier_user_setting(key, value);
-
-    if (key == "Mesh Quality") {
-        if (value.find("ultra") != std::string_view::npos) {
-            (void)apply_tier_user_setting("Scalablearchitecture", "scalable_architecture_ultra");
-        } else if (value.find("high") != std::string_view::npos) {
-            (void)apply_tier_user_setting("Scalablearchitecture", "scalable_architecture_high");
-        } else if (value.find("medium") != std::string_view::npos) {
-            (void)apply_tier_user_setting("Scalablearchitecture", "scalable_architecture_medium");
-        } else {
-            (void)apply_tier_user_setting("Scalablearchitecture", "scalable_architecture_low");
-        }
-    }
 
     if (key == "Texture Quality" || key == "Shadows" ||
         key == "Mesh Quality" || key == "Global Graphics Quality") {
