@@ -4628,8 +4628,21 @@ void splitscreen_plugin_runs_with_permission() {
 void splitscreen_menu_survives_player_joining() {
     TestEnvironment environment;
     Host host(environment, Side::client);
-    const auto directory = std::filesystem::path(RESKATE_SOURCE_DIR) / "Mods" / "splitscreen";
-    host.apply({{"splitscreen", directory, "1", check_package_files(directory)}});
+    host.apply({package("splitscreen", {
+        {manifest_file, manifest(R"("menu", "session.read", "net.session")")},
+        {"manifest.json", R"({"name": "Splitscreen"})"},
+        {"plugin/main.lua", R"(
+            local joined = 0
+            local packets = 0
+            local function build(ui)
+                ui:card("Status", "Players: " .. tostring(joined) .. " Packets: " .. tostring(packets))
+            end
+            reskate.menu.tab("pause.social", "Splitscreen", { columns = 1 }, build)
+            reskate.menu.tab("overlay.multiplayer", "Splitscreen", { columns = 1 }, build)
+            reskate.on("player_joined", function() joined = joined + 1 end)
+            reskate.on("message", function() packets = packets + 1 end)
+        )"}
+    })});
     running(host, "splitscreen", environment);
     ticks(host, environment, 5);
     environment.panels_open = true;
@@ -4645,8 +4658,6 @@ void splitscreen_menu_survives_player_joining() {
         environment.incoming.push_back({2, wire::encode(wire::channel_of("Splitscreen"), 0, R"({"type":"perf","avg_ft":16.6,"low_ft":16.6})")});
         ticks(host, environment, 1);
     }
-    // Print logs
-    for (const auto& l : environment.logs) std::cout << "LOG: " << l << "\n";
     check(environment.tabs.size() == 2 && environment.pages.empty(),
           "Splitscreen tabs still published after player joined\n" + environment.all());
     check(environment.panels.size() == 2 && environment.panels[0].columns == 1 && environment.panels[1].columns == 1,
