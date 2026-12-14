@@ -1,4 +1,5 @@
 #include "overlay_internal.h"
+#include "Extension/Splitscreen/splitscreen_press_latch.h"
 #include "skate_style.h"
 #include "cursor.h"
 #include "input_capture.h"
@@ -861,7 +862,8 @@ bool draw_home_page(ImDrawList *draw, float u, ImVec2 a, ImVec2 z, bool input, c
     f.heading = s.menu.heading ? s.menu.heading : f.bold;
     f.title = s.menu.title_large ? s.menu.title_large : s.menu.title ? s.menu.title : f.heading;
     f.clicked = input && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
-    f.moved = io.MouseDelta.x != 0 || io.MouseDelta.y != 0;
+    f.moved = dingosdk::splitscreen::pointer_moved_in_viewport(
+        io.MousePos.x, io.MousePos.y, io.DisplaySize.x, io.DisplaySize.y, io.MouseDelta.x, io.MouseDelta.y);
     f.wheel = input ? io.MouseWheel : 0;
     read_news(h);
     h.notes = news::patch_notes();

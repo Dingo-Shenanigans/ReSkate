@@ -12,6 +12,7 @@
 #include "Engine/Game/Input/pad_output.h"
 #include "Extension/UI/NativeMenu/throwdown_menu.h"
 #include "Extension/Splitscreen/splitscreen_service.h"
+#include "Extension/Splitscreen/splitscreen_press_latch.h"
 #include "Extension/Throwdowns/throwdown_kit.h"
 #include "Engine/Game/Input/playstation_report.h"
 #include "Engine/Game/Input/owned_menu_input.h"
@@ -983,6 +984,7 @@ int WINAPI captured_show_cursor(BOOL show) {
     return original<int(WINAPI*)(BOOL)>(input_hooks().show_cursor)(show);
 }
 BOOL WINAPI captured_physical_cursor(int x, int y) {
+    if (dingosdk::splitscreen::guest_blocks_cursor_mutation(dingosdk::splitscreen::is_guest())) return TRUE;
     if (block_polled_input()) return TRUE;
     return original<BOOL(WINAPI*)(int, int)>(input_hooks().physical_cursor)(x, y);
 }

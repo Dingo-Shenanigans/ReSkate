@@ -6,6 +6,8 @@
 #include "playstation_input.h"
 #include "cursor.h"
 #include "Extension/Splitscreen/splitscreen_service.h"
+#include "Extension/Splitscreen/splitscreen_press_latch.h"
+#include <chrono>
 #include "Extension/Throwdowns/throwdown_kit.h"
 #include "Engine/Game/Input/owned_menu_input.h"
 #include "Extension/Input/native_menu_observation.h"
@@ -479,6 +481,22 @@ void request_xinput_probe(XInputSlots& slots) {
     }
     if (const auto wake = slots.wake.load()) SetEvent(wake);
 }
+// Determine if menu input should be isolated to a single player's pad.
+// In splitscreen (or guest instance) or when multiple controllers are connected,
+// restrict menu navigation to the instance's assigned controller so other players'
+// controllers do not bleed into the menu. XUSER_MAX_COUNT: no single pad.
+DWORD splitscreen_menu_pad(bool& enforce_isolation) {
+    enforce_isolation = false;
+    if (dingosdk::splitscreen::is_guest()) {
+        enforce_isolation = true;
+        return dingosdk::splitscreen::get_player_pad(dingosdk::splitscreen::guest_slot());
+    }
+    if (dingosdk::splitscreen::is_enabled() || dingosdk::splitscreen::is_splitscreen_active()) {
+        enforce_isolation = true;
+        return dingosdk::splitscreen::get_player_pad(0);
+    }
+    return XUSER_MAX_COUNT;
+}
 ControllerSample read_controller_sample() {
     OverlayInputAccess access; // Binding capture needs the real controller while the menu is open.
     const auto get_state = xinput_get_state();
@@ -489,19 +507,8 @@ ControllerSample read_controller_sample() {
     if (get_state) request_xinput_probe(slots);
     const auto connected_slots = slots.connected.load();
 
-    // Determine if menu input should be isolated to a single player's pad.
-    // In splitscreen (or guest instance) or when multiple controllers are connected,
-    // restrict menu navigation to the instance's assigned controller so other players'
-    // controllers do not bleed into the menu.
-    DWORD isolate_slot = XUSER_MAX_COUNT;
     bool enforce_isolation = false;
-    if (dingosdk::splitscreen::is_guest()) {
-        enforce_isolation = true;
-        isolate_slot = dingosdk::splitscreen::get_player_pad(dingosdk::splitscreen::guest_slot());
-    } else if (dingosdk::splitscreen::is_enabled() || dingosdk::splitscreen::is_splitscreen_active()) {
-        enforce_isolation = true;
-        isolate_slot = dingosdk::splitscreen::get_player_pad(0);
-    }
+    const DWORD isolate_slot = splitscreen_menu_pad(enforce_isolation);
 
     if (enforce_isolation && isolate_slot >= XUSER_MAX_COUNT) {
         return {};
@@ -546,6 +553,64 @@ ControllerSample read_controller_sample() {
     result.pad.sThumbRX = pad.right_x; result.pad.sThumbRY = pad.right_y;
     result.device = 0x100u + (playstation.generation & 0xffffffu);
     return result;
+}
+// Menu presses that land between two frames (splitscreen_press_latch.h, BUG-007): in splitscreen,
+// where four games share the GPU and a frame can take hundreds of milliseconds, this instance's pad
+// is sampled every 4 ms while a menu reads it, and each press is counted so the next read sees it
+// even when the button was let go before then.
+struct MenuPressLatch {
+    dingosdk::splitscreen::PressLatchSource source;
+    std::atomic<ULONGLONG> wanted{};  // the last menu read (GetTickCount64)
+    std::atomic<bool> started{};
+};
+MenuPressLatch& menu_press_latch() { static auto* value = new MenuPressLatch; return *value; } // process lifetime, as its thread
+std::uint64_t latch_now_ms() {
+    // (Not GetTickCount64: its 16 ms steps would part two reads of one frame.)
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+std::uint32_t latch_buttons(const XINPUT_GAMEPAD& pad) {
+    std::uint32_t buttons = pad.wButtons;
+    if (pad.bLeftTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD) buttons |= 0x10000;
+    if (pad.bRightTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD) buttons |= 0x20000;
+    return buttons;
+}
+DWORD WINAPI sample_menu_presses(void*) noexcept {
+    auto& latch = menu_press_latch();
+    const auto get_state = xinput_get_state();
+    const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    for (;;) {
+        bool enforce = false;
+        const DWORD slot = GetTickCount64() - latch.wanted.load(std::memory_order_relaxed) <= 1000 ? splitscreen_menu_pad(enforce) : XUSER_MAX_COUNT;
+        XINPUT_STATE sample{};
+        DWORD result = ERROR_DEVICE_NOT_CONNECTED;
+        if (enforce && slot < XUSER_MAX_COUNT && get_state) {
+            OverlayInputAccess access;
+            result = get_state(slot, &sample);
+        }
+        if (result != ERROR_SUCCESS) {
+            // (No menu reading, not splitscreen, or no pad: nothing to count, and slowly.)
+            latch.source.reset();
+            Sleep(50);
+            continue;
+        }
+        latch.source.sample(latch_buttons(sample.Gamepad));
+        LARGE_INTEGER due{};
+        due.QuadPart = -4 * 10000; // 4 ms
+        if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
+        else Sleep(4);
+    }
+}
+// The buttons a menu read on this thread should see: `buttons` with the presses it has not yet seen.
+std::uint32_t latch_menu_presses(std::uint32_t buttons) {
+    auto& latch = menu_press_latch();
+    latch.wanted.store(GetTickCount64(), std::memory_order_relaxed);
+    if (!latch.started.load(std::memory_order_relaxed) && !latch.started.exchange(true)) {
+        if (const auto thread = CreateThread(nullptr, 0, sample_menu_presses, nullptr, 0, nullptr)) CloseHandle(thread);
+        else latch.started.store(false);
+    }
+    thread_local dingosdk::splitscreen::PressLatchReader reader;
+    return reader.apply(buttons, latch.source, latch_now_ms());
 }
 dingosdk::overlay::FlightInput read_player_flight_controller() {
     const auto sample = read_controller_sample();
@@ -723,6 +788,10 @@ extern "C" void DingoSDKOverlayReadControllerInput(dingosdk::ControllerInput* ou
     output->buttons = pad.wButtons & dingosdk::controller_button_mask;
     if (pad.bLeftTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD) output->buttons |= 0x10000;
     if (pad.bRightTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD) output->buttons |= 0x20000;
+    // A menu's read in splitscreen: with a tap that came and went since its last frame.
+    if (allow_menu && (dingosdk::splitscreen::is_guest() || dingosdk::splitscreen::is_enabled() ||
+                       dingosdk::splitscreen::is_splitscreen_active()))
+        output->buttons = latch_menu_presses(output->buttons) & (dingosdk::controller_button_mask | 0x30000u);
 }
 
 // Raw mouse packets arrived recently enough to trust the tracked buttons.

@@ -3,6 +3,7 @@
 #include "Extension/Splitscreen/splitscreen_pacer_model.h"
 #include "Extension/Splitscreen/splitscreen_perf_model.h"
 #include "Extension/Splitscreen/splitscreen_scaling_model.h"
+#include "Extension/Splitscreen/splitscreen_press_latch.h"
 #include "Engine/Core/Log/types.h"
 #include "Engine/Core/Platform/splitscreen_paths.h"
 #include "Launcher/game_settings.h"
@@ -3234,6 +3235,63 @@ static void test_splitscreen_paths_helpers() {
     CHECK(guest_game_root(base, 9) == base / L"Splitscreen" / L"GuestProfile_3" / L"Game");
 }
 
+static void test_bug007_menu_press_latch() {
+    constexpr std::uint32_t down = XINPUT_GAMEPAD_DPAD_DOWN, a = XINPUT_GAMEPAD_A;
+    PressLatchSource source;
+    PressLatchReader menu;
+    // The first read only learns what was pressed before it.
+    source.sample(down); source.sample(0);
+    CHECK(menu.apply(0, source, 1000) == 0);
+    // A tap between two frames (down at 1010, up at 1060; frames at 1000 and 1170): seen as held
+    // on the next frame, then let go, so the menu sees exactly one press edge.
+    source.sample(down); source.sample(down); source.sample(0);
+    CHECK(menu.apply(0, source, 1170) == down);
+    // Another menu drawn in the same frame sees it too.
+    CHECK(menu.apply(0, source, 1172) == down);
+    CHECK(menu.apply(0, source, 1340) == 0);
+    CHECK(menu.apply(0, source, 1500) == 0);
+    // A held button is reported as it is, and its press only once.
+    source.sample(a);
+    CHECK(menu.apply(a, source, 1520) == a);
+    CHECK(menu.apply(a, source, 1540) == a);
+    source.sample(0);
+    CHECK(menu.apply(0, source, 1560) == 0);
+    // Triggers (LT/RT tab switching) are latched like buttons.
+    source.sample(0x20000); source.sample(0);
+    CHECK(menu.apply(0, source, 1580) == 0x20000);
+    CHECK(menu.apply(0, source, 1600) == 0);
+    // Each thread has its own view: one reader taking a press does not take it from another.
+    PressLatchReader other;
+    CHECK(other.apply(0, source, 1600) == 0);
+    source.sample(a); source.sample(0);
+    CHECK(menu.apply(0, source, 1620) == a);
+    CHECK(other.apply(0, source, 1625) == a);
+    // A press made while nobody read for a long time is not handed to a menu opened later.
+    source.sample(XINPUT_GAMEPAD_B); source.sample(0);
+    CHECK(menu.apply(0, source, 1620 + kPressLatchIdleMs + 50) == 0);
+    // ... but a press made during a long hitch (shorter than that) still is.
+    source.sample(XINPUT_GAMEPAD_B); source.sample(0);
+    CHECK(menu.apply(0, source, 1620 + kPressLatchIdleMs + 50 + 540) == XINPUT_GAMEPAD_B);
+    // The sampler restarting does not count a held button again.
+    PressLatchSource restarted;
+    restarted.sample(a);
+    restarted.reset();
+    restarted.sample(a);
+    CHECK(restarted.presses[12].load() == 2); // (a reset forgets it was down: a new press)
+    // Guest instances must never mutate the shared Windows desktop cursor (ClipCursor / SetCursorPos).
+    CHECK(guest_blocks_cursor_mutation(true));
+    CHECK(!guest_blocks_cursor_mutation(false));
+    // Pointer jitter outside P1's 1280x720 quadrant (e.g. (1282, 722) or (1277, 722)) must not clear D-pad focus ring.
+    CHECK(!pointer_moved_in_viewport(1282.0f, 722.0f, 1280.0f, 720.0f, 5.0f, 0.0f));
+    CHECK(!pointer_moved_in_viewport(1277.0f, 722.0f, 1280.0f, 720.0f, -5.0f, 5.0f));
+    CHECK(!pointer_moved_in_viewport(-1.0f, 100.0f, 1280.0f, 720.0f, 2.0f, 0.0f));
+    // Zero delta inside viewport is not a move.
+    CHECK(!pointer_moved_in_viewport(640.0f, 360.0f, 1280.0f, 720.0f, 0.0f, 0.0f));
+    // Genuine mouse movement inside P1's viewport is recognized.
+    CHECK(pointer_moved_in_viewport(640.0f, 360.0f, 1280.0f, 720.0f, 5.0f, 0.0f));
+    std::cout << "  [PASS] BUG-007 menu press latch, guest cursor isolation, and viewport pointer guard\n";
+}
+
 int main() {
     test_horizontal_split();
     test_horizontal_split_preserve_16_9();
@@ -3291,6 +3349,7 @@ int main() {
     test_bug002_concurrent_start_to_join();
     test_bug003_singleplayer_profile_redirect_bypass();
     test_splitscreen_paths_helpers();
+    test_bug007_menu_press_latch();
     std::cout << "All splitscreen unit tests passed!\n";
     return 0;
 }

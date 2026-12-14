@@ -12,6 +12,7 @@
 #include "Extension/Assets/mod_store.h"
 #include "Extension/Multiplayer/Steam/steam_avatars.h"
 #include "Extension/Splitscreen/splitscreen_service.h"
+#include "Extension/Splitscreen/splitscreen_press_latch.h"
 #include "Extension/Plugins/plugin_runtime.h"
 #include "Extension/Music/local_music_playback.h"
 #include "Extension/Profile/local_profile_runtime.h"
@@ -2225,7 +2226,8 @@ void hub_frame(Hub &h, ImDrawList *draw, float u, ImVec2 a, ImVec2 z, float tabs
     ui.heading = s.menu.heading ? s.menu.heading : ui.bold;
     ui.clicked = ui.input && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
     ui.doubled = ui.input && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
-    ui.moved = io.MouseDelta.x != 0 || io.MouseDelta.y != 0;
+    ui.moved = dingosdk::splitscreen::pointer_moved_in_viewport(
+        io.MousePos.x, io.MousePos.y, io.DisplaySize.x, io.DisplaySize.y, io.MouseDelta.x, io.MouseDelta.y);
     ui.wheel = ui.input ? io.MouseWheel : 0;
     const auto &mp = h.model;
     if (h.rows_stale) rebuild(h);
