@@ -2,6 +2,6 @@
   "name": "Splitscreen",
   "version_number": "1.0.0",
   "website_url": "https://github.com/Dingo-Shenanigans/ReSkate",
-  "description": "Local 2-Player Splitscreen Multiplayer for ReSkate with isolated controller routing and customizable layout.",
+  "description": "Local 2-4 Player Splitscreen Co-Op for ReSkate with isolated controllers, multi-monitor layouts, offline loopback, and auto-optimized graphics.",
   "dependencies": []
 }

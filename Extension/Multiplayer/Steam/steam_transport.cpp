@@ -9,6 +9,7 @@ namespace dingosdk {
 namespace splitscreen {
     inline bool is_guest() noexcept { return false; }
     inline bool is_enabled() noexcept { return false; }
+    inline bool is_splitscreen_active() noexcept { return false; }
 }
 namespace offline_steam {
     inline std::uint64_t steam_id() noexcept { return 0; }

@@ -56,6 +56,7 @@ Match match() noexcept {
 }
 }
 namespace dingosdk::splitscreen {
+bool is_guest() noexcept { return false; }
 bool is_verbose_logging() noexcept { return false; }
 bool is_unfocused_render_enabled() noexcept { return false; }
 bool is_pad_active() noexcept { return false; }
