@@ -661,16 +661,6 @@ reskate.on("player_joined", function(player)
         local audio = reskate.audio.get_mode()
         local inverted = reskate.audio.is_inverted and reskate.audio.is_inverted() or false
         send_ipc({type = "audio", mode = audio, inverted = inverted})
-
-        -- Trigger safe ground drop-in orientation sync (Slice 2.3)
-        if reskate.skater and reskate.skater.position then
-            local p = reskate.skater.position()
-            local h = reskate.skater.heading and reskate.skater.heading() or 0
-            if p then
-                local pos_tbl = { x = p.x, y = p.y, z = p.z }
-                send_ipc({type = "safe_spawn", pos = pos_tbl, heading = h})
-            end
-        end
     end
 end)
 

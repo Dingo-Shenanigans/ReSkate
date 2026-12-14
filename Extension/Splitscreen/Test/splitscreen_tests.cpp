@@ -3371,6 +3371,45 @@ static void test_bug008_offline_loopback_transport() {
     std::cout << "  [PASS] BUG-008 offline splitscreen loopback TCP transport (host + multi-guest + reconnect)\n";
 }
 
+static void test_bug009_guest_spawn_placement() {
+    // Heading 0 deg (facing +Z): P2 (slot 1) -> left (+X), P3 (slot 2) -> right (-X), P4 (slot 3) -> behind (-Z)
+    const auto p2 = compute_slot_spawn_offset(0.0f, 1, 2.0f);
+    const auto p3 = compute_slot_spawn_offset(0.0f, 2, 2.0f);
+    const auto p4 = compute_slot_spawn_offset(0.0f, 3, 2.0f);
+    CHECK(std::abs(p2.x - 2.0f) < 0.01f && std::abs(p2.z) < 0.01f);
+    CHECK(std::abs(p3.x - (-2.0f)) < 0.01f && std::abs(p3.z) < 0.01f);
+    CHECK(std::abs(p4.x) < 0.01f && std::abs(p4.z - (-2.0f)) < 0.01f);
+
+    // Heading 90 deg (facing +X): P2 -> left (-Z), P3 -> right (+Z), P4 -> behind (-X)
+    const auto p2_90 = compute_slot_spawn_offset(90.0f, 1, 2.0f);
+    const auto p3_90 = compute_slot_spawn_offset(90.0f, 2, 2.0f);
+    const auto p4_90 = compute_slot_spawn_offset(90.0f, 3, 2.0f);
+    CHECK(std::abs(p2_90.x) < 0.01f && std::abs(p2_90.z - (-2.0f)) < 0.01f);
+    CHECK(std::abs(p3_90.x) < 0.01f && std::abs(p3_90.z - 2.0f) < 0.01f);
+    CHECK(std::abs(p4_90.x - (-2.0f)) < 0.01f && std::abs(p4_90.z) < 0.01f);
+
+    // Every slot must stay exactly 2.0m from P1 and mutually separated across all headings
+    for (float deg = 0.0f; deg < 360.0f; deg += 45.0f) {
+        const auto a = compute_slot_spawn_offset(deg, 1, 2.0f);
+        const auto b = compute_slot_spawn_offset(deg, 2, 2.0f);
+        const auto c = compute_slot_spawn_offset(deg, 3, 2.0f);
+        CHECK(std::abs(std::hypot(a.x, a.z) - 2.0f) < 0.01f);
+        CHECK(std::abs(std::hypot(b.x, b.z) - 2.0f) < 0.01f);
+        CHECK(std::abs(std::hypot(c.x, c.z) - 2.0f) < 0.01f);
+        CHECK(std::hypot(a.x - b.x, a.z - b.z) > 3.9f); // left vs right = 4.0m
+        CHECK(std::hypot(a.x - c.x, a.z - c.z) > 2.8f); // left vs behind = 2.83m
+        CHECK(std::hypot(b.x - c.x, b.z - c.z) > 2.8f); // right vs behind = 2.83m
+    }
+
+    // Per-slot initial teleport gating: P3/P4 must wait until they are BOTH in-world AND connected in roster
+    CHECK(!is_guest_slot_ready_for_initial_teleport(true, false, false, true));  // still loading on splash screen
+    CHECK(!is_guest_slot_ready_for_initial_teleport(true, false, true, false));  // in-world but not yet in roster
+    CHECK(!is_guest_slot_ready_for_initial_teleport(true, true, true, true));    // already teleported
+    CHECK(!is_guest_slot_ready_for_initial_teleport(false, false, true, true));  // no process
+    CHECK(is_guest_slot_ready_for_initial_teleport(true, false, true, true));    // ready!
+    std::cout << "  [PASS] BUG-009 per-slot spawn placement (left/right/behind) and initial teleport gating\n";
+}
+
 int main() {
     test_horizontal_split();
     test_horizontal_split_preserve_16_9();
@@ -3430,6 +3469,7 @@ int main() {
     test_splitscreen_paths_helpers();
     test_bug007_menu_press_latch();
     test_bug008_offline_loopback_transport();
+    test_bug009_guest_spawn_placement();
     std::cout << "All splitscreen unit tests passed!\n";
     return 0;
 }

@@ -1010,6 +1010,33 @@ inline void compute_lateral_offset(float heading_rad, float distance, float& out
     out_dz = -distance * std::sin(heading_rad);
 }
 
+// Computes per-guest drop-in placement offset relative to P1's heading in degrees (BUG-009):
+//   slot 1 (P2): P1's left  (+lateral)
+//   slot 2 (P3): P1's right (-lateral)
+//   slot 3 (P4): behind P1  (-forward)
+// Heading convention: 0 deg = +Z, 90 deg = +X (right-handed Y-up; +X is left when facing +Z).
+[[nodiscard]] inline LateralOffset compute_slot_spawn_offset(float heading_deg, std::uint32_t slot, float distance = 2.0f) noexcept {
+    const float rad = heading_deg * (3.14159265358979323846f / 180.0f);
+    if (slot == 1) {
+        return { distance * std::cos(rad), -distance * std::sin(rad) };
+    }
+    if (slot == 2) {
+        return { -distance * std::cos(rad), distance * std::sin(rad) };
+    }
+    // slot 3 (P4) or fallback: behind P1 (-forward)
+    return { -distance * std::sin(rad), -distance * std::cos(rad) };
+}
+
+// Evaluates whether a specific guest slot is ready for initial drop-in placement (BUG-009).
+// Prevents firing initial placement for P3/P4 merely because P2 is already connected.
+[[nodiscard]] inline bool is_guest_slot_ready_for_initial_teleport(
+    bool has_process,
+    bool already_teleported,
+    bool peer_in_world,
+    bool slot_connected_in_roster) noexcept {
+    return has_process && !already_teleported && peer_in_world && slot_connected_in_roster;
+}
+
 struct ParsedDirectAddress {
     std::uint32_t ip{0};
     std::uint16_t port{0};

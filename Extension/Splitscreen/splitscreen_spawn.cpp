@@ -1270,7 +1270,9 @@ void dropout() noexcept {
     }
 }
 
-void teleport_guest_to_p1(std::uint32_t slot) noexcept {
+namespace detail {
+
+bool try_teleport_guest_to_p1(std::uint32_t slot) noexcept {
     auto& c = ctx();
     if (c.is_guest) {
         // Guest instance: teleport local skater to Host
@@ -1279,11 +1281,12 @@ void teleport_guest_to_p1(std::uint32_t slot) noexcept {
             logging::write(logging::Level::info, logging::Channel::runtime,
                 "[Splitscreen] Guest: Teleporting local skater to Host");
             multiplayer::command("tp", std::to_string(model.host_id));
+            return true;
         }
-        return;
+        return false;
     }
 
-    // Host instance: calculate safe placement beside Host
+    // Host instance: calculate safe placement beside/behind Host
     const auto telem = trainer::telemetry();
     const auto phys_watch = watched_physics_state();
 
@@ -1306,9 +1309,8 @@ void teleport_guest_to_p1(std::uint32_t slot) noexcept {
     }
 
     if (!placed_at_marker && telem.skater) {
-        // Compute lateral offset perpendicular to P1's heading; vary offset based on slot so players don't collide
-        const float dist = (slot == 1) ? 2.0f : (slot == 2) ? -2.0f : 4.0f;
-        const auto offset = compute_lateral_offset(telem.heading, dist);
+        // P2 (slot 1) -> left, P3 (slot 2) -> right, P4 (slot 3) -> behind P1 (BUG-009)
+        const auto offset = compute_slot_spawn_offset(telem.heading, slot, 2.0f);
         const float target_x = telem.position[0] + offset.x;
         const float target_z = telem.position[2] + offset.z;
         float target_y = telem.position[1];
@@ -1319,37 +1321,53 @@ void teleport_guest_to_p1(std::uint32_t slot) noexcept {
         }
         target_pos = {target_x, target_y, target_z};
         logging::log(logging::Level::info, logging::Channel::runtime,
-            "[Splitscreen] Computed {:.1f}m lateral placement for slot {} at ({:.2f}, {:.2f}, {:.2f}) beside Host",
-            dist, slot, target_pos[0], target_pos[1], target_pos[2]);
+            "[Splitscreen] Computed slot {} placement at ({:.2f}, {:.2f}, {:.2f}) relative to Host (heading={:.1f})",
+            slot, target_pos[0], target_pos[1], target_pos[2], telem.heading);
     }
 
-    // Teleport Guest to target_pos via host_teleport
+    // Resolve the specific guest's session ID: exact match on guest_steam_id(slot) first,
+    // then fall back to the N-th connected non-local peer in the roster.
     const auto model = multiplayer::model();
+    const std::uint64_t expected_id = offline_steam::guest_steam_id(slot);
     std::uint64_t guest_id = 0;
-    // Attempt to match player in roster
-    std::size_t guest_count = 0;
     for (const auto& player : model.roster) {
-        if (player.id != model.local_id && player.connected) {
-            ++guest_count;
-            if (guest_count == slot) {
-                guest_id = player.id;
-                break;
+        if (player.id == expected_id && player.connected) {
+            guest_id = player.id;
+            break;
+        }
+    }
+    if (guest_id == 0) {
+        std::size_t guest_count = 0;
+        for (const auto& player : model.roster) {
+            if (player.id != model.local_id && player.connected) {
+                ++guest_count;
+                if (guest_count == slot) {
+                    guest_id = player.id;
+                    break;
+                }
             }
         }
     }
     if (guest_id == 0) {
-        guest_id = offline_steam::guest_steam_id(slot);
+        return false;
     }
 
     const auto err = multiplayer::host_teleport(guest_id, target_pos);
     if (!err.empty()) {
         logging::log(logging::Level::warning, logging::Channel::runtime,
             "[Splitscreen] teleport_guest_to_p1 (slot {}): host_teleport returned '{}'", slot, err);
-    } else {
-        logging::log(logging::Level::info, logging::Channel::runtime,
-            "[Splitscreen] teleport_guest_to_p1: Teleported Guest slot {} (ID {:#x}) to ({:.2f}, {:.2f}, {:.2f})",
-            slot, guest_id, target_pos[0], target_pos[1], target_pos[2]);
+        return false;
     }
+    logging::log(logging::Level::info, logging::Channel::runtime,
+        "[Splitscreen] teleport_guest_to_p1: Teleported Guest slot {} (ID {:#x}) to ({:.2f}, {:.2f}, {:.2f})",
+        slot, guest_id, target_pos[0], target_pos[1], target_pos[2]);
+    return true;
+}
+
+} // namespace detail
+
+void teleport_guest_to_p1(std::uint32_t slot) noexcept {
+    (void)detail::try_teleport_guest_to_p1(slot);
 }
 
 void teleport_p2_to_p1() noexcept {

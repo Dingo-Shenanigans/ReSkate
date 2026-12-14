@@ -349,6 +349,7 @@ HANDLE create_child_job_object() noexcept;
 void parse_command_line(ServiceContext& c) noexcept;
 bool is_singleplayer_freeskate() noexcept;
 void begin_guest_dropout_exit(unsigned next_state) noexcept;
+bool try_teleport_guest_to_p1(std::uint32_t slot) noexcept;
 
 // Pacer equalization helpers (splitscreen_pacer.cpp)
 void pacer_update_equalization_ipc(

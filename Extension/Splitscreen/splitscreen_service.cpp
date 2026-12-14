@@ -2,6 +2,7 @@
 #include "splitscreen_model.h"
 #include "splitscreen_pacer_model.h"
 #include "splitscreen_internal.h"
+#include "Extension/Boot/offline_steam.h"
 #include "splitscreen_scaling_model.h"
 #include "Extension/Boot/user_data_redirect.h"
 #include "Extension/Rendering/graphics_labels.h"
@@ -792,21 +793,36 @@ void tick([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] std::uintptr_t 
                 sync_atomics(c);
             }
 
-            // Check if any Guest has joined session to trigger safe placement (Slice 2.3)
-            for (std::size_t i = 0; i < 3; ++i) {
-                if (c.guests[i].process && !c.guests[i].initial_teleported && (c.tick_count % 15 == 0) && ready && multiplayer_session_active()) {
-                    const auto m = multiplayer::model();
-                    std::size_t connected_guest_count = 0;
+            // Check if any Guest has joined session and is in-world to trigger safe placement (Slice 2.3 / BUG-009)
+            if ((c.tick_count % 15 == 0) && ready && multiplayer_session_active()) {
+                const auto m = multiplayer::model();
+                for (std::size_t i = 0; i < 3; ++i) {
+                    const std::uint32_t slot = static_cast<std::uint32_t>(i + 1);
+                    const bool peer_in_world = c.ipc_state && c.ipc_state->peer_in_world[slot] != 0;
+                    const std::uint64_t expected_id = offline_steam::guest_steam_id(slot);
+                    bool slot_connected = false;
+                    std::size_t connected_guests = 0;
                     for (const auto& player : m.roster) {
                         if (player.id != m.local_id && player.connected) {
-                            ++connected_guest_count;
+                            ++connected_guests;
+                            if (player.id == expected_id) {
+                                slot_connected = true;
+                            }
                         }
                     }
-                    if (connected_guest_count > 0) {
-                        c.guests[i].initial_teleported = true;
+                    if (!slot_connected && connected_guests >= slot) {
+                        slot_connected = true;
+                    }
+                    if (is_guest_slot_ready_for_initial_teleport(
+                            c.guests[i].process != nullptr,
+                            c.guests[i].initial_teleported,
+                            peer_in_world,
+                            slot_connected)) {
                         logging::log(logging::Level::info, logging::Channel::runtime,
-                            "[Splitscreen] Guest slot {} connected to session; triggering safe ground placement", i + 1);
-                        teleport_guest_to_p1(static_cast<std::uint32_t>(i + 1));
+                            "[Splitscreen] Guest slot {} connected and in-world; triggering safe ground placement", slot);
+                        if (detail::try_teleport_guest_to_p1(slot)) {
+                            c.guests[i].initial_teleported = true;
+                        }
                     }
                 }
             }
