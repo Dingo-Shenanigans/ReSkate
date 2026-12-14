@@ -60,8 +60,12 @@ fs::path from_utf8(std::string_view value) {
 }
 
 // Folder names travel into engine paths (mod_list's valid_mod_name), so map
-// anything else to '_' rather than refusing the mod.
-std::string folder_name(std::string_view proposed) {
+// anything else to '_' rather than refusing the mod. Windows drops a trailing
+// '.' or ' ' from a path, so none is left at the end, after the cut to the limit
+// too: a name cut to end in one made a folder a character shorter than the name
+// returned, and a change waiting for the mod under its folder's name was not
+// that name (same_mod). `cut`: set when the name was cut to the limit.
+std::string folder_name(std::string_view proposed, bool* cut = nullptr) {
     std::string name;
     for (const auto value : proposed) {
         const auto ch = static_cast<unsigned char>(value);
@@ -69,9 +73,14 @@ std::string folder_name(std::string_view proposed) {
             value == '_' || value == '-' || value == '.' || value == ' ';
         name += plain ? value : '_';
     }
+    const auto trim_end = [&] { while (!name.empty() && (name.back() == '.' || name.back() == ' ')) name.pop_back(); };
     while (!name.empty() && (name.front() == '.' || name.front() == ' ')) name.erase(name.begin());
-    while (!name.empty() && (name.back() == '.' || name.back() == ' ')) name.pop_back();
-    if (name.size() > mods::maximum_mod_name) name.resize(mods::maximum_mod_name);
+    trim_end();
+    if (name.size() > mods::maximum_mod_name) {
+        name.resize(mods::maximum_mod_name);
+        trim_end();
+        if (cut) *cut = true;
+    }
     if (name.empty()) name = "Mod";
     return name;
 }
@@ -155,9 +164,9 @@ std::string without_version(std::string name) {
     return name;
 }
 
-std::string mod_name(const Root& root, const std::string& source_name, const InstallOptions& options) {
-    if (!options.folder.empty()) return folder_name(options.folder);
-    return folder_name(root.folder.empty() ? without_version(source_name) : last_folder(root.folder));
+std::string mod_name(const Root& root, const std::string& source_name, const InstallOptions& options, bool* cut = nullptr) {
+    if (!options.folder.empty()) return folder_name(options.folder, cut);
+    return folder_name(root.folder.empty() ? without_version(source_name) : last_folder(root.folder), cut);
 }
 
 // The mod's manifest.json as an object, if it has a readable one. An unreadable
@@ -245,20 +254,81 @@ void recycle(const fs::path& path) {
     if (!recycle_all({path})) fail(recycle_failure(path));
 }
 
+// Each install unpacks into a folder of its own in the staging folder, <id>/<name>, and holds <id>.lock beside it open
+// while it runs, shared with nothing and deleted when it is closed (by Windows, too, when the process ends). Installs run
+// at once: the launcher's downloads beside its Mods page, and the game's beside both. They shared <name> and the folder
+// it was in: an install of the same mod deleted the first's unpacked copy and unpacked its own there, so the first put
+// in the second's copy (even one cancelled) and said it had put in its own; and the first to end deleted the whole
+// staging folder, with what another was still unpacking into it. The lock is made before its folder, so a folder whose
+// lock is not held is in no install's use: one left by an install that never ended (the launcher closed mid-unpack, or a
+// build before this one), deleted by the next install.
+bool staging_held(const fs::path& lock) {
+    const auto handle = CreateFileW(lock.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+        CloseHandle(handle);
+        return false;   // (left by a machine that stopped: no install holds it)
+    }
+    const auto code = GetLastError();
+    return code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND;   // (a sharing violation: it is held)
+}
+void delete_unheld_staging(const fs::path& root) {
+    std::error_code error;
+    std::vector<fs::path> entries;
+    for (fs::directory_iterator it(root, error), end; !error && it != end; it.increment(error)) entries.push_back(it->path());
+    const auto is_lock = [](const fs::path& entry) { return lower(utf8(entry.extension().wstring())) == ".lock"; };
+    for (const auto& entry : entries) {
+        std::error_code entry_error;
+        if (!is_lock(entry) && !staging_held(fs::path(entry).concat(L".lock"))) fs::remove_all(entry, entry_error);
+    }
+    for (const auto& entry : entries)
+        if (is_lock(entry) && !staging_held(entry)) DeleteFileW(entry.c_str());
+}
 class Staging {
 public:
-    Staging(const fs::path& mods, const std::string& name) : path_(mods / staging_folder / from_utf8(name)) {
-        std::error_code error;
-        fs::remove_all(path_, error);
-        fs::create_directories(path_);
+    // `cut`: the mod's folder name was cut to the limit (refuse_other_package).
+    Staging(const fs::path& mods, const std::string& name, bool cut) : cut_(cut) {
+        const auto root = mods / staging_folder;
+        delete_unheld_staging(root);
+        static std::atomic<unsigned> next{0};
+        for (int attempt = 1;; ++attempt) {
+            std::error_code error;
+            fs::create_directories(root, error);
+            const auto id = std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(next++);
+            lock_ = CreateFileW((root / (id + L".lock")).c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+            if (lock_ == INVALID_HANDLE_VALUE) {
+                // (Taken: a lock left by a machine that stopped. Or the staging folder went between, as another install's ended.)
+                const auto code = GetLastError();
+                if (attempt < 100 && (code == ERROR_FILE_EXISTS || code == ERROR_PATH_NOT_FOUND)) continue;
+                fail("Could not make a folder to unpack the mod in, in " + utf8(root.wstring()) + " (Windows error " + std::to_string(code) + ").");
+            }
+            own_ = root / id;
+            fs::remove_all(own_, error);   // (left by an install of an earlier process with this id)
+            path_ = own_ / from_utf8(name);
+            fs::create_directories(path_, error);
+            if (!error) return;
+            cleanup();
+            fail("Could not make a folder to unpack the mod in, " + utf8(path_.wstring()) + " (" + error.message() + ").");
+        }
     }
-    ~Staging() {
-        std::error_code error;
-        fs::remove_all(path_.parent_path(), error);
-    }
+    ~Staging() { cleanup(); }
+    Staging(const Staging&) = delete;
+    Staging& operator=(const Staging&) = delete;
     const fs::path& path() const { return path_; }
+    bool cut() const { return cut_; }
 private:
-    fs::path path_;
+    // Its own folder, then its lock (what cannot be deleted now is deleted by a later install), then the staging folder
+    // when nothing else is in it.
+    void cleanup() {
+        std::error_code error;
+        fs::remove_all(own_, error);
+        CloseHandle(lock_);
+        fs::remove(own_.parent_path(), error);   // (only when empty)
+    }
+    fs::path own_, path_;
+    HANDLE lock_{INVALID_HANDLE_VALUE};
+    bool cut_{};
 };
 
 // Moves a folder that was just unpacked. Windows will not rename a folder while any file in it is
@@ -283,9 +353,10 @@ DWORD move_unpacked(const fs::path& from, const fs::path& to) {
 // a different package from the one there is refused. A folder under the limit holds the whole name, and
 // a mod without a manifest naming it is replaced as before. A copy is checked when it is installed
 // (commit), when it is put aside for the next start (install_later), and again at that start, right
-// before it goes in (apply_pending): by then the folder can hold another package.
-void refuse_other_package(const fs::path& installed, const fs::path& incoming, const std::string& name) {
-    if (name.size() < mods::maximum_mod_name) return;
+// before it goes in (apply_pending): by then the folder can hold another package. `cut`: the name was
+// cut to the limit and then lost a '.' or ' ' it ended in (folder_name), so it is shorter than the limit.
+void refuse_other_package(const fs::path& installed, const fs::path& incoming, const std::string& name, bool cut = false) {
+    if (name.size() < mods::maximum_mod_name && !cut) return;
     const auto have = read_manifest(installed / mods::manifest_file);
     const auto coming = read_manifest(incoming / mods::manifest_file);
     const auto named = [](const std::optional<Json>& json) {
@@ -311,9 +382,9 @@ struct TakenBack {
 TakenBack take_back_waiting(const fs::path& mods, const std::string& name, const std::string& doing);
 std::string put_back_waiting(const fs::path& mods, const std::string& name, const TakenBack& taken);
 void finish_taken(const fs::path& mods, const std::string& name, const TakenBack& taken);
-// For an uninstall while an update of the mod waits: a copy of the mod an older ReSkate's start left in the queue goes
-// first (drop_old_aside, below).
-void drop_old_aside_for(const fs::path& mods, const std::string& name, const std::string& doing);
+// For an uninstall: what is set aside for the mod, which a start would put back once its folder is empty, goes first
+// (drop_set_aside_for, below).
+void drop_set_aside_for(const fs::path& mods, const std::string& name, const std::string& doing);
 
 // Rethrows the exception being handled with `extra` added to its message, as the same kind where callers tell
 // the kinds apart. Only inside a catch block.
@@ -323,6 +394,8 @@ void drop_old_aside_for(const fs::path& mods, const std::string& name, const std
         throw;
     } catch (const OtherPackageInstalled& failure) {
         throw OtherPackageInstalled(failure.what() + extra);
+    } catch (const QueueBusy& failure) {
+        throw QueueBusy(failure.what() + extra);
     } catch (const WaitingChangeInUse& failure) {
         throw WaitingChangeInUse(failure.what() + extra);
     } catch (const std::exception& failure) {
@@ -434,11 +507,16 @@ void delete_kept(const fs::path& folder, const std::string& name) {
 // under that name before. Throws WaitingChangeInUse (`doing`) when it cannot, before anything changed.
 void move_old_note_aside(const fs::path& folder, const std::string& name, const std::string& doing) {
     const auto old = kept_copy(folder, name);
-    const auto attributes = GetFileAttributesW(old.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) return;
+    WIN32_FIND_DATAW found{};
+    const auto search = FindFirstFileW(old.c_str(), &found);
+    if (search == INVALID_HANDLE_VALUE) return;
+    FindClose(search);
+    if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return;
+    // (Its name as it is on disk: Windows finds X.put-back for a mod named X.PUT-BACK too, and sets that mod aside there.)
+    const auto leaf = utf8(found.cFileName);
     const auto suffix = utf8(old_note_suffix);
-    if (!name.ends_with(suffix)) return;   // (not a note: deleted with the rest)
-    const auto owner = name.substr(0, name.size() - suffix.size());
+    if (!lower(leaf).ends_with(suffix)) return;   // (not a note: deleted with the rest)
+    const auto owner = leaf.substr(0, leaf.size() - suffix.size());
     if (!mods::valid_mod_name(owner)) return;
     std::error_code error;
     fs::create_directories(kept_notes(folder), error);
@@ -463,7 +541,7 @@ public:
         const auto waited = WaitForSingleObject(handle_, wait_ms);
         if (waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED) {
             CloseHandle(handle_);
-            fail("The mod changes waiting for the next start are being changed by the game or the launcher. Try again in a moment.");
+            throw QueueBusy("The mod changes waiting for the next start are being changed by the game or the launcher. Try again in a moment.");
         }
     }
     ~QueueLock() {
@@ -503,7 +581,7 @@ void commit(const fs::path& mods, const Staging& staging, const std::string& nam
         if (!fs::is_directory(target, error))
             fail("Could not install " + name + ": a file named " + name + " is where its folder would go.");
         if (!replace) throw AlreadyInstalled(name);
-        refuse_other_package(target, staging.path(), name);
+        refuse_other_package(target, staging.path(), name, staging.cut());
         aside = kept_copy(mods, name);
         move_old_note_aside(mods, name, doing);
         retire_kept(mods, name, doing);   // (its copy is deleted next: the copy installed now is set aside there)
@@ -613,7 +691,8 @@ std::string install_zip(const fs::path& mods, const fs::path& source, bool repla
     }
     const auto root = mod_root(files);
     if (!root) fail(utf8(source.filename().wstring()) + no_mod);
-    const auto name = mod_name(*root, utf8(source.stem().wstring()), options);
+    bool cut = false;
+    const auto name = mod_name(*root, utf8(source.stem().wstring()), options, &cut);
     std::error_code error;
     if (!replace && fs::exists(mods / from_utf8(name), error)) throw AlreadyInstalled(name);
 
@@ -621,7 +700,7 @@ std::string install_zip(const fs::path& mods, const fs::path& source, bool repla
     for (const auto& entry : entries)
         if (!entry.directory && relative_in_mod(*root, files, entry.name)) total += entry.size;
     check_free_space(mods, total);
-    Staging staging(mods, name);
+    Staging staging(mods, name, cut);
     for (const auto& entry : entries) {
         if (cancel) fail("Install cancelled.");
         const auto mapped = relative_in_mod(*root, files, entry.name);
@@ -682,14 +761,15 @@ std::string install_folder(const fs::path& mods, const fs::path& source, bool re
     }
     const auto root = mod_root(files);
     if (!root) fail(utf8(source.filename().wstring()) + no_mod);
-    const auto name = mod_name(*root, utf8(source.filename().wstring()), options);
+    bool cut = false;
+    const auto name = mod_name(*root, utf8(source.filename().wstring()), options, &cut);
     std::error_code error;
     if (!replace && fs::exists(mods / from_utf8(name), error)) throw AlreadyInstalled(name);
 
     std::uint64_t total = 0, written = 0;
     for (std::size_t i = 0; i < files.size(); ++i)
         if (relative_in_mod(*root, files, files[i])) total += fs::file_size(paths[i]);
-    Staging staging(mods, name);
+    Staging staging(mods, name, cut);
     for (std::size_t i = 0; i < files.size(); ++i) {
         if (cancel) fail("Install cancelled.");
         const auto relative = relative_in_mod(*root, files, files[i]);
@@ -909,7 +989,7 @@ void remove(const fs::path& mods, const std::string& name) {
     const auto target = mods / from_utf8(name);
     std::error_code error;
     if (!fs::is_directory(target, error)) fail("\"" + name + "\" is not installed.");
-    drop_old_aside_for(mods, name, "Could not uninstall " + name);
+    drop_set_aside_for(mods, name, "Could not uninstall " + name);
     recycle(target);
 }
 
@@ -922,7 +1002,7 @@ std::vector<std::string> remove_many(const fs::path& mods, const std::vector<std
         if (!mods::valid_mod_name(name)) failure = "\"" + name + "\" is not a mod folder.";
         else if (!fs::is_directory(mods / from_utf8(name), error)) failure = "\"" + name + "\" is not installed.";
         else try {
-            drop_old_aside_for(mods, name, "Could not uninstall " + name);
+            drop_set_aside_for(mods, name, "Could not uninstall " + name);
         } catch (const std::exception& refused) {
             failure = refused.what();
         }
@@ -1395,13 +1475,45 @@ void drop_old_aside(const fs::path& mods, const std::string& name, const std::st
         throw WaitingChangeInUse(doing + ": a copy of " + name + " that an older ReSkate set aside at a start, in " + utf8(copy.wstring()) +
                                  ", is in use (Windows error " + std::to_string(code) + "). Close anything using its files and try again.");
 }
-void drop_old_aside_for(const fs::path& mods, const std::string& name, const std::string& doing) {
-    // (The lock is taken only when there is such a copy, nearly never, so an uninstall goes on as it did otherwise. With no
-    // update of the mod waiting, the copy is no danger, and the next start deletes it.)
+// The same for the copy of it this build's start set aside while an update of it went in (updating_folder) and could not
+// delete after.
+void drop_updating(const fs::path& mods, const std::string& name, const std::string& doing) {
+    const auto updating = pending_root(mods) / updating_folder;
+    const auto copy = updating / from_utf8(name);
     std::error_code error;
-    if (!fs::exists(pending_root(mods) / from_utf8(name + std::string(old_aside_suffix)), error) && !error) return;
+    const bool there = fs::exists(copy, error);
+    if (error) throw WaitingChangeInUse(doing + ": " + utf8(copy.wstring()) + " could not be looked at (" + error.message() + ").");
+    if (!there) return;
+    if (const auto code = drop_whole(mods, copy, name))
+        throw WaitingChangeInUse(doing + ": a copy of " + name + " that an earlier start set aside, in " + utf8(copy.wstring()) +
+                                 ", is in use (Windows error " + std::to_string(code) + "). Close anything using its files and try again.");
+    fs::remove(updating, error);   // (only when empty)
+}
+
+// For an uninstall in the launcher (remove, remove_many), before the mod goes to the Recycle Bin: whatever is set aside for
+// it that a start puts back into an empty folder goes first, holding the queue's lock. Out of date while the mod is
+// installed, it would be the mod at the start after the uninstall, and went back in: the installed copy an install could
+// not put back (kept_copy, with its note), and, with an update of the mod waiting, the copy a start set aside while one
+// went in (updating_folder) or an older ReSkate's start left (old_aside_of). Throws WaitingChangeInUse (`doing`) while one
+// cannot go, and the mod stays installed. What went is out of date whether the uninstall goes then or not: the mod's own
+// folder is there.
+void drop_set_aside_for(const fs::path& mods, const std::string& name, const std::string& doing) {
+    // (The lock is taken only when something is set aside, nearly never, so an uninstall goes on as it did otherwise.)
+    const auto there = [](const fs::path& path) {
+        std::error_code error;
+        return fs::exists(path, error) || error;
+    };
+    const auto queue = pending_root(mods);
+    if (!there(queue / from_utf8(name + std::string(old_aside_suffix))) && !there(queue / updating_folder / from_utf8(name)) &&
+        !there(kept_note(mods, name)) && !there(old_kept_note(mods, name)))
+        return;
     QueueLock lock(mods);
-    if (update_waits(mods, name)) drop_old_aside(mods, name, doing);
+    // (With no update of the mod waiting, a start puts neither of these back, and deletes them.)
+    if (update_waits(mods, name)) {
+        drop_updating(mods, name, doing);
+        drop_old_aside(mods, name, doing);
+    }
+    if (retire_kept(mods, name, doing)) delete_kept(mods, name);
 }
 
 // For commit and the skipped folders' moves, holding the queue's lock: the waiting copy of `name` leaves the queue the
@@ -1481,8 +1593,9 @@ fs::path queue_owner(const fs::path& mods) {
 // At a start, holding the queue's lock: the copies an install set aside in `folder` (replaced_folder, in the Mods folder
 // or, for install_later's, in the queue) and could not put back when it failed go back to where they were, unless a
 // copy is there again by then. Left there, the mod was missing from Mods, and its waiting update was dropped as if
-// it had been uninstalled. One with a copy in its place is out of date and deleted. One with no note (left from an install
-// that went in, or one whose note could not be written, which its message asked the player to move back) is left alone.
+// it had been uninstalled. One with a copy in its place is out of date: its note comes off first, then it is deleted. One
+// with no note is never put back: left from an install that went in, or one whose note could not be written. In the Mods
+// folder its message asked the player to move that back, so it is left alone (deleted only when empty); in the queue it goes.
 // One with something else in its place (a file of that name) waits: that is the player's, never deleted or moved over.
 // What waits for a mod that does not go back now waits with it (`held`, folded to lower case): its update went in over
 // nothing and was dropped as if the mod had been uninstalled, and its uninstall was dropped for a mod not there, and the
@@ -1505,23 +1618,27 @@ bool put_back_kept(const fs::path& folder, bool queue, std::vector<std::string>&
         lines.push_back(what(name) + ", which an install that failed could not put back, is still in " + utf8(where.wstring()) + " (" + why +
                         "): it goes back at the next start, and what waits for " + name + " waits until then.");
     };
-    // Notes an earlier build of this change wrote beside the copies (<name>.put-back) go in with the rest first.
-    const auto suffix = std::wstring_view(old_note_suffix);
+    // Notes an earlier build of this change wrote beside the copies (<name>.put-back, the ending in any case, as
+    // move_old_note_aside reads it) go in with the rest first.
+    const auto suffix = utf8(old_note_suffix);
+    std::set<std::string> unmoved;   // (whose note is still beside it: the copy is left as it is, folded to lower case)
     for (const auto& entry : entries) {
-        const auto leaf = entry.filename().wstring();
+        const auto leaf = utf8(entry.filename().wstring());
         std::error_code entry_error;
-        if (!leaf.ends_with(suffix) || !fs::is_regular_file(entry, entry_error)) continue;
-        const auto name = utf8(leaf.substr(0, leaf.size() - suffix.size()));
+        if (!lower(leaf).ends_with(suffix) || !fs::is_regular_file(entry, entry_error)) continue;
+        const auto name = leaf.substr(0, leaf.size() - suffix.size());
         if (!mods::valid_mod_name(name)) continue;
         fs::create_directories(kept_notes(folder), entry_error);
         const auto note = kept_note(folder, name);
         if (fs::exists(note, entry_error) ? DeleteFileW(entry.c_str()) : MoveFileExW(entry.c_str(), note.c_str(), MOVEFILE_WRITE_THROUGH)) continue;
         hold(name, kept_copy(folder, name), "its note, " + utf8(entry.wstring()) + ", could not be moved: Windows error " + std::to_string(GetLastError()));
+        unmoved.insert(lower(name));
     }
     for (const auto& entry : entries) {
         const auto leaf = entry.filename().wstring();
         if (leaf.starts_with(L'.')) continue;   // (the notes)
         const auto name = utf8(leaf);
+        if (unmoved.contains(lower(name))) continue;
         const bool directory = is_folder(entry, error);
         if (error) { hold(name, entry, error.message()); continue; }
         if (!directory) continue;
@@ -1532,9 +1649,28 @@ bool put_back_kept(const fs::path& folder, bool queue, std::vector<std::string>&
         const auto there = kind_of(target, error);
         if (error) { hold(name, entry, error.message()); continue; }
         if (there == Kind::folder) {
+            // Out of date. Its note comes off before any of it is deleted, so what a delete leaves of it (a file of it open)
+            // is never put back. With the note left on, a later start put that back, cut short, once its folder was empty:
+            // over the update that had gone in since, or after the mod was uninstalled. While the note cannot come off, the
+            // copy stays whole and what waits for the mod waits with it.
+            if (const auto code = noted && !DeleteFileW(note.c_str()) ? GetLastError() : ERROR_SUCCESS; code && code != ERROR_FILE_NOT_FOUND) {
+                held.insert(lower(name));
+                lines.push_back(what(name) + ", which an install that failed could not put back, is out of date, and its note, " + utf8(note.wstring()) +
+                                ", could not be deleted (Windows error " + std::to_string(code) + "): what waits for " + name + " waits until it can be.");
+                continue;
+            }
             fs::remove_all(entry, error);
-            if (fs::exists(entry, error)) continue;   // (and its note stays with it)
-        } else if (!noted || !mods::valid_mod_name(name)) {
+            continue;
+        }
+        if (!noted) {
+            // Left from an install that went in, or with a note that could not be written. In the queue that is no one's: its
+            // message asked for the update to be installed again. In the Mods folder its message asked the player to move it
+            // back, so it stays, unless nothing is left in it.
+            if (queue) fs::remove_all(entry, error);
+            else fs::remove(entry, error);   // (only when empty)
+            continue;
+        }
+        if (!mods::valid_mod_name(name)) {
             continue;
         } else if (there == Kind::other) {
             hold(name, entry, "something that is not a mod's folder, " + utf8(target.wstring()) + ", is where it goes back: move that out of the way");
@@ -1646,7 +1782,7 @@ std::string install_later(const fs::path& mods, const fs::path& source, const Pr
         if (!fs::is_directory(installed, error)) fail(name + " is not installed, so no update of it can wait for the next start.");
         // The waiting copy goes over the installed one at the next start, so it is held to the same check
         // now, and apply_pending checks it again then.
-        refuse_other_package(installed, staging.path(), name);
+        refuse_other_package(installed, staging.path(), name, staging.cut());
         const auto doing = "Could not put the update of " + name + " aside for the next start";
         // The queue keeps its own files at its top, beside the waiting copies, under names a mod can have: remove.txt, the
         // list of uninstalls, and the remove.txt.tmp it is written through. A copy of a mod of either name went in where the
@@ -1661,15 +1797,7 @@ std::string install_later(const fs::path& mods, const fs::path& source, const Pr
         // while the mod is installed. Left there with this update waiting, a start after the mod was uninstalled took it for
         // the mod set aside at a start that did not finish, and put it back (apply_pending). So it goes first, or nothing
         // waits. The same for a copy of it an older ReSkate's start left (drop_old_aside).
-        const auto backup = queue / updating_folder / from_utf8(name);
-        const bool stale = fs::exists(backup, error);
-        if (error) throw WaitingChangeInUse(doing + ": " + utf8(backup.wstring()) + " could not be looked at (" + error.message() + ").");
-        if (stale) {
-            if (const auto code = drop_whole(mods, backup, name))
-                throw WaitingChangeInUse(doing + ": a copy of " + name + " that an earlier start set aside, in " + utf8(backup.wstring()) +
-                                         ", is in use (Windows error " + std::to_string(code) + "). Close anything using its files and try again.");
-            fs::remove(queue / updating_folder, error);   // (only when empty)
-        }
+        drop_updating(mods, name, doing);
         drop_old_aside(mods, name, doing);
         auto removals = read_removals(mods, doing);
         const bool removal = std::erase_if(removals, [&](const std::string& other) { return same_mod(other, name); }) != 0;
@@ -1882,11 +2010,25 @@ std::vector<std::string> apply_pending(const fs::path& mods) noexcept {
                 // (Its folder is empty while the mod is set aside: dropped for that, the uninstall was lost, and the mod came back.)
                 if (held.contains(lower(name))) {
                     kept.push_back(name);
-                    lines.push_back("Uninstalling " + name + " waits: " + name + " is set aside, and goes back first.");
+                    lines.push_back("Uninstalling " + name + " waits: what is set aside for " + name + " is seen to first (the line about it says why).");
                     continue;
                 }
+                // (As for an update: only a mod's folder goes. Anything else there is the player's, and the uninstall waits;
+                // dropped for that, it was lost, and the mod went back in once its folder did.)
                 std::error_code error;
-                if (!fs::is_directory(mods / from_utf8(name), error)) continue;
+                const auto there = kind_of(mods / from_utf8(name), error);
+                if (error) {
+                    kept.push_back(name);
+                    lines.push_back("Uninstalling " + name + " waits: its folder could not be looked at (" + error.message() + ").");
+                    continue;
+                }
+                if (there == Kind::none) continue;   // (gone already)
+                if (there == Kind::other) {
+                    kept.push_back(name);
+                    lines.push_back("Uninstalling " + name + " waits: something that is not a mod's folder, " + utf8((mods / from_utf8(name)).wstring()) +
+                                    ", is where it is. Move that out of the Mods folder.");
+                    continue;
+                }
                 try {
                     recycle(mods / from_utf8(name));
                     lines.push_back("Uninstalled " + name + " (asked for in game).");

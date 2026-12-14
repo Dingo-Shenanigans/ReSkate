@@ -429,6 +429,7 @@ std::string install_one(const ts::Package& wanted, std::size_t at, std::size_t o
     options.require_content = true;
     const auto meter_install = [&](float fraction) { set_activity("Installing " + wanted.title() + " v" + version.number + counter, fraction); };
     const bool update = fs::exists(root / utf8_to_wide(options.folder), error);
+    std::string in_use;   // why the installed copy could not be replaced now
     try {
         launcher_mods::install(root, archive, true, meter_install, stop, options);
         if (update) {
@@ -440,15 +441,16 @@ std::string install_one(const ts::Package& wanted, std::size_t at, std::size_t o
         throw;   // (another package's folder: no update the game holds up, and no try at the next start)
     } catch (const launcher_mods::WaitingChangeInUse&) {
         // (A change of it waits from earlier and cannot be taken back: a file of that copy, or the list of mods to
-        // uninstall, is open. Putting this one aside would have to change that same queue, so the player is told what
-        // is in use instead.)
+        // uninstall, is open. Or the launcher held the lock on what waits past its limit (QueueBusy). Putting this one
+        // aside would have to change that same queue, so the player is told what is in use instead.)
         throw;
     } catch (const std::exception& failure) {
         if (!update || stop.load()) throw;
         // The game holds the files of the copy it replaces: it goes in at the next start.
-        log(logging::Level::info, wanted.full_name + " is in use (" + failure.what() + "); its update waits for the next start.");
+        in_use = failure.what();
     }
     launcher_mods::install_later(root, archive, meter_install, stop, options);
+    log(logging::Level::info, wanted.full_name + " is in use (" + in_use + "); its update waits for the next start.");
     return "later";
 }
 
@@ -602,6 +604,9 @@ std::pair<std::string, bool> uninstall_job(const std::string& folder) {
     try {
         launcher_mods::remove(root, folder);
         return {folder + " is uninstalled (it is in the Recycle Bin).", false};
+    } catch (const launcher_mods::QueueBusy& failure) {
+        // (Noting it for the next start would wait for the same lock again, as long.)
+        return {std::string("Could not uninstall it: ") + failure.what(), true};
     } catch (const std::exception& failure) {
         log(logging::Level::info, folder + " could not be removed now (" + failure.what() + "); it goes at the next start.");
     }
