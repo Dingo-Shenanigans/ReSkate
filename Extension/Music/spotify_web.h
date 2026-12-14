@@ -46,8 +46,32 @@ std::vector<Playlist> playlists();
 // Starts a playlist in the player's Spotify app, at one of its tracks when `track` (its
 // Spotify address) is given.
 void play(const std::string& playlist, const std::string& track = {});
+// The playlist last started on the game's own device (spotify_device.h), when that was within
+// `within_ms` and the player is signed in: started again, at the same track, in the Spotify app on
+// this computer. For when the device is given up on over the songs it was asked for (Spotify
+// refusing their keys): `play` goes to the app from then on.
+// Only the playlist the player still means: picked in the selection of theirs that is `selection`
+// still (external_player::selection), and let go, even once it is in line for Spotify, held
+// through a wait or having its player looked for, when they ask something else of their music
+// before Spotify is told to play it, and not started while the game has their music paused.
+// `none`: there is none to start (the app can be asked to play what it has). `cancelled`: the
+// player has asked something else of their music since `selection`: nothing is to be started.
+enum class Again { started, none, cancelled };
+Again play_again_here(std::uint64_t within_ms, std::uint64_t selection);
+// Whether a playlist started that way for `selection` is on its way: from the moment it is
+// asked for here, while it waits in line for Spotify's thread, is being started (the look for
+// the player to start it on, the token's renewal, the request), or is held for later, having
+// met the game's music paused or a wait Spotify asked for; until it is started, let go,
+// replaced, too late (two minutes from when it was asked for, as that time passes: Spotify's
+// thread need not have come to it) or failed. The app is not asked to play what it has
+// meanwhile, by the station's tries or by the game as its music plays again
+// (music_inject.cpp): that would be another song than the one about to start. One asked for
+// before the player asked something else of their music is not on its way for the selection
+// they have now: it is let go when its turn comes. Any thread.
+bool start_kept(std::uint64_t selection) noexcept;
 // Lets go of a playlist picked while Spotify asked for a wait (a 429), held to be started when the
-// wait is over: the player has played something else since (another station). Any thread.
+// wait is over, and of the one kept to be started again in Spotify's app: the player has played
+// something else since (another station), or left. Any thread.
 void forget_pick() noexcept;
 // What Spotify has lined up, as last fetched: the song that is playing, then those after it
 // (Spotify tells of twenty or so). Empty when the player has not signed in. `want_queue` has

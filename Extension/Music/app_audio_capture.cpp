@@ -175,8 +175,9 @@ bool set_mute(const std::vector<DWORD>& processes, bool mute) {
     return any;
 }
 
-std::atomic<bool> external{};
-std::atomic<unsigned> source_rate{capture_rate};
+// Whose the ring is to write, at what rate, the one writer in it, and from which frame its
+// sound is that source's (app_audio_source.h).
+Ownership ownership;
 
 // Puts sound into the ring, turned up by `gain` and shaped as the player set it (audio_dsp.h);
 // silence when there are no samples. How loud the loudest of it was.
@@ -199,7 +200,9 @@ float store(const float* samples, unsigned frames, float gain, unsigned rate) {
 }
 
 void write_frames(const BYTE* data, UINT32 frames, bool silent) {
-    if (external.load(std::memory_order_relaxed)) return; // (the sound is another's for now)
+    // (Not when the sound is another's for now, nor while that other is still writing its last.)
+    const auto turn = ownership.turn(Source::capture, written);
+    if (!turn) return;
     float raw = 0;
     const auto* samples = reinterpret_cast<const float*>(data);
     if (!silent)
@@ -381,7 +384,7 @@ unsigned read(std::uint64_t key, float* left, float* right, unsigned frames, flo
     }
     reader->used.store(now, std::memory_order_relaxed);
     double at = reader->position.load(std::memory_order_relaxed);
-    const double step = rate > 1000.0f ? static_cast<double>(source_rate.load(std::memory_order_relaxed)) / static_cast<double>(rate) : 1.0;
+    const double step = rate > 1000.0f ? static_cast<double>(ownership.rate()) / static_cast<double>(rate) : 1.0;
     // Too far behind (it was not read for a while) or ahead of the writer (the capture began
     // again): take up the place a little behind the writer.
     const double behind = static_cast<double>(end) - at;
@@ -406,12 +409,14 @@ unsigned read(std::uint64_t key, float* left, float* right, unsigned frames, flo
     return real;
 }
 
-void set_external(bool on, unsigned rate) noexcept {
-    external.store(on, std::memory_order_relaxed);
-    source_rate.store(on && rate ? rate : capture_rate, std::memory_order_relaxed);
-}
-void push(const float* interleaved, unsigned frames) noexcept {
-    const float loudest = store(interleaved, frames, 1.0f, source_rate.load(std::memory_order_relaxed));
+// (Not given while a writer is in the buffer: the game says it again on its next tick.)
+void set_source(Source source, unsigned rate) noexcept { ownership.give(source, source != Source::capture && rate ? rate : capture_rate); }
+Source source() noexcept { return ownership.source(); }
+std::uint64_t source_began() noexcept { return ownership.began(); }
+void push(Source from, const float* interleaved, unsigned frames) noexcept {
+    const auto turn = ownership.turn(from, written);
+    if (!turn) return;
+    const float loudest = store(interleaved, frames, 1.0f, turn.rate());
     peak.store(std::max(loudest, peak.load(std::memory_order_relaxed) * 0.97f), std::memory_order_relaxed);
 }
 std::uint64_t ahead_frames() noexcept {
@@ -427,7 +432,7 @@ std::uint64_t ahead_frames() noexcept {
 Look look(std::uint64_t since, float* interleaved, unsigned most) noexcept {
     Look out;
     out.end = written.load(std::memory_order_acquire);
-    out.rate = source_rate.load(std::memory_order_relaxed);
+    out.rate = ownership.rate();
     // (No more than the last half second: older frames may be written over while they are copied.)
     const std::uint64_t oldest = out.end > out.rate / 2 ? out.end - out.rate / 2 : 0;
     std::uint64_t from = std::max(since, oldest);

@@ -1,6 +1,7 @@
 #include "spotify_web.h"
 #include "spotify_web_pages.h"
 #include "spotify_web_wait.h"
+#include "spotify_web_keep.h"
 #include "spotify_cover.h"
 #include "spotify_device.h"
 #include "local_music_ui.h"
@@ -57,10 +58,19 @@ std::string access_token;
 std::uint64_t access_until{};
 // Until when Spotify asked to be left alone (a 429's Retry-After).
 std::uint64_t quiet_until{};
+// Until when the sign-in is not renewed again, after Spotify would not renew it for a reason that
+// is not the sign-in's own (token): everything asked of Spotify asks for a token first, and each
+// would be another refusal.
+std::uint64_t renew_after{};
 // The answers paced() gave as a 429 (Spotify's, or one taken to be while a long wait lasts), counted.
 std::uint64_t refused_for_wait{};
 // Whose the playlists last fetched are (Spotify's id for the account).
 std::string known_user;
+// The playlist last started on the game's own device (play), at which track, when, and in which
+// selection of the player's: started again in the Spotify app if the device is given up on over
+// it (play_again_here; spotify_web_wait.h). Under the mutex. (The selection such a start is
+// good for goes with it in its command: spotify_web_wait.h's Play.)
+DevicePick device_pick;
 
 void say(logging::Level level, const std::string& text) noexcept {
     try {
@@ -120,34 +130,108 @@ std::string unsealed(const std::string& hex) {
     return text;
 }
 std::filesystem::path kept_file() { return redirected_local_app_data().parent_path() / L"spotify.json"; }
+// The disk, for keeping the sign-in and reading it (spotify_web_keep.h).
+struct DiskFiles {
+    bool write(const std::filesystem::path& file, std::string_view text) {
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+        out.flush();
+        const bool written = out.good();
+        out.close();
+        return written && !out.fail();
+    }
+    std::optional<std::string> read(const std::filesystem::path& file) {
+        std::ifstream in(file, std::ios::binary);
+        if (!in) return std::nullopt;
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    // (A few tries: something else may hold the file open for a moment.)
+    bool replace(const std::filesystem::path& from, const std::filesystem::path& to) {
+        for (int tries = 0; tries < 3; ++tries) {
+            std::error_code failed;
+            std::filesystem::rename(from, to, failed);
+            if (!failed) return true;
+            if (tries < 2) Sleep(50);
+        }
+        return false;
+    }
+    void remove(const std::filesystem::path& file) {
+        std::error_code ignored;
+        std::filesystem::remove(file, ignored);
+    }
+};
 void keep() {
     try {
         Json json = Json::object();
+        bool unsealed_token{};
         {
             std::lock_guard lock(mutex);
             json["client_id"] = client_id;
-            json["refresh_token"] = sealed(refresh_token);
+            auto token = sealed(refresh_token);
+            unsealed_token = token.empty() && !refresh_token.empty();
+            json["refresh_token"] = std::move(token);
         }
-        std::error_code ignored;
-        std::filesystem::create_directories(kept_file().parent_path(), ignored);
-        std::ofstream(kept_file(), std::ios::binary | std::ios::trunc) << json.dump(2);
+        const auto file = kept_file();
+        if (unsealed_token) {
+            // (Windows would not seal the token, and a file written without it holds no sign-in:
+            // the one kept before, which may still be good, is left as it is.)
+            say(logging::Level::warning, std::format("the sign-in could not be sealed to be kept in {}; what was kept there before is left as it is, and it may have to be signed in again the next time the game is started.",
+                wide_to_utf8(file.filename().wstring())));
+            return;
+        }
+        // Written whole in a place of its own first, then moved on into the file's
+        // (spotify_web_keep.h): whatever step fails, the newest that was written whole is the
+        // one read the next time, and what was kept before is not spoiled by one that could not
+        // be. Spotify may give a new token with each renewal and take the old one back: a file
+        // cut short, or one that could not be written with nothing said of it, was a sign-in "no
+        // longer good" the next time the game was started.
+        std::error_code failed;
+        std::filesystem::create_directories(file.parent_path(), failed);
+        DiskFiles files;
+        const auto name = wide_to_utf8(file.filename().wstring());
+        switch (keep_file(files, file, json.dump(2))) {
+        case Keeping::in_place: break;
+        case Keeping::beside:
+        case Keeping::unplaced:
+            say(logging::Level::warning, std::format("the sign-in could not be put in {}; it is kept beside it, and taken from there the next time the game is started.", name));
+            break;
+        case Keeping::not_written:
+            say(logging::Level::warning, std::format("the sign-in could not be kept in {} (it could not be written); what was kept before is left as it is, and it may have to be signed in again the next time the game is started.", name));
+            break;
+        }
     } catch (...) {}
 }
 void read_kept() {
+    // (The newest copy that is whole and that this Windows account can read: one that could not
+    // be put in the file's place when it was kept is beside it, keep(), and is put there now.)
     try {
-        std::ifstream in(kept_file(), std::ios::binary);
-        if (!in) return;
-        const auto json = Json::parse(std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()));
+        DiskFiles files;
+        std::string id, token;
+        const auto usable = [&](const std::string& text, bool newer) {
+            try {
+                const auto json = Json::parse(text);
+                std::string client = json.value("client_id", "");
+                const std::string kept = json.value("refresh_token", "");
+                auto read = unsealed(kept);
+                if (newer && read.empty() && !kept.empty()) return false; // (not one this Windows account can read)
+                id = std::move(client);
+                token = std::move(read);
+                return true;
+            } catch (...) {
+                return false;
+            }
+        };
+        if (!read_kept_file(files, kept_file(), usable)) return;
         std::lock_guard lock(mutex);
-        client_id = json.value("client_id", "");
-        refresh_token = unsealed(json.value("refresh_token", ""));
+        client_id = id;
+        refresh_token = token;
     } catch (...) {}
 }
 
 struct Reply {
     unsigned long status{};
     std::string body;
-    unsigned long retry_after{}; // (seconds, with a 429)
+    unsigned long retry_after{}; // (seconds, with a 429 or a 503 that names a wait)
 };
 struct Handle {
     HINTERNET h{};
@@ -167,7 +251,7 @@ Reply request(const wchar_t* method, const wchar_t* host, const std::wstring& pa
     DWORD status{}, size = sizeof(status);
     WinHttpQueryHeaders(call.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
     reply.status = status;
-    if (status == 429) {
+    if (status == 429 || status == 503) {
         DWORD after{};
         size = sizeof(after);
         if (WinHttpQueryHeaders(call.h, WINHTTP_QUERY_RETRY_AFTER | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &after, &size, WINHTTP_NO_HEADER_INDEX)) reply.retry_after = after;
@@ -186,6 +270,7 @@ bool take_tokens(const Reply& reply) {
         if (reply.status != 200 || !json.contains("access_token")) return false;
         access_token = json.value("access_token", "");
         access_until = GetTickCount64() + (json.contains("expires_in") ? json.at("expires_in").get<std::uint64_t>() : 3600) * 1000;
+        renew_after = 0;
         if (const auto renewed = json.value("refresh_token", ""); !renewed.empty()) {
             {
                 std::lock_guard lock(mutex);
@@ -198,6 +283,10 @@ bool take_tokens(const Reply& reply) {
         return false;
     }
 }
+// Whether nothing is asked of Spotify for now because it would not renew the sign-in (token):
+// what token() said of that is the problem, and is not said over by what went unasked meanwhile.
+bool renewal_waits() { return GetTickCount64() < renew_after; }
+
 // A token to ask with, renewed when it is near its end. Empty when the player is not signed in.
 std::string token() {
     if (!access_token.empty() && GetTickCount64() + 60000 < access_until) return access_token;
@@ -208,17 +297,29 @@ std::string token() {
         renewal = refresh_token;
     }
     access_token.clear();
-    if (client.empty() || renewal.empty()) return {};
+    if (client.empty() || renewal.empty() || renewal_waits()) return {};
     const auto reply = request(L"POST", L"accounts.spotify.com", L"/api/token", L"Content-Type: application/x-www-form-urlencoded",
         "grant_type=refresh_token&refresh_token=" + url_escaped(renewal) + "&client_id=" + url_escaped(client));
     if (!take_tokens(reply)) {
-        if (reply.status == 400 || reply.status == 401) { // the sign-in was withdrawn
+        if (sign_in_withdrawn(reply.status, reply.body)) {
             {
                 std::lock_guard lock(mutex);
                 refresh_token.clear();
             }
             keep();
             problem("the sign-in is no longer good; sign in again (music spotify login)");
+        } else if (const auto wait = renewal_wait_ms(reply.status, reply.retry_after)) {
+            // (Something else Spotify will not take, such as the application's id; or Spotify asking
+            // to be left alone, for as long as it says; or trouble of its own: the sign-in is kept,
+            // and not asked to be renewed again for a while. A wait Spotify named was not kept to,
+            // and one in trouble was asked again by everything that wanted a token: the review,
+            // 2026-12-12. Nothing is set to ask again by itself when the wait is over, unless a
+            // playlist picked is held for it (wait_until): it is whatever next wants a token that
+            // does, and the line says so. It said "tried again in", which nothing did.)
+            renew_after = GetTickCount64() + wait;
+            problem(reply.status == 400 || reply.status == 401
+                        ? std::format("Spotify did not renew the sign-in ({}: {}); it is kept, and the next request can ask again after {} s", reply.status, refusal_of(reply.body), (wait + 999) / 1000)
+                        : std::format("Spotify could not renew the sign-in for now ({}); it is kept, and the next request can ask again after {} s", reply.status, (wait + 999) / 1000));
         } else {
             problem(std::format("Spotify could not be reached to renew the sign-in ({})", reply.status));
         }
@@ -226,12 +327,16 @@ std::string token() {
     }
     return access_token;
 }
-Reply api(const wchar_t* method, const std::string& path, const std::string& body = {}) {
-    const auto bearer = token();
-    if (bearer.empty()) return {};
+// Asks Spotify with a token already had (token(): not empty).
+Reply api_with(const std::string& bearer, const wchar_t* method, const std::string& path, const std::string& body = {}) {
     auto reply = request(method, L"api.spotify.com", utf8_to_wide(path), utf8_to_wide("Authorization: Bearer " + bearer) + (body.empty() ? L"" : L"\r\nContent-Type: application/json"), body);
     if (reply.status == 429) quiet_until = GetTickCount64() + std::max<std::uint64_t>(reply.retry_after, 1) * 1000;
     return reply;
+}
+Reply api(const wchar_t* method, const std::string& path, const std::string& body = {}) {
+    const auto bearer = token();
+    if (bearer.empty()) return {};
+    return api_with(bearer, method, path, body);
 }
 
 // Waits for the browser to come back to the redirect address, and answers it. The code, or
@@ -299,39 +404,125 @@ std::string await_callback(const std::string& expected_state) {
 constexpr std::uint64_t paced_ms = 200, longest_wait_s = 10;
 // (The worker's alone.)
 std::uint64_t last_asked{};
-// A playlist picked while Spotify's wait lasts, held until it is over (spotify_web_wait.h).
-// (The worker's alone.)
+// A playlist held to be started later (spotify_web_wait.h): one picked while Spotify's wait
+// lasts, until it is over, and one of the game's own through that and through a pause of the
+// game's music. (The worker's alone.)
 PlayHold hold;
+// Until when a playlist picked is held: Spotify's wait, or the sign-in's (token), which is
+// waited out the same way. A pick made while the sign-in was not being renewed was let go with
+// nothing said, there being no token to start it with.
+std::uint64_t wait_until() { return std::max(quiet_until, renew_after); }
 
-// Starts a playlist; true when Spotify asked for a wait instead (a 429).
-bool start_playlist(const std::string& playlist, const std::string& track);
+// The starts of the game's own that are on its way (OwnStarts, spotify_web_wait.h): in line,
+// being started, or held, and not asked for too long ago. Nothing else is asked of the app
+// meanwhile (start_kept). What is held is said by the worker as it changes; the line where
+// it changes, under its lock.
+OwnStarts own_starts;
+void note_kept() { own_starts.held(hold.games_for(), hold.since()); }
+// A command the worker has taken to do, until it is done with: counted as on its way.
+class Doing {
+public:
+    Doing() = default;
+    explicit Doing(std::string_view command) { take(command); }
+    Doing(const Doing&) = delete;
+    Doing& operator=(const Doing&) = delete;
+    ~Doing() { end(); }
+    void take(std::string_view command) {
+        end();
+        command_ = command;
+        own_starts.taken(command_);
+    }
+    void end() noexcept {
+        if (!command_.empty()) own_starts.done(command_);
+        command_.clear();
+    }
+
+private:
+    std::string command_;
+};
+
+// Starts a playlist. `play`: the start as it waited in line, asked once more whether it is
+// still wanted just before Spotify is told to play.
+enum class Start {
+    done,  // started, or not to be (said as the problem, or in the log)
+    wait,  // Spotify asked for a wait instead (a 429), or the sign-in is not being renewed for now
+    later, // the game has the music paused: to be started when it plays again
+};
+Start start_playlist(const Play& play);
+// Whether a start is still wanted now (spotify_web_wait.h); said in the log when it is not.
+void say_too_late() { say(logging::Level::info, "the playlist is not started: it was asked for more than two minutes ago."); }
+Wanted wanted_now(const Play& play) {
+    // (Nor one asked for too long ago, wherever the time went: start_within_ms.)
+    if (too_late(play, GetTickCount64())) {
+        say_too_late();
+        return Wanted::no;
+    }
+    const auto is = wanted(play, external_player::selection(), external_player::game_paused());
+    if (is == Wanted::later) say(logging::Level::info, "the playlist the game was to start again in Spotify's app is kept for when the game plays again: the game has the music paused.");
+    if (is == Wanted::no) say(logging::Level::info, "the playlist the game was to start again in Spotify's app is let go: the player has asked something else of their music since.");
+    return is;
+}
+// The play held, when it is due (PlayHold): Spotify's wait is over, and one of the game's own
+// is wanted now, the game's music playing. One of those that the player has asked something
+// else since is let go here, while it waits, as is one held too long.
+std::string due_now() {
+    const auto is = hold.held_wanted(external_player::selection(), external_player::game_paused());
+    if (is == Wanted::no) say(logging::Level::info, "the playlist the game was to start again in Spotify's app is let go: the player has asked something else of their music since.");
+    return hold.due(GetTickCount64(), wait_until(), is);
+}
 // Into the log: a playlist picked during Spotify's wait, held for its end or (a wait too long)
 // not.
 void say_held() {
-    const auto seconds = (quiet_until - std::min(quiet_until, GetTickCount64()) + 999) / 1000;
+    const auto until = wait_until();
+    const auto seconds = (until - std::min(until, GetTickCount64()) + 999) / 1000;
+    if (renew_after > quiet_until) {
+        // (What token() said of the sign-in is the problem shown, and is not said over.)
+        say(logging::Level::info, std::format("the sign-in is not asked to be renewed again for {} s: the playlist picked {}.", seconds,
+            hold.holding() ? "starts when it is" : "is let go (too long to hold it for)"));
+        return;
+    }
     if (hold.holding()) say(logging::Level::info, std::format("Spotify asks for a wait of {} s (too many requests): the playlist picked starts when it is over.", seconds));
     else problem(std::format("Spotify asks for a wait of {} s (too many requests): pick the playlist again once it is over", seconds));
 }
 void run_play(const std::string& command) {
-    const auto space = command.find(' ', 5);
-    if (start_playlist(command.substr(5, space == std::string::npos ? space : space - 5), space == std::string::npos ? std::string() : command.substr(space + 1))) {
-        // (Asked again once the wait is over, unless the player picks another first.)
-        hold.again(command, GetTickCount64(), quiet_until);
-        say_held();
+    // (One the game started again by itself, play_again_here, is for the selection of the
+    // player's there was then: let go when they have asked something else of their music while
+    // it waited its turn here, or was held through a wait. Asked here, before anything is done
+    // for it, and again in start_playlist just before Spotify is told to play.)
+    const auto play = play_of(command);
+    switch (wanted_now(play)) {
+    // (This one alone is let go. What was held went with it, which by then could be a newer
+    // pick waiting for Spotify: the fourth review of 2026-12-12.)
+    case Wanted::no: break;
+    case Wanted::later: hold.keep(command, GetTickCount64()); break;
+    case Wanted::yes:
+        switch (start_playlist(play)) {
+        case Start::wait:
+            // (Asked again once the wait is over, unless the player picks another first.)
+            hold.again(command, GetTickCount64(), wait_until());
+            say_held();
+            break;
+        case Start::later: hold.keep(command, GetTickCount64()); break;
+        case Start::done: break;
+        }
+        break;
     }
+    note_kept();
 }
 // A playlist the player picked: started now, or held while Spotify's wait lasts.
 void play_picked(std::string command) {
-    command = hold.picked(std::move(command), GetTickCount64(), quiet_until);
+    command = hold.picked(std::move(command), GetTickCount64(), wait_until());
     if (!command.empty()) return run_play(command);
     say_held();
+    note_kept();
 }
 // A playlist the player picked while the playlists are fetched is started now, not after them;
 // so is one held through a wait that is now over. (One picked while a wait lasts is left in line
 // for it.)
 void start_waiting_play() {
-    if (GetTickCount64() < quiet_until) return;
+    if (GetTickCount64() < wait_until()) return;
     std::string command;
+    Doing doing;
     bool newer{};
     {
         std::lock_guard lock(mutex);
@@ -341,6 +532,8 @@ void start_waiting_play() {
         if (found != commands.end() && found->starts_with("play ")) {
             command = std::move(*found);
             commands.erase(found);
+            doing.take(command); // (before the line is said again: OwnStarts)
+            own_starts.lined(commands);
         }
         // (A pick or a let-go waiting in line is newer than the one held. A pick taken here is the
         // last of them: line_up keeps no other with it.)
@@ -348,7 +541,11 @@ void start_waiting_play() {
     }
     if (!command.empty()) play_picked(std::move(command));
     else if (newer) hold.clear();
-    else if (auto due = hold.due(GetTickCount64(), quiet_until); !due.empty()) run_play(due);
+    else if (auto due = due_now(); !due.empty()) {
+        doing.take(due); // (it was held until now, and is said held until the next note_kept)
+        run_play(due);
+    }
+    note_kept(); // (before `doing` ends)
 }
 // Asked at the pace above. A wait Spotify asked for (a 429's Retry-After) is waited out when it
 // is short, and the same is asked again, twice at the most; while a longer one lasts, Spotify is
@@ -695,7 +892,9 @@ void sign_in() {
     fetch_playlists();
 }
 
-bool start_playlist(const std::string& playlist, const std::string& track) {
+Start start_playlist(const Play& play) {
+    const auto& playlist = play.playlist;
+    const auto& track = play.track;
     Json wanted = Json::object();
     if (playlist == liked_songs) {
         // Spotify has nothing to start Liked Songs by: those fetched are handed to it. (A
@@ -715,7 +914,7 @@ bool start_playlist(const std::string& playlist, const std::string& track) {
         }
         if (uris.empty()) {
             problem("there are no Liked Songs to play");
-            return false;
+            return Start::done;
         }
         const std::size_t from = uris.size() > 100 ? std::min<std::size_t>(static_cast<std::size_t>(position), uris.size() - 100) : 0;
         position -= from;
@@ -736,48 +935,92 @@ bool start_playlist(const std::string& playlist, const std::string& track) {
         }
     }
     const auto body = wanted.dump();
-    auto reply = api(L"PUT", "/v1/me/player/play", body);
+    // (The game's own device was on and has stopped for this run, spotify_device.h: Spotify may
+    // take it for the active player for a while yet, and what plays on another device is not heard
+    // in the game. The Spotify app on this computer is asked for by name, and no other player.)
+    const bool only_here = spotify_device::off() != spotify_device::Off::none;
+    // (Told to play in this order, each time: the token is had, the start is looked at once
+    // more, and it is sent with that token: send_start, spotify_web_wait.h. A renewal's time is
+    // then never between that look and the request, on this path or the one below. With no
+    // token to be had the reply is none, as api() says it.)
+    std::optional<Start> ended;
+    const auto put = [&](const std::string& path) {
+        Reply sent{};
+        // (The last look at its time is taken where those who ask whether it is on its way
+        // take theirs, OwnStarts' sends: from a yes there until the request is over it is
+        // being sent, whatever the time by then.)
+        const auto still_wanted = [&] {
+            const auto is = wanted_now(play);
+            if (is != Wanted::yes) return is;
+            if (own_starts.sends(play, [] { return GetTickCount64(); })) return Wanted::yes;
+            say_too_late();
+            return Wanted::no;
+        };
+        struct Sending {
+            ~Sending() { own_starts.sent(); }
+        } sending;
+        switch (send_start([] { return token(); }, still_wanted, [&](const std::string& bearer) { sent = api_with(bearer, L"PUT", path, body); })) {
+        case Sent::later: ended = Start::later; break;
+        case Sent::cancelled: ended = Start::done; break;
+        case Sent::sent:
+        case Sent::no_token: break;
+        }
+        return sent;
+    };
+    auto reply = only_here ? Reply{404} : put("/v1/me/player/play");
+    if (ended) return *ended;
+    // (The sign-in is not being renewed for now, token(): held for when it is, as through a wait
+    // of Spotify's. It was let go with nothing said.)
+    if (reply.status == 0 && !only_here && renewal_waits()) return Start::wait;
     if (reply.status == 404) { // no player of theirs is the active one: this computer's is made it
         std::string device;
         const auto devices = api(L"GET", "/v1/me/player/devices");
-        if (devices.status == 429) return true;
+        if (devices.status == 429 || (devices.status == 0 && renewal_waits())) return Start::wait;
         if (devices.status == 200) {
             try {
                 const auto json = Json::parse(devices.body);
                 const auto& list = json.at("devices");
-                // (The Spotify app on this computer is named after it: that one is had first, rather
-                // than the last computer in the list, which can be another of the player's.)
-                wchar_t name[256]{};
-                DWORD length = 256;
-                const auto here = GetComputerNameExW(ComputerNamePhysicalDnsHostname, name, &length) ? wide_to_utf8(std::wstring(name, length)) : std::string();
-                const auto same_name = [&](const std::string& other) {
-                    return !here.empty() && other.size() == here.size() &&
-                           std::equal(other.begin(), other.end(), here.begin(), [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); });
-                };
-                bool this_computer{};
-                for (std::size_t i = 0; i < list.size() && !this_computer; ++i) {
-                    this_computer = same_name(list.at(i).value("name", ""));
-                    if (this_computer || device.empty() || list.at(i).value("type", "") == "Computer") device = list.at(i).value("id", "");
+                std::vector<Device> listed;
+                for (std::size_t i = 0; i < list.size(); ++i) {
+                    const auto& entry = list.at(i);
+                    // (Spotify gives no id for a player it takes no commands for.)
+                    const auto text = [&](std::string_view key) { return entry.contains(key) && entry.at(key).is_string() ? entry.at(key).string() : std::string(); };
+                    listed.push_back({text("id"), text("name"), text("type"), entry.contains("is_restricted") && entry.at("is_restricted").is_boolean() && entry.at("is_restricted").get<bool>()});
                 }
+                // (The Spotify app on this computer is named after it, by either of its names.)
+                std::vector<std::string> here;
+                for (const auto kind : {ComputerNamePhysicalDnsHostname, ComputerNamePhysicalNetBIOS}) {
+                    wchar_t name[256]{};
+                    DWORD length = 256;
+                    if (GetComputerNameExW(kind, name, &length) && length) here.push_back(wide_to_utf8(std::wstring(name, length)));
+                }
+                device = device_to_start(listed, here, spotify_device::name, only_here);
             } catch (...) {}
         }
         if (device.empty()) {
-            problem("Spotify is not open on any device to play the playlist on");
-            return false;
+            problem(only_here ? "Spotify's app on this computer is not among the players Spotify lists for the account, so the playlist was not started: "
+                                "open Spotify here, pick \"This computer\" as its device, and pick the playlist again"
+                              : "Spotify is not open on any device to play the playlist on");
+            return Start::done;
         }
-        reply = api(L"PUT", "/v1/me/player/play?device_id=" + url_escaped(device), body);
+        // (The list took a moment to come, and the token may have gone past its renewal with
+        // it: what the player asked meanwhile counts, up to the request itself. A pause made
+        // while the list was fetched was played over, and so was one made while the token was
+        // renewed after it. The reviews of 2026-12-12.)
+        reply = put("/v1/me/player/play?device_id=" + url_escaped(device));
+        if (ended) return *ended;
     }
-    if (reply.status == 429) return true;
+    if (reply.status == 429 || (reply.status == 0 && renewal_waits())) return Start::wait;
     if (reply.status == 403) {
         problem("Spotify only lets Premium accounts start a playlist from another application");
-        return false;
+        return Start::done;
     }
     if (reply.status != 200 && reply.status != 202 && reply.status != 204) {
         problem(std::format("the playlist could not be started ({})", reply.status));
-        return false;
+        return Start::done;
     }
     say(logging::Level::debug, "started playlist " + playlist + (track.empty() ? std::string() : " at " + track) + ".");
-    return false;
+    return Start::done;
 }
 
 void run() noexcept {
@@ -787,19 +1030,31 @@ void run() noexcept {
         if (!token().empty()) fetch_playlists();
     } catch (...) {}
     for (;;) {
-        // (A playlist held through Spotify's wait, which is now over, comes first.)
-        std::string command = hold.due(GetTickCount64(), quiet_until);
+        // (A playlist held comes first, once nothing it waited on is left: Spotify's wait is
+        // over, and for one of the game's own the game's music plays. due_now.)
+        std::string command = due_now();
+        // (On its way from here until this turn of the loop is over, whatever it comes to:
+        // said held until the note_kept below, and counted as being done from now.)
+        Doing doing(command);
+        if (command.empty()) note_kept(); // (one let go of while it waited is no longer held)
         bool held{};
         {
             std::unique_lock lock(mutex);
             // (One picked since, waiting in line, is the newer: it is started instead. A let-go
             // waiting means the player has played something else.)
-            if (!command.empty() && std::any_of(commands.begin(), commands.end(), [](const std::string& waiting) { return waiting.starts_with("play ") || waiting == "unpick"; })) command.clear();
+            if (!command.empty() && std::any_of(commands.begin(), commands.end(), [](const std::string& waiting) { return waiting.starts_with("play ") || waiting == "unpick"; })) {
+                command.clear();
+                doing.end();
+            }
             held = !command.empty();
             if (command.empty()) {
                 is_busy = false;
                 const auto ready = [] { return !commands.empty(); };
-                if (const auto until = hold.wake_at(quiet_until)) {
+                // (Woken for a play that is held, when its wait is over: Spotify's, or the
+                // sign-in's, which had no time to wake for. And in a moment for one of the
+                // game's own, to look whether the game plays again, and whether the player has
+                // asked something else meanwhile.)
+                if (const auto until = hold.wake_at(GetTickCount64(), wait_until())) {
                     const auto tick = GetTickCount64();
                     if (!wake.wait_for(lock, std::chrono::milliseconds(*until > tick ? *until - tick : 0), ready)) continue; // (the wait is over)
                 } else {
@@ -807,6 +1062,8 @@ void run() noexcept {
                 }
                 command = std::move(commands.front());
                 commands.pop_front();
+                doing.take(command); // (before the line is said again: OwnStarts)
+                own_starts.lined(commands);
             }
             is_busy = command != "queue" && command != "unpick"; // (a look at the queue is not something the player waits on)
         }
@@ -820,6 +1077,7 @@ void run() noexcept {
                     std::lock_guard lock(mutex);
                     client_id = command.substr(7);
                 }
+                renew_after = 0; // (another application's id: asked anew)
                 keep();
             }
             else if (command == "logout") {
@@ -829,6 +1087,7 @@ void run() noexcept {
                     refresh_token.clear();
                     known.clear();
                     lined_up.clear();
+                    device_pick.forget();
                     user_name.clear();
                     problem_text.clear();
                 }
@@ -841,6 +1100,8 @@ void run() noexcept {
                 play_picked(std::move(command));
             }
         } catch (...) {}
+        // (One of the game's own that was held has now been started, held again, or let go of.)
+        note_kept();
     }
     if (initialized) CoUninitialize();
 }
@@ -850,6 +1111,7 @@ void ask(std::string command) {
         std::lock_guard lock(mutex);
         // (Of picks and let-gos, only the last asked for matters: spotify_web_wait.h.)
         line_up(commands, std::move(command));
+        own_starts.lined(commands);
     }
     wake.notify_one();
 }
@@ -867,18 +1129,36 @@ std::string client() {
     return client_id;
 }
 void login() { ask("login"); }
-void logout() { ask("logout"); }
+void logout() {
+    // (The player's own doing, and the end of what the game was to start for them by itself:
+    // counted now, not when Spotify's thread comes to it, which a start in line before it is
+    // looked at against. It was not counted, and that start was made. The review, 2026-12-12.)
+    external_player::selected();
+    ask("logout");
+}
 void forget_pick() noexcept {
     try {
+        {
+            // (Nor is the playlist kept for the game's device the one meant any longer.)
+            std::lock_guard lock(mutex);
+            device_pick.forget();
+        }
         if (started.load()) ask("unpick");
     } catch (...) {}
 }
 void refresh() { ask("refresh"); }
-void play(const std::string& playlist, const std::string& track) {
+namespace {
+// Starts what was picked: on the game's own device when an account is on it, in Spotify's app
+// otherwise.
+void start_picked(const std::string& playlist, const std::string& track, std::optional<std::uint64_t> wanted_for = std::nullopt) {
     // On the game's own device (spotify_device.h) when an account is on it: it is told itself.
     // (A pick held through Spotify's wait is let go: this one is newer.)
     if (spotify_device::connected()) {
         forget_pick();
+        {
+            std::lock_guard lock(mutex);
+            device_pick.picked(playlist, track, GetTickCount64(), external_player::selection());
+        }
         if (playlist != liked_songs) return spotify_device::load("spotify:playlist:" + playlist, track);
         // (Five hundred at the most, from the picked song on, or the last five hundred when it is
         // near the end: before more than fifty were fetched there were never more.)
@@ -899,7 +1179,45 @@ void play(const std::string& playlist, const std::string& track) {
         if (!tracks.empty()) spotify_device::load_tracks(tracks, static_cast<unsigned>(index - from));
         return;
     }
-    ask("play " + playlist + (track.empty() ? std::string() : " " + track));
+    // (Played in Spotify's app: a device whose connection to Spotify has dropped is not to take
+    // the playing back over it once it is on again, spotify_device.h.)
+    spotify_device::let_go();
+    // (With the time it is asked at: it is made within two minutes of now, or not at all.)
+    ask(play_command(playlist, track, wanted_for, GetTickCount64()));
+}
+} // namespace
+void play(const std::string& playlist, const std::string& track) {
+    // (The player's own pick: what the game was about to do for them by itself is let go, and so
+    // is a playlist kept for the game's device before this one. And it is music asked for,
+    // whatever they had paused before it.)
+    external_player::picked();
+    {
+        std::lock_guard lock(mutex);
+        device_pick.forget();
+    }
+    start_picked(playlist, track);
+}
+Again play_again_here(std::uint64_t within_ms, std::uint64_t selection) {
+    // (The player has asked something else of their music since: nothing is started for them,
+    // which is not the same as there being no playlist to start.)
+    if (external_player::selection() != selection) return Again::cancelled;
+    std::optional<DevicePick::Pick> pick;
+    {
+        std::lock_guard lock(mutex);
+        if (refresh_token.empty()) return Again::none;
+        pick = device_pick.again(GetTickCount64(), within_ms, selection);
+    }
+    if (!pick) return Again::none;
+    // (Good for this selection only, however long it waits its turn: run_play.)
+    start_picked(pick->playlist, pick->track, selection);
+    return Again::started;
+}
+bool start_kept(std::uint64_t selection) noexcept {
+    try {
+        return own_starts.any(selection, [] { return GetTickCount64(); });
+    } catch (...) {
+        return false;
+    }
 }
 std::vector<Playlist> playlists() {
     std::lock_guard lock(mutex);

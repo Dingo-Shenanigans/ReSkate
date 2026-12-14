@@ -216,7 +216,14 @@ void sources_cards(SkateMenu& menu, Page& p) {
     using youtube_music::Kind;
     const auto count = [&](Kind kind) { return std::count_if(p.streams.playlists.begin(), p.streams.playlists.end(), [&](const youtube_music::Playlist& playlist) { return playlist.kind == kind; }); };
     begin_card(menu, "music-sources", "STATUS");
-    info(menu, "Spotify", spotify_device::connected() ? "Connected" : spotify_device::in_use() ? "Remembered, connects by itself" : "Pick \"ReSkate\" in Spotify's device list");
+    using spotify_device::Off;
+    const auto off = spotify_device::off();
+    info(menu, "Spotify", off == Off::keys_refused || off == Off::refused_before ? "Refused by Spotify: use Spotify's app"
+                          : off == Off::not_premium ? "Off: the account is not Premium"
+                          : off == Off::fault       ? "Stopped: restart the game"
+                          : spotify_device::connected() ? "Connected"
+                          : spotify_device::in_use()    ? "Remembered, connects by itself"
+                                                        : "Pick \"ReSkate\" in Spotify's device list");
     info(menu, "YouTube Music", !p.streams.tools ? "Not set up" : std::format("{} playlist(s)", count(Kind::youtube)));
     info(menu, "Local files", count(Kind::files) ? std::format("{} folder(s)", count(Kind::files)) : std::string("No folder added"));
     info(menu, "Online radio", count(Kind::radio) ? std::format("{} station(s)", count(Kind::radio)) : std::string("No station added"));

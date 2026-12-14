@@ -39,6 +39,16 @@ constexpr int key_error(std::string_view line) noexcept {
 // Whether a line of librespot's log ("ERROR: error audio key 0 1") is a song's key refused.
 constexpr bool key_refused(std::string_view line) noexcept { return key_error(line) == 1; }
 
+// Whether a line the game asks of the device (SpotifyHelper/src/lib.rs) asks it for music: to
+// play, to go to another song, to bring over what Spotify plays elsewhere, or something to
+// play. A device asked for one of those may be giving sound a moment later, whatever it last
+// said of itself (external_player_policy.h's OwnStop). Not a pause, nor being made the one
+// playing with nothing in it, nor being told that the player has gone on or to end.
+constexpr bool asks_for_music(std::string_view line) noexcept {
+    const auto word = line.substr(0, line.find(' '));
+    return word == "play" || word == "next" || word == "prev" || word == "transfer" || word == "load" || word == "tracks" || word == "shuffle";
+}
+
 // The game asking the device for the same pick again within this many seconds is that pick, not
 // another (the game asks twice for one pick at times).
 inline constexpr double same_pick_seconds = 2.0;
@@ -52,8 +62,43 @@ inline constexpr std::size_t most_unpaired_keys = 8;
 // then never will be (the load was let go of while it waited: the player skipped on), and it is let
 // go of, so it does not keep the ones after it from being counted. (A load that did say so later,
 // held up past this, could be taken for a newer song's refusal and the count fooled: so giving up
-// only stops the device for the run, and keeps its pairing. spotify_device.cpp, the review 2026-12-08.)
+// only stops the device for the run, and keeps its pairing. spotify_device.cpp, the review 2026-12-08.
+// And so a count is `sure`, and what it comes to kept for the next start, only when no error was
+// let go of this way while it was made: the review, 2026-12-12.)
 inline constexpr double key_answer_seconds = 5.0;
+
+// What is kept from one run to the next of an account Spotify would not play on the device
+// (spotify_device.cpp's through-app.txt, one line): why, and for refused keys which account,
+// as Spotify names it. The player's Spotify goes through its own app at the next start for
+// either; refused keys also hold the game off the device then, for that account alone, until a
+// song plays on it. The player sees that on the setup page and in the music screen, plays in
+// Spotify's app with "This computer" as its device, and tries the device again by picking
+// "ReSkate" in Spotify's device list and playing a song: one that plays lets go of what is kept,
+// and so does another account coming on the device. (Deleting the file does the same.)
+struct Kept {
+    enum class Why { none, keys_refused, not_premium } why{Why::none};
+    std::string account;
+};
+inline constexpr std::string_view kept_keys_refused = "keys-refused", kept_not_premium = "not-premium";
+// The line kept. Refused keys with no account to name are not kept at all (empty).
+inline std::string kept_line(Kept::Why why, std::string_view account) {
+    if (why == Kept::Why::not_premium) return std::string(kept_not_premium);
+    if (why != Kept::Why::keys_refused || account.empty()) return {};
+    return std::string(kept_keys_refused) + " " + std::string(account);
+}
+// What a line kept says. A refusal with no account after it holds nothing off (`none`): the
+// account it was counted for is not known, and the one on the device now may be another.
+inline Kept kept_of(std::string_view line) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.remove_suffix(1);
+    if (line == kept_not_premium) return {Kept::Why::not_premium, {}};
+    if (line.size() > kept_keys_refused.size() + 1 && line.starts_with(kept_keys_refused) && line[kept_keys_refused.size()] == ' ')
+        return {Kept::Why::keys_refused, std::string(line.substr(kept_keys_refused.size() + 1))};
+    return {};
+}
+// Whether what is kept holds the game off the device for the account that is on it now.
+inline bool kept_holds_off(const Kept& kept, std::string_view account) {
+    return kept.why == Kept::Why::keys_refused && !kept.account.empty() && kept.account == account;
+}
 
 // Counts the songs refused since a song last played, on the Spotify session that is on the device
 // now. Each song once for each pick: the device asks again for a song the game picked when its key
@@ -84,6 +129,18 @@ struct Refusals {
     int in_a_row{};
     std::deque<Waiting> keys;          // key errors waiting for their song's NO_KEY, oldest first
     bool keys_unsure{};                // which of those is whose is not known: none of them counted
+    // Each refusal counted since the count began had its own error with it: no error was let go
+    // of unanswered meanwhile (whose answer, coming late, is taken for a newer one's), and none
+    // waited with an error of another kind. A count that is not sure still gives the device up
+    // for the run; it is not kept for the next (spotify_device.cpp).
+    bool sure{true};
+    // An error was let go of with no answer to it in this session (it waited too long, or more
+    // waited than are kept). Its answer can still come, however much later, and be taken for a
+    // newer song's error: until the session changes no count is sure, whatever played since
+    // and however empty `keys` is. (A song playing made the count sure again with that answer
+    // still on its way, and a count of three with one such answer in it was kept for the next
+    // start: the second review of 2026-12-12.)
+    bool stray{};
     std::vector<std::string> songs;    // the songs refused since one last played, in this pick
     std::string pick;                  // the game's last pick (its line to the device)
     double pick_at{-1e9};              // when, in seconds
@@ -113,13 +170,24 @@ struct Refusals {
         in_a_row = 0;
         songs.clear();
         if (!keys.empty()) keys_unsure = true;
+        // (Those still waiting may yet go unanswered, and one let go of may yet be answered.)
+        sure = keys.empty() && !stray;
     }
     // The session changed (an account came on, or went): what the last one was refused is not
-    // counted against the next, which may be another account.
-    void session_changed() noexcept { played(); }
+    // counted against the next, which may be another account. (Nor is an answer the last one
+    // left unanswered waited for in this one: errors still waiting are, and make it unsure
+    // again if they are let go of.)
+    void session_changed() noexcept {
+        stray = false;
+        played();
+    }
     // The errors waited for longer than key_answer_seconds at `seconds` are let go of.
     void expire(double seconds) {
-        while (!keys.empty() && seconds - keys.front().at > key_answer_seconds) keys.pop_front();
+        while (!keys.empty() && seconds - keys.front().at > key_answer_seconds) {
+            keys.pop_front();
+            sure = false;
+            stray = true;
+        }
         if (keys.empty()) keys_unsure = false;
     }
     // A line the device told the game at `seconds` (SpotifyHelper/src/lib.rs: its first part, the
@@ -131,6 +199,8 @@ struct Refusals {
                 if (keys.size() >= most_unpaired_keys) {
                     keys.pop_front();
                     keys_unsure = true;
+                    sure = false;
+                    stray = true;
                 }
                 keys.push_back({seconds, code == 1});
             }
@@ -144,14 +214,21 @@ struct Refusals {
             const bool all = std::all_of(keys.begin(), keys.end(), refusal);
             const bool none = std::none_of(keys.begin(), keys.end(), refusal);
             const bool count = all && !keys_unsure;
-            if (!all && !none) keys_unsure = true;
+            if (!all && !none) {
+                keys_unsure = true;
+                sure = false;
+            }
             // Its own, or one just like it (all alike), or not known (none counted): the newest, as an
             // answer comes at once, and an old one left waiting is one whose song never said so.
             keys.pop_back();
             if (keys.empty()) keys_unsure = false;
             return count && refused(text);
         }
-        if (kind == "TRACK") played();
+        // (PLAYED is the game's own word, said when a second of a song's sound has come from the
+        // device: spotify_device.cpp. It used to be the device's TRACK, which says a song was
+        // loaded: one whose key did not come can load all the same, to give no sound, and the
+        // count started again for it.)
+        if (kind == "PLAYED") played();
         else if (kind == "CONNECTED" || kind == "DISCONNECTED") session_changed();
         return false;
     }

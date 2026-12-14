@@ -1,4 +1,5 @@
 #pragma once
+#include "app_audio_source.h"
 #include <cstdint>
 #include <string>
 
@@ -41,11 +42,20 @@ void mute_source(bool mute) noexcept;
 void restore_source(const wchar_t* executable) noexcept;
 unsigned read(std::uint64_t reader, float* left, float* right, unsigned frames, float rate) noexcept;
 State state();
-// Sound from somewhere else in the place of what is captured (spotify_device.h): while it is
-// `on`, what is captured is not kept, and `push` fills the buffer, with frames of two floats
-// at `rate` Hz. One thread pushes.
-void set_external(bool on, unsigned rate) noexcept;
-void push(const float* interleaved, unsigned frames) noexcept;
+// Sound from somewhere else in the place of what is captured (spotify_device.h, youtube_music.h):
+// while the buffer is given to one of them, what is captured is not kept, and that one's `push`
+// fills the buffer, with frames of two floats at `rate` Hz. A push from any other than the one
+// the buffer is given to is let go, and so is one that comes while another writer is still in
+// the buffer (app_audio_source.h): there is one writer at a time, whoever thinks it is theirs.
+void set_source(Source source, unsigned rate) noexcept;
+void push(Source from, const float* interleaved, unsigned frames) noexcept;
+// Whose the buffer is now, and the count of frames (State::frames) from which its sound is that
+// one's: where it stood when that one's first writer took its turn, the one before having
+// left, so the last block of the one before is before it. `not_begun` from when the buffer
+// becomes another's until that writer comes: none of what is in it is the new one's yet.
+inline constexpr std::uint64_t not_begun = Ownership::not_begun;
+Source source() noexcept;
+std::uint64_t source_began() noexcept;
 // How far what was last pushed or captured is ahead of the reader that has read the most (in
 // frames), or a great many when nothing has read for a second: how much there is yet to hear.
 std::uint64_t ahead_frames() noexcept;
