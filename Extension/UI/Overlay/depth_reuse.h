@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <initializer_list>
 #include <vector>
@@ -123,6 +124,30 @@ private:
 struct DepthTracking {
     std::uint64_t generation{}, interval{};
     bool operator==(const DepthTracking&) const = default;
+};
+
+// The depth tap and submission must see the same switch. Odd intervals are
+// on, even ones off. A toggle can never pair an old interval with a new "on".
+class DepthTracker {
+public:
+    bool wanted() const noexcept { return (interval.load() & 1) != 0; }
+    void set_wanted(bool enable) noexcept {
+        // place() serializes writers under the shader settings lock.
+        if (enable != wanted()) ++interval;
+    }
+    void invalidate() noexcept { ++generation; }
+    DepthTracking snapshot() const noexcept {
+        const auto current = interval.load();
+        if (!(current & 1)) return {};
+        return {generation.load(), current};
+    }
+
+    bool follow_submission(bool drawing, bool inside_waiting) const noexcept {
+        return drawing || inside_waiting || wanted();
+    }
+
+private:
+    std::atomic<std::uint64_t> generation{1}, interval{};
 };
 
 // A list submitted while fully observed was already closed. Its barriers can't

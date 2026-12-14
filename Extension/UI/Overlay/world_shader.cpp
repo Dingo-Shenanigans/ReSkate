@@ -248,11 +248,7 @@ void refuse_heavy(screen_shader::detail::Budget& budget, std::string_view name, 
                    std::format("World shader {} of {} is off for this run: {}.", name, budget.owner, budget.why));
     place(asked()); // (its place to one waiting; nothing left on: the hooks rest)
 }
-std::atomic<bool> wanted{};      // a world shader is on
-std::atomic<std::uint64_t> depth_generation{1}, depth_interval{};
-detail::DepthTracking depth_tracking() noexcept {
-    return {depth_generation.load(), depth_interval.load()};
-}
+detail::DepthTracker depth_tracker;
 std::atomic<bool> body_wanted{}; // one asked for the body's coordinates (t5), and is not refused
 Shader* shader_of(Asked& a, std::string_view owner) {
     const auto found = std::find_if(a.shaders.begin(), a.shaders.end(), [&](const Shader& sh) { return sh.owner == owner; });
@@ -301,7 +297,7 @@ void place(Asked& a) {
     // Follow the x-ray pose while the body is asked for.
     if (body != body_wanted.load()) xray::prepare("world shader", body);
     body_wanted.store(body);
-    if (wanted.exchange(any) && !any) ++depth_interval;
+    depth_tracker.set_wanted(any);
 }
 // After the layers changed (set, cleared, the player's order or choices): their order, then their places. Under asked()'s
 // lock.
@@ -358,20 +354,19 @@ ComPtr<ListDepth> list_depth(ID3D12CommandList* list) noexcept {
     const HRESULT result = list->GetPrivateData(depth_history_key, &size, value.GetAddressOf());
     ComPtr<ListDepth> depth;
     if (SUCCEEDED(result) && value) depth.Attach(static_cast<ListDepth*>(value.Detach()));
-    else if (result != DXGI_ERROR_NOT_FOUND) ++depth_generation;
+    else if (result != DXGI_ERROR_NOT_FOUND) depth_tracker.invalidate();
     return depth;
 }
 
 void reset_depth(ID3D12GraphicsCommandList* list, bool succeeded) noexcept {
     if (!succeeded) return;
-    const auto recording = depth_tracking();
-    const bool observe = wanted.load();
+    const auto recording = depth_tracker.snapshot();
     auto depth = list_depth(list);
-    if (!depth && observe) {
+    if (!depth && recording.generation) {
         depth.Attach(new (std::nothrow) ListDepth);
         if (!depth || FAILED(list->SetPrivateDataInterface(depth_history_key, depth.Get()))) return;
     }
-    if (depth) depth.Get()->recording.reset(succeeded, observe ? recording : detail::DepthTracking{});
+    if (depth) depth.Get()->recording.reset(succeeded, recording);
 }
 
 // Picture and inside-draw bookkeeping belongs to one submission only.
@@ -817,7 +812,7 @@ bool snapshot_stencil(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, 
 bool depth_shaped(const D3D12_RESOURCE_DESC& d, std::uint32_t width, std::uint32_t height);
 void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) {
     const auto original = original_execute.load();
-    if (!lists || !count || (!active.load() && !inside_unsubmitted.load(std::memory_order_relaxed)))
+    if (!lists || !count || !depth_tracker.follow_submission(active.load(), inside_unsubmitted.load(std::memory_order_relaxed) != 0))
         return original(queue, count, lists);
     bool forwarded = false;
     try {
@@ -867,6 +862,15 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             return ordered;
         };
         if (!active.load(std::memory_order_relaxed)) {
+            // During a menu the tap still follows barriers. Remember which
+            // recordings were closed before a later toggle, without copying.
+            const auto stamp = depth_tracker.snapshot();
+            if (stamp.generation) {
+                for (UINT i = 0; i < count; ++i) {
+                    const auto depth = list_depth(lists[i]);
+                    if (depth) (void)depth.Get()->recording.at_submission(stamp);
+                }
+            }
             forward();
             return;
         }
@@ -972,13 +976,12 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             }
         }
         detail::DepthBatch world, scene;
-        const auto recording = depth_tracking();
-        const bool observe = wanted.load();
+        const auto recording = depth_tracker.snapshot();
         for (UINT i = 0; i < count; ++i) {
             // Every list contributes, including an earlier execution's recording
             // and lists with no picture or draw of ours.
             const auto depth = list_depth(lists[i]);
-            const auto* history = depth && observe ? depth.Get()->recording.at_submission(recording) : nullptr;
+            const auto* history = depth ? depth.Get()->recording.at_submission(recording) : nullptr;
             world.add(history, s.main_depth_hold);
             scene.add(history, s.scene_depth_hold);
             if (world.incomplete) s.depth_done = false;
@@ -1020,7 +1023,7 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
         const auto frame = s.frame;
         const bool ordered = forward();
         if (!ordered || s.queue != queue || s.scene_source != scene_source || s.frame != frame ||
-            recording != depth_tracking() || !active.load(std::memory_order_relaxed) || !wanted.load()) {
+            !recording.generation || recording != depth_tracker.snapshot() || !active.load(std::memory_order_relaxed)) {
             s.depth_done = false;
             return;
         }
@@ -3500,7 +3503,7 @@ void measure_heights(GroundTop ground_top) noexcept {
         auto& a = asked();
         std::array<float, 3> eye{};
         std::array<std::size_t, 2> next{};
-        bool measuring = wanted.load() && allowed.load();
+        bool measuring = depth_tracker.wanted() && allowed.load();
         {
             std::lock_guard lock(a.mutex);
             measuring = measuring && heights_wanted(a) && a.eye_known;
@@ -3683,7 +3686,7 @@ void allow(bool playing, bool in_menu) noexcept {
     }
     allowed.store(yes);
 }
-bool on() noexcept { return wanted.load(); }
+bool on() noexcept { return depth_tracker.wanted(); }
 void install(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* list) noexcept {
     if (!device || !queue || !list) return;
     auto& s = shared();
@@ -3695,7 +3698,7 @@ void install(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12GraphicsComm
     // Only where the hook would go: it goes in when a plugin first asks for a world shader (ensure_hooks).
     queue_table.store(*reinterpret_cast<void***>(queue));
     list_table.store(*reinterpret_cast<void***>(list));
-    if (wanted.load()) ensure_hooks(); // one asked for before the overlay's graphics were up
+    if (depth_tracker.wanted()) ensure_hooks(); // one asked for before the overlay's graphics were up
 }
 
 void present(std::uint32_t width, std::uint32_t height) noexcept {
@@ -3703,7 +3706,7 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
         auto& s = shared();
         std::lock_guard lock(s.mutex);
         const bool ready = original_execute.load() && original_reset.load() && !s.failed && s.queue;
-        active.store(ready && wanted.load() && allowed.load());
+        active.store(ready && depth_tracker.wanted() && allowed.load());
         tracking.store(active.load() && lists_followed.load());
         if (!active.load()) {
             s.active_frames = 0;
@@ -3729,7 +3732,7 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
                 s.view = {};
             }
             // Only retain a confirmed texture across a pause while shaders still want it.
-            if (!ready || !wanted.load()) s.scene_choice = {};
+            if (!ready || !depth_tracker.wanted()) s.scene_choice = {};
             // The layers' memories let go of, once the GPU is done with them: resting, nothing is drawn, so ready_layers (which
             // lets go of a layer's as it goes) never runs. The last world shader turned off kept its two textures (about
             // 127 MiB at 4K) until the next one came (the review, 2026-12-08).
@@ -3841,7 +3844,7 @@ void release() noexcept {
         std::lock_guard lock(s.mutex);
         active.store(false);
         tracking.store(false);
-        ++depth_generation;
+        depth_tracker.invalidate();
         // The overlay waits for the GPU before it tears down; ours went on the same queue.
         our_list.store(nullptr);
         s.list.Reset();
@@ -3987,7 +3990,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
             auto* const after = b.Aliasing.pResourceAfter;
             if (direct) {
                 const auto depth = list_depth(list);
-                auto* history = depth ? depth.Get()->recording.history(depth_tracking()) : nullptr;
+                auto* history = depth ? depth.Get()->recording.history(depth_tracker.snapshot()) : nullptr;
                 if (history) history->aliased(before, after, depth_layout);
             }
             if (!active.load(std::memory_order_relaxed)) return;
@@ -4011,7 +4014,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
         if (direct && !((b.Transition.StateBefore | b.Transition.StateAfter) & writes)) {
             if (const auto plane = depth_layout(resource)) {
                 const auto depth = list_depth(list);
-                auto* history = depth ? depth.Get()->recording.history(depth_tracking()) : nullptr;
+                auto* history = depth ? depth.Get()->recording.history(depth_tracker.snapshot()) : nullptr;
                 if (history) history->transition(resource, *plane, b.Transition.Subresource, b.Transition.StateAfter, split, xray::view_frame());
             }
         }
@@ -4060,7 +4063,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
                                                s.frame - s.finals_frame[static_cast<std::size_t>(known_final - s.finals.begin())] <= 4;
                         if (s.locked && kind == s.locked && final_one && !n.drawn_inside) {
                             const auto depth = list_depth(list);
-                            const auto* history = depth ? depth.Get()->recording.history(depth_tracking()) : nullptr;
+                            const auto* history = depth ? depth.Get()->recording.history(depth_tracker.snapshot()) : nullptr;
                             const auto* entry = history ? history->find(s.main_depth_hold) : nullptr;
                             const bool depth_done = history && !history->incomplete &&
                                 (entry && entry->depth.known ? detail::depth_readable(entry->depth.state) : s.depth_done);

@@ -231,6 +231,73 @@ int main() {
         submit({&read, &empty}, true, "a fully observed recording restores copying");
     }
     {
+        // The last shader goes off after a finish. The tap misses a write or
+        // alias. The shader can come back between taking the snapshot and
+        // consulting the recording, with no gap as a control.
+        using Recording = d::DepthRecording<unsigned*>;
+        using Note = d::DepthNote<unsigned*>;
+        unsigned a = 1, colour = 0;
+        for (bool alias : {false, true}) {
+            d::DepthTracker tracker;
+            tracker.set_wanted(true);
+            for (bool gap : {false, true}) {
+                Recording list;
+                const auto start = tracker.snapshot();
+                list.reset(true, start);
+                list.history(start)->transition(&a, a, Note::all_subresources, readable, false);
+                if (gap) tracker.set_wanted(false);
+                if (tracker.wanted()) {
+                    auto* note = list.history(tracker.snapshot());
+                    if (alias) note->aliased(&a, &colour, [](unsigned* texture) { return *texture; });
+                    else note->transition(&a, a, Note::all_subresources, written, false);
+                }
+                const auto first = tracker.snapshot();
+                tracker.set_wanted(true);
+                expect((first.generation == 0) == gap, "the tap and submission stop together");
+                expect((start != tracker.snapshot()) == gap, "only a toggle starts a different interval");
+                for (const auto stamp : {first, tracker.snapshot()}) {
+                    d::DepthBatch batch;
+                    batch.add(list.at_submission(stamp), &a);
+                    expect(batch.incomplete == gap && !batch.depth_ready() && !batch.stencil_ready(),
+                           "neither execution can trust a finish followed by a write or alias, even if missed");
+                }
+            }
+        }
+    }
+    {
+        using Recording = d::DepthRecording<unsigned*>;
+        unsigned a = 1;
+        for (bool inside_waiting : {false, true}) {
+            d::DepthTracker tracker;
+            expect(tracker.follow_submission(false, inside_waiting) == inside_waiting, "pending draws still submit with the tap off");
+            tracker.set_wanted(true);
+            Recording empty, open, read;
+            const auto menu = tracker.snapshot();
+            empty.reset(true, menu);
+            open.reset(true, menu);
+            tracker.set_wanted(true);
+            if (tracker.follow_submission(false, inside_waiting))
+                (void)empty.at_submission(tracker.snapshot());
+            tracker.set_wanted(false);
+            tracker.set_wanted(true);
+            const auto play = tracker.snapshot();
+            for (int frame = 0; frame < 600; ++frame) {
+                read.reset(true, play);
+                read.history(play)->transition(&a, a, d::DepthNote<unsigned*>::all_subresources, readable, false);
+                for (bool before : {false, true}) {
+                    d::DepthBatch batch;
+                    batch.add((before ? empty : read).at_submission(play), &a);
+                    batch.add((before ? read : empty).at_submission(play), &a);
+                    expect(batch.depth_ready() && batch.stencil_ready(), "a list first submitted in the menu survives a toggle");
+                    batch.add(open.at_submission(play), &a);
+                    expect(!batch.depth_ready() && !batch.stencil_ready(), "a list left open in the menu remains unknown");
+                }
+            }
+            tracker.invalidate();
+            expect(!empty.at_submission(tracker.snapshot()), "losing tracking also invalidates a menu submission");
+        }
+    }
+    {
         using Texture = std::shared_ptr<int>;
         std::weak_ptr<int> held;
         {
