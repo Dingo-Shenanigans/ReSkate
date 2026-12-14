@@ -118,24 +118,39 @@ private:
     }
 };
 
-// Owned by the command list. An observed Reset starts a known, empty recording.
-// Executing it, resting the shader and dropping frame notes do not end it.
-// A gap in barrier tracking invalidates even a recording that looked complete.
+// Losing the device or missing a private-data lookup invalidates all recordings.
+// Turning the last shader off ends just the current interval of barrier tracking.
+struct DepthTracking {
+    std::uint64_t generation{}, interval{};
+    bool operator==(const DepthTracking&) const = default;
+};
+
+// A list submitted while fully observed was already closed. Its barriers can't
+// change until a successful Reset, which we follow even with all shaders off.
 template <class Texture>
 struct DepthRecording {
-    void reset(bool succeeded, std::uint64_t generation) {
+    void reset(bool succeeded, DepthTracking stamp) {
         if (!succeeded) return;
         note.entries.clear();
         note.unnamed = note.incomplete = false;
-        observed = generation;
+        observed = stamp;
+        submitted = false;
     }
-    DepthNote<Texture>* history(std::uint64_t generation) {
-        return observed && observed == generation ? &note : nullptr;
+    DepthNote<Texture>* history(DepthTracking stamp) {
+        return observed.generation && observed == stamp ? &note : nullptr;
+    }
+    const DepthNote<Texture>* at_submission(DepthTracking stamp) {
+        if (!observed.generation || observed.generation != stamp.generation) return nullptr;
+        // A first submission after a gap can't vouch for an open recording.
+        if (!submitted && observed.interval != stamp.interval) return nullptr;
+        submitted = true;
+        return &note;
     }
 
 private:
     DepthNote<Texture> note;
-    std::uint64_t observed{};
+    DepthTracking observed{};
+    bool submitted{};
 };
 
 struct DepthBatch {

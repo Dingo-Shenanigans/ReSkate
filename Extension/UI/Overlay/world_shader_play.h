@@ -24,7 +24,7 @@ struct PlayClock {
             constexpr auto interruption_ms = 2500u;
             if (!stopped) stopped = now;
             // A brief interruption can end directly in a menu over the live level.
-            // Start its grace period here, once. Loading inside it still cancels resume.
+            // Start its grace period here, once. A load cancels the menu shortcut.
             if (menu && !menu_seen && playing && on && now - *stopped < interruption_ms) {
                 stopped = now;
                 paused = true;
@@ -41,7 +41,9 @@ struct PlayClock {
         }
         stopped.reset();
         menu_seen = false;
-        // A menu over a live level can resume at once. Short teleports can too.
+        // A menu over a live level can resume at once, however long it was open.
+        // Short interruptions (including a load in a menu) also resume within
+        // five seconds of the last tick in play, as they do for a teleport.
         if (!started) {
             started = now;
             on = paused || (last_allowed && now - *last_allowed < 5000);

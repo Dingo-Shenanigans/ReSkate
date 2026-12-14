@@ -19,6 +19,22 @@ constexpr std::size_t inside_draws = 4;
 // The copies: up to five a frame with an upscaler, so 32 cope with five frames queued (sixteen ran out from three).
 constexpr std::size_t copy_allocators = 32;
 
+// vkd3d-proton calls Reset during CreateCommandList, before we know the list's
+// address. We do know which allocator we gave it, and on which thread.
+class CreatingList {
+public:
+    explicit CreatingList(const void* allocator) noexcept : previous(current) { current = allocator; }
+    ~CreatingList() { current = previous; }
+    CreatingList(const CreatingList&) = delete;
+    CreatingList& operator=(const CreatingList&) = delete;
+
+    static bool owns(const void* allocator) noexcept { return current && current == allocator; }
+
+private:
+    static inline thread_local const void* current{};
+    const void* previous;
+};
+
 template <std::size_t N> struct AllocatorRing {
     // Each allocator's fence: the value its last list's batch signals (0 never used).
     std::array<std::uint64_t, N> fence{};

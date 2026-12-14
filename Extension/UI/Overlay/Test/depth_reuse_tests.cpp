@@ -152,14 +152,14 @@ int main() {
         using Recording = d::DepthRecording<unsigned*>;
         using Note = d::DepthNote<unsigned*>;
         unsigned a = 1, colour = 0;
-        std::uint64_t generation = 1;
+        d::DepthTracking tracking{1, 0};
         const auto record = [&](Recording& list, unsigned state) {
-            list.reset(true, generation);
-            list.history(generation)->transition(&a, a, Note::all_subresources, state, false);
+            list.reset(true, tracking);
+            list.history(tracking)->transition(&a, a, Note::all_subresources, state, false);
         };
         const auto submit = [&](std::initializer_list<Recording*> lists, bool ready, const char* what) {
             d::DepthBatch batch;
-            for (auto* list : lists) batch.add(list->history(generation), &a);
+            for (auto* list : lists) batch.add(list->at_submission(tracking), &a);
             expect(batch.depth_ready() == ready && batch.stencil_ready() == ready, what);
         };
         Recording read, write, alias, empty, unknown;
@@ -168,39 +168,66 @@ int main() {
         submit({&read, &write}, false, "a trailing write blocks both copies");
         record(read, readable);
         submit({&read, &write}, false, "a second execution still includes the original closed write");
-        write.reset(false, generation);
+        write.reset(false, tracking);
         submit({&read, &write}, false, "a failed Reset leaves the write intact");
-        write.reset(true, generation);
+        write.reset(true, tracking);
         submit({&read, &write}, true, "a successful Reset can replace the write with an empty list");
-        read.reset(true, generation);
+        read.reset(true, tracking);
         submit({&read}, false, "a discarded read cannot authorise its empty replacement");
 
         record(write, written);
-        alias.reset(true, generation);
-        alias.history(generation)->aliased(&a, &colour, [](unsigned* texture) { return *texture; });
+        alias.reset(true, tracking);
+        alias.history(tracking)->aliased(&a, &colour, [](unsigned* texture) { return *texture; });
         // Rest with both lists held. A different list is recorded entirely during
         // the rest. More than 4096 other lists cannot evict either recording.
         Recording during;
         record(during, written);
         std::vector<Recording> others(4097);
-        for (auto& list : others) list.reset(true, generation);
+        for (auto& list : others) list.reset(true, tracking);
         record(read, readable);
         submit({&read, &write}, false, "a held write survives a rest and frame note eviction");
         submit({&read, &during}, false, "a write recorded during the rest blocks a later read");
         submit({&read, &alias}, false, "a held named alias still reaches a finish before it");
         submit({&alias, &read}, true, "a repeated alias before the finish is harmless");
         submit({&read, &alias}, false, "replaying the alias after the finish still blocks the copy");
-        empty.reset(true, generation);
+        empty.reset(true, tracking);
         submit({&read, &empty}, true, "a fully observed empty list preserves the finish");
         submit({&read, &unknown}, false, "a list whose Reset was never observed could contain a write");
         submit({&unknown, &read}, false, "an unknown list makes either order ambiguous");
         submit({&read}, true, "missing history only blocks the affected batch");
-        ++generation; // the depth tap stopped forwarding barriers
+        // E was closed and submitted before the last shader went off. The
+        // game keeps executing it beside a fresh finish without resetting E.
+        Recording open;
+        open.reset(true, tracking);
+        ++tracking.interval;
+        for (int frame = 0; frame < 600; ++frame) {
+            record(read, readable);
+            submit({&empty, &read}, true, "an already submitted empty list before the finish survives a toggle");
+            submit({&read, &empty}, true, "an already submitted empty list after the finish survives a toggle");
+        }
+        submit({&read, &write}, false, "a submitted write still blocks a finish after a toggle");
+        submit({&write, &read}, true, "a submitted write before the finish is still known");
+        submit({&read, &alias}, false, "a submitted alias still blocks a finish after a toggle");
+        submit({&alias, &read}, true, "a submitted alias before the finish is still known");
+        submit({&open, &read}, false, "a recording open across the gap could contain an unseen write");
+        submit({&read, &open}, false, "submitting an unknown recording cannot make it known");
+        empty.reset(false, tracking);
+        submit({&read, &empty}, true, "failed Reset keeps the submitted recording");
+        empty.reset(true, {}); // Reset while tracking was off
+        submit({&read, &empty}, false, "a replacement recorded while off cannot inherit a closed history");
+        empty.reset(true, tracking);
+        submit({&read, &empty}, true, "an observed Reset restores copying");
+        write.reset(true, tracking);
+        ++tracking.interval;
         record(read, readable);
-        submit({&read, &empty}, false, "an unobserved interval invalidates even a previously empty list");
-        empty.reset(false, generation);
+        submit({&read, &write}, false, "an open replacement loses the old submission on Reset");
+        submit({&read, &empty}, true, "a closed list survives a second toggle");
+        ++tracking.generation; // device release or failed lookup
+        record(read, readable);
+        submit({&read, &empty}, false, "losing tracking invalidates even a submitted list");
+        empty.reset(false, tracking);
         submit({&read, &empty}, false, "a failed Reset cannot repair missing history");
-        empty.reset(true, generation);
+        empty.reset(true, tracking);
         submit({&read, &empty}, true, "a fully observed recording restores copying");
     }
     {
@@ -208,17 +235,18 @@ int main() {
         std::weak_ptr<int> held;
         {
             d::DepthRecording<Texture> list;
-            list.reset(true, 1);
+            const d::DepthTracking tracking{1, 0};
+            list.reset(true, tracking);
             auto texture = std::make_shared<int>(1);
             held = texture;
-            list.history(1)->transition(texture, 1, 0, readable, false);
+            list.history(tracking)->transition(texture, 1, 0, readable, false);
             texture.reset();
             expect(!held.expired(), "the recording keeps the texture identity alive");
-            list.reset(true, 1);
+            list.reset(true, tracking);
             expect(held.expired(), "replacing the recording releases its textures");
             texture = std::make_shared<int>(2);
             held = texture;
-            list.history(1)->transition(texture, 1, 0, readable, false);
+            list.history(tracking)->transition(texture, 1, 0, readable, false);
         }
         expect(held.expired(), "destroying the list releases its barrier history");
     }

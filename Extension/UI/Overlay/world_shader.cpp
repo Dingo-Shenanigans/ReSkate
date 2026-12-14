@@ -249,9 +249,10 @@ void refuse_heavy(screen_shader::detail::Budget& budget, std::string_view name, 
     place(asked()); // (its place to one waiting; nothing left on: the hooks rest)
 }
 std::atomic<bool> wanted{};      // a world shader is on
-// The depth tap stops forwarding barriers when no shader wants them. A recording
-// spanning that gap is unknown until its next successful Reset.
-std::atomic<std::uint64_t> depth_generation{1};
+std::atomic<std::uint64_t> depth_generation{1}, depth_interval{};
+detail::DepthTracking depth_tracking() noexcept {
+    return {depth_generation.load(), depth_interval.load()};
+}
 std::atomic<bool> body_wanted{}; // one asked for the body's coordinates (t5), and is not refused
 Shader* shader_of(Asked& a, std::string_view owner) {
     const auto found = std::find_if(a.shaders.begin(), a.shaders.end(), [&](const Shader& sh) { return sh.owner == owner; });
@@ -300,7 +301,7 @@ void place(Asked& a) {
     // Follow the x-ray pose while the body is asked for.
     if (body != body_wanted.load()) xray::prepare("world shader", body);
     body_wanted.store(body);
-    if (wanted.exchange(any) && !any) ++depth_generation;
+    if (wanted.exchange(any) && !any) ++depth_interval;
 }
 // After the layers changed (set, cleared, the player's order or choices): their order, then their places. Under asked()'s
 // lock.
@@ -363,14 +364,14 @@ ComPtr<ListDepth> list_depth(ID3D12CommandList* list) noexcept {
 
 void reset_depth(ID3D12GraphicsCommandList* list, bool succeeded) noexcept {
     if (!succeeded) return;
-    const auto generation = depth_generation.load();
+    const auto recording = depth_tracking();
     const bool observe = wanted.load();
     auto depth = list_depth(list);
     if (!depth && observe) {
         depth.Attach(new (std::nothrow) ListDepth);
         if (!depth || FAILED(list->SetPrivateDataInterface(depth_history_key, depth.Get()))) return;
     }
-    if (depth) depth.Get()->recording.reset(succeeded, observe ? generation : 0);
+    if (depth) depth.Get()->recording.reset(succeeded, observe ? recording : detail::DepthTracking{});
 }
 
 // Picture and inside-draw bookkeeping belongs to one submission only.
@@ -971,12 +972,13 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             }
         }
         detail::DepthBatch world, scene;
-        const auto generation = depth_generation.load();
+        const auto recording = depth_tracking();
+        const bool observe = wanted.load();
         for (UINT i = 0; i < count; ++i) {
             // Every list contributes, including an earlier execution's recording
             // and lists with no picture or draw of ours.
             const auto depth = list_depth(lists[i]);
-            const auto* history = depth ? depth.Get()->recording.history(generation) : nullptr;
+            const auto* history = depth && observe ? depth.Get()->recording.at_submission(recording) : nullptr;
             world.add(history, s.main_depth_hold);
             scene.add(history, s.scene_depth_hold);
             if (world.incomplete) s.depth_done = false;
@@ -1018,10 +1020,11 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
         const auto frame = s.frame;
         const bool ordered = forward();
         if (!ordered || s.queue != queue || s.scene_source != scene_source || s.frame != frame ||
-            generation != depth_generation.load() || !active.load(std::memory_order_relaxed) || !wanted.load()) {
+            recording != depth_tracking() || !active.load(std::memory_order_relaxed) || !wanted.load()) {
             s.depth_done = false;
             return;
         }
+        if (world.incomplete || scene.incomplete) ++s.outcomes["batches with incomplete depth history"];
         // The scene's stencil first, as soon as the batch that finished it has gone.
         if (scene.stencil.reused) {
             ++s.outcomes["the scene's stencil not copied: its memory reused after it was finished"];
@@ -1341,8 +1344,13 @@ bool build_list(Shared& s) {
                 say_failed("no command allocator.");
                 return false;
             }
-        if (FAILED(s.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s.allocators[0].Get(), nullptr, IID_PPV_ARGS(&s.list))) ||
-            FAILED(s.list->Close()) || FAILED(s.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s.fence)))) {
+        HRESULT created;
+        {
+            auto* const allocator = s.allocators[0].Get();
+            const detail::CreatingList creating(allocator);
+            created = s.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr, IID_PPV_ARGS(&s.list));
+        }
+        if (FAILED(created) || FAILED(s.list->Close()) || FAILED(s.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s.fence)))) {
             say_failed("no command list.");
             return false;
         }
@@ -2853,6 +2861,8 @@ void inside_list_reset(ID3D12GraphicsCommandList* list, const detail::InsideSlot
     settle_retiring(s);
 }
 HRESULT STDMETHODCALLTYPE hooked_reset(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator* allocator, ID3D12PipelineState* pipeline) {
+    // build_list holds s.mutex. Even inside_list_resetting would take it again.
+    if (detail::CreatingList::owns(allocator)) return original_reset.load()(list, allocator, pipeline);
     detail::InsideSlots<inside_ring>::Reset thrown{};
     if (inside_unsubmitted.load(std::memory_order_relaxed) > 0 && list != our_list.load(std::memory_order_relaxed)) thrown = inside_list_resetting(list);
     const HRESULT result = original_reset.load()(list, allocator, pipeline);
@@ -3977,7 +3987,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
             auto* const after = b.Aliasing.pResourceAfter;
             if (direct) {
                 const auto depth = list_depth(list);
-                auto* history = depth ? depth.Get()->recording.history(depth_generation.load()) : nullptr;
+                auto* history = depth ? depth.Get()->recording.history(depth_tracking()) : nullptr;
                 if (history) history->aliased(before, after, depth_layout);
             }
             if (!active.load(std::memory_order_relaxed)) return;
@@ -4001,7 +4011,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
         if (direct && !((b.Transition.StateBefore | b.Transition.StateAfter) & writes)) {
             if (const auto plane = depth_layout(resource)) {
                 const auto depth = list_depth(list);
-                auto* history = depth ? depth.Get()->recording.history(depth_generation.load()) : nullptr;
+                auto* history = depth ? depth.Get()->recording.history(depth_tracking()) : nullptr;
                 if (history) history->transition(resource, *plane, b.Transition.Subresource, b.Transition.StateAfter, split, xray::view_frame());
             }
         }
@@ -4050,7 +4060,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
                                                s.frame - s.finals_frame[static_cast<std::size_t>(known_final - s.finals.begin())] <= 4;
                         if (s.locked && kind == s.locked && final_one && !n.drawn_inside) {
                             const auto depth = list_depth(list);
-                            const auto* history = depth ? depth.Get()->recording.history(depth_generation.load()) : nullptr;
+                            const auto* history = depth ? depth.Get()->recording.history(depth_tracking()) : nullptr;
                             const auto* entry = history ? history->find(s.main_depth_hold) : nullptr;
                             const bool depth_done = history && !history->incomplete &&
                                 (entry && entry->depth.known ? detail::depth_readable(entry->depth.state) : s.depth_done);

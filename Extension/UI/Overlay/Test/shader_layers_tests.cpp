@@ -118,7 +118,7 @@ int main() {
         expect(tick(12500, true, false), "resume after a long menu");
         expect(tick(12600, true, true, false, true) && tick(13000, true, true, false, true), "replay draws over menu");
         expect(tick(13100, true, true) && !tick(13400, true, true) && !tick(14000, false, true, true),
-               "loading during a menu cancels immediate resume");
+               "loading during a menu cancels the long-menu shortcut");
         expect(!tick(21000, true, false) && !tick(22999, true, false) && tick(23000, true, false), "warm up again");
         expect(tick(23100, false, true, true, true) && tick(26100, false, true, true, true),
                "replay can draw even without a playable level");
@@ -133,6 +133,27 @@ int main() {
         expect(!tick(44000, true, false) && tick(46000, true, false), "warm up after that load");
         expect(tick(46100, true, true) && tick(46150, true, true, true) && !tick(53000, true, false) && tick(55000, true, false),
                "a long load still needs warm-up when no tick observed the end of menu grace");
+    }
+    {
+        // Time from the last tick in play, with a load during or after the
+        // menu's 250 ms grace period. A live menu alone has no time limit.
+        using dingosdk::world_shader::detail::PlayClock;
+        for (const unsigned load_at : {2150u, 2450u}) {
+            for (const unsigned away : {4999u, 5000u}) {
+                PlayClock timer;
+                timer.update(0, true, false);
+                expect(timer.update(2000, true, false), "playing before the menu");
+                timer.update(2100, true, true);
+                timer.update(load_at, false, true);
+                timer.update(load_at + 50, true, true);
+                expect(!timer.update(2550, true, true), "the shader rests once menu grace runs out");
+                const auto back = 2000u + away;
+                expect(timer.update(back, true, false) == (away < 5000), "a menu load keeps the teleport shortcut for less than five seconds");
+                if (away == 5000)
+                    expect(!timer.update(back + 1999, true, false) && timer.update(back + 2000, true, false),
+                           "at five seconds the full warm-up applies");
+            }
+        }
     }
     {
         Budget budget;

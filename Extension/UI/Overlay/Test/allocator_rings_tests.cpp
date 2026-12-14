@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <set>
+#include <thread>
 #include <vector>
 
 // Our lists' allocators in rings (allocator_rings.h): the shader's ring is its own, so the copies using all of theirs
@@ -48,6 +49,38 @@ Missed run(int queued, int copies, AllocatorRing<S>& shader_ring, AllocatorRing<
 } // namespace
 
 int main() {
+    {
+        // The backend calls Reset synchronously, before returning our list.
+        int ours{}, game{};
+        int resets{}, game_resets{};
+        const auto reset = [&](const int* allocator) {
+            ++resets;
+            if (!CreatingList::owns(allocator)) ++game_resets;
+        };
+        const auto create = [&](bool succeeds) {
+            const CreatingList creating(&ours);
+            reset(&ours);
+            return succeeds;
+        };
+        expect(create(true) && resets == 1 && game_resets == 0, "the first Reset goes straight to the backend once");
+        reset(&game);
+        expect(resets == 2 && game_resets == 1, "game Reset still tracked after creation");
+        expect(!create(false) && !CreatingList::owns(&ours), "failed creation also restores Reset tracking");
+        {
+            const CreatingList creating(&ours);
+            expect(!CreatingList::owns(&game), "another allocator on this thread is not ours");
+            bool other_thread{};
+            std::thread worker([&] { other_thread = CreatingList::owns(&ours); });
+            worker.join();
+            expect(!other_thread, "the guard is local to the creating thread");
+            {
+                const CreatingList nested(&game);
+                expect(CreatingList::owns(&game), "the nested creation uses its own allocator");
+            }
+            expect(CreatingList::owns(&ours), "returning from nested creation restores the outer guard");
+        }
+        expect(!CreatingList::owns(&ours) && !CreatingList::owns(nullptr), "no allocator is guarded after creation");
+    }
     {
         // Taken in turn, each free again once the GPU is past its fence.
         AllocatorRing<16> ring;
