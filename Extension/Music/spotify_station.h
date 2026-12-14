@@ -22,7 +22,9 @@ inline constexpr char playlist_name[] = "Spotify";
 // id after it.
 inline constexpr char playlist_prefix[] = "spotify:";
 // Whether the player uses Spotify here at all (an account on the game's device, or one kept
-// for it, or a sign-in for their playlists): its tiles and its row are only there when so.
+// for it, or an account Spotify would not play on the device, whose Spotify goes through its own
+// app (spotify_device::through_app), or a sign-in for their playlists): its tiles and its row
+// are only there when so.
 bool spotify_used() noexcept;
 // What the plain Spotify station's playlist is called among the stations (it starts none).
 inline constexpr char plain_station[] = "~plain";
@@ -77,6 +79,11 @@ void refresh_now_playing() noexcept;
 // Whether the game's music player is on one of them now, and which (-1: none). Any thread.
 bool active() noexcept;
 int current() noexcept;
+// Whether the game's Spotify device was given up on while one was on, and the first try at
+// starting the player's music again in Spotify's app is yet to be made (tick): what that try
+// starts is what is to play, and the game does not ask the app to play ahead of it as its own
+// music plays again (music_inject.cpp). Any thread.
+bool taking_over() noexcept;
 // Whether a menu of the game's is up (the music screen is one), as last seen while a station
 // is on (client_tick.cpp).
 void set_music_screen(bool open) noexcept;

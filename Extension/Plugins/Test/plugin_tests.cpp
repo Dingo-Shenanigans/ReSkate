@@ -99,8 +99,11 @@ struct FakeGame final : Game {
     unsigned batch_refusal_casts{};
     bool batch_refusal_accounting_valid{true};
     body_query::Request last_batch;
+    // The collision preset of every definition forwarded to the game, in order.
+    std::vector<owned_body::CollisionPreset> body_create_presets;
     std::string body_create(std::uint64_t owner, const owned_body::Definition& definition, owned_body::Handle& handle) override {
         ++body_create_calls;
+        body_create_presets.push_back(definition.collision);
         if (!owned_body::valid(definition) || owned.size() >= owned_body::retained_capacity) return "definition or capacity";
         if (!test_body_create_refusal.empty()) return test_body_create_refusal;
         ++body_creates;
@@ -426,6 +429,16 @@ struct FakeGame final : Game {
     std::vector<std::pair<std::string, std::string>> atmosphere_set;
     std::string set_atmosphere(const std::vector<std::pair<std::string, std::string>>& values) override {
         atmosphere_set.insert(atmosphere_set.end(), values.begin(), values.end());
+        return {};
+    }
+    std::vector<bool> foot_sounds_set;
+    std::string skater_foot_sounds(std::string_view, bool on) override {
+        foot_sounds_set.push_back(on);
+        return {};
+    }
+    std::vector<std::pair<bool, bool>> air_sounds_set; // on, flicks
+    std::string skater_air_sounds(std::string_view, bool on, bool flicks) override {
+        air_sounds_set.emplace_back(on, flicks);
         return {};
     }
     std::optional<std::uint32_t> surface_set;
@@ -840,6 +853,7 @@ struct FakeGame final : Game {
         calls.push_back(std::format("world {} {} {} {} {} {:.2f} {:.2f}", plugin, s->file, static_cast<int>(s->kind), s->bytes ? s->bytes->size() : 0,
                                     s->heights, s->values[0], s->values[47]));
         if (s->body) calls.push_back(std::format("world body {} {}", plugin, s->file));
+        if (s->memory) calls.push_back(std::format("world memory {} {}", plugin, s->file));
         if (s->data_most != dingosdk::screen_shader::world_data_most_bytes) calls.push_back(std::format("world room {} {}", plugin, s->data_most));
         if (s->layer != 0) calls.push_back(std::format("world layer {} {}", plugin, s->layer));
         return {};
@@ -2035,6 +2049,35 @@ void the_skater_surface_sound_is_set_for_some_fields() {
     check(!denied_environment.fake.surface_set, "a plugin without skater.control set no surface sound");
 }
 
+void the_skater_air_and_foot_sounds_are_kept_quiet_and_given_back() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("air-sounds", R"(
+        assert(reskate.skater.air_sounds(false))
+        assert(reskate.skater.air_sounds(false, true))
+        assert(not pcall(reskate.skater.air_sounds, 0), "on is a boolean")
+        assert(not pcall(reskate.skater.air_sounds, false, 1), "flicks is a boolean")
+        assert(not pcall(reskate.skater.air_sounds), "on is needed")
+        assert(reskate.skater.air_sounds(true))
+        assert(reskate.skater.foot_sounds(false))
+        assert(not pcall(reskate.skater.foot_sounds, "no"), "on is a boolean")
+        assert(reskate.skater.foot_sounds(true))
+    )", R"("skater.control")")});
+    running(host, "air-sounds", environment);
+    check(environment.fake.air_sounds_set == std::vector<std::pair<bool, bool>>{{false, false}, {false, true}, {true, false}},
+          "air_sounds passes quiet, quiet but for flicks, then the game's own, on");
+    check(environment.fake.foot_sounds_set == std::vector<bool>{false, true}, "foot_sounds passes quiet, then the game's own, on");
+    TestEnvironment denied_environment;
+    Host denied(denied_environment, Side::client);
+    denied.apply({script("air-sounds-denied", R"(
+        assert(not pcall(reskate.skater.air_sounds, false), "needs skater.control")
+        assert(not pcall(reskate.skater.foot_sounds, false), "needs skater.control")
+    )")});
+    running(denied, "air-sounds-denied", denied_environment);
+    check(denied_environment.fake.air_sounds_set.empty() && denied_environment.fake.foot_sounds_set.empty(),
+          "a plugin without skater.control kept no sound quiet");
+}
+
 void a_variant_can_wait_for_the_next_launch() {
     TestEnvironment environment;
     Host host(environment, Side::client);
@@ -2224,6 +2267,16 @@ void effects_require_resident_roots() {
     try { (void)parse_manifest(manifest(R"("world.physics.reuse")")); }
     catch (const std::exception&) { denied = true; }
     check(denied, "Body reuse does not come without the world physics permission");
+    // world.physics.collide only widens create, as reuse does, so like it it is refused without
+    // the world.physics permission that create needs.
+    std::string collide_alone;
+    try { (void)parse_manifest(manifest(R"("world.physics.collide")")); }
+    catch (const std::exception& error) { collide_alone = error.what(); }
+    check(collide_alone == "world.physics.collide also needs the world.physics permission",
+        "A manifest asking for world.physics.collide alone was not refused for the missing world.physics: " + collide_alone);
+    const auto collide = parse_manifest(manifest(R"("world.physics", "world.physics.collide")"));
+    check(collide.permissions.contains("world.physics.collide") && collide.permissions.contains("world.physics"),
+        "A manifest naming world.physics.collide does not load");
 }
 
 void expired_effects_return_their_quota() {
@@ -2625,6 +2678,12 @@ void plugin_approval_follows_the_plugins_own_files() {
           "Permissions come under a category each, the riskiest first");
     const auto sound = std::find_if(groups.begin(), groups.end(), [](const auto& g) { return g.category == "SOUND"; });
     check(sound != groups.end() && sound->phrases.size() == 2 && sound->risk == Risk::grey, "A category lists each of its permissions once");
+    // world.physics.collide is red like the world.physics it extends: both of the WORLD category's
+    // phrases are at its own risk, so the collide phrase is not listed among the lesser ones.
+    const auto collide_groups = permission_groups(parse_manifest(manifest(R"("world.physics", "world.physics.collide")")));
+    check(collide_groups.size() == 1 && collide_groups.front().category == "WORLD" && collide_groups.front().risk == Risk::red &&
+              collide_groups.front().phrases.size() == 2 && collide_groups.front().loud == 2,
+          "world.physics.collide is not rated red beside world.physics");
     const auto input_groups = permission_groups(parse_manifest(manifest(R"("input", "input.write")")));
     check(input_groups.size() == 1 && input_groups.front().category == "INPUT" &&
           input_groups.front().phrases.size() == 2 && input_groups.front().risk == Risk::amber &&
@@ -2671,6 +2730,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         if (name == "world.physics.reuse") requested = R"("world.physics", "world.physics.reuse")";
         if (name == "world.physics.follow") requested = R"("world.physics", "skater.teleport", "world.physics.follow")";
         if (name == "effects.game") requested = R"("effects", "effects.game")";
+        if (name == "world.physics.collide") requested = R"("world.physics", "world.physics.collide")";
         const auto requested_prompt = approval_prompt(permission_groups(parse_manifest(manifest(requested))));
         check(requested_prompt.find("\n- ") != std::string::npos && requested_prompt.find("No special permissions") == std::string::npos,
               "A request for " + std::string(name) + " has a capability summary");
@@ -2683,10 +2743,21 @@ void plugin_approval_follows_the_plugins_own_files() {
         if (name == "hud.score")
             check(requested_prompt.find("its own tricks and points in skate.'s score HUD (they never count)") != std::string::npos,
                   "The score HUD permission says what it shows never counts");
+        if (name == "world.physics.collide")
+            check(requested_prompt.find("physical bodies that hit traffic too, and push them around") != std::string::npos &&
+                      requested_prompt.find("carry your skater") == std::string::npos,
+                  "The collide permission says its bodies hit traffic");
         if (name == "world.physics.follow")
-            check(requested_prompt.find("carry your skater") != std::string::npos && requested_prompt.find("Teleport your skater") != std::string::npos,
+            check(requested_prompt.find("carry your skater") != std::string::npos && requested_prompt.find("Teleport your skater") != std::string::npos &&
+                      requested_prompt.find("hit traffic") == std::string::npos,
                   "The follow permission says a body can carry the skater, beside the teleport it needs");
     }
+
+    const auto both = approval_prompt(permission_groups(parse_manifest(manifest(
+        R"("world.physics", "world.physics.collide", "world.physics.follow", "skater.teleport")"))));
+    check(both.find("hit traffic") != std::string::npos && both.find("carry your skater") != std::string::npos &&
+              both.find("Teleport your skater") != std::string::npos,
+          "A plugin asking for both collision and follow discloses traffic, carrying the skater and teleporting");
 
     // Every requested permission group contributes a capability summary, while the card remains bounded.
     {
@@ -2694,7 +2765,9 @@ void plugin_approval_follows_the_plugins_own_files() {
         for (const auto name : known_permissions()) all += (all.empty() ? "\"" : ", \"") + std::string(name) + "\"";
         const auto everything = permission_groups(parse_manifest(manifest(all)));
         const auto prompt = approval_prompt(everything);
-        check(prompt.size() < 3000, "Summaries for every capability stay concise enough for the question");
+        // A ceiling on the wording, not a size anything shows: this is the worst case, a plugin asking for every
+        // permission, which no real plugin does.
+        check(prompt.size() < 3500, "Summaries for every capability stay concise enough for the question");
         for (const auto& group : everything)
             check(approval_prompt(std::vector<PermissionGroup>{group}).find("\n- ") != std::string::npos,
                   "The question summarizes requested capabilities for " + group.category);
@@ -2717,7 +2790,7 @@ void plugin_approval_follows_the_plugins_own_files() {
         maximal_manifest += ", " + domains + "}";
         const auto maximal_groups = permission_groups(parse_manifest(maximal_manifest));
         const auto maximal_prompt = approval_prompt(maximal_groups);
-        check(maximal_prompt.size() < 3000, "Maximum domain names do not expand the concise prompt");
+        check(maximal_prompt.size() < 3500, "Maximum domain names do not expand the concise prompt");
         const auto maximal_web = std::find_if(maximal_groups.begin(), maximal_groups.end(), [](const auto& group) { return group.category == "WEB"; });
         const auto first_host = std::string(62, 'a') + "0." + std::string(63, 'b') + "." + std::string(63, 'c') + "." + std::string(61, 'd');
         check(maximal_web != maximal_groups.end() &&
@@ -3022,9 +3095,10 @@ void plugins_command_every_step_when_the_tick_precedes_the_synchronizer() {
     }
 }
 // How a plugin learns, before it relies on it, that this runtime queues a second command:
-// reskate.world.physics.limits() returns {pending_commands = 2}. A runtime whose inbox holds one
+// reskate.world.physics.limits() returns {pending_commands = 2, ...}. A runtime whose inbox holds one
 // command has no limits function. It needs world.physics like every other call there, runs on
-// the client only, and nothing readable without the permission says the number.
+// the client only, and nothing readable without the permission says the number. It also lists the
+// collision presets create takes, so a plugin can tell a runtime with them from one without.
 void plugins_read_how_many_commands_a_body_holds_pending() {
     TestEnvironment environment;
     Host host(environment, Side::client);
@@ -3034,10 +3108,19 @@ void plugins_read_how_many_commands_a_body_holds_pending() {
         assert(type(limits) == "table" and getmetatable(limits) == nil, "limits is a plain table")
         assert(type(limits.pending_commands) == "number" and limits.pending_commands == 2, "limits did not say the inbox holds two pending commands")
         local count = 0
-        for key in limits do assert(key == "pending_commands", key); count += 1 end
-        assert(count == 1, "limits says more than it was asked to")
+        for key in limits do assert(key == "pending_commands" or key == "collision_presets", key); count += 1 end
+        assert(count == 2, "limits says more than it was asked to")
+        local presets = limits.collision_presets
+        assert(type(presets) == "table" and getmetatable(presets) == nil and #presets == 2 and presets[1] == "world" and presets[2] == "camera",
+            "limits did not list the world and camera collision presets")
+        local entries = 0
+        for _ in presets do entries += 1 end
+        assert(entries == 2, "the preset list has entries beyond its two names")
         limits.pending_commands = 9
+        presets[1], presets[3] = "all", "terrain"
         assert(P.limits().pending_commands == 2, "a plugin changed what limits returns")
+        local again = P.limits().collision_presets
+        assert(#again == 2 and again[1] == "world" and again[2] == "camera", "a plugin changed the preset list limits returns")
         assert(not pcall(P.limits, 1) and not pcall(P.limits, {}), "limits takes no arguments")
         -- What it says is true of submit: the next sample's command queues behind a pending one.
         local h = assert(P.create({mass = 12, inertia = v(2, 3, 4), position = v(0, 2, 0), rotation = {0, 0, 0, 1},
@@ -3269,6 +3352,88 @@ void native_body_permission_and_client_boundary_are_enforced() {
     server.apply({server_plugin});
     running(server, "server-body", server_environment);
     check(server_environment.fake.body_creates == 0 && server_environment.fake.body_reuse_requests.empty(), "server reached native body creation");
+}
+
+// create's collision_preset: only the strings "world" and "camera", never a number or another
+// name, so no raw mask can be expressed. "world" (and no field) is today's body and needs only
+// world.physics; "camera" also needs world.physics.collide, checked before anything is created or
+// counted. The preset reaches the game as asked for, with options and with reuse too.
+void plugins_choose_a_body_collision_preset() {
+    const std::string definition = R"(
+        local P, v = reskate.world.physics, vector.create
+        local function d(preset)
+            return {mass = 12, inertia = v(2, 3, 4), position = v(0, 2, 0), rotation = {0, 0, 0, 1},
+                capsules = {{a = v(0, 0, 0), b = v(0, .5, 0), radius = .1}}, collision_preset = preset}
+        end
+        local function refused_value(preset)
+            local ok, why = pcall(P.create, d(preset))
+            assert(not ok and string.find(why, 'collision_preset is "world" or "camera"', 1, true), tostring(preset) .. ": " .. tostring(why))
+        end
+        local bad = {1, 0x40080303, 0x101, 0, true, false, {}, {"camera"}, "World", "CAMERA", "camera ", " world", "", "all", "terrain",
+            "static", "camera\0", vector.create(1, 0, 0)}
+    )";
+    {
+        TestEnvironment environment;
+        Host host(environment, Side::client);
+        host.apply({script("preset-world-only", definition + R"(
+            assert(type(P.create(d(nil))) == "userdata", "a definition without a preset was refused")
+            assert(select("#", P.create(d("world"))) == 1, "naming world changed plain create")
+            for _, value in bad do refused_value(value) end
+            local ok, why = pcall(P.create, d("camera"))
+            assert(not ok and string.find(why, 'reskate.world.physics.create collision_preset "camera" needs the "world.physics.collide" permission', 1, true),
+                tostring(why))
+            ok, why = pcall(P.create, d("camera"), {reuse = false})
+            assert(not ok and string.find(why, "world.physics.collide", 1, true), tostring(why))
+            local body, none, origin = P.create(d("world"), {reuse = false})
+            assert(type(body) == "userdata" and none == nil and origin == "allocated", "world with options needs only world.physics")
+            reskate.log("world needs no new permission")
+        )", R"("world.physics")")});
+        running(host, "preset-world-only", environment);
+        const auto& fake = environment.fake;
+        check(environment.logged("world needs no new permission"), environment.all());
+        check(fake.body_create_calls == 3 && fake.body_creates == 3 && fake.body_reuse_requests.size() == 1 &&
+            fake.body_create_presets == std::vector<owned_body::CollisionPreset>(3, owned_body::CollisionPreset::world),
+            "a refused preset reached the game, or a world body did not reach it as world");
+    }
+    {
+        TestEnvironment environment;
+        Host host(environment, Side::client);
+        host.apply({script("preset-camera", definition + R"(
+            for _, value in bad do refused_value(value) end
+            assert(type(P.create(d("camera"))) == "userdata", "camera was refused with world.physics.collide")
+            assert(type(P.create(d("world"))) == "userdata" and type(P.create(d(nil))) == "userdata", "world was refused with world.physics.collide")
+            local body, none, origin = P.create(d("camera"), {reuse = false})
+            assert(type(body) == "userdata" and none == nil and origin == "allocated", "camera with options")
+            local reused, why, how = P.create(d("camera"), {reuse = true})
+            assert(type(reused) == "userdata" and why == nil and how == "reused", "camera with reuse")
+            reskate.log("camera chosen")
+        )", R"("world.physics", "world.physics.collide", "world.physics.reuse")")});
+        running(host, "preset-camera", environment);
+        const auto& fake = environment.fake;
+        using owned_body::CollisionPreset;
+        check(environment.logged("camera chosen"), environment.all());
+        check(fake.body_create_presets == std::vector<CollisionPreset>{CollisionPreset::camera, CollisionPreset::world, CollisionPreset::world,
+            CollisionPreset::camera, CollisionPreset::camera} && fake.body_reuse_requests.size() == 2 &&
+            !fake.body_reuse_requests[0].second && fake.body_reuse_requests[1].second,
+            "the preset or the reuse flag did not reach the game as asked");
+    }
+    {
+        // Without the permission, camera with reuse is refused before the tick's one reuse request is spent.
+        TestEnvironment environment;
+        Host host(environment, Side::client);
+        host.apply({script("preset-reuse-no-collide", definition + R"(
+            local ok, why = pcall(P.create, d("camera"), {reuse = true})
+            assert(not ok and string.find(why, "world.physics.collide", 1, true), tostring(why))
+            local body, none, how = P.create(d("world"), {reuse = true})
+            assert(type(body) == "userdata" and none == nil and how == "reused", "the refused camera reuse spent the tick's reuse")
+            reskate.log("camera reuse refused first")
+        )", R"("world.physics", "world.physics.reuse")")});
+        running(host, "preset-reuse-no-collide", environment);
+        const auto& fake = environment.fake;
+        check(environment.logged("camera reuse refused first") && fake.body_reuse_requests.size() == 1 &&
+            fake.body_create_presets == std::vector<owned_body::CollisionPreset>{owned_body::CollisionPreset::world},
+            "a camera reuse without world.physics.collide reached the game\n" + environment.all());
+    }
 }
 
 // world.physics.follow is known, needs world.physics (checked first) and skater.teleport, because a
@@ -7934,6 +8099,8 @@ void plugins_run_a_world_shader() {
         local values = {}
         for i = 1, 48 do values[i] = i / 2 end
         assert(reskate.world.shader("shaders/tint.hlsl", {values = values, heights = true}))
+        assert(reskate.world.shader("shaders/tint.dxil", {memory = true}))
+        assert(not pcall(reskate.world.shader, "shaders/tint.dxil", {memory = 1}), "memory is true or false")
         assert(reskate.world.shader("shaders/tint.dxil"))
         local data = buffer.create(32)
         buffer.writef32(data, 0, 1.5)
@@ -7994,6 +8161,7 @@ void plugins_run_a_world_shader() {
           "HLSL reaches the game with its values and the heights asked for\n" + environment.all());
     check(game.called(std::format("world world shaders/tint.dxil 2 {} false 0.00 0.00", files.at("shaders/tint.dxil").size())),
           "DXIL reaches the game as DXIL, with no heights unless asked\n" + environment.all());
+    check(game.called("world memory world shaders/tint.dxil"), "Its memory is asked for\n" + environment.all());
     check(game.called("world data world 32 1.50") && game.called("world data world none"), "Its data as float4s, and none");
     check(game.called("world data world 16 2.50 at 7") && game.called("world data world 16 2.50 at 4095") &&
               game.called("world data world 16 2.50 at 16383"), "Part of its data, from a float4 on\n" + environment.all());
@@ -8014,7 +8182,7 @@ void plugins_run_a_world_shader() {
     )"}})});
     ticks(host, environment, 1);
     check(environment.logged("[sneaky] world false false false false false false"), "world.shader is needed\n" + environment.all());
-    check(!game.called("world sneaky") && !game.called("world data sneaky") && !game.called("world anchor sneaky"),
+    check(!game.called("world sneaky") && !game.called("world memory sneaky") && !game.called("world data sneaky") && !game.called("world anchor sneaky"),
           "Nothing of a plugin without it reaches the game");
     check(std::count(game.calls.begin(), game.calls.end(), std::string("world shaders")) == listed, "Nor does it see the world shaders on");
     check(!game.called("world body world"), "The body is not asked for by a plugin without skater.read");
@@ -11250,6 +11418,7 @@ int main() {
         run(a_plugin_holds_a_trainer_preset);
         run(a_plugin_reads_the_replay_time);
         run(the_skater_surface_sound_is_set_for_some_fields);
+        run(the_skater_air_and_foot_sounds_are_kept_quiet_and_given_back);
         run(the_time_of_day_and_world_controls_are_read);
         run(ui_value_reservations_enforce_limits_and_collisions);
         run(plugins_publish_only_their_own_ui_values);
@@ -11264,6 +11433,7 @@ int main() {
         run(plugins_command_every_step_when_the_tick_precedes_the_synchronizer);
         run(plugins_reuse_their_own_parked_bodies);
         run(native_body_permission_and_client_boundary_are_enforced);
+        run(plugins_choose_a_body_collision_preset);
         run(world_physics_follow_needs_its_permissions_and_says_what_it_does);
         run(world_physics_follow_is_refused_without_its_permission);
         run(world_physics_follow_checks_its_arguments_and_forwards_the_answer);

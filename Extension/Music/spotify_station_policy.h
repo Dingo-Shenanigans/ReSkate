@@ -40,4 +40,73 @@ constexpr OnEntry on_entry(bool has_playlist, Picked picked, bool device, bool f
     if (device) return OnEntry::start_radio;
     return first ? OnEntry::play : OnEntry::nothing;
 }
+
+// The game's own Spotify device was given up on while a station of Spotify's was on (Spotify
+// refused the keys to its songs, spotify_device.h): the Spotify app on this computer takes over.
+// The first try comes this long after the device stops, for Spotify to see that it has gone
+// (asked sooner, the app may ask the device that is no longer there); the others this long
+// apart, so many in all, while none of the app's sound comes.
+inline constexpr std::uint64_t take_over_after_ms = 1500, take_over_again_ms = 3000;
+inline constexpr int most_take_overs = 3;
+// A playlist the game asked the device for no longer ago than this is the one it stopped over
+// (it gives up within seconds of the songs asked of it): that one is started in the app. An older
+// one is not what the player was hearing last (they have picked in Spotify's app since).
+inline constexpr std::uint64_t picked_for_device_ms = 60'000;
+// The app's sound is coming when the last of what is taken from it is louder than this (samples
+// of -1 to 1).
+inline constexpr float heard_level = 0.001f;
+// Whether the app's sound is coming, by what has come of it since the last look: `frames` frames
+// (two samples each) in `samples`, some of it louder than heard_level. With none new it is not
+// coming, however loud the last that came was.
+inline bool sound_comes(const float* samples, unsigned frames) noexcept {
+    for (unsigned i = 0; i < frames * 2; ++i)
+        if (samples[i] > heard_level || samples[i] < -heard_level) return true;
+    return false;
+}
+
+// What came of asking for the playlist the game last asked the device for to be started in the
+// app (spotify_web.h's play_again_here): started; none to start (not signed in, none picked
+// lately, or the player has moved on in it since they picked it); or cancelled, the player
+// having asked something else of their music since the device stopped.
+enum class Playlist { started, none, cancelled };
+// Whether the player's music is still one to start again for them: as they had left it when
+// the device stopped (their selection then, `stopped_for`, is the one now), and not stopped by
+// themselves by then (`stopped_paused`: a pause that came just before the device was given up
+// on is already in that selection). A player who wants music and has no playlist to start
+// again (they skipped since they picked) is still wanted: the app is asked to play.
+constexpr bool wanted(std::uint64_t selection, std::uint64_t stopped_for, bool stopped_paused) noexcept { return selection == stopped_for && !stopped_paused; }
+enum class TakeOver {
+    let_go,   // the player has asked something else of their music since: nothing, and no more tries
+    wait,     // the game has the music paused, or the playlist is on its way: nothing for now, not counted as a try
+    heard,    // the app's sound is coming: nothing to do, and no more tries
+    playlist, // the playlist the game last asked the device for is asked to be started in the app
+    play,     // the app is asked to play what it has
+};
+// One try, the `tries`-th (from 0). `wanted` (above): the player had not stopped their music
+// when the device stopped, and has asked nothing of it since (they have not paused, skipped,
+// picked or left: external_player's selection is as it was); otherwise the tries are over, and
+// their music is left as they have it. `held`: the game has their music paused by itself
+// (external_player::game_paused: the game's music is paused, a menu say), or the playlist of the
+// first try is still on its way: in line for Spotify's thread, being started (the look for the
+// player to start it on can take longer than the time between two tries), or held for later,
+// having met that pause or a wait Spotify asked for (spotify_web::start_kept). Nothing is
+// started under that, nor is the app asked to play another song ahead of the playlist, and the
+// try is made again later. `heard` when the app's sound is coming;
+// `start_playlist` is asked on the first try only (a second start would begin the playlist's
+// song over), and says what came of it: with none to start the app is asked to play what it
+// has, and one cancelled ends the tries like `wanted` being false (the player asked something
+// else in the moment between).
+template <class StartPlaylist> constexpr TakeOver take_over(bool wanted, bool held, bool heard, int tries, StartPlaylist&& start_playlist) {
+    if (!wanted) return TakeOver::let_go;
+    if (held) return TakeOver::wait;
+    if (heard) return TakeOver::heard;
+    if (tries == 0) {
+        switch (start_playlist()) {
+        case Playlist::started: return TakeOver::playlist;
+        case Playlist::cancelled: return TakeOver::let_go;
+        case Playlist::none: break;
+        }
+    }
+    return TakeOver::play;
+}
 } // namespace dingosdk::spotify_station::policy

@@ -1,4 +1,5 @@
 #include "external_player.h"
+#include "external_player_policy.h"
 #include "plex_web.h"
 #include "spotify_device.h"
 #include "youtube_music.h"
@@ -30,7 +31,9 @@ Track current;
 // (Each with whose session it was for when it was sent: the station may have gone on to
 // another's by the time it is done, and a pause for the one left is still for it.)
 std::deque<std::pair<Command, std::string>> commands;
-std::atomic<std::uint64_t> revision_value{};
+std::atomic<std::uint64_t> revision_value{}, selection_value{};
+std::atomic<bool> game_paused_value{};
+policy::OwnStop own_stop;
 std::atomic<bool> running{}, stopping{};
 std::thread worker;
 
@@ -265,10 +268,52 @@ std::int64_t position_now(const Track& track) noexcept {
     return track.duration_ms >= 0 ? std::min(at, track.duration_ms) : at;
 }
 std::uint64_t revision() noexcept { return revision_value.load() + (spotify_device::revision() << 24) + (youtube_music::revision() << 40) + (youtube_music::on() ? 1ull << 62 : 0); }
-void send(Command command) noexcept {
-    if (youtube_music::on()) return youtube_music::send(command);
-    if (!others() && spotify_device::connected()) return spotify_device::send(command);
+std::uint64_t selection() noexcept { return selection_value.load(std::memory_order_acquire); }
+void selected() noexcept { selection_value.fetch_add(1, std::memory_order_release); }
+bool paused_by_player() noexcept { return own_stop.stopped(); }
+// (Said before the selection is counted, here and in send: one who reads the selection and
+// then this, as the device does when it is given up on, never has the newer selection with the
+// older answer. With the older selection, what it starts is let go as for any that changed.)
+void picked() noexcept {
+    own_stop.asked(false);
+    selected();
+}
+void device_asked() noexcept { own_stop.device_asked(); }
+void device_said(bool plays) noexcept { own_stop.device_said(plays); }
+void device_sound() noexcept { own_stop.device_sound(); }
+bool game_paused() noexcept { return game_paused_value.load(std::memory_order_relaxed); }
+void game_paused(bool paused) noexcept { game_paused_value.store(paused, std::memory_order_relaxed); }
+void send(Command command, bool players) noexcept {
+    const auto to = policy::route(youtube_music::on(), others(), spotify_device::connected());
+    // (Whether the player it goes to is playing, for the one button: looked at once, and all
+    // that is decided by it below is decided by that one look. external_player_policy.h.)
+    bool playing{};
+    if (command == Command::toggle) {
+        try {
+            if (to == policy::Route::youtube) playing = youtube_music::now().playing;
+            else if (to == policy::Route::device) playing = spotify_device::now().playing;
+            else {
+                std::lock_guard lock(mutex);
+                playing = current.playing;
+            }
+        } catch (...) {}
+    }
+    // (The game's own device is told which of the two the one button is: resolved.)
+    command = policy::resolved(to, command, playing);
+    if (players) {
+        // (Whether they have stopped their music, or asked for it. Said before it is counted:
+        // picked.)
+        own_stop.asked(policy::stops(command, playing));
+        selected();
+    }
+    if (to == policy::Route::youtube) return youtube_music::send(command);
+    if (to == policy::Route::device) return spotify_device::send(command);
     try {
+        // (The game's Spotify device takes the playing back by itself once it is on again after
+        // its connection to Spotify dropped, SpotifyHelper/src/lib.rs. Not what was paused or
+        // skipped meanwhile: that comes here, the device having no account on it, and the
+        // device is told of it. external_player_policy.h.)
+        if (policy::lets_device_go(to, command, playing)) spotify_device::let_go();
         {
             std::lock_guard lock(mutex);
             std::string app;

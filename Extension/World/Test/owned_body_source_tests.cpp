@@ -1092,7 +1092,26 @@ void the_next_steps_command_queues_behind_a_pending_one_in_the_service() {
 
 #include "body_prepare_source_fixture.inc"
 #include "body_reuse_source_fixture.inc"
+#include "body_collision_preset_source_fixture.inc"
 #include "body_follow_source_fixture.inc"
+
+// The motion callback checks the body's shapes again on each step, including after reuse
+// has changed which collision preset they carry.
+void follow_checks_the_preset_of_a_reactivated_body() {
+    FollowFixture f;
+    f.park_slot();
+    f.definition.collision = CollisionPreset::camera;
+    CreateReport report;
+    check(f.reuse(f.handle, report).empty() && report.origin == Origin::reused, "could not bring the body back with the camera preset");
+    check(f.start().empty(), "the skater could not follow a body with the camera preset");
+    std::array<float, 16> out{};
+    check(f.serve(out) && bit_equal(out, f.expected(follow_seat)), "the camera body did not carry the skater");
+    set_collides(f, shape_index, world_mask);
+    check(!f.serve(out) && following(), "the follow did not skip a step with the body's old mask");
+    set_collides(f, shape_index, camera_mask);
+    check(f.serve(out), "the follow did not resume with the body's current mask");
+    stop_follow(owner, f.handle);
+}
 
 // Two pending commands through the actual produce(), the synchronizer hook's body, with the
 // reuse fixture's recording setters standing in for the native force and torque calls. The
@@ -1325,9 +1344,19 @@ int main() {
         run("a_failed_setter_bars_reuse_after_a_clean_park", a_failed_setter_bars_reuse_after_a_clean_park);
         run("a_body_parked_too_recently_is_pending_not_allocated", a_body_parked_too_recently_is_pending_not_allocated);
         run("reactivation_writes_hold_the_service_lock", reactivation_writes_hold_the_service_lock);
+        run("collision_preset_masks_are_the_build_headers", collision_preset_masks_are_the_build_headers);
+        run("the_world_preset_writes_and_checks_todays_mask", the_world_preset_writes_and_checks_todays_mask);
+        run("the_camera_preset_writes_and_checks_its_own_mask", the_camera_preset_writes_and_checks_its_own_mask);
+        run("an_arming_write_that_did_not_hold_is_refused", an_arming_write_that_did_not_hold_is_refused);
+        run("reuse_refuses_an_arming_write_that_left_zero", reuse_refuses_an_arming_write_that_left_zero);
+        run("arming_rechecks_every_shape_through_wake", arming_rechecks_every_shape_through_wake);
+        run("release_parks_a_camera_body_to_zero_masks", release_parks_a_camera_body_to_zero_masks);
+        run("reuse_arms_the_preset_asked_for_now", reuse_arms_the_preset_asked_for_now);
+        run("an_unnamed_preset_is_refused_before_anything", an_unnamed_preset_is_refused_before_anything);
         run("the_producer_applies_two_pending_commands_each_in_its_own_step", the_producer_applies_two_pending_commands_each_in_its_own_step);
         run("a_faulting_setter_on_the_first_pending_command_rejects_the_second", a_faulting_setter_on_the_first_pending_command_rejects_the_second);
         run("the_producer_expires_each_pending_command_by_its_own_deadline", the_producer_expires_each_pending_command_by_its_own_deadline);
+        run("follow_checks_the_preset_of_a_reactivated_body", follow_checks_the_preset_of_a_reactivated_body);
         run("follow_starts_and_fills_the_target_for_the_anchored_rig_only", follow_starts_and_fills_the_target_for_the_anchored_rig_only);
         run("follow_skips_a_step_while_the_service_lock_is_held", follow_skips_a_step_while_the_service_lock_is_held);
         run("follow_lease_runs_out_and_is_reported_once", follow_lease_runs_out_and_is_reported_once);

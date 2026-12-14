@@ -89,6 +89,10 @@ std::string state_json() {
     device["connected"] = spotify_device::connected();
     device["in_use"] = spotify_device::in_use();
     device["text"] = spotify_device::status();
+    // Why it is off, for the page to say what to do (restarting brings back only one of them).
+    using spotify_device::Off;
+    const auto off = spotify_device::off();
+    device["off"] = std::string(off == Off::keys_refused ? "keys_refused" : off == Off::not_premium ? "not_premium" : off == Off::fault ? "fault" : off == Off::refused_before ? "refused_before" : "");
     out["device"] = std::move(device);
     const auto account_state = spotify_web::state();
     Json account = Json::object();
