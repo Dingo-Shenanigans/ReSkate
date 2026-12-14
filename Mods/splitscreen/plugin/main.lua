@@ -88,11 +88,17 @@ if is_guest and reskate.input.set_guest_rumble then
     reskate.input.set_guest_rumble(cur_rumble)
 end
 
--- Synchronize host settings persistence on startup (Show FPS, Verbose Logging)
+-- Synchronize host settings persistence on startup (Show FPS, Verbose Logging, Target Minimum FPS)
 if not is_guest then
     if reskate.graphics.set_show_fps then
         local s_fps = reskate.storage.get("show_fps")
         if s_fps ~= nil then reskate.graphics.set_show_fps(s_fps) end
+    end
+    if reskate.graphics.set_target_framerate then
+        local s_tfps = reskate.storage.get("target_fps")
+        if type(s_tfps) == "number" and s_tfps >= 30 and s_tfps <= 240 then
+            reskate.graphics.set_target_framerate(string.format("%d FPS", math.floor(s_tfps + 0.5)))
+        end
     end
     if reskate.process.set_verbose_logging then
         local s_verb = reskate.storage.get("verbose_logging")
@@ -2066,12 +2072,14 @@ local function build_splitscreen_menu(ui)
             if next_fps ~= shown_fps then
                 pending_target_fps = next_fps
                 pending_target_fps_at = os.clock()
+                reskate.storage.set("target_fps", next_fps)
             end
         elseif fps_btn == 3 then
             local next_fps = math.min(240, math.floor(shown_fps / 5) * 5 + 5)
             if next_fps ~= shown_fps then
                 pending_target_fps = next_fps
                 pending_target_fps_at = os.clock()
+                reskate.storage.set("target_fps", next_fps)
             end
         end
         ui:note("Minimum target FPS (30-240, +/- 5 FPS). All instances stay equalized at or above this target when headroom allows.")
