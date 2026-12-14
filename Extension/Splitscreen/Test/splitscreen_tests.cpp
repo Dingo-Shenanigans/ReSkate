@@ -4,6 +4,7 @@
 #include "Extension/Splitscreen/splitscreen_perf_model.h"
 #include "Extension/Splitscreen/splitscreen_scaling_model.h"
 #include "Extension/Splitscreen/splitscreen_press_latch.h"
+#include "Extension/Splitscreen/splitscreen_loopback_transport.h"
 #include "Engine/Core/Log/types.h"
 #include "Engine/Core/Platform/splitscreen_paths.h"
 #include "Launcher/game_settings.h"
@@ -3292,6 +3293,84 @@ static void test_bug007_menu_press_latch() {
     std::cout << "  [PASS] BUG-007 menu press latch, guest cursor isolation, and viewport pointer guard\n";
 }
 
+static void test_bug008_offline_loopback_transport() {
+    constexpr std::uint64_t host_id = 0x0110000100000001ull;
+    constexpr std::uint64_t p2_id = 0x0110000100000002ull;
+    constexpr std::uint64_t p3_id = 0x0110000100000003ull;
+    constexpr std::size_t max_pkt = 65536;
+
+    LoopbackTransport host;
+    CHECK(host.listen(0, 3));
+    const std::uint16_t port = host.bound_port();
+    CHECK(port != 0);
+
+    // Self-connection must be rejected.
+    LoopbackTransport self_client;
+    CHECK(!self_client.connect(host_id, port, host_id));
+
+    LoopbackTransport p2;
+    LoopbackTransport p3;
+    CHECK(p2.connect(host_id, port, p2_id));
+    CHECK(p3.connect(host_id, port, p3_id));
+
+    // Pump until host sees both guests connected.
+    for (int i = 0; i < 100; ++i) {
+        host.poll(host_id, max_pkt);
+        p2.poll(p2_id, max_pkt);
+        p3.poll(p3_id, max_pkt);
+        if (host.peers().size() == 2 && p2.any_connected() && p3.any_connected()) break;
+        Sleep(5);
+    }
+    CHECK(host.peers().size() == 2);
+    CHECK(p2.any_connected());
+    CHECK(p3.any_connected());
+
+    // Bidirectional framed messaging (including a 12 KB payload like cosmetics/world state).
+    const std::vector<std::uint8_t> hello_p2{1, 2, 3, 4, 5};
+    std::vector<std::uint8_t> big_reply(12000, 0xAB);
+    CHECK(p2.send(host_id, hello_p2, true));
+    CHECK(host.send(p3_id, big_reply, true));
+
+    std::vector<LoopbackTransport::Message> host_rx;
+    std::vector<LoopbackTransport::Message> p3_rx;
+    for (int i = 0; i < 100; ++i) {
+        host.poll(host_id, max_pkt);
+        p2.poll(p2_id, max_pkt);
+        p3.poll(p3_id, max_pkt);
+        for (auto& m : host.take_inbox()) host_rx.push_back(std::move(m));
+        for (auto& m : p3.take_inbox()) p3_rx.push_back(std::move(m));
+        if (!host_rx.empty() && !p3_rx.empty()) break;
+        Sleep(5);
+    }
+    CHECK(host_rx.size() == 1);
+    CHECK(host_rx[0].peer == p2_id);
+    CHECK(host_rx[0].bytes == hello_p2);
+    CHECK(p3_rx.size() == 1);
+    CHECK(p3_rx[0].peer == host_id);
+    CHECK(p3_rx[0].bytes == big_reply);
+
+    // Clean disconnect and reconnect of P2 on the same offline Steam ID.
+    p2.stop();
+    for (int i = 0; i < 50 && host.peers().size() == 2; ++i) {
+        host.poll(host_id, max_pkt);
+        Sleep(5);
+    }
+    CHECK(host.peers().size() == 1);
+
+    CHECK(p2.connect(host_id, port, p2_id));
+    for (int i = 0; i < 100 && host.peers().size() < 2; ++i) {
+        host.poll(host_id, max_pkt);
+        p2.poll(p2_id, max_pkt);
+        Sleep(5);
+    }
+    CHECK(host.peers().size() == 2);
+
+    p2.stop();
+    p3.stop();
+    host.stop();
+    std::cout << "  [PASS] BUG-008 offline splitscreen loopback TCP transport (host + multi-guest + reconnect)\n";
+}
+
 int main() {
     test_horizontal_split();
     test_horizontal_split_preserve_16_9();
@@ -3350,6 +3429,7 @@ int main() {
     test_bug003_singleplayer_profile_redirect_bypass();
     test_splitscreen_paths_helpers();
     test_bug007_menu_press_latch();
+    test_bug008_offline_loopback_transport();
     std::cout << "All splitscreen unit tests passed!\n";
     return 0;
 }
