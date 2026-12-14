@@ -81,6 +81,33 @@ void reuse_compares_the_shape_bit_for_bit_and_names_its_outcomes() {
     const CreateReport report;
     check(report.origin == Origin::allocated && report.miss == ReuseMiss::none, "a default report claims a reuse or a miss");
 }
+// A body collides by one of two fixed, named presets. A definition that names none is today's
+// "world" body; any other value is no definition at all. Reuse keeps a parked body's shape, not
+// its preset: the re-activation writes the preset now asked for.
+void collision_presets_are_fixed_names_and_the_default_is_world() {
+    Definition d;
+    check(d.collision == CollisionPreset::world, "a definition that names no preset is not a world body");
+    d.count = 1;
+    d.capsules[0] = {{0, 0, 0}, {0, 1, 0}, .1f};
+    d.mass = 12;
+    d.inertia = {2, 3, 4};
+    d.rotation = {0, 0, 0, 1};
+    check(valid(d), "the world preset was refused");
+    auto camera = d;
+    camera.collision = CollisionPreset::camera;
+    check(valid(camera), "the camera preset was refused");
+    check(same_shape(d, camera) && same_shape(camera, d), "a different preset stopped a parked body coming back");
+    for (const auto raw : {2, 3, 0xff}) {
+        auto bad = d;
+        bad.collision = static_cast<CollisionPreset>(raw);
+        check(!valid(bad), "a preset that is not one of the named ones was accepted");
+    }
+    check(std::string_view(name(CollisionPreset::world)) == "world" && std::string_view(name(CollisionPreset::camera)) == "camera",
+        "a collision preset's name changed");
+    check(name(static_cast<CollisionPreset>(2)) == nullptr, "an unnamed preset got a name");
+    check(collision_presets.size() == 2 && collision_presets[0] == CollisionPreset::world && collision_presets[1] == CollisionPreset::camera,
+        "the list of collision presets changed");
+}
 void uncertain_allocations_stay_quarantined_after_confirmed_subset_cleanup() {
     AllocationProgress allocation;
     check(allocation.quarantine(false) && allocation.quarantine(true), "unknown body allocation called cleanly parked");
@@ -677,6 +704,7 @@ int main() {
     try {
         definitions_are_bounded_and_have_no_gameplay_defaults();
         reuse_compares_the_shape_bit_for_bit_and_names_its_outcomes();
+        collision_presets_are_fixed_names_and_the_default_is_world();
         uncertain_allocations_stay_quarantined_after_confirmed_subset_cleanup();
         commands_bound_the_combined_impulse_and_force();
         observed_predecessor_targets_only_the_next_real_callback();

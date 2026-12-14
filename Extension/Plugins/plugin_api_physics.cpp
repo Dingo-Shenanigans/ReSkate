@@ -130,8 +130,24 @@ struct PhysicsApi {
     }
     static int create(lua_State* L) {
         auto& p = plugin(L);
-        fields(L, 1, {"capsules", "mass", "inertia", "position", "rotation"});
+        fields(L, 1, {"capsules", "mass", "inertia", "position", "rotation", "collision_preset"});
         Definition d;
+        lua_getfield(L, 1, "collision_preset");
+        if (!lua_isnil(L, -1)) {
+            // Only an actual string naming a fixed preset, as probe_batch's query_preset: numbers
+            // are not coerced and no raw native mask can be expressed. No field is "world".
+            std::size_t size{};
+            const char* text = lua_type(L, -1) == LUA_TSTRING ? lua_tolstring(L, -1, &size) : nullptr;
+            bool known{};
+            for (const auto preset : collision_presets)
+                if (text && std::string_view(text, size) == name(preset)) { d.collision = preset; known = true; }
+            if (!known) luaL_error(L, "collision_preset is \"world\" or \"camera\"");
+            // camera makes the body solid against more than the static world, traffic among it, so
+            // it is its own consent, checked before any reuse counter or native work.
+            if (d.collision == CollisionPreset::camera)
+                need(L, p, "world.physics.collide", "reskate.world.physics.create collision_preset \"camera\"");
+        }
+        lua_pop(L, 1);
         d.mass = number_field(L, 1, "mass");
         d.inertia = vec_field(L, 1, "inertia");
         d.position = vec_field(L, 1, "position");
@@ -198,14 +214,22 @@ struct PhysicsApi {
     // What a client of the command inbox may rely on, read before it relies on it. A runtime
     // whose inbox holds one pending command has no limits function at all, so its absence is the
     // answer there. pending_commands: submit takes the command for a sample's epoch and, while
-    // that one is still queued, the next sample's behind it. The tables read and receipt return
-    // are unchanged, for callers that allow-list their fields.
+    // that one is still queued, the next sample's behind it. collision_presets: the names create's
+    // collision_preset takes, in order; a runtime whose limits has no such list has only today's
+    // world bodies. limits itself may gain keys, so a caller ignores the ones it does not know.
+    // The tables read and receipt return are unchanged, for callers that allow-list their fields.
     static int limits(lua_State* L) {
         (void)plugin(L);
         if (lua_gettop(L) != 0) luaL_error(L, "limits takes no arguments");
-        lua_createtable(L, 0, 1);
+        lua_createtable(L, 0, 2);
         lua_pushinteger(L, static_cast<int>(pending_capacity));
         lua_setfield(L, -2, "pending_commands");
+        lua_createtable(L, static_cast<int>(collision_presets.size()), 0);
+        for (std::size_t i = 0; i < collision_presets.size(); ++i) {
+            lua_pushstring(L, name(collision_presets[i]));
+            lua_rawseti(L, -2, static_cast<int>(i + 1));
+        }
+        lua_setfield(L, -2, "collision_presets");
         return 1;
     }
     static int submit(lua_State* L) {
