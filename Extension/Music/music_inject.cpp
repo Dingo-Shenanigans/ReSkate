@@ -271,6 +271,9 @@ std::uint64_t process_hook(std::uintptr_t player, std::uintptr_t mixer) {
     float voice_rate{};
     std::uintptr_t buffer{};
     std::uint64_t reader{};
+    // (And which of the station's files was the last begun: what a block of its sound made
+    // here is of, whatever is begun while it is made and counted.)
+    const auto own_file = own_song.file();
     __try {
         const auto voice = player + at<std::uint16_t>(player + ac::player_voices) + std::size_t{at<std::uint8_t>(player + ac::player_voice)} * ac::voice_size;
         if (const auto state = at<std::uint8_t>(voice + ac::voice_state); state != 0 && state != 5) {
@@ -319,7 +322,7 @@ std::uint64_t process_hook(std::uintptr_t player, std::uintptr_t mixer) {
             if (replace(reader, buffer, frames, channels, rate)) {
                 const auto replaced_at = GetTickCount64();
                 last_replaced.store(replaced_at, std::memory_order_relaxed);
-                if (stations_own) own_song.taken(replaced_at);
+                if (stations_own) own_song.taken(own_file, replaced_at);
                 replaced_blocks.fetch_add(1, std::memory_order_relaxed);
                 replaced_frames.fetch_add(frames, std::memory_order_relaxed);
                 if (seen) seen->replaced.fetch_add(1, std::memory_order_relaxed);

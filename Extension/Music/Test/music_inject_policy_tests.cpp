@@ -214,6 +214,145 @@ int main() {
         check(kept == 0, "a file begun beside a block being counted, two thousand times: the song after it has proven nothing");
     }
 
+    {
+        // The seventh review of 2026-12-14. B is named and gives one block, C is named while
+        // that block is being counted (or just after it was), and C's own first block comes
+        // 600 ms later, with a speaker going all the while. B's block is B's, whenever C was
+        // named: C is still loading after it, and C's time starts at C's own first block.
+        // (Named while B was itself still loading, C changed nothing, B's block cleared
+        // "loading" for both, and the 600 ms since B's block were counted as C's.)
+        const auto trace = [](bool during, std::uint64_t c_for, std::uint64_t look) {
+            OwnSong song;
+            song.begun(); // (B)
+            const auto b = song.file(); // (B's first block comes)
+            if (during) song.begun(); // (C, while it is counted)
+            song.taken(b, 1'000);
+            if (!during) song.begun(); // (C, just after it)
+            blocks(song, 1'600, 1'600 + c_for); // (C; `blocks` reads the file as each comes)
+            return song.stopped(1'600 + c_for + look, false);
+        };
+        check(!trace(false, 400, 700) && !trace(false, 400, 5'000), "C named after B's first block and taken for 400 ms: not a pause");
+        check(!trace(true, 400, 700) && !trace(true, 400, 5'000), "C named while B's first block is counted, and taken for 400 ms: not a pause either");
+        check(!trace(false, 1'000, 699) && trace(false, 1'000, 700), "C named after B's first block and taken for a second: stopped 700 ms after its last sound");
+        check(!trace(true, 1'000, 699) && trace(true, 1'000, 700), "C named while B's first block is counted, and taken for a second: the same");
+        check(!trace(true, 990, 700) && !trace(false, 990, 700), "(just under a second of C: not yet, in either order)");
+    }
+    {
+        // The same after a song that played, with Spotify paused for it: C named while B's
+        // first block is counted is loading after that block, and takes nothing of A's proof
+        // or of B's time.
+        OwnSong song;
+        song.begun(); // (A)
+        blocks(song, 1'000, 2'500);
+        check(song.stopped(3'200, false), "(A played and stopped)");
+        song.begun(); // (B)
+        check(song.stopped(4'000, true), "(B loading: the pause there is stays)");
+        const auto b = song.file();
+        song.begun(); // (C, as B's first block is counted)
+        song.taken(b, 4'000);
+        check(!song.stopped(4'000, true) && !song.stopped(4'000, false), "B's first block, with C named beside it: B's sound, so no longer stopped");
+        check(always(song, 4'000, 30'000, false, false), "and C is loading after it: no pause comes of it, however long it takes");
+        blocks(song, 4'600, 5'000);
+        check(always(song, 5'000, 30'000, false, false) && always(song, 5'000, 30'000, true, false), "C taken for 400 ms, 600 ms after B's block: C has proven nothing");
+        blocks(song, 30'000, 31'000);
+        check(always(song, 31'000, 31'699, false, false) && always(song, 31'700, 40'000, false, true), "C taken for a second later on: one that can stop");
+    }
+    {
+        // The same file begun again while its first block is counted is a file of its own
+        // too: the block is of the first asking, and the second starts anew.
+        OwnSong song;
+        song.begun();
+        const auto once = song.file();
+        song.begun();
+        check(song.file() != once, "a file begun while another is loading: a file of its own");
+        song.taken(once, 1'000);
+        check(song.file() != once, "(the block of the one before it leaves the last file begun as it is)");
+        blocks(song, 1'010, 1'900); // (of the second, 900 ms: on its own not a second)
+        check(always(song, 1'900, 6'000, false, false), "its time starts at its own first block, not at the one counted before it");
+    }
+    {
+        // A block of a song gone by, counted after the song that followed it has given sound,
+        // says nothing of that one: it is not that song's first block again, and the song is
+        // not loading again by it.
+        OwnSong song;
+        song.begun(); // (A)
+        blocks(song, 1'000, 2'500);
+        const auto a = song.file(); // (a block of A comes)
+        song.begun(); // (B)
+        blocks(song, 2'600, 3'200); // (B's first 600 ms, on another audio thread)
+        song.taken(a, 3'200); // (A's block, counted late)
+        blocks(song, 3'210, 3'700); // (and 500 ms more of B: 1,100 ms in all)
+        check(always(song, 3'700, 4'399, false, false) && always(song, 4'400, 9'000, false, true), "a late block of the song before: the song after it keeps its time and what it has proven");
+        check(song.stopped(9'000, true), "(and is not loading by it)");
+    }
+    {
+        // However many files are begun with no sound between, the song is loading: the
+        // numbers go around, and never onto the one of the file that last gave sound.
+        OwnSong song;
+        song.begun();
+        blocks(song, 1'000, 2'500);
+        bool loading = true;
+        for (int begun = 0; begun < 1'000; ++begun) {
+            song.begun();
+            if (song.stopped(60'000, false) || !song.stopped(60'000, true)) loading = false;
+        }
+        check(loading, "a thousand files begun and none of them sounding: loading throughout, and the pause there is stays");
+        song.taken(70'000);
+        check(!song.stopped(70'000, true) && always(song, 70'000, 90'000, false, false), "the last of them sounds: its first block, with nothing proven");
+        // (And each of a long run of songs is its own, around the numbers many times.)
+        OwnSong many;
+        bool own = true;
+        for (std::uint64_t at = 0; at < 500; ++at) {
+            const auto from = 10'000 + at * 10'000;
+            many.begun();
+            if (many.stopped(from, false)) own = false; // (loading)
+            blocks(many, from, from + 400);
+            if (many.stopped(from + 2'000, false)) own = false; // (400 ms: proves nothing)
+            blocks(many, from + 3'000, from + 4'000);
+            if (!many.stopped(from + 4'700, false)) own = false; // (a second: stops)
+        }
+        check(own, "five hundred songs one after the other: each loads, proves itself and stops on its own");
+    }
+    {
+        // The reviewer's order with two threads: an audio thread reads B's file and counts
+        // B's first block while the game's thread names C beside it. Whichever gets there
+        // first, the block is B's and C is loading after both: C taken for 400 ms then,
+        // 600 ms after B's block, has proven nothing.
+        constexpr int songs = 2'000;
+        std::vector<OwnSong> each(songs);
+        std::atomic<int> asked{-1}, came{-1}, counted{-1};
+        std::atomic<bool> over{};
+        std::thread audio([&] {
+            int done = -1;
+            while (!over.load(std::memory_order_acquire)) {
+                const int at = asked.load(std::memory_order_acquire);
+                if (at == done) { std::this_thread::yield(); continue; }
+                auto& song = each[static_cast<std::size_t>(at)];
+                const auto b = song.file();
+                came.store(at, std::memory_order_release);
+                song.taken(b, 1'000);
+                counted.store(at, std::memory_order_release);
+                done = at;
+            }
+        });
+        int lost = 0, counted_for_c = 0;
+        for (int at = 0; at < songs; ++at) {
+            auto& song = each[static_cast<std::size_t>(at)];
+            song.begun(); // (B)
+            asked.store(at, std::memory_order_release);
+            while (came.load(std::memory_order_acquire) != at) std::this_thread::yield();
+            song.begun(); // (C, beside B's first block)
+            while (counted.load(std::memory_order_acquire) != at) std::this_thread::yield();
+            if (song.stopped(60'000, true)) ++lost; // (nothing has proven anything)
+            blocks(song, 1'600, 2'000);
+            if (song.stopped(2'700, false) || song.stopped(60'000, true)) ++counted_for_c;
+        }
+        over.store(true, std::memory_order_release);
+        audio.join();
+        check(lost == 0, "(B's one block proves nothing)");
+        check(counted_for_c == 0, "C named beside B's first block, two thousand times: C's 400 ms never count as a second");
+    }
+
     if (failures == 0) std::printf("music_inject_policy: all passed\n");
     return failures == 0 ? 0 : 1;
 }
