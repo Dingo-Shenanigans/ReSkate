@@ -1,7 +1,0 @@
-{
-  "name": "Splitscreen",
-  "version_number": "1.0.0",
-  "website_url": "https://github.com/japressley8/ReSkate-Splitscreen",
-  "description": "Local 2-4 Player Splitscreen Co-Op for ReSkate with isolated controllers, multi-monitor layouts, offline loopback, and auto-optimized graphics.",
-  "dependencies": []
-}
