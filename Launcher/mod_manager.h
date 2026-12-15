@@ -38,6 +38,23 @@ struct OtherPackageInstalled : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// Thrown when a mod going into its folder would take back a change of it that the game left for its next
+// start (install_later, remove_later), and that change cannot be taken back: a file of the waiting copy is
+// open, so the copy cannot leave the queue, the list of mods to uninstall cannot be read or changed (or is
+// over 1 MiB, longer than any list written here), or a copy an earlier install could not put back, noted to go
+// back at the next start, cannot be called off.
+// Nothing was changed. Its own kind, so the in-game Mod Manager shows it as it is rather than putting the
+// update aside too, which would have to change the same queue that is in use.
+struct WaitingChangeInUse : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+// Thrown when a change gives up waiting for the queue's lock (queue_lock_name): the game or the launcher held it past
+// the limit. Nothing was changed. A WaitingChangeInUse, so the in-game Mod Manager does not put the update aside instead,
+// and an uninstall there is not noted for the next start instead: either would wait for the same lock again, as long.
+struct QueueBusy : WaitingChangeInUse {
+    using WaitingChangeInUse::WaitingChangeInUse;
+};
+
 using Progress = std::function<void(float fraction)>;
 
 struct InstallOptions {
@@ -52,7 +69,8 @@ struct InstallOptions {
     bool require_content{};
 };
 
-// Installs `source` (a .zip, or a folder) as Mods/<name> and returns <name>.
+// Installs `source` (a .zip, or a folder) as Mods/<name> and returns <name>, which never ends in '.' or ' ' (Windows
+// drops those from a folder's name), cut to 64 characters or not.
 // The mod is the shallowest folder holding layout.toc, reskate-levels.json,
 // reskate-plugin.json or parks/<map>.park.json, else the shallowest holding manifest.json or
 // reskate-mod.json. Thunderstore's manifest.json, icon.png, README.md and
@@ -60,17 +78,28 @@ struct InstallOptions {
 // folder deeper. A top-level mod takes the archive's name without a trailing
 // version ("Team-Map-1.0.0.zip" installs as Team-Map). With `replace`, an
 // installed mod of the same name is deleted for good once the new copy is in, unless its folder
-// name is cut to the limit and its manifest.json names another package (OtherPackageInstalled).
-// Throws a user-facing message; a failed or cancelled install leaves the Mods folder as it was.
+// name is cut to the limit and its manifest.json names another package (OtherPackageInstalled). A file
+// (not a folder) of that name is never replaced.
+// The install is what was asked for last, so it takes back an update or uninstall of the mod that the
+// game left waiting for its next start (install_later, remove_later); one that cannot be taken back fails it
+// (WaitingChangeInUse). Throws a user-facing message; a failed or cancelled install leaves the Mods folder,
+// and what waits, as it was. A cancel that comes while the install waits for the queue's lock still stops it.
+// Should the installed copy, set aside in Mods/.reskate-replaced, not go back into its folder, it stays there
+// and the next start puts it back (apply_pending), unless a copy of the mod goes in before that start: an install
+// or a skipped folder's move calls it off. Should what it took back fail to wait again, the message says so.
 std::string install(const std::filesystem::path& mods_root, const std::filesystem::path& source, bool replace,
                     const Progress& progress, const std::atomic<bool>& cancel, const InstallOptions& options = {});
 
-// Moves Mods/<name> to the Recycle Bin. Throws a user-facing message.
+// Moves Mods/<name> to the Recycle Bin. Throws a user-facing message. What is set aside for the mod that a start
+// would put back once its folder is empty is deleted first: a copy an install could not put back (noted to go back),
+// and, with an update of it waiting for the next start, the copy a start set aside while an update went in, or an older
+// ReSkate's start left in that queue (<name>.replaced). While one cannot be, the uninstall is refused
+// (WaitingChangeInUse): left, it came back as the mod.
 void remove(const std::filesystem::path& mods_root, const std::string& name);
 // The same for several, in one shell operation: the Recycle Bin takes about a third less time for
 // forty folders that way than asked for each (2.2 s against 1.5 s, measured 2026-11-14). Stops at
 // the first that will not go, or is no mod folder here: returns the ones that went, in the order
-// given, and `failure` says why it stopped (empty when all went). Does not throw for those.
+// given, and `failure` says why it stopped (empty when all went), as remove() would have. Does not throw for those.
 std::vector<std::string> remove_many(const std::filesystem::path& mods_root, const std::vector<std::string>& names, std::string& failure);
 
 // A folder in the Mods folder holding a mod the game passes by without a word. mods::scan_mods
@@ -100,11 +129,17 @@ std::vector<SkippedFolder> skipped_folders(const mods::ModList& list) noexcept;
 // takes them. Nothing is copied or deleted: a folder left holding only empty folders is removed,
 // one holding anything else stays (when the mod takes its name, as "<folder> (rest)"). Returns the
 // new name. Throws a user-facing message, or AlreadyInstalled when a folder of that name is in Mods.
+// Like install(), it is what was asked for last, so it takes back a change of <name> that the game left
+// waiting for its next start (WaitingChangeInUse when that cannot be done, before anything moved). The folders
+// are read holding the queue's lock, and the page calls this as the player clicks, so while the game or the
+// launcher is changing what waits, it says so at once rather than waiting.
 std::string fix_skipped(const std::filesystem::path& mods_root, const std::string& folder);
 // For a skipped folder that is a second copy (SkippedFolder::copy): moves the installed copy to the
-// Recycle Bin, where it can be restored, and this one's mod to Mods/<name> as fix_skipped does.
-// Returns the name. Throws a user-facing message.
-std::string replace_with_skipped(const std::filesystem::path& mods_root, const std::string& folder);
+// Recycle Bin, where it can be restored, and this one's mod to Mods/<name> as fix_skipped does, taking
+// back what waits for <name> the same way. `offered` is the row the player chose from (skipped_folders):
+// should the folder or the installed copy no longer be what it showed (another install went in since, say),
+// nothing is moved and the message asks to look at the list again. Returns the name. Throws a user-facing message.
+std::string replace_with_skipped(const std::filesystem::path& mods_root, const SkippedFolder& offered);
 // Moves a skipped folder to the Recycle Bin, where it can be restored: a second copy of a mod that
 // is installed. Throws a user-facing message.
 void remove_skipped(const std::filesystem::path& mods_root, const std::string& folder);
@@ -133,14 +168,27 @@ std::vector<std::string> orphaned_dependencies(const std::filesystem::path& mods
 // copy of a mod as a folder there, and the mods to uninstall in its remove.txt, a folder name a
 // line. apply_pending makes them; the launcher calls it before each launch's merge.
 inline constexpr char pending_folder[] = ".reskate-pending";
-// Installs `source` as install() does, into the pending folder, and returns the mod's name. A
-// removal waiting for the same mod is dropped: the update is what was asked for last. A copy that
-// would replace another package (OtherPackageInstalled) is refused and does not wait; apply_pending
-// checks again at the start, as the folder can hold another package by then.
+// The game and the launcher both change what waits, and the launcher's Mods page works while the game
+// runs, so every change of the queue (install_later, remove_later, an install or a skipped folder's move
+// taking back what waits, apply_pending) holds a mutex both processes take. This is its name, the same for
+// a Mods folder however its path is spelt (case, links, its pending folder given instead), and another for
+// another Mods folder. A change that waits for it over 30 s fails with a user-facing message (QueueBusy).
+std::wstring queue_lock_name(const std::filesystem::path& mods_root);
+// Installs `source` as install() does, into the pending folder, and returns the mod's name. Only for a
+// mod that is installed: the game puts an update aside when it holds the mod's files, and apply_pending
+// drops a waiting copy whose mod is gone, so one for a mod not installed is refused here and does not
+// wait. A removal waiting for the same mod is dropped: the update is what was asked for last. A copy
+// that would replace another package (OtherPackageInstalled) is refused and does not wait; apply_pending
+// checks again at the start, as the folder can hold another package by then. Unpacked without the queue's
+// lock; the checks, the removal dropped and the copy put in the queue are one change holding it, so one that
+// fails or is cancelled leaves what waits as it was. A copy of the mod that an earlier start set aside and could
+// not delete is deleted first; while it cannot be, the update is refused (WaitingChangeInUse). A mod named as the
+// queue's own files (remove.txt, remove.txt.tmp) or as an older start's copy of a mod (<name>.replaced, which no
+// start ever took for an update) cannot wait there: its update is refused, and goes in from the launcher.
 std::string install_later(const std::filesystem::path& mods_root, const std::filesystem::path& source,
                           const Progress& progress, const std::atomic<bool>& cancel, const InstallOptions& options = {});
-// Marks Mods/<name> to be uninstalled at the next start, dropping an update waiting for it.
-// Throws a user-facing message.
+// Marks Mods/<name> to be uninstalled at the next start, dropping an update waiting for it. Waiting
+// changes name a mod in any case, as the Mods folder does. Throws a user-facing message.
 void remove_later(const std::filesystem::path& mods_root, const std::string& name);
 struct Pending {
     std::vector<std::string> updates, removals;
@@ -151,8 +199,15 @@ Pending pending(const std::filesystem::path& mods_root) noexcept;
 // each mod to remove to the Recycle Bin. What could not be done stays for the next try, except a
 // copy whose folder now holds another package (OtherPackageInstalled): the installed package is left
 // as it was and the copy moved out of the queue, then deleted (kept whole, and refused again, only if
-// it cannot be moved). Never throws;
-// returns what happened, a line each, for the log.
+// it cannot be moved). A copy whose mod is no longer installed (uninstalled after the update was put aside)
+// is dropped the same way. First it puts back what an earlier start or install set aside and could not
+// put back: a start stopped between taking the installed copy out and moving its update in leaves the mod
+// set aside, not uninstalled; one it cannot put back keeps its update and its uninstall waiting, all kept whole.
+// An older ReSkate's start set that copy aside as <name>.replaced at the top of the queue: one found there with the
+// mod's folder empty and its update waiting is put back first the same way, and any other is out of date and deleted.
+// Only a mod's folder is replaced, put back into or uninstalled: a file where one goes is the player's, and what waits
+// for it waits.
+// Never throws; returns what happened, a line each, for the log.
 std::vector<std::string> apply_pending(const std::filesystem::path& mods_root) noexcept;
 
 // What the mods give the game's data, as one line: each mod that ships a layout, in load order, with

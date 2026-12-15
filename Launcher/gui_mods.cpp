@@ -1122,7 +1122,7 @@ void settle_skipped(Launcher& launcher, ModsPanel& panel, const launcher_mods::S
             launcher_mods::remove_skipped(panel.root, skipped.folder);
             message = "Moved " + skipped.folder + " to the Recycle Bin.";
         } else if (way == SkippedWay::replace) {
-            const auto name = launcher_mods::replace_with_skipped(panel.root, skipped.folder);
+            const auto name = launcher_mods::replace_with_skipped(panel.root, skipped);
             message = "Moved the other copy of " + name + " to the Recycle Bin and " + skipped.folder + " to " + name +
                       ". It loads the next time Skate starts.";
         } else {
