@@ -106,9 +106,7 @@ void STDMETHODCALLTYPE hooked_barrier(ID3D12GraphicsCommandList* list, UINT coun
         } catch (...) {}
     }
     // A plugin's world shader (world_shader.h) copies the main depth and follows the world's colour.
-    if (list && barriers && world_shader::on()) {
-        for (UINT i = 0; i < count; ++i) world_shader::on_barrier(list, barriers[i], original);
-    }
+    if (list && barriers && world_shader::on()) world_shader::on_barriers(list, count, barriers, original);
 #if defined(DINGOSDK_DEV_TOOLS)
     detail::depth_probe_barrier(list, count, barriers, original);
 #endif

@@ -7,9 +7,9 @@ namespace dingosdk::world_shader::detail {
 struct CameraTick {
     bool ready, world_playing;
 };
-constexpr CameraTick camera_tick(std::uint32_t state, bool loading, bool has_skater) {
+constexpr CameraTick camera_tick(std::uint32_t state, bool context_ready, bool has_skater) {
     const bool level = state == 13 || state == 21;
-    return {level && has_skater, level && !loading};
+    return {level && has_skater, level && context_ready};
 }
 struct PlayInput {
     bool playing, menu;

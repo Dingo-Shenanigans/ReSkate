@@ -1843,9 +1843,10 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
             dingosdk::multiplayer::tick_native_party_actions(r.base, client,
                 r.spectate_ready && r.spectate_client == client && (state == 13 || state == 21), camera_phase);
             // A plugin's camera (reskate.camera) on the same lease, while Spectate leaves it be.
-            // A marker reset temporarily replaces the controllable skater. The world can still be drawn then.
+            // multiplayer_ready checks the native context and pending loads above.
+            // A marker reset can replace the skater while that context stays live.
             const auto camera_tick = dingosdk::world_shader::detail::camera_tick(
-                state, loading, r.spectate_ready && r.spectate_client == client);
+                state, multiplayer_ready, r.spectate_ready && r.spectate_client == client);
             dingosdk::plugins::apply_plugin_camera(r.base, client, camera_tick.ready, camera_phase, camera_tick.world_playing);
             // Plugins' clips on the skater's body (reskate.animation).
             if (state == 13 || state == 21) dingosdk::plugins::tick_plugin_animation(r.base, client);

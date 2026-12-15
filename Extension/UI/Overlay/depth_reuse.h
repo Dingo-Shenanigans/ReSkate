@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstdint>
 #include <initializer_list>
+#include <functional>
 #include <vector>
 
 // Whether the world's depth's memory was reused after it was finished in a batch (world_shader.cpp): the depth is copied
@@ -70,8 +71,8 @@ struct DepthNote {
 
     // Either endpoint can be selected at submission. An unnamed endpoint reaches
     // earlier lists as well as every plane already finished on this list.
-    template <class Resource, class Layout>
-    void aliased(Resource* before, Resource* after, Layout layout) {
+    template <class Resource, class Layout, class Identity = std::identity>
+    void aliased(Resource* before, Resource* after, Layout layout, Identity identity = {}) {
         if (!before || !after) {
             unnamed = true;
             for (auto& entry : entries) entry.aliased();
@@ -79,7 +80,9 @@ struct DepthNote {
         }
         for (auto* endpoint : {before, after}) {
             if (!layout(endpoint)) continue;
-            if (auto* entry = record(endpoint)) entry->aliased();
+            const auto texture = identity(endpoint);
+            if (!texture) incomplete = true;
+            else if (auto* entry = record(texture)) entry->aliased();
         }
     }
 
@@ -88,6 +91,10 @@ struct DepthNote {
         const bool depth = subresource == all_subresources || subresource == 0;
         const bool stencil = stencil_plane && (subresource == all_subresources || subresource == stencil_plane);
         if (!depth && !stencil && !split) return;
+        if (!texture) {
+            incomplete = true;
+            return;
+        }
         auto* entry = record(texture);
         if (!entry) return;
         if (split) entry->split = true;

@@ -216,8 +216,7 @@ void install(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12GraphicsComm
 void present(std::uint32_t width, std::uint32_t height) noexcept;
 // The overlay is tearing its graphics down (a resize, a lost device, stop).
 void release() noexcept;
-// From the depth tap's ResourceBarrier hook (depth_tap.cpp), for each barrier the game records, before the game's own
-// barrier is recorded. Only watches: it records nothing.
+// From the depth tap's ResourceBarrier hook, before forwarding the game's barrier array.
 using BarrierFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*);
-void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& barrier, BarrierFn original) noexcept;
+void on_barriers(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers, BarrierFn original) noexcept;
 } // namespace dingosdk::world_shader

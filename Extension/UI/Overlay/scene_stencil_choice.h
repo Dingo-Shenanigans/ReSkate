@@ -24,12 +24,12 @@ struct StencilCopy {
     }
 };
 
-// Hold both textures while comparing identities. A recycled address or another 960x540 depth
-// must not inherit a confirmed scene's short warm-up. The renderer supplies ComPtr handles.
+// Compare resource identities without owning the textures. A recycled address or
+// another 960x540 depth must not inherit a confirmed scene's short warm-up.
 template <class Texture>
 struct SceneStencilChoice {
     void rest() {
-        pending = nullptr;
+        pending = {};
         run = 0;
     }
 
@@ -37,7 +37,7 @@ struct SceneStencilChoice {
                          bool copied, std::uint32_t width, std::uint32_t height) {
         if (width != output_width || height != output_height) {
             rest();
-            confirmed = nullptr;
+            confirmed = {};
             misses = 0;
             output_width = width;
             output_height = height;
@@ -73,7 +73,7 @@ struct SceneStencilChoice {
             misses = 0;
         } else if ((selected || confirmed) && ++misses >= stencil_grace_frames) {
             misses = 0;
-            confirmed = nullptr;
+            confirmed = {};
             if (selected) return SceneDecision::drop;
         }
         return SceneDecision::keep;

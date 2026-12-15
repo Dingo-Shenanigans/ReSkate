@@ -105,15 +105,21 @@ int main() {
         namespace world = dingosdk::world_shader::detail;
         world::PlayClock timer;
         const auto tick = [&](std::uint64_t now, bool skater, bool menu, bool loading = false, bool replay = false) {
-            const auto camera = world::camera_tick(13, loading, skater);
+            const auto camera = world::camera_tick(13, !loading, skater);
             expect(camera.ready == skater, "camera still needs its skater");
             const auto input = world::play_input(true, camera.world_playing, menu, replay);
             return timer.update(now, input.playing, input.menu);
         };
         expect(!tick(0, true, false) && !tick(1999, true, false) && tick(2000, true, false), "initial warm-up");
         expect(tick(2100, false, false) && tick(5100, false, false), "marker reset keeps the level visible");
-        expect(world::camera_tick(21, false, false).world_playing, "state 21 also survives a reset");
-        expect(!world::camera_tick(2, false, true).world_playing, "front page is not a level");
+        expect(world::camera_tick(21, true, false).world_playing, "state 21 also survives a reset");
+        expect(!world::camera_tick(2, true, true).world_playing, "front page is not a level");
+        for (const auto state : {13u, 21u}) {
+            world::PlayClock cold;
+            const auto missing = world::camera_tick(state, false, true);
+            expect(!missing.world_playing && !cold.update(0, missing.world_playing, false) &&
+                   !cold.update(3000, missing.world_playing, false), "a native transition cannot warm up the shader");
+        }
         expect(tick(5200, true, true) && tick(5449, true, true) && !tick(5450, true, true), "menu grace period");
         expect(tick(12500, true, false), "resume after a long menu");
         expect(tick(12600, true, true, false, true) && tick(13000, true, true, false, true), "replay draws over menu");

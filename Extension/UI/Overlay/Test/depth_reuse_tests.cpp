@@ -298,24 +298,44 @@ int main() {
         }
     }
     {
-        using Texture = std::shared_ptr<int>;
-        std::weak_ptr<int> held;
-        {
-            d::DepthRecording<Texture> list;
-            const d::DepthTracking tracking{1, 0};
-            list.reset(true, tracking);
-            auto texture = std::make_shared<int>(1);
-            held = texture;
-            list.history(tracking)->transition(texture, 1, 0, readable, false);
-            texture.reset();
-            expect(!held.expired(), "the recording keeps the texture identity alive");
-            list.reset(true, tracking);
-            expect(held.expired(), "replacing the recording releases its textures");
-            texture = std::make_shared<int>(2);
-            held = texture;
-            list.history(tracking)->transition(texture, 1, 0, readable, false);
-        }
-        expect(held.expired(), "destroying the list releases its barrier history");
+        using Id = std::uint64_t;
+        d::DepthRecording<Id> list;
+        d::SceneStencilChoice<Id> choice;
+        const d::DepthTracking tracking{1, 1};
+        list.reset(true, tracking);
+        auto texture = std::make_shared<Id>(1);
+        std::weak_ptr<Id> held = texture;
+        auto* note = list.history(tracking);
+        note->transition(*texture, 1, ~0u, readable, false);
+        for (unsigned frame = 1; frame <= 120; ++frame)
+            choice.choose(0, *texture, frame, false, 1920, 1080);
+        choice.rest();
+        texture.reset();
+        expect(held.expired(), "a confirmed scene and a pooled list do not keep a texture alive");
+        const auto* history = list.at_submission(tracking);
+        expect(history && history->find(1) && !history->find(2), "a new texture cannot inherit an old read");
+        for (unsigned frame = 121; frame <= 123; ++frame)
+            expect(choice.choose(0, 2, frame, false, 1920, 1080) == d::SceneDecision::keep,
+                   "a replacement after rest needs full confirmation");
+
+        const auto layout = [](Id*) { return true; };
+        const auto identity = [](Id* resource) { return *resource; };
+        Id a = 1, b = 2;
+        list.reset(true, tracking);
+        note = list.history(tracking);
+        note->aliased(&a, &b, layout, identity);
+        expect(note->find(a) && note->find(b), "both alias endpoints use the same identities as transitions");
+        b = 0;
+        note->aliased(&a, &b, layout, identity);
+        expect(note->incomplete, "an unknown alias identity makes the recording incomplete");
+        list.reset(true, tracking);
+        note = list.history(tracking);
+        note->transition(a, 1, ~0u, readable, false);
+        note->transition(0, 1, ~0u, written, false);
+        d::DepthBatch batch;
+        batch.add(list.at_submission(tracking), a);
+        expect(batch.incomplete && !batch.depth_ready() && !batch.stencil_ready(),
+               "a failed identity lookup cannot hide a later write");
     }
     {
         d::DepthSubmissions queue;
