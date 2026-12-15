@@ -231,6 +231,76 @@ int main() {
         submit({&read, &empty}, true, "a fully observed recording restores copying");
     }
     {
+        // The swapchain is rebuilt on the same device. The game reuses its
+        // closed lists alongside a fresh finish for the replacement depth.
+        using Id = std::uint64_t;
+        using Recording = d::DepthRecording<Id>;
+        d::DepthTracker tracker;
+        tracker.attach_device(1);
+        tracker.set_wanted(true);
+        Recording empty, write, alias, read, open;
+        Id original = 2, replacement = 3, colour = 4;
+        const auto finish = [&](Id texture) {
+            const auto stamp = tracker.snapshot();
+            read.reset(true, stamp);
+            read.history(stamp)->transition(texture, 1, ~0u, readable, false);
+        };
+        const auto submit = [&](Id texture, Recording& other, bool ready, const char* what) {
+            const auto stamp = tracker.snapshot();
+            d::DepthBatch batch;
+            batch.add(read.at_submission(stamp), texture);
+            batch.add(other.at_submission(stamp), texture);
+            expect(batch.depth_ready() == ready && batch.stencil_ready() == ready, what);
+        };
+        const auto before = tracker.snapshot();
+        empty.reset(true, before);
+        write.reset(true, before);
+        write.history(before)->transition(original, 1, ~0u, written, false);
+        alias.reset(true, before);
+        alias.history(before)->aliased(&original, &colour, [](Id*) { return true; }, [](Id* id) { return *id; });
+        finish(original);
+        submit(original, empty, true, "the original depth can be copied");
+        submit(original, write, false, "the original trailing write is observed");
+        submit(original, alias, false, "the original trailing alias is observed");
+
+        tracker.attach_device(1);
+        expect(tracker.snapshot() == before, "a same-device resize keeps the tracking interval");
+        for (int frame = 0; frame < 600; ++frame) {
+            finish(replacement);
+            submit(replacement, empty, true, "the reused empty list allows both copies after resize");
+        }
+        submit(replacement, write, true, "a known write to a different texture leaves the replacement readable");
+        submit(replacement, alias, true, "a known alias of a different texture leaves the replacement readable");
+        finish(original);
+        submit(original, write, false, "a trailing write to a surviving texture still blocks copying");
+        submit(original, alias, false, "a trailing alias of a surviving texture still blocks copying");
+        submit(original, empty, true, "the surviving texture can still be copied without the write or alias");
+
+        open.reset(true, tracker.snapshot());
+        tracker.set_wanted(false);
+        tracker.attach_device(1);
+        tracker.set_wanted(true);
+        finish(replacement);
+        submit(replacement, open, false, "a resize cannot repair an open recording across a gap");
+        submit(replacement, empty, true, "the previously submitted list survives both resize and toggle");
+
+        tracker.invalidate(); // device removed or private-data lookup failed
+        tracker.attach_device(1);
+        finish(replacement);
+        submit(replacement, empty, false, "reattaching the same device cannot undo lost history");
+        empty.reset(true, tracker.snapshot());
+        submit(replacement, empty, true, "Reset restores the recording after a tracking failure");
+        for (Id device : {2u, 0u, 0u}) {
+            tracker.attach_device(device);
+            finish(replacement);
+            submit(replacement, empty, false, "a different or unidentified device invalidates even a closed list");
+            empty.reset(false, tracker.snapshot());
+            submit(replacement, empty, false, "failed Reset leaves the list unknown");
+            empty.reset(true, tracker.snapshot());
+            submit(replacement, empty, true, "successful Reset restores copying on the new device");
+        }
+    }
+    {
         // The last shader goes off after a finish. The tap misses a write or
         // alias. The shader can come back between taking the snapshot and
         // consulting the recording, with no gap as a control.

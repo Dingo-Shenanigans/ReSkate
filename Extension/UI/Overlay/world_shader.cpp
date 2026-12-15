@@ -320,15 +320,16 @@ bool hdr_format(DXGI_FORMAT f) {
 
 // A pooled list may outlive the level. Store a number on each depth texture
 // so neither a list nor the scene picker owns the texture or its placed heap.
-// Only the first assignment needs serialization across recording threads.
+// Tag the device the same way so a resize can recognize it without keeping
+// it alive or trusting a recycled address. Only first assignment needs a lock.
 using DepthId = std::uint64_t;
 constexpr GUID depth_id_key{0x385d2cf3, 0xb6bb, 0x45dc, {0xa9, 0xaf, 0x3d, 0x63, 0x45, 0xf6, 0x04, 0xdd}};
-DepthId depth_id(ID3D12Resource* resource) {
-    if (!resource) return 0;
+DepthId depth_id(ID3D12Object* object) {
+    if (!object) return 0;
     DepthId id{};
     const auto read = [&] {
         UINT size = sizeof(id);
-        return resource->GetPrivateData(depth_id_key, &size, &id);
+        return object->GetPrivateData(depth_id_key, &size, &id);
     };
     auto result = read();
     if (result == DXGI_ERROR_NOT_FOUND) {
@@ -338,7 +339,7 @@ DepthId depth_id(ID3D12Resource* resource) {
         result = read();
         if (result == DXGI_ERROR_NOT_FOUND) {
             id = ++next;
-            result = resource->SetPrivateData(depth_id_key, sizeof(id), &id);
+            result = object->SetPrivateData(depth_id_key, sizeof(id), &id);
         }
     }
     return SUCCEEDED(result) ? id : 0;
@@ -491,7 +492,7 @@ struct Shared {
     // What the GPU may still be using when it is replaced: kept until the fence passes the value the
     // last list that could use it signals. Freed at once, a frame in flight read freed memory and the
     // whole picture came out in stripes (2026-11-11).
-    std::vector<std::pair<UINT64, ComPtr<ID3D12Pageable>>> retiring;
+    detail::Retiring<ComPtr<ID3D12Pageable>> retiring;
     // The format and size of the picture the shader goes into, the first time it goes into one: a final
     // picture of another format is let be (no new copy, pipeline or shader compile in the middle of play).
     DXGI_FORMAT chosen_format{DXGI_FORMAT_UNKNOWN};
@@ -655,10 +656,9 @@ Shared& shared() { static auto* value = new Shared; return *value; }
 // What may still be in use on the GPU is let go only once the GPU is past every list that can use it (the reviewer's,
 // 2026-12-02). Our own lists signal the fence as they go; a draw inside a game's list (draw_inside) is recorded into a list
 // the game submits later, so what is replaced while one is waiting to be submitted waits for that (~0) until it has been.
-bool inside_pending(const Shared& s) { return s.inside.pending(); }
 void count_unsubmitted(const Shared& s) { inside_unsubmitted.store(s.inside.unsubmitted(), std::memory_order_relaxed); }
 void retire(Shared& s, ComPtr<ID3D12Pageable> pageable) {
-    if (pageable) s.retiring.push_back({inside_pending(s) ? ~UINT64{0} : s.fence_value, std::move(pageable)});
+    s.retiring.add(std::move(pageable), s.fence_value, s.inside.pending());
 }
 // The file of the layer with budget `tag`, for what is said when it is refused.
 std::string name_of(const Asked& a, std::uint64_t tag) {
@@ -804,9 +804,11 @@ void settle_scene_depth(Shared& s) {
 }
 // Once no draw inside is waiting to be submitted, what waited for one waits for the fence's value now (past those lists).
 void settle_retiring(Shared& s) {
-    if (inside_pending(s)) return;
-    for (auto& r : s.retiring)
-        if (r.first == ~UINT64{0}) r.first = s.fence_value;
+    if (!s.inside.pending()) s.retiring.settle(s.fence_value);
+}
+void collect_retired(Shared& s) {
+    settle_retiring(s);
+    s.retiring.collect(s.fence ? s.fence->GetCompletedValue() : 0);
 }
 
 std::atomic<ID3D12Resource*> main_depth_now{};
@@ -2593,11 +2595,7 @@ bool record_shader(Shared& s) {
     s.last_focal = projector->focal;
     if (!build_resources(s, colour_desc) || !build_single(s, "ps_measure", DXGI_FORMAT_R32_FLOAT, s.measure_pipeline)) return false;
     // What was replaced and the GPU has finished with goes now.
-    if (s.fence) {
-        const UINT64 done = s.fence->GetCompletedValue();
-        settle_retiring(s);
-        std::erase_if(s.retiring, [&](const auto& r) { return r.first <= done; });
-    }
+    collect_retired(s);
     // An allocator the GPU has finished with, or none this frame.
     if (!s.shader_ring.next_free(s.fence->GetCompletedValue())) {
         s.why = "no command allocator free";
@@ -3728,6 +3726,7 @@ void install(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12GraphicsComm
     auto& s = shared();
     {
         std::lock_guard lock(s.mutex);
+        depth_tracker.attach_device(depth_id(device));
         s.device = device;
         s.queue = queue;
     }
@@ -3774,11 +3773,7 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
             // lets go of a layer's as it goes) never runs. The last world shader turned off kept its two textures (about
             // 127 MiB at 4K) until the next one came (the review, 2026-12-08).
             s.memories.release_all([&](ComPtr<ID3D12Resource>& texture) { retire(s, texture); });
-            if (s.fence) {
-                const UINT64 done = s.fence->GetCompletedValue();
-                settle_retiring(s);
-        std::erase_if(s.retiring, [&](const auto& r) { return r.first <= done; });
-            }
+            collect_retired(s);
             return;
         }
         if (s.pending && !s.drawn && !s.said_late) {
@@ -3881,7 +3876,9 @@ void release() noexcept {
         std::lock_guard lock(s.mutex);
         active.store(false);
         tracking.store(false);
-        depth_tracker.invalidate();
+        // A swapchain resize releases our graphics, but the game's lists
+        // survive. install() checks for a replacement device on return.
+        if (s.device && FAILED(s.device->GetDeviceRemovedReason())) depth_tracker.invalidate();
         // The overlay waits for the GPU before it tears down; ours went on the same queue.
         our_list.store(nullptr);
         s.list.Reset();

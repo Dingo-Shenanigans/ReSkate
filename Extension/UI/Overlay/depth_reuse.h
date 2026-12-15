@@ -142,6 +142,12 @@ public:
         // place() serializes writers under the shader settings lock.
         if (enable != wanted()) ++interval;
     }
+    // Only install() changes the device, under the renderer lock. The Reset
+    // and barrier hooks keep running while the overlay rebuilds its buffers.
+    void attach_device(std::uint64_t id) noexcept {
+        if (!id || device_id != id) invalidate();
+        device_id = id;
+    }
     void invalidate() noexcept { ++generation; }
     DepthTracking snapshot() const noexcept {
         const auto current = interval.load();
@@ -154,6 +160,7 @@ public:
     }
 
 private:
+    std::uint64_t device_id{};
     std::atomic<std::uint64_t> generation{1}, interval{};
 };
 
