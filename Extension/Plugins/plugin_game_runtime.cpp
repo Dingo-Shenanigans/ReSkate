@@ -8,6 +8,8 @@
 #include "Extension/Rendering/plugin_effects.h"
 #include "Extension/Objects/placement_physics.h"
 #include "Extension/Skater/skater_movement.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
+#include "Extension/Rendering/graphics_labels.h"
 #include "plugin_session_feed.h"
 #include "plugin_content.h"
 #include "plugin_font.h"
@@ -27,6 +29,9 @@
 #include "Extension/AnimationStudio/game_clips.h"
 #include "Extension/Plugins/plugin_joystick.h"
 #include "plugin_sound.h"
+#include "Extension/Multiplayer/Remote/cosmetics.h"
+#include "Extension/Multiplayer/Remote/remote_collision.h"
+#include "Extension/Skater/no_bail.h"
 #include "Extension/Skater/skater_events.h"
 #include "Extension/Skater/outfit_overlay.h"
 #include "Extension/Skater/board_pose.h"
@@ -321,6 +326,9 @@ public:
         if (action == "boost_offboard") return queue(DebugAction::add_offboard_up_velocity, true);
         return "there is no such control";
     }
+    void run_console_command(std::string_view command) override {
+        dingosdk::runtime::detail::execute_console_command(std::string(command));
+    }
     // The game's whole HUD, as `hideui` hides it, while any plugin asks; as it was when none does.
     void hide_hud(std::string_view plugin, bool hidden) override {
         const bool before = !hud_hiders_.empty();
@@ -597,6 +605,10 @@ public:
         return plugin_feed::hide(std::string(plugin), player, hidden) ? std::string{} : "at most 256 players are hidden";
     }
     std::vector<std::uint64_t> hidden_players(std::string_view plugin) override { return plugin_feed::hidden_by(std::string(plugin)); }
+    bool session_collision(std::string_view plugin, bool on) override {
+        multiplayer::set_remote_collision_lease(plugin, on);
+        return multiplayer::remote_collision_lease_active();
+    }
     std::string place_player(std::string_view plugin, std::uint64_t player, std::optional<SkaterPlacement> placement) override {
         std::optional<plugin_feed::Placement> wanted;
         if (placement) wanted = plugin_feed::Placement{placement->position, placement->rotation, placement->joint, placement->board};
@@ -826,6 +838,7 @@ public:
         out.place.position = mount->position;
         out.place.rotation = mount->rotation;
         out.with_skater = mount->with_skater;
+        out.anchor_joint = mount->anchor_joint;
         out.weight = mount->weight;
         for (const auto& bone : mount->bones) out.bones.push_back({static_cast<std::uint8_t>(bone.bone), bone.position, bone.rotation});
         skater_animation::board_mount(out);
@@ -1425,6 +1438,13 @@ public:
     std::string wipeout(float force) override {
         if (multiplayer::local_throwdown_active()) return "not while a throwdown runs";
         no_bail_request_wipeout(std::clamp(force, 0.5f, 3.0f));
+        return {};
+    }
+    std::string wipeout(float force, WipeoutImpact impact) override {
+        if (multiplayer::local_throwdown_active()) return "not while a throwdown runs";
+        no_bail_request_wipeout(
+            std::clamp(force, 0.5f, 3.0f),
+            dingosdk::WipeoutImpact{impact.bone, impact.impact_speed, impact.vehicle});
         return {};
     }
     // ---- audio ---------------------------------------------------------------------------------------
@@ -2163,10 +2183,12 @@ public:
     // And not while chat, the console or a search box is typed in: reskate.input.key is read by
     // plugins that never ask reskate.input.allowed, and a letter of a chat message opened their
     // menus and drove their vehicles (binds were always held back there, take_presses above).
+    // Secondary splitscreen guest instances spoof GetForegroundWindow() for pad/render focus,
+    // so they never read Player 1's physical keyboard presses via reskate.input.key.
     bool key_down(int virtual_key) override {
-        return joystick::game_in_foreground() && !overlay::text_entry_open() && overlay::key_down(virtual_key);
+        return !splitscreen::is_guest() && joystick::game_in_foreground() && !overlay::text_entry_open() && overlay::key_down(virtual_key);
     }
-    int mouse_wheel() override { return overlay::take_mouse_wheel(); }
+    int mouse_wheel() override { return splitscreen::is_guest() ? 0 : overlay::take_mouse_wheel(); }
     // One read of the overlay's mouse a call, shared out: every plugin that read it in the last two
     // seconds gets the movement, so two plugins never take it from each other.
     std::string typed_text(bool capture) override { return overlay::take_plugin_text(capture); }
@@ -2678,6 +2700,7 @@ public:
         plugin_feed::release_placements(std::string(plugin));
         plugin_feed::release_hidden_items(std::string(plugin));
         world_entities::clear(plugin);
+        multiplayer::set_remote_collision_lease(plugin, false);
         throwdown_flag_leave(plugin);
         dialog_close(plugin, {});
         tricks::feed::ask(std::string(plugin), false);
@@ -2976,6 +2999,134 @@ private:
             if (i + 1 != slot) saved = saved && set_local_world_layer(world_layers()[layers[i]].key, slot ? "off" : "default");
         if (slot) saved = saved && set_local_world_layer(world_layers()[layers[slot - 1]].key, "on");
         return saved ? std::string{} : local_profile_world_layers().feedback;
+    }
+
+    // ---- splitscreen -------------------------------------------------------------------------------
+    void splitscreen_enable(bool enabled) override { splitscreen::set_enabled(enabled); }
+    bool splitscreen_is_enabled() override { return splitscreen::is_enabled(); }
+    void splitscreen_set_layout(std::string_view layout) override { splitscreen::set_layout(splitscreen::parse_layout(layout)); }
+    std::string splitscreen_get_layout() override { return std::string(splitscreen::layout_name(splitscreen::get_layout())); }
+    void splitscreen_set_preserve_aspect(bool preserve) override { splitscreen::set_preserve_aspect_ratio(preserve); }
+    bool splitscreen_is_preserve_aspect() override { return splitscreen::is_preserve_aspect_ratio(); }
+    void splitscreen_set_audio_mode(std::string_view mode) override { splitscreen::set_audio_mode(splitscreen::parse_audio_mode(mode)); }
+    std::string splitscreen_get_audio_mode() override { return std::string(splitscreen::audio_mode_name(splitscreen::get_audio_mode())); }
+    void splitscreen_set_audio_inverted(bool inverted) override { splitscreen::set_audio_inverted(inverted); }
+    bool splitscreen_is_audio_inverted() override { return splitscreen::is_audio_inverted(); }
+    void splitscreen_spawn_p2() override { splitscreen::spawn_p2(); }
+    void splitscreen_despawn_p2() override { splitscreen::despawn_p2(); }
+    void splitscreen_spawn_guest(std::uint32_t slot, std::uint32_t pad_slot) override { splitscreen::spawn_guest(slot, pad_slot); }
+    void splitscreen_despawn_guest(std::uint32_t slot) override { splitscreen::despawn_guest(slot); }
+    void splitscreen_despawn_all_guests() override { splitscreen::despawn_all_guests(); }
+    void splitscreen_dropout() override { splitscreen::dropout(); }
+    bool splitscreen_is_p2_spawned() override { return splitscreen::is_p2_spawned(); }
+    bool splitscreen_is_guest_spawned(std::uint32_t slot) override { return splitscreen::is_guest_spawned(slot); }
+    std::uint32_t splitscreen_active_player_count() override { return splitscreen::active_player_count(); }
+    std::uint32_t splitscreen_guest_slot() override { return splitscreen::guest_slot(); }
+    bool splitscreen_is_active() override { return splitscreen::is_splitscreen_active(); }
+    SplitscreenMapSwitchInfo splitscreen_get_map_switch_status() override {
+        const auto st = splitscreen::get_map_switch_status();
+        return {st.active, st.active_slot, st.map_label};
+    }
+    void splitscreen_teleport_p2_to_p1() override { splitscreen::teleport_p2_to_p1(); }
+    void splitscreen_teleport_guest_to_p1(std::uint32_t slot) override { splitscreen::teleport_guest_to_p1(slot); }
+    void splitscreen_set_pad(std::uint32_t player, std::uint32_t pad) override { splitscreen::set_player_pad(player, pad); }
+    std::uint32_t splitscreen_get_pad(std::uint32_t player) override { return splitscreen::get_player_pad(player); }
+    void splitscreen_set_verbose_logging(bool enabled) override { splitscreen::set_verbose_logging(enabled); }
+    bool splitscreen_is_pad_connected(std::uint32_t pad) override { return splitscreen::is_pad_connected(pad); }
+    bool splitscreen_is_verbose_logging() override { return splitscreen::is_verbose_logging(); }
+    std::size_t splitscreen_monitor_count() override { return splitscreen::monitor_count(); }
+    bool splitscreen_is_guest() override { return splitscreen::is_guest(); }
+    std::string splitscreen_status() override { return splitscreen::status_string(); }
+    bool splitscreen_is_optimize_graphics() override { return splitscreen::is_optimize_graphics(); }
+    void splitscreen_set_optimize_graphics(bool optimize) override { splitscreen::set_optimize_graphics(optimize); }
+    std::string splitscreen_get_graphics_preset() override { return splitscreen::get_graphics_preset(); }
+    void splitscreen_set_graphics_preset(std::string_view preset) override { splitscreen::set_graphics_preset(preset); }
+    std::vector<std::string> splitscreen_get_graphics_presets() override { return splitscreen::get_graphics_presets(); }
+    std::string splitscreen_get_target_framerate() override { return splitscreen::get_target_framerate(); }
+    void splitscreen_set_target_framerate(std::string_view fps) override { splitscreen::set_target_framerate(fps); }
+    bool splitscreen_is_show_fps() override { return splitscreen::is_show_fps(); }
+    void splitscreen_set_show_fps(bool show) override { splitscreen::set_show_fps(show); }
+    bool splitscreen_is_hdr_enabled() override { return splitscreen::is_hdr_enabled(); }
+    bool splitscreen_is_splitscreen_profile_active() override { return splitscreen::is_splitscreen_profile_active(); }
+    void splitscreen_set_splitscreen_profile_active(bool active) override {
+        splitscreen::set_splitscreen_profile_active(active);
+    }
+    std::vector<PluginMonitorInfo> splitscreen_get_monitors_info() override {
+        const auto mons = splitscreen::get_monitors_info();
+        std::vector<PluginMonitorInfo> out;
+        out.reserve(mons.size());
+        for (const auto& m : mons) {
+            out.push_back({m.index, m.name, m.width, m.height, m.is_primary});
+        }
+        return out;
+    }
+    void splitscreen_identify_monitors() override {
+        splitscreen::identify_monitors();
+    }
+    std::uint32_t splitscreen_get_primary_monitor() override {
+        return splitscreen::get_primary_monitor();
+    }
+    std::uint32_t splitscreen_get_player_monitor(std::uint32_t player) override {
+        return splitscreen::get_player_monitor(player);
+    }
+    void splitscreen_set_player_monitor(std::uint32_t player, std::uint32_t monitor) override {
+        splitscreen::set_player_monitor(player, monitor);
+    }
+    std::string splitscreen_get_monitor_layout(std::size_t monitor) override {
+        return std::string(splitscreen::layout_name(splitscreen::get_monitor_layout(monitor)));
+    }
+    void splitscreen_set_monitor_layout(std::size_t monitor, std::string_view layout) override {
+        splitscreen::set_monitor_layout(monitor, splitscreen::parse_layout(layout));
+    }
+    bool splitscreen_is_monitor_windows_hdr(std::size_t monitor) override {
+        return splitscreen::is_monitor_windows_hdr_enabled(monitor);
+    }
+    bool splitscreen_is_monitor_hdr(std::size_t monitor) override {
+        return splitscreen::is_monitor_hdr_enabled(monitor);
+    }
+    void splitscreen_set_monitor_hdr(std::size_t monitor, bool enabled) override {
+        splitscreen::set_monitor_hdr_enabled(monitor, enabled);
+    }
+    bool splitscreen_apply_tier_setting(std::string_view key, std::string_view value) override {
+        return splitscreen::splitscreen_apply_tier_setting(key, value);
+    }
+    std::string splitscreen_read_tier_setting(std::string_view key) override {
+        return splitscreen::splitscreen_read_tier_setting(key);
+    }
+    void splitscreen_request_tier_rebuild() override {
+        request_tier_rebuild();
+    }
+    bool splitscreen_is_in_cas() override {
+        return splitscreen::is_in_cas();
+    }
+    bool splitscreen_is_guest_rumble() override {
+        return splitscreen::is_guest_rumble();
+    }
+    void splitscreen_set_guest_rumble(bool rumble) override {
+        splitscreen::set_guest_rumble(rumble);
+    }
+    SplitscreenFrameWorkStats splitscreen_get_frame_work_ms() override {
+        const auto stats = splitscreen::get_frame_work_stats();
+        return {stats.avg_ms, stats.p99_ms, stats.valid};
+    }
+    SplitscreenFrameWorkStats splitscreen_get_frame_present_ms() override {
+        const auto stats = splitscreen::get_frame_present_stats();
+        return {stats.avg_ms, stats.p99_ms, stats.valid};
+    }
+    void menu_disable_option(std::string_view name) override {
+        multiplayer::disable_native_menu_option(name);
+    }
+    void menu_enable_option(std::string_view name) override {
+        multiplayer::enable_native_menu_option(name);
+    }
+    void menu_clear_disabled_options() override {
+        multiplayer::clear_disabled_native_menu_options();
+    }
+    bool menu_is_option_disabled(std::string_view name) override {
+        return multiplayer::is_native_menu_option_disabled(name);
+    }
+    std::vector<std::string> menu_disabled_options() override {
+        return multiplayer::disabled_native_menu_options();
     }
 
     std::uintptr_t base_;

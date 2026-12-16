@@ -1,5 +1,6 @@
 #include "multiplayer_menu_internal.h"
 #include "Extension/Boot/discord_presence.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 #include "Engine/Game/World/world_names.h"
 #include <algorithm>
 #include <atomic>
@@ -68,11 +69,14 @@ void host_page(SkateMenu &menu, const Model &model, const CallbacksV3 &) {
         std::copy_n(saved.lobby_name.begin(), std::min(saved.lobby_name.size(), menu.multiplayer_lobby_name.size() - 1),
                     menu.multiplayer_lobby_name.begin());
     }
-    const bool editable = !mp.active && !mp.lobby_joining;
-    int visibility = mp.hosting ? (mp.public_host ? 1 : 0) : menu.multiplayer_visibility;
-    int capacity = mp.hosting ? mp.capacity : menu.multiplayer_capacity;
-    unsigned tps = mp.hosting ? mp.tps : menu.multiplayer_tps;
-    bool locked = mp.hosting ? mp.password_required : menu.multiplayer_password_enabled;
+    const bool ss_locked = splitscreen::active_guest_count() > 0 || splitscreen::is_guest();
+    const bool online_hosting = mp.hosting && !ss_locked;
+    const bool editable = !mp.active && !mp.lobby_joining && !ss_locked;
+    int visibility = online_hosting ? (mp.public_host ? 1 : 0) : menu.multiplayer_visibility;
+    int capacity = online_hosting ? mp.capacity : menu.multiplayer_capacity;
+    unsigned tps = online_hosting ? mp.tps : menu.multiplayer_tps;
+    bool locked = online_hosting ? mp.password_required : menu.multiplayer_password_enabled;
+    if (ss_locked) warn(splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data());
 
     // Who can get in, and the session's size and speed: two cards of about one height, so in a wide
     // window they sit side by side.
@@ -93,10 +97,12 @@ void host_page(SkateMenu &menu, const Model &model, const CallbacksV3 &) {
     ImGui::EndDisabled();
     toggle_row(menu, "Require password", "Players must enter a password to join.", locked, editable, locked ? "ON" : "OFF");
     menu.multiplayer_password_enabled = locked;
-    if (locked && !mp.hosting) {
+    if (locked && !online_hosting) {
         field(menu, "Password");
+        ImGui::BeginDisabled(!editable);
         ImGui::InputTextWithHint("##host-password", "Choose a lobby password", menu.multiplayer_host_password.data(),
                                  menu.multiplayer_host_password.size(), ImGuiInputTextFlags_Password);
+        ImGui::EndDisabled();
     }
     end_card();
 
@@ -124,9 +130,15 @@ void host_page(SkateMenu &menu, const Model &model, const CallbacksV3 &) {
     note(rates.c_str());
     end_card();
 
-    if (!mp.hosting) {
-        if (primary_button(menu, visibility ? "HOST PUBLIC LOBBY" : "HOST WITH JOIN CODE",
-                           editable && mp.local_ready)) {
+    if (!online_hosting) {
+        ImGui::BeginDisabled(ss_locked);
+        const bool host_clicked = primary_button(menu, visibility ? "HOST PUBLIC LOBBY" : "HOST WITH JOIN CODE",
+                                                 !ss_locked && editable && mp.local_ready);
+        ImGui::EndDisabled();
+        if (ss_locked && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            hint_tooltip(splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data());
+        }
+        if (host_clicked && !ss_locked) {
             if (locked && !menu.multiplayer_host_password[0])
                 feedback(menu, "Enter a password or turn off Require password.");
             else
@@ -135,7 +147,8 @@ void host_page(SkateMenu &menu, const Model &model, const CallbacksV3 &) {
                                  std::to_string(tps) + " " + menu.multiplayer_lobby_name.data(),
                              menu.multiplayer_host_password, locked);
         }
-        if (!mp.local_ready) warn("Load a map before hosting.");
+        if (ss_locked) warn(splitscreen::kMultiplayerDisabledBySplitscreenTooltip.data());
+        else if (!mp.local_ready) warn("Load a map before hosting.");
         else if (mp.active) warn("Leave your current session before hosting.");
     }
     if (!mp.lobby_status.empty()) note(mp.lobby_status.c_str());
@@ -284,34 +297,39 @@ void multiplayer_display_settings(SkateMenu &menu, const Model &model) {
 }
 void multiplayer_page(SkateMenu &menu, const Model &model, const CallbacksV3 &callbacks) {
     const auto &mp = model.multiplayer;
-    const bool has_session = mp.active || mp.lobby_joining;
+    const bool ss_locked = splitscreen::active_guest_count() > 0 || splitscreen::is_guest();
+    const bool has_session = (mp.active || mp.lobby_joining) && !ss_locked;
     if (has_session && !menu.multiplayer_session_seen) menu.multiplayer_tab = multiplayer_session_tab;
     menu.multiplayer_session_seen = has_session;
     // A player's tag and item colours are on the Skater page's STYLE tab (skate_menu_skater.cpp).
-    menu.multiplayer_tab = std::clamp(menu.multiplayer_tab, 0, multiplayer_chat_tab);
-    category_tabs(menu, menu.multiplayer_tab, {"SERVERS", has_session ? "SESSION" : "HOST", "VOICE", "BANS AND IGNORED", "PLAYERS AND CHAT"},
-                  "multiplayer-categories");
+    const auto *plugin_tab = category_tabs_with_plugins(
+        menu, menu.multiplayer_tab, {"SERVERS", has_session ? "SESSION" : "HOST", "VOICE", "BANS AND IGNORED", "PLAYERS AND CHAT"},
+        "overlay.multiplayer", "multiplayer-categories");
     if (menu.multiplayer_tab != multiplayer_voice_tab) menu.voice_bind_capture = 0;
     ImGui::PushID(menu.multiplayer_tab);
     ImGui::BeginChild("multiplayer-category", ImVec2(0, page_body_height(menu)), ImGuiChildFlags_NavFlattened);
-    switch (menu.multiplayer_tab) {
-    case 0:
-        join_page(menu, model, callbacks);
-        break;
-    case multiplayer_session_tab:
-        // Hosting or joining turns the host form into the session it started.
-        if (has_session) session_page(menu, model);
-        else host_page(menu, model, callbacks);
-        break;
-    case multiplayer_voice_tab:
-        voice_controls(menu, mp);
-        break;
-    case multiplayer_bans_tab:
-        bans_page(menu, model);
-        break;
-    default:
-        menu::multiplayer_display_settings(menu, model);
-        break;
+    if (plugin_tab) {
+        draw_plugin_tab(menu, *plugin_tab);
+    } else {
+        switch (menu.multiplayer_tab) {
+        case 0:
+            join_page(menu, model, callbacks);
+            break;
+        case multiplayer_session_tab:
+            // Hosting or joining turns the host form into the session it started.
+            if (has_session) session_page(menu, model);
+            else host_page(menu, model, callbacks);
+            break;
+        case multiplayer_voice_tab:
+            voice_controls(menu, mp);
+            break;
+        case multiplayer_bans_tab:
+            bans_page(menu, model);
+            break;
+        default:
+            menu::multiplayer_display_settings(menu, model);
+            break;
+        }
     }
     ImGui::EndChild();
     ImGui::PopID();

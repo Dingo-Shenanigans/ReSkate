@@ -14,8 +14,8 @@ inline std::optional<std::uint64_t> steam_join_target(std::string_view text) {
     if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || !id) return {};
     return id;
 }
-inline std::string steam_join_presence(const MultiplayerModel& model) {
-    if (!model.active || model.echo || !model.public_lobby || !model.local_ready || model.password_required ||
+inline std::string steam_join_presence(const MultiplayerModel& model, bool splitscreen_active = false) {
+    if (splitscreen_active || !model.active || model.echo || !model.public_lobby || !model.local_ready || model.password_required ||
         model.players >= model.capacity || (model.hosting ? !model.public_host || !model.lobby_listed : !model.connected)) return {};
     return std::string(steam_join_prefix) + std::to_string(model.public_lobby);
 }
@@ -29,8 +29,8 @@ inline std::optional<std::uint64_t> steam_session_target(std::string_view text) 
     if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || !id) return {};
     return id;
 }
-inline std::string steam_session_presence(const MultiplayerModel& model) {
-    if (!model.active || model.echo || !model.public_lobby || (model.hosting ? !model.public_host || !model.lobby_listed : !model.connected))
+inline std::string steam_session_presence(const MultiplayerModel& model, bool splitscreen_active = false) {
+    if (splitscreen_active || !model.active || model.echo || !model.public_lobby || (model.hosting ? !model.public_host || !model.lobby_listed : !model.connected))
         return {};
     return std::to_string(model.public_lobby);
 }

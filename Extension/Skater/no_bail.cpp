@@ -182,6 +182,12 @@ struct WantedWipeout {
     std::atomic<std::uint64_t> until{};
 };
 WantedWipeout& wanted_wipeout() { static auto* value = new WantedWipeout; return *value; }
+struct WantedWipeoutImpact {
+    SRWLOCK lock = SRWLOCK_INIT;
+    std::optional<WipeoutImpact> impact;
+    std::uint64_t until{};
+};
+WantedWipeoutImpact& wanted_wipeout_impact() { static auto* value = new WantedWipeoutImpact; return *value; }
 
 // Recheck live local ownership at use time. A retained physics address alone
 // must never protect another skater after a respawn or level change.
@@ -2701,9 +2707,31 @@ void no_bail_request_skydive() noexcept {
     wanted_skydive().until.store(GetTickCount64() + 250, std::memory_order_release);
 }
 void no_bail_request_wipeout(float magnitude) noexcept {
+    no_bail_request_wipeout(magnitude, std::nullopt);
+}
+void no_bail_request_wipeout(float magnitude, std::optional<WipeoutImpact> impact) noexcept {
+    const auto now = GetTickCount64();
+    if (impact && impact->bone > 0 && impact->impact_speed > 0.0f) {
+        auto& pending = wanted_wipeout_impact();
+        AcquireSRWLockExclusive(&pending.lock);
+        pending.impact = *impact;
+        pending.until = now + 700;
+        ReleaseSRWLockExclusive(&pending.lock);
+    }
     auto& wanted = wanted_wipeout();
     wanted.magnitude.store(magnitude, std::memory_order_relaxed);
-    wanted.until.store(GetTickCount64() + 250, std::memory_order_release);
+    wanted.until.store(now + 250, std::memory_order_release);
+}
+std::optional<WipeoutImpact> no_bail_take_wipeout_impact() noexcept {
+    auto& pending = wanted_wipeout_impact();
+    AcquireSRWLockExclusive(&pending.lock);
+    const auto now = GetTickCount64();
+    std::optional<WipeoutImpact> out;
+    if (pending.impact && now < pending.until) out = pending.impact;
+    pending.impact.reset();
+    pending.until = 0;
+    ReleaseSRWLockExclusive(&pending.lock);
+    return out;
 }
 bool add_no_bail_step_listener(NoBailStepObserver listener) noexcept {
     if (!listener) return false;

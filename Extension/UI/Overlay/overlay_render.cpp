@@ -13,6 +13,8 @@
 #include "chat_emotes.h"
 #include "input_capture.h"
 #include "cursor.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
+#include "Extension/Splitscreen/splitscreen_pacer_model.h"
 #include <algorithm>
 #include <chrono>
 #include <dxgi1_6.h>
@@ -28,6 +30,37 @@ float output_white_nits{80};
 // The window-to-buffer scale fit_display_to_buffer last applied, for the mouse positions the item
 // browser takes from the window's own messages (item_browser_overlay.cpp). Render thread only.
 ImVec2 window_scale{1.0f, 1.0f};
+
+void draw_splitscreen_fps() {
+    if (!dingosdk::splitscreen::is_show_fps()) return;
+    if (!dingosdk::splitscreen::is_splitscreen_active()) return;
+    auto* draw = ImGui::GetBackgroundDrawList();
+    if (!draw) return;
+
+    const float fps = ImGui::GetIO().Framerate;
+    const std::string text = std::format("{:.0f} FPS", fps);
+
+    const ImVec2 display_size = ImGui::GetIO().DisplaySize;
+    if (display_size.x <= 0 || display_size.y <= 0) return;
+
+    auto* font = state().menu.bold ? state().menu.bold : ImGui::GetFont();
+    const float font_size = 18.0f;
+    const ImVec2 text_size = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, text.c_str());
+
+    const float pad_x = 8.0f;
+    const float pad_y = 4.0f;
+    const ImVec2 box_max(display_size.x - 12.0f, 12.0f + text_size.y + pad_y * 2.0f);
+    const ImVec2 box_min(box_max.x - text_size.x - pad_x * 2.0f, 12.0f);
+
+    draw->AddRectFilled(box_min, box_max, IM_COL32(0, 0, 0, 160), 4.0f);
+    draw->AddRect(box_min, box_max, IM_COL32(255, 255, 255, 40), 4.0f);
+    const double parsed_target = dingosdk::splitscreen::parse_pacer_target_fps(dingosdk::splitscreen::get_target_framerate());
+    const float target_fps = (parsed_target > 0.0) ? static_cast<float>(parsed_target) : 60.0f;
+    const ImU32 text_col = (fps >= target_fps * 0.92f) ? IM_COL32(80, 230, 80, 255) :
+                           (fps >= target_fps * 0.70f) ? IM_COL32(240, 200, 50, 255) :
+                                                         IM_COL32(235, 70, 70, 255);
+    draw->AddText(font, font_size, ImVec2(box_min.x + pad_x, box_min.y + pad_y), text_col, text.c_str());
+}
 }
 ImVec2 window_to_buffer_scale() { return window_scale; }
 
@@ -166,6 +199,8 @@ Binding* bind_presented(IDXGISwapChain* presented, IUnknown* identity) {
         s.bindings.erase(evict);
     }
     s.bindings.push_back({identity, queue, description.OutputWindow});
+    s.swapchain_allows_tearing.store((description.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0, std::memory_order_relaxed);
+    s.swapchain_windowed.store(description.Windowed != FALSE, std::memory_order_relaxed);
     dingosdk::logging::printf(dingosdk::logging::Level::info, dingosdk::logging::Channel::graphics,
         "Registered a DX12 swapchain first seen as it presented (%ux%u, %u buffers, format %d).",
         description.BufferDesc.Width, description.BufferDesc.Height, description.BufferCount,
@@ -240,6 +275,8 @@ bool setup_graphics() {
     if (FAILED(s.swapchain->GetDesc(&description)) || description.BufferCount < 2
         || description.BufferCount > 8 || description.SampleDesc.Count != 1
         || !description.OutputWindow) return false;
+    s.swapchain_allows_tearing.store((description.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0, std::memory_order_relaxed);
+    s.swapchain_windowed.store(description.Windowed != FALSE, std::memory_order_relaxed);
     dingosdk::logging::printf(dingosdk::logging::Level::debug, dingosdk::logging::Channel::graphics, "Swapchain setup: chain=%p queue=%p size=%ux%u buffers=%u format=%u usage=0x%x flags=0x%x effect=%u windowed=%d",
         s.swapchain.Get(), s.queue.Get(), description.BufferDesc.Width, description.BufferDesc.Height,
         description.BufferCount, static_cast<unsigned>(description.BufferDesc.Format),
@@ -410,7 +447,9 @@ bool setup_graphics() {
     };
     const auto emote_count = reserve_chat_emotes(*ImGui::GetIO().Fonts, left());
     reserve_game_images(*ImGui::GetIO().Fonts, left());
-    const auto preview_count = load_park_previews(*ImGui::GetIO().Fonts, left());
+    const auto preview_count = dingosdk::splitscreen::is_guest()
+        ? std::size_t{0}
+        : load_park_previews(*ImGui::GetIO().Fonts, left());
     fill_chat_emotes(*ImGui::GetIO().Fonts);
     fill_game_images(*ImGui::GetIO().Fonts);
     if (emote_count)
@@ -440,6 +479,13 @@ bool setup_graphics() {
         if (SUCCEEDED(s.swapchain->GetContainingOutput(&output)) && output && SUCCEEDED(output.As(&output6)) &&
             SUCCEEDED(output6->GetDesc1(&display)))
             hdr_display = display.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        if (dingosdk::splitscreen::is_unfocused_render_enabled() &&
+            !hdr_display && format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
+            ComPtr<IDXGISwapChain3> chain3;
+            if (SUCCEEDED(s.swapchain->QueryInterface(IID_PPV_ARGS(&chain3))) && chain3) {
+                (void)chain3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            }
+        }
         constexpr float hdr_white_nits = 200.0f; // how bright the overlay's white is on an HDR display
         const int transfer = format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 1
                            : format == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_display ? 2 : 0;
@@ -794,7 +840,10 @@ void render(IDXGISwapChain* presented, UINT flags) {
     // A plugin's world shader (reskate.world.shader): the game's next frame begins after this present.
     if (s.swapchain) {
         DXGI_SWAP_CHAIN_DESC world_chain{};
-        if (SUCCEEDED(s.swapchain->GetDesc(&world_chain))) world_shader::present(world_chain.BufferDesc.Width, world_chain.BufferDesc.Height);
+        if (SUCCEEDED(s.swapchain->GetDesc(&world_chain))) {
+            world_shader::present(world_chain.BufferDesc.Width, world_chain.BufferDesc.Height);
+            dingosdk::splitscreen::record_present_frame(world_chain.BufferDesc.Width, world_chain.BufferDesc.Height);
+        }
     }
     // Keep swapchain/window selection, initialization, stop and resize/fence
     // handling alive while hidden, but do no per-frame UI or backbuffer work --
@@ -809,7 +858,7 @@ void render(IDXGISwapChain* presented, UINT flags) {
     const bool nametag_frame = nametags_pending();
     const bool plugins_frame = plugins_pending();
     const bool item_browser_frame = item_browser_pending();
-    const bool perf_frame = perf_hud_pending() || trainer_hud_pending();
+    const bool perf_frame = perf_hud_pending() || trainer_hud_pending() || dingosdk::splitscreen::is_show_fps();
     const bool hub_frame = hub_page_pending();
     const bool grab_frame = frame_grab_pending() || depth_tap_pending() || depth_probe_pending();
     // A plugin's screen look is drawn under every frame it asks for (reskate.screen.look).
@@ -906,6 +955,7 @@ void render(IDXGISwapChain* presented, UINT flags) {
     draw_game_text();
     draw_skate_hud();
     draw_perf_hud();
+    draw_splitscreen_fps();
     draw_trainer_hud();
     draw_notices();
     draw_item_browser();

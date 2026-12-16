@@ -25,4 +25,7 @@ std::uintptr_t __fastcall music_channel_playlist_bind_hook(std::uintptr_t channe
 
 bool music_shuffle_enabled() noexcept;
 void set_music_shuffle_enabled(bool enabled) noexcept;
+
+bool bind_music_playlist_on_host(std::uint32_t playlist_id) noexcept;
+std::uintptr_t host_music_channel_pointer() noexcept;
 } // namespace dingosdk::profile_runtime

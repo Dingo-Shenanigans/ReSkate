@@ -2,6 +2,7 @@
 #include "Engine/Core/Debug/crash_report.h"
 #include "Engine/Core/Debug/trace.h"
 #include "Engine/Core/Console/console_core.h"
+#include "Engine/Core/Platform/splitscreen_paths.h"
 #include "Engine/Core/Platform/wide_text.h"
 #include <spdlog/logger.h>
 #include <spdlog/sinks/base_sink.h>
@@ -173,7 +174,9 @@ bool initialize(const Options& options) noexcept {
         }
         try {
             std::filesystem::create_directories(options.directory);
-            sinks.push_back(std::make_shared<SharedFile>(options.directory / L"ReSkate.log", options.truncate_file));
+            const bool is_guest = splitscreen_paths::is_guest_process();
+            const auto log_name = is_guest ? L"ReSkate_Guest.log" : L"ReSkate.log";
+            sinks.push_back(std::make_shared<SharedFile>(options.directory / log_name, is_guest ? false : options.truncate_file));
             s.file_output.store(true);
         } catch (const std::exception& error) { sink_error(error.what()); }
         for (std::size_t i = 0; i < context_count; ++i) {

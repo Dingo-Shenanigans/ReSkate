@@ -446,6 +446,8 @@ struct PendingBoard {
     Joint mount;
     float weight{};
     double at{};
+    std::optional<std::uint16_t> anchor_joint;
+    Joint local_place;
     std::vector<BoardMount::Bone> bones; // a plugin's own places for bones under the mount (board_mount)
 };
 PendingBoard& pending_board() {
@@ -1043,7 +1045,12 @@ void on_animation(std::uintptr_t component) noexcept {
         // placement as it is this update (in the room, the room's).
         bool mounted = false;
         if (mounting && board_weight <= 0 && l.board_ok) {
-            board_target = snap->board_mount->with_skater ? compose(world(l.pose, placement_joint), snap->board_mount->place) : snap->board_mount->place;
+            if (snap->board_mount->anchor_joint && *snap->board_mount->anchor_joint < l.pose.size())
+                board_target = compose(world(l.pose, *snap->board_mount->anchor_joint), snap->board_mount->place);
+            else if (snap->board_mount->with_skater)
+                board_target = compose(world(l.pose, placement_joint), snap->board_mount->place);
+            else
+                board_target = snap->board_mount->place;
             board_weight = std::clamp(snap->board_mount->weight, 0.0f, 1.0f);
             mounted = true;
         }
@@ -1052,8 +1059,14 @@ void on_animation(std::uintptr_t component) noexcept {
         pb.weight = board_weight > 0 && finite(board_target) ? board_weight : 0;
         pb.mount = board_target;
         pb.at = at;
-        if (mounted) pb.bones = snap->board_mount->bones;
-        else pb.bones.clear();
+        if (mounted) {
+            pb.bones = snap->board_mount->bones;
+            pb.anchor_joint = snap->board_mount->anchor_joint;
+            pb.local_place = snap->board_mount->place;
+        } else {
+            pb.bones.clear();
+            pb.anchor_joint.reset();
+        }
     } catch (const std::exception& e) {
         if (l.failures++ % 600 == 0) logging::log(Level::warning, Channel::skater, "Plugin animation: {}", e.what());
     } catch (...) {
@@ -1236,6 +1249,17 @@ void on_render(std::uintptr_t animation_interface) noexcept {
                 p.game_first = range.first;
                 p.game_buffer = layout.buffer;
                 p.game_interface = animation_interface;
+                {
+                    auto& pb = pending_board();
+                    std::lock_guard b_lock(pb.mutex);
+                    if (pb.weight > 0 && pb.anchor_joint && *pb.anchor_joint < drawn.size() && now_seconds() - pb.at < 0.1) {
+                        thread_local std::vector<Joint> drawn_pose;
+                        drawn_pose.resize(drawn.size());
+                        for (std::size_t i = 0; i < drawn.size(); ++i) drawn_pose[i] = joint_of(drawn[i]);
+                        const auto live_target = compose(world(drawn_pose, *pb.anchor_joint), pb.local_place);
+                        if (finite(live_target)) pb.mount = live_target;
+                    }
+                }
             } else p.game.clear();
             SetLastError(error);
             return;

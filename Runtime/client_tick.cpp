@@ -52,6 +52,8 @@
 #include "Engine/Vfs/mod_list.h"
 #include "Engine/Vfs/mod_merge.h"
 #include "Extension/Skater/ai_skaters.h"
+#include "Extension/Splitscreen/splitscreen_scaling_model.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 #include "Extension/World/world_entities.h"
 #include "Extension/World/owned_bodies.h"
 #include "Extension/Skater/client_source_spawn.h"
@@ -165,7 +167,9 @@ void apply_performance_settings() {
     next_attempt = now + 500;
     try {
         const auto jobs = std::to_string(
-            under_macos_wine() ? 2u : std::clamp(std::thread::hardware_concurrency() / 2, 2u, 8u));
+            (under_macos_wine() || dingosdk::splitscreen::is_guest())
+                ? 2u
+                : std::clamp(std::thread::hardware_concurrency() / 2, 2u, 8u));
         const std::array<std::pair<const char*, std::string>, 13> settings{{
             {"DingoTelemetry.Enable", "0"},
             {"DingoTelemetry.EnablePlayerTickEvents", "0"},
@@ -253,8 +257,8 @@ void apply_local_connection_timeouts() {
 // and an RX 7600). The card's size (size_kb) is only the fallback for a driver that reports no
 // budget.
 namespace mesh_pool {
-constexpr std::uint32_t stock_kb = 532960, most_kb = 3584u * 1024u, most_to_12gb_kb = 2048u * 1024u,
-                        most_macos_wine_kb = 1280u * 1024u;
+constexpr std::uint32_t stock_kb = 532960, min_override_kb = 256u * 1024u, most_kb = 3584u * 1024u,
+                        most_to_12gb_kb = 2048u * 1024u, most_macos_wine_kb = 1280u * 1024u;
 static_assert((std::uint64_t{most_kb} + 24576u) * 1024u <= 0xffffffffull);
 struct Card { std::uint64_t memory{}; std::string name; LUID luid{}; };
 // The hardware adapter with the most dedicated memory: the one the game renders on (a laptop's
@@ -281,17 +285,18 @@ Card largest_card() {
     factory->Release();
     return card;
 }
-// A pool size in MB from the environment, in KiB (520 to 3584 MB); 0 when not set.
-std::uint32_t size_from(const wchar_t* variable) {
+// A pool size in MB from the environment, in KiB (min_kb to most_kb); 0 when not set.
+std::uint32_t size_from(const wchar_t* variable, std::uint32_t min_kb = stock_kb) {
     wchar_t value[16]{};
     const auto length = GetEnvironmentVariableW(variable, value, 16);
     if (!length || length >= 16) return 0;
     const auto megabytes = std::wcstoul(value, nullptr, 10);
-    return megabytes ? static_cast<std::uint32_t>(std::clamp<std::uint64_t>(std::uint64_t{megabytes} * 1024, stock_kb, most_kb)) : 0;
+    return megabytes ? static_cast<std::uint32_t>(std::clamp<std::uint64_t>(std::uint64_t{megabytes} * 1024, min_kb, most_kb)) : 0;
 }
-// RESKATE_MESH_POOL_MB: the pool's size for this session in MB, whatever the card and the map;
-// for finding what size a map that fails needs.
-std::uint32_t override_kb() { return size_from(L"RESKATE_MESH_POOL_MB"); }
+// RESKATE_MESH_POOL_MB: the pool's size for this session in MB, whatever the card and the map
+// (allows compact guest pools down to 256 MB); for finding what size a map needs.
+std::uint32_t override_kb() { return size_from(L"RESKATE_MESH_POOL_MB", min_override_kb); }
+std::uint32_t splitscreen_guest_stock_kb() { return size_from(L"RESKATE_SPLITSCREEN_GUEST_MESH_POOL_MB", min_override_kb); }
 // RESKATE_MAP_MESH_POOL_MB: the player's size for custom maps, from the launcher (Settings, GAME).
 // The automatic size is at most half the video memory free, which starves a big map on a small
 // card: on a 6 GB RTX 2060 a map with 6.6 GB of meshes got 1438 MB and took 77 s to show the
@@ -448,7 +453,7 @@ void lower(bool wanted, std::string_view why) {
 void keep() {
     if (!saved) return;
     try {
-        if (const auto current = dingosdk::named_setting_value(setting); current && value_of(*current) != lowered_value) {
+        if (const auto current = dingosdk::named_setting_value(setting); current && value_of(*current) > lowered_value) {
             saved = *current;
             (void)dingosdk::change_named_setting(setting, "1", false);
         }
@@ -479,6 +484,10 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
     const auto& card = mesh_pool_card();
     std::uint32_t kb = mesh_pool::override_kb();
     std::string how = "RESKATE_MESH_POOL_MB";
+    if (!kb && !custom) {
+        kb = mesh_pool::splitscreen_guest_stock_kb();
+        if (kb) how = "RESKATE_SPLITSCREEN_GUEST_MESH_POOL_MB";
+    }
     bool short_of_room = false;
     if (!kb && custom) {
         const auto bytes = map_mesh_bytes(level);
@@ -499,6 +508,12 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
         if (const auto chosen = mesh_pool::player_kb()) {
             kb = chosen;
             how = needs + "the size set in the launcher";
+        } else if (dingosdk::splitscreen::is_splitscreen_active() || dingosdk::splitscreen::is_guest()) {
+            const std::uint32_t ss_players = (std::max)(2u, dingosdk::splitscreen::active_player_count());
+            kb = dingosdk::splitscreen::compute_splitscreen_custom_mesh_pool_kb(ss_players, bytes, card.memory);
+            short_of_room = (mesh_pool_map_kb != 0u && kb < mesh_pool_map_kb);
+            how = std::format("{}splitscreen {}P custom map on {:.1f} GB card",
+                              needs, ss_players, static_cast<double>(card.memory) / (1ull << 30));
         } else if (const auto budget = mesh_pool::budget_of(card)) {
             kb = custom_pool_kb(*budget, current, short_of_room);
             how = std::format("{}{} MB free of a {} MB budget", needs,
@@ -1588,6 +1603,18 @@ void update_model(std::uintptr_t client, TickState& frame) {
         ++r.model_revision;
         return;
     }
+    const bool splitscreen_session = dingosdk::splitscreen::active_guest_count() > 0 || dingosdk::splitscreen::is_guest();
+    if (dingosdk::splitscreen::should_skip_redundant_splitscreen_map_load(
+            splitscreen_session, description.available && (state == 13 || state == 21),
+            description.level, description.lm_level, request->asset, request->lm_level)) {
+        activity_line(dingosdk::ConsoleSource::level, "Splitscreen: already on this map; skipped redundant reload.");
+        dingosdk::overlay::notify(dingosdk::overlay::NoticeLevel::info, "Splitscreen", "Already on this map.");
+        std::lock_guard lock(r.mutex);
+        r.requests.finish_load();
+        r.load_result = "Already on this map.";
+        ++r.model_revision;
+        return;
+    }
     // Validated afresh for the restore, which may itself change the camera.
     frame.camera_issue.reset();
     const bool restored = dingosdk::restore_client_debug(r.base, client, camera_phase_ready());
@@ -1795,39 +1822,54 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
             }
         }
         // The player's Discord status (discord_presence.h): where they skate and with whom,
-        // looked at every couple of seconds.
-        if (static std::uint64_t next_presence{}; dingosdk::discord_presence::available() && GetTickCount64() >= next_presence) {
-            next_presence = GetTickCount64() + 2000;
-            const auto mp = dingosdk::multiplayer::model();
-            const bool session = mp.active && !mp.echo && (mp.hosting || mp.connected);
-            // A destination is "root|level": the level names the map. Maps ReSkate adds are "reskate <name>".
-            const std::string_view destination = session && !mp.map.empty() ? std::string_view(mp.map) : std::string_view(r.multiplayer_map);
-            auto map = dingosdk::world_level_name(destination.substr(destination.find_last_of('|') + 1));
-            if (map.size() > 8 && (map.starts_with("reskate ") || map.starts_with("ReSkate "))) map.erase(0, 8);
-            dingosdk::discord_presence::Presence presence;
-            presence.details = map.empty() ? std::string("Skating") : "On " + map;
-            if (!session) {
-                presence.state = "Solo skating";
-            } else {
-                // A session behind a password keeps its name to itself.
-                presence.state = mp.password_required ? std::string(mp.dedicated ? "Private server" : "Private lobby")
-                                 : mp.lobby_name.empty() ? std::string(mp.dedicated ? "On a server" : "In a lobby")
-                                 : (mp.dedicated ? "Server: " : "Lobby: ") + mp.lobby_name;
-                presence.party_size = mp.players;
-                presence.party_most = std::max(mp.capacity, mp.players);
-                presence.party = std::to_string(mp.host_id);
-                // Anyone may walk in: no password, and a server or a lobby that is publicly listed
-                // (one shared by code stays with those who were given the code).
-                if (!mp.password_required && (mp.dedicated || (mp.public_host && mp.lobby_listed) || mp.public_lobby))
-                    presence.join = mp.join_code;
+        // looked at every couple of seconds (Host only; guests share P1's local PC session).
+        if (!dingosdk::splitscreen::is_guest()) {
+            if (static std::uint64_t next_presence{}; dingosdk::discord_presence::available() && GetTickCount64() >= next_presence) {
+                next_presence = GetTickCount64() + 2000;
+                const auto mp = dingosdk::multiplayer::model();
+                const bool ss_active = dingosdk::splitscreen::should_suppress_online_presence(
+                    dingosdk::splitscreen::active_guest_count(), dingosdk::splitscreen::is_guest());
+                const bool session = mp.active && !mp.echo && (mp.hosting || mp.connected);
+                // A destination is "root|level": the level names the map. Maps ReSkate adds are "reskate <name>".
+                const std::string_view destination = session && !mp.map.empty() ? std::string_view(mp.map) : std::string_view(r.multiplayer_map);
+                auto map = dingosdk::world_level_name(destination.substr(destination.find_last_of('|') + 1));
+                if (map.size() > 8 && (map.starts_with("reskate ") || map.starts_with("ReSkate "))) map.erase(0, 8);
+                dingosdk::discord_presence::Presence presence;
+                presence.details = map.empty() ? std::string("Skating") : "On " + map;
+                if (ss_active) {
+                    presence.state = "Couch co-op splitscreen";
+                } else if (!session) {
+                    presence.state = "Solo skating";
+                } else {
+                    // A session behind a password keeps its name to itself.
+                    presence.state = mp.password_required ? std::string(mp.dedicated ? "Private server" : "Private lobby")
+                                     : mp.lobby_name.empty() ? std::string(mp.dedicated ? "On a server" : "In a lobby")
+                                     : (mp.dedicated ? "Server: " : "Lobby: ") + mp.lobby_name;
+                    presence.party_size = mp.players;
+                    presence.party_most = std::max(mp.capacity, mp.players);
+                    presence.party = std::to_string(mp.host_id);
+                    // Anyone may walk in: no password, and a server or a lobby that is publicly listed
+                    // (one shared by code stays with those who were given the code).
+                    if (!mp.password_required && (mp.dedicated || (mp.public_host && mp.lobby_listed) || mp.public_lobby))
+                        presence.join = mp.join_code;
+                }
+                dingosdk::discord_presence::update(std::move(presence));
             }
-            dingosdk::discord_presence::update(std::move(presence));
-        }
-        // A session the player chose to join from Discord, once the game can join one.
-        if (static std::string discord_join; dingosdk::discord_presence::available()) {
-            if (auto asked = dingosdk::discord_presence::take_join(); !asked.empty()) discord_join = std::move(asked);
-            if (!discord_join.empty() && multiplayer_ready && dingosdk::multiplayer::queue_command("join", discord_join, ""))
-                discord_join.clear();
+            // A session the player chose to join from Discord, once the game can join one.
+            if (static std::string discord_join; dingosdk::discord_presence::available()) {
+                if (auto asked = dingosdk::discord_presence::take_join(); !asked.empty()) discord_join = std::move(asked);
+                if (!discord_join.empty() && multiplayer_ready) {
+                    if (!dingosdk::splitscreen::is_session_command_allowed(
+                            "join", discord_join, dingosdk::splitscreen::active_guest_count(),
+                            dingosdk::splitscreen::is_guest())) {
+                        discord_join.clear();
+                        dingosdk::overlay::notify(dingosdk::overlay::NoticeLevel::warning, "Splitscreen",
+                            "Cannot join online lobby while splitscreen is active.");
+                    } else if (dingosdk::multiplayer::queue_command("join", discord_join, "")) {
+                        discord_join.clear();
+                    }
+                }
+            }
         }
         dingosdk::tick_local_developer_hoodie(r.base, client, multiplayer_ready);
         dingosdk::tick_local_developer_board(r.base, client, multiplayer_ready);
@@ -1866,6 +1908,15 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
             dingosdk::ai_skaters::tick(r.base,client,multiplayer_ready);
         }
         {
+            DINGO_PROFILE_ZONE("tick/splitscreen");
+            bool skater_live = false;
+            {
+                std::lock_guard lock(r.mutex);
+                skater_live = r.debug_model.skater_position_valid;
+            }
+            dingosdk::splitscreen::tick(r.base, client, multiplayer_ready, skater_live);
+        }
+        {
             DINGO_PROFILE_ZONE("tick/world objects");
             dingosdk::world_entities::tick(r.base, client, multiplayer_ready);
         }
@@ -1875,7 +1926,7 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
             dingosdk::trainer::tick(r.base, client, multiplayer_ready, r.catalog_level.empty() ? r.last_level : r.catalog_level);
             dingosdk::bonecam::tick_bone_cam(r.base,client,multiplayer_ready);
         }
-        {
+        if (!dingosdk::splitscreen::is_guest()) {
             DINGO_PROFILE_ZONE("tick/Steam friend join");
             dingosdk::multiplayer::tick_steam_friend_join();
         }

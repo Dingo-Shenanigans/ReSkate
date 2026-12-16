@@ -168,6 +168,7 @@ add_library(dingosdk_plugins STATIC
     Extension/Plugins/plugin_api_object_physics.cpp
     Extension/Plugins/plugin_api_values.cpp
     Extension/Plugins/plugin_ui_values_reservations.cpp
+    Extension/Plugins/plugin_api_splitscreen.cpp
     Extension/Plugins/plugin_content.cpp
     Extension/Plugins/plugin_api_effects.cpp
     Extension/Plugins/plugin_api_viewmodel.cpp

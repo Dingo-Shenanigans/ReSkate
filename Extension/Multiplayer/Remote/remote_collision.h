@@ -2,17 +2,22 @@
 #include "Extension/Multiplayer/Net/protocol.h"
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 // Other players as solid bodies for the local skater, as the game's party collision is between
 // party members (analysis/party-collision.md). Retail builds each remote skater a keyframed
 // capsule in the RemoteCharacterProxy category, and the local skater's bodies collide with
 // that category while "Enable Party Collision" is on. A puppet has no physics of its own, so
-// this gives each nearby player the same capsule, plus a thin one along their skateboard,
-// placed from the pose shown for them.
+// this gives each nearby player multi-part articulated capsules (torso, head, legs) plus a
+// capsule along their skateboard, placed from the pose shown for them.
 namespace dingosdk::multiplayer {
 // The local skater has the game's party collision on: "Enable Party Collision" together with
-// DingoAdvanceSettings.PlayerVsPlayerCollisionEnabled (the SDK's playercollision feature).
+// DingoAdvanceSettings.PlayerVsPlayerCollisionEnabled (or an active plugin collision lease).
 bool local_allows_player_collision(std::uintptr_t base, std::uintptr_t local_entity) noexcept;
+// Plugin lease control (`reskate.session.collision`): forces solid body+board collision while any plugin holds a lease.
+void set_remote_collision_lease(std::string_view plugin_id, bool active);
+bool remote_collision_lease_active() noexcept;
+void release_remote_collision_leases();
 // Client thread, for the current PeerScope slot, each frame the player's pose is shown:
 // places the slot's capsules at `pose`, or switches them off when `solid` is false. `context`
 // is the local skater's game context; a new one (a level load) means a new physics world.

@@ -19,6 +19,20 @@ bool world_layer_uses_slot(unsigned choice, unsigned slot) {
 }
 
 WorldLayersRuntime& world_layers_runtime() { static auto* r = new WorldLayersRuntime; return *r; }
+std::atomic<bool> g_any_subworld_loading{false};
+bool any_subworld_currently_loading() noexcept {
+    return g_any_subworld_loading.load(std::memory_order_relaxed);
+}
+void refresh_any_subworld_loading_locked(const WorldLayersRuntime& r) noexcept {
+    bool loading = false;
+    for (const auto& [_, row] : r.subworld_logs) {
+        if (row.progress.state.value_or(0u) == 1u) {
+            loading = true;
+            break;
+        }
+    }
+    g_any_subworld_loading.store(loading, std::memory_order_relaxed);
+}
 void emit_subworld(logging::Level level, std::string_view message) {
     logging::write(level, logging::Channel::subworld, message);
 }
@@ -53,6 +67,8 @@ void capture_seasonal_node(std::uintptr_t entity) {
                 row.progress.observe(state.requested, state.loaded, GetTickCount64(), bundle, row.identity.generation, &emit_subworld) &&
                 time_of_day_lighting::is_time_layer(bundle))
                 time_of_day_lighting::time_layer_changed(GetTickCount64());
+            if (row.progress.state.value_or(0u) == 1u)
+                g_any_subworld_loading.store(true, std::memory_order_relaxed);
         } else if (++r.streaming_capacity_drops == 1) {
             logging::write(logging::Level::warning, logging::Channel::subworld,
                 "Subworld observation capacity reached (512 references); some streaming states will be omitted.");
@@ -88,6 +104,7 @@ std::uintptr_t seasonal_destroy_hook(std::uintptr_t entity, unsigned flags) {
             logging::log(logging::Level::debug, logging::Channel::subworld,
                 "Destroying subworld reference: {} (instance {}).", found->second.bundle, found->second.identity.generation);
             r.subworld_logs.erase(found);
+            refresh_any_subworld_loading_locked(r);
         }
         r.nodes.erase(entity);
     }
@@ -213,6 +230,7 @@ void update_world_layers(std::uintptr_t manager, std::uint64_t now) {
                 time_of_day_lighting::is_time_layer(row.bundle))
                 time_of_day_lighting::time_layer_changed(now);
         }
+        refresh_any_subworld_loading_locked(r);
     }
     std::uintptr_t event_context{}, context{};
     // Grom has no BAM park-ready flag. Keep the same exact manager/context

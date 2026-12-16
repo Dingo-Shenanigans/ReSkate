@@ -102,6 +102,7 @@ std::vector<anim_studio::Joint> drawn_pose();
 struct BoardMount {
     anim_studio::Joint place;
     bool with_skater{};
+    std::optional<std::uint16_t> anchor_joint;
     float weight{1};
     // Bones under the deck's mount placed in their parent's frame (a truck turned, set at rest): the others
     // ride the deck as they stood when the board was taken.

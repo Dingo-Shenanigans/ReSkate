@@ -79,4 +79,6 @@ bool ensure_seasonal_state(std::uintptr_t entity, bool wanted, std::uint64_t now
 void update_world_layers(std::uintptr_t manager, std::uint64_t now);
 
 void start_world_layers() noexcept;
+
+bool any_subworld_currently_loading() noexcept;
 }

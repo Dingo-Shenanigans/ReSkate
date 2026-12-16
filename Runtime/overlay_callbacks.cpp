@@ -3,6 +3,7 @@
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/launcher_support.h"
 #include "Extension/Profile/local_profile_runtime.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 #include <cstdio>
 #include <memory>
 #include <tuple>
@@ -64,7 +65,7 @@ void read_model(void*, dingosdk::overlay::Model& output) {
     output.menu_sheet_width = dingosdk::profile_runtime::local_menu_sheet_width();
     std::tie(output.menu_hub_width, output.menu_hub_height) = dingosdk::profile_runtime::local_menu_hub_size();
     output.replay_export_quality = dingosdk::profile_runtime::local_replay_export_quality();
-    output.steam_offline = dingosdk::launcher::offline_mode();
+    output.steam_offline = dingosdk::launcher::offline_mode() && !dingosdk::splitscreen::is_guest();
     output.multiplayer=dingosdk::multiplayer::model();
     if (dingosdk::multiplayer_controls_level(output.multiplayer)) {
         output.can_queue_load = false;
@@ -138,8 +139,20 @@ bool queue_offline_feature(void*, const dingosdk::overlay::OfflineFeatureRequest
 }
 bool queue_multiplayer_command(const char* action, const char* argument, const char* password,
                                char* result, std::size_t size) {
-    const bool ok = action && argument && password && dingosdk::multiplayer::queue_command(action, argument, password);
-    if (size) std::snprintf(result, size, "%s", ok ? "" : "Multiplayer request unavailable or too long.");
+    const bool blocked_by_splitscreen = action && argument &&
+        !dingosdk::splitscreen::is_session_command_allowed(
+            action, argument, dingosdk::splitscreen::active_guest_count(), dingosdk::splitscreen::is_guest());
+    const bool ok = !blocked_by_splitscreen && action && argument && password &&
+        dingosdk::multiplayer::queue_command(action, argument, password);
+    if (size) {
+        if (blocked_by_splitscreen) {
+            constexpr auto msg = dingosdk::splitscreen::kExternalSessionBlockedMessage;
+            std::snprintf(result, size, "%.*s", static_cast<int>(msg.size()), msg.data());
+        } else {
+            std::snprintf(result, size, "%s", ok ? "" : "Multiplayer request unavailable or too long.");
+        }
+    }
+
     return ok;
 }
 bool queue_console_command(void*, const char* command, char* result, std::size_t size) {

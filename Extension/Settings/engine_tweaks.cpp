@@ -62,8 +62,25 @@ bool apply_inline_guard(std::uintptr_t contract_rva, const std::array<unsigned c
     return VirtualProtect(destination, PatchSize, previous, &discarded) != FALSE && flushed;
 }
 
-void install_macos_wine_stall_guards() noexcept {
-    if (!under_macos_wine()) return;
+std::atomic<bool> stall_guards_installed{};
+
+bool is_splitscreen_guest_env() noexcept {
+    wchar_t val[16]{};
+    if (GetEnvironmentVariableW(L"RESKATE_SPLITSCREEN_GUEST", val, 16) > 0 && val[0] == L'1') {
+        return true;
+    }
+    const wchar_t* cmd = GetCommandLineW();
+    return cmd && std::wstring_view(cmd).find(L"-splitscreen-guest") != std::wstring_view::npos;
+}
+
+void install_simulation_stall_guards(bool force) noexcept {
+    if (stall_guards_installed.load(std::memory_order_acquire)) return;
+    const bool wine = under_macos_wine();
+    const bool guest = is_splitscreen_guest_env();
+    if (!force && !wine && !guest) return;
+    if (!base) return;
+    std::lock_guard lock(toggling);
+    if (stall_guards_installed.load(std::memory_order_relaxed)) return;
     const bool runner_ok = apply_inline_guard(et::task_queue_runner_exit_rva, et::task_queue_runner_exit_contract,
         et::task_queue_runner_exit_patch_offset, et::task_queue_runner_exit_patch);
     const bool server_ok = apply_inline_guard(et::server_step_reader_lock_rva, et::server_step_reader_lock_contract,
@@ -77,10 +94,15 @@ void install_macos_wine_stall_guards() noexcept {
             et::worker_loop_inner_state_exit_patch_offset, et::worker_loop_inner_state_exit_patch) &&
         apply_inline_guard(et::worker_loop_pred_state_exit_rva, et::worker_loop_pred_state_exit_contract,
             et::worker_loop_pred_state_exit_patch_offset, et::worker_loop_pred_state_exit_patch);
-    if (!runner_ok || !server_ok || !worker_ok)
+    stall_guards_installed.store(true, std::memory_order_release);
+    if (!runner_ok || !server_ok || !worker_ok) {
         logging::log(logging::Level::warning, logging::Channel::runtime,
-            "Engine tweaks: macOS Wine simulation stall guards differ for this build (TaskQueue runner {}, Server reader lock {}, Job worker state {}).",
+            "Engine tweaks: simulation stall guards differ for this build (TaskQueue runner {}, Server reader lock {}, Job worker state {}).",
             runner_ok ? "patched" : "skipped", server_ok ? "patched" : "skipped", worker_ok ? "patched" : "skipped");
+    } else if (!wine) {
+        logging::log(logging::Level::info, logging::Channel::runtime,
+            "Engine tweaks: splitscreen simulation stall guards installed (TaskQueue runner, Server reader lock, Job worker state).");
+    }
 }
 
 // Counting on hot paths: a per-thread tally folded into the shared total every 256 counts, so
@@ -356,7 +378,7 @@ bool install(std::uintptr_t b) noexcept {
     if (installed.load()) return true;
     base = b;
     if (!base) return false;
-    install_macos_wine_stall_guards();
+    install_simulation_stall_guards(false);
     struct Hook { Tweak tweak; const Fingerprint* contract; void* detour; void** original; };
     const std::array hooks{
         Hook{Tweak::gi, &et::gi_update, reinterpret_cast<void*>(&gi_hook), reinterpret_cast<void**>(&original_gi)},
@@ -397,6 +419,10 @@ double default_value(Tweak tweak) noexcept {
     if (tweak == Tweak::dirty_skip) return 1;
     if (under_macos_wine()) return 0;
     return tweak == Tweak::main_sleep ? 1 : 0;
+}
+
+void ensure_simulation_stall_guards() noexcept {
+    install_simulation_stall_guards(true);
 }
 
 bool available(Tweak tweak) noexcept { return installed.load() && ready[slot(tweak)].load(); }

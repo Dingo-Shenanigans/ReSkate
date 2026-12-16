@@ -413,6 +413,7 @@ public:
     // "noclip_on", "noclip_off", "boost_forward", "boost_up", "boost_offboard": queued as the
     // console's own are, under the host's rules.
     virtual std::string control(std::string_view) { return unavailable; }
+    virtual void run_console_command(std::string_view /*command*/) {}
     // The game's HUD hidden while any plugin asks; given back when the last one stops asking.
     virtual void hide_hud(std::string_view /*plugin*/, bool) {}
     // ---- the world -------------------------------------------------------------------------------
@@ -527,6 +528,8 @@ public:
     // any plugin hides them (at most 256 between them).
     virtual std::string hide_player(std::string_view /*plugin*/, std::uint64_t, bool /*hidden*/) { return unavailable; }
     virtual std::vector<std::uint64_t> hidden_players(std::string_view /*plugin*/) { return {}; }
+    // Forces multi-part physical body + board collision with remote players while any plugin holds a lease.
+    virtual bool session_collision(std::string_view /*plugin*/, bool /*on*/) { return false; }
     // Another player's skater drawn somewhere else on this screen: the whole skater and its board
     // turned to `rotation` (left out: as it is) and moved so that `joint` (left out: where it stands)
     // is at `position`; nothing: where their game has it again. Only what is drawn here changes (at
@@ -1222,6 +1225,7 @@ public:
         Vec3 position{};
         std::array<float, 4> rotation{0, 0, 0, 1};
         bool with_skater{};
+        std::optional<std::uint16_t> anchor_joint;
         float weight{1};
         // Bones under the deck's mount (3 to 15) placed in their parent's frame while the board is mounted;
         // the others ride the deck as they stood when the board was taken.
@@ -1397,7 +1401,13 @@ public:
     virtual std::string screen_slap(std::string_view /*plugin*/) { return unavailable; }
     // The skater bails as from a slam of `force` (0.5 to 3); not in a throwdown. While No Bail protects
     // the skater the wipeout is dropped, as any other is.
+    struct WipeoutImpact {
+        std::uint8_t bone{};    // skater_body::Bone (1..23); 0 = none
+        float impact_speed{};   // m/s along normal (>= 7 bruises, >= 12 breaks in Hall of Meat)
+        bool vehicle{};
+    };
     virtual std::string wipeout(float /*force*/) { return unavailable; }
+    virtual std::string wipeout(float force, WipeoutImpact /*impact*/) { return wipeout(force); }
     // The game's skydive for a skater falling on foot; asked every tick.
     virtual std::string skydive() { return unavailable; }
     // ---- audio: plugins' own sounds, in a level ---------------------------------------------------------
@@ -1529,6 +1539,92 @@ public:
     virtual std::optional<ViewmodelBone> viewmodel_bone(std::string_view /*plugin*/, std::string_view /*bone*/) { return std::nullopt; }
     // Everything a plugin holds of the game (its HUD hide, nametags, binds), when it stops.
     virtual void release(std::string_view /*plugin*/) {}
+    // ---- splitscreen -------------------------------------------------------------------------------
+    virtual void splitscreen_enable(bool /*enabled*/) {}
+    virtual bool splitscreen_is_enabled() { return false; }
+    virtual void splitscreen_set_layout(std::string_view /*layout*/) {}
+    virtual std::string splitscreen_get_layout() { return "horizontal"; }
+    virtual void splitscreen_set_preserve_aspect(bool /*preserve*/) {}
+    virtual bool splitscreen_is_preserve_aspect() { return false; }
+    virtual void splitscreen_set_audio_mode(std::string_view /*mode*/) {}
+    virtual std::string splitscreen_get_audio_mode() { return "full_both"; }
+    virtual void splitscreen_set_audio_inverted(bool /*inverted*/) {}
+    virtual bool splitscreen_is_audio_inverted() { return false; }
+    virtual void splitscreen_spawn_p2() {}
+    virtual void splitscreen_despawn_p2() {}
+    virtual void splitscreen_spawn_guest(std::uint32_t /*slot*/, std::uint32_t /*pad_slot*/) {}
+    virtual void splitscreen_despawn_guest(std::uint32_t /*slot*/) {}
+    virtual void splitscreen_despawn_all_guests() {}
+    virtual void splitscreen_dropout() {}
+    virtual bool splitscreen_is_p2_spawned() { return false; }
+    virtual bool splitscreen_is_guest_spawned(std::uint32_t /*slot*/) { return false; }
+    virtual std::uint32_t splitscreen_active_player_count() { return 1; }
+    virtual std::uint32_t splitscreen_guest_slot() { return 0; }
+    virtual bool splitscreen_is_active() { return false; }
+    struct SplitscreenMapSwitchInfo {
+        bool active{false};
+        std::int32_t active_slot{-1};
+        std::string map;
+    };
+    virtual SplitscreenMapSwitchInfo splitscreen_get_map_switch_status() { return {}; }
+    virtual void splitscreen_teleport_p2_to_p1() {}
+    virtual void splitscreen_teleport_guest_to_p1(std::uint32_t /*slot*/) {}
+    virtual void splitscreen_set_pad(std::uint32_t /*player*/, std::uint32_t /*pad*/) {}
+    virtual std::uint32_t splitscreen_get_pad(std::uint32_t /*player*/) { return 0; }
+    virtual void splitscreen_set_verbose_logging(bool /*enabled*/) {}
+    virtual bool splitscreen_is_pad_connected(std::uint32_t /*pad*/) { return false; }
+    virtual bool splitscreen_is_verbose_logging() { return false; }
+    virtual std::size_t splitscreen_monitor_count() { return 1; }
+    virtual bool splitscreen_is_guest() { return false; }
+    virtual std::string splitscreen_status() { return "unavailable"; }
+    virtual bool splitscreen_is_optimize_graphics() { return false; }
+    virtual void splitscreen_set_optimize_graphics(bool /*optimize*/) {}
+    virtual std::string splitscreen_get_graphics_preset() { return "Low"; }
+    virtual void splitscreen_set_graphics_preset(std::string_view /*preset*/) {}
+    virtual std::vector<std::string> splitscreen_get_graphics_presets() { return {"Low", "Medium", "High", "Ultra"}; }
+    virtual std::string splitscreen_get_target_framerate() { return "60 FPS"; }
+    virtual void splitscreen_set_target_framerate(std::string_view /*fps*/) {}
+    virtual bool splitscreen_is_show_fps() { return false; }
+    virtual void splitscreen_set_show_fps(bool /*show*/) {}
+    virtual bool splitscreen_is_hdr_enabled() { return false; }
+    virtual bool splitscreen_is_splitscreen_profile_active() { return false; }
+    virtual void splitscreen_set_splitscreen_profile_active(bool /*active*/) {}
+    struct PluginMonitorInfo {
+        std::size_t index{};
+        std::string name;
+        std::uint32_t width{}, height{};
+        bool is_primary{false};
+    };
+    virtual std::vector<PluginMonitorInfo> splitscreen_get_monitors_info() { return {}; }
+    virtual void splitscreen_identify_monitors() {}
+    virtual std::uint32_t splitscreen_get_primary_monitor() { return 0; }
+    virtual std::uint32_t splitscreen_get_player_monitor(std::uint32_t /*player*/) { return 0; }
+    virtual void splitscreen_set_player_monitor(std::uint32_t /*player*/, std::uint32_t /*monitor*/) {}
+    virtual std::string splitscreen_get_monitor_layout(std::size_t /*monitor*/) { return "horizontal"; }
+    virtual void splitscreen_set_monitor_layout(std::size_t /*monitor*/, std::string_view /*layout*/) {}
+    virtual bool splitscreen_is_monitor_windows_hdr(std::size_t /*monitor*/) { return false; }
+    virtual bool splitscreen_is_monitor_hdr(std::size_t /*monitor*/) { return false; }
+    virtual void splitscreen_set_monitor_hdr(std::size_t /*monitor*/, bool /*enabled*/) {}
+    virtual bool splitscreen_apply_tier_setting(std::string_view /*key*/, std::string_view /*value*/) { return false; }
+    virtual std::string splitscreen_read_tier_setting(std::string_view /*key*/) { return {}; }
+    virtual void splitscreen_request_tier_rebuild() {}
+    virtual bool splitscreen_is_in_cas() { return false; }
+    virtual bool splitscreen_is_guest_rumble() { return true; }
+    virtual void splitscreen_set_guest_rumble(bool /*rumble*/) {}
+    struct SplitscreenFrameWorkStats {
+        float avg_ms{0.0f};
+        float p99_ms{0.0f};
+        bool valid{false};
+    };
+    virtual SplitscreenFrameWorkStats splitscreen_get_frame_work_ms() { return {}; }
+    virtual SplitscreenFrameWorkStats splitscreen_get_frame_present_ms() { return {}; }
+
+    // ---- menu options -------------------------------------------------------------------------------
+    virtual void menu_disable_option(std::string_view /*name*/) {}
+    virtual void menu_enable_option(std::string_view /*name*/) {}
+    virtual void menu_clear_disabled_options() {}
+    virtual bool menu_is_option_disabled(std::string_view /*name*/) { return false; }
+    virtual std::vector<std::string> menu_disabled_options() { return {}; }
 };
 
 // "F7", "Ctrl+K", "Shift+Alt+1", "Space"; or a pad combo, "Pad.LB+Pad.RB", "Pad.A", "Pad.Up"...

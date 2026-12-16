@@ -128,9 +128,10 @@ void disconnect(Session &s, std::uint64_t id, const std::string &reason) {
             // longer each time before its connection is taken again.
             // Not one that was let in and left while fetching the map (they turned the download
             // down, or stopped it): that is no failed attempt.
+            const bool is_virtual_guest = (id >= 0x0110000100000001ull && id <= 0x011000010000000full);
             if (s.mode == Mode::host && !s.peers[i].handshaken && s.peers[i].map_authorized && s.peers[i].fetching_since) {
                 logging::log(logging::Level::info, logging::Channel::runtime, "Multiplayer: {} left without the map ({}).", id, reason);
-            } else if (s.mode == Mode::host && !s.peers[i].handshaken) {
+            } else if (s.mode == Mode::host && !s.peers[i].handshaken && !is_virtual_guest) {
                 const auto failures = s.join_backoff.failed(id, s.network_now);
                 logging::log(logging::Level::info, logging::Channel::runtime,
                              "Multiplayer: {} did not finish joining ({}), attempt {}.", id, reason, failures);

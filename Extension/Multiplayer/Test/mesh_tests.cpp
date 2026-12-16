@@ -56,12 +56,35 @@ void update_developer_hoodie(std::uintptr_t, std::uintptr_t, std::uint64_t, std:
                              const multiplayer::MarkStyles &) noexcept {}
 void update_developer_board(std::uintptr_t, std::uintptr_t, std::uint64_t, std::uint64_t, DeveloperBoardState &,
                             const multiplayer::MarkStyles &) noexcept {}
+namespace splitscreen {
+inline std::uint32_t simulated_active_guests = 0;
+inline bool simulated_is_guest = false;
+bool is_enabled() noexcept { return false; }
+bool is_guest() noexcept { return simulated_is_guest; }
+std::uint32_t guest_slot() noexcept { return simulated_is_guest ? 1u : 0u; }
+bool is_splitscreen_active() noexcept { return simulated_active_guests > 0 || simulated_is_guest; }
+std::uint32_t active_guest_count() noexcept { return simulated_active_guests; }
+inline bool simulated_host_session_active = false;
+void record_host_session(std::uint64_t, std::uint64_t, std::uint16_t) noexcept {
+    if (!simulated_is_guest) simulated_host_session_active = true;
+}
+void clear_host_session() noexcept {
+    if (!simulated_is_guest) simulated_host_session_active = false;
+}
+void get_host_session_info(std::uint64_t&, std::uint64_t&) noexcept {}
+void update_map_switch_state(bool, std::int32_t, std::uint64_t, std::string_view) noexcept {}
+MapSwitchStatus get_map_switch_status() noexcept { return {}; }
+}
+namespace offline_steam {
+std::uint64_t guest_steam_id(std::uint32_t slot) noexcept { return 0x0110000100000100ull + slot; }
+}
 }
 namespace dingosdk::multiplayer {
 // The backend's lists are not read here: a check lists the players it means.
 std::set<std::pair<std::uint64_t, IdentityList>> simulated_identities;
 bool identity_listed(std::uint64_t id, IdentityList list) noexcept { return simulated_identities.contains({id, list}); }
 bool local_allows_player_collision(std::uintptr_t, std::uintptr_t) noexcept { return false; }
+bool remote_collision_lease_active() noexcept { return false; }
 void update_remote_collision(std::uintptr_t, std::uintptr_t, const Pose &, bool, std::uint64_t) noexcept {}
 void expire_remote_collision(std::uintptr_t, std::uint64_t) noexcept {}
 }
@@ -284,6 +307,7 @@ const TransportStatus &SteamTransport::status() const { return impl_->state; }
 std::string SteamTransport::name(std::uint64_t id) { return "Player " + std::to_string(id); }
 bool SteamTransport::socket_test() { return true; }
 std::vector<std::string> SteamTransport::take_direct_notes() { return {}; }
+bool SteamTransport::listen_direct(std::uint16_t) { return true; }
 
 // No native/game/UI calls in this harness.
 NativeFrame tick_frame;
@@ -2536,6 +2560,83 @@ void ignore_checks() {
     check(heard(second, "and now"), "A player no longer ignored is still not heard");
     std::cout << "Ignoring: chat, typing, roster and unignore on one PC only passed.\n";
 }
+void splitscreen_session_guard_checks() {
+    auto &s = session();
+    stop(s, "Reset for splitscreen guard test");
+    struct GuardReset {
+        Session &s;
+        ~GuardReset() {
+            splitscreen::simulated_active_guests = 0;
+            splitscreen::simulated_is_guest = false;
+            stop(s, "Splitscreen guard checks complete");
+        }
+    } reset{s};
+
+    // Start local loopback splitscreen host while 1 guest is active.
+    splitscreen::simulated_active_guests = 1;
+    splitscreen::simulated_is_guest = false;
+    splitscreen::simulated_host_session_active = false;
+    check(queue_command("host", "25200 4", ""), "Loopback splitscreen host must be allowed in queue_command");
+    check(command("host", "25200 4", "") ==
+              "Hosting splitscreen session on port 25200 at " + std::to_string(multiplayer_default_tps) + " TPS.",
+          "Loopback splitscreen host must succeed while guests are active");
+    check(s.mode == Mode::host, "Loopback host must enter Mode::host");
+    check(splitscreen::simulated_host_session_active, "Loopback host must mark splitscreen host session active");
+
+    const std::string expected_error(splitscreen::kExternalSessionBlockedMessage);
+    for (const auto &[act, arg] : std::vector<std::pair<std::string_view, std::string_view>>{
+             {"host", ""},
+             {"host", "code 4"},
+             {"host", "public 8 MyLobby"},
+             {"host", "25201 4"},
+             {"host-config", "code 4 60 MyLobby"},
+             {"join", "76561198000000123-7b"},
+             {"join", "192.168.1.50:25200"},
+             {"join", "127.0.0.1:27015"},
+             {"join-lobby", "9001"},
+             {"join-friend-lobby", "9001"},
+             {"rejoin", ""}}) {
+        check(!queue_command(act, arg, ""), "External multiplayer action must be rejected by queue_command while guests > 0");
+        check(command(act, arg, "") == expected_error,
+              "External multiplayer command must abort with the exact splitscreen error");
+        check(s.mode == Mode::host, "Blocked external command must not tear down the active loopback session");
+    }
+
+    // Browsing servers remains permitted while splitscreen is active.
+    check(queue_command("browse", "", ""), "Server browser refresh must remain allowed while guests > 0");
+    s.requests.clear();
+
+    // Loopback join remains permitted by the command guard (used by splitscreen guests).
+    check(queue_command("join", "127.0.0.1:25200", ""), "Loopback join must remain allowed in queue_command");
+    check(queue_command("join", "localhost:25200", ""), "Localhost loopback join must remain allowed in queue_command");
+    s.requests.clear();
+
+    // Guest instances must also block external commands and non-loopback/host actions,
+    // and joining loopback must never wipe the host's shared IPC session info for P3/P4.
+    splitscreen::simulated_active_guests = 0;
+    splitscreen::simulated_is_guest = true;
+    check(!queue_command("host", "25200 4", ""), "Splitscreen guest must not host even on loopback port");
+    check(command("host", "25200 4", "") == expected_error, "Splitscreen guest host must abort with error");
+    check(!queue_command("join", "76561198000000123-7b", ""), "Splitscreen guest external join must be rejected");
+    check(queue_command("join", "127.0.0.1:25200", ""), "Splitscreen guest loopback join must be allowed");
+    stop(s, "Guest starting loopback join");
+    check(splitscreen::simulated_host_session_active,
+          "Guest stop/join must not clear host IPC session info needed by P3 and P4");
+    s.requests.clear();
+
+    // Once guests drop to 0 on host, stopping clears host session state and external hosting/joining is allowed again.
+    splitscreen::simulated_is_guest = false;
+    splitscreen::simulated_active_guests = 0;
+    stop(s, "Guests despawned");
+    check(!splitscreen::simulated_host_session_active, "Stopping session must clear splitscreen host session state");
+    check(queue_command("host", "code 4", ""), "External host must be allowed once active_guest_count() == 0");
+    s.requests.clear();
+    const auto host_reply = command("host", "code 4", "");
+    check(host_reply != expected_error && s.mode == Mode::host,
+          "External host must succeed once guests == 0");
+    check(!splitscreen::simulated_host_session_active, "External host must not mark splitscreen loopback state");
+    std::cout << "Splitscreen session isolation command guard checks passed.\n";
+}
 } // namespace
 } // namespace dingosdk::multiplayer
 int main(int argc, char **argv) {
@@ -2601,6 +2702,7 @@ int main(int argc, char **argv) {
         dingosdk::multiplayer::guest_building_checks();
         dingosdk::multiplayer::world_layer_sync_checks();
         dingosdk::multiplayer::random_park_sync_checks();
+        dingosdk::multiplayer::splitscreen_session_guard_checks();
         std::cout << "Mesh admission, 2-8 players, relay fallback, route loss, packet loss, reconnect and "
                      "password checks passed.\n";
         return 0;

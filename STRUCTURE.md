@@ -148,6 +148,7 @@ commands and a `Test/` folder.
 | `Scripting/` | Lua startup, native blocking |
 | `Settings/` | gameplay/native/user settings, input bindings, engine tweaks, replay drafts |
 | `Skater/` | first person, noclip, free flight, physics tuning, no-bail, AI skaters, x-ray, breakable deck, launches and pad hiding for plugins, trick watch, pose offsets on the drawn pose, rail target choice and movement reads for plugins |
+| `Splitscreen/` | multi-instance local splitscreen service: child process spawner, Win32 Job Object lifecycle, `SetWindowPos` borderless tiling, ProtoInput-style fake focus (focus API hooks, focus message loop), per-instance XInput virtualization, audio pan matrix, local loopback IPC. See "Splitscreen architecture" below |
 | `Throwdowns/` | native throwdowns, custom (plugin) modes, relay and wire format |
 | `Trainer/` | trick trainer: waypoints, jumps, landings, presets |
 | `Travel/` | location travel |
@@ -182,7 +183,7 @@ SDK's own, display only and never counted.
 The Luau plugin host. A plugin is a folder in `Mods/` with a `reskate-plugin.json`.
 - `plugin_discovery`, `plugin_manifest` — find and read plugins.
 - `plugin_vm`, `plugin_runtime`, `plugin_host` — the sandboxed Luau VM and plugin lifecycle.
-- `plugin_api*.cpp` — the `reskate.*` API (game, world, physics, UI, more); `plugin_game*`, `plugin_camera`, `plugin_joystick`.
+- `plugin_api*.cpp` — the `reskate.*` API (game, world, physics, UI, splitscreen, more); `plugin_game*`, `plugin_camera`, `plugin_joystick`.
 - `Test/` — the host tests, and in `Test/fixtures/` the plugins they load.
 - `plugin_ui`, `plugin_sound`, `plugin_wave`, `plugin_http`, `plugin_session_feed`, `plugin_wire` — pages, audio, HTTP, multiplayer messages.
 - `plugin_picture`, `plugin_api_picture` — [`reskate.picture`](https://docs.reskate.dev/plugins/api/picture): a picture composed
@@ -280,6 +281,34 @@ A plugin mod's folder looks like:
 ├── plugin/main.lua       entry point (+ other modules, tests.lua)
 └── images/, sounds/, data/   optional assets
 ```
+
+Built-in plugin mods like Splitscreen live in `Mods/splitscreen/` with their own `reskate-plugin.json`, `manifest.json`, and `plugin/main.lua` for direct packaging and distribution on Thunderstore.
+
+### Splitscreen architecture
+Splitscreen runs two independent `Skate.exe` instances (host and guest), each in its own borderless top-level window. It does not use a wrapper window. Each instance fakes OS focus for itself, the way ProtoInput does, so both keep rendering, playing audio and reading their own gamepad. This is native C++, not the ProtoInput DLL.
+
+| Piece | File | Role |
+|---|---|---|
+| Service facade & lifecycle | `Extension/Splitscreen/splitscreen_service.cpp` | `init`, `tick`, guest string localization overrides |
+| Shared state & atomics | `Extension/Splitscreen/splitscreen_state.cpp` | `ServiceContext`, lock-free atomics, `sync_atomics`, getters and setters |
+| Window management & tiling | `Extension/Splitscreen/splitscreen_windows.cpp` | Window enumeration, borderless styling, tiling, placeholder and backdrop windows |
+| Fake focus & hooks | `Extension/Splitscreen/splitscreen_focus.cpp` | `GetForegroundWindow`, `GetActiveWindow`, `GetFocus`, and `IsIconic` hooks, ProtoInput-style message loop |
+| Input virtualization | `Extension/Splitscreen/splitscreen_input.cpp` | Controller slot routing, XInput virtualization, rumble suppression, join prompt state machine |
+| Process spawner & containment | `Extension/Splitscreen/splitscreen_spawn.cpp` | Win32 Job Object containment, child process spawning, command line parsing, remote injection |
+| Profile redirection & container isolation | `Extension/Boot/user_data_redirect.cpp` | Win32 file hooks redirecting `\skate.T` -> `\splitscreen.T` for isolated splitscreen graphics profiles |
+| Graphics profiles & synchronization | `Extension/Splitscreen/splitscreen_graphics.cpp` | Per-instance HDR (P1/P2), custom `splitscreen.T` profile loader, full primary graphics menu customization (Display HDR, Graphics Preset, Frame Rate, Resolution Scaling, Upscaling, Graphics), live native `TierManager` application, and IPC synchronization |
+| Dynamic graphics menu labeling & TierManager bridge | `Extension/Rendering/graphics_labels.cpp` | Native `TierManager` hook dynamically renaming "Graphics" category to "Splitscreen Graphics" during active profile redirect, plus `apply_tier_user_setting` (`0x5fb470` / `0x5d8f30`) and `read_tier_user_setting` for live in-place graphics updates |
+| CPU affinity | `Extension/Splitscreen/splitscreen_cpu.cpp` | Core affinity partitioning, CPU half-masking, tick rate logging |
+| Shared internal declarations | `Extension/Splitscreen/splitscreen_internal.h` | Internal `detail` namespace declarations shared across splitscreen files |
+| Pure logic | `Extension/Splitscreen/splitscreen_model.h` | Layout math, `remap_pad_slot_logic` (unit tested without the game) |
+| Public interface | `Extension/Splitscreen/splitscreen_service.h` | `is_unfocused_render_enabled`, `remap_pad_slot`, `is_pad_active`, `is_verbose_logging` |
+| Window message filter | `Extension/UI/Overlay/overlay_input.cpp` (`window_proc`) | Rewrites or swallows deactivation messages before the game sees them |
+| XInput slot virtualization | `Extension/UI/Overlay/input_capture.cpp` | Remaps virtual pad 0 to the instance's physical pad; overlay gate does not blank the pad for unfocused instance |
+| Present override | `Extension/UI/Overlay/overlay.cpp` | Forces `SyncInterval = 0` while unfocused rendering is on |
+| Plugin API | `Extension/Plugins/plugin_api_splitscreen.cpp` | `reskate.splitscreen.*`, behind the splitscreen permission in `plugin_manifest.cpp` |
+| Tests | `Extension/Splitscreen/Test/splitscreen_tests.cpp` | Slot mapping and layout; focus, audio and FPS behaviour are checked in game only |
+
+The reasoning and the full technique table are in Decision 61 of [SPLITSCREEN_PLAN.md](SPLITSCREEN_PLAN.md).
 
 ## Tests
 

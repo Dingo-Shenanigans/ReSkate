@@ -600,17 +600,30 @@ void Host::draw_and_build() {
     const auto shown = environment_.shown_page();
     std::vector<plugin_ui::Panel> panels;
     std::vector<plugin_ui::PageEntry> pages;
+    std::vector<plugin_ui::TabEntry> tabs;
     for (auto& [id, entry] : entries_)
-        if (entry.plugin)
+        if (entry.plugin) {
             if (auto name = entry.plugin->page_name(); !name.empty()) pages.push_back({id, std::move(name)});
+            auto plugin_tabs = entry.plugin->tab_entries();
+            collect(entry);
+            for (auto& t : plugin_tabs) tabs.push_back(std::move(t));
+        }
     // By name, as the rail lists them, whatever their case.
     std::sort(pages.begin(), pages.end(), [](const auto& a, const auto& b) {
         return std::lexicographical_compare(a.title.begin(), a.title.end(), b.title.begin(), b.title.end(),
                                             [](unsigned char x, unsigned char y) { return std::tolower(x) < std::tolower(y); });
     });
+    std::stable_sort(tabs.begin(), tabs.end(), [](const auto& a, const auto& b) {
+        if (a.target != b.target) return a.target < b.target;
+        return a.order < b.order;
+    });
     if (pages != pages_) {
         pages_ = pages;
         environment_.publish_pages(std::move(pages));
+    }
+    if (tabs != tabs_) {
+        tabs_ = tabs;
+        environment_.publish_tabs(std::move(tabs));
     }
     for (auto& [id, entry] : entries_) {
         if (!entry.plugin) continue;

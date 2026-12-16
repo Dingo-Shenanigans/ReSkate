@@ -19,6 +19,10 @@ namespace dingosdk::engine_tweaks {
 enum class Tweak { gi, mesh_tree, job_wake, main_sleep, dirty_skip };
 // Checks this build's functions, prepares the hooks and turns the defaults on; once.
 bool install(std::uintptr_t base) noexcept;
+// Installs the Frostbite job/server simulation stall guards (TaskQueue runner exit,
+// server step reader lock, job worker idle semaphore state) when multi-instance
+// splitscreen or Wine thread contention is active; safe and idempotent to call repeatedly.
+void ensure_simulation_stall_guards() noexcept;
 bool available(Tweak tweak) noexcept;
 // gi: updates a second (0 = every frame, stock); job_wake: microseconds (0 = stock); the
 // others 1 on, 0 off.

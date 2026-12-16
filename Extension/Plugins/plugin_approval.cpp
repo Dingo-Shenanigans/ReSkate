@@ -103,6 +103,9 @@ constexpr Capability capabilities[] = {
     // Red: files outside the Mods folder, where the player's own things may be.
     {"files.folders", "FILES", Risk::red, "Read and write files in folders beside the game"},
     {"room", "GAME", Risk::red, "Open and control the character room, where others see your skater"},
+    {"process", "GAME", Risk::amber, "Manage local co-op instances"},
+    {"window", "SCREEN", Risk::amber, "Arrange windows across displays"},
+    {"graphics", "SETTINGS", Risk::red, "Adjust live graphics settings, display HDR, and read frame timing"},
     {"game.speed", "GAME", Risk::amber, "Control slow motion and the speed of the game"},
     {"replay", "GAME", Risk::grey, "Use replays"},
     {"variants", "GAME", Risk::grey, "Choose which variant of its mod your game loads"},
@@ -272,7 +275,8 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
         };
         std::vector<std::string> actions;
         if (group.category == "SETTINGS") {
-            actions.push_back(has("settings.read") && has("settings.write") ? "Read and change game settings"
+            const bool changes = has("settings.write") || has("graphics");
+            actions.push_back(has("settings.read") && changes ? "Read and change game settings"
                                : has("settings.read") ? "Read game settings" : "Change game settings");
         } else if (group.category == "WEB") {
             actions.push_back("Send requests over the internet");
@@ -347,11 +351,20 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
             if (has("hud")) actions.push_back("hide your HUD or change the trick ticker");
             if (has("hud.score")) actions.push_back("show its own tricks and points in skate.'s score HUD (they never count)");
             if (has("overlay")) actions.push_back("draw on screen, including screen effects");
-            if (has("screen.shader")) actions.push_back("run its own shader over your whole screen");
-            if (has("world.shader")) actions.push_back("run its own shader drawing into the game's world");
-            if (has("ui.screen")) actions.push_back("open plugin screens and dialogs");
-            if (has("ui.models")) actions.push_back("send numbers to its own mod's menus and HUD");
+            if (has("screen.shader") && has("world.shader"))
+                actions.push_back("run its own shaders over your screen and into the game's world");
+            else {
+                if (has("screen.shader")) actions.push_back("run its own shader over your whole screen");
+                if (has("world.shader")) actions.push_back("run its own shader drawing into the game's world");
+            }
+            if (has("ui.screen") && has("ui.models"))
+                actions.push_back("open plugin screens and send numbers to mod menus and HUD");
+            else {
+                if (has("ui.screen")) actions.push_back("open plugin screens and dialogs");
+                if (has("ui.models")) actions.push_back("send numbers to its own mod's menus and HUD");
+            }
             if (has("menu")) actions.push_back("edit the game's menu and add menu pages");
+            if (has("window")) actions.push_back("arrange windows");
         } else if (group.category == "SOUND") {
             // (In one line: the question with every permission stays under 3500 characters.)
             const bool game_too = has("game.listen");
@@ -366,6 +379,7 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
         } else if (group.category == "GAME") {
             if (has("game.speed")) actions.push_back("control game speed and slow motion");
             if (has("room")) actions.push_back("open and control the character room, where others see your skater");
+            if (has("process")) actions.push_back("manage local co-op instances");
             if (has("replay")) actions.push_back("use replays");
             if (has("variants")) actions.push_back("choose variants for its mod");
             if (has("progression.read")) actions.push_back("read progression");

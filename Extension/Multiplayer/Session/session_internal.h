@@ -295,7 +295,7 @@ struct Session {
     bool awaiting_map{}, join_map_authorized{}, map_load_submitted{};
     std::uint64_t join_started{}, last_map_request{}, last_map_load_check{};
     std::string join_destination;
-    std::uint64_t world = 1, travel_started{}, last_world_state{}, last_world_ready{};
+    std::uint64_t world = 1, travel_started{}, last_world_state{}, last_world_ready{}, host_unready_since{}, host_ready_since{};
     std::uint32_t world_state_sequence{};
     bool travelling{}, host_world_ready = true;
     // Reloading the map being played for the local player's own reasons (begin_local_reload): kept as

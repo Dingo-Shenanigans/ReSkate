@@ -66,6 +66,41 @@ bool right_limb(skater_body::Bone bone) {
     default: return false;
     }
 }
+void apply_synthetic_impact(skater_physics::Step& step, const WipeoutImpact& pending) noexcept {
+    using B = skater_body::Bone;
+    if (pending.bone == 0 || pending.bone >= skater_body::count || !(pending.impact_speed > 0.0f)) return;
+    step.wipeout = true;
+    const auto mark = [&](skater_body::Bone target, float speed) noexcept {
+        const auto idx = skater_body::index(target);
+        if (idx == 0 || idx >= skater_body::count) return;
+        auto& c = step.body.bodies[idx];
+        c.touching = true;
+        c.impact = std::max(c.impact, speed);
+        c.hit.world = true;
+        c.hit.vehicle = c.hit.vehicle || pending.vehicle;
+    };
+    const auto primary = static_cast<B>(pending.bone);
+    mark(primary, pending.impact_speed);
+    const float splash = pending.impact_speed * 0.72f;
+    switch (primary) {
+    case B::neck1: mark(B::neck, splash); mark(B::spine3, splash * 0.85f); break;
+    case B::neck: mark(B::neck1, splash); mark(B::spine3, splash); break;
+    case B::spine3: mark(B::spine2, splash); mark(B::neck, splash); break;
+    case B::spine2: mark(B::spine3, splash); mark(B::spine1, splash); break;
+    case B::spine1: mark(B::spine2, splash); mark(B::spine, splash); break;
+    case B::spine: mark(B::spine1, splash); mark(B::hips, splash); break;
+    case B::hips: mark(B::spine, splash); mark(B::left_upleg, splash * 0.85f); mark(B::right_upleg, splash * 0.85f); break;
+    case B::left_hand: case B::left_forearm: mark(B::left_arm, splash); break;
+    case B::left_arm: case B::left_shoulder: mark(B::spine3, splash); mark(B::left_forearm, splash); break;
+    case B::right_hand: case B::right_forearm: mark(B::right_arm, splash); break;
+    case B::right_arm: case B::right_shoulder: mark(B::spine3, splash); mark(B::right_forearm, splash); break;
+    case B::left_foot: case B::left_toe: case B::left_leg: mark(B::left_upleg, splash); break;
+    case B::left_upleg: mark(B::hips, splash); mark(B::left_leg, splash); break;
+    case B::right_foot: case B::right_toe: case B::right_leg: mark(B::right_upleg, splash); break;
+    case B::right_upleg: mark(B::hips, splash); mark(B::right_leg, splash); break;
+    default: break;
+    }
+}
 // The board's root body velocity (as the grind exit control and Board Break read it), and its spin
 // (angular velocity, radians a second) when that reads as one.
 bool read_board_velocity(const NoBailSkater& skater, std::array<float, 3>& velocity, std::optional<std::array<float, 3>>* spin = nullptr) noexcept {
@@ -134,7 +169,18 @@ void on_step(const NoBailSkater& skater, float seconds, bool wipeout) noexcept {
             w.was_wipeout = wiping;
         }
         if (skater_physics::available()) {
-            const auto step = skater_physics::read_step(skater, seconds, wipeout);
+            auto step = skater_physics::read_step(skater, seconds, wipeout);
+            const bool ragdoll = step.ragdoll.value_or(false);
+            if (wipeout || ragdoll) {
+                if (const auto synthetic = no_bail_take_wipeout_impact()) {
+                    apply_synthetic_impact(step, *synthetic);
+                    if (!w.fall) {
+                        w.fall = Fall{};
+                        w.fall_since = now;
+                        w.was_wipeout = true;
+                    }
+                }
+            }
             if (steps_wanted.load(std::memory_order_acquire) && steps_allowed.load(std::memory_order_acquire)) {
                 const double at = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
                 std::lock_guard lock(s.mutex);
@@ -143,7 +189,6 @@ void on_step(const NoBailSkater& skater, float seconds, bool wipeout) noexcept {
                     s.steps.push_back({at, step, skater.entity, skater.rig});
                 }
             }
-            const bool ragdoll = step.ragdoll.value_or(false);
             if (ragdoll) {
                 std::optional<BodyHit> heard;
                 for (std::size_t i = 1; i < skater_body::count; ++i) {

@@ -111,6 +111,7 @@ HBITMAP make_dib(int width, int height, void** bits) {
 struct Search {
     HWND own;
     bool found;
+    HWND game_window;
 };
 
 BOOL CALLBACK find_game_window(HWND window, LPARAM parameter) {
@@ -123,13 +124,18 @@ BOOL CALLBACK find_game_window(HWND window, LPARAM parameter) {
     if (!GetWindowRect(window, &bounds) || bounds.right - bounds.left < 200 || bounds.bottom - bounds.top < 150)
         return TRUE;
     search.found = true;
+    search.game_window = window;
     return FALSE;
 }
 
-bool game_window_open(HWND own) {
-    Search search{own, false};
+HWND get_open_game_window(HWND own) {
+    Search search{own, false, nullptr};
     EnumWindows(find_game_window, reinterpret_cast<LPARAM>(&search));
-    return search.found;
+    return search.game_window;
+}
+
+bool game_window_open(HWND own) {
+    return get_open_game_window(own) != nullptr;
 }
 
 ComPtr<IWICImagingFactory> imaging() {
@@ -322,7 +328,12 @@ struct Window {
         }
         if (!closing && now - checked_at >= window_check) {
             checked_at = now;
-            closing = game_window_open(window) || now - opened_at >= longest_open;
+            HWND gw = get_open_game_window(window);
+            closing = (gw != nullptr) || now - opened_at >= longest_open;
+            if (gw) {
+                SetForegroundWindow(gw);
+                BringWindowToTop(gw);
+            }
             if (closing) {
                 std::lock_guard lock(state.mutex);
                 state.closing = true;
@@ -336,6 +347,9 @@ struct Window {
         if (leaving) {
             const auto gone = std::chrono::duration<float>(now - leave_at) / fade_out;
             if (gone >= 1.0f) {
+                if (HWND gw = get_open_game_window(window)) {
+                    SetForegroundWindow(gw);
+                }
                 DestroyWindow(window);
                 return;
             }

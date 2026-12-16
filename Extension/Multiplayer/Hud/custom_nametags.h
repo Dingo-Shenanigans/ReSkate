@@ -46,7 +46,12 @@ inline constexpr std::uint32_t nametag_white = 0xffffffffU, nametag_developer = 
                                nametag_host = 0xffffc85eU,                               // blue
                                nametag_friend = 0xff8ae07bU,                             // green
                                nametag_server = 0xffff5c8eU,                             // violet (#8E5CFF)
-                               nametag_server_text = 0xffffc8d9U;                        // lavender (#D9C8FF), its lines' text
+                               nametag_server_text = 0xffffc8d9U,                        // lavender (#D9C8FF), its lines' text
+                               // Splitscreen Couch Co-op Quad Visual Identity (Decision 79, Slice 6.6)
+                               nametag_p1 = 0xffffd200U,                                 // #00D2FF (Cyan)
+                               nametag_p2 = 0xff0099ffU,                                 // #FF9900 (Orange)
+                               nametag_p3 = 0xff66ff00U,                                 // #00FF66 (Lime Green)
+                               nametag_p4 = 0xffaa00ffU;                                 // #FF00AA (Magenta / Pink)
 // Developers, staff, content creators, homies and Centrix shimmer from these to their role
 // colour (Centrix between white and its blue).
 inline constexpr std::uint32_t nametag_developer_start = 0xffff206eU, // #6E20FF, IM_COL32 layout

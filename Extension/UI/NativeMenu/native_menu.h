@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace dingosdk::overlay { struct CallbacksV3; struct HubPage; }
 
@@ -40,8 +41,16 @@ void hold_hub_back(bool held) noexcept;
 // Whether ReSkate's front page is drawn over the HUB (on unless the player turned it off: the
 // overlay passes the saved choice on). Off, the HUB shows as the game leaves it. Any thread.
 void set_hub_front_page(bool on) noexcept;
+// Whether the game's 3D CAS room environment is currently active (Slice 4.3).
+bool is_cas_environment_active() noexcept;
 // The game's 3D menu room behind the Mod Manager tab ("off", "cas", "store", "skatepass",
 // "skatepedia"; "store" by default; the overlay passes the player's saved choice on). Returns what
 // it now does. Any thread.
 std::string set_mod_backdrop(std::string_view choice);
+// Native pause menu option/tab filtering, driven from plugins (reskate.menu.disable_option).
+void disable_native_menu_option(std::string_view name);
+void enable_native_menu_option(std::string_view name);
+void clear_disabled_native_menu_options() noexcept;
+bool is_native_menu_option_disabled(std::string_view name) noexcept;
+std::vector<std::string> disabled_native_menu_options();
 } // namespace dingosdk::multiplayer

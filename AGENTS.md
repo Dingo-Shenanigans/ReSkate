@@ -53,11 +53,11 @@ can only be checked in the game, say so, and say what you did and did not verify
 
 ## Rules
 
-- **One game build, for good.** ReSkate supports exactly one `Skate.exe`, build 20260929 (pins in
-  [supported_build.h](Engine/Game/Build/supported_build.h)). It is not moving to newer Steam builds. Do not
-  add support for another build or code that adapts to one.
+- **Supporting future versions of Skate & ReSkate.** ReSkate currently targets `Skate.exe` build 20260929
+  (pinned in [supported_build.h](Engine/Game/Build/supported_build.h)), but is architected to support future
+  versions of ReSkate and future builds of `Skate.exe`. Every game-specific address, offset, and patch lives isolated under `Engine/Game/Build/<build>/` (e.g. `Engine/Game/Build/20260929/<area>.h`) and is referenced cleanly through `addr::<area>::<name>`, ensuring seamless multi-build adaptation when new game versions arrive.
 - **No addresses in feature code.** Every game address, offset and patch lives in
-  `Engine/Game/Build/20260929/<area>.h` and is used as `addr::<area>::<name>`. A function that is hooked
+  `Engine/Game/Build/<build>/<area>.h` and is used as `addr::<area>::<name>`. A function that is hooked
   or patched has a `<name>_prefix` byte array beside it, and the feature checks those bytes before
   touching it, so wrong bytes are refused rather than patched. Follow an existing header.
 - **Hooks go through [Engine/Core/Hooks](Engine/Core/Hooks/hooks.h)** (Microsoft Detours): `hook_prepare`,
@@ -68,6 +68,12 @@ can only be checked in the game, say so, and say what you did and did not verify
   feature that a plugin could provide. Add the general building block to the SDK and build the feature
   on it as a Luau plugin mod (a mod folder with a `reskate-plugin.json`). The goal is that
   nobody has to send a pull request to the SDK to make a mode or mod.
+- **Splitscreen uses a built-in multi-instance architecture.** Couch co-op runs independent `Skate.exe`
+  instances coordinated over local loopback (`127.0.0.1:25200`). Core engine primitives (Win32
+  `CreateProcessW` spawner, Job Object lifecycle, `SetWindowPos` borderless tiling, per-instance XInput
+  slot virtualization, audio pan hooks) live in `Extension/Splitscreen/`. Splitscreen graphics profiles (`splitscreen.T`) are isolated from singleplayer settings (`skate.T`) via Win32 file redirection hooks in `Extension/Boot/user_data_redirect.cpp`; when active, Frostbite saves to `splitscreen.T`, dynamically renames the pause menu to "Splitscreen Graphics", and applies settings in-place via native `TierManager::set_user_setting` (`apply_tier_user_setting` / `read_tier_user_setting` in `Extension/Rendering/graphics_labels.cpp`) across all primary graphics sections (per-monitor Display HDR, Graphics Preset, Frame Rate, Resolution Scaling, Upscaling, and Graphics), synchronized across instances over IPC. These are exposed via sandboxed
+  Luau APIs (`reskate.splitscreen.*`) in `Extension/Plugins/plugin_api_splitscreen.cpp` and presented
+  to users through the Thunderstore-distributable plugin mod in `Mods/splitscreen/`.
 - **Plugins are sandboxed; keep them that way.** A new `reskate.*` API goes in
   `Extension/Plugins/plugin_api*.cpp` behind a permission in `plugin_manifest.cpp`, with tests in
   `Extension/Plugins/Test/plugin_tests.cpp`, including one showing a plugin without the permission

@@ -1,4 +1,5 @@
 #include "embedded_profile_defaults.h"
+#include "Engine/Core/Platform/splitscreen_paths.h"
 #include "Engine/Core/Platform/user_data_paths.h"
 #include "profile_internal.h"
 #include "database_codec.h"
@@ -241,6 +242,11 @@ static Snapshot decode_document(Json root) {
 Snapshot decode(std::string_view text) { return decode_document(parse_json(text)); }
 
 std::filesystem::path default_path() {
+    if (const auto slot = splitscreen_paths::current_guest_slot()) {
+        auto dir = splitscreen_paths::guest_profile_root(user_data::root(), *slot);
+        std::filesystem::create_directories(dir);
+        return dir / L"reskate.sqlite3";
+    }
     return user_data::root() / L"profiles" / L"offline" / L"reskate.sqlite3";
 }
 std::filesystem::path defaults_path() {
