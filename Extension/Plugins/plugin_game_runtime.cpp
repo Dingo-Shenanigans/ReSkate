@@ -91,6 +91,7 @@
 #include "Extension/UI/Overlay/screen_look.h"
 #include "Extension/UI/Overlay/screen_shader.h"
 #include "Extension/UI/Overlay/world_shader.h"
+#include "Extension/UI/Overlay/world_shader_play.h"
 #include "Extension/UI/Overlay/viewmodel.h"
 #include "Extension/UI/Overlay/scripted_pad.h"
 #include "Engine/Game/Input/pad_output.h"
@@ -2560,12 +2561,13 @@ public:
         if (camera_holder_ != plugin) return "it does not hold the camera";
         return camera_shown_ ? std::string{} : camera_status_.empty() ? "waiting for the game's camera" : camera_status_;
     }
-    void apply_camera(std::uintptr_t base, std::uintptr_t client, bool ready, bool phase) {
+    void apply_camera(std::uintptr_t base, std::uintptr_t client, bool ready, bool phase, bool world_playing) {
         // A plugin's world shader only over a level in play, with no game menu open (world_shader.h); and in the
         // replay editor, whose picture is the world, though the game counts it a menu.
         const bool replay = base && multiplayer::replay_editor_open(base);
         const bool in_menu = base && multiplayer::sample_game_ui_state(base).in_menu;
-        world_shader::allow(base && ((ready && !in_menu) || replay), in_menu && !replay);
+        const auto play = world_shader::detail::play_input(base != 0, world_playing, in_menu, replay);
+        world_shader::allow(play.playing, play.menu);
         if (multiplayer::party_spectating()) {
             // Spectate has the lease now, and gives the game's camera back itself.
             camera_shown_ = camera_releasing_ = false;
@@ -3009,9 +3011,9 @@ Game& real_game(std::uintptr_t image_base, const std::filesystem::path& storage)
     game->set_storage(storage);
     return *game;
 }
-void apply_plugin_camera(std::uintptr_t image_base, std::uintptr_t client, bool ready, bool phase) noexcept {
+void apply_plugin_camera(std::uintptr_t image_base, std::uintptr_t client, bool ready, bool phase, bool world_playing) noexcept {
     try {
-        if (the_game) the_game->apply_camera(image_base, client, ready, phase);
+        if (the_game) the_game->apply_camera(image_base, client, ready, phase, world_playing);
     } catch (...) {}
 }
 bool plugin_freeze_active() noexcept { return the_game && the_game->frozen(); }

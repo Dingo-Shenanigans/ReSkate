@@ -9,7 +9,7 @@
 namespace dingosdk::plugins {
 Game& real_game(std::uintptr_t image_base, const std::filesystem::path& storage);
 // The client tick's camera phase, after Spectate's: shows the plugin camera, or gives it back.
-void apply_plugin_camera(std::uintptr_t image_base, std::uintptr_t client, bool ready, bool phase) noexcept;
+void apply_plugin_camera(std::uintptr_t image_base, std::uintptr_t client, bool ready, bool phase, bool world_playing) noexcept;
 // Whether a plugin holds the skater still: noclip's input is then none.
 bool plugin_freeze_active() noexcept;
 // Whether a plugin's flight holds the controller (reskate.input.capture): the game gets none of it.

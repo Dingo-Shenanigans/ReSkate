@@ -1,4 +1,5 @@
 #include "Extension/UI/Overlay/shader_layers.h"
+#include "Extension/UI/Overlay/world_shader_play.h"
 
 #include <cstdio>
 #include <string>
@@ -99,6 +100,100 @@ int main() {
         for (int frame = 0; frame < 3; ++frame) any = together.add({{1, 20.0}}, 4, 16.0).has_value() || any;
         expect(!any, "nothing is decided before the stretch ends");
         expect(!together.add({{1, 1.0}}, 4, 16.0), "61 ms over 4 frames is 15.25 a frame: within 16");
+    }
+    {
+        namespace world = dingosdk::world_shader::detail;
+        world::PlayClock timer;
+        const auto tick = [&](std::uint64_t now, bool skater, bool menu, bool loading = false, bool replay = false) {
+            const auto camera = world::camera_tick(13, !loading, skater);
+            expect(camera.ready == skater, "camera still needs its skater");
+            const auto input = world::play_input(true, camera.world_playing, menu, replay);
+            return timer.update(now, input.playing, input.menu);
+        };
+        expect(!tick(0, true, false) && !tick(1999, true, false) && tick(2000, true, false), "initial warm-up");
+        expect(tick(2100, false, false) && tick(5100, false, false), "marker reset keeps the level visible");
+        expect(world::camera_tick(21, true, false).world_playing, "state 21 also survives a reset");
+        expect(!world::camera_tick(2, true, true).world_playing, "front page is not a level");
+        for (const auto state : {13u, 21u}) {
+            world::PlayClock cold;
+            const auto missing = world::camera_tick(state, false, true);
+            expect(!missing.world_playing && !cold.update(0, missing.world_playing, false) &&
+                   !cold.update(3000, missing.world_playing, false), "a native transition cannot warm up the shader");
+        }
+        expect(tick(5200, true, true) && tick(5449, true, true) && !tick(5450, true, true), "menu grace period");
+        expect(tick(12500, true, false), "resume after a long menu");
+        expect(tick(12600, true, true, false, true) && tick(13000, true, true, false, true), "replay draws over menu");
+        expect(tick(13100, true, true) && !tick(13400, true, true) && !tick(14000, false, true, true),
+               "loading during a menu cancels the long-menu shortcut");
+        expect(!tick(21000, true, false) && !tick(22999, true, false) && tick(23000, true, false), "warm up again");
+        expect(tick(23100, false, true, true, true) && tick(26100, false, true, true, true),
+               "replay can draw even without a playable level");
+        expect(tick(26200, false, false, true) && tick(28699, false, false, true) && !tick(28700, false, false, true),
+               "brief interruptions outside menus get 2500 ms");
+        expect(tick(28800, true, false), "a short teleport resumes without another warm-up");
+        expect(tick(29000, true, false, true) && tick(29300, true, true) && tick(29549, true, true) && !tick(29550, true, true),
+               "a menu opened as play returns gets its own 250 ms");
+        expect(tick(36600, true, false), "resume at once even if the menu followed a short interruption");
+        expect(tick(36700, true, true) && tick(36750, true, true, true) && tick(36800, true, true) && !tick(36950, true, true),
+               "a load during menu grace neither restarts grace nor restores the shortcut");
+        expect(!tick(44000, true, false) && tick(46000, true, false), "warm up after that load");
+        expect(tick(46100, true, true) && tick(46150, true, true, true) && !tick(53000, true, false) && tick(55000, true, false),
+               "a long load still needs warm-up when no tick observed the end of menu grace");
+    }
+    {
+        // Time from the last tick in play, with a load during or after the
+        // menu's 250 ms grace period. A live menu alone has no time limit.
+        using dingosdk::world_shader::detail::PlayClock;
+        for (const unsigned load_at : {2150u, 2450u}) {
+            for (const unsigned away : {4999u, 5000u}) {
+                PlayClock timer;
+                timer.update(0, true, false);
+                expect(timer.update(2000, true, false), "playing before the menu");
+                timer.update(2100, true, true);
+                timer.update(load_at, false, true);
+                timer.update(load_at + 50, true, true);
+                expect(!timer.update(2550, true, true), "the shader rests once menu grace runs out");
+                const auto back = 2000u + away;
+                expect(timer.update(back, true, false) == (away < 5000), "a menu load keeps the teleport shortcut for less than five seconds");
+                if (away == 5000)
+                    expect(!timer.update(back + 1999, true, false) && timer.update(back + 2000, true, false),
+                           "at five seconds the full warm-up applies");
+            }
+        }
+    }
+    {
+        Budget budget;
+        constexpr double expected[] = {14, 8, 6, 5, 4.4, 1};
+        for (unsigned i = 0; i < 144; ++i) {
+            const double sample = i < 24 ? 14 : i < 120 ? 2 : 1;
+            const auto verdict = budget.add(sample, 120, 12.0, 100.0, 3, 24, 2);
+            if ((i + 1) % 24 == 0)
+                expect(verdict.average == expected[i / 24], "estimate averages the window so far and resets after 120");
+        }
+    }
+    {
+        Budget budget;
+        for (int frame = 1; frame <= 120; ++frame) {
+            const auto verdict = budget.add(22.63, 120, 12.0, 100.0, 3, 24);
+            expect(verdict.average.has_value() == (frame % 24 == 0), "report GPU estimates every 24 samples");
+            expect(verdict.over == (frame == 120), "the default one-window rule refuses at 120");
+        }
+    }
+    {
+        Budget budget;
+        const auto window = [&](double ms) {
+            for (int frame = 1; frame < 120; ++frame)
+                expect(!budget.add(ms, 120, 12.0, 100.0, 3, 24, 2).over, "wait for a complete window");
+            return budget.add(ms, 120, 12.0, 100.0, 3, 24, 2).over;
+        };
+        expect(!window(14.81), "a single slow world shader window leaves the layer on");
+        expect(!window(7.86), "a healthy window resets the streak");
+        expect(!window(12.78) && window(12.78), "sustained slow windows exceed the world shader budget");
+        budget.restart();
+        expect(!window(14.81), "restarting the budget forgets previous slow windows");
+        expect(!budget.add(101, 120, 12.0, 100.0, 3, 24, 2).too_long, "one long frame is tolerated");
+        expect(!budget.add(101, 120, 12.0, 100.0, 3, 24, 2).too_long, "two long frames are tolerated");
+        expect(budget.add(101, 120, 12.0, 100.0, 3, 24, 2).too_long, "severe frame times still trip the safeguard immediately");
     }
     {
         // Two plugins shipping the same file (one program, 7) are two layers: each timed and turned off as its own. With a

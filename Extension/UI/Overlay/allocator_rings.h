@@ -4,8 +4,8 @@
 #include <cstdint>
 
 // The command allocators of our own lists (world_shader.cpp), in rings: the shader's draw takes the next of its ring once
-// a frame, and the copies (the world's depth with its body pass, snapshot_depth; the scene's stencil with an upscaler,
-// snapshot_scene_stencil) take the next of a ring of their own. One shared ring went round four to six times a frame
+// a frame, and the copies (the world's depth with its body pass, snapshot_depth; a stencil finished separately,
+// snapshot_stencil) take the next of a ring of their own. One shared ring went round four to six times a frame
 // with an upscaler (the scene's stencil two or three times, the depth once or twice, the shader once): with the GPU two
 // frames behind, the shader found the next one still in use and the frame went without it, every plugin's layer blinking
 // out for a frame on 10 to 25% of frames at some camera angles (2026-12-09). Copies left without one leave the last copy
@@ -18,6 +18,22 @@ constexpr std::size_t shader_allocators = 16;
 constexpr std::size_t inside_draws = 4;
 // The copies: up to five a frame with an upscaler, so 32 cope with five frames queued (sixteen ran out from three).
 constexpr std::size_t copy_allocators = 32;
+
+// vkd3d-proton calls Reset during CreateCommandList, before we know the list's
+// address. We do know which allocator we gave it, and on which thread.
+class CreatingList {
+public:
+    explicit CreatingList(const void* allocator) noexcept : previous(current) { current = allocator; }
+    ~CreatingList() { current = previous; }
+    CreatingList(const CreatingList&) = delete;
+    CreatingList& operator=(const CreatingList&) = delete;
+
+    static bool owns(const void* allocator) noexcept { return current && current == allocator; }
+
+private:
+    static inline thread_local const void* current{};
+    const void* previous;
+};
 
 template <std::size_t N> struct AllocatorRing {
     // Each allocator's fence: the value its last list's batch signals (0 never used).

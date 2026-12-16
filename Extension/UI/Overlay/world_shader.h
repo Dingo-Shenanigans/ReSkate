@@ -65,7 +65,8 @@
 // made once.
 //
 // It runs on the GPU in the game's frame, so it is watched there: each frame each layer is timed, and one that takes more
-// than world_budget_ms a frame on average (or world_long_frames frames over world_frame_most_ms in one stretch: one alone
+// than world_budget_ms a frame on average for world_budget_windows consecutive windows (or world_long_frames frames over
+// world_frame_most_ms in one window: one alone
 // can be the game's window left and come back to) is turned off for the rest of the run, as is one that does not
 // compile or that the driver refuses; the others go on. All the layers together have a budget too (world_together_ms):
 // when they take more than that a frame on average, the one that took the most is turned off. Each plugin's layer is
@@ -77,6 +78,7 @@ namespace dingosdk::world_shader {
 inline constexpr double world_budget_ms = 12.0;     // on average, over world_budget_frames frames
 inline constexpr double world_together_ms = 16.0;   // all the layers together, likewise
 inline constexpr unsigned world_budget_frames = 120;
+inline constexpr unsigned world_budget_windows = 2;
 inline constexpr double world_frame_most_ms = 100.0; // a long frame: left out of the average, and counted
 inline constexpr unsigned world_long_frames = 3;     // long frames in one stretch of world_budget_frames that turn it off
 // The plugin's data: 4096 float4s, unless it asks for more room (set's data_most), up to 16384.
@@ -202,10 +204,9 @@ bool on() noexcept;
 using GroundTop = std::optional<float> (*)(float x, float z, float top, float bottom);
 // Client thread, every tick: while a world shader asks for the ground heights, some cells round the camera are measured.
 void measure_heights(GroundTop ground_top) noexcept;
-// Client thread, every tick: whether the world is being played now (a level in play, no game menu open). The shader
-// is drawn only once that has held for two seconds, never on the front page, in menus or while a level loads. `in_menu`:
-// a game menu is why not (the shader goes a quarter of a second later); otherwise (the game not ready a moment) it goes
-// only after 2.5 s.
+// Client thread, every tick: whether a level is in play and whether a game menu is open. Wait for two seconds
+// when entering play. A menu over a ready level suspends drawing after a quarter second and resumes at once;
+// a brief interruption outside a menu only suspends drawing after 2.5 s.
 void allow(bool playing, bool in_menu = false) noexcept;
 
 // Render thread (the overlay), with its graphics: the device, the game's queue and the queues' table (through the
@@ -215,8 +216,7 @@ void install(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12GraphicsComm
 void present(std::uint32_t width, std::uint32_t height) noexcept;
 // The overlay is tearing its graphics down (a resize, a lost device, stop).
 void release() noexcept;
-// From the depth tap's ResourceBarrier hook (depth_tap.cpp), for each barrier the game records, before the game's own
-// barrier is recorded. Only watches: it records nothing.
+// From the depth tap's ResourceBarrier hook, before forwarding the game's barrier array.
 using BarrierFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*);
-void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& barrier, BarrierFn original) noexcept;
+void on_barriers(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers, BarrierFn original) noexcept;
 } // namespace dingosdk::world_shader

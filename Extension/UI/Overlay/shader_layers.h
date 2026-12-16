@@ -88,17 +88,17 @@ struct Budget {
     double ms{};
     unsigned frames{};
     unsigned long_frames{}; // its frames over the frame's most in this stretch
+    unsigned over_windows{};
     bool refused{};
     std::string why;
     struct Verdict {
-        std::optional<double> average; // at a stretch's end: its time a frame on average
-        bool over{};                   // that average was over the budget
+        std::optional<double> average; // at the end of the stretch, or at the requested reporting interval
+        bool over{};                   // too many consecutive averages over the budget
         bool too_long{};               // `long_most` frames over `frame_most` in this stretch
     };
-    // One frame's time: over `most` ms a frame on average over `stretch` frames, or `long_most` frames over `frame_most`
-    // in one stretch, and it is over its budget. A long frame is left out of the average (one can be long for a reason
-    // that is not the shader's: the game's window left and come back to, another program on the GPU), and counted.
-    Verdict add(double time, unsigned stretch, double most, double frame_most, unsigned long_most) {
+    // Check the average over consecutive windows of `stretch` frames. Count any frames over `frame_most` separately.
+    Verdict add(double time, unsigned stretch, double most, double frame_most, unsigned long_most, unsigned report_every = 0,
+                unsigned windows_required = 1) {
         Verdict verdict;
         if (time > frame_most) {
             verdict.too_long = ++long_frames >= long_most;
@@ -107,12 +107,15 @@ struct Budget {
         ms += time;
         if (++frames >= stretch) {
             verdict.average = ms / frames;
-            verdict.over = *verdict.average > most;
-            restart();
+            over_windows = *verdict.average > most ? std::min(over_windows + 1, windows_required) : 0;
+            verdict.over = over_windows >= windows_required;
+            ms = 0, frames = 0, long_frames = 0;
+        } else if (report_every && frames % report_every == 0) {
+            verdict.average = ms / frames;
         }
         return verdict;
     }
-    void restart() { ms = 0, frames = 0, long_frames = 0; }
+    void restart() { ms = 0, frames = 0, long_frames = 0, over_windows = 0; }
 };
 // Every layer's budget this run, by plugin and program.
 class Budgets {

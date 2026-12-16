@@ -2,6 +2,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 // The slots of a world shader's draws inside the game's own command lists (world_shader.cpp, draw_inside): each draw's
 // views and its part of the upload buffer, kept for it from its recording until the GPU can no longer use it. That is
@@ -88,5 +90,27 @@ template <std::size_t N> struct InsideSlots {
         }
         return freed;
     }
+};
+
+// A depth can be selected and dropped before the first copy, when there
+// is no fence yet. Only a pending inside draw can still need it then.
+template <class Resource> class Retiring {
+public:
+    void add(Resource resource, std::uint64_t last, bool pending) {
+        if (resource && (pending || last)) held.emplace_back(pending ? waiting : last, std::move(resource));
+    }
+    // All inside draws have now been fenced or discarded.
+    void settle(std::uint64_t last) {
+        for (auto& entry : held)
+            if (entry.first == waiting) entry.first = last;
+    }
+    void collect(std::uint64_t completed) {
+        std::erase_if(held, [completed](const auto& entry) { return entry.first != waiting && entry.first <= completed; });
+    }
+    void clear() { held.clear(); }
+
+private:
+    static constexpr std::uint64_t waiting = ~std::uint64_t{0};
+    std::vector<std::pair<std::uint64_t, Resource>> held;
 };
 } // namespace dingosdk::world_shader::detail
