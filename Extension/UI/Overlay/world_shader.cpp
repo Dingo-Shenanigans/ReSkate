@@ -851,7 +851,8 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
     try {
         auto& s = shared();
         std::unique_lock lock(s.mutex);
-        if (queue != s.queue) {
+        const auto path = detail::submission_path(s.queue, queue, active.load(std::memory_order_relaxed));
+        if (path == detail::SubmissionPath::bypass) {
             lock.unlock();
             forwarded = true;
             return original(queue, count, lists);
@@ -894,12 +895,13 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             // reuse either texture between this call returning and our copy.
             return ordered;
         };
-        if (!active.load(std::memory_order_relaxed)) {
-            // During a menu the tap still follows barriers. Remember which
-            // recordings were closed before a later toggle, without copying.
+        if (path == detail::SubmissionPath::observe) {
+            // Reset and barriers still reach us during menus and resizes.
+            // Remember which recordings were closed before a later toggle.
             const auto stamp = depth_tracker.snapshot();
             if (stamp.generation) {
                 for (UINT i = 0; i < count; ++i) {
+                    if (!lists[i] || lists[i]->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) continue;
                     const auto depth = list_depth(lists[i]);
                     if (depth) (void)depth.Get()->recording.at_submission(stamp);
                 }

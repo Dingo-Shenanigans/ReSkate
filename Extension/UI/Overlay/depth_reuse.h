@@ -224,6 +224,16 @@ struct DepthBatch {
     bool stencil_ready() const { return !incomplete && !unsafe && stencil.readable(); }
 };
 
+// While the overlay rebuilds there is no presentation queue to match yet.
+// Track closed lists and overlapping submissions through that gap, but
+// only draw or copy on the installed presentation queue.
+enum class SubmissionPath { bypass, observe, draw };
+constexpr SubmissionPath submission_path(const void* installed, const void* queue, bool drawing) noexcept {
+    if (!installed) return SubmissionPath::observe;
+    if (queue != installed) return SubmissionPath::bypass;
+    return drawing ? SubmissionPath::draw : SubmissionPath::observe;
+}
+
 // ExecuteCommandLists runs without the renderer lock. If calls overlap, their
 // return order cannot tell us which barriers reached the queue last.
 struct DepthSubmissions {

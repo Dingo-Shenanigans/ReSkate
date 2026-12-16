@@ -49,6 +49,7 @@ struct SceneStencilChoice {
             misses = 0;
             return SceneDecision::keep;
         }
+        const bool returning = !selected && candidate && candidate == confirmed;
         if (candidate) {
             if (candidate == pending && frame == last + 1) {
                 ++run;
@@ -58,7 +59,7 @@ struct SceneStencilChoice {
             }
             last = frame;
             // A different texture always needs a full run, even at the same resolution.
-            if (run >= (!selected && candidate == confirmed ? 3u : 120u)) {
+            if (run >= (returning ? 3u : 120u)) {
                 confirmed = candidate;
                 misses = 0;
                 rest();
@@ -67,13 +68,14 @@ struct SceneStencilChoice {
         } else {
             rest();
         }
-        // A stray candidate neither extends the old mask's life nor wins on the drop frame.
-        // Keep counting a genuine replacement through the intervening full-resolution frames.
-        if (selected && copied) {
+        // Seeing the confirmed texture ends its absence immediately. The
+        // three-frame run only controls selection, never the age of the mask.
+        if (returning || (selected && copied)) {
             misses = 0;
         } else if ((selected || confirmed) && ++misses >= stencil_grace_frames) {
             misses = 0;
             confirmed = {};
+            // A replacement keeps its progress but cannot win on the drop frame.
             if (selected) return SceneDecision::drop;
         }
         return SceneDecision::keep;

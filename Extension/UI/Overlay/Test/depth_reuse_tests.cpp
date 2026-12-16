@@ -245,11 +245,11 @@ int main() {
             read.reset(true, stamp);
             read.history(stamp)->transition(texture, 1, ~0u, readable, false);
         };
-        const auto submit = [&](Id texture, Recording& other, bool ready, const char* what) {
+        const auto submit = [&](Id texture, Recording& other, bool ready, const char* what, bool other_first = false) {
             const auto stamp = tracker.snapshot();
             d::DepthBatch batch;
-            batch.add(read.at_submission(stamp), texture);
-            batch.add(other.at_submission(stamp), texture);
+            batch.add((other_first ? other : read).at_submission(stamp), texture);
+            batch.add((other_first ? read : other).at_submission(stamp), texture);
             expect(batch.depth_ready() == ready && batch.stencil_ready() == ready, what);
         };
         const auto before = tracker.snapshot();
@@ -276,7 +276,46 @@ int main() {
         submit(original, alias, false, "a trailing alias of a surviving texture still blocks copying");
         submit(original, empty, true, "the surviving texture can still be copied without the write or alias");
 
-        open.reset(true, tracker.snapshot());
+        // First execution between release and install, with no presentation
+        // queue. Only the three closed recordings can survive a later toggle.
+        int queue{}, other_queue{};
+        Recording during;
+        const auto recording = tracker.snapshot();
+        for (auto* list : {&during, &write, &alias, &open}) list->reset(true, recording);
+        write.history(recording)->transition(replacement, 1, ~0u, written, false);
+        alias.history(recording)->aliased(&replacement, &colour, [](Id*) { return true; }, [](Id* id) { return *id; });
+        using Path = d::SubmissionPath;
+        const auto detached = d::submission_path(nullptr, &queue, false);
+        expect(detached == Path::observe, "track submissions during resize without drawing");
+        expect(d::submission_path(nullptr, &queue, true) == Path::observe, "a missing queue always prevents drawing");
+        expect(d::submission_path(&queue, &other_queue, false) == Path::bypass, "an unrelated queue is skipped");
+        expect(d::submission_path(&queue, &queue, true) == Path::draw, "drawing resumes on the installed queue");
+        d::DepthSubmissions submissions;
+        if (detached == Path::observe) {
+            const auto stamp = tracker.snapshot();
+            for (auto* list : {&during, &write, &alias})
+                expect(list->at_submission(stamp) != nullptr, "first submission while the queue is detached is observed");
+            submissions.begin();
+        }
+        tracker.attach_device(1);
+        // The first submission after reinstall can overlap one begun during resize.
+        submissions.begin();
+        expect(!submissions.finish(), "a fresh finish cannot authorize a copy over a pending resize submission");
+        if (detached == Path::observe) expect(!submissions.finish(), "both overlapping batches skip copies");
+        submissions.begin();
+        expect(submissions.finish(), "the next isolated submission is ordered");
+        tracker.set_wanted(false);
+        tracker.set_wanted(true);
+        for (int frame = 0; frame < 600; ++frame) {
+            finish(replacement);
+            submit(replacement, during, true, "the resize list can follow the finish after a toggle");
+            submit(replacement, during, true, "the resize list can precede the finish after a toggle", true);
+        }
+        for (auto* hazard : {&write, &alias}) {
+            submit(replacement, *hazard, false, "a trailing write or alias first submitted during resize blocks both copies");
+            submit(replacement, *hazard, true, "the same known hazard before a fresh finish is harmless", true);
+        }
+        submit(replacement, open, false, "a recording left open during resize cannot survive a toggle");
         tracker.set_wanted(false);
         tracker.attach_device(1);
         tracker.set_wanted(true);
@@ -288,6 +327,7 @@ int main() {
         tracker.attach_device(1);
         finish(replacement);
         submit(replacement, empty, false, "reattaching the same device cannot undo lost history");
+        submit(replacement, during, false, "lost history invalidates a first submission during resize too");
         empty.reset(true, tracker.snapshot());
         submit(replacement, empty, true, "Reset restores the recording after a tracking failure");
         for (Id device : {2u, 0u, 0u}) {
@@ -346,7 +386,9 @@ int main() {
             empty.reset(true, menu);
             open.reset(true, menu);
             tracker.set_wanted(true);
-            if (tracker.follow_submission(false, inside_waiting))
+            int queue{};
+            if (tracker.follow_submission(false, inside_waiting) &&
+                d::submission_path(&queue, &queue, false) == d::SubmissionPath::observe)
                 (void)empty.at_submission(tracker.snapshot());
             tracker.set_wanted(false);
             tracker.set_wanted(true);
@@ -433,6 +475,34 @@ int main() {
             expect(step(nullptr, &a) == Decision::keep, "confirm a new texture for 120 frames");
         expect(step(nullptr, &a) == Decision::take, "take the confirmed texture");
         const auto confirmed = choice;
+        // Misses can fall on either side of a rest. A returning A is
+        // present from its first appearance, even while it is reconfirmed.
+        for (int missing : {21, 22, 23, 24}) {
+            for (int before_rest : {0, 10, missing}) {
+                for (auto* candidate : {&a, &b}) {
+                    choice = confirmed;
+                    const d::StencilCopy mask{d::StencilSource::scene, frame};
+                    for (int i = 0; i < before_rest; ++i)
+                        expect(step(&a, nullptr) == (i == 23 ? Decision::drop : Decision::keep), "drop A only on miss 24");
+                    choice.rest();
+                    for (int i = before_rest; i < missing; ++i)
+                        expect(step(nullptr, nullptr) == Decision::keep, "no scene during the rest of the gap");
+                    const int required = candidate == &a && missing < 24 ? 3 : 120;
+                    for (int i = 1; i <= required; ++i)
+                        expect(step(nullptr, candidate) == (i == required ? Decision::take : Decision::keep),
+                               "only the same scene returning before 24 genuine misses takes three frames");
+                    expect(mask.use_world(frame), "reconfirming a texture cannot refresh its old stencil copy");
+                }
+            }
+        }
+        choice = confirmed;
+        for (int i = 0; i < 30; ++i) {
+            choice.rest();
+            expect(step(nullptr, &a) == Decision::keep && step(nullptr, &a) == Decision::keep,
+                   "each short rest restarts the three-frame confirmation");
+        }
+        expect(step(nullptr, &a) == Decision::take, "repeated rests with A present never accumulate misses");
+        choice = confirmed;
         for (int i = 0; i < 30; ++i)
             expect(step(&a, nullptr, true) == Decision::keep, "a copy counts even after the world finishes");
         for (int i = 1; i < 120; ++i)
