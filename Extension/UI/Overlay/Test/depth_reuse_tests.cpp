@@ -285,23 +285,20 @@ int main() {
         write.history(recording)->transition(replacement, 1, ~0u, written, false);
         alias.history(recording)->aliased(&replacement, &colour, [](Id*) { return true; }, [](Id* id) { return *id; });
         using Path = d::SubmissionPath;
-        const auto detached = d::submission_path(nullptr, &queue, false);
-        expect(detached == Path::observe, "track submissions during resize without drawing");
+        expect(d::submission_path(nullptr, &queue, false) == Path::observe, "track submissions during resize without drawing");
         expect(d::submission_path(nullptr, &queue, true) == Path::observe, "a missing queue always prevents drawing");
         expect(d::submission_path(&queue, &other_queue, false) == Path::bypass, "an unrelated queue is skipped");
         expect(d::submission_path(&queue, &queue, true) == Path::draw, "drawing resumes on the installed queue");
+        const auto detached = tracker.snapshot();
+        for (auto* list : {&during, &write, &alias})
+            expect(list->at_submission(detached) != nullptr, "first submission while the queue is detached is observed");
         d::DepthSubmissions submissions;
-        if (detached == Path::observe) {
-            const auto stamp = tracker.snapshot();
-            for (auto* list : {&during, &write, &alias})
-                expect(list->at_submission(stamp) != nullptr, "first submission while the queue is detached is observed");
-            submissions.begin();
-        }
+        submissions.begin();
         tracker.attach_device(1);
         // The first submission after reinstall can overlap one begun during resize.
         submissions.begin();
         expect(!submissions.finish(), "a fresh finish cannot authorize a copy over a pending resize submission");
-        if (detached == Path::observe) expect(!submissions.finish(), "both overlapping batches skip copies");
+        expect(!submissions.finish(), "both overlapping batches skip copies");
         submissions.begin();
         expect(submissions.finish(), "the next isolated submission is ordered");
         tracker.set_wanted(false);
@@ -387,9 +384,9 @@ int main() {
             open.reset(true, menu);
             tracker.set_wanted(true);
             int queue{};
-            if (tracker.follow_submission(false, inside_waiting) &&
-                d::submission_path(&queue, &queue, false) == d::SubmissionPath::observe)
-                (void)empty.at_submission(tracker.snapshot());
+            expect(tracker.follow_submission(false, inside_waiting), "follow menu submissions while the tap is on");
+            expect(d::submission_path(&queue, &queue, false) == d::SubmissionPath::observe, "observe menu lists without drawing");
+            expect(empty.at_submission(tracker.snapshot()) != nullptr, "the first menu submission is observed");
             tracker.set_wanted(false);
             tracker.set_wanted(true);
             const auto play = tracker.snapshot();
