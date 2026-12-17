@@ -23,6 +23,8 @@ struct SystemApi {
         if (plugin.open_screen_.empty() && !plugin.building_)
             return result(L, "a web page opens only from the plugin's own screen or menu page");
         const double now = plugin.services_.now_ms();
+        // (The player's own click or Enter, a moment ago: no plugin writes the mouse or the keyboard.)
+        if (now - plugin.pressed_ms_ > 1500) return result(L, "a web page opens only when the player clicks or presses Enter");
         if (plugin.opened_url_ms_ && now - plugin.opened_url_ms_ < 3000) return result(L, "a web page was just opened");
         const auto why = game_of(plugin).open_url(plugin.id(), url);
         if (why.empty()) {
@@ -54,7 +56,16 @@ struct SystemApi {
         auto& plugin = plugin_of(L);
         need(L, plugin, "audio.game_mute", "reskate.audio.game_mute");
         luaL_checktype(L, 1, LUA_TBOOLEAN);
-        return result(L, game_of(plugin).game_mute(plugin.id(), lua_toboolean(L, 1) != 0));
+        const bool on = lua_toboolean(L, 1) != 0;
+        const double now = plugin.services_.now_ms();
+        if (on != plugin.muting_) {
+            if (now - plugin.muted_ms_ < 1000) return result(L, "the game's sound changes once a second");
+            plugin.muted_ms_ = now;
+        }
+        const auto why = game_of(plugin).game_mute(plugin.id(), on);
+        if (why.empty() && on && !plugin.muting_) plugin.services_.toast(plugin.id(), LogLevel::info, "The game's sound is muted");
+        if (why.empty()) plugin.muting_ = on;
+        return result(L, why);
     }
 
     // ---- secrets ---------------------------------------------------------------------------------
@@ -127,7 +138,8 @@ struct SystemApi {
             lua_pushnil(L);
             return 1;
         }
-        const auto digest = launcher::sha256_bytes("ReSkate plugin sign-in fingerprint\n" + plugin.id() + "\n" + secret->value);
+        // (Of the sign-in as it is sealed, which DPAPI salts: never something a guess could be checked against.)
+        const auto digest = launcher::sha256_bytes("ReSkate plugin sign-in fingerprint\n" + secret->sealed);
         lua_pushlstring(L, digest.data(), std::min<std::size_t>(16, digest.size()));
         return 1;
     }

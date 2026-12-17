@@ -25,9 +25,9 @@ constexpr Capability capabilities[] = {
     {"settings.read", "SETTINGS", Risk::grey, "Read your game settings"},
     {"net.http", "WEB", Risk::red, "Send requests over the internet"},
     // Red: a file of its own folders goes wherever one of its sites says.
-    {"net.upload", "WEB", Risk::red, "Upload its files to addresses its sites give it"},
-    {"links", "WEB", Risk::amber, "Open pages of its sites in your web browser"},
-    {"secrets", "WEB", Risk::grey, "Keep sign-ins for its sites, encrypted on your PC"},
+    {"net.upload", "WEB", Risk::red, "Upload any data it writes to its upload hosts"},
+    {"links", "WEB", Risk::amber, "Open pages of its sites in your web browser when you click"},
+    {"secrets", "WEB", Risk::grey, "Keep sign-ins for its sites, encrypted on your PC, and send them to those sites"},
     {"net.session", "PLAYERS", Risk::red, "Send messages to the same plugin on other players' games"},
     {"throwdowns", "PLAYERS", Risk::red, "Host and manage throwdowns"},
     {"session.skaters", "PLAYERS", Risk::amber, "Hide, touch and read other players' skaters"},
@@ -242,6 +242,11 @@ std::vector<PermissionGroup> permission_groups(const Manifest& manifest) {
             for (const auto& folder : manifest.folders) text += (&folder == &manifest.folders.front() ? "" : ", ") + folder;
             text += ')';
         }
+        if (capability.permission == "net.upload" && !manifest.upload_hosts.empty()) {
+            text += " (";
+            for (const auto& host : manifest.upload_hosts) text += (&host == &manifest.upload_hosts.front() ? "" : ", ") + host;
+            text += ')';
+        }
         if (capability.permission == "net.http" && !manifest.domains.empty()) {
             text += " (";
             for (const auto& domain : manifest.domains) text += (&domain == &manifest.domains.front() ? "" : ", ") + domain;
@@ -281,7 +286,7 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
                                : has("settings.read") ? "Read game settings" : "Change game settings");
         } else if (group.category == "WEB") {
             if (has("net.http")) actions.push_back("send requests over the internet");
-            if (has("net.upload")) actions.push_back("upload files where its sites say");
+            if (has("net.upload")) actions.push_back("upload what it writes to its upload hosts");
             if (has("links")) actions.push_back("open web pages");
             if (has("secrets")) actions.push_back("keep sign-ins");
         } else if (group.category == "PLAYERS") {

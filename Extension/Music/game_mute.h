@@ -9,4 +9,6 @@ namespace dingosdk::game_mute {
 // Any thread; done on a thread of its own, which also catches a sound the game starts while muted.
 // Call with false at startup too, to put back what an earlier run left muted.
 void set(bool muted, const std::filesystem::path& marker) noexcept;
+// Whether the game runs under Wine, where it is never muted.
+bool under_wine() noexcept;
 }

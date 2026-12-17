@@ -38,6 +38,7 @@ Sound& sound() {
 // Under Wine (Proton on Linux, CrossOver on macOS), as ntdll says. There, every look at the audio sessions leaks:
 // MMDevAPI kept what each enumeration made, and a game looked at every few seconds grew by gigabytes. So under
 // Wine the game's sound is left alone.
+} // namespace
 bool under_wine() noexcept {
     static const bool wine = [] {
         const auto ntdll = GetModuleHandleW(L"ntdll.dll");
@@ -46,6 +47,7 @@ bool under_wine() noexcept {
     return wine;
 }
 
+namespace {
 // Every audio session of this process on every playback device, given to `each` with its instance id.
 template <typename Each> void our_sessions(Each&& each) {
     ComPtr<IMMDeviceEnumerator> devices;

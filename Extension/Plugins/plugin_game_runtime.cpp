@@ -266,6 +266,7 @@ public:
         return done > 32 ? std::string{} : std::string("the browser could not be opened");
     }
     std::string game_mute(std::string_view plugin, bool muted) override {
+        if (muted && game_mute::under_wine()) return "the game's sound cannot be muted under Wine";
         if (muted) muters_.emplace(plugin);
         else if (const auto found = muters_.find(plugin); found != muters_.end()) muters_.erase(found);
         game_mute::set(!muters_.empty(), mute_marker());

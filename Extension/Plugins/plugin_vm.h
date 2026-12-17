@@ -568,9 +568,12 @@ private:
     // file is sent (issued_by); one that has been used is kept until the plugin goes. And the
     // requests that were sent to such an address, whose answers name nothing.
     std::deque<std::pair<std::uint64_t, std::string>> upload_answers_;
-    std::map<std::uint64_t, std::string> upload_used_;
+    std::map<std::uint64_t, std::pair<std::string, double>> upload_used_; // its answer, when it was first used
     std::set<std::uint64_t> upload_requests_;
     double opened_url_ms_{}; // ui.open_url: when it last opened one
+    double pressed_ms_{-1e9}; // links: when the player last clicked or pressed Enter (the mouse and keyboard, which no plugin writes)
+    double muted_ms_{-1e9};   // audio.game_mute: when it last changed
+    bool muting_{};           // ...and whether it asks for it now
     double control_second_{}, edit_second_{}, environment_second_{}, voice_second_{}, music_second_{};
     int controls_{}, edits_{}, environments_{}, voices_{}, musics_{};
     // What the control calls share a second (noclip, boost, freeze, camera.follow, animation.play,

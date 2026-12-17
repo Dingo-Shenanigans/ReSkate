@@ -118,7 +118,8 @@ std::optional<Secret> get(const std::filesystem::path& file, std::string_view pl
         !record.at("hosts").is_array())
         return std::nullopt;
     Secret secret;
-    secret.value = unprotect(record.at("data").string(), plugin);
+    secret.sealed = record.at("data").string();
+    secret.value = unprotect(secret.sealed, plugin);
     if (secret.value.empty()) return std::nullopt;
     for (const auto& host : record.at("hosts"))
         if (host.is_string()) secret.hosts.push_back(host.string());

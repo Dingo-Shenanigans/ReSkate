@@ -161,6 +161,8 @@ struct MoreApi {
         const bool issued = lua_getfield(L, 1, "issued_by") != LUA_TNIL;
         const double issued_by = issued ? luaL_checknumber(L, -1) : 0;
         lua_pop(L, 1);
+        if (issued && !(issued_by >= 1 && issued_by < 9007199254740992.0 && issued_by == std::floor(issued_by)))
+            luaL_error(L, "issued_by is the id of one of the plugin's web requests");
         if (issued) {
             need(L, plugin, "net.upload", "a web request's issued_by");
             if (method != "PUT") luaL_error(L, "a request with issued_by is a PUT");
@@ -169,6 +171,7 @@ struct MoreApi {
                 lua_pop(L, 1);
                 if (given) luaL_error(L, "a request with issued_by has no %s", field);
             }
+            if (!upload_host_allowed(plugin.manifest(), host)) luaL_error(L, "%s is not in reskate-plugin.json's \"upload_hosts\"", host.c_str());
             if (!named_by_answer(plugin, issued_by, url)) luaL_error(L, "no answer to that request named this address");
         } else if (std::find(domains.begin(), domains.end(), host) == domains.end()) {
             luaL_error(L, "%s is not in reskate-plugin.json's \"domains\"", host.c_str());
@@ -235,7 +238,7 @@ struct MoreApi {
             const double offset = number_option(L, 1, "offset", 0, 0, static_cast<double>(size), "offset is within the file");
             const double length = number_option(L, 1, "length", static_cast<double>(size) - offset, 0, static_cast<double>(size) - offset,
                                                 "length ends within the file");
-            if (length > static_cast<double>(upload::most_part)) luaL_error(L, "at most 128 MB of a file is sent in one request");
+            if (length > static_cast<double>(upload::most_part)) luaL_error(L, "at most 1 GB of a file is sent in one request");
             request.body_offset = static_cast<std::uint64_t>(offset);
             request.body_length = static_cast<std::uint64_t>(length);
             request.content_md5 = flag_option(L, 1, "content_md5", false);
@@ -273,6 +276,13 @@ struct MoreApi {
         const auto name = text_field(L, table, "secret", 32);
         const auto prefix = text_field(L, table, "prefix", 64);
         if (name.empty()) luaL_error(L, "a header's value is text, or {secret = name}");
+        lua_pushvalue(L, table - 1);
+        std::string header = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        for (auto& c : header) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+        // (Only where a site reads a sign-in: a header a site echoes back would hand it to the plugin.)
+        if (header != "authorization" && header != "x-api-key" && header != "private-token")
+            luaL_error(L, "a kept sign-in goes only in an Authorization, X-Api-Key or Private-Token header");
         if (!within(plugin.services_.now_ms(), plugin.files_second_, plugin.file_calls_, plugin.limits_.file_calls_per_second))
             luaL_error(L, "more than %d file calls in a second", plugin.limits_.file_calls_per_second);
         const auto kept = secrets::get(plugin.services_.storage_file(plugin.id()).parent_path() / "secrets.json", plugin.id(), name);
@@ -284,19 +294,25 @@ struct MoreApi {
     // Whether the answer to the plugin's request `id` holds `url`, as one of its JSON's texts. An
     // answer used so is kept: an upload's parts are all named by the one.
     static bool named_by_answer(Plugin& plugin, double id, const std::string& url) {
-        if (!(id >= 1)) return false;
         const auto number = static_cast<std::uint64_t>(id);
+        // (An answer used is kept 30 minutes, for an upload's every part; at most 16 of them.)
+        const double now = plugin.services_.now_ms();
+        std::erase_if(plugin.upload_used_, [&](const auto& kept) { return now - kept.second.second > 30 * 60 * 1000.0; });
         auto used = plugin.upload_used_.find(number);
         if (used == plugin.upload_used_.end()) {
             const auto found = std::find_if(plugin.upload_answers_.begin(), plugin.upload_answers_.end(),
                                             [&](const auto& answer) { return answer.first == number; });
-            if (found == plugin.upload_answers_.end() || plugin.upload_used_.size() >= 4) return false;
-            if (!holds_text(found->second, url)) return false;
-            plugin.upload_used_.emplace(number, std::move(found->second));
+            if (found == plugin.upload_answers_.end() || !holds_text(found->second, url)) return false;
+            if (plugin.upload_used_.size() >= 16) {
+                const auto oldest = std::min_element(plugin.upload_used_.begin(), plugin.upload_used_.end(),
+                                                     [](const auto& a, const auto& b) { return a.second.second < b.second.second; });
+                plugin.upload_used_.erase(oldest);
+            }
+            plugin.upload_used_.emplace(number, std::make_pair(std::move(found->second), now));
             plugin.upload_answers_.erase(found);
             return true;
         }
-        return holds_text(used->second, url);
+        return holds_text(used->second.first, url);
     }
     static bool holds_text(const std::string& answer, const std::string& text) {
         try {

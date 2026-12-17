@@ -727,7 +727,7 @@ struct FakeGame final : Game {
         return {};
     }
     // (The 1 key, 0x31, is the one held: a string "1" must ask for it, and the number 1 for the left mouse button.)
-    bool key_down(int key) override { return key == 0x31; }
+    bool key_down(int key) override { return key == 0x31 || held_keys.contains(key); }
     bool mouse_held{};
     std::optional<MouseMotion> mouse_motion(std::string_view, bool hold) override {
         mouse_held = hold;
@@ -1716,6 +1716,7 @@ struct FakeGame final : Game {
     std::vector<std::pair<std::string, std::string>> take_presses() override { return std::exchange(presses, {}); }
     // ui.open_url and audio.game_mute, as asked.
     std::vector<std::string> opened_urls;
+    std::set<int> held_keys; // the mouse and keys the player holds, for key_down
     std::string open_url(std::string_view, const std::string& url) override {
         opened_urls.push_back(url);
         return {};
@@ -10502,6 +10503,12 @@ void a_plugin_opens_its_own_pages_in_the_browser() {
     environment.panels_open = true;
     environment.actions.push_back({"linker", "Links", "open"});
     ticks(host, environment, 3);
+    check(game.opened_urls.empty() && environment.logged("first false"), "Not without the player's own click\n" + environment.all());
+    game.held_keys.insert(1); // the left mouse button
+    ticks(host, environment, 1);
+    game.held_keys.clear();
+    environment.actions.push_back({"linker", "Links", "open"});
+    ticks(host, environment, 3);
     check(game.opened_urls == std::vector<std::string>{"https://THUNDERSTORE.io/c/reskate/"} && environment.logged("first true") &&
               environment.logged("again false a web page was just opened"),
           "A press opens one page, and a second right after is refused\n" + environment.all());
@@ -10515,16 +10522,17 @@ void a_plugin_mutes_the_game() {
     host.apply({script("muter", R"(
         assert(not pcall(reskate.audio.game_mute, 1), "on is a boolean")
         assert(reskate.audio.game_mute(true))
-        assert(reskate.audio.game_mute(false))
-        assert(reskate.audio.game_mute(true))
-    )", R"("audio.game_mute")"), script("unmuted", R"(
+        assert(reskate.audio.game_mute(true), "asking again is no change")
+        local ok, why = reskate.audio.game_mute(false)
+        assert(not ok and why:find("once a second"), tostring(why))
+    )", R"("audio.game_mute", "overlay")"), script("unmuted", R"(
         local ok, why = pcall(reskate.audio.game_mute, true)
         assert(not ok and why:find("audio.game_mute"), why)
     )", R"("audio")")});
     running(host, "muter", environment);
     running(host, "unmuted", environment);
-    const std::vector<std::pair<std::string, bool>> asked{{"muter", true}, {"muter", false}, {"muter", true}};
-    check(game.mutes == asked, "The mute is asked and let go, and refused without the permission");
+    const std::vector<std::pair<std::string, bool>> asked{{"muter", true}, {"muter", true}};
+    check(game.mutes == asked && environment.toasts.size() == 1, "The mute is asked, changed once a second, said once, and refused without the permission");
 }
 
 // secrets: kept for its own hosts, sent only there in a header, never read back.
@@ -10551,6 +10559,8 @@ void a_plugin_keeps_sign_ins_it_cannot_read() {
                "not to a host it was not kept for")
         assert(not pcall(reskate.http.request, {url = "https://thunderstore.io/x", headers = {Authorization = {secret = "missing"}}}, function() end),
                "not one there is none of")
+        assert(not pcall(reskate.http.request, {url = "https://thunderstore.io/x", headers = {Accept = {secret = "token"}}}, function() end),
+               "only in a sign-in header, never one a site might echo")
         reskate.console.command("forget", "", function()
             assert(reskate.secrets.forget("token"))
             reskate.log("after forget " .. tostring(reskate.secrets.has("token")))
@@ -10595,7 +10605,7 @@ void a_plugin_uploads_a_file_where_its_site_says() {
     write(std::filesystem::path("data") / "uploader" / "pack.zip", std::string(1000, 'z'));
     game.files["uploader/pack.zip"] = std::string(1000, 'z');
     host.apply({package("uploader", {{manifest_file, R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["net.http", "net.upload", "files", "console"],
-                                                       "domains": ["thunderstore.io"]})"}, {"plugin/main.lua", R"(
+                                                       "domains": ["thunderstore.io"], "upload_hosts": ["*.example.net"]})"}, {"plugin/main.lua", R"(
         local issued = reskate.http.request({url = "https://thunderstore.io/initiate/", method = "POST", body = "{}"}, function(status, body)
             reskate.log("issued " .. status)
         end)
@@ -10603,6 +10613,9 @@ void a_plugin_uploads_a_file_where_its_site_says() {
             local part = "https://storage.example.net/b/part1?sig=abc&n=1"
             assert(not pcall(reskate.http.request, {url = "https://storage.example.net/elsewhere", method = "PUT", issued_by = issued, body_file = "pack.zip"},
                              function() end), "only an address the answer named")
+            assert(not pcall(reskate.http.request, {url = "https://evil.example.org/x", method = "PUT", issued_by = issued, body_file = "pack.zip"},
+                             function() end), "only to its upload hosts, whatever the answer named")
+            assert(not pcall(reskate.http.request, {url = part, method = "PUT", issued_by = 1.5, body_file = "pack.zip"}, function() end), "an id")
             assert(not pcall(reskate.http.request, {url = part, method = "PUT", issued_by = issued, body_file = "pack.zip",
                                                     headers = {X = "y"}}, function() end), "nothing of the plugin's beside it")
             assert(not pcall(reskate.http.request, {url = part, method = "POST", issued_by = issued, body_file = "pack.zip"}, function() end), "a PUT")
@@ -10612,7 +10625,9 @@ void a_plugin_uploads_a_file_where_its_site_says() {
             assert(not pcall(reskate.http.request, {url = part, method = "PUT", issued_by = issued, body_file = "pack.zip", offset = 900, length = 200},
                              function() end), "within the file")
             local id = reskate.http.request({url = part, method = "PUT", issued_by = issued, body_file = "pack.zip", offset = 100, length = 500,
-                                             content_md5 = true}, function(status) reskate.log("put " .. status) end)
+                                             content_md5 = true}, function(status, body, err, headers)
+                reskate.log(string.format("put %d body %q etag %s other %s", status, body, tostring(headers.etag), tostring(headers["x-secret"])))
+            end)
             assert(id, "sent")
             assert(not pcall(reskate.http.request, {url = "https://storage.example.net/b/part1?sig=abc&n=1", method = "PUT", issued_by = id,
                                                     body_file = "pack.zip"}, function() end), "an upload's own answer names nothing")
@@ -10629,7 +10644,8 @@ void a_plugin_uploads_a_file_where_its_site_says() {
     check(environment.logged("[noupload] upload refused"), "No upload without net.upload\n" + environment.all());
     check(environment.requests.size() == 1, "The first request is made");
     environment.responses.push_back({environment.requests[0].id, "uploader", 201,
-                                     R"({"user_media": {"uuid": "u"}, "upload_urls": [{"url": "https:\/\/storage.example.net\/b\/part1?sig=abc&n=1", "offset": 0}]})", ""});
+                                     R"({"user_media": {"uuid": "u"}, "upload_urls": [{"url": "https:\/\/storage.example.net\/b\/part1?sig=abc&n=1", "offset": 0},
+                                         {"url": "https:\/\/evil.example.org\/x"}]})", ""});
     ticks(host, environment, 1);
     const bool ran = host.run_console("put");
     std::filesystem::current_path(before);
@@ -10640,6 +10656,9 @@ void a_plugin_uploads_a_file_where_its_site_says() {
               put.body_file == std::filesystem::path("data") / "uploader" / "pack.zip" && put.body_offset == 100 && put.body_length == 500 &&
               put.content_md5 && !put.follow,
           "It sends that part of the file, with its MD5 and nothing of the plugin's");
+    environment.responses.push_back({put.id, "uploader", 200, "storage says something", "", {{"etag", "\"e1\""}, {"x-secret", "s"}}});
+    ticks(host, environment, 1);
+    check(environment.logged("put 200 body \"\" etag \"e1\" other nil"), "An upload's answer is its status and ETag alone\n" + environment.all());
 }
 
 void timers_run_when_due() {
