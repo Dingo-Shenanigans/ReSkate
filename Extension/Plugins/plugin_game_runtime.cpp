@@ -428,6 +428,10 @@ public:
         }
     }
     void entity_remove(std::string_view plugin, std::uint32_t id) override { world_entities::remove(plugin, id); }
+    std::string entity_set_parameter(std::string_view plugin, std::uint32_t id, std::uint64_t key, std::optional<std::array<float, 3>> value,
+                                     bool colour) override {
+        return world_entities::set_parameter(plugin, id, key, value, colour);
+    }
     // Which of the game's prefabs a plugin may place: its light rigs and its menus' backdrops. Nothing
     // with gameplay in it: a prefab can hold any logic the game has (a store, a challenge, a spawner).
     std::string piece_set(std::string_view plugin, std::uint32_t id, std::string_view prefab, const std::array<float, 16>& matrix) override {
@@ -450,6 +454,7 @@ public:
     bool piece_ready(std::string_view plugin, std::uint32_t id) override { return world_entities::piece_ready(plugin, id); }
     void entity_clear(std::string_view plugin) override { world_entities::clear(plugin); }
     int entity_status(std::string_view plugin, std::uint32_t id) override { return static_cast<int>(world_entities::status(plugin, id)); }
+    std::optional<std::array<float, 16>> entity_placed(std::string_view plugin, std::uint32_t id) override { return world_entities::placed(plugin, id); }
     bool entities_ready(std::string_view plugin) override { return world_entities::ready(plugin); }
     std::vector<std::string> entity_blueprints(std::string_view prefix, bool meshes_only) override {
         return world_entities::blueprints(base_, prefix, 4096, meshes_only);
@@ -1765,10 +1770,16 @@ public:
     std::string world_shader(std::string_view plugin, std::optional<WorldShader> shader) override {
         if (!shader) {
             world_shader::clear(plugin);
+            world_entities::follow(plugin, {});
             return {};
         }
-        return world_shader::set(plugin, shader->file, shader->bytes, shader->kind, shader->values, shader->heights, shader->body, shader->data_most,
-                                 shader->layer, shader->memory);
+        std::vector<world_entities::Follow> follows;
+        for (const auto& [id, at] : shader->follow) follows.push_back({id, at});
+        auto why = world_shader::set(plugin, shader->file, shader->bytes, shader->kind, shader->values, shader->heights, shader->body, shader->data_most,
+                                     shader->layer, shader->memory);
+        // (Refused, the shader running stays as it was, and so do its follows.)
+        if (why.empty()) world_entities::follow(plugin, std::move(follows));
+        return why;
     }
     template <class Layers>
     static std::vector<ShaderLayer> shader_layers(const Layers& layers) {
@@ -2688,6 +2699,7 @@ public:
         plugin_feed::release_placements(std::string(plugin));
         plugin_feed::release_hidden_items(std::string(plugin));
         world_entities::clear(plugin);
+        world_entities::follow(plugin, {});
         throwdown_flag_leave(plugin);
         dialog_close(plugin, {});
         tricks::feed::ask(std::string(plugin), false);

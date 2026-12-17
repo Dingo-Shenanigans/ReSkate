@@ -799,6 +799,41 @@ struct WorldApi {
         game_of(plugin).entity_remove(plugin.id(), entity_id(L, 1));
         return 0;
     }
+    // set_parameter(id, key, value): one of the object's own shader parameters, a colour {r, g, b} or a
+    // number, by its 16 hex digit key (the 64-bit key a material lists it by); nil lets the key go. Only
+    // this object draws with it, over its blueprint's materials. The keys it holds are fixed when its
+    // first values reach it: give every key at once (one added or let go later has it made again). A world
+    // object made from a blueprint is also made again for new values: give them only when they change. At most 64
+    // calls a tick.
+    static int entities_set_parameter(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "world.entities", "reskate.entities.set_parameter");
+        const auto id = entity_id(L, 1);
+        std::size_t length{};
+        const char* text = luaL_checklstring(L, 2, &length);
+        std::uint64_t key{};
+        const auto [end, error] = std::from_chars(text, text + length, key, 16);
+        if (length != 16 || error != std::errc{} || end != text + length) luaL_argerror(L, 2, "a key is 16 hex digits");
+        std::optional<std::array<float, 3>> value;
+        bool colour{};
+        if (lua_type(L, 3) == LUA_TTABLE) {
+            colour = true;
+            value.emplace();
+            const char* channels[] = {"r", "g", "b"};
+            for (std::size_t c = 0; c < 3; ++c) {
+                lua_getfield(L, 3, channels[c]);
+                if (!lua_isnumber(L, -1)) luaL_argerror(L, 3, "a colour is {r, g, b}");
+                (*value)[c] = static_cast<float>(lua_tonumber(L, -1));
+                lua_pop(L, 1);
+            }
+        } else if (!lua_isnoneornil(L, 3)) {
+            value = std::array<float, 3>{static_cast<float>(luaL_checknumber(L, 3)), 0.f, 0.f};
+        }
+        if (value && !std::all_of(value->begin(), value->end(), [](float v) { return std::abs(v) <= 1e6f; }))
+            luaL_argerror(L, 3, "a parameter's value is finite, -1e6 to 1e6");
+        if (++plugin.parameter_sets_ > plugin.limits_.parameter_sets_per_tick) return result(L, std::format("asked more than {} times in one tick", plugin.limits_.parameter_sets_per_tick));
+        return result(L, game_of(plugin).entity_set_parameter(plugin.id(), id, key, value, colour));
+    }
     static int entities_clear(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "world.entities", "reskate.entities.clear");
@@ -811,6 +846,29 @@ struct WorldApi {
         const auto status = game_of(plugin).entity_status(plugin.id(), entity_id(L, 1));
         if (status <= 0 || status > static_cast<int>(std::size(entity_statuses))) lua_pushnil(L);
         else lua_pushlstring(L, entity_statuses[status - 1].data(), entity_statuses[status - 1].size());
+        return 1;
+    }
+    // entities.placed(id): where the object was last put in the world, as it is drawn, in entities.set's form
+    // ({position, right, up, forward}, the axes scaled); nil while it is not made or is hidden. For an attached
+    // object, where its joint carried it: a shader can find it on screen. Plugins tick before the objects are moved:
+    // read in a tick, it is where the last tick put it.
+    static int entities_placed(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "world.entities", "reskate.entities.placed");
+        const auto m = game_of(plugin).entity_placed(plugin.id(), entity_id(L, 1));
+        if (!m) {
+            lua_pushnil(L);
+            return 1;
+        }
+        lua_createtable(L, 0, 4);
+        const auto row = [&](const char* name, int at) {
+            lua_pushvector(L, (*m)[at * 4], (*m)[at * 4 + 1], (*m)[at * 4 + 2]);
+            lua_setfield(L, -2, name);
+        };
+        row("right", 0);
+        row("up", 1);
+        row("forward", 2);
+        row("position", 3);
         return 1;
     }
     static int entities_ready(lua_State* L) {
@@ -4233,7 +4291,8 @@ struct WorldApi {
         shader.kind = file.kind;
         return result(L, game_of(plugin).screen_shader(plugin.id(), std::move(shader)));
     }
-    // world.shader(file, {values = {...}, heights = bool, body = bool, data_most = bytes, layer = n, memory = bool}): the plugin's own
+    // world.shader(file, {values = {...}, heights = bool, body = bool, data_most = bytes, layer = n, memory = bool,
+    // follow = {...}}): the plugin's own
     // pixel shader in the game's lit picture of the world, before its UI (Extension/UI/Overlay/world_shader.h says what it
     // is given), on until nil. Up to four plugins' at once, each drawn over the picture the one before it left: `layer`
     // its place among them (lower first; -1000 to 1000, 0 unless asked; of the same layer, the one turned on first).
@@ -4275,6 +4334,37 @@ struct WorldApi {
                     static_cast<std::size_t>(most) % 16 != 0)
                     luaL_error(L, "a world shader's data_most is bytes of whole float4s (16 each), at most 262144 (256 KB)");
                 shader.data_most = static_cast<std::size_t>(most);
+            }
+            lua_pop(L, 1);
+            // `follow`: objects of the plugin's own (reskate.entities) it draws on, at most 8, {object = id, at = n} each:
+            // each tick, once the objects are moved, where the object is goes to its data at float4 n (reskate_data):
+            // [n] its place, w 1 while it is there (0 while it is not made, hidden or taken away), [n + 1] to [n + 3]
+            // its right, up and forward as placed (scaled). So what the shader draws on it is where it is drawn, not a
+            // tick behind (a plugin ticks before the objects are moved). The plugin keeps its own data off those float4s.
+            lua_getfield(L, 2, "follow");
+            if (!lua_isnil(L, -1)) {
+                need(L, plugin, "world.entities", "reskate.world.shader's follow");
+                luaL_checktype(L, -1, LUA_TTABLE);
+                const int list = lua_gettop(L);
+                const int count = static_cast<int>(lua_objlen(L, list));
+                if (count > 8) luaL_error(L, "a world shader follows at most 8 objects");
+                const std::size_t room = shader.data_most / 16;
+                for (int i = 1; i <= count; ++i) {
+                    lua_rawgeti(L, list, i);
+                    if (!lua_istable(L, -1)) luaL_error(L, "a world shader's follow is {object = id, at = n} each");
+                    lua_getfield(L, -1, "object");
+                    const std::uint32_t id = entity_id(L, lua_gettop(L));
+                    lua_pop(L, 1);
+                    lua_getfield(L, -1, "at");
+                    const double at = lua_type(L, -1) == LUA_TNUMBER ? lua_tonumber(L, -1) : -1;
+                    if (!(at >= 0 && at + 4 <= static_cast<double>(room)) || std::floor(at) != at)
+                        luaL_error(L, "a followed object's at is a float4's place, from 0, its four within the data's room (%d float4s)", static_cast<int>(room));
+                    lua_pop(L, 2);
+                    const auto place = static_cast<std::size_t>(at);
+                    for (const auto& [_, other] : shader.follow)
+                        if (place < other + 4 && other < place + 4) luaL_error(L, "two followed objects' four float4s overlap (at %d and %d)", static_cast<int>(other), static_cast<int>(place));
+                    shader.follow.emplace_back(id, place);
+                }
             }
             lua_pop(L, 1);
             lua_getfield(L, 2, "layer");
@@ -4545,7 +4635,7 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
     add_functions(L, "objects", {{"catalog", catalog}, {"list", objects}, {"place", place}, {"move", move}, {"remove", remove}});
     add_functions(L, "skater", {{"copy", skater_copy}, {"copy_shown", skater_copy_shown}});
     add_functions(L, "entities", {{"piece", entities_piece}, {"piece_remove", entities_piece_remove}, {"piece_ready", entities_piece_ready}});
-    add_functions(L, "entities", {{"set", entities_set}, {"remove", entities_remove}, {"clear", entities_clear}, {"status", entities_status},
+    add_functions(L, "entities", {{"set", entities_set}, {"remove", entities_remove}, {"set_parameter", entities_set_parameter}, {"clear", entities_clear}, {"status", entities_status}, {"placed", entities_placed},
                                   {"ready", entities_ready}, {"blueprints", entities_blueprints},
                                   {"bounds", entities_bounds}});
     add_functions(L, "world", {{"set_time", set_time}, {"time", time_now}, {"set_control", set_control}, {"set_park", set_park}, {"controls", controls},

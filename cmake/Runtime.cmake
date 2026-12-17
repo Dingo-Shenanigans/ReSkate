@@ -113,6 +113,7 @@ add_library(dingosdk_runtime SHARED
     Extension/Settings/named_settings.cpp
     Extension/World/console_commands.cpp
     Extension/World/world_entities.cpp
+    Extension/World/entity_parameters.cpp
     Extension/World/owned_bodies.cpp
     Extension/World/traffic_vehicles.cpp
     Extension/World/character_room.cpp

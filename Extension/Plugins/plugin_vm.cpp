@@ -519,6 +519,7 @@ void Plugin::tick(double dt_ms) {
     body_prepares_ = 0;
     input_lease_requests_ = input_lease_calls_ = 0;
     body_reuses_ = 0;
+    parameter_sets_ = 0;
     effect_calls_ = 0;
     prune_effects();
     deliver_preloads(*this);
