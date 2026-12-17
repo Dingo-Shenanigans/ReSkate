@@ -54,6 +54,7 @@
 #include "Extension/Multiplayer/Remote/native_audio.h"
 #include "Extension/Music/external_player.h"
 #include "Extension/Music/game_listen_runtime.h"
+#include "Extension/Music/game_mute.h"
 #include "Extension/Music/music_inject.h"
 #include "Extension/Music/music_listen_runtime.h"
 #include "Extension/Music/spotify_station.h"
@@ -253,7 +254,24 @@ std::filesystem::path game_folder() {
 
 class RealGame final : public Game {
 public:
-    explicit RealGame(std::uintptr_t base) : base_(base) {}
+    explicit RealGame(std::uintptr_t base) : base_(base) {
+        // Puts back the game's sound where an earlier run ended with a plugin's mute on.
+        game_mute::set(false, mute_marker());
+    }
+    static std::filesystem::path mute_marker() { return game_folder() / "ReSkate.game-muted"; }
+    std::string open_url(std::string_view, const std::string& url) override {
+        // (The API checked it: https, printable, a host of the plugin's "domains".)
+        const std::wstring wide(url.begin(), url.end());
+        const auto done = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+        return done > 32 ? std::string{} : std::string("the browser could not be opened");
+    }
+    std::string game_mute(std::string_view plugin, bool muted) override {
+        if (muted) muters_.emplace(plugin);
+        else if (const auto found = muters_.find(plugin); found != muters_.end()) muters_.erase(found);
+        game_mute::set(!muters_.empty(), mute_marker());
+        return {};
+    }
+    std::set<std::string, std::less<>> muters_;
     bool input_lease_request(std::uint64_t owner, std::uint32_t user, input_lease::Handle& h, input_lease::Reason& why) noexcept override { return native_input_source::lease_request(owner, user, h, why); }
     bool input_lease_read(std::uint64_t owner, input_lease::Handle h, input_lease::Snapshot& s, input_lease::Reason& why) noexcept override { return native_input_source::lease_read(owner, h, s, why); }
     bool input_lease_renew(std::uint64_t owner, input_lease::Handle h, const input_lease::Snapshot& s, input_lease::Reason& why) noexcept override { return native_input_source::lease_renew(owner, h, s, why); }
@@ -2247,6 +2265,7 @@ public:
             state.pause && page.visible && page.section >= 0 && page.section < 3) // (Enums.MenuPage's order)
             state.page = std::array{"multiplayer", "mod_options", "mod_manager"}[page.section];
         state.reskate = overlay::menu_visible() || !state.page.empty();
+        state.park_editor = overlay::park_editor_visible();
         state.replay_editor = multiplayer::replay_editor_open(base_);
         return state;
     }
@@ -2657,6 +2676,7 @@ public:
     }
     void release(std::string_view plugin) override {
         native_input_source::release_pad_output(plugin);
+        if (muters_.contains(plugin)) game_mute(plugin, false);
         if (const auto found = air_quieters_.find(plugin); found != air_quieters_.end()) {
             air_quieters_.erase(found);
             apply_air_sounds();

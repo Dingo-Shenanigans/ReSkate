@@ -1,4 +1,5 @@
 #include "plugin_http.h"
+#include "plugin_upload.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <Windows.h>
@@ -151,6 +152,16 @@ HttpResponse run(const HttpRequest& request, Going& state) {
     auto part = request.to_file, tag = request.to_file;
     part += L".part";
     tag += L".part.etag";
+    // A body from a file is read here, off the game's thread.
+    std::string part_of_file, digest;
+    if (!request.body_file.empty()) {
+        if (auto error = upload::read_part(request.body_file, request.body_offset, request.body_length, part_of_file); !error.empty()) {
+            response.error = error;
+            return response;
+        }
+        if (request.content_md5) digest = upload::content_md5(part_of_file);
+    }
+    const std::string& content = request.body_file.empty() ? request.body : part_of_file;
     std::string host = request.host, path = request.path;
     std::string method = request.method;
     bool own_host = true; // still the host the plugin asked: its own headers are sent
@@ -182,6 +193,7 @@ HttpResponse run(const HttpRequest& request, Going& state) {
         if (sends_body && !request.content_type.empty()) headers = L"Content-Type: " + wide(request.content_type) + L"\r\n";
         if (own_host)
             for (const auto& [name, value] : request.headers) headers += wide(name) + L": " + wide(value) + L"\r\n";
+        if (sends_body && !digest.empty()) headers += L"Content-MD5: " + wide(digest) + L"\r\n";
         // Going on with a part: from its size, if the server's file is still the one the part came from.
         std::uint64_t have = 0;
         if (to_file && request.resume && method == "GET") {
@@ -199,8 +211,8 @@ HttpResponse run(const HttpRequest& request, Going& state) {
                 headers += L"Range: bytes=" + std::to_wstring(have) + L"-\r\nIf-Range: " + wide(etag) + L"\r\n";
             }
         }
-        const auto* body = sends_body && !request.body.empty() ? request.body.data() : nullptr;
-        const auto body_size = body ? static_cast<DWORD>(request.body.size()) : 0;
+        const auto* body = sends_body && !content.empty() ? content.data() : nullptr;
+        const auto body_size = body ? static_cast<DWORD>(content.size()) : 0;
         const BOOL sent = WinHttpSendRequest(call.value, headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
                                              headers.empty() ? 0 : static_cast<DWORD>(-1L), body ? const_cast<char*>(body) : WINHTTP_NO_REQUEST_DATA,
                                              body_size, body_size, 0);

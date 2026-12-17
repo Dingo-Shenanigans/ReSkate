@@ -730,6 +730,12 @@ void Plugin::http_done(const HttpResponse& response) {
     if (found == http_pending_.end()) return;
     const int function = found->second;
     http_pending_.erase(found);
+    // (Kept for issued_by: only an answer of one of the plugin's own sites, never an upload's.)
+    if (!upload_requests_.erase(response.id) && has("net.upload") && (response.status == 200 || response.status == 201) &&
+        response.body.size() <= (256u << 10)) {
+        upload_answers_.emplace_back(response.id, response.body);
+        if (upload_answers_.size() > 8) upload_answers_.pop_front();
+    }
     lua_getref(L_, function);
     lua_unref(L_, function);
     lua_pushinteger(L_, response.status);

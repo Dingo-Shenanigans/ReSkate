@@ -660,6 +660,7 @@ public:
         bool pause{}, reskate{}, replay_editor{};
         std::string page;
         bool known{}; // The native screen model was resolved, as for GameMenu; false is not a known closed pause menu.
+        bool park_editor{}; // the park editor is up
         bool operator==(const MenuState&) const = default;
     };
     virtual MenuState menu_state() { return {}; }
@@ -1527,6 +1528,10 @@ public:
         Vec3 position{}, x{}, y{}, z{};
     };
     virtual std::optional<ViewmodelBone> viewmodel_bone(std::string_view /*plugin*/, std::string_view /*bone*/) { return std::nullopt; }
+    // ui.open_url: an https page the API checked, in the player's browser. Why not, or empty.
+    virtual std::string open_url(std::string_view /*plugin*/, const std::string& /*url*/) { return unavailable; }
+    // audio.game_mute: the game's sound muted while any plugin asks. Why not, or empty.
+    virtual std::string game_mute(std::string_view /*plugin*/, bool /*muted*/) { return unavailable; }
     // Everything a plugin holds of the game (its HUD hide, nametags, binds), when it stops.
     virtual void release(std::string_view /*plugin*/) {}
 };

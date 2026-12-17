@@ -526,6 +526,11 @@ bool dingosdk::overlay::menu_visible() noexcept {
     return s.started.load() && !s.stop.load() && s.visible.load();
 }
 
+bool dingosdk::overlay::park_editor_visible() noexcept {
+    auto &s = state();
+    return s.started.load() && !s.stop.load() && s.editor_visible.load();
+}
+
 extern "C" void DingoSDKOverlayGetStatus(dingosdk::overlay::Status* output) {
     if (!output) return;
     auto& s = state();
