@@ -600,6 +600,7 @@ std::string set(std::string_view owner, std::uint32_t id, std::string asset, con
     if (!finite(matrix)) return "an object's transform must be finite, within 100 km, each axis at most 200 long";
     if (attach && attach->joint >= 395) return "a skater's joints are 0 to 394";
     if (attach && !(attach->ground >= 0 && attach->ground <= 50)) return "an object finds the ground at most 50 m below its joint";
+    if (attach && !(attach->lead >= 0 && attach->lead <= 1)) return "an object's lead is 0 to 1";
     if ((!solid || (attach && attach->ground > 0)) && !physics_set.load(std::memory_order_acquire))
         return "objects that are not solid or stand on the ground are unavailable for this game build";
     auto& s = state();
@@ -791,7 +792,7 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool ready) noexcept {
         std::vector<Key> unplaced;
         for (auto& [key, w] : wanted) {
             if (!w.attach || w.hidden) continue;
-            if (const auto at = source ? source(w.attach->player, w.attach->joint) : std::nullopt; at && finite(*at)) {
+            if (const auto at = source ? source(w.attach->player, w.attach->joint, w.attach->lead) : std::nullopt; at && finite(*at)) {
                 const Matrix held{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, (*at)[12], (*at)[13], (*at)[14], 1};
                 const float height = w.matrix[13];
                 w.matrix = on_joint(!w.attach->turn ? held : w.attach->upright ? level(*at) : *at, w.matrix);

@@ -26,12 +26,16 @@ enum class Status { none, waiting, loading, missing, ready, hidden };
 // and its position an offset in world axes. `ground` (metres, 0 none): the object's height is the
 // floor's within that far below the joint, plus its matrix's height, when there is one (the object's
 // own bodies are not floor); else the joint's, as without it.
+// `lead` (0 to 1, the local skater's joints only): placed that much of the joint's last motion against the skater
+// ahead of it (skater_animation.h joint_led), so it does not trail a joint moving fast against the skater by a
+// frame. 0: where the joint was read.
 struct Attach {
     std::uint64_t player{};
     std::uint16_t joint{};
     bool upright{};
     bool turn{true};
     float ground{};
+    float lead{};
 };
 // The client physics world, as the runtime gives it (Extension/Objects/ParkEditor/world_pick.cpp;
 // Engine/Game/Build/20260929/physics_bodies.h): a body is {world, index | generation << 32}. A
@@ -73,7 +77,7 @@ bool piece_ready(std::string_view owner, std::uint32_t id);
 void set_physics(const Physics& physics) noexcept;
 // Where a skater's joint is in the world now, or empty (set by the runtime: the local skater's pose
 // and the session's drawn poses). Called on the client thread.
-using JointSource = std::optional<Matrix> (*)(std::uint64_t player, std::uint16_t joint) noexcept;
+using JointSource = std::optional<Matrix> (*)(std::uint64_t player, std::uint16_t joint, float lead) noexcept;
 void set_joint_source(JointSource source) noexcept;
 
 // An object of `owner` (a plugin's id). False and why when it cannot be kept.

@@ -43,9 +43,6 @@ constexpr float palm_from_wrist = 0.075f;
 // Where the other hand takes it, in the item's own frame (right, up, back; the grip at the origin), for
 // a right-hand grip: the left side of it, underneath. Mirrored for a left grip.
 constexpr Vec3 support_from_grip{-0.08f, -0.16f, -0.04f};
-// The body as a column the arm keeps out of: about the hips' and chest's line, this far out at most
-// (and inside the shoulders).
-constexpr float body_radius = 0.24f;
 // Its front is held at least this far out in front of the shoulder (along the aim), and at least this
 // far below it.
 constexpr float min_reach_out = 0.4f, below_shoulder = 0.05f;
@@ -91,6 +88,9 @@ struct One {
     bool free{};
     // Held where it is asked for (the caller's own sweep), not where the aim puts it.
     bool exact{};
+    // As Goal's: carry() sets them from it.
+    float hand_out{}, body_room{};
+    Vec3 elbow{};
 };
 
 // One arm holding the item (its upper arm and forearm, and the hand when it is worn).
@@ -144,7 +144,7 @@ Held hold_one(std::span<Joint> pose, const One& goal) noexcept {
         // in a little, smoothly with the tilt.
         const Vec3 forward = level_heading(aim);
         const float up_part = std::clamp(rotate(aim, {0.0f, 0.0f, -1.0f})[1], 0.0f, 1.0f);
-        const float out_min = (0.24f - 0.06f * up_part) * (1.0f - 0.35f * to_own_side);
+        const float out_min = std::max(goal.hand_out - 0.06f * up_part, 0.0f) * (1.0f - 0.35f * to_own_side);
         const float out_now = dot(sub(palm_goal, s), forward);
         if (out_now < out_min) palm_goal = add(palm_goal, scaled(forward, out_min - out_now));
         // (Held where asked (exact), aimed up, the hand may go up in front of the face, as a phone is held
@@ -153,7 +153,7 @@ Held hold_one(std::span<Joint> pose, const One& goal) noexcept {
         const float top = s[1] + 0.04f + up_reach * up_part + side_lift * to_own_side;
         if (palm_goal[1] > top) palm_goal[1] = top;
     }
-    {
+    if (goal.body_room > 0.0f) {
         // The body as a column through the hips and chest: the hand's target, and the straight reach to
         // it from the shoulder, kept out of it (pushed out along the way they came closest).
         const Vec3 low = w[2].position, high = w[chest].position;
@@ -165,7 +165,7 @@ Held hold_one(std::span<Joint> pose, const One& goal) noexcept {
         // As wide as the body is: inside the shoulders (the arm hangs from the column's edge).
         Vec3 shoulder_out = sub(s, axis_at(s[1]));
         shoulder_out[1] = 0.0f;
-        const float radius = std::min(body_radius, length(shoulder_out) * 0.85f);
+        const float radius = std::min(goal.body_room, length(shoulder_out) * 0.85f);
         for (int round = 0; round < 3; ++round) {
             float nearest = radius;
             Vec3 out_dir{};
@@ -204,7 +204,7 @@ Held hold_one(std::span<Joint> pose, const One& goal) noexcept {
     Vec3 ahead{direction[0], 0.0f, direction[2]};
     ahead = add(ahead, scaled(forward, std::max(0.0f, 0.6f - length(ahead))));
     ahead = unit(ahead, forward);
-    Vec3 pole = add(add(scaled(side, 0.8f), Vec3{0.0f, -0.45f, 0.0f}), scaled(ahead, -0.35f));
+    Vec3 pole = add(add(scaled(side, goal.elbow[0]), Vec3{0.0f, -goal.elbow[1], 0.0f}), scaled(ahead, -goal.elbow[2]));
     {
         // Raised (up to the eye, up over the head): the elbow comes round to the front and a little out,
         // as an arm does lifting something up in front of the face, gradually with the aim; never back
@@ -320,7 +320,7 @@ bool crouch(std::span<Joint> pose, float depth, float twist) noexcept {
     return true;
 }
 
-bool hunch(std::span<Joint> pose, const Vec3& toward, float angle, float look, float twist) noexcept {
+bool hunch(std::span<Joint> pose, const Vec3& toward, float angle, float look, float twist, float head) noexcept {
     if (!(std::abs(angle) + std::abs(look) + std::abs(twist) > 1e-4f) || !finite(toward)) return true;
     Vec3 level{toward[0], 0.0f, toward[2]};
     if (length(level) < 1e-4f) return true;
@@ -336,7 +336,8 @@ bool hunch(std::span<Joint> pose, const Vec3& toward, float angle, float look, f
         const std::size_t at = 3 + i; // its place in head_chain
         const float turn = (i < 4 ? angle : look) * share[i];
         const Quat bend{axis[0] * std::sin(turn / 2), axis[1] * std::sin(turn / 2), axis[2] * std::sin(turn / 2), std::cos(turn / 2)};
-        const Quat world = normalised(multiply(bend, multiply(about_up(twist * twist_share[i]), w[at].rotation)));
+        // (The neck and head take `head` of their share of the turn.)
+        const Quat world = normalised(multiply(bend, multiply(about_up(twist * twist_share[i] * (i < 4 ? 1.0f : head)), w[at].rotation)));
         pose[back_joints[i]].rotation = local_of(w[at - 1], world);
     }
     return true;
@@ -450,7 +451,24 @@ void look_toward(std::span<Joint> pose, const Vec3& face, const Vec3& point, flo
 }
 }
 
+namespace {
+Held carry_pose(std::span<Joint> pose, const Goal& goal) noexcept;
+}
 Held carry(std::span<Joint> pose, const Goal& goal) noexcept {
+    if (pose.size() <= 343) return {};
+    std::array<Joint, lower.size()> before{};
+    for (std::size_t i = 0; i < lower.size(); ++i) before[i] = pose[lower[i]];
+    auto held = carry_pose(pose, goal);
+    if (held.valid)
+        for (std::size_t i = 0; i < lower.size() && !held.legs; ++i) {
+            const auto& a = before[i];
+            const auto& b = pose[lower[i]];
+            held.legs = a.rotation != b.rotation || a.position != b.position || a.scale != b.scale;
+        }
+    return held;
+}
+namespace {
+Held carry_pose(std::span<Joint> pose, const Goal& goal) noexcept {
     if (pose.size() <= 343 || !finite(goal.front) || !finite(goal.aim) || !finite(goal.front_from_grip)) return {};
     const float body_weight = std::clamp(goal.weight, 0.0f, 1.0f);
     // (The face's way in the head, read from the pose as the animation has it, before the body is bent.)
@@ -461,7 +479,7 @@ Held carry(std::span<Joint> pose, const Goal& goal) noexcept {
     const auto looked = [&](Held held) {
         if (face && held.valid) {
             const Vec3 point = goal.exact ? add(*goal.look_at, sub(held.front, goal.front)) : *goal.look_at;
-            look_toward(pose, *face, point, body_weight);
+            look_toward(pose, *face, point, body_weight * (std::isfinite(goal.look_weight) ? std::clamp(goal.look_weight, 0.0f, 1.0f) : 1.0f));
         }
         return held;
     };
@@ -495,13 +513,14 @@ Held carry(std::span<Joint> pose, const Goal& goal) noexcept {
     if (goal.hunch > 0.0f || goal.crouch > 0.0f) {
         facing = body_facing(pose);
         const Vec3 level = level_heading(goal.aim);
-        full = std::clamp(std::atan2(dot(cross(facing, level), {0.0f, 1.0f, 0.0f}), dot(facing, level)), -1.6f, 1.6f);
+        const float twist = std::isfinite(goal.twist) ? std::clamp(goal.twist, 0.0f, 1.5f) : 1.0f;
+        full = std::clamp(std::atan2(dot(cross(facing, level), {0.0f, 1.0f, 0.0f}), dot(facing, level)) * twist, -1.6f, 1.6f);
         pitch = std::asin(std::clamp(rotate(normalised(goal.aim), {0.0f, 0.0f, -1.0f})[1], -1.0f, 1.0f)); // down is negative
     }
     if (goal.still)
         for (std::size_t i = 0; i < back_joints.size(); ++i)
             pose[back_joints[i]].rotation = blend(pose[back_joints[i]].rotation, standing_back[i], body_weight);
-    constexpr float hips_share = 0.25f;
+    const float hips_share = std::isfinite(goal.hips) ? std::clamp(goal.hips, 0.0f, 1.0f) : 0.25f;
     const bool turning = goal.hunch > 0.0f;
     if ((goal.crouch > 0.0f || turning) && !crouch(pose, goal.crouch * body_weight, turning ? full * hips_share * body_weight : 0.0f)) return {};
     if (turning) {
@@ -514,8 +533,9 @@ Held carry(std::span<Joint> pose, const Goal& goal) noexcept {
         // The back over it as it goes down with the aim, a little at level, more aimed down; the head
         // down to it the same way, a touch at level, more as it goes down; aimed up, the head back.
         const float amount = goal.hunch * std::clamp(0.45f - pitch * (pitch < 0.0f ? 0.55f : 0.7f), 0.2f, 1.2f) * body_weight * (1.0f - up_t);
-        const float look = std::clamp(0.2f - pitch * (pitch < 0.0f ? 0.18f : 0.45f), 0.1f, 0.65f) * body_weight * (1.0f - up_t) -
-                           up_t * std::min(pitch, 1.2f) * 0.45f * body_weight;
+        const float head = std::isfinite(goal.head) ? std::clamp(goal.head, 0.0f, 1.0f) : 1.0f;
+        const float look = (std::clamp(0.2f - pitch * (pitch < 0.0f ? 0.18f : 0.45f), 0.1f, 0.65f) * body_weight * (1.0f - up_t) -
+                            up_t * std::min(pitch, 1.2f) * 0.45f * body_weight) * head;
         // Up to the eye: the shoulders turn a little, the holding arm's shoulder coming forward, so the
         // arm reaches out in front of the face.
         float shoulders = 0.0f;
@@ -528,7 +548,7 @@ Held carry(std::span<Joint> pose, const Goal& goal) noexcept {
             }
         }
         // The shoulders and head turn the rest of the way to it off to the side.
-        if (!hunch(pose, toward, amount, look, full * (1.0f - hips_share) * body_weight + shoulders)) return {};
+        if (!hunch(pose, toward, amount, look, full * (1.0f - hips_share) * body_weight + shoulders, head)) return {};
     }
     One first;
     first.hand = goal.hand;
@@ -538,6 +558,9 @@ Held carry(std::span<Joint> pose, const Goal& goal) noexcept {
     first.worn = goal.worn;
     first.weight = goal.weight;
     first.exact = goal.exact;
+    first.hand_out = goal.hand_out;
+    first.body_room = goal.body_room;
+    first.elbow = goal.elbow;
     const auto held = hold_one(pose, first);
     if (!held.valid || !goal.both) return looked(held);
     // The other hand to its side, underneath, where the first one put it.
@@ -548,13 +571,20 @@ Held carry(std::span<Joint> pose, const Goal& goal) noexcept {
     const Vec3 point = add(held.item.position, rotate(held.item.rotation, support));
     One other;
     other.hand = goal.hand == Hand::left ? Hand::right : Hand::left;
-    other.aim = normalised(goal.aim);
+    // (With a grip of its own, turned on the item as the first hand left it: where the first could not reach to the
+    // aim, the item is not turned quite as the aim.)
+    other.aim = goal.support_worn ? held.item.rotation : normalised(goal.aim);
     other.weight = goal.weight;
     other.free = true;
+    other.worn = goal.support_worn;
     other.front = point; // (front_from_grip 0: its grip goes to `point`)
+    other.hand_out = goal.hand_out;
+    other.body_room = goal.body_room;
+    other.elbow = goal.support_elbow.value_or(goal.elbow);
     (void)hold_one(pose, other);
     return looked(held);
 }
+} // namespace
 
 float pushing(std::span<const Joint> pose) noexcept {
     std::array<Placed, 6> r{}, l{};

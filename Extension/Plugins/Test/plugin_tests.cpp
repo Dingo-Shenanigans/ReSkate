@@ -742,6 +742,17 @@ struct FakeGame final : Game {
                           : std::format("carry {} none", plugin));
         if (c && (c->support[0] != 0 || c->support[1] != 0 || c->support[2] != 0))
             calls.push_back(std::format("carry support {} {:.2f} {:.2f} {:.2f}", plugin, c->support[0], c->support[1], c->support[2]));
+        if (c && c->hips != 0.25f) calls.push_back(std::format("carry hips {} {:.2f}", plugin, c->hips));
+        if (c && c->twist != 1.0f) calls.push_back(std::format("carry twist {} {:.2f}", plugin, c->twist));
+        if (c && c->support_worn)
+            calls.push_back(std::format("carry support grip {} {:.2f} {:.2f}", plugin, c->support_worn->first[3], c->support_worn->second[0]));
+        if (c && c->support_elbow)
+            calls.push_back(std::format("carry support elbow {} {:.2f} {:.2f} {:.2f} head {:.2f}", plugin, (*c->support_elbow)[0], (*c->support_elbow)[1],
+                                        (*c->support_elbow)[2], c->head));
+        if (c && (c->hand_out != 0.24f || c->body_room != 0.24f || c->elbow != Vec3{0.8f, 0.45f, 0.35f}))
+            calls.push_back(std::format("carry close {} out {:.2f} room {:.2f} elbow {:.2f} {:.2f} {:.2f}", plugin, c->hand_out, c->body_room,
+                                        c->elbow[0], c->elbow[1], c->elbow[2]));
+        if (c && c->look_weight != 1.0f) calls.push_back(std::format("carry look weight {} {:.2f}", plugin, c->look_weight));
         if (c && (c->exact || c->look_at))
             calls.push_back(std::format("carry held {}{} look {}", plugin, c->exact ? " exact" : "",
                                         c->look_at ? std::format("{:.1f} {:.1f} {:.1f}", (*c->look_at)[0], (*c->look_at)[1], (*c->look_at)[2]) : "none"));
@@ -1040,7 +1051,8 @@ struct FakeGame final : Game {
         entities[{std::string(plugin), id}] = {std::string(asset) + (hidden ? " hidden" : ""), m};
         calls.push_back(std::format("entity {} {} {} {:.2f} {:.2f} {:.2f} {:.2f}{}{}", plugin, id, asset, m[12], m[13], m[14], m[8], hidden ? " hidden" : "",
                                     attach ? std::format(" on {} {}{}{}{}", attach->player, attach->joint, attach->upright ? " upright" : "", attach->turn ? "" : " held",
-                                                     attach->ground > 0 ? std::format(" ground {:.1f}", attach->ground) : std::string{}) : std::string{}) +
+                                                     attach->ground > 0 ? std::format(" ground {:.1f}", attach->ground) : std::string{}) +
+                                                (attach && attach->lead > 0 ? std::format(" lead {:.2f}", attach->lead) : std::string{}) : std::string{}) +
                         (solid ? "" : " ghost"));
         return {};
     }
@@ -7130,6 +7142,8 @@ void plugins_place_world_entities() {
         assert(reskate.entities.set(4, "Props/Camcorder", {position = vector.create(0, 0.1, 0)}, false, {joint = "right_hand"}))
         assert(reskate.entities.set(5, "Props/Camcorder", {position = vector.create(0, 0, 0)}, false, {player = "76561198000000001", joint = 103}))
         assert(not pcall(reskate.entities.set, 6, gate, {position = vector.create(0, 0, 0)}, false, {joint = 395}), "joints end at 394")
+        assert(reskate.entities.set(7, "Props/Camcorder", {position = vector.create(0, 0, 0)}, false, {joint = "right_hand", lead = 1}))
+        assert(not pcall(reskate.entities.set, 8, gate, {position = vector.create(0, 0, 0)}, false, {joint = "right_hand", lead = 2}), "a lead is 0 to 1")
         assert(not pcall(reskate.entities.set, 6, gate, {position = vector.create(0, 0, 0)}, false, {joint = "elbow"}), "a joint's name")
         assert(not pcall(reskate.entities.set, 6, gate, {position = vector.create(0, 0, 0)}, false, {player = "me", joint = 1}), "a player")
         reskate.entities.remove(2)
@@ -7147,6 +7161,7 @@ void plugins_place_world_entities() {
     check(game.called("entity props 4 Props/Camcorder 0.00 0.10 0.00 0.00 on 0 49") &&
               game.called("entity props 5 Props/Camcorder 0.00 0.00 0.00 0.00 on 76561198000000001 103"),
           "on your right hand, on another player's head\n" + environment.all());
+    check(game.called("entity props 7 Props/Camcorder 0.00 0.00 0.00 0.00 on 0 49 lead 1.00"), "led on by the hand's motion\n" + environment.all());
     host.apply({});
     check(game.called("entities clear props"), "A plugin's objects go with it");
     // Without the permission, refused.
@@ -8090,11 +8105,38 @@ void plugins_carry_and_take_a_step_in_the_camera_cycle() {
             step = 0.5, step_phase = 1.25, still = true, push_straightens = true, weight = 0.75, shown = "others"}))
         assert(reskate.skater.carry({hand = "left", at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}}))
         assert(reskate.skater.carry({at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, both = true, support = vector.create(0.02, -0.05, 0.1)}))
-        assert(not pcall(reskate.skater.carry, {at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, support = vector.create(0, 0.5, 0)}),
-            "a support is at most 0.3 m each way")
+        assert(not pcall(reskate.skater.carry, {at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, support = vector.create(0, 0.7, 0)}),
+            "a support is at most 0.6 m each way")
         assert(reskate.skater.carry({at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, exact = true, look_at = vector.create(0, 1.2, -0.1)}))
+        -- The hips left out of the body's turn to it: the legs and feet as the animation has them.
+        assert(reskate.skater.carry({at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, hunch = 0.1, hips = 0}))
+        assert(not pcall(reskate.skater.carry, {at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, hips = 2}), "hips is 0 to 1")
+        -- Held in close, low in front of the hips: the hand nearer the shoulder, no body column, the elbows down and back.
+        assert(reskate.skater.carry({at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, hand_out = 0.05, body_room = 0,
+            elbow = vector.create(0.3, 1, 0.9)}))
+        assert(not pcall(reskate.skater.carry, {at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, hand_out = 0.6}), "hand_out is 0 to 0.5")
+        assert(not pcall(reskate.skater.carry, {at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, body_room = -0.1}), "body_room is 0 to 0.4")
+        assert(not pcall(reskate.skater.carry, {at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, elbow = vector.create(3, 0, 0)}),
+            "an elbow is -2 to 2 each way")
+        assert(not pcall(reskate.skater.carry, {at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, elbow = vector.create(0, 0, 0)}),
+            "an elbow has a way to bend")
+        -- The other arm's elbow its own way (out and down, reaching across), the head hardly in the body's bend and turn.
+        assert(reskate.skater.carry({at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, both = true, support_elbow = vector.create(0.8, 0.8, 0),
+            hunch = 0.03, head = 0.2}))
+        assert(not pcall(reskate.skater.carry, {at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, support_elbow = vector.create(0, 0, 3)}),
+            "a support_elbow is -2 to 2 each way")
+        assert(not pcall(reskate.skater.carry, {at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, head = 2}), "head is 0 to 1")
+        -- The body turned past the aim, and the other hand turned on the item its own way.
+        assert(reskate.skater.carry({at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, hunch = 0.1, twist = 1.3, both = true,
+            support_grip = {rotation = {0, 0, 0, 1}, offset = vector.create(0.05, 0, 0)}}))
+        assert(not pcall(reskate.skater.carry, {at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, twist = 2}), "twist is 0 to 1.5")
+        assert(not pcall(reskate.skater.carry, {at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, both = true, support_grip = 1}),
+            "a support_grip is a table")
         assert(not pcall(reskate.skater.carry, {at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, look_at = vector.create(0, 9, 0)}),
             "a look_at is within 3 m")
+        assert(not pcall(reskate.skater.carry, {at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, look_at = vector.create(0, 1.2, 0), look_weight = 1.5}),
+            "a look_weight is 0 to 1")
+        assert(reskate.skater.carry({at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, look_at = vector.create(0, 1.2, -0.1), look_weight = 0.4}))
         assert(reskate.skater.carry(nil))
         assert(not pcall(reskate.skater.carry, {at = vector.create(0, 1, 0)}), "a carry needs a rotation")
         assert(not pcall(reskate.skater.carry, {at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, crouch = 1}), "a crouch is 0 to 0.6 m")
@@ -8133,6 +8175,12 @@ void plugins_carry_and_take_a_step_in_the_camera_cycle() {
           "Carried in both hands for the others, in one, and let go\n" + environment.all());
     check(game.called("carry support filmer 0.02 -0.05 0.10"), "The other hand moved where it takes the item\n" + environment.all());
     check(game.called("carry held filmer exact look 0.0 1.2 -0.1"), "Held where asked, the face on it\n" + environment.all());
+    check(game.called("carry hips filmer 0.00") && !game.called("carry hips filmer 0.25"), "The hips left out of the turn only when asked\n" + environment.all());
+    check(game.called("carry close filmer out 0.05 room 0.00 elbow 0.30 1.00 0.90"), "Held in close, the elbows down and back\n" + environment.all());
+    check(game.called("carry support elbow filmer 0.80 0.80 0.00 head 0.20"), "The other arm's elbow its own way, the head held\n" + environment.all());
+    check(game.called("carry look weight filmer 0.40"), "The look eased in\n" + environment.all());
+    check(game.called("carry twist filmer 1.30") && game.called("carry support grip filmer 1.00 0.05"),
+          "The body's twist and the other hand's grip reach the game\n" + environment.all());
     check(game.called("pose filmer 1.00 me 48:0.00,0.00,0.00,1.00x0.00") && game.called("reach filmer right 1.0 2.0 3.0 false 1.00 others"),
           "A pose only you see, a reach only the others see\n" + environment.all());
     check(game.called("pose filmer 1.00 others 47:0.00,0.71,0.00,0.71x1.00"), "And a pose only the others see, asked for beside it\n" + environment.all());

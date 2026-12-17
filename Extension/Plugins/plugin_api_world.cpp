@@ -698,7 +698,7 @@ struct WorldApi {
         const auto asset = checked_text(L, 2, 200, "a blueprint's name");
         const auto matrix = transform_of(L, 3);
         // entities.set(id, blueprint, transform, hidden?, attach?, options?).
-        // attach = {player = id?, joint = number or name, upright = bool?, turn = bool?, ground = metres?}: kept on that
+        // attach = {player = id?, joint = number or name, upright = bool?, turn = bool?, ground = metres?, lead = 0 to 1?}: kept on that
         // skater's joint, the transform in the joint's frame (upright: level, turned only by the joint's
         // heading; turn = false: the joint's position only, the transform's rotation in the world).
         std::optional<Game::EntityAttach> attach;
@@ -724,6 +724,15 @@ struct WorldApi {
                 const double reach = luaL_checknumber(L, -1);
                 if (!(reach >= 0 && reach <= 50)) luaL_error(L, "an object finds the ground at most 50 m below its joint");
                 attach->ground = static_cast<float>(reach);
+            }
+            lua_pop(L, 1);
+            // lead = 0 to 1: your skater's joint, led on by that much of its last motion against you (a hand moving
+            // fast in an emote is not trailed by a frame).
+            lua_getfield(L, 5, "lead");
+            if (!lua_isnil(L, -1)) {
+                const double lead = luaL_checknumber(L, -1);
+                if (!(lead >= 0 && lead <= 1)) luaL_error(L, "an attached object's lead is 0 to 1");
+                attach->lead = static_cast<float>(lead);
             }
             lua_pop(L, 1);
         }
@@ -1720,13 +1729,28 @@ struct WorldApi {
         lua_pop(L, 1);
         return shown;
     }
-    // skater.carry({at = vector, rotation = {x, y, z, w}, hand, both, support, exact, look_at, front, grip,
-    // weight, crouch, hunch, still, turn, step, step_phase, push_straightens, shown}): something held out in
-    // the hands and aimed, its front at `at`; for 0.3 s, so every tick. nil lets it go. `support` (a vector,
-    // at most 0.3 m each way): with both, the other hand moved from where it takes the item, in the item's
-    // frame. `exact`: the front held at `at` itself (kept out of the body and in the arm's reach) instead of
+    // skater.carry({at = vector, rotation = {x, y, z, w}, hand, both, support, support_grip, exact, look_at, look_weight, front, grip, weight,
+    // crouch, hunch, twist, hips, still, turn, step, step_phase, push_straightens, hand_out, body_room, elbow,
+    // support_elbow, head, shown}):
+    // something held out in the hands and aimed, its front at `at`; for 0.3 s, so every tick. nil lets it go. `support` (a vector,
+    // at most 0.6 m each way): with both, the other hand moved from where it takes the item, in the item's
+    // frame. `support_grip` ({rotation, offset}, as `grip`; nothing without both): with both, the other hand turned on the item as
+    // that says, its grip at the support point (palm up under a long item's front, say); without it that hand
+    // keeps its own turn. `exact`: the front held at `at` itself (kept out of the body and in the arm's reach) instead of
     // where the aim puts it, for a plugin that sweeps it itself. `look_at` (a point in the world, within 3 m
-    // of `at`): the neck and head turned so the face looks at it.
+    // of `at`): the neck and head turned so the face looks at it; `look_weight` (0 to 1, 1 if none) of the way there, so
+    // a plugin can ease the look in and out. `twist` (0 to 1.5, 1 if none; with a hunch): how
+    // far the hips, back and shoulders turn toward the way it points, times its turn from the way the body faces:
+    // over 1 they turn past it, so a hand holding it off to the far side does not reach across the chest. `hips`
+    // (0 to 1, 0.25 if none): the hips' share of that turn, the back, shoulders and head the rest; at 0 the legs and
+    // feet stay as the animation has them (riding, the feet on the board). `hand_out` (0 to 0.5 m, 0.24 if none): the
+    // holding hand kept at least this far out in front of the shoulder, along the aim. `body_room` (0 to 0.4 m, 0.24 if
+    // none; 0 for none): the arms kept out of a column through the hips and chest this wide (inside the shoulders), so a
+    // thing can be held in close. `elbow` (a vector: out to the arm's own side, down, back; each -2 to 2, {0.8, 0.45,
+    // 0.35} if none): which way the elbows bend, as weights (down and back for a relaxed hold low in front of the hips).
+    // `support_elbow` (as `elbow`; with both): the other arm's, when it reaches across the body another way. `head` (0 to 1,
+    // 1 if none; with a hunch): how much of its bend and turn the neck and head take (low: the chest turned to the aim,
+    // the head not turned or tipped past it).
     static int carry(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "skater.animation", "reskate.skater.carry");
@@ -1747,7 +1771,7 @@ struct WorldApi {
         if (!lua_isnil(L, -1)) {
             goal.support = position_of(L, lua_gettop(L), "a carry's support");
             for (const auto v : goal.support)
-                if (!(std::abs(v) <= 0.3f)) luaL_error(L, "a carry's support is at most 0.3 m on each axis");
+                if (!(std::abs(v) <= 0.6f)) luaL_error(L, "a carry's support is at most 0.6 m on each axis");
         }
         lua_pop(L, 1);
         lua_getfield(L, 1, "exact");
@@ -1764,6 +1788,7 @@ struct WorldApi {
             goal.look_at = look;
         }
         lua_pop(L, 1);
+        goal.look_weight = static_cast<float>(number_option(L, 1, "look_weight", 1, 0, 1, "a carry's look_weight is 0 to 1"));
         lua_getfield(L, 1, "rotation");
         if (lua_isnil(L, -1)) luaL_error(L, "a carry needs a rotation {x, y, z, w}: the way the thing held points");
         goal.aim = quaternion_at(L, lua_gettop(L));
@@ -1775,8 +1800,13 @@ struct WorldApi {
                 if (std::abs(v) > 1) luaL_error(L, "a carry's front is at most 1 m from its grip on each axis");
         }
         lua_pop(L, 1);
-        lua_getfield(L, 1, "grip");
-        if (!lua_isnil(L, -1)) {
+        // (A grip table, `grip` or `support_grip`: {rotation, offset}.)
+        const auto grip_at = [&](const char* field) -> std::optional<std::pair<std::array<float, 4>, Vec3>> {
+            lua_getfield(L, 1, field);
+            if (lua_isnil(L, -1)) {
+                lua_pop(L, 1);
+                return std::nullopt;
+            }
             luaL_checktype(L, -1, LUA_TTABLE);
             const int grip = lua_gettop(L);
             std::pair<std::array<float, 4>, Vec3> worn{{0, 0, 0, 1}, {}};
@@ -1789,16 +1819,42 @@ struct WorldApi {
                 for (const auto v : worn.second)
                     if (std::abs(v) > 0.5f) luaL_error(L, "a grip's offset is at most 0.5 m from the hand on each axis");
             }
-            lua_pop(L, 1);
-            goal.worn = worn;
-        }
-        lua_pop(L, 1);
+            lua_pop(L, 2);
+            return worn;
+        };
+        if (const auto worn = grip_at("grip")) goal.worn = worn;
+        goal.support_worn = grip_at("support_grip");
         goal.weight = static_cast<float>(number_option(L, 1, "weight", 1, 0, 1, "a carry's weight is 0 to 1"));
         goal.crouch = static_cast<float>(number_option(L, 1, "crouch", 0, 0, 0.6, "a carry's crouch is 0 to 0.6 m"));
         goal.hunch = static_cast<float>(number_option(L, 1, "hunch", 0, 0, 1.2, "a carry's hunch is 0 to 1.2 radians"));
+        goal.twist = static_cast<float>(number_option(L, 1, "twist", 1, 0, 1.5, "a carry's twist is 0 to 1.5"));
+        goal.hips = static_cast<float>(number_option(L, 1, "hips", 0.25, 0, 1, "a carry's hips is 0 to 1"));
         goal.turn = static_cast<float>(number_option(L, 1, "turn", 0, -3.2, 3.2, "a carry's turn is -pi to pi radians"));
         goal.step = static_cast<float>(number_option(L, 1, "step", 0, 0, 1, "a carry's step is 0 to 1"));
         goal.step_phase = static_cast<float>(number_option(L, 1, "step_phase", 0, -1e6, 1e6, "a carry's step_phase is a finite number"));
+        goal.hand_out = static_cast<float>(number_option(L, 1, "hand_out", 0.24, 0, 0.5, "a carry's hand_out is 0 to 0.5 m"));
+        goal.body_room = static_cast<float>(number_option(L, 1, "body_room", 0.24, 0, 0.4, "a carry's body_room is 0 to 0.4 m"));
+        // (An elbow's way: each axis -2 to 2, not all 0.)
+        const auto elbow_at = [&](const char* field, const char* what) -> std::optional<Vec3> {
+            lua_getfield(L, 1, field);
+            if (lua_isnil(L, -1)) {
+                lua_pop(L, 1);
+                return std::nullopt;
+            }
+            const float* given = luaL_checkvector(L, lua_gettop(L));
+            const Vec3 way{given[0], given[1], given[2]};
+            float sum = 0;
+            for (const auto v : way) {
+                if (!(std::abs(v) <= 2.0f)) luaL_error(L, "%s is -2 to 2 on each axis", what);
+                sum += std::abs(v);
+            }
+            if (sum < 0.01f) luaL_error(L, "%s needs a way to bend (not all 0)", what);
+            lua_pop(L, 1);
+            return way;
+        };
+        if (const auto way = elbow_at("elbow", "a carry's elbow")) goal.elbow = *way;
+        goal.support_elbow = elbow_at("support_elbow", "a carry's support_elbow");
+        goal.head = static_cast<float>(number_option(L, 1, "head", 1, 0, 1, "a carry's head is 0 to 1"));
         lua_getfield(L, 1, "still");
         goal.still = lua_toboolean(L, -1);
         lua_pop(L, 1);
@@ -2307,17 +2363,19 @@ struct WorldApi {
     }
     static std::array<float, 4> quaternion_at(lua_State* L, int index) {
         luaL_checktype(L, index, LUA_TTABLE);
-        std::array<float, 4> q{};
+        // (Normalised in double: a huge component would make a float's length infinite, the rotation zeros or NaN.)
+        std::array<double, 4> d{};
         for (int i = 0; i < 4; ++i) {
             lua_rawgeti(L, index, i + 1);
             const double v = luaL_checknumber(L, -1);
-            if (!std::isfinite(v)) luaL_error(L, "a rotation is 4 finite numbers {x, y, z, w}");
-            q[static_cast<std::size_t>(i)] = static_cast<float>(v);
+            if (!(std::abs(v) <= 1e6)) luaL_error(L, "a rotation is 4 finite numbers {x, y, z, w}");
+            d[static_cast<std::size_t>(i)] = v;
             lua_pop(L, 1);
         }
-        const float n = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-        if (!(n > 1e-4f)) luaL_error(L, "a rotation {x, y, z, w} has a length");
-        for (auto& v : q) v /= n;
+        const double n = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2] + d[3] * d[3]);
+        if (!(n > 1e-4)) luaL_error(L, "a rotation {x, y, z, w} has a length");
+        std::array<float, 4> q{};
+        for (std::size_t i = 0; i < 4; ++i) q[i] = static_cast<float>(d[i] / n);
         return q;
     }
     // bones(): {[0] = {position, rotation = {x, y, z, w}, scale}, ... [15]} as last drawn, or nil.
