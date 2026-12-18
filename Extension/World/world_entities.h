@@ -84,8 +84,36 @@ void set_joint_source(JointSource source) noexcept;
 std::string set(std::string_view owner, std::uint32_t id, std::string asset, const Matrix& matrix, bool hidden,
                 std::optional<Attach> attach = std::nullopt, bool solid = true);
 void remove(std::string_view owner, std::uint32_t id);
+// One of an object's own shader parameters (entity_parameters.h): what its mesh draws with for that
+// key, over its blueprint's materials, that other copies of the blueprint do not share. `value` a
+// colour (all three, 0 to 1 or brighter) or a number (value[0]); nullopt lets the key go. Kept until
+// let go or the object is removed. The keys an object holds are fixed when its first values reach
+// it: a key added or let go after has it made again (out of sight a frame or two), so a plugin gives
+// every key it will change at once. At most 16 keys an object; the object must be set first.
+// False and why.
+std::string set_parameter(std::string_view owner, std::uint32_t id, std::uint64_t key, std::optional<std::array<float, 3>> value, bool colour);
 void clear(std::string_view owner);
 Status status(std::string_view owner, std::uint32_t id);
+// Where an object of the owner was last put in the world, as it is drawn: its matrix (its right, up and forward
+// rows, scaled, then its place). None while it is not made, or hidden. An attached object's is where its joint
+// carried it on the last client tick.
+std::optional<Matrix> placed(std::string_view owner, std::uint32_t id);
+// Objects of the owner its world shader follows: their places, as placed() gives them, handed on each tick once the
+// objects are moved (followed()), so the shader draws on them where they are drawn. The owner's list replaced; empty
+// lets them go.
+struct Follow {
+    std::uint32_t id{};
+    std::size_t at{}; // where in the shader's data (float4s)
+};
+void follow(std::string_view owner, std::vector<Follow> follows);
+struct Followed {
+    std::string owner;
+    std::size_t at{};
+    std::optional<Matrix> matrix; // none while the object is not made, or hidden
+};
+// Each followed object's place now: after tick(), on the same thread, every tick (64 bytes each: whatever reset the
+// shader's data, it is there again the next tick).
+std::vector<Followed> followed();
 // Every shown object of the owner exists in the world.
 bool ready(std::string_view owner);
 // The names of the world object blueprints the game has loaded now (what `set` can make), those

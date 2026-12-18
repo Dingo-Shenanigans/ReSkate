@@ -440,6 +440,12 @@ public:
         return unavailable;
     }
     virtual void entity_remove(std::string_view /*plugin*/, std::uint32_t) {}
+    // One of a world object's own shader parameters (world_entities.h set_parameter; reskate.entities.set_parameter):
+    // a colour (all three) or a number (value[0]); nullopt lets the key go. Why not, or an empty text.
+    virtual std::string entity_set_parameter(std::string_view /*plugin*/, std::uint32_t, std::uint64_t /*key*/,
+                                             std::optional<std::array<float, 3>> /*value*/, bool /*colour*/) {
+        return unavailable;
+    }
     // A copy of the local skater drawn with its root at a place (skater_copy.h; reskate.skater.copy), with
     // its board or not; nullopt lets it go. Why not, or an empty text. Whether it is drawn now.
     struct SkaterCopyPlace {
@@ -455,6 +461,8 @@ public:
     virtual bool piece_ready(std::string_view /*plugin*/, std::uint32_t) { return false; }
     virtual void entity_clear(std::string_view /*plugin*/) {}
     virtual int entity_status(std::string_view /*plugin*/, std::uint32_t) { return 0; }
+    // Where the plugin's object was last put in the world (right, up, forward rows, scaled, then its place), or none.
+    virtual std::optional<std::array<float, 16>> entity_placed(std::string_view /*plugin*/, std::uint32_t) { return std::nullopt; }
     virtual bool entities_ready(std::string_view /*plugin*/) { return false; }
     // The world object blueprints loaded now, those starting with `prefix` (case ignored), sorted
     // (Extension/World/world_entities.h).
@@ -1379,6 +1387,8 @@ public:
         std::size_t data_most{screen_shader::world_data_most_bytes};
         int layer{};
         bool memory{}; // what it writes through SV_Target1 kept for it, read back next frame (t7)
+        // Objects of the plugin it follows: each one's id and where in the data (float4s) its place goes.
+        std::vector<std::pair<std::uint32_t, std::size_t>> follow;
     };
     virtual std::string world_shader(std::string_view /*plugin*/, std::optional<WorldShader>) { return unavailable; }
     // The plugins' shaders on (reskate.world.shaders, reskate.screen.shaders), in the order they are drawn: whose, its

@@ -865,6 +865,7 @@ struct FakeGame final : Game {
                                     s->heights, s->values[0], s->values[47]));
         if (s->body) calls.push_back(std::format("world body {} {}", plugin, s->file));
         if (s->memory) calls.push_back(std::format("world memory {} {}", plugin, s->file));
+        for (const auto& [id, at] : s->follow) calls.push_back(std::format("world follow {} {} {}", plugin, id, at));
         if (s->data_most != dingosdk::screen_shader::world_data_most_bytes) calls.push_back(std::format("world room {} {}", plugin, s->data_most));
         if (s->layer != 0) calls.push_back(std::format("world layer {} {}", plugin, s->layer));
         return {};
@@ -1057,6 +1058,14 @@ struct FakeGame final : Game {
         return {};
     }
     void entity_remove(std::string_view plugin, std::uint32_t id) override { entities.erase({std::string(plugin), id}); }
+    std::string entity_set_parameter(std::string_view plugin, std::uint32_t id, std::uint64_t key, std::optional<std::array<float, 3>> value,
+                                     bool colour) override {
+        if (!entities.contains({std::string(plugin), id})) return "no such object: set it first";
+        calls.push_back(std::format("entity parameter {} {} {:016x} {}", plugin, id, key,
+                                    !value ? std::string("let go") : colour ? std::format("{:.2f} {:.2f} {:.2f}", (*value)[0], (*value)[1], (*value)[2])
+                                                                            : std::format("{:.2f}", (*value)[0])));
+        return {};
+    }
     std::optional<std::array<Vec3, 2>> entity_bounds(std::string_view blueprint) override {
         if (blueprint != "World/Props/TrashCan_01") return std::nullopt;
         return std::array<Vec3, 2>{Vec3{-0.3f, 0, -0.3f}, Vec3{0.3f, 0.9f, 0.3f}};
@@ -1162,6 +1171,11 @@ struct FakeGame final : Game {
     int entity_status(std::string_view plugin, std::uint32_t id) override {
         const auto found = entities.find({std::string(plugin), id});
         return found == entities.end() ? 0 : found->second.first.ends_with(" hidden") ? 5 : 4;
+    }
+    std::optional<std::array<float, 16>> entity_placed(std::string_view plugin, std::uint32_t id) override {
+        const auto found = entities.find({std::string(plugin), id});
+        if (found == entities.end() || found->second.first.ends_with(" hidden")) return std::nullopt;
+        return found->second.second;
     }
     bool entities_ready(std::string_view) override { return true; }
     std::string set_environment(std::string_view kind, std::string_view key, std::string_view value) override {
@@ -7135,6 +7149,11 @@ void plugins_place_world_entities() {
             up = vector.create(0, 1, 0), forward = vector.create(0, 0, 3)}))
         assert(reskate.entities.set(3, gate, {matrix = {1,0,0,0, 0,1,0,0, 0,0,1,0, 7,8,9,1}}, true))
         assert(reskate.entities.status(1) == "ready" and reskate.entities.status(3) == "hidden" and reskate.entities.status(9) == nil)
+        -- Where each is: in set's form, the axes scaled; none hidden or not set.
+        local at = reskate.entities.placed(2)
+        assert(at and at.position == vector.create(0, 0, 0) and at.right == vector.create(1, 0, 0) and at.forward == vector.create(0, 0, 3))
+        assert(reskate.entities.placed(1).position == vector.create(1, 2, 3))
+        assert(reskate.entities.placed(3) == nil and reskate.entities.placed(9) == nil)
         assert(not pcall(reskate.entities.set, 0, gate, {position = vector.create(0, 0, 0)}), "ids start at 1")
         assert(not pcall(reskate.entities.set, 4, gate, {position = vector.create(0 / 0, 0, 0)}), "a finite position")
         assert(not pcall(reskate.entities.set, 4, gate, {matrix = {1, 2, 3}}), "16 numbers")
@@ -7146,6 +7165,14 @@ void plugins_place_world_entities() {
         assert(not pcall(reskate.entities.set, 8, gate, {position = vector.create(0, 0, 0)}, false, {joint = "right_hand", lead = 2}), "a lead is 0 to 1")
         assert(not pcall(reskate.entities.set, 6, gate, {position = vector.create(0, 0, 0)}, false, {joint = "elbow"}), "a joint's name")
         assert(not pcall(reskate.entities.set, 6, gate, {position = vector.create(0, 0, 0)}, false, {player = "me", joint = 1}), "a player")
+        -- Its own shader parameters: a colour, a number, nil lets one go; by a 16 hex digit key.
+        assert(reskate.entities.set_parameter(1, "76b3c2fcfed1176e", {r = 1, g = 0.5, b = 0}))
+        assert(reskate.entities.set_parameter(1, "83A4900AD385A0CE", 120))
+        assert(reskate.entities.set_parameter(1, "83a4900ad385a0ce", nil))
+        assert(not reskate.entities.set_parameter(9, "76b3c2fcfed1176e", 1), "an object set first")
+        assert(not pcall(reskate.entities.set_parameter, 1, "colour", 1), "a key is 16 hex digits")
+        assert(not pcall(reskate.entities.set_parameter, 1, "76b3c2fcfed1176e", {r = 1, g = 0}), "a colour is r, g, b")
+        assert(not pcall(reskate.entities.set_parameter, 1, "76b3c2fcfed1176e", 0 / 0), "a finite value")
         reskate.entities.remove(2)
         assert(reskate.entities.status(2) == nil and reskate.entities.ready())
         reskate.log("placed")
@@ -7162,14 +7189,18 @@ void plugins_place_world_entities() {
               game.called("entity props 5 Props/Camcorder 0.00 0.00 0.00 0.00 on 76561198000000001 103"),
           "on your right hand, on another player's head\n" + environment.all());
     check(game.called("entity props 7 Props/Camcorder 0.00 0.00 0.00 0.00 on 0 49 lead 1.00"), "led on by the hand's motion\n" + environment.all());
+    check(game.called("entity parameter props 1 76b3c2fcfed1176e 1.00 0.50 0.00") && game.called("entity parameter props 1 83a4900ad385a0ce 120.00") &&
+              game.called("entity parameter props 1 83a4900ad385a0ce let go"),
+          "an object's own colour and number, and one let go\n" + environment.all());
     host.apply({});
     check(game.called("entities clear props"), "A plugin's objects go with it");
     // Without the permission, refused.
     host.apply({package("sneaky", {{manifest_file, manifest()}, {"plugin/main.lua", R"(
-        reskate.log(tostring(pcall(reskate.entities.set, 1, "x", {position = vector.create(0, 0, 0)})))
+        reskate.log(tostring(pcall(reskate.entities.set, 1, "x", {position = vector.create(0, 0, 0)})) .. " " ..
+                    tostring(pcall(reskate.entities.set_parameter, 1, "76b3c2fcfed1176e", 1)) .. " " .. tostring(pcall(reskate.entities.placed, 1)))
     )"}})});
     ticks(host, environment, 1);
-    check(environment.logged("[sneaky] false"), "world.entities is needed\n" + environment.all());
+    check(environment.logged("[sneaky] false false false"), "world.entities is needed\n" + environment.all());
 }
 
 // What a prop hunt needs: the props this map has, the one a ray meets (to become it), wearing it
@@ -7939,6 +7970,7 @@ void plugins_run_a_world_shader() {
         assert(not pcall(reskate.world.shader_data, buffer.create(65536 + 16)), "the room is 64 KB again when not asked for")
         assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {heights = "yes"}), "heights is true or false")
         assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {body = true}), "the body needs skater.read")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {follow = {{object = 2, at = 0}}}), "following needs world.entities")
         assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {values = {"a"}}), "values are numbers")
         assert(not pcall(reskate.world.shader, "shaders/vertex.dxil"), "a pixel shader")
         assert(not pcall(reskate.world.shader_anchor, "here"), "an anchor is a position")
@@ -7999,6 +8031,24 @@ void plugins_run_a_world_shader() {
     ticks(host, environment, 1);
     check(environment.logged("[bodied] bodied") && game.called("world body bodied shaders/tint.hlsl"),
           "A plugin with skater.read asks for the body\n" + environment.all());
+    // Following its own objects (world.entities too): each one's place goes to the data at `at`, its four float4s within
+    // the room.
+    host.apply({package("follower", {{manifest_file, manifest(R"("world.shader", "world.entities")")}, {"shaders/tint.hlsl", files.at("shaders/tint.hlsl")},
+                                     {"plugin/main.lua", R"(
+        assert(reskate.world.shader("shaders/tint.hlsl", {follow = {{object = 2, at = 0}, {object = 7, at = 4}}}))
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {follow = {{object = 2, at = 4093}}}), "its four within the room")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {follow = {{object = 0, at = 0}}}), "an object's id")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {follow = {{object = 2}}}), "an at")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {follow = {2}}), "{object, at} each")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {follow = {{object = 2, at = 0}, {object = 7, at = 3}}}), "two followed objects' rows overlap")
+        local many = {}
+        for i = 1, 9 do many[i] = {object = i, at = 4 * i} end
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {follow = many}), "at most 8")
+        reskate.log("following")
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[follower] following") && game.called("world follow follower 2 0") && game.called("world follow follower 7 4"),
+          "A world shader follows the plugin's objects\n" + environment.all());
 }
 
 void plugins_reach_cruise_and_read_the_mouse() {

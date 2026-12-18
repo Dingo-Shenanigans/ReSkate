@@ -51,6 +51,7 @@ struct Limits {
     int raycasts_per_tick = 64;
     float raycast_metres = 1000;        // the longest ray
     int teleports_per_second = 2;
+    int parameter_sets_per_tick = 64;   // entities.set_parameter (a blueprint's object is made again for new values)
     int file_calls_per_second = 2000;   // reskate.files and the calls that write files (64 until 2.1.5: a plugin that
                                         // keeps a library of files moves a few hundred in one save)
     // (4000 shapes, 64 KB of text and 32 pictures until 2.1.5: a plugin that draws a whole editor or a
@@ -449,6 +450,7 @@ private:
     unsigned input_lease_requests_{}, input_lease_calls_{};
     bool input_lease_used_{}; // release a touched passive source before other VM cleanup
     unsigned body_reuses_{};            // creates that asked to reuse a parked native body since the last tick
+    int parameter_sets_{}; // since the last tick (limits_)
     std::optional<float> touch_reach_;
     std::map<std::uint64_t, Contact> contacts_;
     double teleport_second_{};
