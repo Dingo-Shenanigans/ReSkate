@@ -34,6 +34,7 @@
 #include "Extension/Localization/text_overrides.h"
 #include "Engine/Vfs/mod_catalog.h"
 #include "Engine/Core/Log/logging.h"
+#include <atomic>
 #include <mutex>
 #include "Extension/Assets/live_mods.h"
 #include "Extension/Skater/game_speed.h"
@@ -72,6 +73,7 @@
 #include "Extension/Travel/local_location_travel.h"
 #include "Extension/World/world_entities.h"
 #include "Extension/World/owned_bodies.h"
+#include "Extension/World/world_holes.h"
 #include "Extension/World/traffic_vehicles.h"
 #include "Extension/Skater/bone_cam.h"
 #include "Extension/Skater/pad_flight.h"
@@ -92,7 +94,9 @@
 #include "Extension/UI/Overlay/screen_shader.h"
 #include "Extension/UI/Overlay/world_shader.h"
 #include "Extension/UI/Overlay/world_shader_play.h"
+#include "Extension/Rendering/world_detail.h"
 #include "Extension/Rendering/world_views.h"
+#include "Extension/Skater/camera_carry.h"
 #include "Extension/UI/Overlay/viewmodel.h"
 #include "Extension/UI/Overlay/scripted_pad.h"
 #include "Engine/Game/Input/pad_output.h"
@@ -106,12 +110,19 @@
 #include "Extension/Customization/item_origins.h"
 #include "Extension/Customization/worn_items.h"
 #include "Extension/Multiplayer/Hud/game_ui_state.h"
+#include "Extension/World/doorways.h"
+#include "Engine/Core/Platform/memory.h"
+#include "Engine/Game/Build/20260929/body_motion.h"
+#include "Engine/Game/Build/20260929/physics_bodies.h"
+#include "Engine/Game/Build/20260929/rigid_bodies.h"
+#include "Engine/Game/World/body_hit_identity.h"
 #include <shellapi.h>
 #include "Engine/Core/Platform/launcher_support.h"
 #include "Extension/Plugins/plugin_manifest.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <format>
 #include <fstream>
 #include <iterator>
@@ -212,7 +223,36 @@ dingosdk::body_follow::Facts follow_facts() noexcept {
     return f;
 }
 }
+// One line for each warp a physics step gave up, with why.
+static void tick_skater_warp() noexcept {
+    static std::uint32_t last_refused{}, last_done{}, last_reason{}, same_said{};
+    static ULONGLONG said_at{};
+    const auto r = plugin_warp_report();
+    if (r.done != last_done) {
+        last_done = r.done;
+        if (r.reason == warp_in_part) logging::log(logging::Level::warning, logging::Channel::plugins, "Plugins: a warp was carried out in part: a write failed.");
+    }
+    if (r.refused == last_refused) return;
+    last_refused = r.refused;
+    // (The refusal's own reason: a warp done since has its own.)
+    if (r.refusal == warp_cancelled) return; // (its plugin is gone: nothing to say)
+    // (A plugin asking again every tick and refused for the same reason is said three times, then again once it changes
+    // or ten seconds on.)
+    const auto now = GetTickCount64();
+    if (r.refusal != last_reason || now - said_at > 10000) last_reason = r.refusal, same_said = 0;
+    if (++same_said > 3) return;
+    said_at = now;
+    try {
+        logging::log(logging::Level::info, logging::Channel::plugins, "Plugins: a warp was not carried out: {}.",
+            r.refusal == warp_late          ? std::string("no physics step of the skater took it in time")
+            : r.refusal == warp_body_unlike ? std::format("a physics body was not as expected (body {}: {})", r.refused_body,
+                                                    r.refused_check == 1 ? "its rotation" : r.refused_check == 2 ? "its place or speed not finite or past belief" : "too far from the skater")
+                                      : std::string("a read failed"));
+    } catch (...) {}
+}
 void tick_body_follow() noexcept {
+    tick_skater_warp();
+    if (doorways::active() || doorways::unsaid()) doorways::tick(reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)));
     if (owned_bodies::following()) owned_bodies::follow_check(follow_facts());
     // One line per tick that saw an end: how many of the skater's steps the follow that ended last
     // filled and how many it let the game keep, which is the measure of whether the motion callback
@@ -234,6 +274,45 @@ void tick_body_follow() noexcept {
 }
 
 namespace {
+// reskate.world.trace's `moving`: whether the body carrying the shape a ray hit (rigid_bodies.h's shape_body_indices,
+// qualified as body_hit_identity resolves it) is dynamic or keyframed, read as the game's motion type getter reads it
+// (body_motion.h, whose bytes are compared once). Empty when any of it cannot be read. Client thread, just after the ray.
+std::optional<bool> hit_moves(std::uintptr_t base, std::uintptr_t world, const std::array<std::uint64_t, 2>& hit) noexcept {
+    namespace r = addr::rigid_bodies;
+    namespace m = addr::body_motion;
+    static const bool known = [base] {
+        if (!base) return false;
+        for (const auto* f : {&m::dynamic_test, &m::keyframed_test}) {
+            std::array<unsigned char, 32> bytes{};
+            if (!memory::peek_bytes(base + f->rva, bytes.data(), bytes.size()) || bytes != f->bytes) return false;
+        }
+        return true;
+    }();
+    if (!known || !world || hit[0] != world) return std::nullopt;
+    body_hit_identity::NativeHandle shape, body;
+    std::memcpy(&shape, hit.data(), sizeof(shape));
+    std::uintptr_t state{};
+    if (!memory::peek(world + addr::physics_bodies::store_offset, state) || !state) return std::nullopt;
+    const auto read = [](std::uintptr_t at, auto& value) { return memory::peek(at, value); };
+    // (A bit of an array of one bit a body, by the body's index, the array's place read from the store.)
+    const auto bit = [&](std::uintptr_t field, std::uint32_t index, bool& out) {
+        std::uintptr_t bits{};
+        std::uint8_t byte{};
+        if (!read(state + field, bits) || !body_hit_identity::element(read, bits, index >> 3, byte)) return false;
+        out = ((byte >> (index & 7U)) & 1U) != 0;
+        return true;
+    };
+    const auto allocated = [&](std::uint32_t index) {
+        std::uint32_t capacity{};
+        bool in{};
+        return read(state + r::body_capacity, capacity) && index < capacity && capacity <= 1048576 && bit(r::allocated_bits, index, in) && in;
+    };
+    const auto yes = [](const auto&...) { return true; };
+    if (!body_hit_identity::resolve(world, state, shape, body, read, [] { return true; }, yes, allocated, yes)) return std::nullopt;
+    bool dynamic{}, keyframed{};
+    if (!bit(r::dynamic_bits, body.index, dynamic) || !bit(m::keyframed_bits, body.index, keyframed)) return std::nullopt;
+    return dynamic || keyframed;
+}
 // A request on the queue the console's own debug commands use; its outcome shows in the console's
 // model a tick later, so "" here means it was queued.
 std::string queue(overlay::DebugAction action, bool enabled = false, float value = 0) {
@@ -288,6 +367,50 @@ public:
         return owned_bodies::follow(owner, h, a, follow_facts());
     }
     void body_stop_follow(std::uint64_t owner, const owned_body::Handle& h) override { owned_bodies::stop_follow(owner, h); }
+    std::string collision_copy(std::uint64_t owner, const std::vector<std::array<Vec3, 2>>& rays, unsigned allowed, const owned_body::CopyPose& pose,
+        const owned_body::CopyMasks& masks, const owned_body::CopyRules& rules, owned_body::Handle& h, owned_body::CopyReport& report, unsigned& casts) override {
+        casts = 0;
+        // (A guarded copy is switched off in the game's contact pass: without it the copy would be solid everywhere.)
+        if (rules.guarded && !world_holes::watch()) return "a guarded copy needs the game's contact pass, which is not the one known here";
+        if (rays.empty() || rays.size() > owned_body::maximum_copied_shapes) return "a collision copy casts 1 to 32 rays";
+        if (rays.size() > allowed) return "not enough ray budget left this tick";
+        std::array<std::array<std::uint64_t, 2>, owned_body::maximum_copied_shapes> shapes{};
+        std::size_t hits{};
+        std::uintptr_t context{}, world{};
+        for (const auto& ray : rays) {
+            const auto p = probe_local_surface_counted(ray[0], ray[1], {true, false});
+            casts += p.native_casts;
+            if (!p.available) return "a ray could not be cast";
+            if (!p.hit || (!p.hit_shape[0] && !p.hit_shape[1])) continue;
+            // Every hit must come from the same world, which copy_collision checks is the current one.
+            if (hits && (p.context != context || p.world != world)) return "the rays were cast in different worlds";
+            context = p.context, world = p.world;
+            shapes[hits++] = p.hit_shape;
+        }
+        if (!hits) return "no ray hit anything";
+        const auto why = owned_bodies::copy_collision(owner, context, world, shapes.data(), hits, pose, masks, rules, h, report);
+        // (Said the first few times, then one in a hundred; one not made the first three times for each reason in a row,
+        // then one in a hundred: a plugin may copy each tick.)
+        static std::atomic<std::uint32_t> copies_said{0};
+        static std::string refused_why;
+        static std::uint32_t refused_times{};
+        bool say_refused = false;
+        if (why.empty()) refused_why.clear(), refused_times = 0;
+        else {
+            if (why != refused_why) refused_why = why, refused_times = 0;
+            say_refused = ++refused_times <= 3 || refused_times % 100 == 0;
+        }
+        if (const auto n = copies_said.fetch_add(1, std::memory_order_relaxed); (why.empty() && (n < 16 || n % 100 == 0)) || say_refused)
+            logging::log(logging::Level::info, logging::Channel::plugins,
+                         "Plugins: collision copy{}: {} of {} shapes copied ({} put back to use); free shapes {} of {} before, {} after; {}",
+                         rules.guarded ? " (guarded)" : "", report.copied, report.count, report.reused, report.free_before, report.capacity,
+                         report.free_after, why.empty() ? std::string("made") : why);
+        return why;
+    }
+    std::string collision_copy_move(std::uint64_t owner, const owned_body::Handle& h, const owned_body::CopyPose& pose) override {
+        return owned_bodies::move_copy(owner, h, pose);
+    }
+    std::string collision_copy_release(std::uint64_t owner, const owned_body::Handle& h) override { return owned_bodies::release_copy(owner, h); }
     std::string object_physics(std::string_view plugin, std::uint64_t id, const std::optional<ObjectPhysics>& options) override {
         return placement_physics::configure(base_, plugin, id, options);
     }
@@ -473,8 +596,12 @@ public:
     }
     CountedProbe world_trace_bounded(const Vec3& from, const Vec3& to, unsigned allowed) override {
         if (!allowed) return {};
-        const auto p = probe_local_surface_counted(from, to, {false, true});
-        return {{p.available, p.hit, p.position, p.fraction, p.normal, p.normal_available}, p.native_casts};
+        // (The shape hit is read too, for whether it moves: the same one cast.)
+        const auto p = probe_local_surface_counted(from, to, {true, true});
+        CountedProbe out{{p.available, p.hit, p.position, p.fraction, p.normal, p.normal_available}, p.native_casts};
+        if (p.available && p.hit)
+            if (const auto moving = hit_moves(base_, p.world, p.hit_shape)) out.probe.moving = *moving, out.probe.moving_known = true;
+        return out;
     }
     std::optional<MapArea> map_area() override {
         const auto area = overlay::game_map_area();
@@ -1390,12 +1517,32 @@ public:
         set_plugin_flight(*velocity, true);
         return {};
     }
-    std::string set_velocity(std::string_view, const Vec3& velocity, bool add) override {
+    std::string set_velocity(std::string_view plugin, const Vec3& velocity, bool add, const VelocityOptions& options) override {
         // The velocity would be written to the skater off the board, where a follow places it.
         if (owned_bodies::following()) return "the skater is following a plugin's body";
         if (multiplayer_session_active() && !session_boosts_allowed()) return "the host has turned boosts off";
         if (multiplayer::local_throwdown_active() && !competition_stock_physics()) return "not while a throwdown runs";
-        set_plugin_velocity(velocity, add);
+        const std::array<float, 3> spin = options.spin ? std::array<float, 3>{(*options.spin)[0], (*options.spin)[1], (*options.spin)[2]}
+                                                       : std::array<float, 3>{};
+        velocity_sequence_ = set_plugin_velocity(velocity, add, add ? 0 : options.hold_steps, options.spin ? &spin : nullptr);
+        velocity_asker_ = plugin;
+        return {};
+    }
+    // A warp moves the skater as a teleport does and keeps its speed as a set velocity does: refused under either of the
+    // host's rules (teleporting, boosts).
+    std::string warp(std::string_view plugin, const std::array<float, 9>& turn, const Vec3& from, const Vec3& to, const WarpOptions& options) override {
+        if (owned_bodies::following()) return "the skater is following a plugin's body";
+        if (competition_stock_physics()) return "not in a competition";
+        if (!session_noclip_allowed()) return "the host has turned teleporting off";
+        if (multiplayer_session_active() && !session_boosts_allowed()) return "the host has turned boosts off";
+        if (multiplayer::local_throwdown_active()) return "not while a throwdown runs";
+        try { if (local_skater_teleport_pending()) return "a teleport is under way"; } catch (...) { return "the skater is not ready"; }
+        std::uint64_t sequence{};
+        if (const char* why = set_plugin_warp(turn, {from[0], from[1], from[2]}, {to[0], to[1], to[2]}, options.bail_grace_ms, options.level_out,
+                                              options.airborne, &sequence))
+            return why;
+        warp_sequence_ = sequence;
+        warp_asker_ = plugin;
         return {};
     }
     // A flip's speed is a trick setting like the trainer's flip speed: the host's word and no throwdown.
@@ -1805,7 +1952,68 @@ public:
     double world_shader_clock() override { return world_shader::clock_seconds(); }
     // ---- world views (Extension/Rendering/world_views.h) -----------------------------------------------
     static_assert(Game::world_view_slots == world_views::most, "a plugin's view slots are the renderer's");
+    std::string doorways(std::string_view plugin, std::optional<std::array<Doorway, 2>> pair, const DoorwayOptions& options) override {
+        if (!pair) {
+            doorways::end(plugin);
+            world_detail::release(plugin);
+            return {};
+        }
+        if (owned_bodies::following()) {
+            doorways::end(plugin);
+            world_detail::release(plugin);
+            return "the skater is following a plugin's body";
+        }
+        // (What comes out is given its velocity, as skater.set_velocity gives it: the same rule. Held 300 ms a call, the
+        // pair ends that soon after the host turns boosts off.)
+        if (!session_noclip_allowed() || (multiplayer_session_active() && !session_boosts_allowed())) {
+            doorways::end(plugin);
+            world_detail::release(plugin);
+            return competition_stock_physics() ? "not in a competition"
+                   : session_noclip_allowed()   ? "the host has turned boosts off"
+                                                : "the host has turned teleporting off";
+        }
+        if (multiplayer::local_throwdown_active()) {
+            doorways::end(plugin);
+            world_detail::release(plugin);
+            return "not while a throwdown runs";
+        }
+        std::array<doorways::End, 2> ends{};
+        for (std::size_t i = 0; i < 2; ++i) {
+            const auto& d = (*pair)[i];
+            ends[i] = {{d.point[0], d.point[1], d.point[2]}, {d.normal[0], d.normal[1], d.normal[2]}, {d.right[0], d.right[1], d.right[2]},
+                       d.half_width, d.half_height, d.least_out, d.most_out};
+            // (A copy no longer active, released or gone with its world, leaves the end with nothing behind it: going
+            // through goes on as without one rather than stop between two ticks.)
+            if (d.behind.generation) {
+                const auto copy = owned_bodies::guarded_copy_body(d.behind_owner, d.behind, ends[i].behind_world, ends[i].behind_body);
+                if (copy == owned_bodies::GuardedCopy::not_guarded) return "a doorway's behind is a collision copy made with guarded = true";
+                if (copy == owned_bodies::GuardedCopy::gone) ends[i].behind_world = 0, ends[i].behind_body = 0;
+            }
+        }
+        doorways::Options o;
+        o.holes = options.holes, o.floor_fall = options.floor_fall, o.room_check = options.room_check, o.rolling_turn = options.rolling_turn, o.exact = options.exact;
+        o.floor_angle = options.floor_angle, o.level_out = options.level_out, o.reenter_ms = options.reenter_ms, o.camera_hold_ms = options.camera_hold_ms;
+        o.exit_solid_ms = options.exit_solid_ms;
+        o.bail_grace_ms = options.bail_grace_ms;
+        o.loop_gain = options.loop_gain, o.exit_centring = options.exit_centring, o.exit_margin = options.exit_margin;
+        o.unstick = options.unstick, o.keep_floor = options.keep_floor, o.carry = options.carry;
+        auto why = doorways::set(plugin, ends[0], ends[1], o);
+        // keep_loaded: the world round each end loaded as round a player, so going through to a far one comes out where
+        // the game has the level's collision (as its own teleport loads where it is going first).
+        if (options.keep_loaded && why.empty()) {
+            world_detail::start(base_);
+            static_assert(world_detail::most_kept >= std::tuple_size_v<std::remove_cvref_t<decltype(*pair)>>, "a place kept for each end");
+            for (std::size_t i = 0; i < pair->size(); ++i) (void)world_detail::keep(plugin, i, (*pair)[i].point);
+        } else {
+            world_detail::release(plugin);
+        }
+        return why;
+    }
     void prepare_world_views() override { world_views::prepare(base_); }
+    DoorwayState doorway_state(std::string_view plugin) override {
+        const auto s = doorways::state(plugin);
+        return {s.held, s.holes, s.crossings, s.last_from, s.last_ago_ms, s.why, s.carry};
+    }
     std::string world_view(std::string_view plugin, int slot, std::optional<WorldView> view) override {
         if (!view) return world_views::set(base_, plugin, slot, std::nullopt);
         world_views::Ask ask;
@@ -2579,6 +2787,20 @@ public:
         camera_releasing_ = false;
         return {};
     }
+    // The game's own camera after a plugin moved what it follows (Extension/Skater/camera_carry.h).
+    // (Not while another plugin has the camera, or follows a player with it: the game's camera is not its to move.)
+    std::string camera_cut(std::string_view plugin) override {
+        if (!camera_holder_.empty() && camera_holder_ != plugin) return camera_holder_ + " has the camera";
+        if (!follower_.empty() && follower_ != plugin) return follower_ + " is following a player with it";
+        if (follower_.empty() && multiplayer::party_spectating()) return "Spectate has the camera";
+        return camera_carry::cut(base_);
+    }
+    std::string camera_carry(std::string_view plugin, const std::array<float, 4>& rotation, std::uint32_t hold_ms) override {
+        if (!camera_holder_.empty() && camera_holder_ != plugin) return camera_holder_ + " has the camera";
+        if (!follower_.empty() && follower_ != plugin) return follower_ + " is following a player with it";
+        if (follower_.empty() && multiplayer::party_spectating()) return "Spectate has the camera";
+        return camera_carry::carry(base_, rotation, hold_ms, camera_carry::owner_of(plugin));
+    }
     std::string follow_player(std::string_view plugin, std::uint64_t player) override {
         if (!camera_holder_.empty() && camera_holder_ != plugin) return camera_holder_ + " has the camera";
         if (!player) {
@@ -2786,6 +3008,13 @@ public:
         screen_shader::clear(plugin);
         world_shader::clear(plugin);
         world_views::clear(plugin);
+        doorways::end(plugin); // (its pair, and the level opened in it, end with it: none waits out the 300 ms)
+        world_detail::release(plugin);
+        camera_carry::stop(camera_carry::owner_of(plugin)); // (its own carry alone: its camera.carry's or its doorways')
+        // (A warp or velocity it asked and the skater has not had yet, a velocity's hold above all, is not given after it.)
+        // (Its own alone: one asked since by another plugin, or by doorways, is left.)
+        if (warp_asker_ == plugin) cancel_plugin_warp(warp_sequence_), warp_asker_.clear();
+        if (velocity_asker_ == plugin) cancel_plugin_velocity(velocity_sequence_), velocity_asker_.clear();
         if (viewmodeler_ == plugin) {
             stop_rumble();
             input_scene_until_ = 0;
@@ -2883,6 +3112,8 @@ private:
     std::uint64_t pose_at_{};
     std::string looker_;  // the plugin whose look is on the screen (screen_look)
     std::string surfacer_; // the plugin whose surface sound the local skater's sounds have
+    std::string warp_asker_, velocity_asker_; // the plugins whose skater.warp and skater.set_velocity were taken last
+    std::uint64_t warp_sequence_{}, velocity_sequence_{}; // (and their numbers)
     int rumble_slot_{-1};
     std::uint64_t rumble_until_{}, rumble_next_{}, input_scene_until_{};
     std::string viewmodeler_; // the plugin whose viewmodel is loaded (viewmodel_load)

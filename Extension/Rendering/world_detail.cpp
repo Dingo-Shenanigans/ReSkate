@@ -8,7 +8,10 @@
 #include <Windows.h>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstring>
+#include <mutex>
+#include <string>
 
 namespace dingosdk::world_detail {
 namespace {
@@ -47,6 +50,15 @@ struct State {
     int second_of{-1};           // (the view it was last given to)
     std::uint64_t second_wanted{};
     std::array<float, 16> second_transform{}; // (the last given it)
+    // The places kept loaded (keep): asked for by the client thread, read by the game's.
+    struct Kept {
+        std::string owner;
+        std::array<float, 3> place{};
+        std::uint64_t until{};
+    };
+    std::mutex kept_mutex;
+    std::array<Kept, most_kept> kept;
+    std::array<Place, most_kept> kept_places;
 };
 State& state() {
     static auto* value = new State; // the process's lifetime: the game's thread calls in until the end
@@ -200,13 +212,14 @@ void tend_place(State& s, std::uintptr_t partition, Place& place, const char* na
 
 // Before the game's update of the client's detailed world: each view's places made, moved to its camera, or let go;
 // the game's view's second transform kept on the camera of the view that looks at what is farthest from the game's own
-// (what is near the game's camera it loads for that already).
+// (what is near the game's camera it loads for that already); and each kept place tended as a player's.
 void tend(State& s, std::uintptr_t partition) {
     std::uintptr_t client{}, ready{};
     if (!memory::peek(s.base + build::partitions, client) || client != partition) return;
     if (!memory::peek(partition + build::partition_ready_offset, ready) || !ready) return;
     static constexpr std::array<const char*, world_views::most * roles> names{"ReSkateWorldView1", "ReSkateWorldView1Player", "ReSkateWorldView2",
                                                                               "ReSkateWorldView2Player"};
+    static constexpr std::array<const char*, most_kept> kept_names{"ReSkateKeptPlace1", "ReSkateKeptPlace2"};
     const auto now = GetTickCount64();
     std::array<bool, world_views::most> wanted{};
     std::array<std::array<float, 16>, world_views::most> transforms{};
@@ -252,6 +265,20 @@ void tend(State& s, std::uintptr_t partition) {
             tend_place(s, partition, s.places[i], names[i], wanted[view], transform, role, "World view", view + 1, now);
         }
     }
+    // The kept places, as players (role 1): what a player standing there would find is there, collision and all.
+    std::array<bool, most_kept> keep_wanted{};
+    std::array<std::array<float, 3>, most_kept> keep_at{};
+    {
+        std::lock_guard lock(s.kept_mutex);
+        for (std::size_t k = 0; k < most_kept; ++k) {
+            keep_wanted[k] = !s.kept[k].owner.empty() && now < s.kept[k].until;
+            keep_at[k] = s.kept[k].place;
+        }
+    }
+    for (std::size_t k = 0; k < most_kept; ++k) {
+        alignas(32) float transform[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, keep_at[k][0], keep_at[k][1], keep_at[k][2], 1};
+        tend_place(s, partition, s.kept_places[k], kept_names[k], keep_wanted[k], transform, 1, "Kept place", k + 1, now);
+    }
     if (s.second_view && !second_set && now - s.second_wanted > kept_ms) {
         // (Not when the game has given it another since: its in-menu focus does as a menu opens, and the views stop then.)
         if (!second_view_taken(s.base, s.second_transform.data())) (void)second_view(s.base, nullptr);
@@ -259,12 +286,13 @@ void tend(State& s, std::uintptr_t partition) {
         s.second_of = -1;
     }
     // Fewer than spare_agents of the game's places free (more players came, or the game made places of its own): ours let
-    // go, until there are or none of ours is left.
+    // go, the kept places first, until there are or none of ours is left.
     std::uint64_t taken{};
     if (!memory::peek(partition + build::partition_agents_in_use_offset, taken)) return;
     int free_now = static_cast<int>(build::most_agents) - std::popcount(taken & ((1ull << build::most_agents) - 1));
-    std::array<Place*, world_views::most * roles> order{};
+    std::array<Place*, most_kept + world_views::most * roles> order{};
     std::size_t at = 0;
+    for (auto& place : s.kept_places) order[at++] = &place;
     for (auto it = s.places.rbegin(); it != s.places.rend(); ++it) order[at++] = &*it;
     for (Place* place : order) {
         if (free_now >= spare_agents) break;
@@ -324,5 +352,46 @@ void start(std::uintptr_t base) noexcept {
         return;
     }
     logging::write(logging::Level::info, logging::Channel::graphics, "World views: the game's detailed world is hooked for this session.");
+}
+bool keep(std::string_view owner, std::size_t index, std::optional<std::array<float, 3>> place) noexcept {
+    try {
+        if (owner.empty()) return false;
+        auto& s = state();
+        const auto now = GetTickCount64();
+        std::lock_guard lock(s.kept_mutex);
+        // Its own place (index) among the owner's: the one it had, else a free one (or one whose lease ran out).
+        const std::string key = std::string(owner) + '#' + std::to_string(index);
+        State::Kept* mine = nullptr;
+        for (auto& k : s.kept)
+            if (k.owner == key) mine = &k;
+        if (!place) {
+            if (mine) mine->until = 0, mine->owner.clear();
+            return true;
+        }
+        if (!std::isfinite((*place)[0]) || !std::isfinite((*place)[1]) || !std::isfinite((*place)[2])) return false;
+        if (!mine)
+            for (auto& k : s.kept)
+                if (k.owner.empty() || now >= k.until) {
+                    mine = &k;
+                    break;
+                }
+        if (!mine) return false;
+        mine->owner = key;
+        mine->place = *place;
+        mine->until = now + 300;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void release(std::string_view owner) noexcept {
+    try {
+        auto& s = state();
+        const std::string prefix = std::string(owner) + '#';
+        std::lock_guard lock(s.kept_mutex);
+        for (auto& k : s.kept)
+            if (k.owner.starts_with(prefix)) k.until = 0, k.owner.clear();
+    } catch (...) {}
 }
 }

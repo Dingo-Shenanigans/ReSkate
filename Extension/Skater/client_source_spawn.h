@@ -24,8 +24,9 @@ struct JumpScaleResult {
     float up_speed{}; // before scaling
 };
 JumpScaleResult take_jump_scale_result() noexcept;
-// Trainer: a function to run on the physics thread after each of the skater's physics updates (nullptr: none).
-void set_physics_step_callback(void (*callback)() noexcept) noexcept;
+// Trainer: a function to run on the physics thread after each skater's physics update, given that skater's core
+// (nullptr: none).
+void set_physics_step_callback(void (*callback)(std::uintptr_t core) noexcept) noexcept;
 // Trainer: the local skater's push speed as a multiple of the game's own (1 leaves the skater
 // alone); `stock` is the game's top pushing speed in m/s. `cruise` above 0 is auto push: a
 // rolling skater that is not braking gains speed up to it (m/s). Publish every client tick: it
@@ -37,8 +38,54 @@ void set_push_speed(std::uintptr_t client, std::uintptr_t entity, float factor, 
 void set_plugin_cruise(float speed, bool may_slow) noexcept;
 // A plugin's velocity (reskate.skater.set_velocity): the board's bodies set to `velocity` (or it added
 // to theirs) by the next physics step with the local skater on its board, on the ground or in the air,
-// within 500 ms; dropped after. A new one replaces one still waiting.
-void set_plugin_velocity(const std::array<float, 3>& velocity, bool add) noexcept;
+// within 500 ms; dropped after. A new one replaces one still waiting (two added, `add`, add up). With `hold_off_board` (a set one, not
+// added): off the board it is set again for that many physics steps after the first, gravity taken off it
+// each step, so the game's own on-foot and ragdoll states, which work their velocity out from how far the
+// skater moved, take it up rather than what a warp's jump made of it. With `spin` (world axis times rad/s), the first
+// step turns the skater as one piece about its middle at that rate as well. One asked while a warp waits, or still
+// waiting when one is asked, is that warp's: given after it, and dropped if the warp is refused.
+// Returns the velocity's number (for cancel_plugin_velocity), 0 when it is not one.
+std::uint64_t set_plugin_velocity(const std::array<float, 3>& velocity, bool add, std::uint32_t hold_off_board = 0,
+                                  const std::array<float, 3>* spin = nullptr) noexcept;
+// A plugin's warp (reskate.skater.warp): the local skater and its board moved as one rigid
+// piece by the next physics step, within 250 ms: a point p of them goes to turn * (p - from) + to, and
+// their velocities and spins are turned with them. turn is a proper rotation, row-major. Empty when it
+// waits for that step; else why not (one is still waiting, or turn, from or to is not as said). The skater's state, speed
+// and trick are kept. On its board in Known Air (201) the skater is handed to the physics air state (200) at the warp
+// (no_bail_warp_air): Known Air goes on to the landing it worked out before.
+// grace_ms: after the warp, what the move makes of the skater's contacts and pose is not a bail this long (no_bail_warp_grace;
+// none where the session's host has No Bail off).
+// level_half_life (seconds, 0 to 1; 0 none): on its board, a skater the turn leaves leaning more than 10 degrees is brought
+// upright, its up brought back to the world's: every physics step by what is left of the lean
+// times (1 - 2^(-dt / half life)), at least 10 degrees a second, as a spin added to every body's own; until upright, landed
+// or bailed, or 1.5 s on, when the spin added is taken off again.
+// airborne: the warp leaves the skater in the air (out of a floor or a ceiling, or a wall's above the ground): on its
+// board in the game's ground state (100), it is handed to the physics air state at the next pick too, as the game hands a
+// skater that leaves the ground; the ground state holds the board to the ground it was on.
+const char* set_plugin_warp(const std::array<float, 9>& turn, const std::array<float, 3>& from, const std::array<float, 3>& to,
+                            std::uint32_t grace_ms = 0, float level_half_life = 0.0f, bool airborne = false,
+                            std::uint64_t* sequence = nullptr) noexcept;
+// The warp numbered `sequence` (set_plugin_warp's), or the velocity (and its hold), let go of if it is still the one
+// waiting: for a plugin unloaded meanwhile; another asked since is left. A warp let go of counts as refused, reason
+// warp_cancelled (and its velocity is not given).
+inline constexpr std::uint32_t warp_cancelled = 5;
+// The other reasons (PluginWarpReport): refused when no physics step took it in time, a body was not as expected, or a
+// read failed; done, but a write failed part of the way.
+inline constexpr std::uint32_t warp_late = 1, warp_body_unlike = 2, warp_read_failed = 3, warp_in_part = 4;
+void cancel_plugin_warp(std::uint64_t sequence) noexcept;
+void cancel_plugin_velocity(std::uint64_t sequence) noexcept;
+// What the warps did, for the client thread to say: counts for the process, and the last one's facts.
+// reason (the last warp's, done or refused): 0 none, 1 no physics step took it in time, 2 a body was not as expected, 3 a
+// read failed, 5 let go of (warp_cancelled; refused); 4 a write failed part of the way (done: the skater was moved, in
+// part). refusal: the last refused one's reason alone, kept when a warp is done after it.
+struct PluginWarpReport {
+    std::uint32_t done{}, refused{}, reason{}, refusal{};
+    // The last refusal for a body (reason 2): its index among the skater's bodies, and the check it failed (1 its
+    // rotation, 2 its place or velocity not finite or past belief, 3 too far from the skater).
+    std::uint32_t refused_body{}, refused_check{};
+    bool pending{};
+};
+PluginWarpReport plugin_warp_report() noexcept;
 // A plugin flying the skater it holds (reskate.skater.fly): while noclip is on, each physics step gives
 // the skater this velocity (m/s, in the world) in place of the flight keys', for the next 300 ms, so
 // it is set every tick. `on` false lets go of it at once (the skater hovers, as held).

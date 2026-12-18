@@ -210,6 +210,28 @@ bool add_no_bail_step_listener(NoBailStepObserver listener) noexcept;
 // theirs, so the game makes the wipeout itself; while No Bail protects the skater it is dropped like
 // any other. Expires unused after a quarter of a second.
 void no_bail_request_wipeout(float magnitude) noexcept;
+// A warp of the local skater (its physics core): for `ms` after it, what the move itself makes of the skater's contacts
+// and pose is not a bail. The causes the game records, its bail requests and a Wipeout picked are let go of as No Bail
+// does (as if nothing were solid while the skater is moved through). Physics
+// thread; the skater must be the one No Bail follows (update_no_bail).
+struct NoBailGrace {
+    // The flight after the warp (no_bail_warp_air): 0 not asked; 1 left for the physics air state (200) at the next pick;
+    // 2 the game picked another state itself by then; 3 no pick seen yet.
+    std::uint32_t air{};
+};
+// False when a grace was asked for but cannot apply: No Bail does not follow this skater (not ready, or another one).
+// None is given (and none is asked) where the session's host has No Bail off.
+bool no_bail_warp_grace(std::uintptr_t core, std::uint32_t ms) noexcept;
+NoBailGrace no_bail_grace_report() noexcept;
+// A warp that leaves the local skater in the air on its board: at the next pick of the physics state, Known Air (201: the
+// flight the game flies along the path it worked out to its landing, a landing the warp left behind) is left for the
+// physics air state (200), whose flight goes on from the bodies' own speeds, as the game's own timed-out landings do; with
+// `ground`, so is the ground state (100), which holds the board to the ground it was on (a board warped from a floor's
+// opening out of a wall's ran at 58 to 212 m/s in the steps after, 2026-12-15). Entered from 201, or from the ground's
+// kind of state (the context's +0x141c, 100), 200 makes no scripted launch of its own (0x482bf95); the game finds its
+// landing again from where the skater now is. Only a pick that would have stayed is changed. For a quarter of a second;
+// physics thread. False when the state chooser is not hooked (no_bail_available); 0 drops what was asked.
+bool no_bail_warp_air(std::uintptr_t core, bool ground = false) noexcept;
 // Asks for the game's skydive: the local skater, falling on foot, is put into the dive the player's
 // own bail begins there. It stands for a quarter of a second from each ask, so it is asked every
 // tick for as long as it is wanted; on its feet, on the board, once the dive has begun or with no

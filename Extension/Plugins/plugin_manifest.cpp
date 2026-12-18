@@ -48,7 +48,11 @@ namespace {
 // level running or a level loading, a multiplayer session or lobby, a throwdown, competition stock
 // physics, another writer of the skater's motion and a menu state not yet known. The skater must be on
 // foot and not ragdolled: on the board or in a bail the answer is not_on_foot. It never parks or
-// releases a body. A manifest's "resident" list and "variants" are the merge's
+// releases a body. "world.physics.copy" needs "world.physics" and "world.raycast" and lets copy_collision copy
+// the world's own shapes its rays hit onto a body of ReSkate's, placed anywhere and moved (move_copy), at most eight
+// copies, never freed (a released copy's body is reused): solid to what the copied shapes were solid to, or, guarded,
+// met by no ray and solid (to the local skater's bodies too) only where a doorway (reskate.world.doorways) keeps them, to
+// moving bodies near the skater. A manifest's "resident" list and "variants" are the merge's
 // (Engine/Vfs/mod_list.h ResidentAssets, Variants), not the plugin host's.
 // "input.lease" reserves one observed XInput source for bounded passive reads
 // and renewal. It neither captures/changes reports nor controls a native actor.
@@ -81,10 +85,10 @@ namespace {
 // Extension/Multiplayer/Session/skater_copy.h): this game's alone, never in a session, nothing sent.
 // "replay" grants nothing yet: no API checks it. It stays known so a manifest that lists it still
 // loads (an unknown permission refuses the whole manifest).
-constexpr std::array<std::string_view, 77> permissions{
+constexpr std::array<std::string_view, 78> permissions{
     "console", "storage", "overlay", "menu", "ui.screen", "input", "input.lease", "input.capture", "input.write", "hud", "events.tricks", "events.skater",
     "skater.read", "skater.teleport", "skater.control", "skater.animation", "trainer", "camera",
-    "world.raycast", "world.vehicles", "world.physics", "world.physics.observe", "world.physics.collide", "world.physics.reuse", "world.physics.follow", "world.objects", "world.entities", "world.environment", "world.ai", "travel", "session.read",
+    "world.raycast", "world.vehicles", "world.physics", "world.physics.observe", "world.physics.collide", "world.physics.reuse", "world.physics.follow", "world.physics.copy", "world.objects", "world.entities", "world.environment", "world.ai", "travel", "session.read",
     "session.skaters", "session.nametags", "net.session", "net.http", "voice.control", "chat.read",
     "chat.send", "chat.local", "chat.commands", "server", "server.parks", "throwdowns", "replay", "music", "progression.read", "settings.read", "audio.ui", "audio", "outfit", "board", "mods.read",
     "events.physics", "game.speed", "files", "variants", "settings.write", "room", "capture", "effects", "events.physics.geometry", "viewmodel", "strings", "outfit.stand_ins",
@@ -221,6 +225,8 @@ Manifest parse_manifest(std::string_view text) {
         throw std::runtime_error("effects.game also needs the effects permission");
     if (result.permissions.contains("world.physics.collide") && !result.permissions.contains("world.physics"))
         throw std::runtime_error("world.physics.collide also needs the world.physics permission");
+    if (result.permissions.contains("world.physics.copy") && (!result.permissions.contains("world.physics") || !result.permissions.contains("world.raycast")))
+        throw std::runtime_error("world.physics.copy also needs the world.physics and world.raycast permissions");
     if (json.contains("effects")) {
         const auto& list = json.at("effects");
         if (!result.permissions.contains("effects") || !list.is_array() || list.size() > 128)

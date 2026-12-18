@@ -51,6 +51,8 @@ struct Limits {
     int raycasts_per_tick = 64;
     float raycast_metres = 1000;        // the longest ray
     int teleports_per_second = 2;
+    int warps_per_second = 10;          // skater.warp (it keeps the skater as it is; a teleport makes it anew)
+    int doorway_calls_per_tick = 4;     // world.doorways
     int view_calls_per_tick = 8;        // world.view, both places together
     int parameter_sets_per_tick = 64;   // entities.set_parameter (a blueprint's object is made again for new values)
     int file_calls_per_second = 2000;   // reskate.files and the calls that write files (64 until 2.1.5: a plugin that
@@ -451,11 +453,15 @@ private:
     unsigned input_lease_requests_{}, input_lease_calls_{};
     bool input_lease_used_{}; // release a touched passive source before other VM cleanup
     unsigned body_reuses_{};            // creates that asked to reuse a parked native body since the last tick
-    int view_calls_{}, parameter_sets_{}; // since the last tick (limits_)
+    unsigned body_copies_{};            // collision copies asked for since the last tick
+    unsigned copy_moves_{};             // collision copy moves since the last tick (at most as many as there are copies, of any of them)
+    int doorway_calls_{}, view_calls_{}, parameter_sets_{}; // since the last tick (limits_)
     std::optional<float> touch_reach_;
     std::map<std::uint64_t, Contact> contacts_;
     double teleport_second_{};
     int teleports_{};
+    double warp_second_{};
+    int warps_{};
     std::vector<plugin_ui::Shape> shapes_;
     std::size_t shape_text_{};
     std::uint32_t marks_{}; // d:mark's numbers this frame, from 1

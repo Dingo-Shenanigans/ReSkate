@@ -10,6 +10,8 @@ inline constexpr std::array<unsigned char, 24> camera_callback_prefix{
     0x41,0x20,0xc5,0xfa,0x10,0x02,0x48,0x89,0x53,0x60,0x48,0x8d};
 // Return address of the verified native caller of the camera callback.
 inline constexpr std::uintptr_t native_caller_return = 0x1728bd5;
+// The camera callback's time input: the evaluator updating it, at +8.
+inline constexpr std::uintptr_t time_input_evaluator_offset = 8;
 // Camera callback object.
 inline constexpr std::uintptr_t callback_vtable = 0x625b768;
 // The two native camera entry variants. 14178fb00 and 14178fba0 create them

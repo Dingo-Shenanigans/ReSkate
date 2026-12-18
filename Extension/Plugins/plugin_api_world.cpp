@@ -345,6 +345,32 @@ struct WorldApi {
         lua_setfield(L, -2, "free");
         return 1;
     }
+    // camera.cut(): the game's own camera is where it means to be at its next update, with none of its easing: for
+    // a plugin that has just moved the skater. True, or false and why.
+    static int camera_cut(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "camera", "reskate.camera.cut");
+        if (!within(plugin.services_.now_ms(), plugin.control_second_, plugin.controls_, Plugin::control_budget)) return result(L, "asked more than 20 times in a second");
+        return result(L, game_of(plugin).camera_cut(plugin.id()));
+    }
+    // camera.carry(rotation, options): the game's own camera turned by `rotation` ({x, y, z, w}; none: no turn) in one
+    // update, as the skater it follows was just moved and turned by it, and following on from there: its yaw is turned by
+    // as much as `rotation` turns the way it looks, and its place is worked out again about the moved skater (a cut). For a
+    // plugin that moves the skater in the same tick (called after skater.warp: then at the first update after the warp's
+    // physics step; none when the warp is refused). options: hold_ms (0 to 5000, 0 default: at most that long, until the game's own follow has caught up with the turn, the camera keeps the turn
+    // whole instead of swinging back to the heading it had and easing round again). True, or false and why.
+    static int camera_carry(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "camera", "reskate.camera.carry");
+        const auto rotation = lua_isnoneornil(L, 1) ? std::array<float, 4>{0, 0, 0, 1} : quaternion_at(L, 1);
+        std::uint32_t hold_ms = 0;
+        if (!lua_isnoneornil(L, 2)) {
+            luaL_checktype(L, 2, LUA_TTABLE);
+            hold_ms = static_cast<std::uint32_t>(number_option(L, 2, "hold_ms", 0, 0, 5000, "hold_ms is 0 to 5000"));
+        }
+        if (!within(plugin.services_.now_ms(), plugin.control_second_, plugin.controls_, Plugin::control_budget)) return result(L, "asked more than 20 times in a second");
+        return result(L, game_of(plugin).camera_carry(plugin.id(), rotation, hold_ms));
+    }
     // ---- trainer: one save point of the plugin's own -------------------------------------------
     static int set_point(lua_State* L) {
         auto& plugin = plugin_of(L);
@@ -905,7 +931,9 @@ struct WorldApi {
     // fraction. A clear result qualifies this ray, not streaming for a region. No native identity,
     // surface normal or velocity is supplied. Each call is one of the tick's raycasts, like
     // world.raycast and world.pick, and its native casts also count against the VM's native cast
-    // budget, which only world.probe and world.physics.probe_batch spend.
+    // budget, which only world.probe and world.physics.probe_batch spend. world.trace(from, to): the same, and a hit has
+    // normal_available (and normal, a unit vector, when true), and moving when it could be read: true on something that
+    // moves (a dynamic or keyframed physics body: a car, a prop), false on the still level.
     static int world_query(lua_State* L, bool contact) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "world.raycast", contact ? "reskate.world.trace" : "reskate.world.probe");
@@ -947,6 +975,11 @@ struct WorldApi {
                 if (normal) {
                     push_position(L, n);
                     lua_setfield(L, -2, "normal");
+                }
+                // (Only when it could be read of the hit: a dynamic or keyframed body, or the still level.)
+                if (probe.moving_known) {
+                    lua_pushboolean(L, probe.moving);
+                    lua_setfield(L, -2, "moving");
                 }
             }
         }
@@ -4574,6 +4607,134 @@ struct WorldApi {
         if (++plugin.view_calls_ > plugin.limits_.view_calls_per_tick) return result(L, std::format("asked more than {} times in one tick", plugin.limits_.view_calls_per_tick));
         return result(L, game_of(plugin).world_view(plugin.id(), slot, std::move(view)));
     }
+    // doorways({a, b}, options) or doorways(nil): two doorways linked to each other, for 300 ms a call (so every tick):
+    // the skater going into one comes out of the other as it was, its speed and its facing turned as the doorways turn,
+    // the camera with it; ReSkate tells the crossing itself in each physics step (Extension/World/doorways.h): the
+    // skater's centre passing an end's surface inside its rectangle, whatever way the end faces. Each end: {point (its
+    // middle, on the surface), normal (out of the surface), right (along it; the end's up is normal x right, and right
+    // on one end is carried to left on the other), half_width and half_height (0.2 to 5 m, its rectangle along right and
+    // up), least_out (m/s along its normal, 0 to 40: what comes out of it is at least this fast that way; 0 default,
+    // none), most_out (m/s, 0 to 60: else at most this fast; 0 default, no limit)}. The two are at least 0.5 m apart.
+    // options (each, unless given, as in brackets below: holes, room_check and carry on, the numbers as given, every
+    // other off): holes (true: the level's collision opened in the
+    // openings near the skater, so it reaches the surface), floor_fall (false: true, the ground under a skater on foot
+    // is open in the openings too, so it falls into a floor's as anything else does; else the game stands it on the
+    // floor across the opening), floor_angle (30: within this many degrees, 0 to 60, of facing up an end is a floor's),
+    // reenter_ms (150, 0 to 5000: an end is not gone into again this soon after something came out of it), exit_solid_ms
+    // (600, 0 to 5000: put out in front of the way out, not exact, its surface is solid this long, so nothing is pulled
+    // back into it), room_check
+    // (true: an end whose way out has no room for the skater stays solid), rolling_turn (false: true, a skater on its
+    // board going straight into a wall's end and out of a floor's or a slope's goes up along its deck, as off a vert
+    // ramp, its head back, not kept upright; levelled out it faces the way it went in), level_out (0: a half-life in
+    // seconds, 0 to 1; a skater on its board come out leaning is brought upright, every physics step by what is left of
+    // the lean times 1 - 2^(-dt / level_out), at least 10 degrees a second; 0.125 is quick), exact (false: true, the skater comes out exactly
+    // where going through carries it, the level opened at the way out before it gets there, and on its board every
+    // body's velocity its own, turned; false, put out in front of the way out), camera_hold_ms (0, 0 to 5000: as
+    // camera.carry's hold_ms), bail_grace_ms (0, 0 to 1000: after a crossing, what the move itself makes of the skater's
+    // contacts and pose is not a bail this long, as if nothing were solid while it is moved through), loop_gain (1, 0.9 to 1.1: the fall in the part of the step after the crossing, taken out before the speed
+    // is turned, is given back times this; over 1 a fall between two floors' doorways loses a little speed every pass;
+    // 1.008 keeps a fall's loop from running away), exit_centring (0, 0 to 40 m/s: coming out faster than this along the way out's normal,
+    // or out of a slope's at any speed, the skater is moved toward the middle of the way out until every body of it is
+    // exit_margin inside its rectangle, so a skater flung out clears its edges; 0, never), exit_margin (0.1, 0 to 1
+    // m), unstick (false: true, a body that would come out inside what is beside the way out moves the skater away from
+    // it along the surface first, its centre kept in front, before it is pushed out along the normal), keep_floor (false:
+    // true, the ground behind a wall's doorway below its opening stays solid, so wheels rolling into a doorway at the
+    // ground keep their support until the skater goes through; not for an end with a `behind`), keep_loaded (false: true, the game loads the world round
+    // each end as round a player, collision and all, as its own teleport loads where it is going first: a far end is
+    // there to come out into; two places of the game's sixteen), carry (true: false, a crossing is told by doorway_state
+    // but the skater is not moved, turned or carried with the camera, for the plugin to move it its own way; the openings
+    // stay open as ever, so it goes into the surface first). The skater's centre is its pelvis and its speed its
+    // bodies' own. Refused in a session whose host turned teleporting or boosts off (as skater.set_velocity is), in a
+    // competition, and while a throwdown runs. An end may also have `behind`: a guarded collision copy of this plugin's
+    // (world.physics.copy_collision), what is beyond the other end put behind this one, solid while the skater goes
+    // into this end. At most four calls a tick (nil, letting the pair go, always). True, or false and why.
+    static int world_doorways(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "skater.teleport", "reskate.world.doorways");
+        need(L, plugin, "skater.control", "reskate.world.doorways");
+        Game::DoorwayOptions options;
+        if (lua_isnoneornil(L, 1)) return result(L, game_of(plugin).doorways(plugin.id(), std::nullopt, options));
+        luaL_checktype(L, 1, LUA_TTABLE);
+        std::array<Game::Doorway, 2> pair{};
+        for (int i = 0; i < 2; ++i) {
+            lua_rawgeti(L, 1, i + 1);
+            if (!lua_istable(L, -1)) luaL_error(L, "doorways are two tables, {point, normal, right, half_width, half_height}");
+            const int end = lua_gettop(L);
+            auto& d = pair[static_cast<std::size_t>(i)];
+            d.point = vector_field(L, end, "point", "a doorway's point");
+            d.normal = direction_field(L, end, "normal", "a doorway's normal");
+            d.right = direction_field(L, end, "right", "a doorway's right");
+            for (const char* size : {"half_width", "half_height"}) {
+                lua_getfield(L, end, size);
+                if (!lua_isnumber(L, -1)) luaL_error(L, "a doorway's %s is a number (m)", size);
+                lua_pop(L, 1);
+            }
+            d.half_width = static_cast<float>(number_option(L, end, "half_width", 0, 0.2, 5, "a doorway's half_width is 0.2 to 5 m"));
+            d.half_height = static_cast<float>(number_option(L, end, "half_height", 0, 0.2, 5, "a doorway's half_height is 0.2 to 5 m"));
+            d.least_out = static_cast<float>(number_option(L, end, "least_out", 0, 0, 40, "a doorway's least_out is 0 to 40 m/s"));
+            d.most_out = static_cast<float>(number_option(L, end, "most_out", 0, 0, 60, "a doorway's most_out is 0 to 60 m/s"));
+            // behind: a guarded collision copy of this plugin's (world.physics.copy_collision), what is beyond the other end
+            // put behind this one: solid while the skater goes into this end, inside it, as what it is going into.
+            lua_getfield(L, end, "behind");
+            if (!lua_isnil(L, -1)) {
+                const auto* value = static_cast<const collision_copy::CopyValue*>(luaL_checkudata(L, lua_gettop(L), collision_copy::type));
+                if (value->owner != plugin.instance()) luaL_error(L, "a doorway's behind is a collision copy of this plugin");
+                d.behind_owner = value->owner;
+                d.behind = value->handle;
+            }
+            lua_pop(L, 2);
+        }
+        if (!lua_isnoneornil(L, 2)) {
+            luaL_checktype(L, 2, LUA_TTABLE);
+            const auto flag = [&](const char* name, bool& value) {
+                lua_getfield(L, 2, name);
+                if (!lua_isnil(L, -1)) value = lua_toboolean(L, -1) != 0;
+                lua_pop(L, 1);
+            };
+            flag("holes", options.holes);
+            flag("floor_fall", options.floor_fall);
+            flag("room_check", options.room_check);
+            flag("rolling_turn", options.rolling_turn);
+            flag("exact", options.exact);
+            options.floor_angle = static_cast<float>(number_option(L, 2, "floor_angle", 30, 0, 60, "floor_angle is 0 to 60 degrees"));
+            options.reenter_ms = static_cast<std::uint32_t>(number_option(L, 2, "reenter_ms", 150, 0, 5000, "reenter_ms is 0 to 5000"));
+            options.exit_solid_ms = static_cast<std::uint32_t>(number_option(L, 2, "exit_solid_ms", 600, 0, 5000, "exit_solid_ms is 0 to 5000"));
+            options.camera_hold_ms = static_cast<std::uint32_t>(number_option(L, 2, "camera_hold_ms", 0, 0, 5000, "camera_hold_ms is 0 to 5000"));
+            options.level_out = static_cast<float>(number_option(L, 2, "level_out", 0, 0, 1, "level_out is 0 to 1 second"));
+            options.bail_grace_ms = static_cast<std::uint32_t>(number_option(L, 2, "bail_grace_ms", 0, 0, 1000, "bail_grace_ms is 0 to 1000"));
+            options.loop_gain = static_cast<float>(number_option(L, 2, "loop_gain", 1, 0.9, 1.1, "loop_gain is 0.9 to 1.1"));
+            options.exit_centring = static_cast<float>(number_option(L, 2, "exit_centring", 0, 0, 40, "exit_centring is 0 to 40 m/s"));
+            options.exit_margin = static_cast<float>(number_option(L, 2, "exit_margin", 0.1, 0, 1, "exit_margin is 0 to 1 m"));
+            flag("unstick", options.unstick);
+            flag("keep_floor", options.keep_floor);
+            flag("keep_loaded", options.keep_loaded);
+            flag("carry", options.carry);
+        }
+        if (++plugin.doorway_calls_ > plugin.limits_.doorway_calls_per_tick) return result(L, std::format("asked more than {} times in one tick", plugin.limits_.doorway_calls_per_tick));
+        return result(L, game_of(plugin).doorways(plugin.id(), pair, options));
+    }
+    // doorway_state(): {held, holes (the level opened near the skater now), crossings (since ReSkate started), last_from
+    // (1 or 2: the end the last crossing went into), last_ago_ms, why (the last crossing not made, or the opening): those
+    // four only to the plugin holding the pair, carry (the held pair's carry option; true when none is held)}.
+    static int world_doorway_state(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "skater.teleport", "reskate.world.doorway_state");
+        const auto s = game_of(plugin).doorway_state(plugin.id());
+        lua_createtable(L, 0, 7);
+        lua_pushboolean(L, s.held);
+        lua_setfield(L, -2, "held");
+        lua_pushboolean(L, s.carry);
+        lua_setfield(L, -2, "carry");
+        lua_pushboolean(L, s.holes);
+        lua_setfield(L, -2, "holes");
+        field_number(L, "crossings", s.crossings);
+        if (s.last_from) {
+            field_number(L, "last_from", s.last_from);
+            field_number(L, "last_ago_ms", s.last_ago_ms);
+        }
+        if (!s.why.empty()) field_text(L, "why", s.why);
+        return 1;
+    }
     // world.view_state(slot): {state = "off" | "waiting" (asked for, no picture yet) | "drawn" | "refused", why (when
     // refused, or what a waiting view waits for), width, height (its picture's, once known), age_ms (how old its newest picture is, once there is one),
     // fitted (drawn of its opening alone now, not whole)}.
@@ -4779,7 +4940,8 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
     add_functions(L, "board", {{"motion", board_motion}, {"bones", board_bones}, {"set", board_set}, {"mount", board_mount}, {"hide", board_hide}, {"clear", board_clear}, {"scale", board_scale},
                                {"park", board_park}, {"fit", board_fit}, {"toss", board_toss}, {"parameters", board_parameters},
                                {"set_parameter", board_set_parameter}, {"clear_parameter", board_clear_parameter}, {"parameter_scopes", board_parameter_scopes}});
-    add_functions(L, "camera", {{"look", camera_look}, {"set", camera_set}, {"follow", camera_follow}, {"release", camera_release}, {"held", camera_held}, {"get", camera_get}, {"cycle", camera_cycle}});
+    add_functions(L, "camera", {{"look", camera_look}, {"set", camera_set}, {"follow", camera_follow}, {"release", camera_release}, {"held", camera_held}, {"get", camera_get}, {"cycle", camera_cycle},
+                                {"cut", camera_cut}, {"carry", camera_carry}});
     add_functions(L, "trainer", {{"set_point", set_point}, {"back", back}, {"hold_preset", hold_preset}});
     add_functions(L, "hud", {{"hide", hide_hud}, {"corner", hud_corner}, {"score_line", score_line}});
     add_functions(L, "time", {{"slow", slow}, {"speed", speed}});
@@ -4792,7 +4954,8 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
     add_functions(L, "world", {{"set_time", set_time}, {"time", time_now}, {"set_control", set_control}, {"set_park", set_park}, {"controls", controls},
                                {"controls_text", controls_text}, {"set_atmosphere", set_atmosphere}, {"pick", world_pick}, {"probe", world_probe}, {"trace", world_trace}, {"map", world_map},
                                {"shader", world_shader_set}, {"shaders", world_shaders}, {"shader_data", world_shader_data}, {"shader_anchor", world_shader_anchor},
-                               {"shader_cost", world_shader_cost}, {"shader_clock", world_shader_clock}, {"view", world_view}, {"view_state", world_view_state}});
+                               {"shader_cost", world_shader_cost}, {"shader_clock", world_shader_clock}, {"view", world_view}, {"view_state", world_view_state},
+                               {"doorways", world_doorways}, {"doorway_state", world_doorway_state}});
     add_functions(L, "travel", {{"locations", locations}, {"levels", levels}, {"go", go}, {"load", load}});
     add_functions(L, "ai", {{"spawn", ai_spawn}, {"clear", ai_clear}, {"count", ai_count}});
     add_functions(L, "session", {{"skaters", skaters}, {"tag", tag}, {"nametags", nametags}, {"joint", session_joint}, {"touch", session_touch},
