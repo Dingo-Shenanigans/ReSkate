@@ -47,10 +47,11 @@ std::array<std::uintptr_t, 2> blueprint_meshes(std::uintptr_t blueprint) noexcep
     return {asset, asset ? get<std::uintptr_t>(asset + e::mesh_asset_loaded_offset) : 0};
 }
 // The entity's mesh component. Not inside the entity (seen in game, 2026-12-17: none in a prop's first 16 KB; its
-// components are kept elsewhere): looked for in the entity and in what it points to, two pointers down, a kilobyte
-// or two each. One is the object's when it is made from the blueprint's mesh, or when its owner pointer (+0x18, the
-// one its render entity's place is read through) leads back into the entity; with neither, the only one found.
-// `seen`: what was found, for the log.
+// components are kept elsewhere): looked for in the entity (its first 16 KB, the pointers in its first 1 KB followed) and
+// in what it points to, two pointers down (2 KB, then half a kilobyte each). One is the object's when its owner pointer
+// (+0x18, the one its render entity's place is read through) leads back into the entity; else when it is the only one
+// made from the blueprint's mesh (every object of that blueprint draws it: two of them are not told apart); else when it
+// is the only one found at all. `seen`: what was found, for the log.
 std::uintptr_t find_component(std::uintptr_t base, std::uintptr_t entity, std::uintptr_t blueprint, std::string& seen) {
     const auto meshes = blueprint_meshes(blueprint);
     const auto heap = [&](std::uintptr_t v) { return v > 0x10000 && v < 0x7ff000000000 && (v & 7) == 0 && (v < base || v >= base + supported_build::game_image_size); };
@@ -58,8 +59,9 @@ std::uintptr_t find_component(std::uintptr_t base, std::uintptr_t entity, std::u
     std::vector<Node> queue{{entity, 0}};
     std::set<std::uintptr_t> looked{entity}, found;
     std::vector<std::uintptr_t> words;
-    std::uintptr_t mine{}, only{};
-    // (At most 768 places looked in: those queued once that many are are not, the ones queued before them still are.)
+    std::uintptr_t owned{}, meshed{}, only{};
+    std::size_t meshed_count{};
+    // (At most 768 places looked in: those queued once that many are not, the ones queued before them still are.)
     for (std::size_t next = 0; next < queue.size(); ++next) {
         const auto [node, depth] = queue[next];
         const std::size_t count = depth == 0 ? 0x800 : depth == 1 ? 0x100 : 0x40;
@@ -79,7 +81,8 @@ std::uintptr_t find_component(std::uintptr_t base, std::uintptr_t entity, std::u
                 if (seen.size() < 600)
                     seen += std::format("{:#x} (depth {}, +{:#x}: mesh {:#x}, owner {:#x}{}); ", at, depth, at - node, mesh, owner,
                                         by_mesh ? ", the blueprint's mesh" : by_owner ? ", the entity's" : "");
-                if ((by_mesh || by_owner) && !mine) mine = at;
+                if (by_owner && !owned) owned = at;
+                if (by_mesh && !meshed_count++) meshed = at;
                 only = at;
                 continue;
             }
@@ -87,7 +90,8 @@ std::uintptr_t find_component(std::uintptr_t base, std::uintptr_t entity, std::u
         }
     }
     if (seen.size() < 600) seen += std::format("the blueprint's mesh {:#x} / {:#x}; {} places looked in", meshes[0], meshes[1], looked.size());
-    if (mine) return mine;
+    if (owned) return owned;
+    if (meshed_count == 1) return meshed;
     return found.size() == 1 ? only : 0;
 }
 // What vtables of the game's are in the entity's first 4 KB, for the log when no mesh is found.
@@ -135,7 +139,7 @@ std::uintptr_t build(std::uintptr_t base, const std::uint64_t* keys, const float
              reinterpret_cast<std::uintptr_t>(space.data.data() + space.data.size()), p::arena_grow};
     std::uintptr_t out[4]{};
     // Its key table is hashed by a mask of its size: a power of two, room for the most keys at half full.
-    reinterpret_cast<Begin>(base + p::block_begin)(out, &arena, 32);
+    reinterpret_cast<Begin>(base + p::block_begin)(out, &arena, static_cast<std::uint32_t>(2 * most));
     for (std::uint32_t i = 0; i < count; ++i) {
         auto* a = reinterpret_cast<Arena*>(out[0]);
         // (A value is 16 bytes, 16-aligned, to the game's insert.)
@@ -180,7 +184,7 @@ int write_guarded(std::uintptr_t base, std::uintptr_t service, const std::uint64
         const auto vtable = *reinterpret_cast<const std::uintptr_t*>(service);
         const auto lookup = *reinterpret_cast<const Lookup*>(vtable + p::service_state_slot);
         const auto target = lookup(service, static_cast<std::uint32_t>(state[0]));
-        if (!target) return 0;
+        if (!target) return 2;
         reinterpret_cast<Write>(base + p::state_write)(target, block);
         return 1;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -236,13 +240,6 @@ Result apply(std::uintptr_t base, std::uintptr_t entity, std::uintptr_t blueprin
         }
         const auto service = get<std::uintptr_t>(base + p::param_service);
         if (!service || get<std::uintptr_t>(service) < base || get<std::uintptr_t>(service) >= base + supported_build::game_image_size) return Result::waiting;
-        if (wanted.empty() && !held.attached) {
-            // (Nothing to look for: the search, given values again, starts anew.)
-            held.applied.clear();
-            held.first = 0;
-            held.told = false;
-            return Result::done;
-        }
         // The keys are fixed once attached: other keys, a new object.
         if (held.attached) {
             bool same_keys = wanted.size() == held.applied.size();
@@ -263,6 +260,12 @@ Result apply(std::uintptr_t base, std::uintptr_t entity, std::uintptr_t blueprin
                 held.model = true;
                 if (!holds(base, held)) held.component = 0; // (its render entity not made yet)
             } else if (!holds(base, held)) {
+                // (A few searches a tick, each up to 768 places read: many objects given values at once are looked for
+                // over a few ticks, not in one.)
+                static std::uint64_t search_tick{};
+                static unsigned searches{};
+                if (now != search_tick) search_tick = now, searches = 0;
+                if (++searches > 4) return Result::waiting;
                 held.model = false;
                 held.component = find_component(base, entity, blueprint, seen);
                 if (held.component)
@@ -307,7 +310,9 @@ Result apply(std::uintptr_t base, std::uintptr_t entity, std::uintptr_t blueprin
             result = write_guarded(base, service, held.state.data(), keys.data(), raw, count);
         }
         if (result == 1) { held.applied = wanted; return Result::done; }
-        why = result == 0 ? "the parameters could not be built" : "the game refused the parameters (a fault was caught)";
+        why = result == 0   ? "the parameters could not be built"
+              : result == 2 ? "the object's parameter state is gone"
+                            : "the game refused the parameters (a fault was caught)";
         logging::log(logging::Level::error, logging::Channel::runtime, "World objects: parameters on entity {:#x}: {}.", entity, why);
         return Result::failed;
     } catch (...) {

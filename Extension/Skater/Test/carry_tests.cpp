@@ -1,6 +1,8 @@
 // Something carried apart from the game: held out in front of the chest when it points level, higher
 // when it points up, turned the way it is aimed when worn on the hand, the other hand under it, the
-// hips lowered with the feet kept where they were, the body turned, and a broken pose left alone.
+// hips lowered with the feet kept where they were, the body turned, and a broken pose left alone; the
+// twist, the hips left out, the other hand's grip and elbow, held in close, the head held, the look
+// eased, which joints are said to be the legs', and options out of range kept finite.
 #include "Extension/Skater/carry.h"
 #include <algorithm>
 #include <cmath>
@@ -263,6 +265,25 @@ void the_other_elbow_its_own_way() {
     check(b[9].position[0] > a[9].position[0] + 0.02f, "The other elbow further out to its side");
     check(distance(arm(same, Hand::right)[9].position, arm(own, Hand::right)[9].position) < 1e-4f, "and the holding arm's as it was");
 }
+// An elbow asked straight down, the hand under the shoulder: it bends out to the arm's side either side of the line from the
+// shoulder, never swung round as the hand crosses it.
+void the_elbow_steady_under_the_shoulder() {
+    const Vec3 shoulder = arm(standing(), Hand::right)[8].position;
+    Goal goal;
+    goal.aim = aimed(0);
+    goal.exact = true;
+    goal.hand_out = 0.0f;
+    goal.body_room = 0.0f;
+    goal.elbow = {0.0f, 1.0f, 0.0f};
+    std::array<Vec3, 2> elbows{};
+    for (std::size_t i = 0; i < 2; ++i) {
+        goal.front = {shoulder[0] + (i ? 0.01f : -0.01f), shoulder[1] - 0.45f, shoulder[2]};
+        auto pose = standing();
+        check(carry::carry(pose, goal).valid, "Carried under the shoulder");
+        elbows[i] = arm(pose, Hand::right)[9].position;
+    }
+    check(distance(elbows[0], elbows[1]) < 0.1f, "The elbow the same either side of the line");
+}
 // The head out of it: the back bent and turned to it the same, the neck and head not.
 void head_held() {
     Goal goal;
@@ -331,9 +352,10 @@ void look_eased() {
         check(carry::carry(p, no_look).valid, "Carried, not looking");
         plain.assign(p.begin(), p.end());
     }
-    const float none = turned(0.0f), half = turned(0.5f), all = turned(1.0f);
+    const float none = turned(0.0f), half = turned(0.5f), all = turned(1.0f), nearly = turned(0.99f);
     check(none < 1e-3f, "None of the way: the head as it was");
     check(half > 0.05f && half < all - 0.05f, "Half the way: part of the turn");
+    check(std::abs(all - nearly) < 0.03f * all + 1e-3f, "Nearly all the way: nearly the whole turn, no jump at the end");
 }
 // Options out of their range or not numbers (the plugin side checks them, carry does not count on it): a pose that is
 // still a pose, every joint finite.
@@ -373,6 +395,7 @@ int main() {
         the_other_hand_takes_its_grip();
         no_weight_and_a_broken_pose();
         held_in_close();
+        the_elbow_steady_under_the_shoulder();
         the_other_elbow_its_own_way();
         head_held();
         look_eased();

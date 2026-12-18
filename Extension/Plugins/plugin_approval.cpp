@@ -90,6 +90,7 @@ constexpr Capability capabilities[] = {
     {"overlay", "SCREEN", Risk::amber, "Draw on your screen, with screen effects, toasts and x-ray view"},
     {"screen.shader", "SCREEN", Risk::red, "Run its own shader on your graphics card, over your whole screen"},
     {"world.shader", "SCREEN", Risk::red, "Run its own shader on your graphics card, drawing into the game's world"},
+    {"world.view", "SCREEN", Risk::amber, "Have the game draw the world again each frame (up to two more views, at most a screen's size together), which costs frame rate"},
     {"ui.screen", "SCREEN", Risk::grey, "Open its own screens and dialogs"},
     {"ui.models", "SCREEN", Risk::grey, "Send numbers to its own mod's menus and HUD"},
     {"menu", "SCREEN", Risk::grey, "Edit the game's menu and add its own menu page"},
@@ -349,6 +350,7 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
             if (has("overlay")) actions.push_back("draw on screen, including screen effects");
             if (has("screen.shader")) actions.push_back("run its own shader over your whole screen");
             if (has("world.shader")) actions.push_back("run its own shader drawing into the game's world");
+            if (has("world.view")) actions.push_back("have the game draw the world again each frame");
             if (has("ui.screen")) actions.push_back("open plugin screens and dialogs");
             if (has("ui.models")) actions.push_back("send numbers to its own mod's menus and HUD");
             if (has("menu")) actions.push_back("edit the game's menu and add menu pages");

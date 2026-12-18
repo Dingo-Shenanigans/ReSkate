@@ -6,6 +6,7 @@
 #include "Engine/Core/Hooks/patches.h"
 #include "Engine/Core/Log/logging.h"
 #include "Extension/Plugins/plugin_camera.h"
+#include "Extension/Rendering/world_views.h"
 #include "Extension/Skater/xray.h"
 #include "allocator_rings.h"
 #include "depth_reuse.h"
@@ -47,9 +48,11 @@ using Microsoft::WRL::ComPtr;
 
 // Slots of the D3D12 interfaces' tables (d3d12.h's declaration order).
 constexpr std::size_t queue_execute = 10;
-// The cbuffer (prelude): 25 float4s, in a part of its own of the upload buffer.
-constexpr std::size_t cbuffer_floats = 25 * 4; // (the prelude's cbuffer: reskate_scene last)
-constexpr UINT64 cbuffer_bytes = 512;
+// The cbuffer (prelude): 35 float4s, in a part of its own of the upload buffer.
+constexpr std::size_t view_floats = 5 * 4;      // each world view's (reskate.world.view): its camera and how the screen lies in it
+constexpr std::size_t views_floats_first = 25 * 4; // (after reskate_scene)
+constexpr std::size_t cbuffer_floats = views_floats_first + view_floats * world_views::most;
+constexpr UINT64 cbuffer_bytes = (cbuffer_floats * sizeof(float) + 255) / 256 * 256; // (a constant buffer view is whole 256s)
 // Our copy of the game's depth, taken as soon as the game has finished it each frame (snapshot_depth):
 // read at the shader's moment the game's own had sometimes been used for something else by then, and
 // the snow vanished for a frame or came out in stripes (2026-11-11).
@@ -66,6 +69,11 @@ constexpr DXGI_FORMAT stencil_copy_format = DXGI_FORMAT_R8_UINT;
 // table (root parameter 4).
 constexpr UINT memory_views_first = 5;
 constexpr UINT views_each = memory_views_first + static_cast<UINT>(most_layers);
+// After every part's views, the world views' pictures (t8 and t9, reskate.world.view): a pair for each part, as the rest
+// are, a table of its own (root parameter 5). A null view without a picture; a part's pair is written again only when a
+// view's picture is another texture, and only as that part is recorded again, so a list in flight keeps the pair it was
+// recorded with (one pair for every draw was rewritten under lists still waiting on the GPU when a view's copy was made anew).
+constexpr UINT world_view_views = static_cast<UINT>(world_views::most);
 // The local skater's body coordinates (t5, body_reach): a float target the size of the picture, with a depth of its own
 // for the front-most, drawn from the x-ray's skeleton.
 constexpr DXGI_FORMAT body_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -524,6 +532,11 @@ struct Shared {
     std::uint64_t last_projector_at{};
     std::uint64_t last_drawn_frame{~std::uint64_t{0}};
     ComPtr<ID3D12DescriptorHeap> views, targets;
+    // Which picture each part's t8 and t9 are a view of (0: none).
+    std::array<std::array<std::uint64_t, world_views::most>, detail::views_parts> world_view_generation{};
+    // And the picture itself, held while a list may read it through that part's view: the one before is retired (let go
+    // of once the GPU is past every list that can use it).
+    std::array<std::array<ComPtr<ID3D12Resource>, world_views::most>, detail::views_parts> world_view_held{};
     ComPtr<ID3D12RootSignature> root;
     // The plugin's shader's pipelines, by its program and the picture's format.
     std::map<std::tuple<std::uint64_t, DXGI_FORMAT, bool>, ComPtr<ID3D12PipelineState>> pipelines; // (with a second target: a memory)
@@ -838,6 +851,8 @@ DXGI_FORMAT hdr_view_format(DXGI_FORMAT f) {
     if (f == DXGI_FORMAT_R32G32B32A32_TYPELESS) return DXGI_FORMAT_R32G32B32A32_FLOAT;
     return DXGI_FORMAT_UNKNOWN;
 }
+// The kind the shaders go into, for the game's other views (world_views): 0 before one is chosen.
+std::atomic<std::uint64_t> locked_now{};
 
 bool record_shader(Shared& s);
 bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, std::uint64_t depth_frame, bool stencil_ready);
@@ -1203,6 +1218,28 @@ float ps_measure(Interpolated input) : SV_Target {
 }
 )hlsl";
 
+// Where a part's world views' pictures begin among the heap's views.
+UINT world_views_first(std::size_t part) {
+    return views_each * static_cast<UINT>(detail::views_parts) + world_view_views * static_cast<UINT>(part);
+}
+// A world view's picture (t8 or t9) of a part in the heap: its texture, or a null view.
+void write_world_view(Shared& s, std::size_t part, std::size_t index, ID3D12Resource* texture, DXGI_FORMAT format) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+    view.Format = format;
+    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    view.Texture2D.MipLevels = 1;
+    auto at = s.views->GetCPUDescriptorHandleForHeapStart();
+    at.ptr += SIZE_T{s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)} *
+              (world_views_first(part) + static_cast<UINT>(index));
+    s.device->CreateShaderResourceView(texture, &view, at);
+}
+D3D12_GPU_DESCRIPTOR_HANDLE world_views_table(Shared& s, std::size_t part) {
+    auto at = s.views->GetGPUDescriptorHandleForHeapStart();
+    at.ptr += UINT64{s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)} * world_views_first(part);
+    return at;
+}
+
 bool build_root(Shared& s) {
     if (s.root) return true;
     std::array<D3D12_DESCRIPTOR_RANGE, 2> ranges{};
@@ -1217,7 +1254,12 @@ bool build_root(Shared& s) {
     memory_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     memory_range.NumDescriptors = 1;
     memory_range.BaseShaderRegister = 7;
-    std::array<D3D12_ROOT_PARAMETER, 5> parameters{};
+    // t8 and t9, the world views' pictures: a table of their own, the same for every draw.
+    D3D12_DESCRIPTOR_RANGE world_views_range{};
+    world_views_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    world_views_range.NumDescriptors = world_view_views;
+    world_views_range.BaseShaderRegister = 8;
+    std::array<D3D12_ROOT_PARAMETER, 6> parameters{};
     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; // b0
     parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -1234,6 +1276,10 @@ bool build_root(Shared& s) {
     parameters[4].DescriptorTable.NumDescriptorRanges = 1;
     parameters[4].DescriptorTable.pDescriptorRanges = &memory_range;
     parameters[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    parameters[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    parameters[5].DescriptorTable.NumDescriptorRanges = 1;
+    parameters[5].DescriptorTable.pDescriptorRanges = &world_views_range;
+    parameters[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     std::array<D3D12_STATIC_SAMPLER_DESC, 2> samplers{};
     for (UINT i = 0; i < samplers.size(); ++i) {
         auto& sampler = samplers[i];
@@ -1419,7 +1465,8 @@ bool build_list(Shared& s) {
         s.upload_cpu = static_cast<std::uint8_t*>(cpu);
         D3D12_DESCRIPTOR_HEAP_DESC views{};
         views.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        views.NumDescriptors = views_each * static_cast<UINT>(detail::views_parts); // (the shader's allocators', the draws inside the game's lists', the copies')
+        // (the shader's allocators', the draws inside the game's lists', the copies'; then each part's world views' pictures)
+        views.NumDescriptors = world_views_first(detail::views_parts);
         views.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         D3D12_DESCRIPTOR_HEAP_DESC targets{};
         targets.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
@@ -1428,6 +1475,13 @@ bool build_list(Shared& s) {
             say_failed("no descriptor heaps.");
             return false;
         }
+        s.world_view_generation = {};
+        for (std::size_t part = 0; part < detail::views_parts; ++part)
+            for (std::size_t i = 0; i < world_views::most; ++i) {
+                write_world_view(s, part, i, nullptr, DXGI_FORMAT_R8G8B8A8_UNORM);
+                if (s.world_view_held[part][i]) retire(s, s.world_view_held[part][i]);
+                s.world_view_held[part][i].Reset();
+            }
         // The measurements' target, kept as a copy's source between frames, and where they are read.
         D3D12_HEAP_PROPERTIES gpu{};
         gpu.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -2056,6 +2110,7 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, st
     table.ptr += UINT64{view_step} * views_each * views_at;
     list->SetGraphicsRootDescriptorTable(1, table);
     list->SetGraphicsRootDescriptorTable(4, {table.ptr + UINT64{view_step} * memory_views_first}); // (a null view: every table is set)
+    list->SetGraphicsRootDescriptorTable(5, world_views_table(s, views_at)); // (the copies' own: null views, as the heap was made)
     const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(d.Width), static_cast<float>(d.Height), 0, 1};
     const D3D12_RECT scissor{0, 0, static_cast<LONG>(d.Width), static_cast<LONG>(d.Height)};
     list->RSSetViewports(1, &viewport);
@@ -2180,6 +2235,7 @@ bool snapshot_stencil(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, 
     table.ptr += UINT64{view_step} * views_each * views_at;
     list->SetGraphicsRootDescriptorTable(1, table);
     list->SetGraphicsRootDescriptorTable(4, {table.ptr + UINT64{view_step} * memory_views_first}); // (a null view: every table is set)
+    list->SetGraphicsRootDescriptorTable(5, world_views_table(s, views_at)); // (the copies' own: null views, as the heap was made)
     const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(ours_desc.Width), static_cast<float>(ours_desc.Height), 0, 1};
     const D3D12_RECT scissor{0, 0, static_cast<LONG>(ours_desc.Width), static_cast<LONG>(ours_desc.Height)};
     list->RSSetViewports(1, &viewport);
@@ -2378,11 +2434,11 @@ std::size_t anchored_layer(const Drawn& drawn, std::uint64_t now) {
 }
 // A part of an upload buffer for one draw of the layers: each one's cbuffer (by its place in the order drawn), and each
 // one's data and the heights where they changed since they last went into that part (a part never written holds whatever
-// the buffer had, so each is written once at least). `data_at`: where each one's data starts after data_offset. Under both
-// locks.
+// the buffer had, so each is written once at least). `data_at`: where each one's data starts after data_offset. The world
+// views' pictures go into the draw's views `part`. Under both locks.
 void fill_slice(Shared& s, Asked& a, const Drawn& drawn, std::uint8_t* slice, DataUploaded& data_uploaded, std::uint64_t& heights_uploaded,
                 std::array<UINT64, most_layers>& data_at, const std::array<float, camera_floats>& camera, float focal, float width, float height,
-                bool have_last) {
+                bool have_last, std::size_t part) {
     const std::uint64_t now = GetTickCount64();
     // Each layer's data in its room, after the room of the one drawn before it (set keeps them all within data_pool_bytes).
     UINT64 room_at = 0;
@@ -2446,6 +2502,25 @@ void fill_slice(Shared& s, Asked& a, const Drawn& drawn, std::uint8_t* slice, Da
         const auto scene_desc = s.scene_depth->GetDesc();
         scene_width = static_cast<float>(scene_desc.Width), scene_height = static_cast<float>(scene_desc.Height);
     }
+    // The world views (reskate.world.view): each one's camera as its picture was asked, and its picture in t8 or t9 (the
+    // same for every layer).
+    std::array<float, view_floats * world_views::most> view_constants{};
+    for (std::size_t i = 0; i < world_views::most; ++i) {
+        world_views::Picture p;
+        const bool have = world_views::picture(static_cast<int>(i), p);
+        if (const std::uint64_t generation = have ? p.generation : 0; generation != s.world_view_generation[part][i]) {
+            write_world_view(s, part, i, have ? p.texture.Get() : nullptr, have ? p.format : DXGI_FORMAT_R8G8B8A8_UNORM);
+            s.world_view_generation[part][i] = generation;
+            if (s.world_view_held[part][i]) retire(s, s.world_view_held[part][i]);
+            s.world_view_held[part][i] = have ? p.texture : ComPtr<ID3D12Resource>{};
+        }
+        if (!have) continue;
+        float* const v = view_constants.data() + i * view_floats;
+        const float row[view_floats] = {p.camera[0], p.camera[1], p.camera[2],  p.focal,  p.camera[3], p.camera[4],  p.camera[5], p.width,
+                                        p.camera[6], p.camera[7], p.camera[8],  p.height, p.camera[9], p.camera[10], p.camera[11], 1.0f,
+                                        p.fit_x,     p.fit_y,     0,            0};
+        std::memcpy(v, row, sizeof(row));
+    }
     for (std::size_t layer = 0; layer < drawn.count; ++layer) {
         const Shader& sh = *drawn.shader[layer];
         const bool anchored = sh.anchor && now < sh.anchor_until;
@@ -2472,6 +2547,7 @@ void fill_slice(Shared& s, Asked& a, const Drawn& drawn, std::uint8_t* slice, Da
         constants[97] = scene_height;
         constants[98] = width > 0 ? scene_width / width : 1.0f;
         constants[99] = 1.0f;
+        std::copy(view_constants.begin(), view_constants.end(), constants.begin() + views_floats_first);
         std::memcpy(slice + layer * cbuffer_bytes, constants.data(), sizeof(constants));
     }
     s.last_camera = camera;
@@ -2521,11 +2597,11 @@ void draw_layers(Shared& s, ID3D12GraphicsCommandList* list, const Drawn& drawn,
         list->ResolveQueryData(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_stamp, static_cast<UINT>(drawn.count * 2), s.timer_readback.Get(),
                                UINT64{first_stamp} * sizeof(std::uint64_t));
 }
-// Before the layers: the root signature, the heaps, the shared views (`table`) and heights, and the measurements on the
-// picture as the game drew it (record_measure: our copy of it, s.picture), with the anchored layer's cbuffer (the first
-// layer's without one).
+// Before the layers: the root signature, the heaps, the shared views (`table`, and the world views' pictures of the same
+// views `part`) and heights, and the measurements on the picture as the game drew it (record_measure: our copy of it,
+// s.picture), with the anchored layer's cbuffer (the first layer's without one).
 template <class Move>
-void begin_layers(Shared& s, ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS upload, D3D12_GPU_DESCRIPTOR_HANDLE table,
+void begin_layers(Shared& s, ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS upload, D3D12_GPU_DESCRIPTOR_HANDLE table, std::size_t part,
                   std::size_t measured_layer, bool measure, std::size_t measure_slot, Move&& move) {
     ID3D12DescriptorHeap* heaps[] = {s.views.Get()};
     list->SetDescriptorHeaps(1, heaps);
@@ -2533,6 +2609,7 @@ void begin_layers(Shared& s, ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_
     list->SetGraphicsRootDescriptorTable(1, table);
     const UINT view_step = s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     list->SetGraphicsRootDescriptorTable(4, {table.ptr + UINT64{view_step} * memory_views_first}); // (the measurements read none)
+    list->SetGraphicsRootDescriptorTable(5, world_views_table(s, part));
     list->SetGraphicsRootShaderResourceView(3, upload + heights_offset);
     list->SetGraphicsRootConstantBufferView(0, upload + measured_layer * cbuffer_bytes);
     list->SetGraphicsRootShaderResourceView(2, upload + data_offset);
@@ -2696,14 +2773,15 @@ bool record_shader(Shared& s) {
 
     const float width = static_cast<float>(colour_desc.Width), height = static_cast<float>(colour_desc.Height);
     std::array<UINT64, most_layers> data_at{};
-    fill_slice(s, a, drawn, slice, s.data_uploaded[at], s.heights_uploaded[at], data_at, camera.camera, camera.focal, width, height, have_last);
+    fill_slice(s, a, drawn, slice, s.data_uploaded[at], s.heights_uploaded[at], data_at, camera.camera, camera.focal, width, height, have_last,
+               detail::shader_views_part(at));
     const auto upload = s.upload->GetGPUVirtualAddress() + at * upload_slice;
     auto table = s.views->GetGPUDescriptorHandleForHeapStart();
     table.ptr += UINT64{view_step} * views_each * detail::shader_views_part(at);
     const auto move = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to_state) { transition(list, r, from, to_state); };
     // The measurements first, on the picture as the game drew it, copied out for the CPU (take_light, take_measurements):
     // every frame, for the picture's brightness; the near distance's only with an anchor set.
-    begin_layers(s, list, upload, table, anchored == drawn.count ? 0 : anchored, true, at, move);
+    begin_layers(s, list, upload, table, detail::shader_views_part(at), anchored == drawn.count ? 0 : anchored, true, at, move);
     draw_layers(s, list, drawn, s.colour, target, upload, data_at, colour_desc.Width, colour_desc.Height, shader_stamp(at), table, memory_targets_ours,
                 move);
 
@@ -3159,7 +3237,7 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
     std::uint8_t* const slice = s.upload_cpu + part * upload_slice;
     std::array<UINT64, most_layers> data_at{};
     fill_slice(s, a, drawn, slice, s.inside_data_uploaded[slot], s.inside_heights_uploaded[slot], data_at, camera.camera, camera.focal, width, height,
-               have_last);
+               have_last, detail::inside_views_part(slot));
     // Views: the picture's copy, our copies of the depth and the stencil, and the body's coordinates, in this draw's own four
     // after the allocators'.
     const UINT view_step = s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -3216,7 +3294,7 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
     // The measurements first, on the picture as the game drew it (only its brightness is read from them: below), then the
     // layers, each timed on the game's list itself, as record_shader's are on ours: this slot's timestamps, read back once
     // the list has run (above), against the budget with the body pass's (the review, 2026-12-03).
-    begin_layers(s, list, upload, table, 0, measure_here, measured_at, move);
+    begin_layers(s, list, upload, table, detail::inside_views_part(slot), 0, measure_here, measured_at, move);
     draw_layers(s, list, drawn, picture, target, upload, data_at, desc.Width, desc.Height, inside_stamp(slot), table, memory_targets_inside, move);
     {
         // The memories this draw swapped, kept for its slot until its batch is submitted: thrown away with the game's
@@ -3509,6 +3587,9 @@ std::string set_data(std::string_view owner, std::shared_ptr<const std::string> 
             const std::size_t room_floats4 = sh->data_most / 16, floats4 = bytes->size() / 16;
             if (*at > room_floats4 || floats4 > room_floats4 - *at) return "a world shader's data, with the float4s from " + std::to_string(*at) + ", is " + room();
             const std::size_t end = (*at + floats4) * 16;
+            // (The same as it holds: nothing new for the shader to take, as an object followed and standing still gives
+            // every tick.)
+            if (sh->data.size() >= end && std::memcmp(sh->data.data() + *at * 16, bytes->data(), bytes->size()) == 0) return {};
             if (sh->data.size() < end) sh->data.resize(end, '\0');
             std::memcpy(sh->data.data() + *at * 16, bytes->data(), bytes->size());
         }
@@ -3723,6 +3804,16 @@ void allow(bool playing, bool in_menu) noexcept {
     allowed.store(yes);
 }
 bool on() noexcept { return depth_tracker.wanted(); }
+
+std::uint64_t picture_kind() noexcept { return locked_now.load(std::memory_order_relaxed); }
+std::uint64_t picture_kind_of(const D3D12_RESOURCE_DESC& desc, D3D12_RESOURCE_STATES before) noexcept {
+    const DXGI_FORMAT format = hdr_view_format(desc.Format);
+    if (format == DXGI_FORMAT_UNKNOWN || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.MipLevels != 1 ||
+        desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 || (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+        return 0;
+    return std::uint64_t{static_cast<std::uint32_t>(format)} | (std::uint64_t{static_cast<std::uint32_t>(desc.Flags)} << 8) |
+           ((before & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) ? (std::uint64_t{1} << 40) : 0);
+}
 void install(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* list) noexcept {
     if (!device || !queue || !list) return;
     auto& s = shared();
@@ -3835,6 +3926,7 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
             if (s.locked_missed > 120) {
                 logging::write(logging::Level::info, logging::Channel::graphics, "World shader: the world's picture is no longer written; choosing again.");
                 s.locked = 0;
+                locked_now.store(0, std::memory_order_relaxed);
                 colour_now.store(nullptr);
                 s.votes.clear();
                 s.frames_voted = 0;
@@ -3844,6 +3936,7 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
                                                [](const auto& a, const auto& b) { return a.second.count < b.second.count; });
             if (best != s.votes.end() && best->second.count >= 20 && best->second.format != DXGI_FORMAT_UNKNOWN) {
                 s.locked = best->first;
+                locked_now.store(s.locked, std::memory_order_relaxed);
                 s.colour_format = best->second.format;
                 s.locked_missed = 0;
                 logging::printf(logging::Level::debug, logging::Channel::graphics,
@@ -3896,6 +3989,8 @@ void release() noexcept {
         s.memories.by_layer.clear();
         s.memories.in_slot = {};
         s.retiring.clear(); // the overlay waits for the GPU before it tears down
+        for (auto& part : s.world_view_held)
+            for (auto& held : part) held.Reset();
         s.depth_copy.Reset();
         s.depth_pipeline.Reset();
         s.stencil_copy.Reset();
@@ -3987,6 +4082,8 @@ void note_finished_depth(Shared& s, ID3D12Resource* resource) {
     if (!depth_shaped(desc, s.width, s.height) || desc.Width >= s.depth_width || desc.Height >= s.depth_height ||
         stencil_read_format(s, desc) == DXGI_FORMAT_UNKNOWN)
         return;
+    // (A world view's own depth is another camera's: one was taken for the scene's, 2026-12-14.)
+    if (world_views::sized(desc.Width, desc.Height)) return;
     const std::uint64_t area = desc.Width * std::uint64_t{desc.Height};
     if (area > s.scene_frame_area) {
         s.scene_frame_area = area;
@@ -4106,8 +4203,7 @@ void on_barrier(BarrierBatch& batch, const D3D12_RESOURCE_BARRIER& b, BarrierFn 
                     }
                     if (finished && !n.composite && f != DXGI_FORMAT_UNKNOWN && d.Width == s.depth_width && d.Height == s.depth_height &&
                         d.MipLevels == 1 && d.DepthOrArraySize == 1) {
-                        const std::uint64_t kind = std::uint64_t{static_cast<std::uint32_t>(f)} | (std::uint64_t{static_cast<std::uint32_t>(d.Flags)} << 8) |
-                                                   ((b.Transition.StateBefore & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) ? (std::uint64_t{1} << 40) : 0);
+                        const std::uint64_t kind = picture_kind_of(d, b.Transition.StateBefore); // (as the views' pictures are told: world_views)
                         if (!s.locked || kind == s.locked) {
                             n.last_picture = resource;
                             n.last_after = b.Transition.StateAfter;
@@ -4182,16 +4278,12 @@ void on_barrier(BarrierBatch& batch, const D3D12_RESOURCE_BARRIER& b, BarrierFn 
         // tone mapping (its output is not floating point) and its UI.
         if (written && !split && direct && resource != main_depth_now.load(std::memory_order_relaxed)) {
             const auto desc = resource->GetDesc();
-            const DXGI_FORMAT format = hdr_view_format(desc.Format);
-            if (format == DXGI_FORMAT_UNKNOWN || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.MipLevels != 1 ||
-                desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 || (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
-                return;
+            const std::uint64_t kind = picture_kind_of(desc, b.Transition.StateBefore);
+            if (!kind) return;
+            const auto format = static_cast<DXGI_FORMAT>(kind & 0xff);
             auto& s = shared();
             std::lock_guard lock(s.mutex);
             if (!s.depth_width || desc.Width != s.depth_width || desc.Height != s.depth_height) return;
-            // Its kind: format, flags, and whether it was written by compute or drawn into.
-            const std::uint64_t kind = std::uint64_t{static_cast<std::uint32_t>(format)} | (std::uint64_t{static_cast<std::uint32_t>(desc.Flags)} << 8) |
-                                       ((b.Transition.StateBefore & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) ? (std::uint64_t{1} << 40) : 0);
             auto& n = s.notes[list];
             n.last_written = kind;
             if (s.votes.size() < 16 || s.votes.contains(kind)) s.votes[kind].format = format;
@@ -4271,6 +4363,9 @@ void on_barrier(BarrierBatch& batch, const D3D12_RESOURCE_BARRIER& b, BarrierFn 
         const auto desc = resource->GetDesc();
         if (!depth_shaped(desc, s.width, s.height)) return;
         note_finished_depth(s, resource);
+        // (A world view's own depth is another camera's: one of a scale near the render scale's would be taken for the
+        // world's, and every world shader drawn against it.)
+        if (world_views::sized(desc.Width, desc.Height)) return;
         // The largest such buffer is the world's: the game keeps smaller, screen-shaped ones too (a
         // 960x540 one at 1080p, 2026-11-10). A smaller one takes over only once the one known has
         // not been seen for smaller_after presents (the screen got smaller, or a render scale below 100%).

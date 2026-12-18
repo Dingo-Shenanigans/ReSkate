@@ -92,6 +92,7 @@
 #include "Extension/UI/Overlay/screen_shader.h"
 #include "Extension/UI/Overlay/world_shader.h"
 #include "Extension/UI/Overlay/world_shader_play.h"
+#include "Extension/Rendering/world_views.h"
 #include "Extension/UI/Overlay/viewmodel.h"
 #include "Extension/UI/Overlay/scripted_pad.h"
 #include "Engine/Game/Input/pad_output.h"
@@ -400,9 +401,8 @@ public:
         return world_entities::set(plugin, id, std::string(asset), matrix, hidden,
                                    world_entities::Attach{attach->player, attach->joint, attach->upright, attach->turn, attach->ground, attach->lead}, solid);
     }
-    // Where a skater's joint is (world_entities' attach): the local skater's where it is drawn (its pose as
-    // evaluated, moved with the placement the body physics has given it since), another player's as the
-    // session draws it.
+    // Where a skater's joint is (world_entities' attach): the local skater's as last drawn (skater_animation.h
+    // joint_as_drawn), led on by the attach's lead (joint_led); another player's as the session draws it.
     static std::optional<world_entities::Matrix> joint_matrix(std::uint64_t player, std::uint16_t joint, float lead) noexcept {
         try {
             std::array<float, 3> position{};
@@ -1803,6 +1803,30 @@ public:
     void world_shader_anchor(std::string_view plugin, std::optional<Vec3> at) override { world_shader::set_anchor(plugin, at); }
     std::optional<double> world_shader_cost(std::string_view plugin) override { return world_shader::cost_ms(plugin); }
     double world_shader_clock() override { return world_shader::clock_seconds(); }
+    // ---- world views (Extension/Rendering/world_views.h) -----------------------------------------------
+    static_assert(Game::world_view_slots == world_views::most, "a plugin's view slots are the renderer's");
+    void prepare_world_views() override { world_views::prepare(base_); }
+    std::string world_view(std::string_view plugin, int slot, std::optional<WorldView> view) override {
+        if (!view) return world_views::set(base_, plugin, slot, std::nullopt);
+        world_views::Ask ask;
+        ask.through = view->through;
+        ask.pose = view->pose;
+        ask.fov = view->fov;
+        ask.from = view->from, ask.to = view->to;
+        ask.rotation = view->rotation;
+        ask.clipped = view->clipped;
+        ask.clip_point = view->clip_point, ask.clip_normal = view->clip_normal, ask.clip_strict = view->clip_strict;
+        ask.scale = view->scale;
+        ask.opening = view->opening;
+        ask.shadows = view->shadows, ask.seen_through = view->seen_through;
+        ask.keep_ms = view->keep_ms;
+        ask.opening_right = view->opening_right, ask.opening_up = view->opening_up;
+        return world_views::set(base_, plugin, slot, ask);
+    }
+    WorldViewState world_view_state(std::string_view plugin, int slot) override {
+        auto s = world_views::status(plugin, slot);
+        return {std::move(s.state), std::move(s.why), s.width, s.height, s.age_ms, s.fitted};
+    }
     // ---- viewmodel -----------------------------------------------------------------------------------
     std::string viewmodel_load(std::string_view plugin, const std::filesystem::path& file, const std::vector<std::filesystem::path>& attachments) override {
         if (!viewmodeler_.empty() && viewmodeler_ != plugin) return viewmodeler_ + " has the viewmodel";
@@ -2589,6 +2613,7 @@ public:
         const bool in_menu = base && multiplayer::sample_game_ui_state(base).in_menu;
         const auto play = world_shader::detail::play_input(base != 0, world_playing, in_menu, replay);
         world_shader::allow(play.playing, play.menu);
+        world_views::allow(base && ready && !in_menu); // (a second view of the world only while it is played)
         if (multiplayer::party_spectating()) {
             // Spectate has the lease now, and gives the game's camera back itself.
             camera_shown_ = camera_releasing_ = false;
@@ -2760,6 +2785,7 @@ public:
         }
         screen_shader::clear(plugin);
         world_shader::clear(plugin);
+        world_views::clear(plugin);
         if (viewmodeler_ == plugin) {
             stop_rumble();
             input_scene_until_ = 0;

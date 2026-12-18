@@ -81,7 +81,8 @@ struct Held {
     Placed item;      // where the item's grip is, turned the way it points
     Vec3 front{};     // where its front ended up (short of the goal when out of reach)
     bool reached{};
-    bool legs{};      // whether the hips or legs were changed (by a crouch, a turn or a step): when not, only
+    bool legs{};      // whether the hips or legs were changed, or asked to be (a crouch, a hunch's turn of the hips, a
+                      // turn or a step): when not, only
                       // upper_first to upper_last need be written, and whatever places the feet after
                       // the animation (on the board) is left to it
 };
@@ -98,7 +99,7 @@ Vec3 body_facing(std::span<const Joint> pose) noexcept;
 bool crouch(std::span<Joint> pose, float depth, float twist = 0.0f) noexcept;
 // Curls the back over toward `toward` (a direction in the world, level) by `angle` radians spread
 // down the spine, and the neck and head on down by `look` more; first turns the upper body and the
-// head round the upright by `twist` radians (most of it in the neck and head, which take `head` of
-// their share).
+// head round the upright by `twist` radians (most of it in the back, nearly half in the neck and head, which take
+// `head` of their share).
 bool hunch(std::span<Joint> pose, const Vec3& toward, float angle, float look, float twist = 0.0f, float head = 1.0f) noexcept;
 }

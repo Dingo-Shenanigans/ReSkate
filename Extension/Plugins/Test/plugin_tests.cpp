@@ -506,6 +506,26 @@ struct FakeGame final : Game {
     }
     std::vector<CycleNews> cycle_news;
     std::vector<CycleNews> take_camera_cycle() override { return std::exchange(cycle_news, {}); }
+    std::string world_view(std::string_view plugin, int slot, std::optional<WorldView> view) override {
+        if (!view) calls.push_back(std::format("view {} {} none", plugin, slot));
+        else if (view->through)
+            calls.push_back(std::format("view {} {} through {:.1f} {:.1f} {:.1f} to {:.1f} {:.1f} {:.1f} turned {:.2f} {:.2f} scale {:.2f}{}", plugin, slot, view->from[0],
+                                        view->from[1], view->from[2], view->to[0], view->to[1], view->to[2], view->rotation[1], view->rotation[3], view->scale,
+                                        view->clipped ? std::format(" clip {:.1f} {:.1f} {:.1f} normal {:.2f} {:.2f} {:.2f}", view->clip_point[0], view->clip_point[1],
+                                                                    view->clip_point[2], view->clip_normal[0], view->clip_normal[1], view->clip_normal[2]) + (view->clip_strict ? " strict" : "")
+                                                      : std::string()));
+        else
+            calls.push_back(std::format("view {} {} camera {:.1f} {:.1f} {:.1f} back {:.2f} {:.2f} {:.2f} fov {:.0f} scale {:.2f}", plugin, slot, view->pose[12],
+                                        view->pose[13], view->pose[14], view->pose[8], view->pose[9], view->pose[10], view->fov, view->scale));
+        if (view && view->keep_ms != 5000) calls.back() += std::format(" keep {}", view->keep_ms);
+        if (view && (view->opening || view->shadows != 1.0f || !view->seen_through))
+            calls.back() += std::format("{} shadows {:.2f}{}", view->opening ? std::format(" opening {:.1f} {:.1f}", view->opening_right[0], view->opening_up[1]) : std::string(),
+                                        view->shadows, view->seen_through ? "" : " opaque");
+        return view && view->scale == 1.0f ? "the test's second view is busy" : std::string{};
+    }
+    WorldViewState world_view_state(std::string_view, int slot) override {
+        return slot == 0 ? WorldViewState{"drawn", {}, 960, 540, 4.0, true} : WorldViewState{"refused", "no room"};
+    }
     void hide_nametags(std::string_view plugin, bool hidden) override { calls.push_back(std::format("nametags {} {}", plugin, hidden ? "off" : "on")); }
     std::set<std::string, std::less<>> installed; // items found by their whole ending, as Pack/<ending>
     std::string outfit_find(std::string_view ending) override {
@@ -1053,7 +1073,7 @@ struct FakeGame final : Game {
         calls.push_back(std::format("entity {} {} {} {:.2f} {:.2f} {:.2f} {:.2f}{}{}", plugin, id, asset, m[12], m[13], m[14], m[8], hidden ? " hidden" : "",
                                     attach ? std::format(" on {} {}{}{}{}", attach->player, attach->joint, attach->upright ? " upright" : "", attach->turn ? "" : " held",
                                                      attach->ground > 0 ? std::format(" ground {:.1f}", attach->ground) : std::string{}) +
-                                                (attach && attach->lead > 0 ? std::format(" lead {:.2f}", attach->lead) : std::string{}) : std::string{}) +
+                                                (attach->lead > 0 ? std::format(" lead {:.2f}", attach->lead) : std::string{}) : std::string{}) +
                         (solid ? "" : " ghost"));
         return {};
     }
@@ -7173,6 +7193,11 @@ void plugins_place_world_entities() {
         assert(not pcall(reskate.entities.set_parameter, 1, "colour", 1), "a key is 16 hex digits")
         assert(not pcall(reskate.entities.set_parameter, 1, "76b3c2fcfed1176e", {r = 1, g = 0}), "a colour is r, g, b")
         assert(not pcall(reskate.entities.set_parameter, 1, "76b3c2fcfed1176e", 0 / 0), "a finite value")
+        assert(not pcall(reskate.entities.set_parameter, 1, "76b3c2fcfed1176e", 2e6), "a value at most 1e6")
+        -- (Four asked so far this tick, the one of an object not set among them: 64 in all.)
+        for i = 1, 60 do assert(reskate.entities.set_parameter(1, "76b3c2fcfed1176e", i)) end
+        local more, why = reskate.entities.set_parameter(1, "76b3c2fcfed1176e", 61)
+        assert(not more and why:find("more than 64 times"), "64 a tick")
         reskate.entities.remove(2)
         assert(reskate.entities.status(2) == nil and reskate.entities.ready())
         reskate.log("placed")
@@ -7192,6 +7217,8 @@ void plugins_place_world_entities() {
     check(game.called("entity parameter props 1 76b3c2fcfed1176e 1.00 0.50 0.00") && game.called("entity parameter props 1 83a4900ad385a0ce 120.00") &&
               game.called("entity parameter props 1 83a4900ad385a0ce let go"),
           "an object's own colour and number, and one let go\n" + environment.all());
+    check(game.called("entity parameter props 1 76b3c2fcfed1176e 60.00") && !game.called("entity parameter props 1 76b3c2fcfed1176e 61.00"),
+          "A parameter past 64 a tick never reaches the game\n" + environment.all());
     host.apply({});
     check(game.called("entities clear props"), "A plugin's objects go with it");
     // Without the permission, refused.
@@ -8051,6 +8078,95 @@ void plugins_run_a_world_shader() {
           "A world shader follows the plugin's objects\n" + environment.all());
 }
 
+// reskate.world.view: another view of the world from a camera of the plugin's own, or the game's carried through a
+// rigid move, with a clip plane and a size. Refused without "world.view" ("world.shader" is not enough); at most eight
+// calls a tick, and a view's fov 0 is the game's own.
+void plugins_ask_for_world_views() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    host.apply({script("doorway", R"(
+        local V = reskate.world.view
+        assert(V(1, {through = {from = vector.create(1, 2, 3), to = vector.create(4, 5, 6), rotation = {0, 1, 0, 0}}}))
+        assert(V(1, {through = {from = vector.create(1, 2, 3), to = vector.create(4, 5, 6)}, scale = 0.25,
+                     clip = {point = vector.create(4, 5, 6), normal = vector.create(0, 0, 2)}}))
+        assert(V(2, {camera = {position = vector.create(0, 5, 0), forward = vector.create(0, 0, 3)}}))
+        local ok, why = V(2, {camera = {position = vector.create(0, 5, 0), forward = vector.create(0, 0, -1), up = vector.create(0, 1, 0), fov = 70}, scale = 1})
+        assert(ok == false and why == "the test's second view is busy", "why a view is not drawn comes back")
+        assert(not pcall(V, 0, nil) and not pcall(V, 3, nil) and not pcall(V, 1.5, nil) and not pcall(V, "1", nil), "a view is 1 or 2")
+        assert(not pcall(V, 1, {}), "a camera or a through")
+        assert(not pcall(V, 1, {camera = {position = vector.create(0, 0, 0), forward = vector.create(0, 0, 1)},
+                                through = {from = vector.create(0, 0, 0), to = vector.create(1, 0, 0)}}), "not both")
+        assert(not pcall(V, 1, {camera = {position = vector.create(0, 0, 0), forward = vector.create(0, 0, 0)}}), "a forward with a length")
+        assert(not pcall(V, 1, {camera = {position = vector.create(0, 0, 0), forward = vector.create(0, 1, 0)}}), "up along forward")
+        assert(not pcall(V, 1, {camera = {position = vector.create(0, 0, 0), forward = vector.create(0, 0, 1), fov = 400}}), "a sane field of view")
+        assert(not pcall(V, 1, {through = {from = vector.create(0, 0, 0)}}), "a move has a to")
+        assert(not pcall(V, 1, {through = {from = vector.create(0, 0, 0), to = vector.create(1, 0, 0), rotation = {0, 0, 0, 0}}}), "a rotation has a length")
+        assert(not pcall(V, 1, {through = {from = vector.create(0, 0, 0), to = vector.create(1, 0, 0)}, scale = 2}), "at most the game's size")
+        assert(not pcall(V, 1, {through = {from = vector.create(0, 0, 0), to = vector.create(1, 0, 0)}, scale = 0.05}), "at least an eighth")
+        assert(not pcall(V, 1, {through = {from = vector.create(0, 0, 0), to = vector.create(1, 0, 0)},
+                                clip = {point = vector.create(0, 0, 0), normal = vector.create(0, 0, 0)}}), "a normal with a length")
+        assert(not pcall(V, 1, {through = {from = vector.create(0, 0, 0), to = vector.create(1, 0, 0)},
+                                clip = {point = vector.create(1, 0, 0), normal = vector.create(0, 0, 1), strict = true}}), "a strict clip needs an opening")
+        assert(V(2, {through = {from = vector.create(0, 0, 0), to = vector.create(1, 0, 0), opening = {right = vector.create(0.6, 0, 0), up = vector.create(0, 1, 0)}},
+                     clip = {point = vector.create(1, 0, 0), normal = vector.create(0, 0, 1), strict = true}}), "a strict clip with an opening")
+        assert(V(1, {through = {from = vector.create(0, 0, 0), to = vector.create(1, 0, 0)}, shadows = 0.25, seen_through = false}))
+        assert(not pcall(V, 1, {through = {from = vector.create(0, 0, 0), to = vector.create(1, 0, 0)}, shadows = 2}), "shadows are 0 to 1")
+        assert(V(1, {through = {from = vector.create(0, 0, 0), to = vector.create(1, 0, 0)}, keep_ms = 60000}))
+        assert(not pcall(V, 1, {through = {from = vector.create(0, 0, 0), to = vector.create(1, 0, 0)}, keep_ms = 200000}), "keep_ms is at most 120000")
+        assert(not pcall(V, 1, {through = {from = vector.create(0, 0, 0), to = vector.create(1, 0, 0), opening = {right = vector.create(0.01, 0, 0), up = vector.create(0, 1, 0)}}}),
+               "an opening's side at least 0.05 m")
+        assert(not pcall(V, 1, {through = {from = vector.create(0, 0, 0), to = vector.create(1, 0, 0), opening = {right = vector.create(60, 0, 0), up = vector.create(0, 1, 0)}}}),
+               "an opening's side at most 50 m")
+        assert(not pcall(V, 1, {camera = {position = vector.create(0, 0, 0), forward = vector.create(1e6, 0, 0)}}), "a forward at most 1e5 a part")
+        assert(not pcall(V, 1, {camera = {position = vector.create(0, 0, 0), forward = vector.create(0 / 0, 0, 1)}}), "a finite forward")
+        local s = reskate.world.view_state(1)
+        assert(s.state == "drawn" and s.why == nil and s.width == 960 and s.height == 540 and s.age_ms == 4 and s.fitted, "a view drawn")
+        s = reskate.world.view_state(2)
+        assert(s.state == "refused" and s.why == "no room" and s.width == nil and s.age_ms == nil and not s.fitted, "a view refused")
+        assert(not pcall(reskate.world.view_state, 3), "a view is 1 or 2")
+        assert(V(1, nil) and V(2))
+        reskate.log("viewed")
+    )", R"("world.view")")});
+    ticks(host, environment, 1);
+    running(host, "doorway", environment);
+    check(environment.logged("[doorway] viewed"), "A world view's calls work\n" + environment.all());
+    check(game.called("view doorway 0 through 1.0 2.0 3.0 to 4.0 5.0 6.0 turned 1.00 0.00 scale 0.50"),
+          "The game's camera carried through a move, at half size unless asked\n" + environment.all());
+    check(game.called("view doorway 0 through 1.0 2.0 3.0 to 4.0 5.0 6.0 turned 0.00 1.00 scale 0.25 clip 4.0 5.0 6.0 normal 0.00 0.00 1.00"),
+          "No rotation is none, and the clip plane's normal is made a unit\n" + environment.all());
+    check(game.called("view doorway 1 through 0.0 0.0 0.0 to 1.0 0.0 0.0 turned 0.00 1.00 scale 0.50 clip 1.0 0.0 0.0 normal 0.00 0.00 1.00 strict"),
+          "A strict clip is passed on\n" + environment.all());
+    check(game.called("view doorway 1 camera 0.0 5.0 0.0 back -0.00 -0.00 -1.00 fov 0 scale 0.50"),
+          "A camera of the plugin's own, straight up and the game's field of view unless given\n" + environment.all());
+    check(game.called("view doorway 1 camera 0.0 5.0 0.0 back -0.00 -0.00 1.00 fov 70 scale 1.00"), "With its up, field of view and size\n" + environment.all());
+    check(game.called("view doorway 0 none") && game.called("view doorway 1 none"), "nil ends a view");
+    check(game.called("to 1.0 0.0 0.0 turned 0.00 1.00 scale 0.50 keep 60000"), "keep_ms is passed on\n" + environment.all());
+    check(game.called(" opening 0.6 1.0 shadows 1.00") && game.called("scale 0.50 shadows 0.25 opaque"),
+          "An opening, the shadows and seen_through are passed on\n" + environment.all());
+    check(std::count_if(game.calls.begin(), game.calls.end(), [](const std::string& call) { return call.starts_with("view doorway"); }) == 9,
+          "Views that are not right never reach the game\n" + environment.all());
+    host.apply({script("sneaky", R"(
+        reskate.log("views " .. tostring(pcall(reskate.world.view, 1, nil)) .. " " .. tostring(pcall(reskate.world.view_state, 1)))
+    )", R"("world.shader")")});
+    ticks(host, environment, 1);
+    check(environment.logged("[sneaky] views false false"), "world.view is needed\n" + environment.all());
+    check(!game.called("view sneaky"), "Nothing of a plugin without it reaches the game");
+    host.apply({script("limits", R"(
+        local through = {through = {from = vector.create(0, 0, 0), to = vector.create(1, 0, 0)}}
+        assert(reskate.world.view(1, {camera = {position = vector.create(0, 5, 0), forward = vector.create(0, 0, 1), fov = 0}}), "fov 0: the game's own")
+        assert(not pcall(reskate.world.view, 1, {camera = {position = vector.create(0, 5, 0), forward = vector.create(0, 0, 1), fov = 5}}), "fov 10 at least")
+        for i = 2, 8 do assert(reskate.world.view(1 + i % 2, through)) end
+        local ninth, much = reskate.world.view(1, through)
+        assert(not ninth and much:find("more than 8 times"), "eight view calls a tick")
+        reskate.log("limited")
+    )", R"("world.view")")});
+    ticks(host, environment, 1);
+    running(host, "limits", environment);
+    check(environment.logged("[limits] limited"), "Eight view calls a tick\n" + environment.all());
+    check(game.called("view limits 0 camera 0.0 5.0 0.0 back -0.00 -0.00 -1.00 fov 0 scale 0.50"), "A view's fov 0 is the game's own\n" + environment.all());
+}
+
 void plugins_reach_cruise_and_read_the_mouse() {
     TestEnvironment environment;
     auto& game = environment.fake;
@@ -8225,7 +8341,8 @@ void plugins_carry_and_take_a_step_in_the_camera_cycle() {
           "Carried in both hands for the others, in one, and let go\n" + environment.all());
     check(game.called("carry support filmer 0.02 -0.05 0.10"), "The other hand moved where it takes the item\n" + environment.all());
     check(game.called("carry held filmer exact look 0.0 1.2 -0.1"), "Held where asked, the face on it\n" + environment.all());
-    check(game.called("carry hips filmer 0.00") && !game.called("carry hips filmer 0.25"), "The hips left out of the turn only when asked\n" + environment.all());
+    check(game.called("carry hips filmer 0.00") && !game.called("carry hips filmer 0.25") &&
+              std::count_if(game.calls.begin(), game.calls.end(), [](const std::string& call) { return call.starts_with("carry hips filmer"); }) == 1, "The hips left out of the turn only when asked\n" + environment.all());
     check(game.called("carry close filmer out 0.05 room 0.00 elbow 0.30 1.00 0.90"), "Held in close, the elbows down and back\n" + environment.all());
     check(game.called("carry support elbow filmer 0.80 0.80 0.00 head 0.20"), "The other arm's elbow its own way, the head held\n" + environment.all());
     check(game.called("carry look weight filmer 0.40"), "The look eased in\n" + environment.all());
@@ -11274,6 +11391,7 @@ int main() {
         run(screen_shader_files_are_checked);
         run(plugins_run_a_screen_shader);
         run(plugins_run_a_world_shader);
+        run(plugins_ask_for_world_views);
         run(plugins_read_joints_and_tune_physics);
         run(plugins_type_and_use_the_room);
         run(plugins_read_menu_pose);

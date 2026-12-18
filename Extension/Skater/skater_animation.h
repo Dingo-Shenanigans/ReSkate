@@ -95,8 +95,8 @@ std::optional<anim_studio::Joint> joint(std::uint16_t index);
 // more than 2 m (a teleport). Client thread.
 std::optional<anim_studio::Joint> joint_as_drawn(std::uint16_t index);
 // The same, led on by `lead` (0 to 1) of the joint's own motion against the skater: between the last two poses drawn
-// (each against its own placement) when both were drawn in the last 0.1 s, else between the last two animation
-// updates. What is put on a joint each tick is placed from a pose before the one drawn, so on a joint that moves fast
+// (each against its own placement) when the later was drawn in the last 0.1 s and the two under 0.1 s apart, else
+// between the last two animation updates. What is put on a joint each tick is placed from a pose before the one drawn, so on a joint that moves fast
 // against the skater (a hand in an emote) it trails it by that motion; led by 1 it is where the joint goes next if
 // it goes on as it went. 0, or neither pair (or one 0.1 s or more apart), or a step over 0.5 m: as joint_as_drawn.
 // Client thread.

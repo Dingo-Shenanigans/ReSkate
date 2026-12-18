@@ -641,7 +641,7 @@ std::string set(std::string_view owner, std::uint32_t id, std::string asset, con
     if (!finite(matrix)) return "an object's transform must be finite, within 100 km, each axis at most 200 long";
     if (attach && attach->joint >= 395) return "a skater's joints are 0 to 394";
     if (attach && !(attach->ground >= 0 && attach->ground <= 50)) return "an object finds the ground at most 50 m below its joint";
-    if (attach && !(attach->lead >= 0 && attach->lead <= 1)) return "an object's lead is 0 to 1";
+    if (attach && !(attach->lead >= 0 && attach->lead <= 1)) return "an attached object's lead is 0 to 1";
     if ((!solid || (attach && attach->ground > 0)) && !physics_set.load(std::memory_order_acquire))
         return "objects that are not solid or stand on the ground are unavailable for this game build";
     auto& s = state();
@@ -850,9 +850,13 @@ void apply_parameters(std::uintptr_t base, std::uint64_t now) {
     {
         std::lock_guard lock(s.mutex);
         released.swap(s.released);
-        for (const auto& [key, l] : s.live) {
+        for (auto& [key, l] : s.live) {
             const auto w = s.parameters.find(key);
-            if (w == s.parameters.end() && !l.held.attached) continue;
+            if (w == s.parameters.end() && !l.held.attached) {
+                // (Every key let go of one never given them, its search failed: given them again, it is looked for anew.)
+                if (!l.held.applied.empty()) l.held.applied.clear(), l.held.first = l.held.next_look = 0, l.held.told = false;
+                continue;
+            }
             const auto& wanted = w != s.parameters.end() ? w->second : none;
             if (wanted == l.held.applied && parameters::current(base, l.held)) continue;
             Job job{key, l.entity, 0, l.held, wanted};
@@ -878,8 +882,12 @@ void apply_parameters(std::uintptr_t base, std::uint64_t now) {
             s.live.erase(job.key);
             continue;
         }
-        // Failed (and logged there): not tried again until its owner gives other values.
-        if (result == parameters::Result::failed) job.held.applied = std::move(job.wanted);
+        // Failed (and logged there): not tried again until its owner gives other values, and then looked for anew.
+        if (result == parameters::Result::failed) {
+            job.held.applied = std::move(job.wanted);
+            job.held.first = job.held.next_look = 0;
+            job.held.told = false;
+        }
         std::lock_guard lock(s.mutex);
         if (const auto at = s.live.find(job.key); at != s.live.end() && at->second.entity == job.entity) at->second.held = std::move(job.held);
     }

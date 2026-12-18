@@ -8,6 +8,7 @@
 #include "screen_look.h"
 #include "screen_shader.h"
 #include "world_shader.h"
+#include "Extension/Rendering/world_views.h"
 #include "viewmodel.h"
 #include "park_previews.h"
 #include "chat_emotes.h"
@@ -107,6 +108,7 @@ void destroy_graphics() {
     screen_look::release();
     screen_shader::release();
     world_shader::release();
+    world_views::release();
     viewmodel::release();
     s.commands.Reset(); s.rtvs.Reset(); s.srvs.Reset(); s.fence.Reset(); s.device.Reset();
     if (s.fence_event) CloseHandle(s.fence_event);
@@ -794,7 +796,10 @@ void render(IDXGISwapChain* presented, UINT flags) {
     // A plugin's world shader (reskate.world.shader): the game's next frame begins after this present.
     if (s.swapchain) {
         DXGI_SWAP_CHAIN_DESC world_chain{};
-        if (SUCCEEDED(s.swapchain->GetDesc(&world_chain))) world_shader::present(world_chain.BufferDesc.Width, world_chain.BufferDesc.Height);
+        if (SUCCEEDED(s.swapchain->GetDesc(&world_chain))) {
+            world_shader::present(world_chain.BufferDesc.Width, world_chain.BufferDesc.Height);
+            world_views::screen(world_chain.BufferDesc.Width, world_chain.BufferDesc.Height); // (a world view's size is a part of it)
+        }
     }
     // Keep swapchain/window selection, initialization, stop and resize/fence
     // handling alive while hidden, but do no per-frame UI or backbuffer work --

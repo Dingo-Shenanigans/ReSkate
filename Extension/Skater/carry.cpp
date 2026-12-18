@@ -216,7 +216,14 @@ Held hold_one(std::span<Joint> pose, const One& goal) noexcept {
             pole = add(scaled(pole, 1.0f - ease_in), scaled(lifted_pole, ease_in));
         }
     }
-    pole = sub(pole, scaled(direction, dot(pole, direction)));
+    {
+        // (Off the line from shoulder to hand. Lying near that line, what is left is short, and its way is the hand's small
+        // offset from it: the elbow would swing round as the hand crosses the line. Out to the arm's side is leaned on then.)
+        const float asked = length(pole);
+        pole = sub(pole, scaled(direction, dot(pole, direction)));
+        const float left = length(pole);
+        if (left < 0.25f * asked) pole = add(pole, scaled(unit(sub(side, scaled(direction, dot(side, direction))), side), 0.25f * asked - left));
+    }
     {
         // The elbow hangs: whatever way the arm reaches, it bends with the elbow below the line from
         // shoulder to hand (and out to the side), never folding up over the shoulder. (Reaching up high,
@@ -408,6 +415,7 @@ void look_toward(std::span<Joint> pose, const Vec3& face, const Vec3& point, flo
     constexpr std::array<float, 3> share{0.3f, 0.25f, 0.45f};
     constexpr float most_round = 1.75f; // radians either side of the hips' way
     const float k = std::clamp(weight, 0.0f, 1.0f);
+    if (!(k > 0.0f)) return;
     const Vec3 hips_way = body_facing(pose);
     std::array<Placed, head_chain.size()> w{};
     // The way to look, held within the neck's reach of the hips' way (its height kept).
@@ -431,16 +439,23 @@ void look_toward(std::span<Joint> pose, const Vec3& face, const Vec3& point, flo
         return s > 1e-6f ? Vec3{q[0] / s, q[1] / s, q[2] / s} : Vec3{0, 1, 0};
     };
     if (!compose(pose, head_chain, w)) return;
+    // (The whole turn worked out, then each joint taken `weight` of the way to it: eased in and out, it never jumps by
+    // the head's last turn as it comes to the whole way.)
+    std::array<Quat, share.size()> was{};
+    for (std::size_t i = 0; i < share.size(); ++i) was[i] = pose[head_chain[7 + i]].rotation;
+    const auto undo = [&] {
+        for (std::size_t i = 0; i < share.size(); ++i) pose[head_chain[7 + i]].rotation = was[i];
+    };
     float angle = 0.0f;
     const Vec3 axis = turn_of(angle);
     for (std::size_t i = 0; i < share.size(); ++i) {
-        if (!compose(pose, head_chain, w)) return;
+        if (!compose(pose, head_chain, w)) return undo();
         const std::size_t at = 7 + i; // Neck, Neck1, Head in head_chain
-        const Quat world = normalised(multiply(anim_studio::axis_angle(axis, angle * share[i] * k), w[at].rotation));
+        const Quat world = normalised(multiply(anim_studio::axis_angle(axis, angle * share[i]), w[at].rotation));
         pose[head_chain[at]].rotation = local_of(w[at - 1], world);
     }
     // (The neck turns the head about itself, so it ends a little off the point: the head takes the rest.)
-    if (k < 0.999f || !compose(pose, head_chain, w)) return;
+    if (!compose(pose, head_chain, w)) return undo();
     float rest = 0.0f;
     const Vec3 rest_axis = turn_of(rest);
     if (rest > 1e-3f) {
@@ -448,6 +463,8 @@ void look_toward(std::span<Joint> pose, const Vec3& face, const Vec3& point, flo
         const Quat world = normalised(multiply(anim_studio::axis_angle(rest_axis, rest), w[at].rotation));
         pose[head_chain[at]].rotation = local_of(w[at - 1], world);
     }
+    if (k < 1.0f)
+        for (std::size_t i = 0; i < share.size(); ++i) pose[head_chain[7 + i]].rotation = blend(was[i], pose[head_chain[7 + i]].rotation, k);
 }
 }
 
@@ -459,6 +476,14 @@ Held carry(std::span<Joint> pose, const Goal& goal) noexcept {
     std::array<Joint, lower.size()> before{};
     for (std::size_t i = 0; i < lower.size(); ++i) before[i] = pose[lower[i]];
     auto held = carry_pose(pose, goal);
+    // (Said by the goal as well as by what moved: a turn of the hips just too small for crouch() would leave the legs
+    // one frame and have them written the next, the feet going between the game's place for them on the board and the
+    // animation's.)
+    const float hips = std::isfinite(goal.hips) ? std::clamp(goal.hips, 0.0f, 1.0f) : 0.25f;
+    const float twist = std::isfinite(goal.twist) ? goal.twist : 1.0f;
+    if (held.valid && goal.weight > 0.0f)
+        held.legs = goal.crouch > 0.0f || (goal.hunch > 0.0f && hips > 0.0f && twist > 0.0f) || (std::abs(goal.turn) > 1e-4f && std::isfinite(goal.turn)) ||
+                    (goal.step > 0.01f && std::isfinite(goal.step_phase));
     if (held.valid)
         for (std::size_t i = 0; i < lower.size() && !held.legs; ++i) {
             const auto& a = before[i];
@@ -578,7 +603,6 @@ Held carry_pose(std::span<Joint> pose, const Goal& goal) noexcept {
     other.free = true;
     other.worn = goal.support_worn;
     other.front = point; // (front_from_grip 0: its grip goes to `point`)
-    other.hand_out = goal.hand_out;
     other.body_room = goal.body_room;
     other.elbow = goal.support_elbow.value_or(goal.elbow);
     (void)hold_one(pose, other);
