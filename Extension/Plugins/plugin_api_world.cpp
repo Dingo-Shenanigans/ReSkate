@@ -272,22 +272,24 @@ struct WorldApi {
         const auto forward = position_of(L, 2, "the camera's forward");
         const auto up_hint = position_of(L, 3, "the camera's up");
         const float fov = fov_at(L, 4);
+        return result(L, game_of(plugin).set_camera(plugin.id(), camera_pose(L, eye, forward, up_hint), fov));
+    }
+    // A camera's pose (rows right, up, back and position) from where it is, the way it looks and an up that gives its roll.
+    static std::array<float, 16> camera_pose(lua_State* L, const Vec3& eye, const Vec3& forward, const Vec3& up_hint, const char* who = "the camera") {
         const auto length = [](const Vec3& v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); };
         const auto cross = [](const Vec3& a, const Vec3& b) {
             return Vec3{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
         };
         Vec3 back{-forward[0], -forward[1], -forward[2]};
         const float lb = length(back);
-        if (!(lb > 1e-4f)) luaL_error(L, "the camera's forward has no length");
+        if (!(lb > 1e-4f)) luaL_error(L, "%s's forward has no length", who);
         for (auto& v : back) v /= lb;
         auto right = cross(up_hint, back);
         const float lr = length(right);
-        if (!(lr > 1e-4f)) luaL_error(L, "the camera's up is along its forward");
+        if (!(lr > 1e-4f)) luaL_error(L, "%s's up is along its forward", who);
         for (auto& v : right) v /= lr;
         const auto up = cross(back, right);
-        const std::array<float, 16> pose{right[0], right[1], right[2], 0, up[0], up[1], up[2], 0,
-                                         back[0], back[1], back[2], 0, eye[0], eye[1], eye[2], 1};
-        return result(L, game_of(plugin).set_camera(plugin.id(), pose, fov));
+        return {right[0], right[1], right[2], 0, up[0], up[1], up[2], 0, back[0], back[1], back[2], 0, eye[0], eye[1], eye[2], 1};
     }
     static int camera_follow(lua_State* L) {
         auto& plugin = plugin_of(L);
@@ -4447,6 +4449,150 @@ struct WorldApi {
         need(L, plugin, "overlay", "reskate.screen.slap");
         return result(L, game_of(plugin).screen_slap(plugin.id()));
     }
+    // ---- world.view --------------------------------------------------------------------------------------
+    static int view_slot(lua_State* L) {
+        const double slot = lua_type(L, 1) == LUA_TNUMBER ? lua_tonumber(L, 1) : 0;
+        if (!(slot >= 1 && slot <= Game::world_view_slots) || std::floor(slot) != slot) luaL_argerror(L, 1, "a world view is 1 or 2");
+        return static_cast<int>(slot) - 1;
+    }
+    static Vec3 vector_field(lua_State* L, int table, const char* name, const char* what) {
+        lua_getfield(L, table, name);
+        const auto v = position_of(L, lua_gettop(L), what);
+        lua_pop(L, 1);
+        return v;
+    }
+    // A direction (or a side's length along one), not a place: said as one when it is not finite.
+    static Vec3 direction_field(lua_State* L, int table, const char* name, const char* what) {
+        lua_getfield(L, table, name);
+        const float* v = luaL_checkvector(L, lua_gettop(L));
+        for (int i = 0; i < 3; ++i)
+            if (!(std::fabs(v[i]) <= 1e5f)) luaL_error(L, "%s must be a finite vector, each part at most 1e5", what);
+        const Vec3 out{v[0], v[1], v[2]};
+        lua_pop(L, 1);
+        return out;
+    }
+    // world.view(slot, {camera = {position, forward, up, fov} | through = {from, to, rotation}, clip = {point, normal},
+    // scale = n} | nil): another view of the world, drawn by the game each frame beside its own, for 0.3 s (so every
+    // tick), until nil. `slot`: 1 or 2. `camera`: a camera of the plugin's own (`up` straight up and `fov`, 10 to 150
+    // degrees, the game's camera's unless given or 0). `through`: the game's own camera of each frame, carried through the rigid move that takes
+    // `from` to `to` turned by `rotation` ({x, y, z, w}; a point p goes to to + rotation * (p - from)): what is seen
+    // through a doorway at `from` that opens at `to`. Its picture then lies over the game's own, a screen position going to
+    // its picture's through reskate_view_*_fit (world_shader.h): a few rows fewer than the screen's, not one for one. With
+    // `opening = {right, up}` in it (the doorway's half width and half height at `to`, as vectors, each 0.05 to 50 m long) the view takes in
+    // only that opening, all its picture's pixels going to it and no more of the world drawn: a shader then finds a
+    // pixel's place in the picture by the pixel's direction and the view's camera, not by the screen's position.
+    // `clip`: only what is in front of the plane through `point` is drawn, `normal` pointing at what is; the view's near
+    // plane is brought out to it where the view's edges meet it nearest, so some of what is behind it may still be drawn
+    // where it is seen slantwise. With `strict = true` (a through with an opening only) it is brought out to the
+    // opening's farthest point: nothing behind the plane is drawn in the opening, and what is in front of it nearer than
+    // that point is left out (the back of a wall behind a doorway's far side seen slantwise). `scale`: its
+    // picture's size against the game's (0.125 to 1; 0.5 unless given; both views together at most the screen's size, their
+    // scales' squares adding up to 1 at most). `keep_ms`: how long its texture is kept after it was last drawn (0 to
+    // 120000; 5000 unless given), for a view that comes and goes to come back without the game making it anew (the
+    // scene's depth is lost to the world shaders for a moment each time it is). For its cost a view may leave
+    // out: `shadows` (0 to 1: how far its sun shadows reach against the game's own view's, 0 none) and `seen_through`
+    // (false: no particles, glass or flares in it). The plugins' world shaders read view 1 as
+    // reskate_view_a (t8) and view 2 as reskate_view_b (t9), with the cameras they were drawn with
+    // (Extension/UI/Overlay/world_shader.h). At most eight calls a tick, both places together (nil, letting one go,
+    // always). True, or false and why it is not drawn.
+    static int world_view(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "world.view", "reskate.world.view");
+        const int slot = view_slot(L);
+        if (lua_isnoneornil(L, 2)) return result(L, game_of(plugin).world_view(plugin.id(), slot, std::nullopt));
+        luaL_checktype(L, 2, LUA_TTABLE);
+        Game::WorldView view;
+        lua_getfield(L, 2, "camera");
+        const bool own = !lua_isnil(L, -1);
+        if (own) {
+            luaL_checktype(L, -1, LUA_TTABLE);
+            const int camera = lua_gettop(L);
+            const auto eye = vector_field(L, camera, "position", "the view's camera's position");
+            const auto forward = direction_field(L, camera, "forward", "the view's camera's forward");
+            Vec3 up{0, 1, 0};
+            lua_getfield(L, camera, "up");
+            const bool up_given = !lua_isnil(L, -1);
+            lua_pop(L, 1);
+            if (up_given) up = direction_field(L, camera, "up", "the view's camera's up");
+            view.pose = camera_pose(L, eye, forward, up, "the view's camera");
+            // (0 as none, the game camera's own, as camera.set's and camera.look's fov.)
+            view.fov = static_cast<float>(number_option(L, camera, "fov", 0, 0, 150, "a view's camera's fov is 10 to 150 degrees (0 or none: the game's camera's)"));
+            if (view.fov != 0 && view.fov < 10) luaL_error(L, "a view's camera's fov is 10 to 150 degrees (0 or none: the game's camera's)");
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, 2, "through");
+        if (!lua_isnil(L, -1)) {
+            if (own) luaL_error(L, "a world view has a camera or a through, not both");
+            luaL_checktype(L, -1, LUA_TTABLE);
+            const int through = lua_gettop(L);
+            view.through = true;
+            view.from = vector_field(L, through, "from", "where the view's move is from");
+            view.to = vector_field(L, through, "to", "where the view's move is to");
+            lua_getfield(L, through, "rotation");
+            if (!lua_isnil(L, -1)) view.rotation = quaternion_at(L, lua_gettop(L));
+            lua_pop(L, 1);
+            lua_getfield(L, through, "opening");
+            if (!lua_isnil(L, -1)) {
+                luaL_checktype(L, -1, LUA_TTABLE);
+                const int opening = lua_gettop(L);
+                view.opening = true;
+                view.opening_right = direction_field(L, opening, "right", "the opening's half width");
+                view.opening_up = direction_field(L, opening, "up", "the opening's half height");
+                for (const auto* side : {&view.opening_right, &view.opening_up}) {
+                    const float length = std::sqrt((*side)[0] * (*side)[0] + (*side)[1] * (*side)[1] + (*side)[2] * (*side)[2]);
+                    if (!(length >= 0.05f && length <= 50.0f)) luaL_error(L, "an opening's half width and half height are 0.05 to 50 m long");
+                }
+            }
+            lua_pop(L, 1);
+        } else if (!own) {
+            luaL_error(L, "a world view needs a camera or a through");
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, 2, "clip");
+        if (!lua_isnil(L, -1)) {
+            luaL_checktype(L, -1, LUA_TTABLE);
+            const int clip = lua_gettop(L);
+            view.clipped = true;
+            view.clip_point = vector_field(L, clip, "point", "a point of the view's clip plane");
+            view.clip_normal = direction_field(L, clip, "normal", "the view's clip plane's normal");
+            auto& n = view.clip_normal;
+            const float length = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            if (!(length > 1e-4f)) luaL_error(L, "the view's clip plane's normal has no length");
+            for (auto& v : n) v /= length;
+            lua_getfield(L, clip, "strict");
+            view.clip_strict = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
+            if (view.clip_strict && !view.opening) luaL_error(L, "a strict clip needs a through with an opening");
+        }
+        lua_pop(L, 1);
+        view.scale = static_cast<float>(number_option(L, 2, "scale", 0.5, 0.125, 1, "a world view's scale is 0.125 to 1 of the game's picture"));
+        view.shadows = static_cast<float>(number_option(L, 2, "shadows", 1, 0, 1, "a world view's shadows are 0 (none) to 1 (as far as the game's own)"));
+        view.keep_ms = static_cast<std::uint32_t>(number_option(L, 2, "keep_ms", 5000, 0, 120000, "a world view's keep_ms is 0 to 120000"));
+        lua_getfield(L, 2, "seen_through"); // (as every flag of the plugins' options: nil the default, else as Lua tells true)
+        if (!lua_isnil(L, -1)) view.seen_through = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        if (++plugin.view_calls_ > plugin.limits_.view_calls_per_tick) return result(L, std::format("asked more than {} times in one tick", plugin.limits_.view_calls_per_tick));
+        return result(L, game_of(plugin).world_view(plugin.id(), slot, std::move(view)));
+    }
+    // world.view_state(slot): {state = "off" | "waiting" (asked for, no picture yet) | "drawn" | "refused", why (when
+    // refused, or what a waiting view waits for), width, height (its picture's, once known), age_ms (how old its newest picture is, once there is one),
+    // fitted (drawn of its opening alone now, not whole)}.
+    static int world_view_state(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "world.view", "reskate.world.view_state");
+        const auto s = game_of(plugin).world_view_state(plugin.id(), view_slot(L));
+        lua_createtable(L, 0, 6);
+        field_text(L, "state", s.state);
+        if (!s.why.empty()) field_text(L, "why", s.why);
+        if (s.width > 0 && s.height > 0) {
+            field_number(L, "width", s.width);
+            field_number(L, "height", s.height);
+        }
+        if (s.age_ms >= 0) field_number(L, "age_ms", s.age_ms);
+        lua_pushboolean(L, s.fitted);
+        lua_setfield(L, -2, "fitted");
+        return 1;
+    }
     // ---- ui.screen ---------------------------------------------------------------------------------------
     // screen(title, build): a full-screen screen, drawn while open() has it open; Esc closes it.
     static int screen(lua_State* L) {
@@ -4646,7 +4792,7 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
     add_functions(L, "world", {{"set_time", set_time}, {"time", time_now}, {"set_control", set_control}, {"set_park", set_park}, {"controls", controls},
                                {"controls_text", controls_text}, {"set_atmosphere", set_atmosphere}, {"pick", world_pick}, {"probe", world_probe}, {"trace", world_trace}, {"map", world_map},
                                {"shader", world_shader_set}, {"shaders", world_shaders}, {"shader_data", world_shader_data}, {"shader_anchor", world_shader_anchor},
-                               {"shader_cost", world_shader_cost}, {"shader_clock", world_shader_clock}});
+                               {"shader_cost", world_shader_cost}, {"shader_clock", world_shader_clock}, {"view", world_view}, {"view_state", world_view_state}});
     add_functions(L, "travel", {{"locations", locations}, {"levels", levels}, {"go", go}, {"load", load}});
     add_functions(L, "ai", {{"spawn", ai_spawn}, {"clear", ai_clear}, {"count", ai_count}});
     add_functions(L, "session", {{"skaters", skaters}, {"tag", tag}, {"nametags", nametags}, {"joint", session_joint}, {"touch", session_touch},

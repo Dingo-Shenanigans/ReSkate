@@ -31,8 +31,8 @@
 // plugin_shader_compile.h says with what), or a compiled pixel shader container (.cso or .dxbc: DXBC; .dxil: DXIL, signed), as screen_shader_file.h
 // checks. Its bindings, which ReSkate gives it and nothing else:
 //   b0  the cbuffer in `prelude` (the camera the picture was drawn with, last frame's, the measured near distance,
-//       an anchor, a clock, the plugin's 48 values, the picture's brightness eased, the game's view and the size
-//       the scene is drawn at: below the picture's with an upscaler);
+//       an anchor, a clock, the plugin's 48 values, the picture's brightness eased, the game's view, the size the
+//       scene is drawn at (below the picture's with an upscaler), and the world views' cameras (t8 and t9's));
 //   t0  a copy of the world's picture before the shader (float, linear, not tone-mapped);
 //   t1  the world's depth, copied (R32_FLOAT, reversed: 1 at the near plane, 0 far away, 0 the sky; a pixel's
 //       distance along the view is near / depth);
@@ -55,6 +55,9 @@
 //       reskate_last_right.w is 1 (it was drawn last frame); read it where the pixel was then (reskate_last_*) to keep
 //       something from frame to frame, as a game's temporal anti-aliasing does. A shader that asks for it writes
 //       SV_Target1 at every pixel: one it leaves out is not defined next frame;
+//   t8, t9  the world views' pictures (reskate.world.view, views 1 and 2; Extension/Rendering/world_views.h): the world as
+//       another camera sees it, lit and before the game's tone mapping as t0 is (the same measure of light), with
+//       reskate_view_a_* and reskate_view_b_* saying which camera and how the screen lies in it; black without one;
 //   s0  linear filtering, clamped; s1 the nearest pixel, clamped.
 // Its input: SV_Position (pixels) and TEXCOORD0 (0..1 across, y down); its output one float4 at SV_Target0, which
 // replaces the pixel of the world's picture (alpha is not blended), and with `memory` one at SV_Target1 too (t7 next frame).
@@ -116,6 +119,20 @@ cbuffer ReSkateWorld : register(b0) {
     float4 reskate_scene;        // the size the game drew the scene at (pixels) and its width against the picture's: below 1
                                  // with an upscaler (DLSS, FSR), whose picture is that scene made bigger, 1 without; w 1
                                  // (all 0 from a ReSkate before it)
+    float4 reskate_view_a_right_focal; // world view 1 (reskate.world.view, its picture in t8): the camera its picture was
+                                       // drawn with, as the picture's own above: its right, its focal length (its pixels)
+    float4 reskate_view_a_up_width;    // its up, its picture's width
+    float4 reskate_view_a_back_height; // its back, its picture's height
+    float4 reskate_view_a_eye_on;      // where it is; w 1 while there is a picture (all of it 0 without)
+    float4 reskate_view_a_fit;         // a view through a move: the screen position uv is its picture's
+                                       // 0.5 + (uv - 0.5) * xy (1 and 1 for a camera of the plugin's own); 0 and 0
+                                       // while it is drawn of its opening alone (world_views.h's Ask::opening): a
+                                       // pixel's place in it is found by the pixel's direction and its camera then
+    float4 reskate_view_b_right_focal; // world view 2 (t9), the same way
+    float4 reskate_view_b_up_width;
+    float4 reskate_view_b_back_height;
+    float4 reskate_view_b_eye_on;
+    float4 reskate_view_b_fit;
 };
 Texture2D<float4> reskate_picture : register(t0);
 Texture2D<float> reskate_depth : register(t1);
@@ -125,6 +142,8 @@ Texture2D<uint> reskate_stencil : register(t4);
 Texture2D<float4> reskate_body : register(t5);
 Texture2D<float4> reskate_body_ray : register(t6);
 Texture2D<float4> reskate_memory : register(t7);
+Texture2D<float4> reskate_view_a : register(t8); // world view 1's picture, as the game finished it (black without one)
+Texture2D<float4> reskate_view_b : register(t9); // world view 2's
 // reskate_body's w: 1 + the part of the body (Engine/Game/Skater/skater_body.h), 0 off the skater.
 static const float reskate_body_head = 2, reskate_body_left_hand = 4, reskate_body_right_hand = 8;
 // The game's mark in the stencil on every skater and every board: the player's, other players', one dropped on the
@@ -219,4 +238,12 @@ void release() noexcept;
 // From the depth tap's ResourceBarrier hook, before forwarding the game's barrier array.
 using BarrierFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*);
 void on_barriers(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers, BarrierFn original) noexcept;
+
+// The kind of the game's picture the shaders are drawn into: its format, its flags from bit 8, and bit 40 where the
+// game writes it by compute. 0 before one is chosen. A picture of the same kind in another of the game's views is that
+// view's at the same place in its drawing (world_views).
+std::uint64_t picture_kind() noexcept;
+// The kind of a picture the game finished writing from this state: 0 for what is no lit picture of the world (not
+// floating point, with mips or layers, or a depth).
+std::uint64_t picture_kind_of(const D3D12_RESOURCE_DESC& desc, D3D12_RESOURCE_STATES before) noexcept;
 } // namespace dingosdk::world_shader

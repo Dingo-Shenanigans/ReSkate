@@ -8,6 +8,7 @@
 #include "Engine/Game/UI/game_view.h"
 #include "Extension/Skater/no_bail.h"
 #include "Extension/Skater/view_frames.h"
+#include "Extension/Rendering/world_views.h"
 #include <Windows.h>
 #include <atomic>
 #include <bit>
@@ -153,12 +154,15 @@ void observe_view(std::uintptr_t view) {
     auto& s = state();
     std::uint32_t kind{};
     if (!memory::peek(view - build::view_kind_back, kind) || kind != build::main_view_kind) return;
-    const std::uint64_t frame = s.view_frame.fetch_add(1, std::memory_order_acq_rel) + 1;
     std::array<std::byte, build::view_size> data{};
-    if (!memory::peek_bytes(view, data.data(), data.size())) return;
+    const bool read = memory::peek_bytes(view, data.data(), data.size());
     std::array<float, 16> camera{};
+    if (read) std::memcpy(camera.data(), data.data() + build::view_camera_offset, sizeof(camera));
+    // (A view a plugin added beside the game's own is a copy of it, kind and all: not the main picture's, and not numbered.)
+    if (read && world_views::added_camera(camera)) return;
+    const std::uint64_t frame = s.view_frame.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (!read) return;
     float radians{};
-    std::memcpy(camera.data(), data.data() + build::view_camera_offset, sizeof(camera));
     std::memcpy(&radians, data.data() + build::view_fov_offset, sizeof(radians));
     float near_plane{}, far_plane{};
     std::memcpy(&near_plane, data.data() + build::view_near_offset, sizeof(near_plane));

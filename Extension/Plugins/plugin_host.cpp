@@ -280,6 +280,9 @@ void Host::follow_game() {
         return std::any_of(entries_.begin(), entries_.end(),
             [&](const auto& item) { return item.second.plugin && item.second.plugin->has(permission); });
     };
+    // (Before any plugin's tick: a plugin's first view then finds the game's hooks in. 2026-12-16, a plugin was stopped
+    // for a tick of over a second while they went in at its first view.)
+    if (wants("world.view")) game.prepare_world_views();
     const auto each = [&](const auto& tell) {
         for (auto& [id, entry] : entries_) {
             if (!entry.plugin) continue;

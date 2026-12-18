@@ -1411,6 +1411,41 @@ public:
     virtual std::optional<double> world_shader_cost(std::string_view /*plugin*/) { return std::nullopt; }
     // The world shader's clock (its reskate_clock.x): seconds, from 0 again every 1000.
     virtual double world_shader_clock() { return 0; }
+    // Another view of the world, drawn by the game each frame beside its own and given to the plugins' world shaders
+    // as a picture (reskate.world.view; Extension/Rendering/world_views.h): a camera of the plugin's own, or the game's
+    // camera of each frame carried through a rigid move (a point p goes to to + rotation * (p - from)): what is seen
+    // through a doorway to somewhere else, or in a mirror's place. Held 300 ms, so said every tick; `world_view_slots` of
+    // them at once, among all plugins. Empty, or why it is not drawn.
+    struct WorldView {
+        bool through{};                     // the game's camera, carried through the move below
+        std::array<float, 16> pose{};       // otherwise the plugin's camera: rows right, up, back and position
+        float fov{};                        // and its vertical field of view in degrees (0: the game's camera's)
+        Vec3 from{}, to{};
+        std::array<float, 4> rotation{0, 0, 0, 1};
+        bool clipped{};                     // only what is in front of a plane is drawn: the one through
+        Vec3 clip_point{}, clip_normal{};   // clip_point, whose normal points at what is drawn
+        bool clip_strict{};                 // brought out to the opening's farthest point, not the view's nearest
+        float scale{0.5f};                  // its picture's size against the game's own
+        bool opening{};                     // a view through a move takes in only the opening at `to`: its half width
+        Vec3 opening_right{}, opening_up{}; // and half height there, as vectors
+        float shadows{1};                   // how far its sun shadows reach against the game's own view's (0: none)
+        bool seen_through{true};            // particles, glass and flares are drawn in it
+        std::uint32_t keep_ms{5000};        // its texture kept this long after it was last drawn
+    };
+    static constexpr int world_view_slots = 2; // views among all plugins at once, places 1 to this (shared: one plugin's at a time)
+    virtual std::string world_view(std::string_view /*plugin*/, int /*slot*/, std::optional<WorldView>) { return unavailable; }
+    // "off", "waiting" (asked for, no picture yet), "drawn" or "refused" (and why); its picture's size, and how old
+    // the newest one is (ms; -1 without one).
+    struct WorldViewState {
+        std::string state{"off"}, why;
+        int width{}, height{};
+        double age_ms{-1};
+        bool fitted{}; // drawn of its opening alone now, not whole
+    };
+    virtual WorldViewState world_view_state(std::string_view /*plugin*/, int /*slot*/) { return {}; }
+    // Whatever world views need made ready (the game's hooks), on ReSkate's own tick while a loaded plugin may ask for
+    // views: their first one then costs that plugin's handler nothing more than any other.
+    virtual void prepare_world_views() {}
     // A hand slaps the lens, while this plugin has the look.
     virtual std::string screen_slap(std::string_view /*plugin*/) { return unavailable; }
     // The skater bails as from a slam of `force` (0.5 to 3); not in a throwdown. While No Bail protects
