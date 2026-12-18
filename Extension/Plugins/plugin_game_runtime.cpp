@@ -400,9 +400,8 @@ public:
         return world_entities::set(plugin, id, std::string(asset), matrix, hidden,
                                    world_entities::Attach{attach->player, attach->joint, attach->upright, attach->turn, attach->ground, attach->lead}, solid);
     }
-    // Where a skater's joint is (world_entities' attach): the local skater's where it is drawn (its pose as
-    // evaluated, moved with the placement the body physics has given it since), another player's as the
-    // session draws it.
+    // Where a skater's joint is (world_entities' attach): the local skater's as last drawn (skater_animation.h
+    // joint_as_drawn), led on by the attach's lead (joint_led); another player's as the session draws it.
     static std::optional<world_entities::Matrix> joint_matrix(std::uint64_t player, std::uint16_t joint, float lead) noexcept {
         try {
             std::array<float, 3> position{};

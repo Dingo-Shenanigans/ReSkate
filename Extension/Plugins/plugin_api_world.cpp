@@ -803,8 +803,8 @@ struct WorldApi {
     // number, by its 16 hex digit key (the 64-bit key a material lists it by); nil lets the key go. Only
     // this object draws with it, over its blueprint's materials. The keys it holds are fixed when its
     // first values reach it: give every key at once (one added or let go later has it made again). A world
-    // object made from a blueprint is also made again for new values: give them only when they change. At most 64
-    // calls a tick.
+    // object made from a blueprint is also made again for new values: give them only when they change. At most 16
+    // keys an object and 64 calls a tick. True, or false and why.
     static int entities_set_parameter(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "world.entities", "reskate.entities.set_parameter");
@@ -1800,12 +1800,14 @@ struct WorldApi {
     // a plugin can ease the look in and out. `twist` (0 to 1.5, 1 if none; with a hunch): how
     // far the hips, back and shoulders turn toward the way it points, times its turn from the way the body faces:
     // over 1 they turn past it, so a hand holding it off to the far side does not reach across the chest. `hips`
-    // (0 to 1, 0.25 if none): the hips' share of that turn, the back, shoulders and head the rest; at 0 the legs and
-    // feet stay as the animation has them (riding, the feet on the board). `hand_out` (0 to 0.5 m, 0.24 if none): the
-    // holding hand kept at least this far out in front of the shoulder, along the aim. `body_room` (0 to 0.4 m, 0.24 if
+    // (0 to 1, 0.25 if none; with a hunch): the hips' share of that turn, the back, shoulders and head the rest; at 0 the
+    // legs and feet stay as the animation has them (riding, the feet on the board) unless a crouch, a turn or a step moves them. `hand_out` (0 to 0.5 m, 0.24 if none): the
+    // holding hand kept about this far out in front of the shoulder at least, along the aim (less aimed up, and toward
+    // its own side). `body_room` (0 to 0.4 m, 0.24 if
     // none; 0 for none): the arms kept out of a column through the hips and chest this wide (inside the shoulders), so a
     // thing can be held in close. `elbow` (a vector: out to the arm's own side, down, back; each -2 to 2, {0.8, 0.45,
-    // 0.35} if none): which way the elbows bend, as weights (down and back for a relaxed hold low in front of the hips).
+    // 0.35} if none; not all 0): which way the elbows bend, as weights (down and back for a relaxed hold low in front of
+    // the hips).
     // `support_elbow` (as `elbow`; with both): the other arm's, when it reaches across the body another way. `head` (0 to 1,
     // 1 if none; with a hunch): how much of its bend and turn the neck and head take (low: the chest turned to the aim,
     // the head not turned or tipped past it).
@@ -2426,7 +2428,7 @@ struct WorldApi {
         for (int i = 0; i < 4; ++i) {
             lua_rawgeti(L, index, i + 1);
             const double v = luaL_checknumber(L, -1);
-            if (!(std::abs(v) <= 1e6)) luaL_error(L, "a rotation is 4 finite numbers {x, y, z, w}");
+            if (!(std::abs(v) <= 1e6)) luaL_error(L, "a rotation is 4 finite numbers {x, y, z, w}, each at most 1e6");
             d[static_cast<std::size_t>(i)] = v;
             lua_pop(L, 1);
         }
@@ -4353,7 +4355,10 @@ struct WorldApi {
                     lua_rawgeti(L, list, i);
                     if (!lua_istable(L, -1)) luaL_error(L, "a world shader's follow is {object = id, at = n} each");
                     lua_getfield(L, -1, "object");
-                    const std::uint32_t id = entity_id(L, lua_gettop(L));
+                    const double object = lua_type(L, -1) == LUA_TNUMBER ? lua_tonumber(L, -1) : 0;
+                    if (!(object >= 1 && object <= 2147483647.0) || std::floor(object) != object)
+                        luaL_error(L, "a followed object's object is an id, a whole number from 1");
+                    const auto id = static_cast<std::uint32_t>(object);
                     lua_pop(L, 1);
                     lua_getfield(L, -1, "at");
                     const double at = lua_type(L, -1) == LUA_TNUMBER ? lua_tonumber(L, -1) : -1;

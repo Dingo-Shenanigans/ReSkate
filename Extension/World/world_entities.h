@@ -76,7 +76,8 @@ void remove_piece(std::string_view owner, std::uint32_t id);
 bool piece_ready(std::string_view owner, std::uint32_t id);
 void set_physics(const Physics& physics) noexcept;
 // Where a skater's joint is in the world now, or empty (set by the runtime: the local skater's pose
-// and the session's drawn poses). Called on the client thread.
+// and the session's drawn poses). `lead`: the Attach's (the local skater's joints only). Called on the
+// client thread.
 using JointSource = std::optional<Matrix> (*)(std::uint64_t player, std::uint16_t joint, float lead) noexcept;
 void set_joint_source(JointSource source) noexcept;
 

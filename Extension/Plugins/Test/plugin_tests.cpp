@@ -1053,7 +1053,7 @@ struct FakeGame final : Game {
         calls.push_back(std::format("entity {} {} {} {:.2f} {:.2f} {:.2f} {:.2f}{}{}", plugin, id, asset, m[12], m[13], m[14], m[8], hidden ? " hidden" : "",
                                     attach ? std::format(" on {} {}{}{}{}", attach->player, attach->joint, attach->upright ? " upright" : "", attach->turn ? "" : " held",
                                                      attach->ground > 0 ? std::format(" ground {:.1f}", attach->ground) : std::string{}) +
-                                                (attach && attach->lead > 0 ? std::format(" lead {:.2f}", attach->lead) : std::string{}) : std::string{}) +
+                                                (attach->lead > 0 ? std::format(" lead {:.2f}", attach->lead) : std::string{}) : std::string{}) +
                         (solid ? "" : " ghost"));
         return {};
     }
@@ -7173,6 +7173,11 @@ void plugins_place_world_entities() {
         assert(not pcall(reskate.entities.set_parameter, 1, "colour", 1), "a key is 16 hex digits")
         assert(not pcall(reskate.entities.set_parameter, 1, "76b3c2fcfed1176e", {r = 1, g = 0}), "a colour is r, g, b")
         assert(not pcall(reskate.entities.set_parameter, 1, "76b3c2fcfed1176e", 0 / 0), "a finite value")
+        assert(not pcall(reskate.entities.set_parameter, 1, "76b3c2fcfed1176e", 2e6), "a value at most 1e6")
+        -- (Four asked so far this tick, the one of an object not set among them: 64 in all.)
+        for i = 1, 60 do assert(reskate.entities.set_parameter(1, "76b3c2fcfed1176e", i)) end
+        local more, why = reskate.entities.set_parameter(1, "76b3c2fcfed1176e", 61)
+        assert(not more and why:find("more than 64 times"), "64 a tick")
         reskate.entities.remove(2)
         assert(reskate.entities.status(2) == nil and reskate.entities.ready())
         reskate.log("placed")
@@ -7192,6 +7197,8 @@ void plugins_place_world_entities() {
     check(game.called("entity parameter props 1 76b3c2fcfed1176e 1.00 0.50 0.00") && game.called("entity parameter props 1 83a4900ad385a0ce 120.00") &&
               game.called("entity parameter props 1 83a4900ad385a0ce let go"),
           "an object's own colour and number, and one let go\n" + environment.all());
+    check(game.called("entity parameter props 1 76b3c2fcfed1176e 60.00") && !game.called("entity parameter props 1 76b3c2fcfed1176e 61.00"),
+          "A parameter past 64 a tick never reaches the game\n" + environment.all());
     host.apply({});
     check(game.called("entities clear props"), "A plugin's objects go with it");
     // Without the permission, refused.
@@ -8225,7 +8232,8 @@ void plugins_carry_and_take_a_step_in_the_camera_cycle() {
           "Carried in both hands for the others, in one, and let go\n" + environment.all());
     check(game.called("carry support filmer 0.02 -0.05 0.10"), "The other hand moved where it takes the item\n" + environment.all());
     check(game.called("carry held filmer exact look 0.0 1.2 -0.1"), "Held where asked, the face on it\n" + environment.all());
-    check(game.called("carry hips filmer 0.00") && !game.called("carry hips filmer 0.25"), "The hips left out of the turn only when asked\n" + environment.all());
+    check(game.called("carry hips filmer 0.00") && !game.called("carry hips filmer 0.25") &&
+              std::count_if(game.calls.begin(), game.calls.end(), [](const std::string& call) { return call.starts_with("carry hips filmer"); }) == 1, "The hips left out of the turn only when asked\n" + environment.all());
     check(game.called("carry close filmer out 0.05 room 0.00 elbow 0.30 1.00 0.90"), "Held in close, the elbows down and back\n" + environment.all());
     check(game.called("carry support elbow filmer 0.80 0.80 0.00 head 0.20"), "The other arm's elbow its own way, the head held\n" + environment.all());
     check(game.called("carry look weight filmer 0.40"), "The look eased in\n" + environment.all());

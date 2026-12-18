@@ -1100,7 +1100,7 @@ public:
         Vec3 support{}; // with both: the other hand moved from where it takes the item, in the item's frame
         bool exact{};   // the front held at `front` itself, not on the aim's own sweep
         std::optional<Vec3> look_at; // the face turned to look at this point
-        float look_weight{1};        // how far of the way
+        float look_weight{1};        // how far of the way to look_at (0 to 1)
         std::array<float, 4> aim{0, 0, 0, 1};
         Vec3 front_from_grip{};
         // Worn on the hand: the item's rotation in the hand joint's frame, and its grip from the hand joint.

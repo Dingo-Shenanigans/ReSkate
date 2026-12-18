@@ -3509,6 +3509,9 @@ std::string set_data(std::string_view owner, std::shared_ptr<const std::string> 
             const std::size_t room_floats4 = sh->data_most / 16, floats4 = bytes->size() / 16;
             if (*at > room_floats4 || floats4 > room_floats4 - *at) return "a world shader's data, with the float4s from " + std::to_string(*at) + ", is " + room();
             const std::size_t end = (*at + floats4) * 16;
+            // (The same as it holds: nothing new for the shader to take, as an object followed and standing still gives
+            // every tick.)
+            if (sh->data.size() >= end && std::memcmp(sh->data.data() + *at * 16, bytes->data(), bytes->size()) == 0) return {};
             if (sh->data.size() < end) sh->data.resize(end, '\0');
             std::memcpy(sh->data.data() + *at * 16, bytes->data(), bytes->size());
         }
