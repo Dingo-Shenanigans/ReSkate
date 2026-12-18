@@ -398,17 +398,18 @@ public:
         if (!attach) return world_entities::set(plugin, id, std::string(asset), matrix, hidden, std::nullopt, solid);
         world_entities::set_joint_source(&joint_matrix);
         return world_entities::set(plugin, id, std::string(asset), matrix, hidden,
-                                   world_entities::Attach{attach->player, attach->joint, attach->upright, attach->turn, attach->ground}, solid);
+                                   world_entities::Attach{attach->player, attach->joint, attach->upright, attach->turn, attach->ground, attach->lead}, solid);
     }
-    // Where a skater's joint is (world_entities' attach): the local skater's as its pose is evaluated,
-    // another player's as the session draws it.
-    static std::optional<world_entities::Matrix> joint_matrix(std::uint64_t player, std::uint16_t joint) noexcept {
+    // Where a skater's joint is (world_entities' attach): the local skater's where it is drawn (its pose as
+    // evaluated, moved with the placement the body physics has given it since), another player's as the
+    // session draws it.
+    static std::optional<world_entities::Matrix> joint_matrix(std::uint64_t player, std::uint16_t joint, float lead) noexcept {
         try {
             std::array<float, 3> position{};
             std::array<float, 4> q{0, 0, 0, 1};
             float scale = 1;
             if (!player) {
-                const auto at = skater_animation::joint(joint);
+                const auto at = lead > 0 ? skater_animation::joint_led(joint, lead) : skater_animation::joint_as_drawn(joint);
                 if (!at) return std::nullopt;
                 position = at->position, q = at->rotation, scale = at->scale[0];
             } else {
@@ -1986,17 +1987,26 @@ public:
         g.support = goal->support;
         g.exact = goal->exact;
         g.look_at = goal->look_at;
+        g.look_weight = goal->look_weight;
         g.front = goal->front;
         g.aim = goal->aim;
         g.front_from_grip = goal->front_from_grip;
         if (goal->worn) g.worn = carry::Grip{goal->worn->first, goal->worn->second};
+        if (goal->support_worn) g.support_worn = carry::Grip{goal->support_worn->first, goal->support_worn->second};
         g.weight = goal->weight;
         g.crouch = goal->crouch;
         g.hunch = goal->hunch;
+        g.twist = goal->twist;
+        g.hips = goal->hips;
         g.still = goal->still;
         g.turn = goal->turn;
         g.step = goal->step;
         g.step_phase = goal->step_phase;
+        g.hand_out = goal->hand_out;
+        g.body_room = goal->body_room;
+        g.elbow = goal->elbow;
+        g.support_elbow = goal->support_elbow;
+        g.head = goal->head;
         skater_animation::carry(g, goal->push_straightens, shown_of(goal->shown));
         return {};
     }

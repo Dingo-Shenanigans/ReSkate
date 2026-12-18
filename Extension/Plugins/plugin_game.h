@@ -433,6 +433,7 @@ public:
         bool upright{}; // level at the joint, turned only by its heading
         bool turn{true}; // false: the joint's position only, the transform's rotation in the world
         float ground{};  // metres below the joint to find the floor in, 0 none
+        float lead{};    // 0 to 1: placed ahead by that much of the joint's last motion (world_entities.h Attach)
     };
     virtual std::string entity_set(std::string_view /*plugin*/, std::uint32_t, std::string_view, const std::array<float, 16>&, bool,
                                    std::optional<EntityAttach> /*attach*/, bool /*solid*/) {
@@ -1091,11 +1092,18 @@ public:
         Vec3 support{}; // with both: the other hand moved from where it takes the item, in the item's frame
         bool exact{};   // the front held at `front` itself, not on the aim's own sweep
         std::optional<Vec3> look_at; // the face turned to look at this point
+        float look_weight{1};        // how far of the way
         std::array<float, 4> aim{0, 0, 0, 1};
         Vec3 front_from_grip{};
         // Worn on the hand: the item's rotation in the hand joint's frame, and its grip from the hand joint.
         std::optional<std::pair<std::array<float, 4>, Vec3>> worn;
-        float weight{1}, crouch{}, hunch{}, turn{}, step{}, step_phase{};
+        // With both: the other hand's grip, the same way (it is turned on the item, its grip at the support point).
+        std::optional<std::pair<std::array<float, 4>, Vec3>> support_worn;
+        float weight{1}, crouch{}, hunch{}, twist{1}, hips{0.25f}, turn{}, step{}, step_phase{};
+        float hand_out{0.24f}, body_room{0.24f}; // (Extension/Skater/carry.h Goal's)
+        Vec3 elbow{0.8f, 0.45f, 0.35f};
+        std::optional<Vec3> support_elbow;
+        float head{1};
         bool still{}, push_straightens{};
         Shown shown{};
     };
