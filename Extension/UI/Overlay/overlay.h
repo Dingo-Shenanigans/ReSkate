@@ -735,6 +735,8 @@ bool keyboard_shortcuts_allowed() noexcept;
 // Whether the ReSkate menu is open, as a side sheet or a window (not the console, the park editor or a
 // plugin's screen). Any thread, without the render lock DingoSDKOverlayGetStatus takes.
 bool menu_visible() noexcept;
+// Whether the park editor is up. Any thread.
+bool park_editor_visible() noexcept;
 
 // A short message in the top-left corner of the game window: a title line and
 // optional detail, stacked under earlier ones and fading out on their own

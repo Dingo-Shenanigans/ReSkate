@@ -727,7 +727,7 @@ struct FakeGame final : Game {
         return {};
     }
     // (The 1 key, 0x31, is the one held: a string "1" must ask for it, and the number 1 for the left mouse button.)
-    bool key_down(int key) override { return key == 0x31; }
+    bool key_down(int key) override { return key == 0x31 || held_keys.contains(key); }
     bool mouse_held{};
     std::optional<MouseMotion> mouse_motion(std::string_view, bool hold) override {
         mouse_held = hold;
@@ -1740,6 +1740,18 @@ struct FakeGame final : Game {
         return {};
     }
     std::vector<std::pair<std::string, std::string>> take_presses() override { return std::exchange(presses, {}); }
+    // ui.open_url and audio.game_mute, as asked.
+    std::vector<std::string> opened_urls;
+    std::set<int> held_keys; // the mouse and keys the player holds, for key_down
+    std::string open_url(std::string_view, const std::string& url) override {
+        opened_urls.push_back(url);
+        return {};
+    }
+    std::vector<std::pair<std::string, bool>> mutes;
+    std::string game_mute(std::string_view plugin, bool muted) override {
+        mutes.emplace_back(std::string(plugin), muted);
+        return {};
+    }
     void release(std::string_view plugin) override {
         released.emplace_back(plugin);
         score_lines.release(plugin);
@@ -10554,6 +10566,199 @@ void a_plugin_reads_the_replay_time() {
     check(environment.logged("replay time now 12.5"), "The playhead is read\n" + environment.all());
 }
 
+// ui.open_url: https pages of its domains, from its own page or screen only, one in 3 s.
+void a_plugin_opens_its_own_pages_in_the_browser() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    host.apply({package("linker", {{manifest_file, R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["links", "net.http", "menu", "console"],
+                                                     "domains": ["thunderstore.io"]})"}, {"plugin/main.lua", R"lua(
+        local ok, why = reskate.ui.open_url("https://thunderstore.io/c/reskate/")
+        reskate.log("outside a page: " .. tostring(ok) .. " " .. tostring(why))
+        for _, bad in {"http://thunderstore.io/", "https://example.com/", "https://user@thunderstore.io/", "https://thunderstore.io:8080/",
+                       "https://thunderstore.io/a b", 'https://thunderstore.io/"', "javascript:alert(1)"} do
+            assert(not pcall(reskate.ui.open_url, bad), "refused: " .. bad)
+        end
+        reskate.menu.page("Links", function(ui)
+            if ui:button("open", "Open") then
+                reskate.log("first " .. tostring(reskate.ui.open_url("https://THUNDERSTORE.io/c/reskate/")))
+                local again, why = reskate.ui.open_url("https://thunderstore.io/x")
+                reskate.log("again " .. tostring(again) .. " " .. tostring(why))
+            end
+        end)
+    )lua"}}),
+                package("linkless", {{manifest_file, R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["net.http"], "domains": ["thunderstore.io"]})"},
+                                     {"plugin/main.lua", R"(
+        local ok, why = pcall(reskate.ui.open_url, "https://thunderstore.io/")
+        assert(not ok and why:find("links"), why)
+        reskate.log("refused without links")
+    )"}})});
+    running(host, "linker", environment);
+    running(host, "linkless", environment);
+    check(environment.logged("outside a page: false a web page opens only from the plugin's own screen or menu page") &&
+              environment.logged("[linkless] refused without links") && game.opened_urls.empty(),
+          "A page opens only from the plugin's own page, and only with the permission\n" + environment.all());
+    environment.panels_open = true;
+    environment.actions.push_back({"linker", "Links", "open"});
+    ticks(host, environment, 3);
+    check(game.opened_urls.empty() && environment.logged("first false"), "Not without the player's own click\n" + environment.all());
+    game.held_keys.insert(1); // the left mouse button
+    ticks(host, environment, 1);
+    game.held_keys.clear();
+    environment.actions.push_back({"linker", "Links", "open"});
+    ticks(host, environment, 3);
+    check(game.opened_urls == std::vector<std::string>{"https://THUNDERSTORE.io/c/reskate/"} && environment.logged("first true") &&
+              environment.logged("again false a web page was just opened"),
+          "A press opens one page, and a second right after is refused\n" + environment.all());
+}
+
+// audio.game_mute: asked and let go, and let go for it when the plugin goes.
+void a_plugin_mutes_the_game() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    host.apply({script("muter", R"(
+        assert(not pcall(reskate.audio.game_mute, 1), "on is a boolean")
+        assert(reskate.audio.game_mute(true))
+        assert(reskate.audio.game_mute(true), "asking again is no change")
+        local ok, why = reskate.audio.game_mute(false)
+        assert(not ok and why:find("once a second"), tostring(why))
+    )", R"("audio.game_mute", "overlay")"), script("unmuted", R"(
+        local ok, why = pcall(reskate.audio.game_mute, true)
+        assert(not ok and why:find("audio.game_mute"), why)
+    )", R"("audio")")});
+    running(host, "muter", environment);
+    running(host, "unmuted", environment);
+    const std::vector<std::pair<std::string, bool>> asked{{"muter", true}, {"muter", true}};
+    check(game.mutes == asked && environment.toasts.size() == 1, "The mute is asked, changed once a second, said once, and refused without the permission");
+}
+
+// secrets: kept for its own hosts, sent only there in a header, never read back.
+void a_plugin_keeps_sign_ins_it_cannot_read() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    const auto manifest_text = R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["secrets", "net.http", "console"],
+                                   "domains": ["thunderstore.io", "api.github.com"]})";
+    host.apply({package("keeper", {{manifest_file, manifest_text}, {"plugin/main.lua", R"(
+        assert(reskate.secrets.get == nil and reskate.secrets.read == nil, "a sign-in is never read back")
+        assert(not pcall(reskate.secrets.set, "token", "abc", {"example.com"}), "only its own hosts")
+        assert(not pcall(reskate.secrets.set, "Token", "abc", {"thunderstore.io"}), "a plain name")
+        assert(not pcall(reskate.secrets.set, "token", "", {"thunderstore.io"}), "not empty")
+        assert(not pcall(reskate.secrets.set, "token", "a\nb", {"thunderstore.io"}), "printable")
+        assert(not pcall(reskate.secrets.set, "token", "abc", {}), "a host or more")
+        assert(reskate.secrets.has("token") == false and reskate.secrets.fingerprint("token") == nil)
+        assert(reskate.secrets.set("token", "tss_secret_value", {"Thunderstore.io"}))
+        assert(reskate.secrets.has("token"))
+        local print = reskate.secrets.fingerprint("token")
+        assert(type(print) == "string" and #print == 16 and not print:find("secret"), tostring(print))
+        assert(reskate.http.request({url = "https://thunderstore.io/api/x", headers = {Authorization = {secret = "token", prefix = "Bearer "}}},
+                                   function() end))
+        assert(not pcall(reskate.http.request, {url = "https://api.github.com/x", headers = {Authorization = {secret = "token"}}}, function() end),
+               "not to a host it was not kept for")
+        assert(not pcall(reskate.http.request, {url = "https://thunderstore.io/x", headers = {Authorization = {secret = "missing"}}}, function() end),
+               "not one there is none of")
+        assert(not pcall(reskate.http.request, {url = "https://thunderstore.io/x", headers = {Accept = {secret = "token"}}}, function() end),
+               "only in a sign-in header, never one a site might echo")
+        reskate.console.command("forget", "", function()
+            assert(reskate.secrets.forget("token"))
+            reskate.log("after forget " .. tostring(reskate.secrets.has("token")))
+        end)
+    )"}}),
+                package("snoop", {{manifest_file, R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["secrets"]})"}, {"plugin/main.lua", R"(
+        reskate.log("snoop sees " .. tostring(reskate.secrets.has("token")))
+    )"}}),
+                package("plain", {{manifest_file, R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["net.http"], "domains": ["thunderstore.io"]})"},
+                                  {"plugin/main.lua", R"(
+        assert(not pcall(reskate.secrets.has, "token"), "needs secrets")
+        local ok, why = pcall(reskate.http.request, {url = "https://thunderstore.io/x", headers = {Authorization = {secret = "token"}}}, function() end)
+        assert(not ok and why:find("secrets"), why)
+        reskate.log("plain refused")
+    )"}})});
+    running(host, "keeper", environment);
+    running(host, "snoop", environment);
+    running(host, "plain", environment);
+    check(environment.logged("[snoop] snoop sees false") && environment.logged("[plain] plain refused"),
+          "Another plugin sees none of its sign-ins, and one without the permission uses none\n" + environment.all());
+    check(environment.requests.size() == 1 && environment.requests[0].host == "thunderstore.io" &&
+              environment.requests[0].headers == std::vector<std::pair<std::string, std::string>>{{"Authorization", "Bearer tss_secret_value"}},
+          "The sign-in goes in the header of a request to its host\n" + environment.all());
+    const auto kept = scratch / "storage" / "keeper" / "secrets.json";
+    std::ifstream in(kept, std::ios::binary);
+    const std::string on_disk((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    check(!on_disk.empty() && on_disk.find("tss_secret_value") == std::string::npos && on_disk.find("thunderstore.io") != std::string::npos,
+          "It is kept encrypted, with its hosts");
+    check(host.run_console("forget") && environment.logged("after forget false"), "It is forgotten\n" + environment.all());
+}
+
+// net.upload: a file of its folders sent to an address the answer to one of its requests named.
+void a_plugin_uploads_a_file_where_its_site_says() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    // (The fake places a data file at data/<plugin>/<path>, from where the test runs.)
+    const auto before = std::filesystem::current_path();
+    std::filesystem::create_directories(scratch / "upload");
+    std::filesystem::current_path(scratch / "upload");
+    write(std::filesystem::path("data") / "uploader" / "pack.zip", std::string(1000, 'z'));
+    game.files["uploader/pack.zip"] = std::string(1000, 'z');
+    host.apply({package("uploader", {{manifest_file, R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["net.http", "net.upload", "files", "console"],
+                                                       "domains": ["thunderstore.io"], "upload_hosts": ["*.example.net"]})"}, {"plugin/main.lua", R"(
+        local issued = reskate.http.request({url = "https://thunderstore.io/initiate/", method = "POST", body = "{}"}, function(status, body)
+            reskate.log("issued " .. status)
+        end)
+        reskate.console.command("put", "", function()
+            local part = "https://storage.example.net/b/part1?sig=abc&n=1"
+            assert(not pcall(reskate.http.request, {url = "https://storage.example.net/elsewhere", method = "PUT", issued_by = issued, body_file = "pack.zip"},
+                             function() end), "only an address the answer named")
+            assert(not pcall(reskate.http.request, {url = "https://evil.example.org/x", method = "PUT", issued_by = issued, body_file = "pack.zip"},
+                             function() end), "only to its upload hosts, whatever the answer named")
+            assert(not pcall(reskate.http.request, {url = part, method = "PUT", issued_by = 1.5, body_file = "pack.zip"}, function() end), "an id")
+            assert(not pcall(reskate.http.request, {url = part, method = "PUT", issued_by = issued, body_file = "pack.zip",
+                                                    headers = {X = "y"}}, function() end), "nothing of the plugin's beside it")
+            assert(not pcall(reskate.http.request, {url = part, method = "POST", issued_by = issued, body_file = "pack.zip"}, function() end), "a PUT")
+            assert(not pcall(reskate.http.request, {url = part, method = "PUT", issued_by = issued, body = "x"}, function() end), "a file")
+            assert(not pcall(reskate.http.request, {url = part, method = "PUT", issued_by = issued + 7, body_file = "pack.zip"}, function() end),
+                   "an answer it had")
+            assert(not pcall(reskate.http.request, {url = part, method = "PUT", issued_by = issued, body_file = "pack.zip", offset = 900, length = 200},
+                             function() end), "within the file")
+            local id = reskate.http.request({url = part, method = "PUT", issued_by = issued, body_file = "pack.zip", offset = 100, length = 500,
+                                             content_md5 = true}, function(status, body, err, headers)
+                reskate.log(string.format("put %d body %q etag %s other %s", status, body, tostring(headers.etag), tostring(headers["x-secret"])))
+            end)
+            assert(id, "sent")
+            assert(not pcall(reskate.http.request, {url = "https://storage.example.net/b/part1?sig=abc&n=1", method = "PUT", issued_by = id,
+                                                    body_file = "pack.zip"}, function() end), "an upload's own answer names nothing")
+            reskate.log("put sent")
+        end)
+    )"}}),
+                package("noupload", {{manifest_file, R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["net.http", "files"], "domains": ["thunderstore.io"]})"},
+                                     {"plugin/main.lua", R"(
+        local ok, why = pcall(reskate.http.request, {url = "https://storage.example.net/x", method = "PUT", issued_by = 1, body_file = "a.zip"}, function() end)
+        assert(not ok and why:find("net.upload"), why)
+        reskate.log("upload refused")
+    )"}})});
+    running(host, "uploader", environment);
+    check(environment.logged("[noupload] upload refused"), "No upload without net.upload\n" + environment.all());
+    check(environment.requests.size() == 1, "The first request is made");
+    environment.responses.push_back({environment.requests[0].id, "uploader", 201,
+                                     R"({"user_media": {"uuid": "u"}, "upload_urls": [{"url": "https:\/\/storage.example.net\/b\/part1?sig=abc&n=1", "offset": 0},
+                                         {"url": "https:\/\/evil.example.org\/x"}]})", ""});
+    ticks(host, environment, 1);
+    const bool ran = host.run_console("put");
+    std::filesystem::current_path(before);
+    check(ran && environment.logged("put sent"), "The part goes where the answer said\n" + environment.all());
+    check(environment.requests.size() == 2, "One part was sent");
+    const auto& put = environment.requests[1];
+    check(put.method == "PUT" && put.host == "storage.example.net" && put.path == "/b/part1?sig=abc&n=1" && put.headers.empty() && put.body.empty() &&
+              put.body_file == std::filesystem::path("data") / "uploader" / "pack.zip" && put.body_offset == 100 && put.body_length == 500 &&
+              put.content_md5 && !put.follow,
+          "It sends that part of the file, with its MD5 and nothing of the plugin's");
+    environment.responses.push_back({put.id, "uploader", 200, "storage says something", "", {{"etag", "\"e1\""}, {"x-secret", "s"}}});
+    ticks(host, environment, 1);
+    check(environment.logged("put 200 body \"\" etag \"e1\" other nil"), "An upload's answer is its status and ETag alone\n" + environment.all());
+}
+
 void timers_run_when_due() {
     TestEnvironment environment;
     Host host(environment, Side::client);
@@ -11167,6 +11372,10 @@ int main() {
         run(a_variant_can_wait_for_the_next_launch);
         run(a_plugin_holds_a_trainer_preset);
         run(a_plugin_reads_the_replay_time);
+        run(a_plugin_opens_its_own_pages_in_the_browser);
+        run(a_plugin_mutes_the_game);
+        run(a_plugin_keeps_sign_ins_it_cannot_read);
+        run(a_plugin_uploads_a_file_where_its_site_says);
         run(the_skater_surface_sound_is_set_for_some_fields);
         run(the_skater_air_and_foot_sounds_are_kept_quiet_and_given_back);
         run(the_time_of_day_and_world_controls_are_read);

@@ -24,6 +24,10 @@ constexpr Capability capabilities[] = {
     {"settings.write", "SETTINGS", Risk::red, "Change your game settings, such as volume and graphics"},
     {"settings.read", "SETTINGS", Risk::grey, "Read your game settings"},
     {"net.http", "WEB", Risk::red, "Send requests over the internet"},
+    // Red: a file of its own folders goes wherever one of its sites says.
+    {"net.upload", "WEB", Risk::red, "Upload any data it writes to its upload hosts"},
+    {"links", "WEB", Risk::amber, "Open pages of its sites in your web browser when you click"},
+    {"secrets", "WEB", Risk::grey, "Keep sign-ins for its sites, encrypted on your PC, and send them to those sites"},
     {"net.session", "PLAYERS", Risk::red, "Send messages to the same plugin on other players' games"},
     {"throwdowns", "PLAYERS", Risk::red, "Host and manage throwdowns"},
     {"session.skaters", "PLAYERS", Risk::amber, "Hide, touch and read other players' skaters"},
@@ -97,6 +101,7 @@ constexpr Capability capabilities[] = {
     {"music.listen", "SOUND", Risk::grey, "Read your music's loudness, spectrum and beat"},
     // Amber, though it only reads: other players' voice chat is in the game's sound.
     {"game.listen", "SOUND", Risk::amber, "Read the loudness, spectrum and beat of all the game's sound, voice chat included"},
+    {"audio.game_mute", "SOUND", Risk::amber, "Mute the game's sound, voice chat included"},
     {"audio", "SOUND", Risk::grey, "Play, stop and adjust sounds"},
     {"audio.ui", "SOUND", Risk::grey, "Play interface sounds"},
     {"files", "FILES", Risk::amber, "Read and write files in its own data folder"},
@@ -237,6 +242,11 @@ std::vector<PermissionGroup> permission_groups(const Manifest& manifest) {
             for (const auto& folder : manifest.folders) text += (&folder == &manifest.folders.front() ? "" : ", ") + folder;
             text += ')';
         }
+        if (capability.permission == "net.upload" && !manifest.upload_hosts.empty()) {
+            text += " (";
+            for (const auto& host : manifest.upload_hosts) text += (&host == &manifest.upload_hosts.front() ? "" : ", ") + host;
+            text += ')';
+        }
         if (capability.permission == "net.http" && !manifest.domains.empty()) {
             text += " (";
             for (const auto& domain : manifest.domains) text += (&domain == &manifest.domains.front() ? "" : ", ") + domain;
@@ -275,7 +285,10 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
             actions.push_back(has("settings.read") && has("settings.write") ? "Read and change game settings"
                                : has("settings.read") ? "Read game settings" : "Change game settings");
         } else if (group.category == "WEB") {
-            actions.push_back("Send requests over the internet");
+            if (has("net.http")) actions.push_back("send requests over the internet");
+            if (has("net.upload")) actions.push_back("upload what it writes to its upload hosts");
+            if (has("links")) actions.push_back("open web pages");
+            if (has("secrets")) actions.push_back("keep sign-ins");
         } else if (group.category == "PLAYERS") {
             std::vector<std::string> session;
             if (has("session.read")) session.push_back("read your session and its players");
@@ -361,6 +374,7 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
             if (game_too && !has("music.listen")) actions.push_back("hear the game's loudness and beat, voice chat included");
             if (has("audio")) actions.push_back("play, stop, and adjust sounds");
             if (has("audio.ui")) actions.push_back("play interface sounds");
+            if (has("audio.game_mute")) actions.push_back("mute the game");
         } else if (group.category == "FILES") {
             actions.push_back("read and write files in its own data folder");
         } else if (group.category == "GAME") {

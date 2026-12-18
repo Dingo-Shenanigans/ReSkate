@@ -75,9 +75,13 @@ namespace {
 // progression prefab.
 // "skater.copy" draws a copy of the local skater somewhere else (reskate.skater.copy;
 // Extension/Multiplayer/Session/skater_copy.h): this game's alone, never in a session, nothing sent.
+// "links" opens https pages of its "domains" in the player's browser, from its own screens and page
+// (reskate.ui.open_url). "secrets" keeps sign-ins the plugin can send to its domains but never read
+// (reskate.secrets). "net.upload" sends a file of its folders to an address one of its domains' answers
+// named (a web request's issued_by). "audio.game_mute" mutes the game's sound while it asks.
 // "replay" grants nothing yet: no API checks it. It stays known so a manifest that lists it still
 // loads (an unknown permission refuses the whole manifest).
-constexpr std::array<std::string_view, 76> permissions{
+constexpr std::array<std::string_view, 80> permissions{
     "console", "storage", "overlay", "menu", "ui.screen", "input", "input.lease", "input.capture", "input.write", "hud", "events.tricks", "events.skater",
     "skater.read", "skater.teleport", "skater.control", "skater.animation", "trainer", "camera",
     "world.raycast", "world.vehicles", "world.physics", "world.physics.observe", "world.physics.collide", "world.physics.reuse", "world.physics.follow", "world.objects", "world.entities", "world.environment", "world.ai", "travel", "session.read",
@@ -85,7 +89,7 @@ constexpr std::array<std::string_view, 76> permissions{
     "chat.send", "chat.local", "chat.commands", "server", "server.parks", "throwdowns", "replay", "music", "progression.read", "settings.read", "audio.ui", "audio", "outfit", "board", "mods.read",
     "events.physics", "game.speed", "files", "variants", "settings.write", "room", "capture", "effects", "events.physics.geometry", "viewmodel", "strings", "outfit.stand_ins",
     "objects.physics", "marker.read", "ui.models", "hud.score", "effects.game", "screen.shader", "world.shader", "world.sets", "skater.copy",
-    "files.folders", "music.listen", "game.listen"};
+    "files.folders", "music.listen", "game.listen", "links", "secrets", "net.upload", "audio.game_mute"};
 // "files.folders" reads and writes files in folders beside the game that the manifest's "folders" names
 // (reskate.files with "<folder>:<path>"): for files a player keeps, shares or brings from another tool,
 // where a data folder under Mods would hide them. Never one of the game's or ReSkate's own folders.
@@ -116,6 +120,14 @@ bool granted_folder_name(std::string_view name) noexcept {
     if (std::find(kept.begin(), kept.end(), lower) != kept.end() || std::find(kept.begin(), kept.end(), base) != kept.end()) return false;
     if (base.size() == 4 && (base.starts_with("com") || base.starts_with("lpt")) && base[3] >= '0' && base[3] <= '9') return false;
     return true;
+}
+
+bool upload_host_allowed(const Manifest& manifest, std::string_view host) noexcept {
+    for (const auto& allowed : manifest.upload_hosts) {
+        if (allowed == host) return true;
+        if (allowed.starts_with("*.") && host.size() > allowed.size() - 1 && host.ends_with(std::string_view(allowed).substr(1))) return true;
+    }
+    return false;
 }
 
 bool known_permission(std::string_view name) noexcept {
@@ -251,9 +263,28 @@ Manifest parse_manifest(std::string_view text) {
             if (!valid) throw std::runtime_error("\"" + item.string() + "\" is not a host name for \"domains\" (such as api.example.com: no scheme, port, path or *)");
             result.domains.push_back(name);
         }
-        if (!result.domains.empty() && !result.permissions.contains("net.http"))
-            throw std::runtime_error("\"domains\" is for web requests: add the \"net.http\" permission too");
+        if (!result.domains.empty() && !result.permissions.contains("net.http") && !result.permissions.contains("links"))
+            throw std::runtime_error("\"domains\" is for web requests and pages: add the \"net.http\" or \"links\" permission too");
     }
+    if (json.contains("upload_hosts")) {
+        const auto& list = json.at("upload_hosts");
+        if (!list.is_array() || list.size() > 8) throw std::runtime_error("\"upload_hosts\" must be a list of at most 8 host names");
+        for (const auto& item : list) {
+            if (!item.is_string()) throw std::runtime_error("\"upload_hosts\" must be a list of host names");
+            std::string name = item.string();
+            for (auto& c : name) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+            const std::string_view bare = name.starts_with("*.") ? std::string_view(name).substr(2) : std::string_view(name);
+            // (A pattern covers names under one of at least two labels: "*.com" would be every site.)
+            const bool valid = !bare.empty() && bare.size() <= 253 && bare.front() != '.' && bare.back() != '.' &&
+                               bare.find("..") == std::string_view::npos && bare.find('.') != std::string_view::npos &&
+                               std::all_of(bare.begin(), bare.end(), [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-'; });
+            if (!valid) throw std::runtime_error("\"" + item.string() + "\" is not a host name for \"upload_hosts\" (such as storage.example.com or *.storage.example.com)");
+            result.upload_hosts.push_back(name);
+        }
+    }
+    // (net.upload with no upload_hosts sends a file nowhere: an upload's every address is checked against them.)
+    if (!result.upload_hosts.empty() && !result.permissions.contains("net.upload"))
+        throw std::runtime_error("\"upload_hosts\" is for uploads: add the \"net.upload\" permission too");
     if (json.contains("folders")) {
         const auto& list = json.at("folders");
         if (!list.is_array() || list.size() > 4) throw std::runtime_error("\"folders\" must be a list of at most 4 folder names");

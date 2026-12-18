@@ -393,7 +393,7 @@ struct CaptureApi {
 void install_capture_api(Plugin&, lua_State* L) { CaptureApi::install(L); }
 
 void push_menu_state(lua_State* L, const Game::MenuState& state) {
-    lua_createtable(L, 0, 5);
+    lua_createtable(L, 0, 6);
     lua_pushboolean(L, state.known);
     lua_setfield(L, -2, "known");
     lua_pushboolean(L, state.pause);
@@ -402,6 +402,8 @@ void push_menu_state(lua_State* L, const Game::MenuState& state) {
     lua_setfield(L, -2, "reskate");
     lua_pushboolean(L, state.replay_editor);
     lua_setfield(L, -2, "replay_editor");
+    lua_pushboolean(L, state.park_editor);
+    lua_setfield(L, -2, "park_editor");
     // Only the words plugins were told of (Enums.MenuPage) reach them.
     if (one_of(menu_pages, state.page)) field_text(L, "page", state.page);
 }

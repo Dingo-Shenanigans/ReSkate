@@ -1,4 +1,6 @@
 #include "plugin_api.h"
+#include "plugin_secrets.h"
+#include "plugin_upload.h"
 #include "lua.h"
 #include "lualib.h"
 #include <algorithm>
@@ -154,8 +156,26 @@ struct MoreApi {
             if (c <= 0x20 || c > 0x7e) luaL_error(L, "a url is printable text with no spaces");
         if (host.find_first_of("@:[]") != std::string::npos) luaL_error(L, "a url's host is a name from \"domains\", with no user, password or other port");
         const auto& domains = plugin.manifest().domains;
-        if (std::find(domains.begin(), domains.end(), host) == domains.end())
+        // issued_by = id: a file sent to an address the answer to request `id` named, which may be any
+        // public host (an upload's storage). Only a PUT of a file, with nothing of the plugin's beside it.
+        const bool issued = lua_getfield(L, 1, "issued_by") != LUA_TNIL;
+        const double issued_by = issued ? luaL_checknumber(L, -1) : 0;
+        lua_pop(L, 1);
+        if (issued && !(issued_by >= 1 && issued_by < 9007199254740992.0 && issued_by == std::floor(issued_by)))
+            luaL_error(L, "issued_by is the id of one of the plugin's web requests");
+        if (issued) {
+            need(L, plugin, "net.upload", "a web request's issued_by");
+            if (method != "PUT") luaL_error(L, "a request with issued_by is a PUT");
+            for (const char* field : {"body", "headers", "follow", "to_file"}) {
+                const bool given = lua_getfield(L, 1, field) != LUA_TNIL;
+                lua_pop(L, 1);
+                if (given) luaL_error(L, "a request with issued_by has no %s", field);
+            }
+            if (!upload_host_allowed(plugin.manifest(), host)) luaL_error(L, "%s is not in reskate-plugin.json's \"upload_hosts\"", host.c_str());
+            if (!named_by_answer(plugin, issued_by, url)) luaL_error(L, "no answer to that request named this address");
+        } else if (std::find(domains.begin(), domains.end(), host) == domains.end()) {
             luaL_error(L, "%s is not in reskate-plugin.json's \"domains\"", host.c_str());
+        }
         HttpRequest request{0, plugin.id(), method, host, path, body, type};
         // Its own headers: plain names and printable values. The ones the connection itself decides, or
         // that would name another host or carry what ReSkate keeps out of a request, are not a plugin's.
@@ -166,9 +186,10 @@ struct MoreApi {
                                                         "proxy-connection", "range", "if-range"};
             lua_pushnil(L);
             while (lua_next(L, -2)) {
-                if (lua_type(L, -2) != LUA_TSTRING || lua_type(L, -1) != LUA_TSTRING) luaL_error(L, "headers are names and their values, both text");
+                if (lua_type(L, -2) != LUA_TSTRING || (lua_type(L, -1) != LUA_TSTRING && lua_type(L, -1) != LUA_TTABLE))
+                    luaL_error(L, "headers are names and their values, both text");
                 std::string name = lua_tostring(L, -2), lower;
-                const std::string value = checked_text(L, -1, 4096, "a header's value");
+                const std::string value = lua_istable(L, -1) ? secret_header(L, plugin, host) : checked_text(L, -1, 4096, "a header's value");
                 if (name.empty() || name.size() > 64) luaL_error(L, "a header's name is 1 to 64 characters");
                 for (const char c : name) {
                     const bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
@@ -202,6 +223,29 @@ struct MoreApi {
             request.most = static_cast<std::uint64_t>(number_option(L, 1, "most", 1048576, 1, 32.0 * 1048576, "most is 1 byte to 32 MB for an answer kept in memory"));
         }
         lua_pop(L, 1);
+        // body_file: the body is `length` bytes of a data file from `offset` (all of it without them).
+        if (lua_getfield(L, 1, "body_file") != LUA_TNIL) {
+            need(L, plugin, "files", "a web request's body_file");
+            if (method != "POST" && method != "PUT" && method != "PATCH") luaL_error(L, "body_file is a POST's, PUT's or PATCH's body");
+            if (!request.body.empty()) luaL_error(L, "a request has a body or a body_file, not both");
+            const auto inside = data_path(L, -1, false);
+            std::uint64_t stamp = 0;
+            if (const auto why = game_of(plugin).files_place(plugin.id(), inside, request.body_file, stamp); !why.empty())
+                luaL_error(L, "body_file: %s", why.c_str());
+            std::error_code error;
+            const auto size = std::filesystem::file_size(request.body_file, error);
+            if (error) luaL_error(L, "body_file: not found");
+            const double offset = number_option(L, 1, "offset", 0, 0, static_cast<double>(size), "offset is within the file");
+            const double length = number_option(L, 1, "length", static_cast<double>(size) - offset, 0, static_cast<double>(size) - offset,
+                                                "length ends within the file");
+            if (length > static_cast<double>(upload::most_part)) luaL_error(L, "at most 1 GB of a file is sent in one request");
+            request.body_offset = static_cast<std::uint64_t>(offset);
+            request.body_length = static_cast<std::uint64_t>(length);
+            request.content_md5 = flag_option(L, 1, "content_md5", false);
+        } else if (issued) {
+            luaL_error(L, "a request with issued_by sends a body_file");
+        }
+        lua_pop(L, 1);
         const double now = plugin.services_.now_ms();
         std::erase_if(plugin.http_sent_, [&](double at) { return now - at >= 60000; });
         if (static_cast<int>(plugin.http_sent_.size()) >= plugin.limits_.http_per_minute)
@@ -215,6 +259,7 @@ struct MoreApi {
             lua_pushstring(L, "web requests cannot be made now");
             return 2;
         }
+        if (issued) plugin.upload_requests_.insert(id);
         plugin.http_sent_.push_back(now);
         lua_pushvalue(L, 2);
         plugin.http_pending_[id] = lua_ref(L, -1);
@@ -223,6 +268,67 @@ struct MoreApi {
         return 1;
     }
 
+    // A header that is a kept sign-in: {secret = name, prefix = "Bearer "}. Sent only to a host it
+    // was kept for, and (as every header of a plugin's) never on to another with a redirect.
+    static std::string secret_header(lua_State* L, Plugin& plugin, const std::string& host) {
+        const int table = lua_gettop(L);
+        need(L, plugin, "secrets", "a header that is a kept sign-in");
+        const auto name = text_field(L, table, "secret", 32);
+        const auto prefix = text_field(L, table, "prefix", 64);
+        if (name.empty()) luaL_error(L, "a header's value is text, or {secret = name}");
+        lua_pushvalue(L, table - 1);
+        std::string header = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        for (auto& c : header) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+        // (Only where a site reads a sign-in: a header a site echoes back would hand it to the plugin.)
+        if (header != "authorization" && header != "x-api-key" && header != "private-token")
+            luaL_error(L, "a kept sign-in goes only in an Authorization, X-Api-Key or Private-Token header");
+        if (!within(plugin.services_.now_ms(), plugin.files_second_, plugin.file_calls_, plugin.limits_.file_calls_per_second))
+            luaL_error(L, "more than %d file calls in a second", plugin.limits_.file_calls_per_second);
+        const auto kept = secrets::get(plugin.services_.storage_file(plugin.id()).parent_path() / "secrets.json", plugin.id(), name);
+        if (!kept) luaL_error(L, "there is no sign-in kept as %s", name.c_str());
+        if (std::find(kept->hosts.begin(), kept->hosts.end(), host) == kept->hosts.end())
+            luaL_error(L, "the sign-in %s was not kept for %s", name.c_str(), host.c_str());
+        return prefix + kept->value;
+    }
+    // Whether the answer to the plugin's request `id` holds `url`, as one of its JSON's texts. An
+    // answer used so is kept: an upload's parts are all named by the one.
+    static bool named_by_answer(Plugin& plugin, double id, const std::string& url) {
+        const auto number = static_cast<std::uint64_t>(id);
+        // (An answer used is kept 30 minutes, for an upload's every part; at most 16 of them.)
+        const double now = plugin.services_.now_ms();
+        std::erase_if(plugin.upload_used_, [&](const auto& kept) { return now - kept.second.second > 30 * 60 * 1000.0; });
+        auto used = plugin.upload_used_.find(number);
+        if (used == plugin.upload_used_.end()) {
+            const auto found = std::find_if(plugin.upload_answers_.begin(), plugin.upload_answers_.end(),
+                                            [&](const auto& answer) { return answer.first == number; });
+            if (found == plugin.upload_answers_.end() || !holds_text(found->second, url)) return false;
+            if (plugin.upload_used_.size() >= 16) {
+                const auto oldest = std::min_element(plugin.upload_used_.begin(), plugin.upload_used_.end(),
+                                                     [](const auto& a, const auto& b) { return a.second.second < b.second.second; });
+                plugin.upload_used_.erase(oldest);
+            }
+            plugin.upload_used_.emplace(number, std::make_pair(std::move(found->second), now));
+            plugin.upload_answers_.erase(found);
+            return true;
+        }
+        return holds_text(used->second.first, url);
+    }
+    static bool holds_text(const std::string& answer, const std::string& text) {
+        try {
+            const auto json = Json::parse(answer, {256u << 10, 8, 4096});
+            const auto find = [&](const auto& self, const Json& value) -> bool {
+                if (value.is_string()) return value.string() == text;
+                if (value.is_object() || value.is_array())
+                    for (const auto& item : value)
+                        if (self(self, item)) return true;
+                return false;
+            };
+            return find(find, json);
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
     // progress(id): {received, total} bytes of a request still going on (total 0 while the server has not
     // said), or nil once it is answered. cancel(id): gives it up; its callback then gets "it was given up".
     static int http_progress(lua_State* L) {

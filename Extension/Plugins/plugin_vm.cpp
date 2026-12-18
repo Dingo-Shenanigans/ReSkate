@@ -515,6 +515,10 @@ void Plugin::tick(double dt_ms) {
     collect_when_nearly_full();
     ++tick_number_;
     raycasts_ = 0;
+    if (has("links")) {
+        auto& game = services_.game();
+        if (game.key_down(1) || game.key_down(13)) pressed_ms_ = services_.now_ms();
+    }
     native_casts_ = {};
     body_prepares_ = 0;
     input_lease_requests_ = input_lease_calls_ = 0;
@@ -731,15 +735,24 @@ void Plugin::http_done(const HttpResponse& response) {
     if (found == http_pending_.end()) return;
     const int function = found->second;
     http_pending_.erase(found);
+    // An upload's answer goes back as its status and its ETag alone: what a storage host says is not
+    // the plugin's to read. Any other answer of its own sites is kept for issued_by.
+    const bool upload = upload_requests_.erase(response.id) > 0;
+    if (!upload && has("net.upload") && (response.status == 200 || response.status == 201) && response.body.size() <= (256u << 10)) {
+        upload_answers_.emplace_back(response.id, response.body);
+        if (upload_answers_.size() > 8) upload_answers_.pop_front();
+    }
     lua_getref(L_, function);
     lua_unref(L_, function);
     lua_pushinteger(L_, response.status);
-    lua_pushlstring(L_, response.body.data(), response.body.size());
+    if (upload) lua_pushliteral(L_, "");
+    else lua_pushlstring(L_, response.body.data(), response.body.size());
     if (response.error.empty()) lua_pushnil(L_);
     else lua_pushlstring(L_, response.error.data(), response.error.size());
     // The answer's headers by their names in lower case (the last of a name that came twice).
     lua_createtable(L_, 0, static_cast<int>(response.headers.size()));
     for (const auto& [name, value] : response.headers) {
+        if (upload && name != "etag") continue;
         lua_pushlstring(L_, value.data(), value.size());
         lua_setfield(L_, -2, name.c_str());
     }

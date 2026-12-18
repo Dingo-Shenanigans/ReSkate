@@ -173,6 +173,9 @@ add_library(dingosdk_plugins STATIC
     Extension/Plugins/plugin_api_viewmodel.cpp
     Extension/Plugins/plugin_api_files.cpp
     Extension/Plugins/plugin_api_picture.cpp
+    Extension/Plugins/plugin_api_system.cpp
+    Extension/Plugins/plugin_secrets.cpp
+    Extension/Plugins/plugin_upload.cpp
     Extension/Plugins/plugin_zip_file.cpp
     Extension/Plugins/plugin_effects.cpp
     # The throwdown kit's store and the plugins' modes, which the plugin host and the game's
@@ -194,6 +197,8 @@ if(WIN32)
     # reskate.picture's renderer: WIC reads and writes the pictures, DirectWrite reads the fonts.
     target_sources(dingosdk_plugins PRIVATE Extension/Plugins/plugin_picture.cpp)
     target_link_libraries(dingosdk_plugins PRIVATE windowscodecs dwrite ole32)
+    # Kept sign-ins (DPAPI) and an upload's Content-MD5.
+    target_link_libraries(dingosdk_plugins PRIVATE crypt32 bcrypt)
     # Plugins' own fonts, which DirectWrite alone reads: reskate.picture's texts, and the metrics and
     # glyphs of the texts plugins draw on the overlay, which reads them too
     # (Extension/UI/Overlay/plugin_fonts.cpp), so it is a library of its own.
