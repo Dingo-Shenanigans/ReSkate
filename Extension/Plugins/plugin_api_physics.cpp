@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <new>
+#include <vector>
 
 namespace dingosdk::plugins {
 namespace {
@@ -12,6 +13,8 @@ using namespace owned_body;
 constexpr char handle_type[] = "reskate.world.physics.body";
 constexpr char epoch_type[] = "reskate.world.physics.epoch";
 struct BodyValue { std::uint64_t owner{}; Handle handle{}; };
+using collision_copy::CopyValue;
+constexpr const char* copy_type = collision_copy::type;
 struct EpochValue { std::uint64_t owner{}; Handle handle{}; Sample sample{}; };
 constexpr char hit_owner_type[] = "reskate.world.physics.hit_owner";
 // Equality only: two hit shapes with the same read-time owner slot, inside one
@@ -502,9 +505,150 @@ struct PhysicsApi {
         lua_pushboolean(L, true);
         return 1;
     }
+    // ---- collision copies (owned_bodies::copy_collision) ----
+    static CopyPose copy_pose(lua_State* L, int at) {
+        CopyPose pose;
+        pose.position = vec_field(L, at, "position", true);
+        lua_getfield(L, at, "rotation");
+        if (!lua_isnil(L, -1)) {
+            luaL_checktype(L, -1, LUA_TTABLE);
+            if (lua_objlen(L, -1) != 4) luaL_error(L, "a copy rotation has four XYZW values");
+            for (int i = 0; i < 4; ++i) { lua_rawgeti(L, -1, i + 1); pose.rotation[static_cast<std::size_t>(i)] = static_cast<float>(luaL_checknumber(L, -1)); lua_pop(L, 1); }
+        }
+        lua_pop(L, 1);
+        if (!valid(pose)) luaL_error(L, "invalid copy pose: a position within 100 km and a unit XYZW rotation");
+        // (Made exactly a unit, as every other rotation a plugin gives is: the body's transform is written from it.)
+        auto& q = pose.rotation;
+        const float n = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+        for (auto& v : q) v /= n;
+        return pose;
+    }
+    static CopyValue copy_of(lua_State* L, Plugin& p, int at) {
+        const auto& value = *static_cast<const CopyValue*>(luaL_checkudata(L, at, copy_type));
+        if (value.owner != p.instance()) luaL_error(L, "collision copy belongs to another plugin instance");
+        return value;
+    }
+    static void push_report(lua_State* L, const CopyReport& report) {
+        lua_createtable(L, 0, 5);
+        lua_pushinteger(L, static_cast<int>(report.copied));
+        lua_setfield(L, -2, "copied");
+        lua_pushinteger(L, static_cast<int>(report.reused));
+        lua_setfield(L, -2, "reused");
+        lua_pushnumber(L, static_cast<double>(report.free_before));
+        lua_setfield(L, -2, "free_before");
+        lua_pushnumber(L, static_cast<double>(report.free_after));
+        lua_setfield(L, -2, "free_after");
+        lua_pushnumber(L, static_cast<double>(report.capacity));
+        lua_setfield(L, -2, "capacity");
+        lua_createtable(L, static_cast<int>(report.count), 0);
+        for (std::size_t i = 0; i < report.count; ++i) {
+            const auto& shape = report.shapes[i];
+            lua_createtable(L, 0, 4);
+            lua_pushinteger(L, shape.kind);
+            lua_setfield(L, -2, "kind");
+            lua_pushnumber(L, shape.geometry);
+            lua_setfield(L, -2, "geometry");
+            lua_pushinteger(L, shape.motion);
+            lua_setfield(L, -2, "motion");
+            lua_pushstring(L, name(shape.skip));
+            lua_setfield(L, -2, "skip");
+            lua_rawseti(L, -2, static_cast<int>(i + 1));
+        }
+        lua_setfield(L, -2, "shapes");
+    }
+    // copy_collision{rays = {{from, to}, ...}, position, rotation, categories, collides, guarded, still_only}:
+    // copy, nil, report | nil, why[, report]. guarded: met by no ray or query; solid to the local skater's bodies as well
+    // as to what the copied shapes were solid to, but only inside a doorway's end that names it as its `behind` (what lies
+    // beyond the other end), and there only to moving bodies near the skater.
+    // still_only: only what does not move is copied. A released copy's body is taken again by a later copy. Once a tick.
+    // The report: copied, reused, free_before, free_after, capacity, and shapes = {kind, geometry, motion, skip} each, one
+    // for each shape a ray hit (not one for each ray).
+    static int copy_collision(lua_State* L) {
+        auto& p = plugin(L);
+        need(L, p, "world.physics.copy", "reskate.world.physics.copy_collision");
+        need(L, p, "world.raycast", "reskate.world.physics.copy_collision");
+        fields(L, 1, {"rays", "position", "rotation", "categories", "collides", "guarded", "still_only"});
+        const auto pose = copy_pose(L, 1);
+        CopyRules rules;
+        lua_getfield(L, 1, "guarded");
+        rules.guarded = lua_toboolean(L, -1) != 0;
+        lua_getfield(L, 1, "still_only");
+        rules.still_only = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 2);
+        CopyMasks masks;
+        lua_getfield(L, 1, "categories");
+        lua_getfield(L, 1, "collides");
+        if (!lua_isnil(L, -1) || !lua_isnil(L, -2)) {
+            if (!lua_isnumber(L, -1) || !lua_isnumber(L, -2)) luaL_error(L, "categories and collides are 32-bit masks, given together");
+            const double categories = lua_tonumber(L, -2), collides = lua_tonumber(L, -1);
+            for (const double v : {categories, collides})
+                if (!(v >= 0 && v <= 4294967295.0) || std::floor(v) != v) luaL_error(L, "categories and collides are 32-bit masks, given together");
+            masks = {true, static_cast<std::uint32_t>(categories), static_cast<std::uint32_t>(collides)};
+        }
+        lua_pop(L, 2);
+        lua_getfield(L, 1, "rays");
+        luaL_checktype(L, -1, LUA_TTABLE);
+        const auto count = lua_objlen(L, -1);
+        if (!count || count > maximum_copied_shapes) luaL_error(L, "a collision copy casts 1 to 32 rays");
+        array_fields(L, -1, count);
+        const float distance_limit = p.limits_.raycast_metres < 1000 ? p.limits_.raycast_metres : 1000;
+        std::vector<std::array<Vec3, 2>> rays(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            lua_rawgeti(L, -1, static_cast<int>(i + 1));
+            fields(L, -1, {"from", "to"});
+            const auto at = lua_absindex(L, -1);
+            rays[i] = {vec_field(L, at, "from"), vec_field(L, at, "to")};
+            const float dx = rays[i][1][0] - rays[i][0][0], dy = rays[i][1][1] - rays[i][0][1], dz = rays[i][1][2] - rays[i][0][2];
+            const float length = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (!(length > 0) || length > distance_limit) luaL_error(L, "each ray is nonzero and within the configured distance");
+            lua_pop(L, 1);
+        }
+        lua_pop(L, 1);
+        if (p.body_copies_ >= 1) return failed(L, "asked to copy collision more than once in one tick");
+        if (static_cast<std::int64_t>(p.raycasts_) + static_cast<std::int64_t>(count) > p.limits_.raycasts_per_tick)
+            luaL_error(L, "more than %d raycasts in one tick", p.limits_.raycasts_per_tick);
+        ++p.body_copies_;
+        p.raycasts_ += static_cast<int>(count);
+        const auto allowed = p.native_casts_.remaining();
+        Handle h;
+        CopyReport report;
+        unsigned casts{};
+        const auto why = p.services_.game().collision_copy(p.instance(), rays, allowed, pose, masks, rules, h, report, casts);
+        if (!p.native_casts_.consume(casts, allowed)) p.native_casts_.poison();
+        if (!why.empty()) {
+            failed(L, why);
+            if (!report.count) return 2;
+            push_report(L, report);
+            return 3;
+        }
+        if (!h.generation || h.slot >= copy_capacity) return failed(L, "collision copy did not return an owned generation");
+        opaque(L, CopyValue{p.instance(), h}, copy_type);
+        lua_pushnil(L);
+        push_report(L, report);
+        return 3;
+    }
+    // move_copy(copy, {position, rotation}): the copy put there. As many moves a tick as there are copies (8). True, or
+    // false and why.
+    static int move_copy(lua_State* L) {
+        auto& p = plugin(L);
+        const auto c = copy_of(L, p, 1);
+        fields(L, 2, {"position", "rotation"});
+        const auto pose = copy_pose(L, 2);
+        // (Each move reads the world and writes the game's body under the bodies' lock: as many in a tick as there are copies.)
+        if (p.copy_moves_ >= copy_capacity) return failed(L, "moved collision copies more times in one tick than there are copies");
+        ++p.copy_moves_;
+        return result(L, p.services_.game().collision_copy_move(p.instance(), c.handle, pose));
+    }
+    // release_copy(copy): no longer solid; its body taken again by a later copy. True, or false and why.
+    static int release_copy(lua_State* L) {
+        auto& p = plugin(L);
+        const auto c = copy_of(L, p, 1);
+        return result(L, p.services_.game().collision_copy_release(p.instance(), c.handle));
+    }
 };
 void install_physics_api(Plugin&, lua_State* L) {
     metatable(L, handle_type);
+    metatable(L, copy_type);
     metatable(L, epoch_type);
     luaL_newmetatable(L, hit_owner_type);
     lua_pushstring(L, "locked");
@@ -517,7 +661,8 @@ void install_physics_api(Plugin&, lua_State* L) {
     lua_getfield(L, -1, "world");
     add_functions(L, "physics", {{"prepare", PhysicsApi::prepare}, {"create", PhysicsApi::create}, {"read", PhysicsApi::read}, {"submit", PhysicsApi::submit},
         {"receipt", PhysicsApi::receipt}, {"acknowledge", PhysicsApi::acknowledge}, {"release", PhysicsApi::release}, {"probe_batch", PhysicsApi::probe_batch},
-        {"limits", PhysicsApi::limits}, {"follow", PhysicsApi::follow}, {"stop_follow", PhysicsApi::stop_follow}});
+        {"limits", PhysicsApi::limits}, {"follow", PhysicsApi::follow}, {"stop_follow", PhysicsApi::stop_follow},
+        {"copy_collision", PhysicsApi::copy_collision}, {"move_copy", PhysicsApi::move_copy}, {"release_copy", PhysicsApi::release_copy}});
     lua_pop(L, 1);
 }
 } // namespace dingosdk::plugins

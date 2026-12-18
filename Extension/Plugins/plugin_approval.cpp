@@ -63,6 +63,9 @@ constexpr Capability capabilities[] = {
     // Amber: only its own parked bodies, but each comes back at any place it asks, every few ticks,
     // where world.physics alone sets a body's place once, at one of eight creations.
     {"world.physics.reuse", "WORLD", Risk::amber, "Bring its own physical bodies back, anywhere in your world"},
+    // Red: copies of the world's own collision, solid to whatever the copied shapes were solid to,
+    // anywhere the plugin puts them; like its bodies they are parked, never freed.
+    {"world.physics.copy", "WORLD", Risk::red, "Copy pieces of the world's collision and put the copies anywhere"},
     // Red: while the plugin keeps asking, one of its bodies decides where your skater is, wherever it goes.
     {"world.physics.follow", "WORLD", Risk::red, "Let one of its physical bodies carry your skater, anywhere it goes, for as long as it keeps asking"},
     {"objects.physics", "WORLD", Risk::red, "Make your own park's objects fall, roll and get knocked over (offline)"},
@@ -323,6 +326,7 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
             }
             if (has("world.physics.observe")) actions.push_back("see what its rays hit, other skaters' shapes included");
             if (has("world.physics.reuse")) actions.push_back("reuse its own parked bodies");
+            if (has("world.physics.copy")) actions.push_back("copy pieces of the world's collision and place the copies");
             if (has("objects.physics")) actions.push_back("make your own park's objects fall, roll, and get knocked over (offline)");
             if (has("travel")) actions.push_back("travel to locations and levels");
             if (has("world.environment")) actions.push_back("change parks, world controls, and time of day");

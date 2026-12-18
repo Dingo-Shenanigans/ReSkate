@@ -3,8 +3,11 @@
 #include "Engine/Core/Platform/memory.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/image_identity.h"
+#include "Engine/Game/Build/20260929/body_motion.h"
+#include "Engine/Game/Build/20260929/collision_copy.h"
 #include "Engine/Game/Build/20260929/engine.h"
 #include "Engine/Game/Build/20260929/no_bail.h"
+#include "Engine/Game/Build/20260929/park_editor.h"
 #include "Engine/Game/Build/20260929/physics_bodies.h"
 #include "Engine/Game/Build/20260929/remote_collision.h"
 #include "Engine/Game/Build/20260929/rigid_bodies.h"
@@ -14,13 +17,16 @@
 #include "Engine/Game/World/body_shape_categories.h"
 #include "Extension/Multiplayer/Session/session.h"
 #include "Extension/Skater/no_bail.h"
+#include "Extension/World/guarded_bodies.h"
 #include "Extension/Profile/local_profile_runtime.h"
 #include "Extension/Objects/ParkEditor/park_editor_surface.h"
 #include <Windows.h>
 #include <intrin.h>
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstring>
+#include <format>
 
 namespace dingosdk::owned_bodies {
 namespace {
@@ -567,6 +573,11 @@ bool initialize() noexcept {
 }
 // How long one client tick's readiness stands for the client thread and the motion callback.
 constexpr std::uint64_t tick_age_ms = 250;
+// In or joining a session: the collision copies are let go of for good (release_copies). Not ready otherwise (loading,
+// another game state) leaves them: each is checked against its world before it is used.
+bool in_a_session() noexcept {
+    try { const auto mp = multiplayer::model(); return mp.active || mp.lobby_joining; } catch (...) { return true; }
+}
 bool eligible() noexcept {
     if (!service.eligible || GetCurrentThreadId() != service.thread || GetTickCount64() - service.tick_at >= tick_age_ms) return false;
     try { const auto mp = multiplayer::model(); return !mp.active && !mp.lobby_joining; } catch (...) { return false; }
@@ -816,6 +827,140 @@ bool reactivate(Slot& s, const Definition& request, const Anchor& fresh) noexcep
 }
 } // namespace
 
+// Collision copies (copy_collision): one keyframed body per copy, carrying new instances of the
+// geometry of shapes the plugin's rays hit, made by the game's own shape copier. Their slots are
+// the service's, under its lock, and like its bodies they are parked, never destroyed.
+namespace cc = addr::collision_copy;
+namespace bm = addr::body_motion;
+using CopyCall = NativeHandle* (*)(NativeHandle*, std::uintptr_t, const NativeHandle*, const NativeHandle*);
+// A copy on the body: the shape made, its source, the masks the copier gave it (its source's), and whether it is in use
+// (not parked).
+struct CopyShape {
+    NativeHandle made{}, source{};
+    std::uint32_t categories{}, collides{};
+    bool live{};
+};
+struct CopySlot {
+    std::uint64_t owner{};
+    Handle handle{};
+    // The world, its state and the game context the copies were made in.
+    std::uintptr_t world{}, state{}, context{};
+    NativeHandle body{};
+    std::array<CopyShape, copy_shapes_per_body> shapes{};
+    std::size_t made{};
+    // released: parked, its body free to be taken again; guarded: guarded_bodies holds its body while active.
+    bool attempted{}, active{}, released{}, guarded{};
+    bool park_pending{}; // released when the world could not be read: parked by the next tick that reads it
+};
+static_assert(copy_capacity <= guarded_bodies::most, "every copy slot has a guarded_bodies slot");
+// The local skater's own categories (park_editor.h's actor categories but a remote skater's and its proxy's): what a
+// guarded copy collides with besides its masks.
+constexpr std::uint32_t local_actor_categories = addr::park_editor::named_actor_categories &
+    ~((1u << addr::remote_collision::category_remote_character_proxy) | (1u << addr::remote_collision::category_remote_skater));
+static_assert(local_actor_categories == 0x9600000Cu);
+std::array<CopySlot, copy_capacity> copies{};
+std::uint64_t copy_generation{};
+CopyCall copy_call{};
+bool copy_api() noexcept {
+    if (copy_call) return true;
+    if (!service.base || service.api.base != service.base) return false;
+    for (const auto* f : {&cc::copy_shape_in_place, &cc::copy_shape, &cc::shape_kind, &cc::shape_geometry, &cc::allocate_shape,
+        &cc::free_list_pop, &bm::dynamic_test, &bm::keyframed_test}) if (!matches(service.base, *f)) return false;
+    copy_call = reinterpret_cast<CopyCall>(service.base + cc::copy_shape_in_place.rva);
+    return true;
+}
+// A world, state or context the copies were not made in has no copy body of theirs: forget them.
+// The native body is not touched; a reused index is refused by its generation anyway.
+void forget_copies(const Anchor& a) noexcept {
+    for (std::size_t i = 0; i < copies.size(); ++i)
+        if (auto& s = copies[i]; s.attempted && (s.world != a.world || s.state != a.state || s.context != a.context)) {
+            guarded_bodies::clear(i);
+            s = {};
+        }
+}
+// The world's free non-fixed shapes, from its free list's two cursors. Each lap of a cursor
+// covers capacity entries, at indices 0 to capacity - 1 under the mask.
+bool free_shapes(std::uintptr_t world, std::uint32_t& free, std::uint32_t& capacity) noexcept {
+    std::uint64_t cursors{};
+    std::uint32_t mask{};
+    if (!peek(world + cc::free_shape_cursors, cursors) || !peek(world + cc::free_shape_capacity, capacity) ||
+        !peek(world + cc::free_shape_mask, mask)) return false;
+    if (!capacity || mask >= (1U << 24) || (mask & (mask + 1)) || mask + 1 < capacity) return false;
+    const auto bits = static_cast<unsigned>(std::popcount(mask));
+    const auto written = static_cast<std::uint32_t>(cursors), read = static_cast<std::uint32_t>(cursors >> 32);
+    const std::uint32_t laps = ((written >> bits) - (read >> bits)) & (0xffffffffU >> bits);
+    const auto count = static_cast<std::int64_t>(laps) * capacity + static_cast<std::int64_t>(written & mask) - static_cast<std::int64_t>(read & mask);
+    if (count < 0 || count > capacity) return false;
+    free = static_cast<std::uint32_t>(count);
+    return true;
+}
+template<class T> bool column(std::uintptr_t state, std::uintptr_t offset, std::uint32_t index, T& out) noexcept {
+    std::uintptr_t array{};
+    return peek(state + offset, array) && pointer(array) && peek(array + std::uintptr_t{index} * sizeof(T), out);
+}
+// 1 fixed, 2 keyframed, 3 dynamic, as the game's motion type getter decides; 0 when unread.
+std::uint8_t motion_of(std::uintptr_t state, std::uint32_t body) noexcept {
+    std::uintptr_t bits{};
+    std::uint8_t byte{};
+    const auto bit = static_cast<std::uint8_t>(1U << (body & 7U));
+    if (!peek(state + r::dynamic_bits, bits) || !pointer(bits) || !peek(bits + (body >> 3), byte)) return 0;
+    if (byte & bit) return 3;
+    if (!peek(state + bm::keyframed_bits, bits) || !pointer(bits) || !peek(bits + (body >> 3), byte)) return 0;
+    return (byte & bit) ? 2 : 1;
+}
+bool copy_native(CopyCall call, NativeHandle& out, std::uintptr_t world, const NativeHandle& body, const NativeHandle& source) noexcept {
+    __try { return call(&out, world, &body, &source) == &out; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+// The copy body is still the one allocated, in the world just captured.
+bool copy_body_current(const CopySlot& s, const Anchor& a) noexcept {
+    return s.world == a.world && s.state == a.state && s.context == a.context && s.body.world == a.world &&
+        anchor_current(a) && allocated(a.state, s.body.index) && valid_handle(service.api.body_valid, s.body);
+}
+// A shape of the copy body is still its own.
+bool copy_shape_current(const CopySlot& s, const NativeHandle& shape) noexcept {
+    std::uint32_t body{};
+    return shape.world == s.world && valid_handle(service.api.shape_valid, shape) &&
+        column(s.state, r::shape_body_indices, shape.index, body) && body == s.body.index;
+}
+// No category and nothing to collide with: no ray, query or body meets the copies any more.
+// A guarded copy stays guarded until its shapes are parked, or its world is gone: never solid everywhere between.
+void park_copy(CopySlot& s, const Anchor& a) noexcept {
+    s.active = false;
+    const auto unguard = [&] { s.guarded = false; guarded_bodies::clear(static_cast<std::size_t>(&s - copies.data())); };
+    if (!copy_body_current(s, a)) {
+        if (s.world != a.world || s.state != a.state || s.context != a.context) unguard();
+        return;
+    }
+    // (Every shape, in use or not: one left half set up by a failed copy keeps its source's masks otherwise.)
+    for (std::size_t i = 0; i < s.made; ++i) {
+        auto& c = s.shapes[i];
+        if (copy_shape_current(s, c.made)) (void)(mask(service.api.collides, c.made, 0) && mask(service.api.categories, c.made, 0));
+        c.live = false;
+    }
+    s.park_pending = false;
+    unguard();
+}
+// In or joining a session (in_a_session): every copy is released, as release_all leaves it. Its
+// collision is this client's alone, which no one else in a session has, and copies are made and moved only while
+// eligible: parked now where the world can still be read, else by the first eligible tick that reads it (or forgotten
+// with its world). A guarded one too: a doorway whose copy is gone goes on with nothing behind it.
+void release_copies() noexcept {
+    // (Also each tick after, while one could not be parked: a session never has an eligible tick to park it.)
+    if (std::none_of(copies.begin(), copies.end(), [](const CopySlot& s) { return s.attempted && (!s.released || s.park_pending); })) return;
+    Anchor a;
+    const bool current = service.eligible && capture(a);
+    for (auto& s : copies) if (s.attempted && (!s.released || s.park_pending)) {
+        if (current) park_copy(s, a);
+        else s.park_pending = true;
+        s.active = false;
+        s.released = true;
+    }
+}
+CopySlot* copy_lookup(std::uint64_t owner, const Handle& handle) noexcept {
+    if (!owner || !handle.generation || handle.slot >= copies.size()) return nullptr;
+    auto& s = copies[handle.slot];
+    return s.attempted && s.owner == owner && s.handle == handle ? &s : nullptr;
+}
 void tick(std::uintptr_t base, std::uintptr_t client, bool ready) noexcept {
     LastError error;
     if (!service.thread) service.thread = GetCurrentThreadId();
@@ -834,6 +979,7 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool ready) noexcept {
         if (!eligible()) {
             service.initialization_requested = false;
             for (auto& s : service.slots) if (s.attempted && !s.retained) retire(s, false);
+            if (in_a_session()) release_copies();
             service.world = service.state = service.context = 0;
             return;
         }
@@ -848,6 +994,7 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool ready) noexcept {
     // Setup may be slow. Do not refresh tick_at to disguise stale readiness.
     if (!eligible()) {
         for (auto& s : service.slots) if (s.attempted && !s.retained) retire(s, false);
+        if (in_a_session()) release_copies();
         service.world = service.state = service.context = 0;
         return;
     }
@@ -861,6 +1008,9 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool ready) noexcept {
         service.context = a.context;
         ++service.world_generation;
     }
+    forget_copies(a);
+    // (Releases that could not read the world then, finished now that it can.)
+    for (auto& s : copies) if (s.attempted && s.park_pending) park_copy(s, a);
     for (auto& s : service.slots) if (s.attempted && !s.retained) {
         if (!s.anchor.same(a)) retire(s, false);
         else if (!s.active || s.quarantined) retire(s, fresh(s));
@@ -1244,6 +1394,247 @@ void release_all(std::uint64_t owner) noexcept {
     Locked lock(service.lock);
     for (auto& s : service.slots) if (s.attempted && s.owner == owner && !s.retained) retire(s, eligible() && fresh(s));
     for (auto& ended : follow_ended) if (ended.owner == owner) ended = {};
+    Anchor anchor;
+    const bool current = eligible() && capture(anchor);
+    // (Not read now: the copies stay as they are, a guarded one still guarded, so still met nowhere, until the next tick
+    // that reads the world parks them (park_pending: not taken again until then), or the world changes.)
+    for (auto& s : copies) if (s.attempted && s.owner == owner && !s.released) {
+        if (current) park_copy(s, anchor);
+        else s.park_pending = true;
+        s.active = false;
+        s.released = true;
+    }
+}
+std::string copy_collision(std::uint64_t owner, std::uintptr_t context, std::uintptr_t world,
+    const std::array<std::uint64_t, 2>* sources, std::size_t count, const CopyPose& pose, const CopyMasks& masks, const CopyRules& rules,
+    Handle& out, CopyReport& report) noexcept {
+    LastError error;
+    out = {};
+    report = {};
+    try {
+        if (!owner || !sources || !count || count > maximum_copied_shapes || !valid(pose)) return "invalid collision copy";
+        if (!eligible()) return "owned bodies require the current local client phase outside multiplayer";
+        Locked lock(service.lock);
+        if (!service.hooked.load(std::memory_order_acquire)) {
+            if (service.hook_attempted) return "native body ABI or producer hook unavailable; another producer may own it";
+            service.initialization_requested = true;
+            return "body_preallocation_unavailable";
+        }
+        if (!copy_api()) return "the collision copier's bytes do not match this game";
+        // No step clock: a copy is made once, here, and pushed by nothing afterwards, so it needs
+        // no physics step of any length, only the client's own world and skater read now.
+        Anchor anchor;
+        if (!capture(anchor)) return "copy_waiting: the local skater and its physics could not be read";
+        if (anchor.context != context || anchor.world != world) return "the rays were cast in another world";
+        forget_copies(anchor);
+        const auto world_current = [&] { return anchor_current(anchor); };
+        const auto qualify = [&](const NativeHandle& shape, NativeHandle& body) {
+            return body_hit_identity::resolve(anchor.world, anchor.state, shape, body,
+                [](std::uintptr_t where, auto& value) { return peek(where, value); }, world_current,
+                [&](const NativeHandle& value) { return valid_handle(service.api.shape_valid, value) && world_current(); },
+                [&](std::uint32_t index) { return allocated(anchor.state, index); },
+                [&](const NativeHandle& value) {
+                    return value.world == anchor.world && world_current() && allocated(anchor.state, value.index) &&
+                        valid_handle(service.api.body_valid, value) && allocated(anchor.state, value.index) && world_current();
+                });
+        };
+        const auto own = [&](const NativeHandle& body) {
+            for (const auto& s : service.slots) if (s.body_observed && s.body.world == body.world && s.body.index == body.index) return true;
+            for (const auto& s : copies) if (s.attempted && s.body.world == body.world && s.body.index == body.index) return true;
+            return false;
+        };
+        std::array<NativeHandle, maximum_copied_shapes> chosen{};
+        std::array<std::size_t, maximum_copied_shapes> entries{};
+        std::size_t picked{};
+        for (std::size_t i = 0; i < count; ++i) {
+            NativeHandle shape, body;
+            std::memcpy(&shape, sources[i].data(), sizeof(shape));
+            auto& entry = report.shapes[report.count++];
+            if (!qualify(shape, body) || !column(anchor.state, cc::shape_kind_column, shape.index, entry.kind) ||
+                !column(anchor.state, cc::shape_geometry_column, shape.index, entry.geometry)) { entry.skip = CopySkip::unqualified; continue; }
+            entry.motion = motion_of(anchor.state, body.index);
+            if (std::any_of(chosen.begin(), chosen.begin() + picked, [&](const NativeHandle& h) { return h == shape; })) entry.skip = CopySkip::duplicate;
+            else if (own(body)) entry.skip = CopySkip::own_body;
+            else if (!cc::copyable_kind(entry.kind)) entry.skip = CopySkip::kind;
+            else if (rules.still_only && entry.motion != 1) entry.skip = CopySkip::moving;
+            else { chosen[picked] = shape; entries[picked++] = i; }
+        }
+        std::uint32_t free{}, capacity{};
+        if (!free_shapes(world, free, capacity)) return "the world's free shape count could not be read";
+        report.free_before = free;
+        report.capacity = capacity;
+        if (!picked) return "nothing the rays hit can be copied";
+        // The slot: a released one of this world whose body still holds copies of the most of these sources (only the
+        // rest are copied), else one never used, else any released one with room on its body. Copies are never destroyed,
+        // so a released body is the only way back to them.
+        const auto on_body = [](const CopySlot& s, const NativeHandle& source) {
+            for (std::size_t k = 0; k < s.made; ++k) if (s.shapes[k].source == source) return true;
+            return false;
+        };
+        const auto reusable = [&](const CopySlot& s) {
+            return s.attempted && s.released && !s.park_pending && copy_body_current(s, anchor) && motion_of(anchor.state, s.body.index) == 2;
+        };
+        CopySlot* at = nullptr;
+        std::size_t best_have{}, best_new{};
+        for (auto& s : copies) {
+            if (!reusable(s)) continue;
+            std::size_t have = 0;
+            for (std::size_t k = 0; k < picked; ++k) have += on_body(s, chosen[k]) ? 1 : 0;
+            if (have && s.made + (picked - have) <= s.shapes.size() && have > best_have) at = &s, best_have = have, best_new = picked - have;
+        }
+        if (!at) {
+            const auto fresh_slot = std::find_if(copies.begin(), copies.end(), [](const CopySlot& s) { return !s.attempted; });
+            if (fresh_slot != copies.end()) at = &*fresh_slot, best_new = picked;
+        }
+        if (!at)
+            for (auto& s : copies)
+                if (reusable(s) && s.made + picked <= s.shapes.size()) { at = &s, best_new = picked; break; }
+        if (!at) {
+            // (Held, or released with their bodies full: copies are never destroyed, only put back to use.)
+            const bool any_released = std::any_of(copies.begin(), copies.end(), [&](const CopySlot& s) { return reusable(s); });
+            return any_released ? "the released collision copies have no room left for these shapes; all come back when the world changes"
+                                : std::format("the {} collision copies are in use (release one); they come back when the world changes", copy_capacity);
+        }
+        if (free < best_new + cc::free_shape_reserve) return "the world has too few free shapes for these copies";
+        auto& s = *at;
+        const auto slot = static_cast<std::size_t>(at - copies.data());
+        // A body at the identity first, so each copy keeps its source's place in the world; the
+        // pose then moves them all together.
+        alignas(16) const std::array<float, 8> identity{0, 0, 0, 1, 0, 0, 0, 1};
+        if (!s.attempted) {
+            s = {};
+            s.attempted = true;
+            s.world = anchor.world;
+            s.state = anchor.state;
+            s.context = anchor.context;
+            if (!allocate(service.api, world, s.body)) { s = {}; return "the copy body could not be allocated"; }
+            if (!copy_body_current(s, anchor) || !set_int(service.api.motion, s.body, 2) || !copy_body_current(s, anchor) ||
+                !touch(service.api.clear, s.body) || !vector(service.api.transform, s.body, identity.data()) || !copy_body_current(s, anchor) ||
+                motion_of(anchor.state, s.body.index) != 2) {
+                park_copy(s, anchor);
+                s.released = true;
+                return "the copy body could not be made keyframed";
+            }
+        } else {
+            // (Taken again: every shape on it parked first, then the ones asked for put back.)
+            park_copy(s, anchor);
+            if (!vector(service.api.transform, s.body, identity.data()) || !copy_body_current(s, anchor)) {
+                park_copy(s, anchor);
+                return "the copy body could not be set back";
+            }
+        }
+        s.owner = owner;
+        s.released = false;
+        s.handle = {++copy_generation, static_cast<std::uint32_t>(slot)};
+        // (Guarded before any copy on it is given a mask: never solid everywhere, not for one physics step.)
+        if (rules.guarded) s.guarded = true, guarded_bodies::set(slot, s.world, s.state, s.body.index);
+        // What each copy is given: its own masks (its source's, as the copier gave them), the plugin's, or guarded.
+        const auto live = [&](const CopyShape& c, std::uint32_t& categories, std::uint32_t& collides) {
+            categories = masks.set ? masks.categories : c.categories;
+            collides = masks.set ? masks.collides : c.collides;
+            if (rules.guarded) categories = 0, collides |= local_actor_categories;
+        };
+        for (std::size_t k = 0; k < picked; ++k) {
+            auto& entry = report.shapes[entries[k]];
+            NativeHandle body;
+            if (!qualify(chosen[k], body)) { entry.skip = CopySkip::unqualified; continue; }
+            CopyShape* c = nullptr;
+            for (std::size_t j = 0; j < s.made; ++j)
+                if (s.shapes[j].source == chosen[k] && copy_shape_current(s, s.shapes[j].made)) { c = &s.shapes[j]; break; }
+            if (c) ++report.reused;
+            else {
+                std::uint32_t left{}, room{};
+                // Each new copy takes one free shape: check again before every one.
+                if (s.made >= s.shapes.size() || !free_shapes(world, left, room) || left < 1 + cc::free_shape_reserve) { entry.skip = CopySkip::no_room; continue; }
+                NativeHandle made;
+                if (!copy_native(copy_call, made, world, s.body, chosen[k]) || !copy_shape_current(s, made) ||
+                    std::any_of(s.shapes.begin(), s.shapes.begin() + s.made, [&](const CopyShape& h) { return h.made == made; })) {
+                    entry.skip = CopySkip::failed;
+                    park_copy(s, anchor);
+                    s.released = true;
+                    return "the game's copier did not make a shape on the copy body";
+                }
+                c = &s.shapes[s.made++];
+                *c = {};
+                c->made = made;
+                c->source = chosen[k];
+                if (!clear_owner(service.api.owner, c->made) || !column(anchor.state, r::shape_categories, made.index, c->categories) ||
+                    !column(anchor.state, r::shape_collides, made.index, c->collides)) {
+                    entry.skip = CopySkip::failed;
+                    park_copy(s, anchor);
+                    s.released = true;
+                    return "a copied shape could not be set up";
+                }
+            }
+            std::uint32_t categories{}, collides{};
+            live(*c, categories, collides);
+            if (!mask(service.api.categories, c->made, categories) || !mask(service.api.collides, c->made, collides) || !copy_shape_current(s, c->made)) {
+                entry.skip = CopySkip::failed;
+                park_copy(s, anchor);
+                s.released = true;
+                return "a copied shape could not be set up";
+            }
+            c->live = true;
+            ++report.copied;
+        }
+        if (!report.copied) { park_copy(s, anchor); s.released = true; return "no copy was made"; }
+        alignas(16) const std::array<float, 8> placed{pose.rotation[0], pose.rotation[1], pose.rotation[2], pose.rotation[3],
+            pose.position[0], pose.position[1], pose.position[2], 1};
+        if (!vector(service.api.transform, s.body, placed.data()) || !copy_body_current(s, anchor)) {
+            park_copy(s, anchor);
+            s.released = true;
+            return "the copy body could not be placed";
+        }
+        s.active = true;
+        if (free_shapes(world, free, capacity)) report.free_after = free;
+        out = s.handle;
+        return {};
+    } catch (...) { return "collision copy failed closed"; }
+}
+GuardedCopy guarded_copy_body(std::uint64_t owner, const Handle& handle, std::uintptr_t& world, std::uint32_t& body) noexcept {
+    // (Not eligible, every copy is released by the next tick (release_copies): none is offered until then.)
+    if (!eligible()) return GuardedCopy::gone;
+    Locked lock(service.lock);
+    const auto* s = copy_lookup(owner, handle);
+    if (!s || !s->active) return GuardedCopy::gone;
+    if (!s->guarded) return GuardedCopy::not_guarded;
+    world = s->world;
+    body = s->body.index;
+    return GuardedCopy::found;
+}
+std::string move_copy(std::uint64_t owner, const Handle& handle, const CopyPose& pose) noexcept {
+    LastError error;
+    try {
+        if (!valid(pose)) return "invalid copy pose";
+        if (!eligible()) return "owned bodies require the current local client phase outside multiplayer";
+        Locked lock(service.lock);
+        auto* s = copy_lookup(owner, handle);
+        if (!s || !s->active) return "not an active collision copy of this plugin";
+        Anchor anchor;
+        if (!capture(anchor)) return "body_preallocation_unavailable";
+        if (!copy_body_current(*s, anchor)) { s->active = false; return "the copy body is gone"; }
+        alignas(16) const std::array<float, 8> placed{pose.rotation[0], pose.rotation[1], pose.rotation[2], pose.rotation[3],
+            pose.position[0], pose.position[1], pose.position[2], 1};
+        if (!vector(service.api.transform, s->body, placed.data()) || !copy_body_current(*s, anchor)) return "the copy body could not be placed";
+        return {};
+    } catch (...) { return "collision copy failed closed"; }
+}
+std::string release_copy(std::uint64_t owner, const Handle& handle) noexcept {
+    LastError error;
+    try {
+        if (GetCurrentThreadId() != service.thread) return "client thread only";
+        Locked lock(service.lock);
+        auto* s = copy_lookup(owner, handle);
+        if (!s) return "not a collision copy of this plugin";
+        Anchor anchor;
+        if (s->released) return {};
+        // (Not read now: left as release_all leaves it.)
+        if (eligible() && capture(anchor)) park_copy(*s, anchor);
+        else s->park_pending = true;
+        s->active = false;
+        s->released = true;
+        return {};
+    } catch (...) { return "collision copy failed closed"; }
 }
 
 std::string follow(std::uint64_t owner, const Handle& handle, const body_follow::Attachment& attachment,

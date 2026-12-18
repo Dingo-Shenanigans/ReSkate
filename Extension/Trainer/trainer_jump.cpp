@@ -3,10 +3,13 @@
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/launches.h"
+#include "Engine/Game/Build/20260929/no_bail.h"
+#include "Engine/Game/Build/20260929/skater_state.h"
 #include "Engine/Game/Multiplayer/session_tools.h"
 #include "Extension/Skater/client_source_spawn.h"
 #include "Extension/Skater/no_bail.h"
 #include <windows.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -30,9 +33,12 @@ constexpr std::uintptr_t set_trajectory = launches::set_trajectory, no_comply_ca
 // An ollie (riding or out of a manual) launches from 0x4824f7f (ollie_call) with the state 103 after 100.
 constexpr std::uint32_t crouch_state = 103, pop_state = 200, plant_state = 602;
 constexpr float no_comply_crouch = 0.12f; // seconds: between an ollie's crouch and a no comply's
+constexpr std::size_t velocity_x = 0x80 / sizeof(float);
 constexpr std::size_t velocity_y = 0x84 / sizeof(float);
 
 using SetTrajectory = void (*)(std::uintptr_t, float *);
+using FillTrajectory = void (*)(std::uintptr_t, float *);
+using DefaultTrajectory = void (*)(float *);
 struct Hooked {
     std::atomic<SetTrajectory> original{};
     std::uintptr_t base{};
@@ -56,6 +62,24 @@ struct Hooked {
     std::array<float, 256> flight_parameters{};
     bool flight_kept{};
     std::atomic<float> raise_to{};
+    // A warp's carry of the flight (carry_flight): done as it is asked, or at the end of the next physics step. The
+    // game's own makers of a launch's parameters (0 when this build's are not the known ones), the skater's core, and
+    // the parameters as they were before the warp wrote anything (physics thread only).
+    FillTrajectory fill{};
+    DefaultTrajectory defaults{};
+    std::atomic<std::uintptr_t> carry_core{}; // (written by a warp in the motion call too, read after every skater's update)
+    std::array<float, 256> carry_prefill{};
+    bool carry_prefilled{};
+    // (carry_prepare's, taken on by carry_flight: a warp refused after it leaves an earlier carry its own.)
+    std::uintptr_t next_core{};
+    std::array<float, 256> next_prefill{};
+    bool next_prefilled{};
+    std::uint32_t carry_tries{};
+    bool carry_handed_off{}, carry_saw_pop{};
+    std::array<float, 9> carry_turn{};
+    std::array<float, 3> carry_was{}, carry_at{}, carry_velocity{};
+    std::atomic<bool> carry_pending{};
+    std::atomic<std::uint64_t> carry_until{}; // (a carry put off is dropped after this: the skater respawned, the level changed)
     bool attempted{}, ready{};
     // The pop out of a grind: the sideways multiplier, the travel on the grind, and the newest pop as the game made it.
     std::atomic<float> grind_side{1}, travel_x{}, travel_z{};
@@ -93,10 +117,147 @@ bool call_guarded(SetTrajectory function, std::uintptr_t trajectory, float *para
         return false;
     }
 }
+// A warp's carry (carry_flight; the header says why). The skater's flight, from its core: the state it is in, that
+// state's rig and trajectory, and whether the game is busy with the trajectory.
+struct FlightParts {
+    std::uintptr_t rig{}, trajectory{};
+    std::uint32_t state{};
+    bool busy{};
+};
+bool flight_parts(std::uintptr_t core, FlightParts &out) noexcept {
+    __try {
+        const auto object = *reinterpret_cast<const std::uintptr_t *>(core + launches::core_state_now);
+        if (!object) return false;
+        const auto context = *reinterpret_cast<const std::uintptr_t *>(object + launches::state_context);
+        const auto rig = *reinterpret_cast<const std::uintptr_t *>(object + launches::state_rig);
+        const auto trajectory = *reinterpret_cast<const std::uintptr_t *>(object + launches::state_trajectory);
+        if (!context || !rig || !trajectory || *reinterpret_cast<const std::uintptr_t *>(rig) != context) return false;
+        out.rig = rig, out.trajectory = trajectory;
+        out.state = *reinterpret_cast<const std::uint32_t *>(context + addr::skater_state::physics_state_offset);
+        out.busy = *reinterpret_cast<const std::uint8_t *>(trajectory + launches::trajectory_busy) != 0;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+bool fill_guarded(DefaultTrajectory defaults, FillTrajectory fill, std::uintptr_t rig, float *parameters) noexcept {
+    __try {
+        defaults(parameters);
+        fill(rig, parameters);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+constexpr std::uint32_t carry_tries_most = 6;
+constexpr std::uint64_t carry_wait_ms = 500; // a carry put off for the skater's next update: dropped if none comes this soon
+void carry_step(Hooked &h) noexcept {
+    const auto original = h.original.load(std::memory_order_acquire);
+    std::uint32_t moved = 0;
+    bool again = false; // looked at again in the next steps (busy, or the hand-off still to come)
+    FlightParts parts;
+    const auto carry_core = h.carry_core.load(std::memory_order_relaxed);
+    if (original && h.fill && h.defaults && carry_core && flight_parts(carry_core, parts)) {
+        alignas(32) std::array<float, 256> p{};
+        // Launched in the physics air state (200). Found in Known Air (201) after the warp handed the flight to 200, the
+        // game's own flight from the warped skater has found its landing first, and is left as the game launched it (filled
+        // from what the warp turned): every launch made here in Known Air (16 of 16 in testing) had the board
+        // driven at 23 to 128 m/s three steps later, and none of 6 made in 200. Not handed over, Known Air still flies the
+        // way in's path, and it is launched again as before.
+        // (The hand-off seen: 200 at a look since the warp, or the state's pick reported taking it.)
+        if (parts.state == pop_state || (h.carry_handed_off && no_bail_grace_report().air == 1)) h.carry_saw_pop = true;
+        if (parts.state == launches::known_air_state && h.carry_handed_off && (h.carry_saw_pop || h.carry_tries < carry_tries_most)) {
+            // (Handed off, Known Air is the game's own flight only once the hand-off was seen; before that it is the way
+            // in's still, the pick to come: looked at again in the next steps, and launched as before at the last.)
+            again = !h.carry_saw_pop;
+        } else if (parts.state == addr::no_bail::ground_physics_state && h.carry_handed_off && !h.carry_saw_pop && h.carry_tries < carry_tries_most) {
+            again = true; // (handed from the ground to 200, the pick to come)
+        } else if (parts.state != pop_state && parts.state != launches::known_air_state) {
+            // (Another state: not launched.)
+        } else if (parts.busy) {
+            again = true;
+        } else if (fill_guarded(h.defaults, h.fill, parts.rig, p.data())) {
+            // (The second frame, +0x40, read as the first's transpose (launches.h): kept so below when the first is turned.)
+            bool transposed = true;
+            for (std::size_t r = 0; r < 3; ++r)
+                for (std::size_t c = 0; c < 3; ++c) transposed = transposed && std::abs(p[16 + r * 4 + c] - p[c * 4 + r]) < 0.01f;
+            const auto &m = h.carry_turn;
+            const auto turned = [&](float x, float y, float z) {
+                return std::array<float, 3>{m[0] * x + m[1] * y + m[2] * z, m[3] * x + m[4] * y + m[5] * z, m[6] * x + m[7] * y + m[8] * z};
+            };
+            const auto apart2 = [](const float *a, const float *b) {
+                return (a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]);
+            };
+            // The parameters' 3-vectors (launches.h; 16 bytes each). What the warp's writes had not reached when the
+            // game filled them is carried here as the skater was: a place (the skater's at +0xc0 and +0xd0, a frame's
+            // at +0x30 and +0x70 when it has one) still nearer where it was than where it now is, moved; a direction
+            // (the frames' rows, and the world vector at +0x90) still nearer what it was before the warp than that turned,
+            // turned. +0xa0 and +0xb0 are points in the frame of the rig's target (launches.h), not of the world: as they are.
+            for (std::size_t k = 0; k < 14; ++k) {
+                if (k == velocity_x / 4) continue;
+                if (k == 10 || k == 11) continue;
+                if (k == 7 && transposed) continue; // (the transpose's place: made from the first below, not a place of the world)
+                const std::size_t at = k * 4;
+                const bool place = k == 3 || k == 7 || k >= 12;
+                if (place) {
+                    if (p[at] == 0 && p[at + 1] == 0 && p[at + 2] == 0) continue; // (a frame with no place)
+                    const auto there = turned(p[at] - h.carry_was[0], p[at + 1] - h.carry_was[1], p[at + 2] - h.carry_was[2]);
+                    const float moved_to[3]{there[0] + h.carry_at[0], there[1] + h.carry_at[1], there[2] + h.carry_at[2]};
+                    // (Where it was when the game last filled it, when that is known; else where the skater's root was.)
+                    const float *old = h.carry_prefilled ? &h.carry_prefill[at] : h.carry_was.data();
+                    const auto old_there = turned(old[0] - h.carry_was[0], old[1] - h.carry_was[1], old[2] - h.carry_was[2]);
+                    const float now_at[3]{old_there[0] + h.carry_at[0], old_there[1] + h.carry_at[1], old_there[2] + h.carry_at[2]};
+                    if (!(apart2(&p[at], old) < apart2(&p[at], now_at)) || !(apart2(&p[at], old) < 900.0f)) continue;
+                    for (std::size_t a = 0; a < 3; ++a) p[at + a] = moved_to[a];
+                    moved |= 1u << k;
+                } else if (h.carry_prefilled) {
+                    const float *old = &h.carry_prefill[at];
+                    const auto old_turned = turned(old[0], old[1], old[2]);
+                    if (!(apart2(&p[at], old) + 1e-4f < apart2(&p[at], old_turned.data()))) continue;
+                    const auto v = turned(p[at], p[at + 1], p[at + 2]);
+                    for (std::size_t a = 0; a < 3; ++a) p[at + a] = v[a];
+                    moved |= 1u << k;
+                }
+            }
+            // (A turn that is not its own transpose, a doorway's other than a half turn, turned the second frame's rows as rows:
+            // it is the first's transpose again.)
+            if (transposed && (moved & 7u)) {
+                for (std::size_t r = 0; r < 3; ++r)
+                    for (std::size_t c = 0; c < 3; ++c) p[16 + r * 4 + c] = p[c * 4 + r];
+            }
+            // (Its place, as 474A490 makes it: each of the first's rows against the first's place, negated.)
+            if (transposed && (moved & 0x0fu))
+                for (std::size_t j = 0; j < 3; ++j) p[28 + j] = -(p[j * 4] * p[12] + p[j * 4 + 1] * p[13] + p[j * 4 + 2] * p[14]);
+            for (std::size_t a = 0; a < 3; ++a) p[velocity_x + a] = h.carry_velocity[a];
+            reinterpret_cast<unsigned char *>(p.data())[launches::parameters_in_air] = 0;
+            bool finite = true;
+            for (std::size_t i = 0; i < 68; ++i) finite = finite && std::isfinite(p[i]);
+            if (finite && call_guarded(original, parts.trajectory, p.data())) {
+                // (The newest launch is this one: a pop raised after all is raised from here.)
+                h.flight_object.store(parts.trajectory, std::memory_order_relaxed);
+                h.flight_parameters = p;
+                h.flight_kept = true;
+                h.flight_up.store(p[velocity_y], std::memory_order_relaxed);
+                h.flight_tick.store(GetTickCount64(), std::memory_order_relaxed);
+            }
+        }
+    }
+    // (Busy, the game walking that trajectory through the level; or the hand-off not seen yet: looked at again at the end
+    // of the next steps, waiting meanwhile.)
+    if (again && h.carry_tries < carry_tries_most) {
+        ++h.carry_tries;
+        h.carry_until.store(GetTickCount64() + carry_wait_ms, std::memory_order_relaxed);
+        h.carry_pending.store(true, std::memory_order_release);
+    }
+}
 // After a physics update: a pop that has to go higher after all is launched again, from where it started (it is a tick
 // or two old), with the higher upward speed. Writing the trajectory object does nothing (measured): the setter has to run.
-void raise_step() noexcept {
+void raise_step(std::uintptr_t core) noexcept {
     auto &h = hooked();
+    // (A carry put off runs after its own skater's next update, not another's: the hand-off to 200 is made at its pick.)
+    if (core == h.carry_core.load(std::memory_order_relaxed) && h.carry_pending.exchange(false, std::memory_order_acq_rel) &&
+        GetTickCount64() <= h.carry_until.load(std::memory_order_relaxed))
+        carry_step(h);
     const float up = h.raise_to.exchange(0, std::memory_order_acq_rel);
     if (!(up > 0)) return;
     const auto original = h.original.load(std::memory_order_acquire);
@@ -225,6 +386,12 @@ bool start_trick_heights(std::uintptr_t base) noexcept {
         }
         h.base = base;
         h.ollie_known = known_bytes(base + ollie_call, launches::ollie_call_prefix.data(), launches::ollie_call_prefix.size());
+        // (A warp's carry of a flight: without these two it is not made.)
+        if (known_bytes(base + launches::default_trajectory, launches::default_trajectory_prefix.data(), launches::default_trajectory_prefix.size()) &&
+            known_bytes(base + launches::fill_trajectory, launches::fill_trajectory_prefix.data(), launches::fill_trajectory_prefix.size())) {
+            h.defaults = reinterpret_cast<DefaultTrajectory>(base + launches::default_trajectory);
+            h.fill = reinterpret_cast<FillTrajectory>(base + launches::fill_trajectory);
+        }
         auto *target = reinterpret_cast<void *>(base + set_trajectory);
         void *original{};
         if (hook_prepare(target, reinterpret_cast<void *>(&set_trajectory_hook), &original) != HookOk) return false;
@@ -394,6 +561,39 @@ bool take_trick_launch(TrickLaunch &out) noexcept {
     std::memcpy(&out.up_speed, &bits[0], 4);
     std::memcpy(&out.factor, &bits[1], 4);
     return true;
+}
+void carry_prepare(std::uintptr_t core) noexcept {
+    auto &h = hooked();
+    h.next_core = core;
+    h.next_prefilled = false;
+    FlightParts parts;
+    // (In every state, the ground's too: a skater going into a wall's doorway on the ground and coming out in the air had
+    // no parameters from before the warp to tell the frames' rows by, and its launch kept the way in's heading; the camera
+    // and the skater turned back to it in the air, 2026-12-15. The state object keeps its rig and trajectory whatever
+    // its kind, launches.h.)
+    if (!h.fill || !h.defaults || !core || !flight_parts(core, parts)) return;
+    h.next_prefilled = fill_guarded(h.defaults, h.fill, parts.rig, h.next_prefill.data());
+}
+void carry_flight(const std::array<float, 9> &turn, const std::array<float, 3> &was, const std::array<float, 3> &at,
+                  const std::array<float, 3> &velocity, bool now, bool handed_off) noexcept {
+    auto &h = hooked();
+    h.carry_pending.store(false, std::memory_order_release); // (an earlier warp's carry is not run with this one's parameters)
+    h.carry_core.store(h.next_core, std::memory_order_relaxed);
+    h.carry_prefill = h.next_prefill;
+    h.carry_prefilled = h.next_prefilled;
+    h.next_prefilled = false;
+    h.carry_turn = turn, h.carry_was = was, h.carry_at = at, h.carry_velocity = velocity;
+    h.carry_tries = 0;
+    h.carry_handed_off = handed_off;
+    h.carry_saw_pop = false;
+    // (The pop before the warp is the way in's: not raised again from there. Only a launch made here is kept to raise.)
+    h.flight_kept = false;
+    h.raise_to.store(0, std::memory_order_relaxed);
+    h.flight_object.store(0, std::memory_order_relaxed);
+    // (A carry of an earlier warp still waiting is this one's now.)
+    h.carry_until.store(GetTickCount64() + carry_wait_ms, std::memory_order_relaxed);
+    h.carry_pending.store(!now, std::memory_order_release);
+    if (now) carry_step(h);
 }
 void set_trajectory_modifier(TrajectoryModifier modifier) noexcept {
     hooked().modifier.store(modifier, std::memory_order_release);

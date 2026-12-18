@@ -10,6 +10,7 @@
 #include "Engine/Game/Build/20260929/no_bail.h"
 #include "Engine/Game/Build/20260929/offboard_flight.h"
 #include "Engine/Game/Build/20260929/skater_state.h"
+#include "Engine/Game/Multiplayer/session_tools.h"
 #include <array>
 #include <algorithm>
 #include <atomic>
@@ -221,6 +222,22 @@ bool resolve(std::uintptr_t client, std::uintptr_t entity, Owner& o) noexcept {
 }
 // Dark Pop borrows this protection around armed landings and the pops they make (defined with Dark Pop below).
 bool dark_pop_protecting(std::uint64_t now) noexcept;
+// A warp's own steps (no_bail_warp_grace).
+struct WarpGrace {
+    std::atomic<std::uintptr_t> core{};
+    std::atomic<std::uint64_t> until{};
+    // no_bail_warp_air: the selector ([core+0x440]) whose next pick leaves Known Air (and the ground state, when asked),
+    // until when, and what became of it.
+    std::atomic<std::uintptr_t> air_selector{};
+    std::atomic<std::uint64_t> air_until{};
+    std::atomic<std::uint32_t> air{};
+    std::atomic<bool> air_ground{};
+};
+WarpGrace& warp_grace() { static auto* value = new WarpGrace; return *value; }
+bool graced(std::uintptr_t core, std::uint64_t now) noexcept {
+    auto& g = warp_grace();
+    return core && now < g.until.load(std::memory_order_acquire) && core == g.core.load(std::memory_order_relaxed);
+}
 bool protected_owner(std::uintptr_t object, std::uintptr_t Owner::* member, Owner* owner = nullptr) noexcept {
     auto& p = protection();
     if (!p.ready.load(std::memory_order_acquire)) return false;
@@ -230,7 +247,7 @@ bool protected_owner(std::uintptr_t object, std::uintptr_t Owner::* member, Owne
     const auto lease = p.lease;
     ReleaseSRWLockShared(&p.lock);
     const auto now = GetTickCount64();
-    if (!(lease.active(now) || dark_pop_protecting(now)) || object != lease.owner.*member) return false;
+    if (!(lease.active(now) || dark_pop_protecting(now) || graced(lease.owner.core, now)) || object != lease.owner.*member) return false;
     Owner current;
     if (!resolve(lease.owner.client, lease.owner.entity, current) || current != lease.owner) return false;
     if (owner) *owner = current;
@@ -2154,6 +2171,16 @@ std::uint32_t choose_state(std::uintptr_t selector, std::uint32_t current) {
     if (force_wipeout && current == offboard_physics_state) ragdoll_on_foot(selector);
     auto chosen = filtered && next == wipeout_physics_state && protected_owner(selector, &Owner::selector) ? current : next;
     chosen = dark_pop_after(selector, current, chosen);
+    // After a warp that leaves the skater in the air (no_bail_warp_air): Known Air would fly on toward the landing it worked
+    // out before the warp, and the ground state would hold the board to the ground it was on.
+    if (auto& g = warp_grace(); g.air_selector.load(std::memory_order_acquire) == selector) {
+        g.air_selector.store(0, std::memory_order_relaxed);
+        if (GetTickCount64() < g.air_until.load(std::memory_order_relaxed)) {
+            const bool leaves = current == known_air_physics_state || (current == ground_physics_state && g.air_ground.load(std::memory_order_relaxed));
+            if (leaves && chosen == current) chosen = air_physics_state;
+            g.air.store(leaves && chosen == air_physics_state ? 1u : 2u, std::memory_order_relaxed);
+        }
+    }
     fast_probe_record(selector, current, next, chosen);
     auto& w = state_watch();
     if (selector == w.selector.load(std::memory_order_acquire) && GetTickCount64() < w.until.load(std::memory_order_acquire)) {
@@ -2699,6 +2726,40 @@ std::size_t fast_probe_drain(FastProbeRow* rows, std::size_t capacity) noexcept 
 }
 void no_bail_request_skydive() noexcept {
     wanted_skydive().until.store(GetTickCount64() + 250, std::memory_order_release);
+}
+bool no_bail_warp_grace(std::uintptr_t core, std::uint32_t ms) noexcept {
+    auto& g = warp_grace();
+    // (A grace keeps the skater from bailing, as No Bail does: none where the session's host has No Bail off.)
+    if (!session_no_bail_allowed()) ms = 0;
+    g.core.store(core, std::memory_order_relaxed);
+    g.until.store(core && ms ? GetTickCount64() + ms : 0, std::memory_order_release);
+    if (!core || !ms) return true;
+    // (graced() looks only at the skater No Bail follows.)
+    auto& p = protection();
+    if (!p.ready.load(std::memory_order_acquire)) return false;
+    AcquireSRWLockShared(&p.lock);
+    const auto known = p.lease.owner.core;
+    ReleaseSRWLockShared(&p.lock);
+    return known == core;
+}
+NoBailGrace no_bail_grace_report() noexcept {
+    const auto& g = warp_grace();
+    return {g.air.load(std::memory_order_relaxed)};
+}
+bool no_bail_warp_air(std::uintptr_t core, bool ground) noexcept {
+    auto& g = warp_grace();
+    std::uintptr_t selector{};
+    // (0: nothing asked; a pick still waiting from an earlier warp is dropped.)
+    if (!core || !protection().ready.load(std::memory_order_acquire) || !read(core + addr::offboard_flight::core_selector_offset, selector) || !selector) {
+        g.air_selector.store(0, std::memory_order_relaxed);
+        g.air.store(0, std::memory_order_relaxed);
+        return false;
+    }
+    g.air.store(3, std::memory_order_relaxed);
+    g.air_ground.store(ground, std::memory_order_relaxed);
+    g.air_until.store(GetTickCount64() + 250, std::memory_order_relaxed);
+    g.air_selector.store(selector, std::memory_order_release);
+    return true;
 }
 void no_bail_request_wipeout(float magnitude) noexcept {
     auto& wanted = wanted_wipeout();

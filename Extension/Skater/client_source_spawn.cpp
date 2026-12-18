@@ -4,14 +4,31 @@
 namespace dingosdk::client_source::detail {
 SourceState& source_state() { static SourceState state; return state; }
 bool source_writable(std::uintptr_t address, std::size_t size) {
+    if (!source_range(address, size)) return false;
+    // The last few writable regions found on this thread, for 100 ms: a warp asks about the same few game objects some
+    // hundreds of times in one step, a system call each (the writes themselves are guarded copies all the same).
+    struct Region {
+        std::uintptr_t begin{}, end{};
+        ULONGLONG until{};
+    };
+    thread_local std::array<Region, 4> regions{};
+    thread_local std::size_t next{};
+    const ULONGLONG now = GetTickCount64();
+    for (const auto& r : regions)
+        if (now < r.until && address >= r.begin && address < r.end && size <= r.end - address) return true;
     MEMORY_BASIC_INFORMATION info{};
-    if (!source_range(address, size) || !VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info))) return false;
+    if (!VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info))) return false;
     const auto begin = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
     const auto protection = info.Protect & 0xff;
-    return info.State == MEM_COMMIT && !(info.Protect & PAGE_GUARD) && address >= begin &&
+    const bool writable = info.State == MEM_COMMIT && !(info.Protect & PAGE_GUARD) && address >= begin &&
         address - begin <= info.RegionSize && size <= info.RegionSize - (address - begin) &&
         (protection == PAGE_READWRITE || protection == PAGE_WRITECOPY ||
          protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY);
+    if (writable) {
+        regions[next] = {begin, begin + info.RegionSize, now + 100};
+        next = (next + 1) % regions.size();
+    }
+    return writable;
 }
 }
 

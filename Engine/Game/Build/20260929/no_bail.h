@@ -1,5 +1,6 @@
 #pragma once
 #include "Engine/Game/Build/fingerprint.h"
+#include "launches.h"
 
 namespace dingosdk::game::build::v20260929::no_bail {
 // Supported SHA-256 fbce74d5e28ef525dbba2cb4adbebc13405bdbd88f31bc940bca45e4ae88b8f9.
@@ -159,6 +160,11 @@ inline constexpr std::uint32_t wipeout_physics_state = 300;
 // +13d4 bit 7 (bit 8 is the dismount request). While a S.K.A.T.E. player waits for their
 // turn on foot (throwdown_relay.h), the request is dropped before the selector reads it.
 inline constexpr std::uint32_t offboard_physics_state = 504;
+// On the board: the ground state, the physics air state (a flight from the bodies' own speeds) and Known Air (a flight
+// along the path the game worked out to its landing). Physics air's enter (0x482be90) makes no scripted launch when the
+// state left is Known Air (or 203) or of the ground's kind (the context's +0x141c, 100): from those the flight goes on
+// from the bodies. The selector is the core's +0x440 (offboard_flight::core_selector_offset).
+inline constexpr std::uint32_t ground_physics_state = 100, air_physics_state = 200, known_air_physics_state = launches::known_air_state;
 inline constexpr LONG mount_request_mask = 0x80;
 inline constexpr Fingerprint mount_request_test_contract{0x4746a94, {
     0x48,0x8b,0x53,0x08,0xf6,0x82,0xd4,0x13,0x00,0x00,0x80,0x0f,0x84,0x6f,0xf4,0xff,

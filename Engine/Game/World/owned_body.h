@@ -75,6 +75,51 @@ inline const char* name(ReuseMiss value) noexcept {
 struct CreateReport { Origin origin{}; ReuseMiss miss{}; };
 // SDK-generated identifiers. The Lua binding wraps these in locked userdata.
 struct Handle { std::uint64_t generation{}; std::uint32_t slot{}; bool operator==(const Handle&) const = default; };
+
+// Copies of collision that is already in the world (owned_bodies::copy_collision): one keyframed
+// body of the SDK's own carrying new instances of the shapes some rays hit, each with its
+// source's geometry, sizes, masks and material, moved as one by a pose. Like every body here it
+// is parked when released, never destroyed: a released copy's body is taken again by a later copy, which puts back
+// to use the shapes on it whose sources it asks for again and copies only the rest (copy_shapes_per_body at most).
+inline constexpr std::size_t copy_capacity = 8, maximum_copied_shapes = 32, copy_shapes_per_body = 160;
+// Where the copies go: each point p of a source lands at rotation * p + position.
+struct CopyPose { Quaternion rotation{0, 0, 0, 1}; Vec position{}; };
+inline bool valid(const CopyPose& p) noexcept {
+    double norm{};
+    for (float v : p.rotation) { if (!std::isfinite(v)) return false; norm += static_cast<double>(v) * v; }
+    for (float v : p.position) if (!std::isfinite(v) || std::abs(v) > 100000) return false;
+    return norm > .98 && norm < 1.02;
+}
+// Masks the copies get instead of their sources' own, when set.
+struct CopyMasks { bool set{}; std::uint32_t categories{}, collides{}; };
+// guarded: the copies sit in no category, so no ray or query meets them, and collide with the local skater's own bodies (as
+// well as what their masks say); the contact pass switches their contacts off except in a keep region held for them
+// (world_holes, guarded_bodies.h). still_only: only shapes of fixed bodies are copied (nothing that moves).
+struct CopyRules { bool guarded{}, still_only{}; };
+enum class CopySkip : std::uint8_t { none, duplicate, own_body, unqualified, kind, failed, moving, no_room };
+inline const char* name(CopySkip value) noexcept {
+    switch (value) {
+    case CopySkip::none: return "none";
+    case CopySkip::duplicate: return "duplicate";
+    case CopySkip::own_body: return "own_body";
+    case CopySkip::unqualified: return "unqualified";
+    case CopySkip::kind: return "kind";
+    case CopySkip::failed: return "failed";
+    case CopySkip::moving: return "moving";
+    case CopySkip::no_room: return "no_room";
+    }
+    return "none";
+}
+// One source shape: its kind (the engine's shape type byte), geometry index and its body's
+// motion (1 fixed, 2 keyframed, 3 dynamic, 0 unread), and why it was not copied, if it was not.
+struct CopiedShape { std::uint8_t kind{}, motion{}; std::uint32_t geometry{}; CopySkip skip{}; };
+struct CopyReport {
+    std::size_t count{}, copied{};
+    std::size_t reused{}; // of copied, shapes already on a reused copy body put back to use
+    std::array<CopiedShape, maximum_copied_shapes> shapes{};
+    // The world's free non-fixed shapes before and after, and how many there can be; -1 unread.
+    std::int64_t free_before = -1, free_after = -1, capacity = -1;
+};
 struct Epoch {
     std::uint64_t world{}, body{}, serial{};
     double time{};

@@ -109,6 +109,9 @@ std::optional<float> local_ground_height(float x, float z, float top, float bott
 // client physics world. Empty when the line is clear, collision is still streaming, or the query
 // is unavailable. Client update thread.
 std::optional<std::array<float, 3>> local_surface_hit(const std::array<float, 3>& from, const std::array<float, 3>& to);
+// Whether local_surface_hit can cast now (an empty one then is a clear line, or collision still streaming). Client
+// update thread.
+bool local_surface_ready();
 // One counted ray into the same client physics world, for the plugins' counted world queries
 // (reskate.world.probe and world.physics.probe_batch; world.raycast keeps local_surface_hit).
 // Client update thread. available is false when the query could not run or its result was
