@@ -991,6 +991,8 @@ public:
     virtual std::string skater_air_sounds(std::string_view /*plugin*/, bool /*on*/, bool /*flicks*/ = false) { return unavailable; }
     // The local skater's footsteps as they walk: quiet while any plugin asks (on false), the game's own once none does.
     virtual std::string skater_foot_sounds(std::string_view /*plugin*/, bool /*on*/) { return unavailable; }
+    // The local board's bushings in turns, quiet while any plugin asks.
+    virtual std::string skater_bushing_sounds(std::string_view /*plugin*/, bool /*on*/) { return unavailable; }
     // ---- the session's authority (plugins' server copies) --------------------------------------------
     // Drops a player from the session; a chat line to everyone; one to one player (a dedicated
     // server's only: a lobby has no private chat); moves a player's skater (their game does the move).

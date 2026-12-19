@@ -143,7 +143,8 @@ struct State {
     tuning::Values own, want;
     bool write_due{}, view_due{true}, save_due{};
     bool profile_due{}; // the loaded map's preset is still to be applied
-    bool refresh_due{}; // values were written while the skater had no cached copy to refresh
+    bool refresh_due{}; // the skater still needs the values held in the live asset
+    bool refresh_on_ride{true};
     std::uint64_t next_hold{}, next_save{}, next_skater{}, revision{};
     std::string status = "Waiting for the game.", last;
     bool ready{};
@@ -1105,7 +1106,7 @@ void hold(std::uint64_t now) {
         if (const auto found = s.maps.find(s.map); found != s.maps.end() && !found->second.preset.empty())
             say(logging::Level::info, "Trainer: this map's preset - " + apply_preset(found->second.preset));
     }
-    const bool pending = s.write_due || std::ranges::any_of(s.entries, [](const Entry &e) { return e.touched; });
+    const bool pending = s.write_due || s.refresh_due || std::ranges::any_of(s.entries, [](const Entry &e) { return e.touched; });
     s.write_due = false;
     if (!pending) return;
     const auto written = tuning::write_live(s.base, s.entity, s.want);
@@ -1584,6 +1585,7 @@ void enter_map(const std::string &level) {
     s.map_file = {};
     start_map_file_read(level);
     s.motion = {};
+    s.refresh_on_ride = true;
     s.telemetry.last = {};
     s.telemetry.best = {};
     s.landing = {};
@@ -2004,6 +2006,7 @@ void observe(std::uintptr_t base, std::uintptr_t client, std::uint64_t now) {
         if (t.skater) { t.skater = false; m.valid = false; s.entity = 0; }
         return;
     }
+    if (s.entity != skater.skater_identity) s.refresh_on_ride = true;
     s.entity = skater.skater_identity;
     watch_physics_state(client, s.entity);
     const auto watch = watched_physics_state();
@@ -2015,6 +2018,16 @@ void observe(std::uintptr_t base, std::uintptr_t client, std::uint64_t now) {
     t.heading = std::atan2(matrix[8], matrix[10]) * 180.0f / std::numbers::pi_v<float>;
     if (t.heading < 0) t.heading += 360.0f;
     t.physics_state = watch.valid ? watch.state : 0;
+    // The skater can take a fresh copy on mounting even if a plugin's tuning already
+    // reached the live asset while walking. Refresh once on the first riding frame.
+    if (watch.valid && watch.state == addr::no_bail::offboard_physics_state) s.refresh_on_ride = true;
+    if (s.refresh_on_ride && watch.valid && watch.state >= 100 && watch.state < 200) {
+        s.refresh_on_ride = false;
+        if (!s.plugin_tunes.empty() && editable()) {
+            s.refresh_due = true;
+            s.next_hold = 0;
+        }
+    }
 #if defined(DINGOSDK_DEV_TOOLS)
     if (watch.valid) ++s.states[watch.state];
 #endif
