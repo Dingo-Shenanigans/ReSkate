@@ -1,4 +1,5 @@
 #include "plugin_stream_wave.h"
+#include "plugin_vorbis.h"
 #include <cstring>
 #if defined(_WIN32)
 #include <Windows.h>
@@ -25,16 +26,31 @@ std::shared_ptr<const StreamWave> open_stream_wave(const std::filesystem::path& 
     mapped->file = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     LARGE_INTEGER size{};
     if (mapped->file == INVALID_HANDLE_VALUE || !GetFileSizeEx(mapped->file, &size)) return bad("the music file cannot be opened");
-    if (size.QuadPart < 44 || size.QuadPart > 128ll * 1024 * 1024) return bad("a streamed wave is 44 bytes to 128 MB");
+    if (size.QuadPart < 44 || size.QuadPart > 128ll * 1024 * 1024) return bad("a music file is 44 bytes to 128 MB");
     mapped->mapping = CreateFileMappingW(mapped->file, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (!mapped->mapping) return bad("the music file cannot be mapped");
     mapped->address = MapViewOfFile(mapped->mapping, FILE_MAP_READ, 0, 0, 0);
     if (!mapped->address) return bad("the music file cannot be mapped");
     const auto bytes = std::span(static_cast<const std::uint8_t*>(mapped->address), static_cast<std::size_t>(size.QuadPart));
+    if (is_ogg(bytes)) {
+        // (Opened to see that it plays, and how long it is: its first few KB and its last. The voice that plays it opens its own.)
+        std::string fault;
+        const auto sound = Vorbis::open(bytes, fault);
+        if (!sound) return bad(("the music file cannot be played: " + fault).c_str());
+        if (sound->channels() > 2 || sound->rate() < 8000 || sound->rate() > 96000) return bad("streamed music has one or two channels at 8 to 96 kHz");
+        if (sound->frames() > sound->rate() * 1200u) return bad("streamed music is at most 20 minutes");
+        auto music = std::make_shared<StreamWave>();
+        music->rate = sound->rate();
+        music->channels = sound->channels();
+        music->ogg = bytes;
+        music->ogg_frames = sound->frames();
+        music->storage = std::move(mapped);
+        return music;
+    }
     const auto u16 = [&](std::size_t p) { return static_cast<unsigned>(bytes[p]) | static_cast<unsigned>(bytes[p + 1]) << 8; };
     const auto u32 = [&](std::size_t p) { return u16(p) | (u16(p + 2) << 16); };
     if (std::memcmp(bytes.data(), "RIFF", 4) || std::memcmp(bytes.data() + 8, "WAVE", 4) || u32(4) != bytes.size() - 8)
-        return bad("the music file is not a complete RIFF WAVE");
+        return bad("the music file is not a complete RIFF WAVE or Ogg Vorbis");
     auto wave = std::make_shared<StreamWave>();
     bool format{};
     unsigned chunks = 0;

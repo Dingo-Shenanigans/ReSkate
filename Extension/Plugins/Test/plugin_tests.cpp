@@ -10,6 +10,7 @@
 #include "Extension/Plugins/plugin_manifest.h"
 #include "Extension/Plugins/plugin_server_scope.h"
 #include "Extension/Plugins/plugin_session_feed.h"
+#include "ogg_fixture.h"
 #include "Extension/Plugins/plugin_wire.h"
 #include "Extension/Throwdowns/challenge_registry.h"
 #include "Extension/Throwdowns/custom_modes.h"
@@ -9438,6 +9439,7 @@ void plugins_stream_packaged_music() {
     TestEnvironment environment;
     Host host(environment, Side::client);
     host.apply({package("music", {{manifest_file, manifest(R"("console", "audio")")}, {"music.wav", wave_file(8000, 4000)},
+        {"music.ogg", std::string(reinterpret_cast<const char*>(ogg_tone), sizeof ogg_tone)},
         {"plugin/main.lua", R"(
             reskate.console.command("track", "x", function()
                 assert(not pcall(reskate.audio.play, "../music.wav", {stream=true}))
@@ -9447,9 +9449,13 @@ void plugins_stream_packaged_music() {
                     assert(reskate.audio.playing(id))
                     assert(reskate.audio.set(id, {volume=0.3}))
                     reskate.audio.stop(id)
+                    assert(reskate.audio.play("music.ogg", {stream=true, loop=true, loop_from=0.25}))
+                    local far, late = reskate.audio.play("music.ogg", {stream=true, loop=true, loop_from=0.6})
+                    assert(not far and late == "range starts outside the sound")
                 else
                     assert(why == "file-backed audio is available on Windows clients")
                 end
+                assert(reskate.audio.play("music.ogg", {position = "listener"}), "a short one is a sound as a wave is")
                 reskate.log("checked track")
             end)
         )"}}), script("quiet", R"(
@@ -9460,7 +9466,8 @@ void plugins_stream_packaged_music() {
     host.run_console("track");
     check(environment.logged("permission checked") && environment.logged("checked track"), environment.all());
 #if defined(_WIN32)
-    check(environment.fake.called("music music 8000 4000 true 1000 2000") && environment.fake.called("stop sound music 1"), environment.all());
+    check(environment.fake.called("music music 8000 4000 true 1000 2000") && environment.fake.called("stop sound music 1") &&
+              environment.fake.called("music music 8000 4000 true 2000 2000"), environment.all());
 #endif
 }
 

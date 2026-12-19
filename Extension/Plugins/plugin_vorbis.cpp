@@ -1,0 +1,66 @@
+#include "plugin_vorbis.h"
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#define STB_VORBIS_HEADER_ONLY
+#include <stb_vorbis.c>
+
+namespace dingosdk::plugins {
+bool is_ogg(std::span<const std::uint8_t> file) noexcept { return file.size() >= 4 && !std::memcmp(file.data(), "OggS", 4); }
+std::unique_ptr<Vorbis> Vorbis::open(std::span<const std::uint8_t> file, std::string& why) {
+    why.clear();
+    if (!is_ogg(file) || file.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        why = "it is not an Ogg file";
+        return {};
+    }
+    std::unique_ptr<Vorbis> made(new Vorbis);
+    // All it works in is one block, as big as this file needs: without one it takes what a block of sound needs from the
+    // thread's stack, as much as the file says.
+    int error = VORBIS_outofmem;
+    stb_vorbis* decoder = nullptr;
+    for (int size = 256 << 10; !decoder && error == VORBIS_outofmem && size <= 16 << 20; size *= 2) {
+        made->memory_ = std::make_unique_for_overwrite<char[]>(static_cast<std::size_t>(size));
+        const stb_vorbis_alloc memory{made->memory_.get(), size};
+        decoder = stb_vorbis_open_memory(file.data(), static_cast<int>(file.size()), &error, &memory);
+    }
+    if (!decoder) {
+        why = error == VORBIS_outofmem ? "it needs more memory than a sound should" : "it is not an Ogg Vorbis file, or it is damaged (Opus and FLAC in Ogg are not read)";
+        return {};
+    }
+    made->decoder_ = decoder;
+    const auto info = stb_vorbis_get_info(decoder);
+    const auto frames = stb_vorbis_stream_length_in_samples64(decoder);
+    if (info.channels < 1 || info.channels > 8 || info.sample_rate < 4000 || info.sample_rate > 192000) {
+        why = "it has one to eight channels at 4 to 192 kHz";
+        return {};
+    }
+    if (frames <= 0 || frames > std::numeric_limits<std::uint32_t>::max()) {
+        why = "it has no length: it is cut short, or damaged";
+        return {};
+    }
+    made->rate_ = info.sample_rate;
+    made->channels_ = static_cast<unsigned>(info.channels);
+    made->frames_ = static_cast<std::uint32_t>(frames);
+    return made;
+}
+Vorbis::~Vorbis() {
+    if (decoder_) stb_vorbis_close(static_cast<stb_vorbis*>(decoder_));
+}
+std::size_t Vorbis::read(std::span<std::int16_t> out) {
+    // (No more than it says it holds: what comes after that is not its sound.)
+    const auto want = std::min<std::size_t>({out.size() / channels_, frames_ - at_, 1u << 20});
+    if (!want) return 0;
+    const int got = stb_vorbis_get_samples_short_interleaved(static_cast<stb_vorbis*>(decoder_), static_cast<int>(channels_), out.data(),
+                                                             static_cast<int>(want * channels_));
+    if (got <= 0) return 0;
+    at_ += static_cast<std::uint32_t>(got);
+    return static_cast<std::size_t>(got);
+}
+bool Vorbis::seek(std::uint32_t frame) {
+    if (frame >= frames_) return false;
+    auto* const decoder = static_cast<stb_vorbis*>(decoder_);
+    if (!(frame ? stb_vorbis_seek(decoder, frame) : stb_vorbis_seek_start(decoder))) return false;
+    at_ = frame;
+    return true;
+}
+}

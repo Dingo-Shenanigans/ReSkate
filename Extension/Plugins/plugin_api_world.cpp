@@ -3092,7 +3092,8 @@ struct WorldApi {
         }
         lua_pop(L, 1);
     }
-    // play(path or "motor", options): a sound in the game where it is, or at the skater; its id.
+    // play(path or "motor", options): a sound in the game where it is, or at the skater; its id. A path is a WAVE or an Ogg
+    // Vorbis file in the plugin's package; `stream = true` plays a long one (16-bit if a WAVE) from disk as music.
     static int audio_play(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "audio", "reskate.audio.play");
@@ -3108,7 +3109,7 @@ struct WorldApi {
             if (!lua_isnil(L, -1)) start.clear = luaL_checkboolean(L, -1) != 0;
             lua_pop(L, 1);
         }
-        if (stream && what == "motor") luaL_error(L, "a stream plays a packaged PCM WAVE");
+        if (stream && what == "motor") luaL_error(L, "a stream plays a packaged music file");
         if ((stream || start.clear) && start.position) luaL_error(L, "direct audio plays at the listener");
         if (start.clear && what == "motor") luaL_error(L, "clear playback requires a packaged sound");
         if (!stream && what != "motor") start.wave = wave_at(L, plugin, what);
