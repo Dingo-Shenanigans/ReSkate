@@ -11,8 +11,8 @@ namespace dingosdk::game::build::v20260929::load_waits {
 // 3 high) of some parts of the world (bits) and has a time limit. Its update(manager, seconds), once a
 // frame on the client thread, asks every provider how far its part is, keeps the lowest answer for
 // each bit, and ends a wait when the lowest of its bits is at the quality it asks for, or when its
-// limit is over. Waits are added and taken out under the manager's lock, from the thread that makes
-// or drops them.
+// limit is over; a limit of 0 or less never is. Waits are added and taken out under the manager's
+// lock, from the thread that makes or drops them.
 //
 // Two of the waits hold the screen: the teleport manager's, before the skater is moved, and the
 // transition manager's, before the picture comes back. Both take the quality and the limit from a
@@ -29,8 +29,9 @@ inline constexpr Fingerprint update{0x56ee50, {
 // of bit and quality), each a begin and an end.
 inline constexpr std::uint32_t manager_lock = 0x10, providers_begin = 0x40, providers_end = 0x48, waits_begin = 0x60,
                                waits_end = 0x68, answers_begin = 0x80, answers_end = 0x88;
-// A wait: the quality it asks for, whether it is over and whether its limit ended it (bytes).
-inline constexpr std::uint32_t wait_quality = 0x34, wait_over = 0x38, wait_timed_out = 0x39;
+// A wait: the quality it asks for, whether it is over and whether its limit ended it (bytes), and the
+// limit (float seconds).
+inline constexpr std::uint32_t wait_quality = 0x34, wait_over = 0x38, wait_timed_out = 0x39, wait_limit = 0x3c;
 // A provider's virtual functions: const char* name(provider), u32 quality(provider).
 inline constexpr std::uint32_t provider_name = 0x8, provider_quality = 0x18;
 inline constexpr std::uint32_t part_world = 2, part_sections = 4;
@@ -38,7 +39,8 @@ inline constexpr std::uint32_t quality_none = 0, quality_low = 1, quality_high =
 // What the mesh and texture streaming providers answer from, two copies of it written in turn; the low
 // bit of a counter says which holds. Meshes: {bytes enabled, forced loads done, all done; float share
 // loaded at +4}, 8 bytes a copy. Textures: {u32 wanted at +8, loaded at +0xc, waiting at +0x10}, 0x18
-// bytes a copy; their share is loaded / (loaded + waiting), all of them when none is wanted. Read from:
+// bytes a copy; their share is loaded / (loaded + waiting), all of them when none is wanted. Loaded can
+// go below zero for a moment, and the share then reads as all of them. Read from:
 //   mesh_share_use (the provider's quality): mov rdx, [rip + mesh_streaming] / mov ecx, [rdx + counter] /
 //     nop / and ecx, 1 / mov r8, [rdx + rcx*8 + copies]
 //   texture_share_use (the same): mov rdx, [rip + texture_streaming] / mov ecx, [rdx + counter] / nop /

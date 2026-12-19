@@ -6,21 +6,30 @@ using namespace dingosdk::load_wait_limit;
 void check(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
 int main() {
     try {
-        for (const auto sections : {none, high}) {
-            check(quality_taken(high, 0.0f, false, sections) == high, "a wait begins with what it asks for");
-            check(quality_taken(high, 9.9f, false, sections) == high, "and keeps it until low is enough");
-            check(quality_taken(high, 10.0f, false, sections) == low, "then low will do");
-            check(quality_taken(2, 10.0f, false, sections) == low, "for medium too");
-            check(quality_taken(low, 10.0f, false, sections) == low, "low stays low");
-            check(quality_taken(none, 10.0f, false, sections) == none, "a wait is never asked for more than it asked");
+        for (const bool only_textures : {false, true}) {
+            check(quality_taken(high, 0.0f, false, only_textures) == high, "a wait begins with what it asks for");
+            check(quality_taken(high, 9.9f, false, only_textures) == high, "and keeps it until low is enough");
+            check(quality_taken(high, 10.0f, false, only_textures) == low, "then low will do");
+            check(quality_taken(2, 10.0f, false, only_textures) == low, "for medium too");
+            check(quality_taken(low, 10.0f, false, only_textures) == low, "low stays low");
+            check(quality_taken(none, 10.0f, false, only_textures) == none, "a wait is never asked for more than it asked");
+            check(quality_taken(high, 3.0f, true, only_textures) == low, "low will do at once when loading stands still");
+            check(quality_taken(none, 3.0f, true, only_textures) == none, "but never more than was asked");
         }
-        check(quality_taken(high, 19.9f, false, high) == low, "still low just before the second limit");
-        check(quality_taken(high, 20.0f, false, high) == none, "with the map's sections in, anything will do");
-        check(quality_taken(low, 60.0f, false, none) == low, "without them it goes on for low");
-        check(quality_taken(low, 60.0f, false, 2) == low, "and with some of them");
-        check(quality_taken(high, 3.0f, true, high) == low, "low will do at once when loading stands still");
-        check(quality_taken(none, 3.0f, true, high) == none, "but never more than was asked");
-        check(quality_taken(high, 20.0f, true, high) == none, "and the second limit stays");
+        check(quality_taken(high, 19.9f, false, true) == low, "still low just before the second limit");
+        check(quality_taken(high, 20.0f, false, true) == none, "then textures are not waited for");
+        check(quality_taken(high, 20.0f, true, true) == none, "standing still or not");
+        check(quality_taken(low, 60.0f, true, false) == low, "with the ground or meshes missing it goes on for low");
+        check(shortened(60.0f) && shortened(0.0f), "a marker's wait is shortened, and one with no limit");
+        check(!shortened(180.0f) && !shortened(std::nanf("")), "a map's long one is not");
+        {
+            constexpr std::uint32_t below_zero = 0u - 19u;
+            const auto near_to = [](float value, float wanted) { return std::abs(value - wanted) < 0.01f; };
+            check(near_to(texture_share(1, 7, 17), 0.29f), "7 loaded, 17 waiting");
+            check(texture_share(1, 0, 17) == 0.0f && texture_share(1, 5, 0) == 1.0f, "none of them, all of them");
+            check(texture_share(0, 0, 17) == 1.0f && texture_share(1, 0, 0) == 1.0f, "nothing to load is all of it");
+            check(near_to(texture_share(1, below_zero, 17), 1.0f), "a count below zero does not wrap the sum");
+        }
         constexpr float frame = 0.125f;
         {
             WaitClock clock;

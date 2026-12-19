@@ -73,7 +73,7 @@ std::uint32_t answer(Address manager, std::uint32_t part) noexcept {
     return none;
 }
 
-// The shares of the meshes and textures loaded, 0 to 1, as their providers read them.
+// The shares of the meshes and textures loaded, 0 to 1, from where their providers read them.
 float meshes_loaded() noexcept {
     const auto streaming = at<Address>(image + lw::mesh_streaming);
     if (!streaming) return 1.0f;
@@ -85,9 +85,8 @@ float textures_loaded() noexcept {
     if (!streaming) return 1.0f;
     const auto copy = streaming + lw::texture_copies +
                       (at<std::uint32_t>(streaming + lw::texture_counter) & 1) * lw::texture_copy_size;
-    const auto loaded = static_cast<float>(at<std::uint32_t>(copy + lw::textures_loaded)),
-               all = loaded + static_cast<float>(at<std::uint32_t>(copy + lw::textures_waiting));
-    return at<std::uint32_t>(copy + lw::textures_wanted) && all > 0.0f ? loaded / all : 1.0f;
+    return texture_share(at<std::uint32_t>(copy + lw::textures_wanted), at<std::uint32_t>(copy + lw::textures_loaded),
+                         at<std::uint32_t>(copy + lw::textures_waiting));
 }
 
 // Calls `part(name, quality)` for each of the game's providers short of high, asked as its own
@@ -113,6 +112,16 @@ bool stands_still(Address manager, float seconds) {
     if (known) return stall.step(meshes_loaded(), textures_loaded(), seconds);
     stall.reset();
     return false;
+}
+
+// Whether the map's sections are in and nothing but textures is short of low.
+bool only_textures_behind(Address manager) {
+    bool only = answer(manager, lw::part_sections) >= high;
+    if (only)
+        each_behind(manager, [&](std::string_view name, std::uint32_t quality) {
+            only = only && (quality >= low || name == lw::texture_provider);
+        });
+    return only;
 }
 
 std::string_view quality_name(std::uint32_t quality) noexcept {
@@ -153,7 +162,7 @@ void update(Address manager, float seconds) {
         const Lock lock(manager);
         for (std::size_t i = 0; i < holders.size(); ++i) {
             const auto wait = wait_of(holders[i]);
-            const bool there = wait && listed(manager, wait);
+            const bool there = wait && listed(manager, wait) && shortened(at<float>(wait + lw::wait_limit));
             const bool over = there && at<std::uint8_t>(wait + lw::wait_over);
             if (over && pending[i] == wait) {
                 ended = true;
@@ -171,14 +180,14 @@ void update(Address manager, float seconds) {
     if (fresh || !waiting) stall.reset();
     if (waiting) {
         const auto stalled = stands_still(manager, seconds);
-        const auto sections = answer(manager, lw::part_sections);
+        const auto only_textures = total >= textures_can_wait && only_textures_behind(manager);
         // The providers take locks of their own, so they are asked without this one.
         const Lock lock(manager);
         for (const auto wait : pending) {
             if (!wait || !listed(manager, wait)) continue;
             // The next update ends the wait if the world is that far.
             auto& quality = at<std::uint32_t>(wait + lw::wait_quality);
-            const auto taken = quality_taken(quality, total, stalled, sections);
+            const auto taken = quality_taken(quality, total, stalled, only_textures);
             lowered = lowered || taken < quality;
             quality = taken;
         }

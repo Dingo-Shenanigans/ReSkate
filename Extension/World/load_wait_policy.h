@@ -7,21 +7,33 @@
 namespace dingosdk::load_wait_limit {
 // The game's qualities: 0 none, 1 low, 2 medium, 3 high.
 inline constexpr std::uint32_t none = 0, low = 1, high = 3;
-// Seconds in front of the black screen until low is enough, and until the map's sections alone are.
-inline constexpr float low_is_enough = 10.0f, sections_are_enough = 20.0f;
+// Seconds in front of the black screen until low is enough, and until textures are not waited for.
+inline constexpr float low_is_enough = 10.0f, textures_can_wait = 20.0f;
+// The longest limit, in seconds, of a wait that is shortened. The game gives more to what it knows to
+// be slow, such as the load of a map that asks for 180 s; those keep all of it. A wait with no limit
+// (0 or less) is shortened too: nothing else would end it.
+inline constexpr float longest_limit = 60.0f;
+constexpr bool shortened(float limit) noexcept { return limit <= longest_limit; }
 
 // A frame longer than this is a stall of the game itself, with little loaded meanwhile.
 inline constexpr float longest_frame = 1.0f;
 constexpr float frame_time(float seconds) noexcept { return seconds > 0.0f ? (std::min)(seconds, longest_frame) : 0.0f; }
 
 // The quality a wait that asks for `asked` takes after `waited` seconds. `stalled`: loading stands
-// still (StallClock), so low is enough at once. `sections`: how far the map's sections round the
-// skater are. Until they are in there may be no ground there, and the wait goes on for low, up to the
-// game's own limit.
-constexpr std::uint32_t quality_taken(std::uint32_t asked, float waited, bool stalled, std::uint32_t sections) noexcept {
-    if (waited >= sections_are_enough && sections >= high) return none;
+// still (StallClock), so low is enough at once. `only_textures`: the map's sections round the skater
+// are in and nothing but textures is short of low. Until then there may be no ground or nothing to
+// see there, and the wait goes on for low, up to the game's own limit.
+constexpr std::uint32_t quality_taken(std::uint32_t asked, float waited, bool stalled, bool only_textures) noexcept {
+    if (waited >= textures_can_wait && only_textures) return none;
     if (stalled || waited >= low_is_enough) return (std::min)(asked, low);
     return asked;
+}
+
+// The share of the textures loaded, 0 to 1. The game's counts can go below zero for a moment and read
+// as about 4 billion then, so they are added as floats: as whole numbers the sum would wrap round.
+constexpr float texture_share(std::uint32_t wanted, std::uint32_t loaded, std::uint32_t waiting) noexcept {
+    const float there = static_cast<float>(loaded), all = there + static_cast<float>(waiting);
+    return wanted && all > 0.0f ? there / all : 1.0f;
 }
 
 // The seconds one black screen has waited. A teleport can wait twice, before the skater is moved and

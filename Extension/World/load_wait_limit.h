@@ -8,10 +8,12 @@
 // are loaded, and some stay counted as waiting for good (17 on every map looked at). With a hundred
 // others loaded they do not show; where the view the skater leaves has only a few, the share stands
 // still below that (7 loaded, 29%) until the skater is moved, which waits for it.
-// These waits now take low quality, what ReSkate's own teleports ask for, once loading has stood still
-// for 3 s or the screen has been black for 10 s, and after 20 s whatever is there once the map's
-// sections are in; the rest sharpens in view. A wait that the world meets in time ends as it did. The
-// log names what was behind each time.
+// The waits of a teleport and of the picture coming back now take low quality, what ReSkate's own
+// teleports ask for, once loading has stood still for 3 s or the screen has been black for 10 s, and
+// after 20 s go on without the textures if the rest is there; what is missing sharpens in view. That
+// is every teleport, and the end of a map's load too where the game gives it no more than 60 s; a
+// longer limit, 180 s for some maps, is left alone. A wait that the world meets in time ends as it
+// did. The log names what was behind each time.
 namespace dingosdk::load_wait_limit {
 // Checks this build's code and hooks the waits' update; once. False when the build differs (the
 // game's own limits stay).
