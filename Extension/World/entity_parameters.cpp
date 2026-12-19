@@ -14,7 +14,7 @@
 
 namespace dingosdk::world_entities::parameters {
 namespace {
-constexpr std::uint64_t model_remake_ms = 250; // a static model is made again for new values at most this often
+constexpr std::uint64_t model_remake_ms = 250; // a static model given another render entity is made again at most this often
 namespace p = addr::entity_parameters;
 template<class T> T get(std::uintptr_t at) { T v{}; memory::peek(at, v); return v; }
 
@@ -130,6 +130,7 @@ using Release = void(__fastcall*)(void* handle);
 using Lookup = std::uintptr_t(__fastcall*)(std::uintptr_t service, std::uint32_t id);
 using Write = void(__fastcall*)(std::uintptr_t state, std::uintptr_t block);
 using Attach = void(__fastcall*)(void* render, void* state, std::uint32_t priority, std::uint8_t layer, std::uint64_t, std::uint32_t);
+using Remove = void(__fastcall*)(std::uintptr_t service, std::uint32_t render, const void* state, bool only_held);
 
 // The block of `values` in `space` (0: it did not fit). No C++ objects here: the calls are guarded.
 std::uintptr_t build(std::uintptr_t base, const std::uint64_t* keys, const float (*values)[4], std::uint32_t count, Space& space, ArenaContext& context,
@@ -154,21 +155,27 @@ std::uintptr_t build(std::uintptr_t base, const std::uint64_t* keys, const float
     reinterpret_cast<Finish>(base + p::block_finish)(out, &block, out[0]);
     return block;
 }
+// A new state of `values`, its handle in `state`, attached to the render entity whose handle is at `render`. False: the
+// block did not fit. (Guarded by its callers.)
+bool attach_new(std::uintptr_t base, std::uintptr_t service, std::uintptr_t render, std::uint64_t* state, const std::uint64_t* keys,
+                const float (*values)[4], std::uint32_t count) {
+    Space space;
+    ArenaContext context{};
+    Arena arena{};
+    const auto block = build(base, keys, values, count, space, context, arena);
+    if (!block) return false;
+    alignas(16) std::uint64_t made[4]{};
+    const auto handle = reinterpret_cast<Create>(base + p::state_create)(service, made, block, 0, 0, 0, 0);
+    reinterpret_cast<Assign>(base + p::handle_assign)(state, handle);
+    reinterpret_cast<Release>(base + p::handle_release)(made);
+    reinterpret_cast<Attach>(base + p::render_entity_attach)(reinterpret_cast<void*>(render), state, p::attach_priority, p::attach_layer, 0, 0);
+    return true;
+}
 // 1 done, 0 the block did not fit, -1 a fault.
 int attach_guarded(std::uintptr_t base, std::uintptr_t service, std::uintptr_t render, std::uint64_t* state, const std::uint64_t* keys,
                    const float (*values)[4], std::uint32_t count) noexcept {
     __try {
-        Space space;
-        ArenaContext context{};
-        Arena arena{};
-        const auto block = build(base, keys, values, count, space, context, arena);
-        if (!block) return 0;
-        alignas(16) std::uint64_t made[4]{};
-        const auto handle = reinterpret_cast<Create>(base + p::state_create)(service, made, block, 0, 0, 0, 0);
-        reinterpret_cast<Assign>(base + p::handle_assign)(state, handle);
-        reinterpret_cast<Release>(base + p::handle_release)(made);
-        reinterpret_cast<Attach>(base + p::render_entity_attach)(reinterpret_cast<void*>(render), state, p::attach_priority, p::attach_layer, 0, 0);
-        return 1;
+        return attach_new(base, service, render, state, keys, values, count) ? 1 : 0;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return -1;
     }
@@ -186,6 +193,24 @@ int write_guarded(std::uintptr_t base, std::uintptr_t service, const std::uint64
         const auto target = lookup(service, static_cast<std::uint32_t>(state[0]));
         if (!target) return 2;
         reinterpret_cast<Write>(base + p::state_write)(target, block);
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+// New values for a static model's render entity (`render` where its id is kept): a new state with them attached, the one
+// in `state` taken off and let go; `state` holds the new one. 1 done, 0 the block did not fit, -1 a fault.
+int swap_guarded(std::uintptr_t base, std::uintptr_t service, std::uintptr_t render, std::uint64_t* state, const std::uint64_t* keys,
+                 const float (*values)[4], std::uint32_t count) noexcept {
+    __try {
+        alignas(16) std::uint64_t fresh[4]{}, old[4]{};
+        if (!attach_new(base, service, render, fresh, keys, values, count)) return 0;
+        // (The new one kept before the old is let go: after a fault, `state` still holds one reference of its own.)
+        std::memcpy(old, state, sizeof old);
+        std::memcpy(state, fresh, sizeof fresh);
+        reinterpret_cast<Remove>(base + p::render_entity_remove)(*reinterpret_cast<const std::uintptr_t*>(base + p::render_service),
+                                                                 *reinterpret_cast<const std::uint32_t*>(render), old, true);
+        reinterpret_cast<Release>(base + p::handle_release)(old);
         return 1;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return -1;
@@ -220,7 +245,8 @@ bool verified(std::uintptr_t base) noexcept {
          same_prefix(base, p::block_finish, p::block_finish_prefix) && same_prefix(base, p::arena_take, p::arena_take_prefix) &&
          same_prefix(base, p::state_create, p::state_create_prefix) && same_prefix(base, p::handle_assign, p::handle_assign_prefix) &&
          same_prefix(base, p::handle_release, p::handle_release_prefix) && same_prefix(base, p::state_write, p::state_write_prefix) &&
-         same_prefix(base, p::render_entity_attach, p::render_entity_attach_prefix);
+         same_prefix(base, p::render_entity_attach, p::render_entity_attach_prefix) &&
+         same_prefix(base, p::render_entity_remove, p::render_entity_remove_prefix);
     return ok;
 }
 
@@ -246,10 +272,9 @@ Result apply(std::uintptr_t base, std::uintptr_t entity, std::uintptr_t blueprin
             for (auto a = wanted.cbegin(), b = held.applied.cbegin(); same_keys && a != wanted.end(); ++a, ++b) same_keys = a->first == b->first;
             if (!same_keys) return Result::remake;
             if (!current(base, held)) return held.model && now - held.attached_at < model_remake_ms ? Result::waiting : Result::remake;
-            // A static model's render entity reads its states only when one is attached (Engine's entity_parameters.h);
-            // a value written later is not drawn. New values: the object made again, with them.
-            // (At most four times a second: an object made again every tick is its own churn.)
-            if (held.model) return now - held.attached_at < model_remake_ms ? Result::waiting : Result::remake;
+            // (A static model with no render entity now: nothing to give them to. The game gives it another, and it is made
+            // again with them then.)
+            if (held.model && !holds(base, held)) return Result::waiting;
         } else {
             if (!held.first) held.first = now;
             if (now < held.next_look) return Result::waiting;
@@ -287,27 +312,31 @@ Result apply(std::uintptr_t base, std::uintptr_t entity, std::uintptr_t blueprin
                 return Result::waiting;
             }
         }
-        std::vector<std::uint64_t> keys;
-        std::vector<std::array<float, 4>> values;
+        std::uint64_t keys[most]{};
+        float values[most][4]{};
+        std::uint32_t count{};
         for (const auto& [key, v] : wanted) {
-            keys.push_back(key);
-            values.push_back(v.colour ? std::array<float, 4>{v.value[0], v.value[1], v.value[2], 1.f}
-                                      : std::array<float, 4>{v.value[0], v.value[0], v.value[0], v.value[0]});
+            if (count == most) break; // (set_parameter keeps no more)
+            keys[count] = key;
+            for (std::size_t i = 0; i < 4; ++i) values[count][i] = !v.colour ? v.value[0] : i < 3 ? v.value[i] : 1.f;
+            ++count;
         }
-        const auto count = static_cast<std::uint32_t>(keys.size());
-        const auto* raw = reinterpret_cast<const float (*)[4]>(values.data());
+        const auto render = held.component + handle_offset(held);
         int result{};
         if (!held.attached) {
-            result = attach_guarded(base, service, held.component + handle_offset(held), held.state.data(), keys.data(), raw, count);
+            result = attach_guarded(base, service, render, held.state.data(), keys, values, count);
             if (result == 1) {
                 held.attached = true;
                 held.attached_at = now;
-                held.render = get<std::uint32_t>(held.component + handle_offset(held));
+                held.render = get<std::uint32_t>(render);
                 logging::log(logging::Level::info, logging::Channel::runtime, "World objects: {} parameter(s) attached to entity {:#x} (mesh {:#x}).",
                              count, entity, held.component);
             }
+        } else if (held.model) {
+            // (Its render entity reads its states only when they change: Engine's entity_parameters.h.)
+            result = swap_guarded(base, service, render, held.state.data(), keys, values, count);
         } else {
-            result = write_guarded(base, service, held.state.data(), keys.data(), raw, count);
+            result = write_guarded(base, service, held.state.data(), keys, values, count);
         }
         if (result == 1) { held.applied = wanted; return Result::done; }
         why = result == 0   ? "the parameters could not be built"

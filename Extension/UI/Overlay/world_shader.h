@@ -223,7 +223,8 @@ bool on() noexcept;
 using GroundTop = std::optional<float> (*)(float x, float z, float top, float bottom);
 // Client thread, every tick: while a world shader asks for the ground heights, some cells round the camera are measured.
 void measure_heights(GroundTop ground_top) noexcept;
-// Client thread, every tick: whether a level is in play and whether a game menu is open. Wait for two seconds
+// Client thread, every tick: whether a level is in play and whether a game menu is open over the world (not the
+// replay editor, Quick Drop or Build Kit, which show the world itself). Wait for two seconds
 // when entering play. A menu over a ready level suspends drawing after a quarter second and resumes at once;
 // a brief interruption outside a menu only suspends drawing after 2.5 s.
 void allow(bool playing, bool in_menu = false) noexcept;
