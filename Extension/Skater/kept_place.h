@@ -12,11 +12,16 @@ using Vec = std::array<float, 3>;
 inline float length(const Vec& v) noexcept { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
 inline bool finite(const Vec& v) noexcept { return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]); }
 
+// A skater this near the world's middle has parts of its own that are nearer to the middle than to it (a body is within two
+// metres of its root). Only what is left at zero is told from a place there.
+inline constexpr float in_the_middle = 3.5f;
+
 // Whether `v` reads as a place within `most` of `by`: nearer to it than to the world's middle.
 inline bool near_to(const Vec& v, const Vec& by, float most) noexcept {
     if (!finite(v) || !finite(by)) return false;
     const float off = length({v[0] - by[0], v[1] - by[1], v[2] - by[2]});
-    return off < most && off < length(v);
+    const float out = length(v);
+    return off < most && (off < out || (length(by) < in_the_middle && out > 0.01f));
 }
 
 // How far `whole` is from the whole metres kept apart of a place `of` (the most of any axis), or -1 where it does not read as

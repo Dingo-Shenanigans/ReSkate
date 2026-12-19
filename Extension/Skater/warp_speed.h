@@ -9,7 +9,7 @@
 namespace dingosdk::warp_speed {
 using Vec = std::array<float, 3>;
 inline constexpr float gravity = 9.81f;
-inline constexpr float gain_most = 0.4f; // m/s in one step that a push, a pump or a slope may still add
+inline constexpr float gain_most = 0.4f; // m/s in one step: a push, a pump or a slope gives less; over it, all of the gain is taken back
 
 // What to multiply the level part of `now` by, the board's velocity a step after it went at `before` and since `drop` m
 // lower: 1 unless it has gained more along the ground than all its speed before and the drop can give it. (The upright

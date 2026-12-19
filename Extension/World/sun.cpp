@@ -160,6 +160,8 @@ bool start(State& s, std::uintptr_t base) {
             if (status != HookOk) (void)hook_remove(target);
         }
     }
+    // (In a batch it is only put down to be attached: whether it was is told by asking again.)
+    if (status == HookOk && (status = hook_enable(target)) != HookOk) (void)hook_remove(target);
     if (status != HookOk) {
         logging::log(logging::Level::warning, logging::Channel::world, "Sun: hooking the game's outdoor light failed ({}).", hook_status_string(status));
         return false;

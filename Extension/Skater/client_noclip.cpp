@@ -1095,9 +1095,10 @@ Quat levelled_turn(const std::array<float, 9>& turn) noexcept {
 // levelled turn. A path whose last point is farther than 30 m from `root` is not the skater's here: left.
 // Bits: 1 the root's place moved, 2 its rotation turned, 4 the first path carried, 8 the second; 0x10 the game's
 // functions are not the known ones; 0x20 the root not found; 0x40 its place found nearer the way out already (left).
+// `whole_at`: the record the root's whole metres are in, 0 when its place is kept whole or not found.
 template <class PlaceTo>
 std::uint32_t carry_animation_root(std::uintptr_t base, std::uintptr_t core, const std::array<float, 9>& turn, const Vec& root,
-                                   PlaceTo place_to) noexcept {
+                                   PlaceTo place_to, std::uintptr_t& whole_at) noexcept {
     namespace ar = addr::skater_animation_root;
     float yaw = std::numeric_limits<float>::quiet_NaN(); // the turn about the up given to the yaws
     const auto known = [&](const auto& f) {
@@ -1120,6 +1121,7 @@ std::uint32_t carry_animation_root(std::uintptr_t base, std::uintptr_t core, con
     // The root's place.
     std::uintptr_t at[2]{};
     if (animation_calls::places(base + ar::root_places.rva, at, component) && at[0] && !(at[0] & 7) && !(at[1] & 7)) {
+        whole_at = at[1];
         std::array<float, 4> lo{}, hi{};
         if (memory::peek(at[0] + ar::record_place, lo) && (!at[1] || memory::peek(at[1] + ar::record_place, hi))) {
             const std::array<float, 4> was{lo[0] + hi[0], lo[1] + hi[1], lo[2] + hi[2], lo[3] + hi[3]};
@@ -1212,9 +1214,11 @@ std::uint32_t carry_animation_root(std::uintptr_t base, std::uintptr_t core, con
 // the levelled turn and their places moved as the skater's are (`place_to`), and its whole metres as a place, each only
 // where it reads as within 30 m of the skater before the warp (`root`) and nearer it than the way out. Everything that
 // draws the skater is carried through the warp's turn with it, so nothing is seen or followed at the way in after it. Bits: 1 the world transform carried, 2 the one
-// before, 4 the whole metres; 0x10 the game's code not the known one; 0x20 no pose.
+// before, 4 the whole metres; 0x10 the game's code not the known one; 0x20 no pose. `root_whole`: the record of the
+// animation root's whole metres (carry_animation_root, before this).
 template <class PlaceTo>
-std::uint32_t carry_pose(std::uintptr_t base, std::uintptr_t core, const std::array<float, 9>& turn, const Vec& root, PlaceTo place_to) noexcept {
+std::uint32_t carry_pose(std::uintptr_t base, std::uintptr_t core, const std::array<float, 9>& turn, const Vec& root, PlaceTo place_to,
+                         std::uintptr_t root_whole) noexcept {
     namespace ar = addr::skater_animation_root;
     std::array<unsigned char, 32> bytes{};
     if (!memory::peek(base + ar::bone_world.rva, bytes) || bytes != ar::bone_world.bytes) return 0x10;
@@ -1247,10 +1251,12 @@ std::uint32_t carry_pose(std::uintptr_t base, std::uintptr_t core, const std::ar
     }
     // (The whole metres: an axis near the world's middle keeps none, so they go by what the skater does, not as a place. With
     // none kept at all they are left: the animation's root, carried before this, then holds the whole place itself, and the
-    // bones hang from it. Moved too, the skater was drawn, and followed by the camera, a whole trip past the way out.)
+    // bones hang from it. Moved too, the skater was drawn, and followed by the camera, a whole trip past the way out. The same
+    // where they are the root's own record, already at the way out: they read as either end's when the trip is along an axis
+    // that keeps none.)
     std::uintptr_t buffer{};
     std::array<float, 4> whole{};
-    if (memory::peek(pose + ar::pose_buffer, buffer) && buffer && !(buffer & 15) && memory::peek(buffer + ar::pose_buffer_offset, whole)) {
+    if (memory::peek(pose + ar::pose_buffer, buffer) && buffer && !(buffer & 15) && buffer != root_whole && memory::peek(buffer + ar::pose_buffer_offset, whole)) {
         const Vec place{whole[0], whole[1], whole[2]};
         const float here = kept_place::whole_off(place, root, ar::place_split_above), there = kept_place::whole_off(place, out_root, ar::place_split_above);
         if (here >= 0.0f && (there < 0.0f || here <= there) && source_writable(buffer + ar::pose_buffer_offset, sizeof(whole))) {
@@ -1319,13 +1325,13 @@ void keep_speed(PluginWarp& w, std::uintptr_t at) noexcept {
 // then not near the world's middle), with its rows when the three 0x30 before it are a rotation's; each speed that is the
 // board's own now (speed_like: in another state the same field holds another); each turn that is a unit quaternion. A
 // field kept in two objects at once (the trajectory through either air state) is taken once. Nothing is written here.
-// (Not where the skater is so near the world's middle that an offset and a place are not told apart: kept_place.h.)
+// (No places where the skater is so near the world's middle that an offset and a place are not told apart: kept_place.h.)
 void find_kept(PluginWarp& w, const std::array<std::uintptr_t, static_cast<std::size_t>(wf::Held::count)>& objects, const Vec& root,
                const Vec& velocity, const std::array<std::pair<std::uintptr_t, std::uintptr_t>, 3>& skip) noexcept {
     w.cached_count = 0;
     w.facing_count = 0;
     w.kept_speed_count = 0;
-    if (!(kept_place::length(root) > 2 * wf::near_reach)) return;
+    const bool places = kept_place::length(root) > 2 * wf::near_reach;
     const auto taken = [&](std::uintptr_t at) {
         for (std::size_t i = 0; i < w.cached_count; ++i) if (w.cached[i].at == at) return true;
         return false;
@@ -1351,7 +1357,7 @@ void find_kept(PluginWarp& w, const std::array<std::uintptr_t, static_cast<std::
                 if (std::abs(n - 1.0f) < 0.002f && w.facing_count < w.facings.size()) w.facings[w.facing_count++] = {at, 2, v};
                 continue;
             }
-            if (!kept_place::near_to(p, root, k.flight ? wf::flight_reach : wf::near_reach) || w.cached_count >= w.cached.size() || taken(at)) continue;
+            if (!places || !kept_place::near_to(p, root, k.flight ? wf::flight_reach : wf::near_reach) || w.cached_count >= w.cached.size() || taken(at)) continue;
             if (k.flight && !(std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) > 20.0f)) continue;
             auto& c = w.cached[w.cached_count++];
             c = {};
@@ -1872,8 +1878,9 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
         (void)reset_as_the_game_does(core, bodies.rig_wrapper, !bodies.offboard);
         (void)carry_smoother(core, w.turn, bodies.root, body_place, carried);
         if (board_with) (void)turn_board_forces(core, bodies.parts.data(), 9, w.turn, bodies.root, carried);
-        (void)carry_animation_root(state.trial.base, core, w.turn, bodies.root, carried);
-        (void)carry_pose(state.trial.base, core, w.turn, bodies.root, carried);
+        std::uintptr_t root_whole{};
+        (void)carry_animation_root(state.trial.base, core, w.turn, bodies.root, carried, root_whole);
+        (void)carry_pose(state.trial.base, core, w.turn, bodies.root, carried, root_whole);
         if (!bodies.offboard) (void)turn_kept_frames(w, frames);
         for (std::size_t i = 0; i < fill_directions.size(); ++i)
             if ((fill_ok >> i) & 1u) {
@@ -3312,7 +3319,7 @@ bool board_motion(const PluginWarp& w, Vec& velocity, float& height) noexcept {
     height = at[1];
     return true;
 }
-// (On the board, riding or in the air, the first half second after a warp.) What the game made of the board's speed since
+// (On the board, riding or in the air, the first 15 steps after a warp, a quarter of a second.) What the game made of the board's speed since
 // the last step ended, held to what it can have gained (warp_speed.h): looked at as a step begins (`begins`), before the
 // game reads it, and kept as it ends, so that a speed given by ReSkate or a plugin in the step is not held.
 void hold_warp_speed(std::uintptr_t core, bool begins) noexcept {

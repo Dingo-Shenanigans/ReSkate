@@ -115,7 +115,7 @@ void know(State& s, std::uintptr_t resource, std::uint64_t now) noexcept {
 }
 bool knows(const State& s, const void* resource, std::uint64_t now) noexcept {
     for (const auto& one : s.known)
-        if (const auto at = one.at.load(std::memory_order_acquire); at && now - at < known_ms && one.resource.load(std::memory_order_relaxed) == reinterpret_cast<std::uintptr_t>(resource))
+        if (const auto at = one.at.load(std::memory_order_acquire); at && now < at + known_ms && one.resource.load(std::memory_order_relaxed) == reinterpret_cast<std::uintptr_t>(resource))
             return true;
     return false;
 }
@@ -155,28 +155,29 @@ bool start(State& s, std::uintptr_t base) {
         return false;
     }
     s.base = base;
+    const auto target_of = [base](std::size_t which) { return reinterpret_cast<void*>(base + build::passes[which].run.rva); };
     HookStatus status = HookOk;
+    std::size_t done = 0;
     {
         HookBatch batch;
-        std::size_t done = 0;
-        for (; done < build::passes.size() && status == HookOk; ++done) {
-            void* const target = reinterpret_cast<void*>(base + build::passes[done].run.rva);
+        for (; done < build::passes.size(); ++done) {
+            void* const target = target_of(done);
             void* original{};
             status = hook_prepare(target, reinterpret_cast<void*>(run_hooks[done]), &original);
             if (status == HookOk && !original) status = HookUnsupportedFunction;
             if (status != HookOk) break;
             s.originals[done].store(reinterpret_cast<Run>(original), std::memory_order_release); // published before the hook is on
-            status = hook_enable(target);
-            if (status != HookOk) (void)hook_remove(target);
+            if ((status = hook_enable(target)) == HookOk) continue;
+            (void)hook_remove(target);
+            break;
         }
         if (status != HookOk)
-            for (std::size_t i = 0; i < done; ++i) {
-                void* const target = reinterpret_cast<void*>(base + build::passes[i].run.rva);
-                (void)hook_disable(target);
-                (void)hook_remove(target);
-            }
+            for (std::size_t i = 0; i < done; ++i) (void)hook_remove(target_of(i));
     }
+    // (In a batch they are only put down to be attached: whether they were is told by asking again.)
+    for (std::size_t i = 0; i < done && status == HookOk; ++i) status = hook_enable(target_of(i));
     if (status == HookOk) return true;
+    for (std::size_t i = 0; i < done; ++i) (void)hook_remove(target_of(i)); // (one taken off already is not found)
     logging::log(logging::Level::warning, logging::Channel::graphics, "Sun shadows: hooking the game's passes failed ({}).", hook_status_string(status));
     return false;
 }
@@ -199,7 +200,7 @@ void on_written(State& s, ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_
     auto* const resource = b.pResource;
     const auto desc = resource->GetDesc();
     if (size_of(desc.Width, desc.Height) != s.size.load(std::memory_order_relaxed)) return; // (another view's)
-    if (now - s.asked.load(std::memory_order_relaxed) >= asked_ms) return;                  // (the shaders rest)
+    if (now >= s.asked.load(std::memory_order_relaxed) + asked_ms) return;                  // (the shaders rest)
     if (world_views::sized(desc.Width, desc.Height)) return; // (a world view's own)
     const bool ours_to_copy = list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
                               desc.DepthOrArraySize == 1 && desc.MipLevels == 1 && desc.SampleDesc.Count == 1 && read_format(desc.Format) != DXGI_FORMAT_UNKNOWN;
@@ -289,9 +290,9 @@ bool picture(Picture& out, std::uint32_t width, std::uint32_t height) noexcept {
         auto& s = state();
         s.size.store(size_of(width, height), std::memory_order_relaxed);
         if (!on()) return false;
-        const auto now = GetTickCount64();
-        s.asked.store(now, std::memory_order_relaxed);
+        s.asked.store(GetTickCount64(), std::memory_order_relaxed);
         std::lock_guard lock(s.mutex);
+        const auto now = GetTickCount64(); // (under the lock: not before the tick of a copy made meanwhile)
         // (Recorded in a frame before this one: until it has run on the GPU the copy is all in shadow.)
         if (!s.copy || s.first_present == no_present || s.presents.load(std::memory_order_relaxed) <= s.first_present || now - s.copied >= fresh_ms) return false;
         const auto desc = s.copy->GetDesc();

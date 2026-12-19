@@ -46,8 +46,8 @@ inline constexpr Fingerprint yaw_of{0x2d72140, {
 // The skater's pose ([core + core_pose]; its table at pose_vtable, its +8 the animation's instance, [core + 0x610]): what
 // its bones are drawn and read from (read in the game's code on 2026-12-16). A bone's place in the world (bone_world,
 // 0x12e08d0, then 0x4892cf0) is the pose's own chain of the bones' turns and places, the whole metres kept at
-// [pose + pose_buffer] + pose_buffer_offset added for any bone but the first, put in the world by the transform at
-// pose + pose_world (four rows: right, up, forward, place). The camera follows a bone so found (0x177e120 writes its
+// [pose + pose_buffer] + pose_buffer_offset (read to be the record root_places gives as out[1]) added for any bone but
+// the first, put in the world by the transform at pose + pose_world (four rows: right, up, forward, place). The camera follows a bone so found (0x177e120 writes its
 // place as the followed one), so a warp that leaves the pose where it was has the camera chase it across until the
 // animation has drawn the pose again. Another transform at pose + pose_world_before, made as the first one.
 inline constexpr std::uintptr_t core_pose = 0x608, pose_vtable = 0x61c6168, pose_animation = 8, pose_world = 0x50,

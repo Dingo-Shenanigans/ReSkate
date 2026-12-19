@@ -63,7 +63,7 @@
 //       size, as t1 is (1 at the view's near plane, 0 far away); 0 without one, and reskate_view_*_fit.w says whether there is;
 //   t12  the game's own picture of the sun's shadows (when asked for: `sun_shadow`; Extension/Rendering/sun_shadow.h): how much
 //       of the sun each pixel of the scene sees (1 all of it, 0 in shadow), skaters, boards, level and clouds in it, the size
-//       the scene is drawn at (reskate_scene), so pixel for pixel with t1 and read at the same uv. It is of the surface the
+//       the scene is drawn at (reskate_scene): with an upscaler not t1's, so read at the same uv. It is of the surface the
 //       game drew there. reskate_sun_shadow_size.w is 1 while there is one: none while the game draws no sun shadows;
 //   s0  linear filtering, clamped; s1 the nearest pixel, clamped.
 // Its input: SV_Position (pixels) and TEXCOORD0 (0..1 across, y down); its output one float4 at SV_Target0, which

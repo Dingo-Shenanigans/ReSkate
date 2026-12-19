@@ -825,7 +825,7 @@ void settle_scene_depth(Shared& s) {
                         static_cast<unsigned long long>(desc.Width), desc.Height, s.depth_width, s.depth_height);
     } else {
         logging::write(logging::Level::info, logging::Channel::graphics,
-                       "World shader: the scene is drawn at the world's depth's size again: the stencil is the world depth's own.");
+                       "World shader: the scene's own depth is not seen any more: the stencil is the world depth's own.");
     }
 }
 // Once no draw inside is waiting to be submitted, what waited for one waits for the fence's value now (past those lists).
@@ -2541,9 +2541,11 @@ void fill_slice(Shared& s, Asked& a, const Drawn& drawn, std::uint8_t* slice, Da
                                         p.fit_x,     p.fit_y,     depth ? p.near_plane : 0.0f, depth ? 1.0f : 0.0f};
         std::memcpy(v, row, sizeof(row));
     }
-    // The game's picture of the sun's shadows (t12), where it is of the scene as drawn: pixel for pixel with the depth.
+    // The game's picture of the sun's shadows (t12), where it is of the scene as drawn. (Asked for only where a shader
+    // drawn reads it: it is copied as long as it is.)
     sun_shadow::Picture shadows;
-    const bool have_shadows = sun_shadow::picture(shadows, static_cast<std::uint32_t>(scene_width), static_cast<std::uint32_t>(scene_height));
+    const bool shadows_read = std::any_of(drawn.shader.begin(), drawn.shader.begin() + drawn.count, [](const auto& sh) { return sh->sun_shadow; });
+    const bool have_shadows = shadows_read && sun_shadow::picture(shadows, static_cast<std::uint32_t>(scene_width), static_cast<std::uint32_t>(scene_height));
     if (have_shadows) bind(sun_shadow_view, shadows.texture, shadows.format, shadows.generation);
     else bind(sun_shadow_view, {}, sun_shadow::none_format, 0);
     for (std::size_t layer = 0; layer < drawn.count; ++layer) {
@@ -3893,7 +3895,7 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
                 s.view = {};
             }
             // Only the numeric identity survives a pause for fast reconfirmation.
-            if (!ready || !depth_tracker.wanted()) s.scene_choice = {};
+            if (!ready || !depth_tracker.wanted()) s.scene_choice = {}, s.scene_size = {};
             // The layers' memories let go of, once the GPU is done with them: resting, nothing is drawn, so ready_layers (which
             // lets go of a layer's as it goes) never runs. The last world shader turned off kept its two textures (about
             // 127 MiB at 4K) until the next one came (the review, 2026-12-08).

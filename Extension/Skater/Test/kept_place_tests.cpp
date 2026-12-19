@@ -34,6 +34,10 @@ int main() {
     // In the middle itself.
     expect(!near_to({0, 0, 0}, {0.5f, 0, 0}, 3.0f), "one left at zero, the skater half a metre from the middle");
     expect(near_to({0.5f, 0, 0}, {0.5f, 0, 0}, 3.0f), "the skater's own there");
+    expect(near_to({-0.1f, 0.5f, 0}, {0.2f, 0, 0}, 3.0f), "a part of it on the other side of the middle");
+    expect(near_to({0, -0.1f, 0}, {0, -1.0f, 0}, 3.0f), "and one nearer the middle than its root");
+    expect(near_to({0, 0.9f, 0}, {0, 0, 0}, 3.0f), "with the root in the very middle too");
+    expect(!near_to({0, 4.0f, 0}, {0.2f, 0, 0}, 3.0f), "not what is out of reach");
     expect(!near_to({std::numeric_limits<float>::quiet_NaN(), 0, 0}, far_off, 60.0f), "not a number");
     expect(!near_to(far_off, {0, std::numeric_limits<float>::infinity(), 0}, 60.0f), "the skater's place not known");
 
@@ -71,6 +75,9 @@ int main() {
     expect(held({0, -8.0f, 3.0f}, {0, -2.0f, 8.0f}, 0.2f) == 1.0f, "nor a fall landed on a slope");
     expect(held({0, 0, 9.0f}, {0, 0, 4.0f}, 0) == 1.0f, "nor a speed lost");
     expect(held({0, 0, 0}, {0, 0, 0.5f}, 0) == 1.0f, "nor a start from a standstill");
+    expect(level({0, 0, 5.0f}, {0, 0, 6.0f}, -1.0f) < 5.01f, "a step upward gives no speed");
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    expect(held({nan, 0, 5.0f}, {0, 0, 9.0f}, 0) == 1.0f && held({0, 0, 5.0f}, {0, 0, nan}, 0) == 1.0f, "a speed not known is left");
 
     if (!failures) std::printf("kept place tests passed\n");
     return failures ? 1 : 0;

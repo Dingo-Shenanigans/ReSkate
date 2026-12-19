@@ -1154,7 +1154,8 @@ struct WorldApi {
     // sun({direction = vector, intensity = n, color = {r, g, b}}): the sun as the game draws it, its light and its shadows,
     // held until replaced or let go of with nil; what is not given is the level's own. `direction` is toward the sun (any
     // length), `intensity` its brightness as sun_state gives the level's, `color` linear. Nothing is saved and the level is
-    // not changed. One plugin's at a time. True, or false and why not.
+    // not changed. One plugin's at a time. True, or false and why not: whether the game's sun was found is known a moment
+    // after the first ask, so one that has to know asks again.
     static int sun(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "world.environment", "reskate.world.sun");
