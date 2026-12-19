@@ -10,8 +10,10 @@
 #include "Extension/Plugins/plugin_manifest.h"
 #include "Extension/Plugins/plugin_server_scope.h"
 #include "Extension/Plugins/plugin_session_feed.h"
+#include "ogg_fixture.h"
 #include "Extension/Plugins/plugin_wire.h"
 #include "Extension/Throwdowns/challenge_registry.h"
+#include "Extension/World/ambience.h"
 #include "Extension/Throwdowns/custom_modes.h"
 #include "Extension/Throwdowns/throwdown_kit.h"
 #include "Engine/Vfs/mod_list.h"
@@ -431,6 +433,11 @@ struct FakeGame final : Game {
         atmosphere_set.insert(atmosphere_set.end(), values.begin(), values.end());
         return {};
     }
+    std::vector<bool> ambience_set;
+    std::string ambience_sounds(std::string_view, bool on) override {
+        ambience_set.push_back(on);
+        return {};
+    }
     std::vector<bool> foot_sounds_set;
     std::string skater_foot_sounds(std::string_view, bool on) override {
         foot_sounds_set.push_back(on);
@@ -563,6 +570,7 @@ struct FakeGame final : Game {
         else
             calls.push_back(std::format("view {} {} camera {:.1f} {:.1f} {:.1f} back {:.2f} {:.2f} {:.2f} fov {:.0f} scale {:.2f}", plugin, slot, view->pose[12],
                                         view->pose[13], view->pose[14], view->pose[8], view->pose[9], view->pose[10], view->fov, view->scale));
+        if (view && view->depth) calls.back() += " depth";
         if (view && view->keep_ms != 5000) calls.back() += std::format(" keep {}", view->keep_ms);
         if (view && (view->opening || view->shadows != 1.0f || !view->seen_through))
             calls.back() += std::format("{} shadows {:.2f}{}", view->opening ? std::format(" opening {:.1f} {:.1f}", view->opening_right[0], view->opening_up[1]) : std::string(),
@@ -570,7 +578,7 @@ struct FakeGame final : Game {
         return view && view->scale == 1.0f ? "the test's second view is busy" : std::string{};
     }
     WorldViewState world_view_state(std::string_view, int slot) override {
-        return slot == 0 ? WorldViewState{"drawn", {}, 960, 540, 4.0, true} : WorldViewState{"refused", "no room"};
+        return slot == 0 ? WorldViewState{"drawn", {}, 960, 540, 4.0, true, true} : WorldViewState{"refused", "no room"};
     }
     void hide_nametags(std::string_view plugin, bool hidden) override { calls.push_back(std::format("nametags {} {}", plugin, hidden ? "off" : "on")); }
     std::set<std::string, std::less<>> installed; // items found by their whole ending, as Pack/<ending>
@@ -2137,6 +2145,32 @@ void the_skater_air_and_foot_sounds_are_kept_quiet_and_given_back() {
     running(denied, "air-sounds-denied", denied_environment);
     check(denied_environment.fake.air_sounds_set.empty() && denied_environment.fake.foot_sounds_set.empty(),
           "a plugin without skater.control kept no sound quiet");
+}
+
+void the_games_background_is_kept_quiet_and_given_back() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("ambience", R"(
+        assert(reskate.audio.ambience(false))
+        assert(not pcall(reskate.audio.ambience, 0), "on is a boolean")
+        assert(not pcall(reskate.audio.ambience), "on is needed")
+        assert(reskate.audio.ambience(true))
+    )", R"("audio")")});
+    running(host, "ambience", environment);
+    check(environment.fake.ambience_set == std::vector<bool>{false, true}, "ambience passes quiet, then the game's own, on");
+    TestEnvironment denied_environment;
+    Host denied(denied_environment, Side::client);
+    denied.apply({script("ambience-denied", R"(
+        assert(not pcall(reskate.audio.ambience, false), "needs audio")
+    )")});
+    running(denied, "ambience-denied", denied_environment);
+    check(denied_environment.fake.ambience_set.empty(), "a plugin without audio kept nothing quiet");
+    float level = 0;
+    for (int i = 0; i < 200; ++i) level = dingosdk::ambience::faded(level, true, 16);
+    check(level == dingosdk::ambience::quiet_db, "a fade ends quiet, no further");
+    check(dingosdk::ambience::faded(level, false, 5000) < -80.0f, "a long wait between two updates does not skip the fade");
+    for (int i = 0; i < 200; ++i) level = dingosdk::ambience::faded(level, false, 16);
+    check(level == 0.0f, "and back at the game's own");
 }
 
 void a_variant_can_wait_for_the_next_launch() {
@@ -8176,7 +8210,7 @@ void plugins_ask_for_world_views() {
                                 clip = {point = vector.create(1, 0, 0), normal = vector.create(0, 0, 1), strict = true}}), "a strict clip needs an opening")
         assert(V(2, {through = {from = vector.create(0, 0, 0), to = vector.create(1, 0, 0), opening = {right = vector.create(0.6, 0, 0), up = vector.create(0, 1, 0)}},
                      clip = {point = vector.create(1, 0, 0), normal = vector.create(0, 0, 1), strict = true}}), "a strict clip with an opening")
-        assert(V(1, {through = {from = vector.create(0, 0, 0), to = vector.create(1, 0, 0)}, shadows = 0.25, seen_through = false}))
+        assert(V(1, {through = {from = vector.create(0, 0, 0), to = vector.create(1, 0, 0)}, shadows = 0.25, seen_through = false, depth = true}))
         assert(not pcall(V, 1, {through = {from = vector.create(0, 0, 0), to = vector.create(1, 0, 0)}, shadows = 2}), "shadows are 0 to 1")
         assert(V(1, {through = {from = vector.create(0, 0, 0), to = vector.create(1, 0, 0)}, keep_ms = 60000}))
         assert(not pcall(V, 1, {through = {from = vector.create(0, 0, 0), to = vector.create(1, 0, 0)}, keep_ms = 200000}), "keep_ms is at most 120000")
@@ -8187,9 +8221,9 @@ void plugins_ask_for_world_views() {
         assert(not pcall(V, 1, {camera = {position = vector.create(0, 0, 0), forward = vector.create(1e6, 0, 0)}}), "a forward at most 1e5 a part")
         assert(not pcall(V, 1, {camera = {position = vector.create(0, 0, 0), forward = vector.create(0 / 0, 0, 1)}}), "a finite forward")
         local s = reskate.world.view_state(1)
-        assert(s.state == "drawn" and s.why == nil and s.width == 960 and s.height == 540 and s.age_ms == 4 and s.fitted, "a view drawn")
+        assert(s.state == "drawn" and s.why == nil and s.width == 960 and s.height == 540 and s.age_ms == 4 and s.fitted and s.depth, "a view drawn")
         s = reskate.world.view_state(2)
-        assert(s.state == "refused" and s.why == "no room" and s.width == nil and s.age_ms == nil and not s.fitted, "a view refused")
+        assert(s.state == "refused" and s.why == "no room" and s.width == nil and s.age_ms == nil and not s.fitted and not s.depth, "a view refused")
         assert(not pcall(reskate.world.view_state, 3), "a view is 1 or 2")
         assert(V(1, nil) and V(2))
         reskate.log("viewed")
@@ -8208,8 +8242,8 @@ void plugins_ask_for_world_views() {
     check(game.called("view doorway 1 camera 0.0 5.0 0.0 back -0.00 -0.00 1.00 fov 70 scale 1.00"), "With its up, field of view and size\n" + environment.all());
     check(game.called("view doorway 0 none") && game.called("view doorway 1 none"), "nil ends a view");
     check(game.called("to 1.0 0.0 0.0 turned 0.00 1.00 scale 0.50 keep 60000"), "keep_ms is passed on\n" + environment.all());
-    check(game.called(" opening 0.6 1.0 shadows 1.00") && game.called("scale 0.50 shadows 0.25 opaque"),
-          "An opening, the shadows and seen_through are passed on\n" + environment.all());
+    check(game.called(" opening 0.6 1.0 shadows 1.00") && game.called("scale 0.50 depth shadows 0.25 opaque"),
+          "An opening, the shadows, seen_through and the depth are passed on\n" + environment.all());
     check(std::count_if(game.calls.begin(), game.calls.end(), [](const std::string& call) { return call.starts_with("view doorway"); }) == 9,
           "Views that are not right never reach the game\n" + environment.all());
     host.apply({script("sneaky", R"(
@@ -8221,7 +8255,7 @@ void plugins_ask_for_world_views() {
     host.apply({script("limits", R"(
         local through = {through = {from = vector.create(0, 0, 0), to = vector.create(1, 0, 0)}}
         assert(reskate.world.view(1, {camera = {position = vector.create(0, 5, 0), forward = vector.create(0, 0, 1), fov = 0}}), "fov 0: the game's own")
-        assert(not pcall(reskate.world.view, 1, {camera = {position = vector.create(0, 5, 0), forward = vector.create(0, 0, 1), fov = 5}}), "fov 10 at least")
+        assert(not pcall(reskate.world.view, 1, {camera = {position = vector.create(0, 5, 0), forward = vector.create(0, 0, 1), fov = 0.5}}), "fov 1 at least")
         for i = 2, 8 do assert(reskate.world.view(1 + i % 2, through)) end
         local ninth, much = reskate.world.view(1, through)
         assert(not ninth and much:find("more than 8 times"), "eight view calls a tick")
@@ -9437,6 +9471,7 @@ void plugins_stream_packaged_music() {
     TestEnvironment environment;
     Host host(environment, Side::client);
     host.apply({package("music", {{manifest_file, manifest(R"("console", "audio")")}, {"music.wav", wave_file(8000, 4000)},
+        {"music.ogg", std::string(reinterpret_cast<const char*>(ogg_tone), sizeof ogg_tone)},
         {"plugin/main.lua", R"(
             reskate.console.command("track", "x", function()
                 assert(not pcall(reskate.audio.play, "../music.wav", {stream=true}))
@@ -9446,9 +9481,13 @@ void plugins_stream_packaged_music() {
                     assert(reskate.audio.playing(id))
                     assert(reskate.audio.set(id, {volume=0.3}))
                     reskate.audio.stop(id)
+                    assert(reskate.audio.play("music.ogg", {stream=true, loop=true, loop_from=0.25}))
+                    local far, late = reskate.audio.play("music.ogg", {stream=true, loop=true, loop_from=0.6})
+                    assert(not far and late == "range starts outside the sound")
                 else
                     assert(why == "file-backed audio is available on Windows clients")
                 end
+                assert(reskate.audio.play("music.ogg", {position = "listener"}), "a short one is a sound as a wave is")
                 reskate.log("checked track")
             end)
         )"}}), script("quiet", R"(
@@ -9459,7 +9498,8 @@ void plugins_stream_packaged_music() {
     host.run_console("track");
     check(environment.logged("permission checked") && environment.logged("checked track"), environment.all());
 #if defined(_WIN32)
-    check(environment.fake.called("music music 8000 4000 true 1000 2000") && environment.fake.called("stop sound music 1"), environment.all());
+    check(environment.fake.called("music music 8000 4000 true 1000 2000") && environment.fake.called("stop sound music 1") &&
+              environment.fake.called("music music 8000 4000 true 2000 2000"), environment.all());
 #endif
 }
 
@@ -11590,6 +11630,7 @@ int main() {
         run(a_plugin_reads_the_replay_time);
         run(the_skater_surface_sound_is_set_for_some_fields);
         run(the_skater_air_and_foot_sounds_are_kept_quiet_and_given_back);
+        run(the_games_background_is_kept_quiet_and_given_back);
         run(the_time_of_day_and_world_controls_are_read);
         run(ui_value_reservations_enforce_limits_and_collisions);
         run(plugins_publish_only_their_own_ui_values);

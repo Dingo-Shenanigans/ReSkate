@@ -991,6 +991,9 @@ public:
     virtual std::string skater_air_sounds(std::string_view /*plugin*/, bool /*on*/, bool /*flicks*/ = false) { return unavailable; }
     // The local skater's footsteps as they walk: quiet while any plugin asks (on false), the game's own once none does.
     virtual std::string skater_foot_sounds(std::string_view /*plugin*/, bool /*on*/) { return unavailable; }
+    // The game's own background sounds (Extension/World/ambience.h): quiet while any plugin asks (on false), the game's own
+    // once none does.
+    virtual std::string ambience_sounds(std::string_view /*plugin*/, bool /*on*/) { return unavailable; }
     // ---- the session's authority (plugins' server copies) --------------------------------------------
     // Drops a player from the session; a chat line to everyone; one to one player (a dedicated
     // server's only: a lobby has no private chat); moves a player's skater (their game does the move).
@@ -1478,6 +1481,7 @@ public:
         float shadows{1};                   // how far its sun shadows reach against the game's own view's (0: none)
         bool seen_through{true};            // particles, glass and flares are drawn in it
         std::uint32_t keep_ms{5000};        // its texture kept this long after it was last drawn
+        bool depth{};                       // its depth given to the world shaders beside its picture
     };
     static constexpr int world_view_slots = 2; // views among all plugins at once, places 1 to this (shared: one plugin's at a time)
     virtual std::string world_view(std::string_view /*plugin*/, int /*slot*/, std::optional<WorldView>) { return unavailable; }
@@ -1488,6 +1492,7 @@ public:
         int width{}, height{};
         double age_ms{-1};
         bool fitted{}; // drawn of its opening alone now, not whole
+        bool depth{};  // with its depth
     };
     virtual WorldViewState world_view_state(std::string_view /*plugin*/, int /*slot*/) { return {}; }
     // Two doorways linked to each other, for 300 ms a call (Extension/World/doorways.h); none ends them.

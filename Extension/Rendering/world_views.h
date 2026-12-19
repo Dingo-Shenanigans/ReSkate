@@ -8,7 +8,8 @@
 #include <wrl/client.h>
 
 // Other views of the world, drawn by the game each frame beside its own (reskate.world.view): what a camera
-// somewhere else sees, as a picture the plugins' world shaders read (Extension/UI/Overlay/world_shader.h, t8 and t9).
+// somewhere else sees, as a picture the plugins' world shaders read (Extension/UI/Overlay/world_shader.h, t8 and t9),
+// and, when asked for, the depth it was drawn with (t10 and t11).
 // A doorway to another place, a mirror, a screen in the world showing a camera's view.
 //
 // How (Engine/Game/Build/20260929/world_views.h says what was found in the game): each frame the game builds a list of
@@ -24,6 +25,9 @@
 // the same measure as the picture it is drawn into. It is copied where the game's command lists move it out of being
 // written, on the game's own list, into a texture of ours that the world shader reads. So the picture read is the last
 // one the game finished: this frame's or the one before, by where in its frame the game draws the view.
+//
+// The depth (Ask::depth): the view's own depth buffer, told by its size as the picture is, copied the same way each time
+// the game has finished writing it and goes on to read it: the last of them before the picture is read is the whole view's.
 namespace dingosdk::world_views {
 inline constexpr int most = 2;
 
@@ -61,6 +65,8 @@ struct Ask {
     // How long its texture is kept after it was last drawn (ms), for the view to come back without the game making it
     // and its depth anew (a world shader over it would lose the scene's depth for a moment). 0 to 120000.
     std::uint32_t keep_ms{5000};
+    // Its depth copied beside its picture (Picture::depth): how far off what each pixel shows is.
+    bool depth{};
 };
 // Client thread. The owner's view in `slot` (0 or 1) for the next 300 ms (so every tick), or none. The first one
 // asked for hooks the game's view list. Both views together are at most the screen's size (their scales' squares add
@@ -80,6 +86,7 @@ struct Status {
     int width{}, height{};
     double age_ms{-1};
     bool fitted{}; // drawn of its opening alone now (Ask::opening), not whole
+    bool depth{};  // with its depth (Ask::depth)
 };
 Status status(std::string_view owner, int slot) noexcept;
 // Client thread, every tick: whether the world is being played now (a level in play, no game menu open). Views are
@@ -106,7 +113,14 @@ struct Picture {
     std::array<float, 12> camera{};
     float focal{}, width{}, height{};
     float fit_x{1}, fit_y{1};
+    // Its depth, when asked for and copied as newly as the picture (null without): a float a pixel, 1 at the near plane and
+    // 0 far away, so a pixel's distance along the view is near_plane / depth. The number changes with the texture.
+    Microsoft::WRL::ComPtr<ID3D12Resource> depth;
+    std::uint64_t depth_generation{};
+    float near_plane{};
 };
+// The format the depth's copy is read as.
+inline constexpr DXGI_FORMAT depth_format = DXGI_FORMAT_R32_FLOAT;
 bool picture(int slot, Picture& out) noexcept;
 // Whether any view's picture is being looked for: the barrier hook asks before anything else.
 bool on() noexcept;
@@ -118,7 +132,8 @@ bool sized(std::uint64_t width, std::uint64_t height) noexcept;
 // place, in the world, four floats each) being the one a view was built with in its last frames. A copy of the game's
 // own view, it is otherwise told from it by nothing: the camera of the game's picture was taken from one now and then,
 // and the world shaders were drawn from a doorway's far side (a world shader over a view's picture blinked away, 2026-12-15).
-bool added_camera(const std::array<float, 16>& world) noexcept;
+// `fov`: the renderer's copy's own, in radians, or 0 when it is not known.
+bool added_camera(const std::array<float, 16>& world, float fov) noexcept;
 // Where a view's camera is (rows right, up, back, position), while the view is among the game's, and where the game's own
 // camera was when it was built: for what follows a view's place (world_detail).
 bool place(int slot, std::array<float, 12>& camera, std::array<float, 3>* game_eye = nullptr) noexcept;

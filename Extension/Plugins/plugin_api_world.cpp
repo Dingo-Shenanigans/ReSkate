@@ -3092,7 +3092,8 @@ struct WorldApi {
         }
         lua_pop(L, 1);
     }
-    // play(path or "motor", options): a sound in the game where it is, or at the skater; its id.
+    // play(path or "motor", options): a sound in the game where it is, or at the skater; its id. A path is a WAVE or an Ogg
+    // Vorbis file in the plugin's package; `stream = true` plays a long one (16-bit if a WAVE) from disk as music.
     static int audio_play(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "audio", "reskate.audio.play");
@@ -3108,7 +3109,7 @@ struct WorldApi {
             if (!lua_isnil(L, -1)) start.clear = luaL_checkboolean(L, -1) != 0;
             lua_pop(L, 1);
         }
-        if (stream && what == "motor") luaL_error(L, "a stream plays a packaged PCM WAVE");
+        if (stream && what == "motor") luaL_error(L, "a stream plays a packaged music file");
         if ((stream || start.clear) && start.position) luaL_error(L, "direct audio plays at the listener");
         if (start.clear && what == "motor") luaL_error(L, "clear playback requires a packaged sound");
         if (!stream && what != "motor") start.wave = wave_at(L, plugin, what);
@@ -3173,6 +3174,18 @@ struct WorldApi {
         need(L, plugin, "audio", "reskate.audio.playing");
         lua_pushboolean(L, game_of(plugin).sound_playing(plugin.id(), sound_id(L, 1)));
         return 1;
+    }
+    // audio.ambience(on): false keeps the game's own background sounds quiet (the city's and the parks' hum and wind, water,
+    // weather, what is placed in the world to be heard), as long as any plugin asks: for a place of the plugin's own that
+    // should not sound like the city. Music, voices, menus, skaters and boards, and what plugins play, sound as they did, and
+    // the player's sound settings are left alone. It goes and comes over about half a second; true gives them back, and a
+    // plugin's ask goes when it stops. True, or false and why not: whether the game's sounds were found is known a moment
+    // after the first ask, so one that has to know asks again. (They are looked for as long as quiet is asked for.)
+    static int audio_ambience(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "audio", "reskate.audio.ambience");
+        luaL_checktype(L, 1, LUA_TBOOLEAN);
+        return result(L, game_of(plugin).ambience_sounds(plugin.id(), lua_toboolean(L, 1) != 0));
     }
     // ---- server: what only the session's authority does ----------------------------------------------
     static Plugin& authority(lua_State* L, const char* what, const char* permission = "server") {
@@ -4506,7 +4519,7 @@ struct WorldApi {
     }
     // world.view(slot, {camera = {position, forward, up, fov} | through = {from, to, rotation}, clip = {point, normal},
     // scale = n} | nil): another view of the world, drawn by the game each frame beside its own, for 0.3 s (so every
-    // tick), until nil. `slot`: 1 or 2. `camera`: a camera of the plugin's own (`up` straight up and `fov`, 10 to 150
+    // tick), until nil. `slot`: 1 or 2. `camera`: a camera of the plugin's own (`up` straight up and `fov`, 1 to 150
     // degrees, the game's camera's unless given or 0). `through`: the game's own camera of each frame, carried through the rigid move that takes
     // `from` to `to` turned by `rotation` ({x, y, z, w}; a point p goes to to + rotation * (p - from)): what is seen
     // through a doorway at `from` that opens at `to`. Its picture then lies over the game's own, a screen position going to
@@ -4524,7 +4537,10 @@ struct WorldApi {
     // 120000; 5000 unless given), for a view that comes and goes to come back without the game making it anew (the
     // scene's depth is lost to the world shaders for a moment each time it is). For its cost a view may leave
     // out: `shadows` (0 to 1: how far its sun shadows reach against the game's own view's, 0 none) and `seen_through`
-    // (false: no particles, glass or flares in it). The plugins' world shaders read view 1 as
+    // (false: no particles, glass or flares in it). `depth` (false unless given): the depth it was drawn with given to the
+    // world shaders too, as reskate_view_a_depth (t10) and reskate_view_b_depth (t11): how far off what each of its pixels
+    // shows is, for a shadow cast from a light the view is drawn from, or anything placed in the view's world. The
+    // plugins' world shaders read view 1 as
     // reskate_view_a (t8) and view 2 as reskate_view_b (t9), with the cameras they were drawn with
     // (Extension/UI/Overlay/world_shader.h). At most eight calls a tick, both places together (nil, letting one go,
     // always). True, or false and why it is not drawn.
@@ -4549,8 +4565,8 @@ struct WorldApi {
             if (up_given) up = direction_field(L, camera, "up", "the view's camera's up");
             view.pose = camera_pose(L, eye, forward, up, "the view's camera");
             // (0 as none, the game camera's own, as camera.set's and camera.look's fov.)
-            view.fov = static_cast<float>(number_option(L, camera, "fov", 0, 0, 150, "a view's camera's fov is 10 to 150 degrees (0 or none: the game's camera's)"));
-            if (view.fov != 0 && view.fov < 10) luaL_error(L, "a view's camera's fov is 10 to 150 degrees (0 or none: the game's camera's)");
+            view.fov = static_cast<float>(number_option(L, camera, "fov", 0, 0, 150, "a view's camera's fov is 1 to 150 degrees (0 or none: the game's camera's)"));
+            if (view.fov != 0 && view.fov < 1) luaL_error(L, "a view's camera's fov is 1 to 150 degrees (0 or none: the game's camera's)");
         }
         lua_pop(L, 1);
         lua_getfield(L, 2, "through");
@@ -4603,6 +4619,9 @@ struct WorldApi {
         view.keep_ms = static_cast<std::uint32_t>(number_option(L, 2, "keep_ms", 5000, 0, 120000, "a world view's keep_ms is 0 to 120000"));
         lua_getfield(L, 2, "seen_through"); // (as every flag of the plugins' options: nil the default, else as Lua tells true)
         if (!lua_isnil(L, -1)) view.seen_through = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        lua_getfield(L, 2, "depth");
+        view.depth = lua_toboolean(L, -1) != 0;
         lua_pop(L, 1);
         if (++plugin.view_calls_ > plugin.limits_.view_calls_per_tick) return result(L, std::format("asked more than {} times in one tick", plugin.limits_.view_calls_per_tick));
         return result(L, game_of(plugin).world_view(plugin.id(), slot, std::move(view)));
@@ -4737,7 +4756,7 @@ struct WorldApi {
     }
     // world.view_state(slot): {state = "off" | "waiting" (asked for, no picture yet) | "drawn" | "refused", why (when
     // refused, or what a waiting view waits for), width, height (its picture's, once known), age_ms (how old its newest picture is, once there is one),
-    // fitted (drawn of its opening alone now, not whole)}.
+    // fitted (drawn of its opening alone now, not whole), depth (drawn with its depth for the world shaders)}.
     static int world_view_state(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "world.view", "reskate.world.view_state");
@@ -4752,6 +4771,8 @@ struct WorldApi {
         if (s.age_ms >= 0) field_number(L, "age_ms", s.age_ms);
         lua_pushboolean(L, s.fitted);
         lua_setfield(L, -2, "fitted");
+        lua_pushboolean(L, s.depth);
+        lua_setfield(L, -2, "depth");
         return 1;
     }
     // ---- ui.screen ---------------------------------------------------------------------------------------
@@ -4972,7 +4993,7 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
                                    {"mirror", animation_mirror}, {"preload", animation_preload}});
     add_functions(L, "outfit", {{"set", outfit_set}, {"clear", outfit_clear}, {"find", outfit_find}, {"slots", outfit_slots}, {"status", outfit_status}, {"stand_ins", outfit_stand_ins}});
     add_functions(L, "audio", {{"play", audio_play}, {"set", audio_set}, {"stop", audio_stop}, {"playing", audio_playing}, {"preload", audio_preload},
-                               {"levels", audio_levels}, {"spectrum", audio_spectrum}, {"beat", audio_beat}});
+                               {"levels", audio_levels}, {"spectrum", audio_spectrum}, {"beat", audio_beat}, {"ambience", audio_ambience}});
     add_functions(L, "server", {{"kick", server_kick}, {"say", server_say}, {"tell", server_tell}, {"move", server_move},
                                 {"ban", server_ban}, {"unban", server_unban}, {"parks", server_parks}, {"park_spawn", server_park_spawn},
                                 {"park_remove", server_park_remove}, {"card", server_card}, {"poll", server_poll}, {"poll_close", server_poll_close},
