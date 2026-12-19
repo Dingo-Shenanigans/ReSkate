@@ -69,6 +69,22 @@ ReSkate supports one game build at a time (Steam build `25414733`).
 3. Press **Play** on skate. in your Steam library. The launcher installs its own copy of the game
    into that folder the first time.
 
+   If that download stops with **The Steam download did not finish (exit code 3762504530)**, the
+   DepotDownloader the launcher runs has crashed under Proton: it dies writing a `.cas` file, in
+   `System.IO.RandomAccess.WriteAtOffsetAsync`, with `Invalid handle`, and the launcher can only
+   report the exit code. Get the same build natively instead, once, from that folder, in a
+   terminal:
+
+   ```
+   curl -fLO https://raw.githubusercontent.com/Dingo-Shenanigans/ReSkate/main/contrib/setup-linux-game-files.sh
+   bash setup-linux-game-files.sh
+   ```
+
+   It runs DepotDownloader's Linux build with the app, depot and manifest from `launcher.json`,
+   asks you to scan a QR code with the Steam app, and leaves the files where the launcher expects
+   them: press **Play** again afterwards and the launcher only checks them. Re-running it is
+   harmless and is what a ReSkate update that moves to a new game build needs.
+
 Steam starts EA's anti-cheat launcher (`EAAntiCheat.GameServiceLauncher.exe`), not `Skate.exe`, and the
 anti-cheat refuses to run under Proton (*E111000B … Wine, Proton, and Steam Deck are not supported*).
 The launch option swaps it for ReSkate's launcher, which starts the game itself. Launching from the game's
