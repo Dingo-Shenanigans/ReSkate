@@ -1,0 +1,21 @@
+#pragma once
+#include <cstdint>
+#include <string>
+
+// The game's own background sounds (the city's and the parks' beds, water, weather, what is placed in the world to be heard)
+// kept quiet for a while (reskate.audio.ambience). Nothing of the player's sound settings is read or written: the one mix
+// group all of them are under is turned down, over a moment, and given back as it was.
+namespace dingosdk::ambience {
+// Client thread. Quiet, or the game's own again; why it cannot be, or nothing. The first time it is asked to be quiet
+// hooks the game's sound mixer.
+std::string set_quiet(std::uintptr_t base, bool quiet) noexcept;
+
+inline constexpr float quiet_db = -100.0f;   // turned down by this much nothing of it is heard
+inline constexpr float fade_db_a_second = 160.0f;
+// The level a fade has come to from `level`, `elapsed_ms` later.
+constexpr float faded(float level, bool quiet, std::uint64_t elapsed_ms) noexcept {
+    const float step = fade_db_a_second * 0.001f * static_cast<float>(elapsed_ms < 100 ? elapsed_ms : 100);
+    if (quiet) return level - step < quiet_db ? quiet_db : level - step;
+    return level + step > 0.0f ? 0.0f : level + step;
+}
+}

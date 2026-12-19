@@ -152,7 +152,7 @@ commands and a `Test/` folder.
 | `Trainer/` | trick trainer: waypoints, jumps, landings, presets |
 | `Travel/` | location travel |
 | `UI/` | the in-game UI (see below) |
-| `World/` | level loading, loading screens, time/atmosphere (and `time_of_day_lighting`: the shadow and sky caches held off after a change of time), population, park rotation, world layers, engine guards, native bodies plugins own, which can also carry the local skater |
+| `World/` | level loading, loading screens, time/atmosphere (and `time_of_day_lighting`: the shadow and sky caches held off after a change of time), population, park rotation, world layers, engine guards, native bodies plugins own, which can also carry the local skater, the game's background sounds kept quiet for plugins (`ambience`) |
 | `AnimationStudio/` | animation core |
 
 ### `Extension/Multiplayer/`

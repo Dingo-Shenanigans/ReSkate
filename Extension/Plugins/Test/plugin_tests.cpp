@@ -13,6 +13,7 @@
 #include "ogg_fixture.h"
 #include "Extension/Plugins/plugin_wire.h"
 #include "Extension/Throwdowns/challenge_registry.h"
+#include "Extension/World/ambience.h"
 #include "Extension/Throwdowns/custom_modes.h"
 #include "Extension/Throwdowns/throwdown_kit.h"
 #include "Engine/Vfs/mod_list.h"
@@ -430,6 +431,11 @@ struct FakeGame final : Game {
     std::vector<std::pair<std::string, std::string>> atmosphere_set;
     std::string set_atmosphere(const std::vector<std::pair<std::string, std::string>>& values) override {
         atmosphere_set.insert(atmosphere_set.end(), values.begin(), values.end());
+        return {};
+    }
+    std::vector<bool> ambience_set;
+    std::string ambience_sounds(std::string_view, bool on) override {
+        ambience_set.push_back(on);
         return {};
     }
     std::vector<bool> foot_sounds_set;
@@ -2139,6 +2145,32 @@ void the_skater_air_and_foot_sounds_are_kept_quiet_and_given_back() {
     running(denied, "air-sounds-denied", denied_environment);
     check(denied_environment.fake.air_sounds_set.empty() && denied_environment.fake.foot_sounds_set.empty(),
           "a plugin without skater.control kept no sound quiet");
+}
+
+void the_games_background_is_kept_quiet_and_given_back() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("ambience", R"(
+        assert(reskate.audio.ambience(false))
+        assert(not pcall(reskate.audio.ambience, 0), "on is a boolean")
+        assert(not pcall(reskate.audio.ambience), "on is needed")
+        assert(reskate.audio.ambience(true))
+    )", R"("audio")")});
+    running(host, "ambience", environment);
+    check(environment.fake.ambience_set == std::vector<bool>{false, true}, "ambience passes quiet, then the game's own, on");
+    TestEnvironment denied_environment;
+    Host denied(denied_environment, Side::client);
+    denied.apply({script("ambience-denied", R"(
+        assert(not pcall(reskate.audio.ambience, false), "needs audio")
+    )")});
+    running(denied, "ambience-denied", denied_environment);
+    check(denied_environment.fake.ambience_set.empty(), "a plugin without audio kept nothing quiet");
+    float level = 0;
+    for (int i = 0; i < 200; ++i) level = dingosdk::ambience::faded(level, true, 16);
+    check(level == dingosdk::ambience::quiet_db, "a fade ends quiet, no further");
+    check(dingosdk::ambience::faded(level, false, 5000) < -80.0f, "a long wait between two updates does not skip the fade");
+    for (int i = 0; i < 200; ++i) level = dingosdk::ambience::faded(level, false, 16);
+    check(level == 0.0f, "and back at the game's own");
 }
 
 void a_variant_can_wait_for_the_next_launch() {
@@ -11598,6 +11630,7 @@ int main() {
         run(a_plugin_reads_the_replay_time);
         run(the_skater_surface_sound_is_set_for_some_fields);
         run(the_skater_air_and_foot_sounds_are_kept_quiet_and_given_back);
+        run(the_games_background_is_kept_quiet_and_given_back);
         run(the_time_of_day_and_world_controls_are_read);
         run(ui_value_reservations_enforce_limits_and_collisions);
         run(plugins_publish_only_their_own_ui_values);

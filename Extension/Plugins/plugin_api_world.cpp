@@ -3175,6 +3175,17 @@ struct WorldApi {
         lua_pushboolean(L, game_of(plugin).sound_playing(plugin.id(), sound_id(L, 1)));
         return 1;
     }
+    // audio.ambience(on): false keeps the game's own background sounds quiet (the city's and the parks' hum and wind, water,
+    // weather, what is placed in the world to be heard), as long as any plugin asks: for a place of the plugin's own that
+    // should not sound like the city. Music, voices, menus, skaters and boards, and what plugins play, sound as they did, and
+    // the player's sound settings are left alone. It goes and comes over about half a second; true gives them back, and a
+    // plugin's ask goes when it stops. True, or false and why not.
+    static int audio_ambience(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "audio", "reskate.audio.ambience");
+        luaL_checktype(L, 1, LUA_TBOOLEAN);
+        return result(L, game_of(plugin).ambience_sounds(plugin.id(), lua_toboolean(L, 1) != 0));
+    }
     // ---- server: what only the session's authority does ----------------------------------------------
     static Plugin& authority(lua_State* L, const char* what, const char* permission = "server") {
         auto& plugin = plugin_of(L);
@@ -4981,7 +4992,7 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
                                    {"mirror", animation_mirror}, {"preload", animation_preload}});
     add_functions(L, "outfit", {{"set", outfit_set}, {"clear", outfit_clear}, {"find", outfit_find}, {"slots", outfit_slots}, {"status", outfit_status}, {"stand_ins", outfit_stand_ins}});
     add_functions(L, "audio", {{"play", audio_play}, {"set", audio_set}, {"stop", audio_stop}, {"playing", audio_playing}, {"preload", audio_preload},
-                               {"levels", audio_levels}, {"spectrum", audio_spectrum}, {"beat", audio_beat}});
+                               {"levels", audio_levels}, {"spectrum", audio_spectrum}, {"beat", audio_beat}, {"ambience", audio_ambience}});
     add_functions(L, "server", {{"kick", server_kick}, {"say", server_say}, {"tell", server_tell}, {"move", server_move},
                                 {"ban", server_ban}, {"unban", server_unban}, {"parks", server_parks}, {"park_spawn", server_park_spawn},
                                 {"park_remove", server_park_remove}, {"card", server_card}, {"poll", server_poll}, {"poll_close", server_poll_close},
