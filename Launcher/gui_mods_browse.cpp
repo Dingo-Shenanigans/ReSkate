@@ -149,53 +149,12 @@ std::string count_text(std::uint64_t value) {
 
 std::string date_text(const std::string& iso) { return iso.substr(0, std::min<std::size_t>(iso.size(), 10)); }
 
-// Search, category and the sort order, pinned packages first like the site.
-// Not safe for work: Thunderstore's own mark on the package, or a category of that name.
-bool nsfw(const ts::Package& package) {
-    return package.nsfw || std::any_of(package.categories.begin(), package.categories.end(),
-                                       [](const std::string& category) { return lower(category) == "nsfw"; });
-}
-
-std::vector<const ts::Package*> visible_packages(const Store& store, const ts::Installed& installed, const ts::CategoryFilter& categories) {
-    const auto query = lower(store.search.data());
-    std::vector<const ts::Package*> result;
-    for (const auto& package : store.packages) {
-        const bool have = installed.contains(ts::folder_for(package.full_name));
-        // NSFW packages are never listed here, installed or not: by Thunderstore's own mark,
-        // or a category of that name. A deprecated one only shows once installed.
-        if (nsfw(package)) continue;
-        if (package.deprecated && !have) continue;
-        if (!ts::shown_by(package, categories)) continue;
-        if (!query.empty() && lower(package.title()).find(query) == std::string::npos &&
-            lower(package.owner).find(query) == std::string::npos &&
-            lower(package.latest().description).find(query) == std::string::npos) continue;
-        result.push_back(&package);
-    }
-    const auto order = [&](const ts::Package* a, const ts::Package* b) {
-        if (a->pinned != b->pinned) return a->pinned;
-        switch (store.sort) {
-        case 1: if (a->downloads != b->downloads) return a->downloads > b->downloads; break;
-        case 2: if (a->date_created != b->date_created) return a->date_created > b->date_created; break;
-        case 3: if (a->rating != b->rating) return a->rating > b->rating; break;
-        case 4: break;
-        default: if (a->date_updated != b->date_updated) return a->date_updated > b->date_updated; break;
-        }
-        return lower(a->title()) < lower(b->title());
-    };
-    std::stable_sort(result.begin(), result.end(), order);
-    return result;
-}
-
 constexpr std::array<const char*, 5> sort_names{"Last updated", "Most downloaded", "Newest", "Top rated", "Name"};
 
 // GET MODS's categories: Thunderstore's, with how many mods are in each, kept in the launcher's settings.
 void category_filter(Launcher& launcher, const Store& store, float width) {
-    std::vector<std::pair<std::string, int>> categories;
-    for (const auto& package : store.packages) {
-        if (nsfw(package)) continue; // (and no category that only they have)
-        for (const auto& category : package.categories) ++category_count(categories, category);
-    }
-    if (category_menu("##category", launcher.settings().mod_categories_only, launcher.settings().mod_categories_hidden, std::move(categories), width))
+    if (category_menu("##category", launcher.settings().mod_categories_only, launcher.settings().mod_categories_hidden,
+                      store.index.category_counts, width))
         launcher.save();
 }
 
@@ -216,14 +175,7 @@ int& category_count(std::vector<std::pair<std::string, int>>& categories, const 
 }
 
 bool category_menu(const char* id, std::vector<std::string>& only, std::vector<std::string>& hidden,
-                   std::vector<std::pair<std::string, int>> categories, float width) {
-    // One chosen before that no mod has now stays in the list, so it can be put back.
-    for (const auto* list : {&only, &hidden})
-        for (const auto& category : *list) (void)category_count(categories, category);
-    // The fullest first: where most of the mods are is what is looked for most.
-    std::sort(categories.begin(), categories.end(), [](const auto& a, const auto& b) {
-        return a.second != b.second ? a.second > b.second : lower(a.first) < lower(b.first);
-    });
+                   const std::vector<std::pair<std::string, int>>& source, float width) {
     const auto in = [](const std::vector<std::string>& list, const std::string& name) { return std::find(list.begin(), list.end(), name) != list.end(); };
     std::string shown;
     if (only.empty() && hidden.empty()) shown = "All categories";
@@ -235,6 +187,15 @@ bool category_menu(const char* id, std::vector<std::string>& only, std::vector<s
     const float across = std::max(width, S(310));
     ImGui::SetNextWindowSizeConstraints(ImVec2(across, 0), ImVec2(across, S(660)));
     if (!ImGui::BeginCombo(id, shown.c_str(), ImGuiComboFlags_HeightLarge)) return false;
+    // Copy and sort the categories only while the menu is actually open.
+    auto categories = source;
+    // One chosen before that no mod has now stays in the list, so it can be put back.
+    for (const auto* list : {&only, &hidden})
+        for (const auto& category : *list) (void)category_count(categories, category);
+    // The fullest first: where most of the mods are is what is looked for most.
+    std::sort(categories.begin(), categories.end(), [](const auto& a, const auto& b) {
+        return a.second != b.second ? a.second > b.second : lower(a.first) < lower(b.first);
+    });
     bool changed = false;
     // What is typed narrows the rows; forgotten each time the menu opens. (One menu is open at a time.)
     static std::array<char, 48> find{};
@@ -435,9 +396,11 @@ void collect_listing(ModsPanel& panel) {
     store.arrived = false;
     if (store.incoming_error.empty()) {
         store.packages = std::move(store.incoming);
+        store.index.rebuild(store.packages);
         store.loaded = true;
         panel.categories_by_folder.clear();
-        for (const auto& package : store.packages) panel.categories_by_folder[ts::folder_for(package.full_name)] = package.categories;
+        for (std::size_t i = 0; i < store.packages.size(); ++i)
+            panel.categories_by_folder[store.index.entries[i].folder] = store.packages[i].categories;
         store.error.clear();
     } else {
         store.error = std::move(store.incoming_error);
@@ -453,17 +416,11 @@ thunderstore::Installed installed_versions(const mods::ModList& list, bool enabl
 }
 
 const thunderstore::Package* package_for(const Store& store, std::string_view folder) {
-    for (const auto& package : store.packages)
-        if (ts::folder_for(package.full_name) == folder) return &package;
-    return nullptr;
+    return store.index.find_by_folder(store.packages, folder);
 }
 
 std::vector<const thunderstore::Package*> updates(const Store& store, const thunderstore::Installed& installed) {
-    std::vector<const ts::Package*> result;
-    for (const auto& package : store.packages)
-        if (ts::update_available(package, installed))
-            result.push_back(&package);
-    return result;
+    return store.index.updates(store.packages, installed);
 }
 
 namespace {
@@ -586,8 +543,8 @@ void browse_page(Launcher& launcher, const Fonts& fonts, ModsPanel& panel, float
         // What installing them all downloads: each one's newest version.
         std::uint64_t bytes{};
         for (const auto& name : store.picked)
-            for (const auto& package : store.packages)
-                if (package.full_name == name) bytes += package.latest().file_size;
+            if (const auto* package = store.index.find_by_full_name(store.packages, name))
+                bytes += package->latest().file_size;
         auto chosen_text = store.picked.size() == 1 ? std::string("1 mod selected")
                                                     : std::format("{} mods selected", store.picked.size());
         if (bytes) chosen_text += "  /  " + size_text(bytes) + " to download";
@@ -603,8 +560,8 @@ void browse_page(Launcher& launcher, const Fonts& fonts, ModsPanel& panel, float
                 : std::format("INSTALL {} MODS", store.picked.size()).c_str(), ImVec2(action, 0))) {
             std::vector<ts::Package> chosen;
             for (const auto& name : store.picked)
-                for (const auto& package : store.packages)
-                    if (package.full_name == name) chosen.push_back(package);
+                if (const auto* package = store.index.find_by_full_name(store.packages, name))
+                    chosen.push_back(*package);
             store.picked.clear();
             start_store_install(panel, std::move(chosen));
         }
@@ -615,7 +572,10 @@ void browse_page(Launcher& launcher, const Fonts& fonts, ModsPanel& panel, float
     }
     ImGui::Spacing();
     const float body = std::max(S(120), height - (ImGui::GetCursorPosY() - top));
-    const auto packages = visible_packages(store, installed, {launcher.settings().mod_categories_only, launcher.settings().mod_categories_hidden});
+    const auto& visible = store.browse_cache.resolve(
+        store.index, store.packages, installed,
+        {launcher.settings().mod_categories_only, launcher.settings().mod_categories_hidden},
+        store.search.data(), store.sort);
 
     // ------------------------------------------------ the list
     ImGui::BeginChild("##store_list", ImVec2(0, body), ImGuiChildFlags_NavFlattened);
@@ -642,7 +602,7 @@ void browse_page(Launcher& launcher, const Fonts& fonts, ModsPanel& panel, float
     } else if (store.packages.empty()) {
         note("No mods on Thunderstore yet. Made one? Package it with a manifest.json, icon.png and README.md "
              "and upload it to thunderstore.io/c/reskate.");
-    } else if (packages.empty()) {
+    } else if (visible.empty()) {
         note("No mods match your search.");
     }
 
@@ -650,9 +610,9 @@ void browse_page(Launcher& launcher, const Fonts& fonts, ModsPanel& panel, float
     // says it is, and at the right one column, the same width in every row, for what is done to it.
     const float row = S(98) + row_gap();
     ImGui::BeginDisabled(installing);
-    virtual_rows(static_cast<int>(packages.size()), [&](int) { return row; }, [&](int index, float slot) {
+    virtual_rows(static_cast<int>(visible.size()), [&](int) { return row; }, [&](int index, float slot) {
         const float tall = slot - row_gap();
-        const auto& package = *packages[static_cast<std::size_t>(index)];
+        const auto& package = store.packages[visible[static_cast<std::size_t>(index)]];
         const auto& version = package.latest();
         const auto found = installed.find(ts::folder_for(package.full_name));
         const bool update = ts::update_available(package, installed);
@@ -898,9 +858,7 @@ bool readme_field(const Fonts& fonts, ModsPanel& panel, const thunderstore::Pack
 void package_overview(const Fonts& fonts, ModsPanel& panel, ImVec2 size, bool installing) {
     auto& store = panel.store;
     if (store.selected.empty()) return;
-    const ts::Package* selected = nullptr;
-    for (const auto& package : store.packages)
-        if (package.full_name == store.selected) selected = &package;
+    const ts::Package* selected = store.index.find_by_full_name(store.packages, store.selected);
     if (!selected) {
         store.selected.clear();
         return;
