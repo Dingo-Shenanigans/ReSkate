@@ -107,6 +107,7 @@ add_library(dingosdk_runtime SHARED
     Extension/World/texture_handle_guard.cpp
     Extension/World/reference_list_guard.cpp
     Extension/World/physics_wake_guard.cpp
+    Extension/World/load_wait_limit.cpp
     Extension/World/streaming_copy_guard.cpp
     Extension/Settings/replay_drafts.cpp
     Extension/UI/ui_pointer_skip.cpp
