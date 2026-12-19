@@ -1151,6 +1151,70 @@ struct WorldApi {
         if (!within(plugin.services_.now_ms(), plugin.environment_second_, plugin.environments_, 4)) return result(L, "more than 4 changes in a second");
         return result(L, game_of(plugin).set_atmosphere(values));
     }
+    // sun({direction = vector, intensity = n, color = {r, g, b}}): the sun as the game draws it, its light and its shadows,
+    // held until replaced or let go of with nil; what is not given is the level's own. `direction` is toward the sun (any
+    // length), `intensity` its brightness as sun_state gives the level's, `color` linear. Nothing is saved and the level is
+    // not changed. One plugin's at a time. True, or false and why not.
+    static int sun(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "world.environment", "reskate.world.sun");
+        if (lua_isnoneornil(L, 1)) return result(L, game_of(plugin).sun(plugin.id(), std::nullopt));
+        luaL_checktype(L, 1, LUA_TTABLE);
+        Game::SunChange change;
+        lua_getfield(L, 1, "direction");
+        if (!lua_isnil(L, -1)) {
+            const float* v = lua_tovector(L, -1);
+            const double length = v ? std::hypot(static_cast<double>(v[0]), static_cast<double>(v[1]), static_cast<double>(v[2])) : 0;
+            if (!std::isfinite(length) || length < 1e-6) luaL_error(L, "a sun's direction is a vector toward it, not 0");
+            change.direction = Vec3{static_cast<float>(v[0] / length), static_cast<float>(v[1] / length), static_cast<float>(v[2] / length)};
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "intensity");
+        if (!lua_isnil(L, -1)) {
+            const double value = lua_type(L, -1) == LUA_TNUMBER ? lua_tonumber(L, -1) : -1;
+            if (!(value >= 0 && value <= 1e6)) luaL_error(L, "a sun's intensity is a number from 0 to 1000000");
+            change.intensity = static_cast<float>(value);
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "color");
+        if (!lua_isnil(L, -1)) {
+            luaL_checktype(L, -1, LUA_TTABLE);
+            const int table = lua_gettop(L);
+            change.color.emplace();
+            for (int i = 0; i < 3; ++i) {
+                lua_rawgeti(L, table, i + 1);
+                const double value = lua_type(L, -1) == LUA_TNUMBER ? lua_tonumber(L, -1) : -1;
+                if (!(value >= 0 && value <= 1000)) luaL_error(L, "a sun's color is {r, g, b}, each from 0 to 1000");
+                (*change.color)[static_cast<std::size_t>(i)] = static_cast<float>(value);
+                lua_pop(L, 1);
+            }
+        }
+        lua_pop(L, 1);
+        return result(L, game_of(plugin).sun(plugin.id(), change));
+    }
+    // sun_state(): the level's own sun, {direction = vector, intensity = n, color = {r, g, b}}, whether or not a plugin has
+    // another on; nil until it is known (some frames after the first time it or `sun` is called, with a level in play).
+    static int sun_state(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "world.environment", "reskate.world.sun_state");
+        const auto now = game_of(plugin).sun_state();
+        if (!now) {
+            lua_pushnil(L);
+            return 1;
+        }
+        lua_createtable(L, 0, 3);
+        lua_pushvector(L, now->direction[0], now->direction[1], now->direction[2]);
+        lua_setfield(L, -2, "direction");
+        lua_pushnumber(L, now->intensity);
+        lua_setfield(L, -2, "intensity");
+        lua_createtable(L, 3, 0);
+        for (int i = 0; i < 3; ++i) {
+            lua_pushnumber(L, now->color[static_cast<std::size_t>(i)]);
+            lua_rawseti(L, -2, i + 1);
+        }
+        lua_setfield(L, -2, "color");
+        return 1;
+    }
     // ---- travel ------------------------------------------------------------------------------------
     static int locations(lua_State* L) {
         auto& plugin = plugin_of(L);
@@ -4342,14 +4406,15 @@ struct WorldApi {
         return result(L, game_of(plugin).screen_shader(plugin.id(), std::move(shader)));
     }
     // world.shader(file, {values = {...}, heights = bool, body = bool, data_most = bytes, layer = n, memory = bool,
-    // follow = {...}}): the plugin's own
+    // follow = {...}, sun_shadow = bool}): the plugin's own
     // pixel shader in the game's lit picture of the world, before its UI (Extension/UI/Overlay/world_shader.h says what it
     // is given), on until nil. Up to four plugins' at once, each drawn over the picture the one before it left: `layer`
     // its place among them (lower first; -1000 to 1000, 0 unless asked; of the same layer, the one turned on first).
     // `heights`: the ground heights round the camera are measured for it (t3). `body`: the local skater's body coordinates
     // are drawn for it (t5; needs "skater.read"). `data_most`: the room for its data (world.shader_data), whole float4s,
     // 64 KB unless asked, 256 KB at most (512 KB is shared by all those on). `memory`: what it writes through SV_Target1 is
-    // kept and given back to it next frame (t7), its own. True, or false and why it is not drawn; a file
+    // kept and given back to it next frame (t7), its own. `sun_shadow`: the game's picture of the sun's shadows is given to it
+    // (t12). True, or false and why it is not drawn; a file
     // that is not a shader at all, or options that are not as said, are an error.
     static int world_shader_set(lua_State* L) {
         auto& plugin = plugin_of(L);
@@ -4426,6 +4491,10 @@ struct WorldApi {
             lua_getfield(L, 2, "memory");
             if (!lua_isnil(L, -1) && lua_type(L, -1) != LUA_TBOOLEAN) luaL_error(L, "a world shader's memory is true or false");
             shader.memory = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
+            lua_getfield(L, 2, "sun_shadow");
+            if (!lua_isnil(L, -1) && lua_type(L, -1) != LUA_TBOOLEAN) luaL_error(L, "a world shader's sun_shadow is true or false");
+            shader.sun_shadow = lua_toboolean(L, -1) != 0;
             lua_pop(L, 1);
         }
         const auto& file = shader_file(L, plugin, path, "world shader");
@@ -4973,7 +5042,7 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
                                   {"ready", entities_ready}, {"blueprints", entities_blueprints},
                                   {"bounds", entities_bounds}});
     add_functions(L, "world", {{"set_time", set_time}, {"time", time_now}, {"set_control", set_control}, {"set_park", set_park}, {"controls", controls},
-                               {"controls_text", controls_text}, {"set_atmosphere", set_atmosphere}, {"pick", world_pick}, {"probe", world_probe}, {"trace", world_trace}, {"map", world_map},
+                               {"controls_text", controls_text}, {"set_atmosphere", set_atmosphere}, {"sun", sun}, {"sun_state", sun_state}, {"pick", world_pick}, {"probe", world_probe}, {"trace", world_trace}, {"map", world_map},
                                {"shader", world_shader_set}, {"shaders", world_shaders}, {"shader_data", world_shader_data}, {"shader_anchor", world_shader_anchor},
                                {"shader_cost", world_shader_cost}, {"shader_clock", world_shader_clock}, {"view", world_view}, {"view_state", world_view_state},
                                {"doorways", world_doorways}, {"doorway_state", world_doorway_state}});

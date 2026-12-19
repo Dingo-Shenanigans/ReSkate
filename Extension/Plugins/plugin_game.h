@@ -408,6 +408,22 @@ public:
     // together, each a value as text or "default" for the level's own; saved in the player's profile
     // as the menu's are. Empty, or what was refused.
     virtual std::string set_atmosphere(const std::vector<std::pair<std::string, std::string>>&) { return unavailable; }
+    // The sun as the game draws it (reskate.world.sun; Extension/World/sun.h): the direction to it, of length 1, its
+    // brightness and its colour. A change of the plugin's is held until it is replaced or let go of (none), and what is not in
+    // it is the level's own; nothing is saved. Empty, or why not.
+    struct SunChange {
+        std::optional<Vec3> direction;
+        std::optional<float> intensity;
+        std::optional<std::array<float, 3>> color;
+    };
+    virtual std::string sun(std::string_view /*plugin*/, std::optional<SunChange>) { return unavailable; }
+    // The level's own sun, whatever a plugin has made of it; none until it is known.
+    struct Sun {
+        Vec3 direction{};
+        float intensity{};
+        std::array<float, 3> color{};
+    };
+    virtual std::optional<Sun> sun_state() { return std::nullopt; }
 
     virtual std::string object_physics(std::string_view, std::uint64_t, const std::optional<ObjectPhysics>&) { return unavailable; }
     virtual std::string object_velocity(std::string_view, std::uint64_t, const Vec3&) { return unavailable; }
@@ -1437,6 +1453,7 @@ public:
         std::size_t data_most{screen_shader::world_data_most_bytes};
         int layer{};
         bool memory{}; // what it writes through SV_Target1 kept for it, read back next frame (t7)
+        bool sun_shadow{}; // the game's picture of the sun's shadows given to it (t12)
         // Objects of the plugin it follows: each one's id and where in the data (float4s) its place goes.
         std::vector<std::pair<std::uint32_t, std::size_t>> follow;
     };

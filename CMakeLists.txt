@@ -389,6 +389,10 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS AND WIN32)
     add_executable(dingosdk_depth_reuse_tests Extension/UI/Overlay/Test/depth_reuse_tests.cpp)
     target_include_directories(dingosdk_depth_reuse_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME world_shader_depth_reuse COMMAND dingosdk_depth_reuse_tests)
+    # Which depth of its size takes the world's place once it is gone (depth_candidates.h).
+    add_executable(dingosdk_depth_candidates_tests Extension/UI/Overlay/Test/depth_candidates_tests.cpp)
+    target_include_directories(dingosdk_depth_candidates_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME world_shader_depth_candidates COMMAND dingosdk_depth_candidates_tests)
     # Telling a place in the world from an offset, near its middle and far from it (kept_place.h).
     add_executable(dingosdk_kept_place_tests Extension/Skater/Test/kept_place_tests.cpp)
     target_include_directories(dingosdk_kept_place_tests PRIVATE "${PROJECT_SOURCE_DIR}")

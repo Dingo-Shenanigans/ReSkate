@@ -143,7 +143,7 @@ commands and a `Test/` folder.
 | `Plugins/` | the Luau plugin host and its `reskate.*` API (see below) |
 | `Profile/` | offline profile storage: skater, progress, missions, objects, preferences |
 | `Progression/` | challenges, entitlements, neighborhood unlocks, fast travel unlock, rip score, board wear |
-| `Rendering/` | graphics controls and labels, display startup, replay export, plugin particles and surface decals, plugins' world views (`world_views`: other views of the world drawn beside the game's own) and the detailed world kept loaded round them (`world_detail`) |
+| `Rendering/` | graphics controls and labels, display startup, replay export, plugin particles and surface decals, plugins' world views (`world_views`: other views of the world drawn beside the game's own) and the detailed world kept loaded round them (`world_detail`), the game's picture of the sun's shadows for plugins' world shaders (`sun_shadow`) |
 | `ReplayKeyframes/` | replay keyframe curves and settings |
 | `Scripting/` | Lua startup, native blocking |
 | `Settings/` | gameplay/native/user settings, input bindings, engine tweaks, replay drafts |
@@ -152,7 +152,7 @@ commands and a `Test/` folder.
 | `Trainer/` | trick trainer: waypoints, jumps, landings, presets |
 | `Travel/` | location travel |
 | `UI/` | the in-game UI (see below) |
-| `World/` | level loading, loading screens, time/atmosphere (and `time_of_day_lighting`: the shadow and sky caches held off after a change of time), population, park rotation, world layers, engine guards, native bodies plugins own, which can also carry the local skater, the game's background sounds kept quiet for plugins (`ambience`) |
+| `World/` | level loading, loading screens, time/atmosphere (and `time_of_day_lighting`: the shadow and sky caches held off after a change of time), population, park rotation, world layers, engine guards, native bodies plugins own, which can also carry the local skater, the game's background sounds kept quiet for plugins (`ambience`), the sun moved, dimmed or coloured for plugins (`sun`) |
 | `AnimationStudio/` | animation core |
 
 ### `Extension/Multiplayer/`
