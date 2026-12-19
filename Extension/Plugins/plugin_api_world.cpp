@@ -3179,7 +3179,8 @@ struct WorldApi {
     // weather, what is placed in the world to be heard), as long as any plugin asks: for a place of the plugin's own that
     // should not sound like the city. Music, voices, menus, skaters and boards, and what plugins play, sound as they did, and
     // the player's sound settings are left alone. It goes and comes over about half a second; true gives them back, and a
-    // plugin's ask goes when it stops. True, or false and why not.
+    // plugin's ask goes when it stops. True, or false and why not: whether the game's sounds were found is known a moment
+    // after the first ask, so one that has to know asks again. (They are looked for as long as quiet is asked for.)
     static int audio_ambience(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "audio", "reskate.audio.ambience");

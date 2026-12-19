@@ -159,11 +159,11 @@ void observe_view(std::uintptr_t view) {
     std::array<float, 16> camera{};
     if (read) std::memcpy(camera.data(), data.data() + build::view_camera_offset, sizeof(camera));
     // (A view a plugin added beside the game's own is a copy of it, kind and all: not the main picture's, and not numbered.)
-    if (read && world_views::added_camera(camera)) return;
+    float radians{};
+    if (read) std::memcpy(&radians, data.data() + build::view_fov_offset, sizeof(radians));
+    if (read && world_views::added_camera(camera, std::isfinite(radians) ? radians : 0.0f)) return;
     const std::uint64_t frame = s.view_frame.fetch_add(1, std::memory_order_acq_rel) + 1;
     if (!read) return;
-    float radians{};
-    std::memcpy(&radians, data.data() + build::view_fov_offset, sizeof(radians));
     float near_plane{}, far_plane{};
     std::memcpy(&near_plane, data.data() + build::view_near_offset, sizeof(near_plane));
     std::memcpy(&far_plane, data.data() + build::view_far_offset, sizeof(far_plane));

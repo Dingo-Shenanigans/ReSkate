@@ -11,6 +11,36 @@
 using Bytes = std::vector<std::uint8_t>;
 namespace fs = std::filesystem;
 
+// The tone with blocks of two sizes, all of them the long one, of which its first two are said to lie beside a short one on
+// the sides in `first` and `second` (bit 1 the one before, bit 2 the one after). What it holds is no tone any more, but a file
+// may say so: its first blocks then hold less than the decoder reckons. Its page's checksums are put right.
+Bytes uneven_tone(std::uint8_t sizes, std::uint8_t first, std::uint8_t second) {
+    constexpr std::size_t sizes_at = 56, blocks_at = 2706, second_at = 2725; // (in ogg_fixture.h's file)
+    Bytes file(std::begin(ogg_tone), std::end(ogg_tone));
+    file[sizes_at] = sizes;
+    // (The last thing the headers hold, before the last page's own 44 bytes: the one mode, its first bit for the long size, 41
+    // bits before the bit they end with.)
+    const std::size_t last = blocks_at - 44 - 1;
+    std::size_t end = last * 8 + 7;
+    while (!(file[end / 8] >> (end % 8) & 1)) --end;
+    file[(end - 41) / 8] |= static_cast<std::uint8_t>(1u << ((end - 41) % 8));
+    file[blocks_at] = static_cast<std::uint8_t>((file[blocks_at] & ~7u) | first);
+    file[second_at] = static_cast<std::uint8_t>((file[second_at] & ~7u) | second);
+    for (std::size_t page = 0; page + 27 <= file.size();) {
+        std::size_t size = 27 + std::size_t{file[page + 26]};
+        for (std::size_t i = 0; i < file[page + 26]; ++i) size += file[page + 27 + i];
+        std::fill_n(file.begin() + static_cast<std::ptrdiff_t>(page) + 22, 4, std::uint8_t{});
+        std::uint32_t sum = 0;
+        for (std::size_t i = 0; i < size; ++i) {
+            sum ^= std::uint32_t{file[page + i]} << 24;
+            for (int bit = 0; bit < 8; ++bit) sum = sum & 0x80000000u ? (sum << 1) ^ 0x04c11db7u : sum << 1;
+        }
+        for (std::size_t i = 0; i < 4; ++i) file[page + 22 + i] = static_cast<std::uint8_t>(sum >> (8 * i));
+        page += size;
+    }
+    return file;
+}
+
 int main() {
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto file = fs::temp_directory_path() / ("reskate-pcm-" + std::to_string(stamp) + ".wav");
@@ -69,6 +99,12 @@ int main() {
             ogg &= got == count;
             for (std::size_t i = 0; i < count; ++i) ogg &= std::abs(part[i] - all[from + i]) <= 1;
         }
+        // (And with a part of the block before still unread, as a loop turns.)
+        for (const std::uint32_t from : {0u, 256u, 700u}) {
+            std::vector<std::int16_t> part(200), before(77);
+            ogg &= sound->seek(2000) && sound->read(before) == before.size() && sound->seek(from) && sound->read(part) == part.size();
+            for (std::size_t i = 0; i < part.size(); ++i) ogg &= std::abs(part[i] - all[from + i]) <= 1;
+        }
         ogg &= !sound->seek(4000);
     } else {
         ogg = false;
@@ -91,6 +127,25 @@ int main() {
             sound->read(all);
         }
     }
+    // Blocks that hold less than the file says: nothing is written outside what is asked for, from wherever it is read.
+    std::size_t uneven = 0;
+    for (const std::uint8_t sizes : {std::uint8_t{0x98}, std::uint8_t{0xa9}, std::uint8_t{0xb9}})
+        for (std::uint8_t sides = 0; sides < 16; ++sides) {
+            const auto odd = uneven_tone(sizes, static_cast<std::uint8_t>((sides & 3) * 2), static_cast<std::uint8_t>((sides >> 2) * 2));
+            const auto sound = dingosdk::plugins::Vorbis::open(odd, why);
+            if (!sound) continue;
+            ++uneven;
+            constexpr std::size_t guard = 4096, asked = 600;
+            constexpr std::int16_t untouched = 0x5a5a;
+            for (std::uint32_t from = 0; from < sound->frames(); from += from < 1200 ? 7 : 101) {
+                if (!sound->seek(from)) continue;
+                std::vector<std::int16_t> part(guard + asked + guard, untouched);
+                sound->read(std::span(part).subspan(guard, asked));
+                const auto same = [&](auto first, auto last) { return std::all_of(first, last, [](std::int16_t v) { return v == untouched; }); };
+                ogg &= same(part.begin(), part.begin() + guard) && same(part.end() - guard, part.end());
+            }
+        }
+    ogg &= uneven == 48;
     ogg &= !open(Bytes(64, 'O')) && !dingosdk::plugins::Vorbis::open(Bytes{'O', 'g', 'g', 'S'}, why) && !why.empty();
     if (!ogg) std::cerr << "Ogg music regression\n";
     ok &= ogg && fs::remove(file);

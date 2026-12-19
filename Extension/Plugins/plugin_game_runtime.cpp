@@ -2883,9 +2883,8 @@ public:
         } else {
             ambience_quieters_.insert(std::string(plugin));
         }
-        auto why = ambience::set_quiet(base_, !ambience_quieters_.empty());
-        if (!why.empty() && !on) ambience_quieters_.erase(std::string(plugin));
-        return why;
+        // (One answered why not stays asked for: what was not found yet may be found later.)
+        return ambience::set_quiet(base_, !ambience_quieters_.empty());
     }
     std::string freeze(std::string_view plugin, bool on) override {
         const bool before = !freezers_.empty();

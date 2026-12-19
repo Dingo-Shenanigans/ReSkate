@@ -132,7 +132,8 @@ bool sized(std::uint64_t width, std::uint64_t height) noexcept;
 // place, in the world, four floats each) being the one a view was built with in its last frames. A copy of the game's
 // own view, it is otherwise told from it by nothing: the camera of the game's picture was taken from one now and then,
 // and the world shaders were drawn from a doorway's far side (a world shader over a view's picture blinked away, 2026-12-15).
-bool added_camera(const std::array<float, 16>& world) noexcept;
+// `fov`: the renderer's copy's own, in radians, or 0 when it is not known.
+bool added_camera(const std::array<float, 16>& world, float fov) noexcept;
 // Where a view's camera is (rows right, up, back, position), while the view is among the game's, and where the game's own
 // camera was when it was built: for what follows a view's place (world_detail).
 bool place(int slot, std::array<float, 12>& camera, std::array<float, 3>* game_eye = nullptr) noexcept;

@@ -84,12 +84,14 @@ struct Slot {
     // (The same of the frames before, newest first: the renderer draws a frame some frames after it was built.)
     struct Built {
         std::array<float, 12> camera{};
-        float focal{}, near_plane{};
+        float focal{}, near_plane{}, fov{}; // (fov: in radians, as the renderer's copy has it)
+        bool operator==(const Built&) const = default;
     };
     std::array<Built, 6> built{}; // (added_camera)
     // The one of them the renderer last drew the view with (added_camera), and the one of the picture last copied
     // (on_barrier): the picture's own camera, a frame or two older than the newest built.
     Built drawn{}, copy_built{};
+    Built depth_built{}; // and the one of the depth last copied (on_depth_barrier)
     // Its picture (the threads recording the game's command lists).
     ID3D12Resource* target{};          // the game's own resource it was last copied from (not ours to keep)
     std::uint64_t target_kind{};       // its kind then (world_shader::picture_kind_of)
@@ -299,6 +301,7 @@ void drop_depth(State& s, Slot& slot) {
     slot.depth_from = nullptr;
     slot.depth_copied = slot.depth_retry_at = 0;
     slot.depth_copies = 0;
+    slot.depth_built = {};
 }
 // The copies kept a while let go of once their presents are counted (released after the lock is let go).
 void prune(State& s) {
@@ -629,7 +632,7 @@ void add_views(State& s, ViewList* list) {
         slot.focal = static_cast<float>(height) * 0.5f / view_tan;
         slot.near_plane = f.nearer ? f.near_plane : main_near;
         std::move_backward(slot.built.begin(), slot.built.end() - 1, slot.built.end());
-        slot.built[0] = {slot.camera, slot.focal, slot.near_plane};
+        slot.built[0] = {slot.camera, slot.focal, slot.near_plane, f.fov};
         if (!slot.said_added) {
             slot.said_added = true;
             // (Once: what the game's streaming takes of the view, beside the game's own view's.)
@@ -792,6 +795,7 @@ void on_depth_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_TRAN
     record_copy(list, original, resource, b.Subresource, b.StateBefore, slot.depth_copy.Get());
     ++slot.depth_copies;
     slot.depth_copied = now;
+    if (slot.drawn.focal > 0) slot.depth_built = slot.drawn;
 }
 
 // The game's code is as it was read, and its list's builder hooked. Once: the game is running, so in a batch.
@@ -879,6 +883,7 @@ std::string set(std::uintptr_t base, std::string_view owner, int slot_index, std
             slot.copies = 0;
             slot.copy_built = {};
             slot.depth_copies = 0;
+            slot.depth_built = {};
         }
         if (!ask->depth && slot.depth_copy) drop_depth(s, slot);
         slot.owner = owner;
@@ -965,7 +970,8 @@ bool picture(int slot_index, Picture& out) noexcept {
         out.focal = known ? slot.copy_built.focal : slot.focal;
         out.width = static_cast<float>(slot.width), out.height = static_cast<float>(slot.height);
         out.fit_x = slot.fit_x, out.fit_y = slot.fit_y;
-        if (has_depth(slot, now)) {
+        // (The depth is copied before the picture: in between, it is a newer frame's, and goes with no camera here.)
+        if (has_depth(slot, now) && slot.depth_built == slot.copy_built) {
             out.depth = slot.depth_copy;
             out.depth_generation = slot.depth_generation;
             out.near_plane = known ? slot.copy_built.near_plane : slot.near_plane;
@@ -1010,12 +1016,17 @@ bool sized(std::uint64_t width, std::uint64_t height) noexcept {
     return false;
 }
 
-bool added_camera(const std::array<float, 16>& m) noexcept {
+bool added_camera(const std::array<float, 16>& m, float fov) noexcept {
     try {
         auto& s = state();
         if (!s.textures.load(std::memory_order_relaxed)) return false;
         const auto now = GetTickCount64();
         std::lock_guard lock(s.mutex);
+        // The nearest of them all: a camera that only turns a little is as good as the same from one frame to the next, and
+        // two views may look from one place, each as wide as it is.
+        Slot* of = nullptr;
+        Slot::Built found;
+        float nearest = 0;
         for (auto& slot : s.slots) {
             // (Not a second after it was last among the game's views, its owner's lease over or not: no frame the renderer
             // has under way is its then. Until then the frames under way may still be, after it stopped.)
@@ -1027,11 +1038,13 @@ bool added_camera(const std::array<float, 16>& m) noexcept {
                 if (std::hypot(c[9] - slot.game_eye[0], c[10] - slot.game_eye[1], c[11] - slot.game_eye[2]) < 0.01f) continue;
                 const float place = std::hypot(m[12] - c[9], m[13] - c[10], m[14] - c[11]);
                 const float back = std::hypot(m[8] - c[6], m[9] - c[7], m[10] - c[8]);
-                if (place < 0.01f && back < 0.01f) {
-                    slot.drawn = b;
-                    return true;
-                }
+                const float apart = place + back + (fov > 0 ? std::abs(fov - b.fov) : 0.0f);
+                if (place < 0.01f && back < 0.01f && (!of || apart < nearest)) of = &slot, found = b, nearest = apart;
             }
+        }
+        if (of) {
+            of->drawn = found;
+            return true;
         }
     } catch (...) {}
     return false;

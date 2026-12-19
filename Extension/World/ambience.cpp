@@ -17,6 +17,7 @@ using Update = void (*)(std::uintptr_t system, float elapsed);
 
 constexpr std::uint32_t most_groups = 1024; // (the game's data has 87)
 constexpr int deepest = 16;                 // groups above a group
+constexpr std::uint64_t look_again_ms = 3000; // a mixer without the group is looked through again, or once it has other groups
 constexpr int settle = 4; // updates the groups stay marked once a fade is over: one listed before its parent is an update behind it
 
 struct Limits {
@@ -30,13 +31,15 @@ struct Mixer {
     float level{};
     int marks_left{};
     std::uint64_t at{};
-    bool refused{}; // this system has no such group
+    std::uint32_t looked_count{}; // the groups there were when it was looked for and not found (0: not looked for yet), and when
+    std::uint64_t looked_at{};
 };
 struct State {
     std::mutex mutex; // over set_quiet
     bool started{}, sound{};
     std::atomic<Update> original{};
     std::atomic<bool> quiet{}, busy{}; // busy: there is something for the update to do
+    std::atomic<bool> missing{};       // the update looked for the group and did not find it (set_quiet says so)
     Mixer mixer;
 };
 State& state() {
@@ -89,6 +92,11 @@ std::uintptr_t find(const Groups& groups, std::uintptr_t& asset) noexcept {
     }
     return 0;
 }
+bool listed(const Groups& groups, std::uintptr_t group) noexcept {
+    for (std::uint32_t i = 0; i < groups.count; ++i)
+        if (group_at(groups, i) == group) return true;
+    return false;
+}
 // The group and all under it worked out anew in the update about to run. (Each clears its own mark in its turn, so those
 // under it are not reached by its mark alone.)
 void mark(const Groups& groups, std::uintptr_t top) noexcept {
@@ -110,18 +118,23 @@ void before_update(State& s, std::uintptr_t system) noexcept {
     const bool quiet = s.quiet.load(std::memory_order_acquire);
     Groups groups;
     if (!groups_of(system, groups)) return;
-    // The mixer system, or the group in it, is another than before (the game made it anew, with its own limits): from the start.
+    // The mixer system, or the group in it, is another than before (the game made it anew, with its own limits): from the
+    // start. (One no longer in the mixer's list is not the game's any more, whatever its memory still reads.)
     std::uintptr_t asset{};
-    if (system != m.system || (m.group && (!memory::peek(m.group + build::group_asset, asset) || asset != m.asset))) m = {.system = system};
+    if (system != m.system || (m.group && (!listed(groups, m.group) || !memory::peek(m.group + build::group_asset, asset) || asset != m.asset)))
+        m = {.system = system};
     if (!m.group) {
-        if (!m.refused && quiet) {
+        if (quiet && (groups.count != m.looked_count || now - m.looked_at >= look_again_ms)) {
+            const bool first = !m.looked_count;
             m.group = find(groups, m.asset);
-            m.refused = !m.group || !read_limits(m.group, m.own);
-            if (m.refused) m.group = 0;
-            m.at = now;
-            logging::printf(m.refused ? logging::Level::warning : logging::Level::info, logging::Channel::world,
-                            m.refused ? "Ambience: the game's mixer has no group of it that was recognised; its background sounds stay."
-                                      : "Ambience: the game's background sounds' mix group found.");
+            if (m.group && !read_limits(m.group, m.own)) m.group = 0;
+            m.looked_count = groups.count;
+            m.looked_at = m.at = now;
+            s.missing.store(!m.group, std::memory_order_release);
+            if (m.group) logging::printf(logging::Level::info, logging::Channel::world, "Ambience: the game's background sounds' mix group found.");
+            else if (first)
+                logging::printf(logging::Level::warning, logging::Channel::world,
+                                "Ambience: the game's mixer has no group of it that was recognised; its background sounds stay for now.");
         }
         if (!m.group) {
             if (!quiet) s.busy.store(false, std::memory_order_release);
@@ -179,6 +192,8 @@ bool start(State& s, std::uintptr_t base) {
             if (status != HookOk) (void)hook_remove(target);
         }
     }
+    // (In a batch it is only put down to be attached: whether it was is told by asking again.)
+    if (status == HookOk && (status = hook_enable(target)) != HookOk) (void)hook_remove(target);
     if (status != HookOk) {
         logging::log(logging::Level::warning, logging::Channel::world, "Ambience: hooking the game's sound mixer failed ({}).", hook_status_string(status));
         return false;
@@ -193,6 +208,7 @@ std::string set_quiet(std::uintptr_t base, bool quiet) noexcept {
         std::lock_guard lock(s.mutex);
         if (quiet ? !start(s, base) : !s.sound) return quiet ? "the game's sound mixer is not one ReSkate knows" : std::string{};
         if (s.quiet.exchange(quiet, std::memory_order_acq_rel) != quiet) s.busy.store(true, std::memory_order_release);
+        if (quiet && s.missing.load(std::memory_order_acquire)) return "the game's background sounds were not found in its mixer; they are looked for again every few seconds";
         return {};
     } catch (...) {
         return "the game's background sounds could not be reached";

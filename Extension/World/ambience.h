@@ -7,7 +7,8 @@
 // group all of them are under is turned down, over a moment, and given back as it was.
 namespace dingosdk::ambience {
 // Client thread. Quiet, or the game's own again; why it cannot be, or nothing. The first time it is asked to be quiet
-// hooks the game's sound mixer.
+// hooks the game's sound mixer. What is to be turned down is looked for in the mixer's next update, so that it was not
+// found is told from the next ask on; it is looked for again as long as quiet is asked for, and the answer goes with it.
 std::string set_quiet(std::uintptr_t base, bool quiet) noexcept;
 
 inline constexpr float quiet_db = -100.0f;   // turned down by this much nothing of it is heard

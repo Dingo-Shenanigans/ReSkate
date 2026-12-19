@@ -20,7 +20,7 @@ public:
     std::uint32_t frames() const noexcept { return frames_; } // as the file says: a damaged one may end sooner
     // The next frames (a sample for each channel) into `out`; how many, 0 at the end or where the file is damaged.
     std::size_t read(std::span<std::int16_t> out);
-    // The next frame read is this one (below frames()).
+    // The next frame read is this one (below frames()). False where it is not found: what is read next is then not told.
     bool seek(std::uint32_t frame);
 
 private:

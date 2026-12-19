@@ -1,5 +1,6 @@
 #include "plugin_vorbis.h"
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
 #define STB_VORBIS_HEADER_ONLY
@@ -59,7 +60,26 @@ std::size_t Vorbis::read(std::span<std::int16_t> out) {
 bool Vorbis::seek(std::uint32_t frame) {
     if (frame >= frames_) return false;
     auto* const decoder = static_cast<stb_vorbis*>(decoder_);
-    if (!(frame ? stb_vorbis_seek(decoder, frame) : stb_vorbis_seek_start(decoder))) return false;
+    // (Not stb_vorbis_seek: it steps into the block by what the file says is in it, past what it decoded where a file says
+    // too much, and the next read is then written in front of where it is asked for. The block it begins in is found, and
+    // what is before the frame is read and thrown away.)
+    stb_vorbis_int64 from = 0;
+    if (frame) {
+        if (!stb_vorbis_seek_frame(decoder, frame)) return false;
+        from = stb_vorbis_get_sample_offset64(decoder);
+        if (from < 0 || from > frame) return false;
+    } else if (!stb_vorbis_seek_start(decoder)) {
+        return false;
+    }
+    // (What was left of the block decoded last is still there to be read, until the next is decoded.)
+    if (!stb_vorbis_get_frame_float(decoder, nullptr, nullptr)) return false;
+    std::array<std::int16_t, 4096> passed;
+    for (auto left = static_cast<std::uint32_t>(frame - from); left;) {
+        const auto want = std::min<std::uint32_t>(left, static_cast<std::uint32_t>(passed.size()) / channels_);
+        const int got = stb_vorbis_get_samples_short_interleaved(decoder, static_cast<int>(channels_), passed.data(), static_cast<int>(want * channels_));
+        if (got <= 0) return false;
+        left -= static_cast<std::uint32_t>(got);
+    }
     at_ = frame;
     return true;
 }
