@@ -2016,7 +2016,10 @@ public:
         }
         return why;
     }
-    void prepare_world_views() override { world_views::prepare(base_); }
+    void prepare_world_views() override {
+        world_views::prepare(base_);
+        xray::watch_views(); // (which camera each view was drawn with is seen there)
+    }
     DoorwayState doorway_state(std::string_view plugin) override {
         const auto s = doorways::state(plugin);
         return {s.held, s.holes, s.crossings, s.last_from, s.last_ago_ms, s.why, s.carry};

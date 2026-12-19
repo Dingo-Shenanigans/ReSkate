@@ -681,10 +681,11 @@ void* build_views_hook(ViewList* list, void* context) {
     return result;
 }
 
-// Whether a view has a depth to read: asked for, and copied as newly as its picture has to be (only once a second copy is
-// recorded, as the picture's: until the first has run on the GPU the copy is all far away).
+// Whether a view has a depth to read: asked for, copied as newly as its picture has to be (only once a second copy is
+// recorded, as the picture's: until the first has run on the GPU the copy is all far away), and with the camera it was
+// drawn with known.
 bool has_depth(const Slot& slot, std::uint64_t now) noexcept {
-    return slot.ask.depth && slot.depth_copy && slot.depth_copies >= 2 && now - slot.depth_copied < fresh_ms;
+    return slot.ask.depth && slot.depth_copy && slot.depth_copies >= 2 && slot.depth_built.focal > 0 && now - slot.depth_copied < fresh_ms;
 }
 
 // The view whose size this is, which nothing else of the game's has (add_views), or `most`.
@@ -790,6 +791,8 @@ bool start(State& s, std::uintptr_t base) noexcept {
             if (status != HookOk) (void)hook_remove(target);
         }
     }
+    // (In a batch it is only put down to be attached: whether it was is told by asking again.)
+    if (status == HookOk && (status = hook_enable(target)) != HookOk) (void)hook_remove(target);
     if (status != HookOk) {
         logging::log(logging::Level::warning, logging::Channel::graphics, "World views: hooking the game's view list failed ({}).",
                      hook_status_string(status));
@@ -818,8 +821,8 @@ std::string set(std::uintptr_t base, std::string_view owner, int slot_index, std
     try {
         if (slot_index < 0 || slot_index >= most) return "there is no such view";
         auto& s = state();
-        const auto now = GetTickCount64();
         std::lock_guard lock(s.mutex);
+        const auto now = GetTickCount64(); // (under the lock: no tick stored by another thread is after it)
         auto& slot = s.slots[static_cast<std::size_t>(slot_index)];
         const bool theirs = slot.owner == owner;
         if (!ask) {
@@ -881,8 +884,8 @@ Status status(std::string_view owner, int slot_index) noexcept {
     try {
         if (slot_index < 0 || slot_index >= most) return out;
         auto& s = state();
-        const auto now = GetTickCount64();
         std::lock_guard lock(s.mutex);
+        const auto now = GetTickCount64(); // (under the lock: no tick stored by another thread is after it)
         const auto& slot = s.slots[static_cast<std::size_t>(slot_index)];
         if (slot.owner != owner || slot.until <= now) return out;
         if (const std::string& why = slot.why.empty() ? slot.copy_why : slot.why; !why.empty()) {
@@ -920,8 +923,8 @@ bool picture(int slot_index, Picture& out) noexcept {
         if (slot_index < 0 || slot_index >= most) return false;
         auto& s = state();
         if (!s.textures.load(std::memory_order_relaxed)) return false;
-        const auto now = GetTickCount64();
         std::lock_guard lock(s.mutex);
+        const auto now = GetTickCount64(); // (under the lock: no tick stored by another thread is after it)
         const auto& slot = s.slots[static_cast<std::size_t>(slot_index)];
         // (Only once a second copy is recorded: until the first has run on the GPU the copy is black, as a committed
         // resource starts zeroed, and by the time the game records another frame's the first's has most often run. A
@@ -940,7 +943,7 @@ bool picture(int slot_index, Picture& out) noexcept {
         if (has_depth(slot, now) && slot.depth_built == slot.copy_built) {
             out.depth = slot.depth_copy;
             out.depth_generation = slot.depth_generation;
-            out.near_plane = known ? slot.copy_built.near_plane : slot.near_plane;
+            out.near_plane = slot.depth_built.near_plane;
         }
         return true;
     } catch (...) {
@@ -986,8 +989,8 @@ bool added_camera(const std::array<float, 16>& m, float fov) noexcept {
     try {
         auto& s = state();
         if (!s.textures.load(std::memory_order_relaxed)) return false;
-        const auto now = GetTickCount64();
         std::lock_guard lock(s.mutex);
+        const auto now = GetTickCount64(); // (under the lock: no tick stored by another thread is after it)
         // The nearest of them all: a camera that only turns a little is as good as the same from one frame to the next, and
         // two views may look from one place, each as wide as it is.
         Slot* of = nullptr;
@@ -1004,7 +1007,8 @@ bool added_camera(const std::array<float, 16>& m, float fov) noexcept {
                 if (std::hypot(c[9] - slot.game_eye[0], c[10] - slot.game_eye[1], c[11] - slot.game_eye[2]) < 0.01f) continue;
                 const float place = std::hypot(m[12] - c[9], m[13] - c[10], m[14] - c[11]);
                 const float back = std::hypot(m[8] - c[6], m[9] - c[7], m[10] - c[8]);
-                const float apart = place + back + (fov > 0 ? std::abs(fov - b.fov) : 0.0f);
+                const float up = std::hypot(m[4] - c[3], m[5] - c[4], m[6] - c[5]); // (one that only rolls)
+                const float apart = place + back + up + (fov > 0 ? std::abs(fov - b.fov) : 0.0f);
                 if (place < 0.01f && back < 0.01f && (!of || apart < nearest)) of = &slot, found = b, nearest = apart;
             }
         }
@@ -1021,8 +1025,8 @@ bool place(int slot_index, std::array<float, 12>& camera, std::array<float, 3>* 
         if (slot_index < 0 || slot_index >= most) return false;
         auto& s = state();
         if (!s.textures.load(std::memory_order_relaxed)) return false;
-        const auto now = GetTickCount64();
         std::lock_guard lock(s.mutex);
+        const auto now = GetTickCount64(); // (under the lock: no tick stored by another thread is after it)
         const auto& slot = s.slots[static_cast<std::size_t>(slot_index)];
         if (!slot.added || now - slot.used > 1000) return false;
         camera = slot.camera;

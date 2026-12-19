@@ -20,14 +20,19 @@ public:
     std::uint32_t frames() const noexcept { return frames_; } // as the file says: a damaged one may end sooner
     // The next frames (a sample for each channel) into `out`; how many, 0 at the end or where the file is damaged.
     std::size_t read(std::span<std::int16_t> out);
-    // The next frame read is this one (below frames()). False where it is not found: what is read next is then not told.
-    bool seek(std::uint32_t frame);
+    // Kept: the place it has been read to. Back: the next frame read is the one after that place again, as often as asked
+    // (false with none kept). There is no other way to go to a place: looking for one in a file made to mislead can take
+    // minutes, and may find another.
+    void keep();
+    bool back() noexcept;
+    bool kept() const noexcept { return kept_ != nullptr; }
 
 private:
     Vorbis() = default;
-    std::unique_ptr<char[]> memory_; // all it works in
+    std::unique_ptr<char[]> memory_, kept_; // all it works in, and that as it was at the place kept
+    std::size_t size_{};                    // of each
     void* decoder_{};
     unsigned rate_{}, channels_{};
-    std::uint32_t frames_{}, at_{};
+    std::uint32_t frames_{}, at_{}, kept_at_{};
 };
 }

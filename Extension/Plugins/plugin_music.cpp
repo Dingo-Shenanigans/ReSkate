@@ -128,14 +128,17 @@ private:
         const std::size_t channels = file_->channels, room = block.size() / channels;
         std::size_t made = 0;
         while (made < room && !stop_.load(std::memory_order_acquire)) { // (a loop of a few frames turns back thousands of times in a block)
-            const auto want = std::min<std::size_t>(room - made, end_ - at_);
+            // (The first time through, the loop's start is kept as it is come to.)
+            if (loop_ && !sound.kept() && at_ == first_) sound.keep(), since_ = 0;
+            const auto until = loop_ && !sound.kept() ? first_ : end_;
+            const auto want = std::min<std::size_t>(room - made, until - at_);
             const auto got = want ? sound.read(std::span(block).subspan(made * channels, want * channels)) : 0;
             made += got;
             at_ += static_cast<std::uint32_t>(got);
             since_ += got;
             if (got) continue;
             // (Its end, or where a damaged file breaks off. A loop with nothing in it is the end too.)
-            if (!loop_ || !since_ || !sound.seek(first_)) {
+            if (!loop_ || !since_ || !sound.back()) {
                 more = false;
                 break;
             }
