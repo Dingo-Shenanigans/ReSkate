@@ -2836,7 +2836,9 @@ public:
         const bool in_menu = ui.in_menu;
         const auto play = world_shader::detail::play_input(base != 0, world_playing, in_menu, replay, ui.placing);
         world_shader::allow(play.playing, play.menu);
-        world_views::allow(base && ready && !in_menu); // (a second view of the world only while it is played)
+        // (A second view of the world only while it is played, or an object placed in it: the world shaders that show it are
+        // drawn then.)
+        world_views::allow(base && ready && (!in_menu || ui.placing));
         if (multiplayer::party_spectating()) {
             // Spectate has the lease now, and gives the game's camera back itself.
             camera_shown_ = camera_releasing_ = false;
