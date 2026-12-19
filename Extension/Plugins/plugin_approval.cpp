@@ -70,7 +70,7 @@ constexpr Capability capabilities[] = {
     {"world.physics.follow", "WORLD", Risk::red, "Let one of its physical bodies carry your skater, anywhere it goes, for as long as it keeps asking"},
     {"objects.physics", "WORLD", Risk::red, "Make your own park's objects fall, roll and get knocked over (offline)"},
     {"travel", "WORLD", Risk::red, "Travel to locations and levels"},
-    {"world.environment", "WORLD", Risk::red, "Change the time of day, world controls and parks"},
+    {"world.environment", "WORLD", Risk::red, "Change the time of day, the sun, world controls and parks"},
     {"world.entities", "WORLD", Risk::amber, "Spawn objects that only you see"},
     {"world.sets", "WORLD", Risk::grey, "Place the game's studio lights and backdrops, for you only"},
     {"skater.copy", "WORLD", Risk::grey, "Show a copy of your skater somewhere else, for you only"},
@@ -329,7 +329,7 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
             if (has("world.physics.copy")) actions.push_back("copy pieces of the world's collision and place the copies");
             if (has("objects.physics")) actions.push_back("make your own park's objects fall, roll, and get knocked over (offline)");
             if (has("travel")) actions.push_back("travel to locations and levels");
-            if (has("world.environment")) actions.push_back("change parks, world controls, and time of day");
+            if (has("world.environment")) actions.push_back("change parks, world controls, the sun, and time of day");
             if (has("world.entities")) actions.push_back("spawn objects visible only to you");
             if (has("world.sets")) actions.push_back("place the game's studio lights and backdrops");
             if (has("skater.copy")) actions.push_back("show a copy of your skater somewhere else");

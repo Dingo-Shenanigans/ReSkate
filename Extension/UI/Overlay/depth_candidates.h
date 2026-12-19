@@ -14,6 +14,9 @@ public:
     static constexpr unsigned enough = 3;       // seen in this many frames
     static constexpr std::uint64_t gap = 2;     // each no further from the one before (two that take turns are each in every other)
     static constexpr unsigned missed_least = 2; // and the world's own not seen for this many presents
+    // One seen beside the world's own in this many frames is another of the game's, not a new one made in its place: only
+    // after a longer absence. (Else a gap of two presents gave it the world's place, and it was never missed after.)
+    static constexpr unsigned beside_enough = 3, beside_missed_least = 8;
 
     // One finished in `frame`, with the world's not seen for `missed` presents. True when it is to be the world's.
     bool seen(const void* texture, std::uint64_t frame, unsigned missed) {
@@ -26,12 +29,13 @@ public:
             one = &all_[0];
             for (auto& each : all_)
                 if (!each.texture || (one->texture && each.frame < one->frame)) one = &each;
-            *one = {texture, frame, 1};
+            *one = {texture, frame, 1, missed ? 0u : 1u};
         } else if (one->frame != frame) {
             one->run = frame > one->frame && frame - one->frame <= gap ? one->run + 1 : 1;
             one->frame = frame;
+            if (!missed && one->beside < beside_enough) ++one->beside;
         }
-        return missed >= missed_least && one->run >= enough;
+        return missed >= (one->beside < beside_enough ? missed_least : beside_missed_least) && one->run >= enough;
     }
     void clear() { all_ = {}; }
 
@@ -39,7 +43,7 @@ private:
     struct One {
         const void* texture{};
         std::uint64_t frame{};
-        unsigned run{};
+        unsigned run{}, beside{};
     };
     std::array<One, 6> all_{};
 };

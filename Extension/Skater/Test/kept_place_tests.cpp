@@ -42,8 +42,23 @@ int main() {
     for (const Vec& from : {near_middle, far_off, Vec{4.0f, 1.0f, 88.5f}}) {
         Vec whole{};
         for (int a = 0; a < 3; ++a) whole[a] = std::abs(from[a]) > 20.0f ? std::floor(from[a]) : 0.0f;
+        using dingosdk::kept_place::whole_off;
+        const bool any = whole[0] != 0.0f || whole[1] != 0.0f || whole[2] != 0.0f;
+        expect((whole_off(whole, from, 20.0f) >= 0.0f) == any, "the whole metres are told as the place's, where any are kept");
         const Vec moved = whole_moved(whole, from, to);
         expect(close({moved[0] + from[0] - whole[0], moved[1] + from[1] - whole[1], moved[2] + from[2] - whole[2]}, to), "the two parts make the new place");
+    }
+
+    {
+        using dingosdk::kept_place::whole_off;
+        const Vec at{21.4f, 1.2f, 15.3f};
+        expect(whole_off({21, 0, 0}, at, 20.0f) == 0.0f, "one axis kept, the others near the middle: still the place's");
+        expect(whole_off({20, 0, 0}, at, 20.0f) == 1.0f, "a step behind");
+        expect(whole_off({0, 0, 0}, at, 20.0f) < 0.0f, "nothing kept is not told");
+        expect(whole_off({21, 0, 15}, at, 20.0f) < 0.0f, "an axis well inside keeps none");
+        expect(whole_off({24, 0, 3}, at, 20.0f) < 0.0f && whole_off({60, 0, 0}, at, 20.0f) < 0.0f, "nor one of another place");
+        expect(whole_off({-31, 0, 88}, {-30.2f, 4.0f, 88.9f}, 20.0f) == 0.0f, "below the middle the floor is farther out");
+        expect(whole_off({0, 0, 0}, {2.0f, 1.0f, 3.0f}, 20.0f) < 0.0f, "near the middle there is none");
     }
 
     // The board's speed a step after a warp (warp_speed.h).

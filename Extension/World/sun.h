@@ -20,7 +20,6 @@ struct Now {
     std::array<float, 3> toward{};
     float intensity{};
     std::array<float, 3> color{};
-    bool changed{}; // by a plugin
 };
 // Client thread. The owner's change, held until it is replaced or let go of (none); what is not in it is the level's own.
 // One plugin's at a time. Empty, or why not.

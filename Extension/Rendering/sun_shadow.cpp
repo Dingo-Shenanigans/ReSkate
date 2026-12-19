@@ -26,6 +26,8 @@ constexpr std::uint64_t known_ms = 1000;    // a texture is the passes' for this
 constexpr std::uint64_t fresh_ms = 500;     // a copy older than this is no picture
 constexpr std::uint64_t retry_ms = 5000;    // a copy that could not be made is tried again after this
 constexpr std::uint64_t kept_presents = 8;  // (as world_views.cpp's)
+constexpr std::uint64_t asked_ms = 1000;    // nothing is copied once no shader has asked for the picture for this long
+constexpr std::uint64_t no_present = ~std::uint64_t{0};
 constexpr unsigned most_said = 12;
 
 // A texture one of the passes writes: told by its address alone, which is only ever compared.
@@ -47,12 +49,13 @@ struct State {
     std::atomic<std::uint64_t> presents{};
     std::atomic<bool> keeping{};
     std::atomic<std::uint64_t> size{}; // the scene's, as last asked for (size_of), 0 before that
+    std::atomic<std::uint64_t> asked{}; // when that was
     std::mutex mutex; // over the rest
     std::set<std::string, std::less<>> owners;
     bool started{};
     ComPtr<ID3D12Resource> copy;
     std::uint64_t generation{}, copied{}, retry_at{};
-    unsigned copies{};
+    std::uint64_t first_present{no_present}; // how many presents there had been when the copy was first recorded
     std::vector<Old> old;
 };
 State& state() {
@@ -196,6 +199,7 @@ void on_written(State& s, ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_
     auto* const resource = b.pResource;
     const auto desc = resource->GetDesc();
     if (size_of(desc.Width, desc.Height) != s.size.load(std::memory_order_relaxed)) return; // (another view's)
+    if (now - s.asked.load(std::memory_order_relaxed) >= asked_ms) return;                  // (the shaders rest)
     if (world_views::sized(desc.Width, desc.Height)) return; // (a world view's own)
     const bool ours_to_copy = list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
                               desc.DepthOrArraySize == 1 && desc.MipLevels == 1 && desc.SampleDesc.Count == 1 && read_format(desc.Format) != DXGI_FORMAT_UNKNOWN;
@@ -212,7 +216,7 @@ void on_written(State& s, ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_
         const auto ours = s.copy->GetDesc();
         if (ours.Width != desc.Width || ours.Height != desc.Height || ours.Format != desc.Format || !picture_copy::same_device(s.copy.Get(), resource)) {
             keep_a_while(s, s.copy);
-            s.copies = 0;
+            s.first_present = no_present;
         }
     }
     if (!s.copy) {
@@ -242,10 +246,10 @@ void on_written(State& s, ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_
         }
         s.copy = std::move(made);
         ++s.generation;
-        s.copies = 0;
+        s.first_present = no_present;
     }
     picture_copy::record(list, original, resource, b.Subresource, b.StateBefore, s.copy.Get());
-    ++s.copies;
+    if (s.first_present == no_present) s.first_present = s.presents.load(std::memory_order_relaxed);
     s.copied = now;
 }
 }
@@ -262,7 +266,7 @@ void want(std::string_view owner, bool on) noexcept {
         s.wanted.store(!s.owners.empty(), std::memory_order_relaxed);
         if (s.owners.empty()) {
             keep_a_while(s, s.copy);
-            s.copies = 0;
+            s.first_present = no_present;
         }
     } catch (...) { /* (the shader is drawn without it) */ }
 }
@@ -285,15 +289,30 @@ bool picture(Picture& out, std::uint32_t width, std::uint32_t height) noexcept {
         auto& s = state();
         s.size.store(size_of(width, height), std::memory_order_relaxed);
         if (!on()) return false;
+        const auto now = GetTickCount64();
+        s.asked.store(now, std::memory_order_relaxed);
         std::lock_guard lock(s.mutex);
-        // (Two recorded: until the first has run on the GPU the copy is all in shadow.)
-        if (!s.copy || s.copies < 2 || GetTickCount64() - s.copied >= fresh_ms) return false;
+        // (Recorded in a frame before this one: until it has run on the GPU the copy is all in shadow.)
+        if (!s.copy || s.first_present == no_present || s.presents.load(std::memory_order_relaxed) <= s.first_present || now - s.copied >= fresh_ms) return false;
         const auto desc = s.copy->GetDesc();
         if (desc.Width != width || desc.Height != height) return false;
         out.texture = s.copy;
         out.format = read_format(desc.Format);
         out.generation = s.generation;
         return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool made(std::uint32_t width, std::uint32_t height) noexcept {
+    try {
+        if (!on()) return false;
+        auto& s = state();
+        std::lock_guard lock(s.mutex);
+        if (!s.copy || GetTickCount64() - s.copied >= fresh_ms) return false;
+        const auto desc = s.copy->GetDesc();
+        return desc.Width == width && desc.Height == height;
     } catch (...) {
         return false;
     }
@@ -323,7 +342,7 @@ void release() noexcept {
         auto& s = state();
         std::lock_guard lock(s.mutex);
         keep_a_while(s, s.copy);
-        s.copies = 0;
+        s.first_present = no_present;
         s.retry_at = 0;
     } catch (...) {}
 }

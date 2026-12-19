@@ -1252,7 +1252,8 @@ std::uint32_t carry_pose(std::uintptr_t base, std::uintptr_t core, const std::ar
     std::array<float, 4> whole{};
     if (memory::peek(pose + ar::pose_buffer, buffer) && buffer && !(buffer & 15) && memory::peek(buffer + ar::pose_buffer_offset, whole)) {
         const Vec place{whole[0], whole[1], whole[2]};
-        if (ours(place) && source_writable(buffer + ar::pose_buffer_offset, sizeof(whole))) {
+        const float here = kept_place::whole_off(place, root, ar::place_split_above), there = kept_place::whole_off(place, out_root, ar::place_split_above);
+        if (here >= 0.0f && (there < 0.0f || here <= there) && source_writable(buffer + ar::pose_buffer_offset, sizeof(whole))) {
             const Vec moved = kept_place::whole_moved(place, root, out_root);
             const std::array<float, 4> now{moved[0], moved[1], moved[2], whole[3]};
             if (copy_to(buffer + ar::pose_buffer_offset, now.data(), sizeof(now))) done |= 4;

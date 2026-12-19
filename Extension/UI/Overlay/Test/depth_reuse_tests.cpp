@@ -610,6 +610,24 @@ int main() {
         expect(!d::depth_readable(d::state_unordered_access | readable), "nor one open to compute writes");
     }
     {
+        // With the scene's size known, its depth made anew is told in a few frames, textures that take turns too.
+        using Decision = d::SceneDecision;
+        int a{}, b{};
+        for (const bool turns : {false, true}) {
+            d::SceneStencilChoice<int*> choice;
+            std::uint64_t frame{};
+            for (unsigned i = 1; i <= d::known_size_frames; ++i) {
+                const auto got = choice.choose(nullptr, turns && i % 2 ? &b : &a, ++frame, false, 2560, 1440, true);
+                expect(got == (i == d::known_size_frames ? Decision::take : Decision::keep), "a depth of the known size is taken after a short run");
+            }
+            for (int i = 0; i < 119; ++i)
+                expect(choice.choose(&a, &b, ++frame, true, 2560, 1440, true) == Decision::keep, "but not in place of one that works");
+        }
+        d::SceneStencilChoice<int*> choice;
+        for (std::uint64_t frame = 1; frame < 120; ++frame)
+            expect(choice.choose(nullptr, &a, frame, false, 2560, 1440, false) == Decision::keep, "of no known size: the full run");
+    }
+    {
         // The size the scene is drawn at, with an upscaler, while its depth is told, lost and told again.
         using Size = d::SceneSize::Size;
         const Size world{2560, 1440}, scene{1280, 720}, other{1600, 900}, none{};

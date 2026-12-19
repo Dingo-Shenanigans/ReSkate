@@ -10,8 +10,9 @@
 //
 // How (Engine/Game/Build/20260929/sun_shadow.h says what was found in the game): the passes that make the picture are
 // hooked to learn which textures they write; nothing of theirs is changed. A texture so learnt is copied on the game's own
-// command list where it goes from being written to being read, as a world view's picture is (world_views.h). The passes
-// hand the picture on from one to the next, so the copy made last is the finished one.
+// command list where it goes from being written to being read, as a world view's picture is (world_views.h), while a
+// shader has asked for the picture within the last second. The passes hand the picture on from one to the next, so the
+// copy made last is the finished one.
 namespace dingosdk::sun_shadow {
 // Client thread. Whether the owner's shader reads the picture. It is copied only while one does.
 void want(std::string_view owner, bool on) noexcept;
@@ -32,6 +33,8 @@ inline constexpr DXGI_FORMAT none_format = DXGI_FORMAT_R8_UNORM;
 // and then: only those of the size last asked for here are copied. False without one newer than half a second: not asked
 // for, the first call with this size, or the game draws no sun shadows now (the sun down, or off).
 bool picture(Picture& out, std::uint32_t width, std::uint32_t height) noexcept;
+// Whether the game made the picture at that size within the last half second, as far as it is copied.
+bool made(std::uint32_t width, std::uint32_t height) noexcept;
 // Whether the picture is being looked for: the barrier hook asks before anything else.
 bool on() noexcept;
 // Each present: a copy replaced is let go of only some presents later (the GPU is past every list that can use it by then).

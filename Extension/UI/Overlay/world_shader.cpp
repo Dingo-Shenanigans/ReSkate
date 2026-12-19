@@ -486,6 +486,9 @@ struct Shared {
     std::uint64_t scene_first_frame{~std::uint64_t{0}}; // the frame the finished depths are being looked at for
     ComPtr<ID3D12Resource> scene_frame_best; // that frame's largest smaller one finished before the world's (held till settled)
     std::uint64_t scene_frame_area{};
+    // That frame's first depth of the size the scene is known to be drawn at, wherever in the frame it was finished: with a
+    // world view drawn beside it, the scene's is not always the largest finished before the world's.
+    ComPtr<ID3D12Resource> scene_frame_sized;
     bool scene_main_done{};                  // the world's depth finished in that frame: none after it counts
     detail::SceneStencilChoice<DepthId> scene_choice;
     detail::SceneSize scene_size; // the size it is drawn at, also while its depth is being found again
@@ -792,15 +795,20 @@ void forget_scene_depth(Shared& s) {
     ++s.scene_source;
     s.stencil_copy_age = {};
     s.scene_frame_best.Reset();
+    s.scene_frame_sized.Reset();
     s.scene_choice.rest();
     s.scene_first_frame = ~std::uint64_t{0};
 }
+// What of this frame's finished depths may be the scene's (none: null).
+ID3D12Resource* scene_candidate(const Shared& s) { return s.scene_frame_sized ? s.scene_frame_sized.Get() : s.scene_main_done ? s.scene_frame_best.Get() : nullptr; }
 void settle_scene_depth(Shared& s) {
-    const auto candidate = depth_id(s.scene_frame_best.Get());
+    auto* const found = scene_candidate(s);
+    const auto candidate = depth_id(found);
     const auto decision = s.scene_choice.choose(s.scene_id, candidate, s.frame,
-                                                s.stencil_copy_age.scene_this_frame(s.frame), s.depth_width, s.depth_height);
+                                                s.stencil_copy_age.scene_this_frame(s.frame), s.depth_width, s.depth_height,
+                                                s.scene_frame_sized != nullptr);
     if (decision == detail::SceneDecision::keep) return;
-    auto* const first = decision == detail::SceneDecision::take ? s.scene_frame_best.Get() : nullptr;
+    auto* const first = decision == detail::SceneDecision::take ? found : nullptr;
     retire(s, s.scene_depth_hold);
     s.scene_depth_hold = first;
     s.scene_depth = first;
@@ -2502,7 +2510,7 @@ void fill_slice(Shared& s, Asked& a, const Drawn& drawn, std::uint8_t* slice, Da
     const auto& l = s.last_camera;
     const float clock = static_cast<float>(clock_seconds());
     // reskate_scene: the size the scene is drawn at, and against the picture's: smaller with an upscaler (DLSS, FSR), whose
-    // picture is the scene made bigger (Shared::scene_depth); the picture's own without one. 1 in w: known. (The same for
+    // picture is the scene made bigger (Shared::scene_size); the picture's own without one. 1 in w: known. (The same for
     // every layer.)
     float scene_width = width, scene_height = height;
     if (const auto scene = s.scene_size.now()) {
@@ -3970,7 +3978,7 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
             s.votes.clear();
             s.frames_voted = 0;
         }
-        const bool scene_told = s.scene_first_frame == s.frame && s.scene_main_done;
+        const bool scene_told = s.scene_first_frame == s.frame && (s.scene_main_done || s.scene_frame_sized);
         if (scene_told) settle_scene_depth(s);
         if (s.main_depth) {
             const auto size_of = [](ID3D12Resource* depth) {
@@ -3978,7 +3986,11 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
                 const auto desc = depth->GetDesc();
                 return detail::SceneSize::Size{static_cast<std::uint32_t>(desc.Width), desc.Height};
             };
-            s.scene_size.present({s.depth_width, s.depth_height}, size_of(s.scene_depth), size_of(scene_told ? s.scene_frame_best.Get() : nullptr));
+            auto finished = size_of(scene_told ? scene_candidate(s) : nullptr);
+            // (And as long as the game still makes its picture of the sun's shadows in it, whichever depths were seen.)
+            const auto known = s.scene_size.now();
+            if (known && finished != known && sun_shadow::made(known.width, known.height)) finished = known;
+            s.scene_size.present({s.depth_width, s.depth_height}, size_of(s.scene_depth), finished);
         }
         s.frame_last = 0;
         s.depth_copies = 0;
@@ -4090,6 +4102,7 @@ void release() noexcept {
         s.scene_depth_hold.Reset();
         forget_scene_depth(s);
         s.scene_choice = {};
+        s.scene_size = {};
         s.depth_done = false;
         s.failed = false;
     } catch (...) {}
@@ -4101,10 +4114,12 @@ void note_finished_depth(Shared& s, ID3D12Resource* resource) {
     if (s.scene_first_frame != s.frame) {
         s.scene_first_frame = s.frame;
         s.scene_frame_best.Reset();
+        s.scene_frame_sized.Reset();
         s.scene_frame_area = 0;
         s.scene_main_done = false;
     }
-    if (s.scene_main_done) return;
+    const auto known = s.scene_size.now();
+    if (s.scene_main_done && (!known || (s.scene_frame_sized && (!s.scene_depth || s.scene_frame_sized.Get() == s.scene_depth)))) return;
     if (resource == s.main_depth) {
         s.scene_main_done = true;
         return;
@@ -4116,6 +4131,9 @@ void note_finished_depth(Shared& s, ID3D12Resource* resource) {
         return;
     // (A world view's own depth is another camera's: one was taken for the scene's, 2026-12-14.)
     if (world_views::sized(desc.Width, desc.Height)) return;
+    // (The one selected, where more than one of that size are finished: it is not to be missed for another.)
+    if (known && desc.Width == known.width && desc.Height == known.height && (!s.scene_frame_sized || resource == s.scene_depth)) s.scene_frame_sized = resource;
+    if (s.scene_main_done) return;
     const std::uint64_t area = desc.Width * std::uint64_t{desc.Height};
     if (area > s.scene_frame_area) {
         s.scene_frame_area = area;

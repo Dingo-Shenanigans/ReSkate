@@ -61,9 +61,17 @@ int main() {
         bool taken = false;
         for (std::uint64_t frame = 1; frame <= 400; ++frame) taken = candidates.seen(a, frame, frame % 2 ? 1u : 0u) || taken;
         expect(!taken, "while the world's own is still seen none takes its place");
-        expect(candidates.seen(a, 401, 2), "and one seen all the while does at once when it is gone");
+        expect(!candidates.seen(a, 401, 2), "nor does one seen beside it all the while for a gap of two presents");
+        expect(candidates.seen(a, 402, 8), "only once it is gone for longer");
         candidates.clear();
-        expect(!candidates.seen(a, 402, 300), "forgotten: counted from the start");
+        expect(!candidates.seen(a, 403, 300), "forgotten: counted from the start");
+    }
+    {
+        // (Made anew: the new one may be seen once or twice before the old one is missed.)
+        DepthCandidates candidates;
+        (void)candidates.seen(a, 1, 0);
+        (void)candidates.seen(a, 2, 0);
+        expect(!candidates.seen(a, 3, 1) && candidates.seen(a, 4, 2), "one made in its place takes over as soon as it is missed");
     }
     {
         // (More than there is room for, new ones all the time, and one that stays.)

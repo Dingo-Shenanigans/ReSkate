@@ -88,6 +88,7 @@ Fields changed(Fields f, const Change& c) noexcept {
 // Each view's light, the level's own just worked out: the change put on it, or the level's own given back.
 void after_solve(State& s) {
     std::lock_guard lock(s.mutex);
+    s.level.reset(); // (not the level's before this one, where this one's cannot be read)
     std::uintptr_t values{}, owner{}, buckets{};
     std::uint32_t id{}, bucket_count{}, count{};
     if (!memory::peek(s.base + build::values_pointer, values) || !values || !memory::peek(values + build::values_owner, owner) || !owner ||
@@ -112,7 +113,7 @@ void after_solve(State& s) {
                 continue;
             Fields natural, there;
             if (!read(own, natural) || !read(used, there)) continue;
-            if (!level) level = Now{toward_of({natural.height, natural.heading}), natural.enabled ? natural.intensity : 0.0f, natural.color, s.change.has_value()};
+            if (!level) level = Now{toward_of({natural.height, natural.heading}), natural.enabled ? natural.intensity : 0.0f, natural.color};
             if (!s.change && !s.putting_back) continue;
             const Fields want = s.change ? changed(natural, *s.change) : natural;
             if (there == want) continue;
@@ -182,7 +183,6 @@ std::string set(std::string_view owner, std::optional<Change> change) noexcept {
         if (s.refused) return unknown;
         if (s.change && s.owner != owner) return "another plugin's sun is on";
         s.asked = true;
-        if (!s.change) s.said = false;
         s.owner = std::string(owner);
         s.change = std::move(change);
         s.putting_back = false;
