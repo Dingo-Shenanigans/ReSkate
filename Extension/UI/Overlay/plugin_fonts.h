@@ -13,7 +13,8 @@ struct OwnFont;
 // Once a frame, before the plugins' shapes are drawn: the glyphs made since the last frame go onto
 // their pages, the pages that reached the GPU take over, and those no longer drawn from are let go.
 void own_fonts_begin();
-// The font in a file (a layer's fonts: its full path in UTF-8), or nothing when it cannot be read:
+// The font in a file (a layer's fonts: its full path in UTF-8, or the memory key of one of the game's faces,
+// plugin_font.h), or nothing when it cannot be read:
 // its texts are then drawn in "body", as the plugin measured them.
 OwnFont* own_font(const std::string& file);
 // A text shape drawn in the font at `where`: `k` is the window's height over 1080, as the shape's

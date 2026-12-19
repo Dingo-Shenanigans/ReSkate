@@ -31,6 +31,9 @@ inline constexpr float most_coordinate = 1e6f;
 // A plugin starts at most this many pictures a second, and has at most this many being drawn.
 inline constexpr int most_a_second = 4;
 inline constexpr std::size_t most_going = 8;
+// reskate.picture.pixels: a plugin reads and decodes at most most_a_second pictures a second, and keeps its package's
+// decoded (read again only once a file changes), this many bytes of them at most (one picture of most_picture_side).
+inline constexpr std::size_t most_kept_pixels = 64u << 20;
 
 // Straight alpha, each 0 to 1. "Over" is out = under * (1 - a) + colour * a.
 struct Colour {
