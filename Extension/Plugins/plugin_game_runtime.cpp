@@ -2028,12 +2028,13 @@ public:
         ask.opening = view->opening;
         ask.shadows = view->shadows, ask.seen_through = view->seen_through;
         ask.keep_ms = view->keep_ms;
+        ask.depth = view->depth;
         ask.opening_right = view->opening_right, ask.opening_up = view->opening_up;
         return world_views::set(base_, plugin, slot, ask);
     }
     WorldViewState world_view_state(std::string_view plugin, int slot) override {
         auto s = world_views::status(plugin, slot);
-        return {std::move(s.state), std::move(s.why), s.width, s.height, s.age_ms, s.fitted};
+        return {std::move(s.state), std::move(s.why), s.width, s.height, s.age_ms, s.fitted, s.depth};
     }
     // ---- viewmodel -----------------------------------------------------------------------------------
     std::string viewmodel_load(std::string_view plugin, const std::filesystem::path& file, const std::vector<std::filesystem::path>& attachments) override {

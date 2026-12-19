@@ -1478,6 +1478,7 @@ public:
         float shadows{1};                   // how far its sun shadows reach against the game's own view's (0: none)
         bool seen_through{true};            // particles, glass and flares are drawn in it
         std::uint32_t keep_ms{5000};        // its texture kept this long after it was last drawn
+        bool depth{};                       // its depth given to the world shaders beside its picture
     };
     static constexpr int world_view_slots = 2; // views among all plugins at once, places 1 to this (shared: one plugin's at a time)
     virtual std::string world_view(std::string_view /*plugin*/, int /*slot*/, std::optional<WorldView>) { return unavailable; }
@@ -1488,6 +1489,7 @@ public:
         int width{}, height{};
         double age_ms{-1};
         bool fitted{}; // drawn of its opening alone now, not whole
+        bool depth{};  // with its depth
     };
     virtual WorldViewState world_view_state(std::string_view /*plugin*/, int /*slot*/) { return {}; }
     // Two doorways linked to each other, for 300 ms a call (Extension/World/doorways.h); none ends them.

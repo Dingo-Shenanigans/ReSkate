@@ -58,6 +58,8 @@
 //   t8, t9  the world views' pictures (reskate.world.view, views 1 and 2; Extension/Rendering/world_views.h): the world as
 //       another camera sees it, lit and before the game's tone mapping as t0 is (the same measure of light), with
 //       reskate_view_a_* and reskate_view_b_* saying which camera and how the screen lies in it; black without one;
+//   t10, t11  the depth each of them was drawn with, when the view asks for it (`depth = true`): R32_FLOAT, the picture's
+//       size, as t1 is (1 at the view's near plane, 0 far away); 0 without one, and reskate_view_*_fit.w says whether there is;
 //   s0  linear filtering, clamped; s1 the nearest pixel, clamped.
 // Its input: SV_Position (pixels) and TEXCOORD0 (0..1 across, y down); its output one float4 at SV_Target0, which
 // replaces the pixel of the world's picture (alpha is not blended), and with `memory` one at SV_Target1 too (t7 next frame).
@@ -127,7 +129,9 @@ cbuffer ReSkateWorld : register(b0) {
     float4 reskate_view_a_fit;         // a view through a move: the screen position uv is its picture's
                                        // 0.5 + (uv - 0.5) * xy (1 and 1 for a camera of the plugin's own); 0 and 0
                                        // while it is drawn of its opening alone (world_views.h's Ask::opening): a
-                                       // pixel's place in it is found by the pixel's direction and its camera then
+                                       // pixel's place in it is found by the pixel's direction and its camera then.
+                                       // z: the near distance its depth (t10) is over: what a pixel of it shows is z / depth
+                                       // along the view from its camera; w 1 while there is a depth (both 0 without)
     float4 reskate_view_b_right_focal; // world view 2 (t9), the same way
     float4 reskate_view_b_up_width;
     float4 reskate_view_b_back_height;
@@ -144,6 +148,9 @@ Texture2D<float4> reskate_body_ray : register(t6);
 Texture2D<float4> reskate_memory : register(t7);
 Texture2D<float4> reskate_view_a : register(t8); // world view 1's picture, as the game finished it (black without one)
 Texture2D<float4> reskate_view_b : register(t9); // world view 2's
+#define RESKATE_VIEW_DEPTH 1 // (for a shader that is to work with a ReSkate from before these two, and their z and w above)
+Texture2D<float> reskate_view_a_depth : register(t10); // world view 1's depth, when asked for (0 without one)
+Texture2D<float> reskate_view_b_depth : register(t11); // world view 2's
 // reskate_body's w: 1 + the part of the body (Engine/Game/Skater/skater_body.h), 0 off the skater.
 static const float reskate_body_head = 2, reskate_body_left_hand = 4, reskate_body_right_hand = 8;
 // The game's mark in the stencil on every skater and every board: the player's, other players', one dropped on the
