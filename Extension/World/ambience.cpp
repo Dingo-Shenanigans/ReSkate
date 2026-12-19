@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <utility>
 
 namespace dingosdk::ambience {
 namespace {
@@ -41,6 +42,7 @@ struct State {
     std::atomic<Update> original{};
     std::atomic<bool> quiet{}, busy{}; // busy: there is something for the update to do
     std::atomic<bool> missing{};       // the update looked for the group and did not find it (set_quiet says so)
+    bool unknown_said{};               // (the update's: the mixer's list was not one it knows)
     Mixer mixer;
 };
 State& state() {
@@ -118,7 +120,15 @@ void before_update(State& s, std::uintptr_t system) noexcept {
     const auto now = GetTickCount64();
     const bool quiet = s.quiet.load(std::memory_order_acquire);
     Groups groups;
-    if (!groups_of(system, groups)) return;
+    if (!groups_of(system, groups)) {
+        // (Nothing is turned down then, and who asks is told so, until a look finds the group after all.)
+        if (!quiet || m.group) return;
+        s.missing.store(true, std::memory_order_release);
+        if (!std::exchange(s.unknown_said, true))
+            logging::printf(logging::Level::warning, logging::Channel::world,
+                            "Ambience: the game's mixer has no list of groups that was recognised; its background sounds stay for now.");
+        return;
+    }
     // The mixer system, or the group in it, is another than before (the game made it anew, with its own limits): from the
     // start. (One no longer in the mixer's list is not the game's any more, whatever its memory still reads.)
     std::uintptr_t asset{};
@@ -129,6 +139,8 @@ void before_update(State& s, std::uintptr_t system) noexcept {
             const bool first = !m.looked_count;
             m.group = find(groups, m.asset);
             if (m.group && !read_limits(m.group, m.own)) m.group = 0;
+            // (Ours, left on one that was out of the list for a while: none of the game's groups has limits.)
+            if (m.own.on && m.own.least == quiet_db) m.own = {};
             m.looked_count = groups.count;
             m.looked_at = m.at = now;
             s.missing.store(!m.group, std::memory_order_release);
