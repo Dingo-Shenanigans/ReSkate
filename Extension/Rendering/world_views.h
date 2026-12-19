@@ -77,6 +77,9 @@ std::string set(std::uintptr_t image_base, std::string_view owner, int slot, std
 // the game, and waits on one that is ending) is not counted in that plugin's handler's time. Once a session; after that
 // it costs one atomic load.
 void prepare(std::uintptr_t image_base) noexcept;
+// The game's view list hooked (after prepare, or a view asked for): the plugins' zoom (Engine/Game/UI/game_view.h,
+// view_zoom) is put on the player's own view as the game builds it.
+bool hooked() noexcept;
 // The owner's views let go of, their textures with them (as with keep_ms 0): the plugin is gone.
 void clear(std::string_view owner) noexcept;
 // "off", "waiting" (asked for, no picture yet), "drawn" or "refused" (and why); its picture's size; how old the newest

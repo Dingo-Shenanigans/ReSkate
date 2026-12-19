@@ -330,6 +330,21 @@ struct WorldApi {
         }
         return result(L, game_of(plugin).camera_cycle(plugin.id(), state));
     }
+    // camera.zoom(scale): the view the game draws, with its field of view times `scale`, 0.25 to 2 (under 1 narrower,
+    // closer), for 0.3 s, so every tick; nil or 1 lets it go. Every plugin's zoom counts, multiplied. Whichever camera has
+    // the view (the game's, a plugin's, Spectate's, Freecam's, first person's) is left as it is, so it goes with a camera
+    // another plugin holds; camera.get's fov, and what is placed over the picture, are as drawn. True, or false and why.
+    static int camera_zoom(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "camera", "reskate.camera.zoom");
+        float scale = 1.0f;
+        if (!lua_isnoneornil(L, 1)) {
+            const double value = luaL_checknumber(L, 1);
+            if (!(value >= 0.25 && value <= 2)) luaL_argerror(L, 1, "a zoom is 0.25 to 2 times the field of view");
+            scale = static_cast<float>(value);
+        }
+        return result(L, game_of(plugin).camera_zoom(plugin.id(), scale));
+    }
     static int camera_get(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "camera", "reskate.camera.get");
@@ -5041,7 +5056,7 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
                                {"park", board_park}, {"fit", board_fit}, {"toss", board_toss}, {"parameters", board_parameters},
                                {"set_parameter", board_set_parameter}, {"clear_parameter", board_clear_parameter}, {"parameter_scopes", board_parameter_scopes}});
     add_functions(L, "camera", {{"look", camera_look}, {"set", camera_set}, {"follow", camera_follow}, {"release", camera_release}, {"held", camera_held}, {"get", camera_get}, {"cycle", camera_cycle},
-                                {"cut", camera_cut}, {"carry", camera_carry}});
+                                {"cut", camera_cut}, {"carry", camera_carry}, {"zoom", camera_zoom}});
     add_functions(L, "trainer", {{"set_point", set_point}, {"back", back}, {"hold_preset", hold_preset}});
     add_functions(L, "hud", {{"hide", hide_hud}, {"corner", hud_corner}, {"score_line", score_line}});
     add_functions(L, "time", {{"slow", slow}, {"speed", speed}});

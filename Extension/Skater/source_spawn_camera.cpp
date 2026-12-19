@@ -208,7 +208,7 @@ bool publish_local_camera_view(std::uintptr_t base, std::uintptr_t client) noexc
         const auto fov = reader.value<float>(camera.active, 0xac);
         reader.verify();
         if (!std::isfinite(fov) || fov <= 1 || fov >= 175) return false;
-        publish_game_view({view, fov, camera.active});
+        publish_game_view({view, fov * view_zoom(), camera.active}); // (as drawn: with the plugins' zoom)
         return true;
     } catch (...) { return false; }
 }

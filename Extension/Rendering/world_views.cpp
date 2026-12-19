@@ -1,11 +1,13 @@
 #include "world_views.h"
 #include "picture_copy.h"
 #include "world_detail.h"
+#include "view_zoom.h"
 #include "Engine/Core/Hooks/hooks.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/memory.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/world_views.h"
+#include "Engine/Game/UI/game_view.h"
 #include "Extension/UI/Overlay/world_shader.h"
 #include <Windows.h>
 #include <algorithm>
@@ -128,6 +130,7 @@ struct State {
     // And each one's last size, until a while after it was dropped: frames the game had under way still draw it.
     std::array<std::atomic<std::uint64_t>, most> dropped_sizes{}, dropped_until{};
     unsigned refusals_said{}, views_said{}; // (under the lock)
+    zoomed_view::Zoomed zoomed; // the plugins' zoom on the player's own view (zoom_game_view; only on the thread that builds the list)
 };
 State& state() {
     static auto* value = new State; // the process's lifetime: the game's threads call in until the end
@@ -361,6 +364,21 @@ void give_back(State& s, std::vector<Freed>& freed) noexcept {
     freed.clear();
 }
 
+// The player's own view in the game's list: on the game's screen, drawn into no texture. Its place in the list is checked
+// against the list's own pointer to it. 0 when there is none.
+std::uintptr_t game_view_in(const ViewList& l) noexcept {
+    for (std::uint32_t i = 0; i < l.count; ++i) {
+        const std::uintptr_t d = l.descriptions + i * build::description_size;
+        std::uintptr_t pointer{}, target{};
+        std::int32_t screen{-1};
+        if (!memory::peek(reinterpret_cast<std::uintptr_t>(l.pointers + i), pointer) || pointer != d + build::description_pointer_offset) return 0;
+        if (memory::peek(d + build::description_screen_offset, screen) && memory::peek(d + build::description_target_offset, target) &&
+            screen == 0 && !target)
+            return d;
+    }
+    return 0;
+}
+
 // After the game built its list: each view asked for, added to it.
 void add_views(State& s, ViewList* list) {
     const auto now = GetTickCount64();
@@ -378,18 +396,7 @@ void add_views(State& s, ViewList* list) {
                         l.count <= build::most_views;
     // The player's own view: on the game's screen, drawn into no texture. Its place in the list is checked against the
     // list's own pointer to it.
-    std::uintptr_t game_view{};
-    if (listed) {
-        for (std::uint32_t i = 0; i < l.count && !game_view; ++i) {
-            const std::uintptr_t d = l.descriptions + i * build::description_size;
-            std::uintptr_t pointer{}, target{};
-            std::int32_t screen{-1};
-            if (!memory::peek(reinterpret_cast<std::uintptr_t>(l.pointers + i), pointer) || pointer != d + build::description_pointer_offset) break;
-            if (memory::peek(d + build::description_screen_offset, screen) && memory::peek(d + build::description_target_offset, target) &&
-                screen == 0 && !target)
-                game_view = d;
-        }
-    }
+    const std::uintptr_t game_view = listed ? game_view_in(l) : 0;
     const std::uint32_t screen_width = s.screen_width.load(std::memory_order_relaxed), screen_height = s.screen_height.load(std::memory_order_relaxed);
     const bool playing = s.playing.load(std::memory_order_relaxed);
     std::array<std::pair<std::uint32_t, std::uint32_t>, most> sizes_now{}; // (this frame's, to keep each view's its own)
@@ -663,6 +670,28 @@ void add_views(State& s, ViewList* list) {
     }
 }
 
+bool set_view_fov(std::uintptr_t base, std::uintptr_t view, float fov) noexcept {
+    __try {
+        reinterpret_cast<SetNumber>(base + build::set_fov_contract.rva)(reinterpret_cast<void*>(view), fov);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+// The plugins' zoom (game_view.h, view_zoom) on the player's own view, after the game built the list (view_zoom.h), through
+// the game's own setter, which marks it so what the renderer works out from it is made again.
+void zoom_game_view(State& s, ViewList* list) noexcept {
+    const float zoom = view_zoom();
+    if (zoom == 1.0f && !s.zoomed.view) return;
+    ViewList l{};
+    const bool listed = memory::peek(reinterpret_cast<std::uintptr_t>(list), l) && l.descriptions && l.pointers && l.count >= 1 &&
+                        l.count <= build::most_views;
+    const std::uintptr_t view = listed ? game_view_in(l) : 0;
+    float fov{};
+    if (view && !memory::peek(view + build::view_fov_offset, fov)) fov = 0;
+    if (const auto set = zoomed_view::step(s.zoomed, view, fov, zoom); set && !set_view_fov(s.base, view, *set)) s.zoomed = {};
+}
+
 void* build_views_hook(ViewList* list, void* context) {
     auto& s = state();
     void* const result = s.original(list, context);
@@ -673,11 +702,12 @@ void* build_views_hook(ViewList* list, void* context) {
                 prune(s);
             } catch (...) {}
         }
-        return result;
+    } else {
+        try {
+            add_views(s, list);
+        } catch (...) { /* A view not added is never worth the game's frame. */ }
     }
-    try {
-        add_views(s, list);
-    } catch (...) { /* A view not added is never worth the game's frame. */ }
+    zoom_game_view(s, list); // (last: the views added are copies of the player's own as the game set it)
     return result;
 }
 
@@ -829,6 +859,16 @@ void prepare(std::uintptr_t base) noexcept {
         prepared.store(true, std::memory_order_release);
     } catch (...) {
         prepared.store(true, std::memory_order_release); // (as set() would find it: not tried again every tick)
+    }
+}
+
+bool hooked() noexcept {
+    try {
+        auto& s = state();
+        std::lock_guard lock(s.mutex);
+        return s.sound;
+    } catch (...) {
+        return false;
     }
 }
 

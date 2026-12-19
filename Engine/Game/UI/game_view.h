@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
@@ -20,12 +21,18 @@ namespace game_view_detail {
 inline std::mutex mutex;
 inline GameView latest;
 inline std::chrono::steady_clock::time_point at;
+inline std::atomic<float> zoom{1.0f};
 } // namespace game_view_detail
 inline void publish_game_view(const GameView &view) noexcept {
     std::lock_guard lock(game_view_detail::mutex);
     game_view_detail::latest = view;
     game_view_detail::at = std::chrono::steady_clock::now();
 }
+// The plugins' zoom (reskate.camera.zoom): the view the game draws has its field of view times this (1: none). Set on
+// the client thread each tick; the game's view takes it as the frame's views are built (Extension/Rendering/world_views.h),
+// and whatever places things over the picture by the camera's field of view times it too, to match.
+inline void set_view_zoom(float zoom) noexcept { game_view_detail::zoom.store(zoom, std::memory_order_relaxed); }
+inline float view_zoom() noexcept { return game_view_detail::zoom.load(std::memory_order_relaxed); }
 // Nothing while the camera has not updated recently (loading, no local camera).
 inline std::optional<GameView> latest_game_view(std::chrono::milliseconds max_age = std::chrono::milliseconds(250)) noexcept {
     std::lock_guard lock(game_view_detail::mutex);

@@ -994,6 +994,11 @@ public:
     virtual std::string camera_carry(std::string_view /*plugin*/, const std::array<float, 4>& /*rotation*/, std::uint32_t /*hold_ms*/) {
         return unavailable;
     }
+    // The view the game draws, whichever camera has it (the game's, a plugin's, Spectate's, Freecam's, first person's), with
+    // its field of view times `scale` while the plugin asks (reskate.camera.zoom: every tick; 1 lets it go). Every plugin's
+    // zoom counts, multiplied. No camera is touched: neither its place, its own field of view, nor which has the view.
+    // Empty, or why not.
+    virtual std::string camera_zoom(std::string_view /*plugin*/, float /*scale*/) { return unavailable; }
     // Holds the skater where it is (noclip, with no input), while any plugin asks.
     virtual std::string freeze(std::string_view /*plugin*/, bool) { return unavailable; }
     // The local skater's sounds as on the surface a physics material word names, wherever it is, in the

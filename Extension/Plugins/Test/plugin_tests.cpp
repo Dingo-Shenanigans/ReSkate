@@ -550,6 +550,10 @@ struct FakeGame final : Game {
         calls.push_back(std::format("copy release {}", h.generation));
         return {};
     }
+    std::string camera_zoom(std::string_view plugin, float scale) override {
+        calls.push_back(std::format("camera zoom {} {:.2f}", plugin, scale));
+        return {};
+    }
     std::string camera_carry(std::string_view plugin, const std::array<float, 4>& rotation, std::uint32_t hold_ms) override {
         calls.push_back(std::format("camera carry {} turned {:.2f} {:.2f} {:.2f} {:.2f} held {}", plugin, rotation[0], rotation[1], rotation[2], rotation[3], hold_ms));
         return {};
@@ -8353,6 +8357,37 @@ void plugins_ask_for_world_views() {
     check(game.called("view limits 0 camera 0.0 5.0 0.0 back -0.00 -0.00 -1.00 fov 0 scale 0.50"), "A view's fov 0 is the game's own\n" + environment.all());
 }
 
+// reskate.camera.zoom: the view's field of view times a scale of 0.25 to 2 while asked, nil or 1 letting it go; every tick,
+// with no limit a second (it is asked for every tick). Refused without "camera".
+void plugins_zoom_the_camera() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    host.apply({script("thrower", R"(
+        assert(reskate.camera.zoom(0.8))
+        for i = 1, 30 do assert(reskate.camera.zoom(0.85)) end
+        assert(reskate.camera.zoom(nil) and reskate.camera.zoom(1) and reskate.camera.zoom(2) and reskate.camera.zoom(0.25))
+        assert(not pcall(reskate.camera.zoom, 0.2), "0.25 at the least")
+        assert(not pcall(reskate.camera.zoom, 2.5), "2 at the most")
+        assert(not pcall(reskate.camera.zoom, "close"), "a zoom is a number")
+        reskate.log("zoomed")
+    )", R"("camera")")});
+    ticks(host, environment, 1);
+    running(host, "thrower", environment);
+    check(environment.logged("[thrower] zoomed"), "The camera's zoom works, every tick\n" + environment.all());
+    check(game.called("camera zoom thrower 0.80") && game.called("camera zoom thrower 0.85") && game.called("camera zoom thrower 1.00") &&
+              game.called("camera zoom thrower 2.00") && game.called("camera zoom thrower 0.25"),
+          "A zoom reaches the game, and nil lets it go as 1\n" + environment.all());
+    check(std::count_if(game.calls.begin(), game.calls.end(), [](const std::string& call) { return call.starts_with("camera zoom thrower"); }) == 35,
+          "Zooms out of range never reach the game");
+    host.apply({script("sneaky", R"(
+        reskate.log("zoom " .. tostring(pcall(reskate.camera.zoom, 0.8)))
+    )", R"("world.shader")")});
+    ticks(host, environment, 1);
+    check(environment.logged("[sneaky] zoom false"), "camera is needed to zoom\n" + environment.all());
+    check(!game.called("camera zoom sneaky"), "Nothing of a plugin without it reaches the game");
+}
+
 // reskate.camera.cut and carry for the game's own camera: a carry's rotation made a unit, its hold at most 5 s. Refused
 // without "camera".
 void plugins_cut_and_carry_the_camera() {
@@ -11826,6 +11861,7 @@ int main() {
         run(plugins_run_a_world_shader);
         run(plugins_ask_for_world_views);
         run(plugins_cut_and_carry_the_camera);
+        run(plugins_zoom_the_camera);
         run(plugins_link_two_doorways);
         run(plugins_copy_the_worlds_collision);
         run(plugins_need_permissions_and_limits_to_move_through_the_world);
