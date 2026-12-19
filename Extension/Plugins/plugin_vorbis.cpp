@@ -51,8 +51,11 @@ std::size_t Vorbis::read(std::span<std::int16_t> out) {
     // (No more than it says it holds: what comes after that is not its sound.)
     const auto want = std::min<std::size_t>({out.size() / channels_, frames_ - at_, 1u << 20});
     if (!want) return 0;
-    const int got = stb_vorbis_get_samples_short_interleaved(static_cast<stb_vorbis*>(decoder_), static_cast<int>(channels_), out.data(),
-                                                             static_cast<int>(want * channels_));
+    // (A block that gives no samples of its own, a long one before a short one at the start, reads as the end: asked again.)
+    int got = 0;
+    for (int tries = 0; got <= 0 && tries < 3; ++tries)
+        got = stb_vorbis_get_samples_short_interleaved(static_cast<stb_vorbis*>(decoder_), static_cast<int>(channels_), out.data(),
+                                                       static_cast<int>(want * channels_));
     if (got <= 0) return 0;
     at_ += static_cast<std::uint32_t>(got);
     return static_cast<std::size_t>(got);

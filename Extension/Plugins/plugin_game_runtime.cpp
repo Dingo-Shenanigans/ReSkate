@@ -2837,6 +2837,7 @@ public:
         return camera_shown_ ? std::string{} : camera_status_.empty() ? "waiting for the game's camera" : camera_status_;
     }
     void apply_camera(std::uintptr_t base, std::uintptr_t client, bool ready, bool phase, bool world_playing) {
+        ambience::tick(base);
         // A plugin's world shader only over a level in play, with no game menu open (world_shader.h); and in the
         // replay editor, whose picture is the world, though the game counts it a menu.
         const bool replay = base && multiplayer::replay_editor_open(base);
@@ -2896,11 +2897,12 @@ public:
     std::string ambience_sounds(std::string_view plugin, bool on) override {
         if (on) {
             if (const auto found = ambience_quieters_.find(plugin); found != ambience_quieters_.end()) ambience_quieters_.erase(found);
-        } else {
-            ambience_quieters_.insert(std::string(plugin));
+            (void)ambience::set_quiet(!ambience_quieters_.empty()); // (another plugin's quiet is no word against this one's)
+            return {};
         }
+        ambience_quieters_.insert(std::string(plugin));
         // (One answered why not stays asked for: what was not found yet may be found later.)
-        return ambience::set_quiet(base_, !ambience_quieters_.empty());
+        return ambience::set_quiet(true);
     }
     std::string freeze(std::string_view plugin, bool on) override {
         const bool before = !freezers_.empty();
@@ -2962,7 +2964,7 @@ public:
         }
         if (const auto found = ambience_quieters_.find(plugin); found != ambience_quieters_.end()) {
             ambience_quieters_.erase(found);
-            (void)ambience::set_quiet(base_, !ambience_quieters_.empty());
+            (void)ambience::set_quiet(!ambience_quieters_.empty());
         }
         grind_target::release(plugin);
         input::gameplay_options().release(plugin);

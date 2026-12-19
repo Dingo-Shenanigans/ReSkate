@@ -112,6 +112,7 @@ private:
                 while (!stop_.load(std::memory_order_acquire) && queued(*source_) >= blocks) WaitForSingleObject(wake_, INFINITE);
                 if (stop_.load(std::memory_order_acquire)) return;
                 const auto frames = fill(*sound, blocks_[next], more);
+                if (stop_.load(std::memory_order_acquire)) return;
                 XAUDIO2_BUFFER buffer{};
                 buffer.Flags = more ? 0u : XAUDIO2_END_OF_STREAM;
                 buffer.pAudioData = reinterpret_cast<const BYTE*>(blocks_[next].data());
@@ -126,7 +127,7 @@ private:
     std::size_t fill(plugins::Vorbis& sound, std::vector<std::int16_t>& block, bool& more) {
         const std::size_t channels = file_->channels, room = block.size() / channels;
         std::size_t made = 0;
-        while (made < room) {
+        while (made < room && !stop_.load(std::memory_order_acquire)) { // (a loop of a few frames turns back thousands of times in a block)
             const auto want = std::min<std::size_t>(room - made, end_ - at_);
             const auto got = want ? sound.read(std::span(block).subspan(made * channels, want * channels)) : 0;
             made += got;

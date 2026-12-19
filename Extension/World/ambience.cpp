@@ -35,8 +35,9 @@ struct Mixer {
     std::uint64_t looked_at{};
 };
 struct State {
-    std::mutex mutex; // over set_quiet
-    bool started{}, sound{};
+    std::mutex mutex; // over the next three
+    bool asked{}, started{};
+    const char* refused{}; // why the mixer could not be hooked
     std::atomic<Update> original{};
     std::atomic<bool> quiet{}, busy{}; // busy: there is something for the update to do
     std::atomic<bool> missing{};       // the update looked for the group and did not find it (set_quiet says so)
@@ -122,7 +123,7 @@ void before_update(State& s, std::uintptr_t system) noexcept {
     // start. (One no longer in the mixer's list is not the game's any more, whatever its memory still reads.)
     std::uintptr_t asset{};
     if (system != m.system || (m.group && (!listed(groups, m.group) || !memory::peek(m.group + build::group_asset, asset) || asset != m.asset)))
-        m = {.system = system};
+        m = {.system = system, .level = quiet ? m.level : 0.0f}; // (quiet already: not faded again from the top)
     if (!m.group) {
         if (quiet && (groups.count != m.looked_count || now - m.looked_at >= look_again_ms)) {
             const bool first = !m.looked_count;
@@ -137,7 +138,7 @@ void before_update(State& s, std::uintptr_t system) noexcept {
                                 "Ambience: the game's mixer has no group of it that was recognised; its background sounds stay for now.");
         }
         if (!m.group) {
-            if (!quiet) s.busy.store(false, std::memory_order_release);
+            if (!quiet) (void)s.busy.exchange(false, std::memory_order_acq_rel);
             // (Asked for in between: not missed.)
             if (s.quiet.load(std::memory_order_acquire)) s.busy.store(true, std::memory_order_release);
             return;
@@ -159,7 +160,7 @@ void before_update(State& s, std::uintptr_t system) noexcept {
         mark(groups, m.group);
     } else if (!quiet && level >= 0.0f) {
         m = {};
-        s.busy.store(false, std::memory_order_release);
+        (void)s.busy.exchange(false, std::memory_order_acq_rel);
         if (s.quiet.load(std::memory_order_acquire)) s.busy.store(true, std::memory_order_release);
     }
 }
@@ -170,14 +171,13 @@ void update_hook(std::uintptr_t system, float elapsed) {
     s.original.load(std::memory_order_acquire)(system, elapsed);
 }
 
-// The mixer's update hooked. Once: the game is running, so in a batch.
-bool start(State& s, std::uintptr_t base) {
-    if (s.started) return s.sound;
-    s.started = true;
+constexpr const char* unknown = "the game's sound mixer is not one ReSkate knows";
+// The mixer's update hooked, or why not: the game is running, so in a batch.
+const char* start(State& s, std::uintptr_t base) {
     std::array<unsigned char, 32> actual{};
     if (!memory::peek(base + build::update.rva, actual) || actual != build::update.bytes) {
         logging::log(logging::Level::warning, logging::Channel::world, "Ambience: this game's sound mixer is not the one this was made for.");
-        return false;
+        return unknown;
     }
     void* const target = reinterpret_cast<void*>(base + build::update.rva);
     void* original{};
@@ -196,22 +196,37 @@ bool start(State& s, std::uintptr_t base) {
     if (status == HookOk && (status = hook_enable(target)) != HookOk) (void)hook_remove(target);
     if (status != HookOk) {
         logging::log(logging::Level::warning, logging::Channel::world, "Ambience: hooking the game's sound mixer failed ({}).", hook_status_string(status));
-        return false;
+        return "the game's sound mixer could not be hooked";
     }
-    return s.sound = true;
+    return nullptr;
 }
 }
 
-std::string set_quiet(std::uintptr_t base, bool quiet) noexcept {
+std::string set_quiet(bool quiet) noexcept {
     try {
         auto& s = state();
         std::lock_guard lock(s.mutex);
-        if (quiet ? !start(s, base) : !s.sound) return quiet ? "the game's sound mixer is not one ReSkate knows" : std::string{};
+        if (s.refused) return quiet ? s.refused : std::string{};
+        s.asked = s.asked || quiet;
         if (s.quiet.exchange(quiet, std::memory_order_acq_rel) != quiet) s.busy.store(true, std::memory_order_release);
         if (quiet && s.missing.load(std::memory_order_acquire)) return "the game's background sounds were not found in its mixer; they are looked for again every few seconds";
         return {};
     } catch (...) {
         return "the game's background sounds could not be reached";
     }
+}
+
+void tick(std::uintptr_t base) noexcept {
+    try {
+        auto& s = state();
+        {
+            std::lock_guard lock(s.mutex);
+            if (!base || !s.asked || s.started) return;
+            s.started = true;
+        }
+        const char* const why = start(s, base);
+        std::lock_guard lock(s.mutex);
+        s.refused = why;
+    } catch (...) { /* (the background sounds stay) */ }
 }
 }
