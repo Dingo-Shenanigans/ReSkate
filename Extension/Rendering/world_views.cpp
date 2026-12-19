@@ -788,7 +788,7 @@ Status status(std::string_view owner, int slot_index) noexcept {
         }
         out.state = "waiting";
         // (Why, while it is: what it waits for.)
-        if (!slot.added || !slot.texture) out.why = "not in the game's views yet (a level in play, no menu open)";
+        if (!slot.added || !slot.texture) out.why = "not in the game's views yet (a level in play, no menu open but Quick Drop or Build Kit)";
         else if (!world_shader::picture_kind()) out.why = "no world shader has drawn yet: a view is copied in the picture they are drawn into";
         else if (!slot.copies) out.why = "no picture of it copied yet";
         if (slot.texture) out.width = static_cast<int>(slot.width), out.height = static_cast<int>(slot.height);
