@@ -6,9 +6,11 @@
 #include "Engine/Core/Hooks/patches.h"
 #include "Engine/Core/Log/logging.h"
 #include "Extension/Plugins/plugin_camera.h"
+#include "Extension/Rendering/sun_shadow.h"
 #include "Extension/Rendering/world_views.h"
 #include "Extension/Skater/xray.h"
 #include "allocator_rings.h"
+#include "depth_candidates.h"
 #include "depth_reuse.h"
 #include "inside_slots.h"
 #include "layer_memories.h"
@@ -48,10 +50,11 @@ using Microsoft::WRL::ComPtr;
 
 // Slots of the D3D12 interfaces' tables (d3d12.h's declaration order).
 constexpr std::size_t queue_execute = 10;
-// The cbuffer (prelude): 35 float4s, in a part of its own of the upload buffer.
+// The cbuffer (prelude): 36 float4s, in a part of its own of the upload buffer.
 constexpr std::size_t view_floats = 5 * 4;      // each world view's (reskate.world.view): its camera and how the screen lies in it
 constexpr std::size_t views_floats_first = 25 * 4; // (after reskate_scene)
-constexpr std::size_t cbuffer_floats = views_floats_first + view_floats * world_views::most;
+constexpr std::size_t sun_shadow_floats_first = views_floats_first + view_floats * world_views::most; // (reskate_sun_shadow_size)
+constexpr std::size_t cbuffer_floats = sun_shadow_floats_first + 4;
 constexpr UINT64 cbuffer_bytes = (cbuffer_floats * sizeof(float) + 255) / 256 * 256; // (a constant buffer view is whole 256s)
 // Our copy of the game's depth, taken as soon as the game has finished it each frame (snapshot_depth):
 // read at the shader's moment the game's own had sometimes been used for something else by then, and
@@ -69,11 +72,13 @@ constexpr DXGI_FORMAT stencil_copy_format = DXGI_FORMAT_R8_UINT;
 // table (root parameter 4).
 constexpr UINT memory_views_first = 5;
 constexpr UINT views_each = memory_views_first + static_cast<UINT>(most_layers);
-// After every part's views, the world views' pictures (t8 and t9, reskate.world.view): a pair for each part, as the rest
-// are, a table of its own (root parameter 5). A null view without a picture; a part's pair is written again only when a
-// view's picture is another texture, and only as that part is recorded again, so a list in flight keeps the pair it was
-// recorded with (one pair for every draw was rewritten under lists still waiting on the GPU when a view's copy was made anew).
-constexpr UINT world_view_views = static_cast<UINT>(world_views::most);
+// After every part's views, the world views' pictures (t8 and t9, reskate.world.view) and their depths (t10 and t11), and
+// the game's picture of the sun's shadows (t12, `sun_shadow`): a set for each part, as the rest are, a table of its own
+// (root parameter 5). A null view without one; one of a part's is
+// written again only when it is another texture, and only as that part is recorded again, so a list in flight keeps the set
+// it was recorded with (one for every draw was rewritten under lists still waiting on the GPU when a view's copy was made anew).
+constexpr UINT sun_shadow_view = 2 * static_cast<UINT>(world_views::most);
+constexpr UINT world_view_views = sun_shadow_view + 1;
 // The local skater's body coordinates (t5, body_reach): a float target the size of the picture, with a depth of its own
 // for the front-most, drawn from the x-ray's skeleton.
 constexpr DXGI_FORMAT body_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -194,6 +199,7 @@ struct Shader {
     bool heights{};
     bool body{};
     bool memory{}; // what it writes through SV_Target1 kept for it, read back next frame as t7
+    bool sun_shadow{}; // the game's picture of the sun's shadows given to it (t12)
     std::string data;                         // the plugin's float4s (set_data)
     std::size_t data_most{most_data_bytes};   // the room it asked for (set's data_most)
     std::uint64_t data_version{};             // (counted with Asked::counter: no two layers' are the same)
@@ -482,13 +488,12 @@ struct Shared {
     std::uint64_t scene_frame_area{};
     bool scene_main_done{};                  // the world's depth finished in that frame: none after it counts
     detail::SceneStencilChoice<DepthId> scene_choice;
+    detail::SceneSize scene_size; // the size it is drawn at, also while its depth is being found again
     bool depth_elsewhere{}; // a list for another queue changed the depth's state this frame
     bool main_seen{};      // the main depth went through a barrier since the last present
     unsigned main_missed{}; // presents in a row it did not: after 2 another of its size may take its place, after smaller_after a smaller one
-    // One of the same size seen in its place, and in how many frames in a row (it takes over after 3).
-    ID3D12Resource* candidate{};
-    std::uint64_t candidate_frame{};
-    unsigned candidate_run{};
+    // Those of the same size seen in its place, each with how many frames it was seen in (one takes over after 3).
+    detail::DepthCandidates candidates;
     bool unsafe{};         // this frame's colour or depth went through a split or aliasing barrier
     bool unnamed_aliasing{}; // this frame: an aliasing barrier naming no resource, with a picture known (counted, for the log)
     bool pending{};        // the world was drawn in a submitted batch, the shader not yet
@@ -532,11 +537,11 @@ struct Shared {
     std::uint64_t last_projector_at{};
     std::uint64_t last_drawn_frame{~std::uint64_t{0}};
     ComPtr<ID3D12DescriptorHeap> views, targets;
-    // Which picture each part's t8 and t9 are a view of (0: none).
-    std::array<std::array<std::uint64_t, world_views::most>, detail::views_parts> world_view_generation{};
+    // Which picture each part's t8 to t12 are a view of (0: none).
+    std::array<std::array<std::uint64_t, world_view_views>, detail::views_parts> world_view_generation{};
     // And the picture itself, held while a list may read it through that part's view: the one before is retired (let go
     // of once the GPU is past every list that can use it).
-    std::array<std::array<ComPtr<ID3D12Resource>, world_views::most>, detail::views_parts> world_view_held{};
+    std::array<std::array<ComPtr<ID3D12Resource>, world_view_views>, detail::views_parts> world_view_held{};
     ComPtr<ID3D12RootSignature> root;
     // The plugin's shader's pipelines, by its program and the picture's format.
     std::map<std::tuple<std::uint64_t, DXGI_FORMAT, bool>, ComPtr<ID3D12PipelineState>> pipelines; // (with a second target: a memory)
@@ -1222,7 +1227,8 @@ float ps_measure(Interpolated input) : SV_Target {
 UINT world_views_first(std::size_t part) {
     return views_each * static_cast<UINT>(detail::views_parts) + world_view_views * static_cast<UINT>(part);
 }
-// A world view's picture (t8 or t9) of a part in the heap: its texture, or a null view.
+// A world view's picture (t8 or t9) or depth (t10 or t11), or the sun's shadows (t12), of a part in the heap: its
+// texture, or a null view.
 void write_world_view(Shared& s, std::size_t part, std::size_t index, ID3D12Resource* texture, DXGI_FORMAT format) {
     D3D12_SHADER_RESOURCE_VIEW_DESC view{};
     view.Format = format;
@@ -1254,7 +1260,8 @@ bool build_root(Shared& s) {
     memory_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     memory_range.NumDescriptors = 1;
     memory_range.BaseShaderRegister = 7;
-    // t8 and t9, the world views' pictures: a table of their own, the same for every draw.
+    // t8 and t9, the world views' pictures, t10 and t11, their depths, and t12, the sun's shadows: a table of their own,
+    // the same for every draw.
     D3D12_DESCRIPTOR_RANGE world_views_range{};
     world_views_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     world_views_range.NumDescriptors = world_view_views;
@@ -1477,8 +1484,8 @@ bool build_list(Shared& s) {
         }
         s.world_view_generation = {};
         for (std::size_t part = 0; part < detail::views_parts; ++part)
-            for (std::size_t i = 0; i < world_views::most; ++i) {
-                write_world_view(s, part, i, nullptr, DXGI_FORMAT_R8G8B8A8_UNORM);
+            for (std::size_t i = 0; i < world_view_views; ++i) {
+                write_world_view(s, part, i, nullptr, i < world_views::most ? DXGI_FORMAT_R8G8B8A8_UNORM : i < sun_shadow_view ? world_views::depth_format : sun_shadow::none_format);
                 if (s.world_view_held[part][i]) retire(s, s.world_view_held[part][i]);
                 s.world_view_held[part][i].Reset();
             }
@@ -2498,29 +2505,39 @@ void fill_slice(Shared& s, Asked& a, const Drawn& drawn, std::uint8_t* slice, Da
     // picture is the scene made bigger (Shared::scene_depth); the picture's own without one. 1 in w: known. (The same for
     // every layer.)
     float scene_width = width, scene_height = height;
-    if (s.scene_depth) {
-        const auto scene_desc = s.scene_depth->GetDesc();
-        scene_width = static_cast<float>(scene_desc.Width), scene_height = static_cast<float>(scene_desc.Height);
+    if (const auto scene = s.scene_size.now()) {
+        scene_width = static_cast<float>(scene.width), scene_height = static_cast<float>(scene.height);
     }
-    // The world views (reskate.world.view): each one's camera as its picture was asked, and its picture in t8 or t9 (the
-    // same for every layer).
+    // The world views (reskate.world.view): each one's camera as its picture was asked, and its picture in t8 or t9 and its
+    // depth in t10 or t11 (the same for every layer).
     std::array<float, view_floats * world_views::most> view_constants{};
+    const auto bind = [&](std::size_t i, const ComPtr<ID3D12Resource>& texture, DXGI_FORMAT format, std::uint64_t generation) {
+        if (generation == s.world_view_generation[part][i]) return;
+        write_world_view(s, part, i, texture.Get(), format);
+        s.world_view_generation[part][i] = generation;
+        if (s.world_view_held[part][i]) retire(s, s.world_view_held[part][i]);
+        s.world_view_held[part][i] = texture;
+    };
     for (std::size_t i = 0; i < world_views::most; ++i) {
         world_views::Picture p;
         const bool have = world_views::picture(static_cast<int>(i), p);
-        if (const std::uint64_t generation = have ? p.generation : 0; generation != s.world_view_generation[part][i]) {
-            write_world_view(s, part, i, have ? p.texture.Get() : nullptr, have ? p.format : DXGI_FORMAT_R8G8B8A8_UNORM);
-            s.world_view_generation[part][i] = generation;
-            if (s.world_view_held[part][i]) retire(s, s.world_view_held[part][i]);
-            s.world_view_held[part][i] = have ? p.texture : ComPtr<ID3D12Resource>{};
-        }
+        if (have) bind(i, p.texture, p.format, p.generation);
+        else bind(i, {}, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+        const bool depth = have && p.depth;
+        if (depth) bind(world_views::most + i, p.depth, world_views::depth_format, p.depth_generation);
+        else bind(world_views::most + i, {}, world_views::depth_format, 0);
         if (!have) continue;
         float* const v = view_constants.data() + i * view_floats;
         const float row[view_floats] = {p.camera[0], p.camera[1], p.camera[2],  p.focal,  p.camera[3], p.camera[4],  p.camera[5], p.width,
                                         p.camera[6], p.camera[7], p.camera[8],  p.height, p.camera[9], p.camera[10], p.camera[11], 1.0f,
-                                        p.fit_x,     p.fit_y,     0,            0};
+                                        p.fit_x,     p.fit_y,     depth ? p.near_plane : 0.0f, depth ? 1.0f : 0.0f};
         std::memcpy(v, row, sizeof(row));
     }
+    // The game's picture of the sun's shadows (t12), where it is of the scene as drawn: pixel for pixel with the depth.
+    sun_shadow::Picture shadows;
+    const bool have_shadows = sun_shadow::picture(shadows, static_cast<std::uint32_t>(scene_width), static_cast<std::uint32_t>(scene_height));
+    if (have_shadows) bind(sun_shadow_view, shadows.texture, shadows.format, shadows.generation);
+    else bind(sun_shadow_view, {}, sun_shadow::none_format, 0);
     for (std::size_t layer = 0; layer < drawn.count; ++layer) {
         const Shader& sh = *drawn.shader[layer];
         const bool anchored = sh.anchor && now < sh.anchor_until;
@@ -2548,6 +2565,12 @@ void fill_slice(Shared& s, Asked& a, const Drawn& drawn, std::uint8_t* slice, Da
         constants[98] = width > 0 ? scene_width / width : 1.0f;
         constants[99] = 1.0f;
         std::copy(view_constants.begin(), view_constants.end(), constants.begin() + views_floats_first);
+        // reskate_sun_shadow_size: its size, and 1 in w while there is one, for a shader that asked for it.
+        if (have_shadows && sh.sun_shadow) {
+            constants[sun_shadow_floats_first] = scene_width;
+            constants[sun_shadow_floats_first + 1] = scene_height;
+            constants[sun_shadow_floats_first + 3] = 1.0f;
+        }
         std::memcpy(slice + layer * cbuffer_bytes, constants.data(), sizeof(constants));
     }
     s.last_camera = camera;
@@ -3452,7 +3475,8 @@ static void compile(std::shared_ptr<Program> program, std::string name, std::sha
 }
 
 std::string set(std::string_view owner, std::string_view name, std::shared_ptr<const std::string> bytes, Kind kind,
-                const std::array<float, value_count>& values, bool heights, bool body, std::size_t data_most, int layer, bool memory) noexcept {
+                const std::array<float, value_count>& values, bool heights, bool body, std::size_t data_most, int layer, bool memory,
+                bool sun_shadow) noexcept {
     try {
         shader_choices::load(); // the player's say, before the lock (it is given through set_choices)
         if (!bytes) return "it has no content";
@@ -3507,6 +3531,7 @@ std::string set(std::string_view owner, std::string_view name, std::shared_ptr<c
             sh->heights = heights;
             sh->body = body;
             sh->memory = memory;
+            sh->sun_shadow = sun_shadow;
             for (std::size_t i = 0; i < value_count; ++i) sh->values[i] = std::isfinite(values[i]) ? values[i] : 0.0f;
             settle(a); // (sh points elsewhere after this)
         }
@@ -3847,8 +3872,7 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
                 s.main_depth = nullptr;
                 s.main_id = 0;
                 forget_scene_depth(s);
-                s.candidate = nullptr;
-                s.candidate_run = 0;
+                s.candidates.clear();
                 s.finals = {}; // (pictures known from before are not trusted after a rest)
                 s.far_known = false; // (and the sky's light settles afresh when it is back)
                 main_depth_now.store(nullptr);
@@ -3946,7 +3970,16 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
             s.votes.clear();
             s.frames_voted = 0;
         }
-        if (s.scene_first_frame == s.frame && s.scene_main_done) settle_scene_depth(s);
+        const bool scene_told = s.scene_first_frame == s.frame && s.scene_main_done;
+        if (scene_told) settle_scene_depth(s);
+        if (s.main_depth) {
+            const auto size_of = [](ID3D12Resource* depth) {
+                if (!depth) return detail::SceneSize::Size{};
+                const auto desc = depth->GetDesc();
+                return detail::SceneSize::Size{static_cast<std::uint32_t>(desc.Width), desc.Height};
+            };
+            s.scene_size.present({s.depth_width, s.depth_height}, size_of(s.scene_depth), size_of(scene_told ? s.scene_frame_best.Get() : nullptr));
+        }
         s.frame_last = 0;
         s.depth_copies = 0;
         ++s.active_frames;
@@ -4051,8 +4084,7 @@ void release() noexcept {
         s.colour = nullptr;
         s.main_depth = nullptr;
         s.main_id = 0;
-        s.candidate = nullptr;
-        s.candidate_run = 0;
+        s.candidates.clear();
         s.main_depth_hold.Reset();
         main_depth_now.store(nullptr);
         s.scene_depth_hold.Reset();
@@ -4370,23 +4402,18 @@ void on_barrier(BarrierBatch& batch, const D3D12_RESOURCE_BARRIER& b, BarrierFn 
         // 960x540 one at 1080p, 2026-11-10). A smaller one takes over only once the one known has
         // not been seen for smaller_after presents (the screen got smaller, or a render scale below 100%).
         // One of the same size takes over once the one known has been missed for two presents and it has
-        // been seen in three frames in a row: the game makes the world's depth anew when some of its
+        // been seen in three frames close together (DepthCandidates): the game makes the world's depth anew when some of its
         // settings change (the shadow and sky caches, held off after a change of time of day), and the
         // snow went off for the 30 presents it waited. Taken after two alone, a depth the game used for
         // half a second meanwhile was taken first, and the snow thinned out until the real one came
         // (2026-11-12).
         const bool same_size = desc.Width == s.depth_width && desc.Height == s.depth_height;
         if (s.main_depth && same_size && resource != s.main_depth) {
-            if (resource != s.candidate) s.candidate = resource, s.candidate_run = 1;
-            else if (s.candidate_frame + 1 == s.frame) ++s.candidate_run;
-            else if (s.candidate_frame != s.frame) s.candidate_run = 1;
-            s.candidate_frame = s.frame;
-            if (s.main_missed < 2 || s.candidate_run < 3) return;
+            if (!s.candidates.seen(resource, s.frame, s.main_missed)) return;
         } else if (s.main_depth && desc.Width * desc.Height <= UINT64{s.depth_width} * s.depth_height && s.main_missed < smaller_after) {
             return;
         }
-        s.candidate = nullptr;
-        s.candidate_run = 0;
+        s.candidates.clear();
         // None yet (the shader was resting): the screen's own size first; the 960x540 one came by first
         // and the shader went into a picture of another size until the big one took over (2026-11-11).
         if (!s.main_depth && desc.Width < s.width && s.main_missed < smaller_after) return;

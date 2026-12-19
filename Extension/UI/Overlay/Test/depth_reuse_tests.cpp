@@ -609,6 +609,30 @@ int main() {
         expect(!list.finished_here && !reused({list}), "a depth not finished is not taken as reused after finishing");
         expect(!d::depth_readable(d::state_unordered_access | readable), "nor one open to compute writes");
     }
+    {
+        // The size the scene is drawn at, with an upscaler, while its depth is told, lost and told again.
+        using Size = d::SceneSize::Size;
+        const Size world{2560, 1440}, scene{1280, 720}, other{1600, 900}, none{};
+        d::SceneSize size;
+        for (int i = 0; i < 119; ++i) size.present(world, none, scene);
+        expect(!size.now(), "not known before the scene's depth is first told");
+        size.present(world, scene, scene);
+        expect(size.now() == scene, "known once it is");
+        for (int i = 0; i < 2000; ++i) size.present(world, none, i % 10 ? scene : none);
+        expect(size.now() == scene, "kept as long as depths of its size are still finished, however long the telling takes");
+        for (unsigned i = 0; i + 1 < d::stencil_grace_frames; ++i) size.present(world, none, none);
+        expect(size.now() == scene, "and over a short gap");
+        size.present(world, none, none);
+        expect(!size.now(), "not for longer (the upscaler off)");
+        size.present(world, scene, scene);
+        for (unsigned i = 0; i < d::stencil_grace_frames; ++i) size.present(world, none, other);
+        expect(!size.now(), "nor with another size finished in its place (another quality)");
+        size.present(world, scene, scene);
+        size.present(world, other, other);
+        expect(size.now() == other, "another told takes its place at once");
+        size.present({1920, 1080}, none, other);
+        expect(!size.now(), "a world of another size starts from nothing");
+    }
     if (failures) {
         std::printf("%d failed\n", failures);
         return 1;

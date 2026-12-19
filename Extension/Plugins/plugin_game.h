@@ -408,6 +408,22 @@ public:
     // together, each a value as text or "default" for the level's own; saved in the player's profile
     // as the menu's are. Empty, or what was refused.
     virtual std::string set_atmosphere(const std::vector<std::pair<std::string, std::string>>&) { return unavailable; }
+    // The sun as the game draws it (reskate.world.sun; Extension/World/sun.h): the direction to it, of length 1, its
+    // brightness and its colour. A change of the plugin's is held until it is replaced or let go of (none), and what is not in
+    // it is the level's own; nothing is saved. Empty, or why not.
+    struct SunChange {
+        std::optional<Vec3> direction;
+        std::optional<float> intensity;
+        std::optional<std::array<float, 3>> color;
+    };
+    virtual std::string sun(std::string_view /*plugin*/, std::optional<SunChange>) { return unavailable; }
+    // The level's own sun, whatever a plugin has made of it; none until it is known.
+    struct Sun {
+        Vec3 direction{};
+        float intensity{};
+        std::array<float, 3> color{};
+    };
+    virtual std::optional<Sun> sun_state() { return std::nullopt; }
 
     virtual std::string object_physics(std::string_view, std::uint64_t, const std::optional<ObjectPhysics>&) { return unavailable; }
     virtual std::string object_velocity(std::string_view, std::uint64_t, const Vec3&) { return unavailable; }
@@ -991,6 +1007,9 @@ public:
     virtual std::string skater_air_sounds(std::string_view /*plugin*/, bool /*on*/, bool /*flicks*/ = false) { return unavailable; }
     // The local skater's footsteps as they walk: quiet while any plugin asks (on false), the game's own once none does.
     virtual std::string skater_foot_sounds(std::string_view /*plugin*/, bool /*on*/) { return unavailable; }
+    // The game's own background sounds (Extension/World/ambience.h): quiet while any plugin asks (on false), the game's own
+    // once none does.
+    virtual std::string ambience_sounds(std::string_view /*plugin*/, bool /*on*/) { return unavailable; }
     // ---- the session's authority (plugins' server copies) --------------------------------------------
     // Drops a player from the session; a chat line to everyone; one to one player (a dedicated
     // server's only: a lobby has no private chat); moves a player's skater (their game does the move).
@@ -1434,6 +1453,7 @@ public:
         std::size_t data_most{screen_shader::world_data_most_bytes};
         int layer{};
         bool memory{}; // what it writes through SV_Target1 kept for it, read back next frame (t7)
+        bool sun_shadow{}; // the game's picture of the sun's shadows given to it (t12)
         // Objects of the plugin it follows: each one's id and where in the data (float4s) its place goes.
         std::vector<std::pair<std::uint32_t, std::size_t>> follow;
     };
@@ -1478,6 +1498,7 @@ public:
         float shadows{1};                   // how far its sun shadows reach against the game's own view's (0: none)
         bool seen_through{true};            // particles, glass and flares are drawn in it
         std::uint32_t keep_ms{5000};        // its texture kept this long after it was last drawn
+        bool depth{};                       // its depth given to the world shaders beside its picture
     };
     static constexpr int world_view_slots = 2; // views among all plugins at once, places 1 to this (shared: one plugin's at a time)
     virtual std::string world_view(std::string_view /*plugin*/, int /*slot*/, std::optional<WorldView>) { return unavailable; }
@@ -1488,6 +1509,7 @@ public:
         int width{}, height{};
         double age_ms{-1};
         bool fitted{}; // drawn of its opening alone now, not whole
+        bool depth{};  // with its depth
     };
     virtual WorldViewState world_view_state(std::string_view /*plugin*/, int /*slot*/) { return {}; }
     // Two doorways linked to each other, for 300 ms a call (Extension/World/doorways.h); none ends them.

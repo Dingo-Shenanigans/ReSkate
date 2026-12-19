@@ -45,7 +45,7 @@ struct Table {
 Posted<Table> tables;
 const Table no_table{};
 std::atomic<std::uint64_t> held_until{0}; // the newest table's `until`: the hooks read no table after it
-std::atomic<std::uint64_t> batches{0}, looked{0}, ignored{0}, rays_missed{0}, kept{0}, guarded_off{0};
+std::atomic<std::uint64_t> batches{0}, looked{0}, ignored{0}, by_mover{0}, rays_missed{0}, kept{0}, guarded_off{0};
 using Pass = void(__fastcall*)(std::uintptr_t);
 using Disable = void(__fastcall*)(const void*);
 // (offboard_flight.h's skater_ray.)
@@ -62,7 +62,7 @@ struct Owner {
     int prepared{}; // 0 not tried, 1 watching, -1 not the known pass
     int rays_prepared{}; // the same of the skater's rays
     std::string why;
-    std::uint64_t said_at{}, said_batches{}, said_looked{}, said_ignored{}, said_rays{}, said_kept{}, said_off{};
+    std::uint64_t said_at{}, said_batches{}, said_looked{}, said_ignored{}, said_by_mover{}, said_rays{}, said_kept{}, said_off{};
 };
 Owner& owner_state() { static auto* value = new Owner; return *value; }
 
@@ -80,6 +80,13 @@ bool inside_shape(const Shape& s, const float* p, const float* n, bool facing_be
     // contact's normal points from its first body to its second, and the floor is either.)
     if (n && d < -0.05f && p[1] < s.floor_below && std::fabs(n[1]) >= 0.7071f * std::sqrt(dot(n, n))) return false;
     return true;
+}
+// A contact of a moving body that is itself in the hole, its centre at `m`, whose point is not: a body partly inside a thick
+// solid is pushed out of it through whichever side is nearest, which can be well away from the opening. Only for a wall's
+// hole, and not a contact that faces up or down (the ground a wheel stands on is under the opening, outside the hole).
+bool mover_inside(const Shape& s, const float* m, const float* n) noexcept {
+    if (std::fabs(s.normal[1]) > 0.7071f || std::fabs(n[1]) >= 0.7071f * std::sqrt(dot(n, n))) return false;
+    return inside_shape(s, m, n);
 }
 bool shape_of(const Hole& h, Shape& out) noexcept {
     float n[3]{h.normal[0], h.normal[1], h.normal[2]};
@@ -138,11 +145,11 @@ void publish(const Table& t) noexcept {
     held_until.store(t.count ? t.until : 0, std::memory_order_relaxed);
 }
 template<class T> T at(std::uintptr_t p) noexcept { T v; std::memcpy(&v, reinterpret_cast<const void*>(p), sizeof(T)); return v; }
-struct Counts { std::uint64_t looked, ignored, kept, guarded_off; };
+struct Counts { std::uint64_t looked, ignored, by_mover, kept, guarded_off; };
 // The batch's contacts of a moving body with a still piece of the world, each switched off when its point
 // is inside a hole. Plain reads that stop at the first fault (the arrays are the game's own, live).
 Counts pass_holes(std::uintptr_t batch, const Table& t, Disable off) noexcept {
-    Counts c{0, 0, 0, 0};
+    Counts c{0, 0, 0, 0, 0};
     const bool guards = guarded_bodies::held.load(std::memory_order_acquire) != 0;
     __try {
         const auto world = at<std::uintptr_t>(batch + cb::batch_world);
@@ -217,10 +224,13 @@ Counts pass_holes(std::uintptr_t batch, const Table& t, Disable off) noexcept {
             const float n[3]{at<float>(at_normal), at<float>(at_normal + 4), at<float>(at_normal + 8)};
             for (std::uint32_t h = 0; h < t.count; ++h) {
                 const auto& s = t.holes[h];
-                if (!((near_holes >> h) & 1) || !inside_shape(s, p, n)) continue;
+                if (!((near_holes >> h) & 1)) continue;
+                const bool by_point = inside_shape(s, p, n);
+                if (!by_point && !mover_inside(s, m, n)) continue;
                 struct { std::uintptr_t world; std::uint32_t index, stamp, group, pad; } contact{world, i, 0, static_cast<std::uint32_t>(group), 0};
                 off(&contact);
                 ++c.ignored;
+                if (!by_point) ++c.by_mover;
                 break;
             }
         }
@@ -241,6 +251,7 @@ void __fastcall pass_detour(std::uintptr_t batch) {
             batches.fetch_add(1, std::memory_order_relaxed);
             if (c.looked) looked.fetch_add(c.looked, std::memory_order_relaxed);
             if (c.ignored) ignored.fetch_add(c.ignored, std::memory_order_relaxed);
+            if (c.by_mover) by_mover.fetch_add(c.by_mover, std::memory_order_relaxed);
             if (c.kept) kept.fetch_add(c.kept, std::memory_order_relaxed);
             if (c.guarded_off) guarded_off.fetch_add(c.guarded_off, std::memory_order_relaxed);
         }
@@ -358,17 +369,18 @@ void prepare_rays(Owner& o) noexcept {
 void say(Owner& o, std::uint64_t now) {
     if (now - o.said_at < 4000) return;
     const auto b = batches.load(std::memory_order_relaxed), l = looked.load(std::memory_order_relaxed), i = ignored.load(std::memory_order_relaxed);
-    const auto g = rays_missed.load(std::memory_order_relaxed);
+    const auto g = rays_missed.load(std::memory_order_relaxed), y = by_mover.load(std::memory_order_relaxed);
     const auto k = kept.load(std::memory_order_relaxed), f = guarded_off.load(std::memory_order_relaxed);
     if (o.said_at && b != o.said_batches)
         logging::log(logging::Level::info, logging::Channel::runtime,
-                     "World holes: in {:.0f} s, {} contact batch(es) with a hole held; {} contact(s) of a moving body with the level looked at, {} inside a hole switched off; "
+                     "World holes: in {:.0f} s, {} contact batch(es) with a hole held; {} contact(s) of a moving body with the level looked at, {} inside a hole switched off ({} by the body's own place); "
                      "{} ray(s) of a skater made to miss; {} contact(s) with a guarded copy kept, {} switched off ({} hole(s) and keep region(s) now).",
-                     (now - o.said_at) / 1000.0, b - o.said_batches, l - o.said_looked, i - o.said_ignored, g - o.said_rays, k - o.said_kept, f - o.said_off, o.asked);
+                     (now - o.said_at) / 1000.0, b - o.said_batches, l - o.said_looked, i - o.said_ignored, y - o.said_by_mover, g - o.said_rays, k - o.said_kept, f - o.said_off, o.asked);
     o.said_at = now;
     o.said_batches = b;
     o.said_looked = l;
     o.said_ignored = i;
+    o.said_by_mover = y;
     o.said_rays = g;
     o.said_kept = k;
     o.said_off = f;

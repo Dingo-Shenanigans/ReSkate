@@ -87,4 +87,31 @@ private:
     std::uint32_t output_width{}, output_height{};
     unsigned run{}, misses{};
 };
+// The size the scene is drawn at, below the world's depth's with an upscaler. The game makes its depths anew while it plays
+// (a view more or fewer, a setting), and which of the new ones is the scene's takes 120 frames in a row to be told, from the
+// start at each: the size is known all the while, as long as the largest smaller depth finished each frame is still of it.
+class SceneSize {
+public:
+    struct Size {
+        std::uint32_t width{}, height{};
+        bool operator==(const Size&) const = default;
+        explicit operator bool() const { return width && height; }
+    };
+    // Each present with the world's depth known. `chosen`: the scene's own depth's size, none while it is not told;
+    // `finished`: that of the largest smaller depth finished this frame, none without one.
+    void present(Size world, Size chosen, Size finished) {
+        if (world != world_) {
+            world_ = world;
+            now_ = {};
+        }
+        if (chosen) now_ = chosen;
+        if (chosen || finished == now_) misses_ = 0;
+        else if (now_ && ++misses_ >= stencil_grace_frames) now_ = {}, misses_ = 0;
+    }
+    Size now() const { return now_; } // none: the world's own
+
+private:
+    Size world_{}, now_{};
+    unsigned misses_{};
+};
 } // namespace dingosdk::world_shader::detail
