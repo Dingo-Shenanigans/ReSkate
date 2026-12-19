@@ -76,12 +76,21 @@ inline constexpr std::uintptr_t state_write = 0x3dfb090;
 inline constexpr std::array<unsigned char, 16> state_write_prefix{
     0x48,0x89,0x54,0x24,0x10,0x53,0x57,0x48,0x83,0xec,0x28,0x48,0x8b,0x01,0x48,0x8b};
 // attach(render entity handle, state handle, priority, layer, 0, 0): the state's values over the
-// render entity's materials, until the render entity goes. Each call adds another: once a state.
+// render entity's materials, until the render entity goes or it is removed. Each call adds another: once a state.
 // The game gives priority 0 and layer 3. A static model's render entity reads its states only when
-// one is attached (that marks it to be built again, at 0x4eed830): a value written later is not drawn.
+// they change (one attached, or removed, below): a value written later is not drawn.
 inline constexpr std::uintptr_t render_entity_attach = 0x4c764e0;
 inline constexpr std::uint32_t attach_priority = 0;
 inline constexpr std::uint8_t attach_layer = 3;
 inline constexpr std::array<unsigned char, 16> render_entity_attach_prefix{
     0x48,0x83,0xec,0x48,0x8b,0x44,0x24,0x78,0x4c,0x8b,0xd9,0x48,0x8b,0x0d,0x06,0x14};
+
+// remove(render service, render entity's id, state handle, only if held): takes a state off a render entity (slot 0x98
+// of the render service's vtable, beside the add attach calls at 0x90). Read from the game on 2026-12-18: an add or a
+// remove marks the render entity's states changed, and it builds its draw data again from the states it then holds. The
+// id is an index, not checked: only that of a render entity that is there now.
+inline constexpr std::uintptr_t render_service = 0x71b78f8;
+inline constexpr std::uintptr_t render_entity_remove = 0x4eee9d0;
+inline constexpr std::array<unsigned char, 16> render_entity_remove_prefix{
+    0x40,0x53,0x55,0x56,0x57,0x48,0x83,0xec,0x58,0x48,0x8d,0x79,0x10,0x41,0x0f,0xb6};
 } // namespace dingosdk::game::build::v20260929::entity_parameters
