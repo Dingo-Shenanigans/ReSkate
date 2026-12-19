@@ -72,6 +72,8 @@ private:
     UINT64 frame_index_{};
 
     bool failed_{};
+    bool init_with_device(IDXGIFactory4& factory, HWND window, ComPtr<ID3D12Device> device, bool software);
+    void reset_device_objects();
     UINT64 signal();
     bool wait(UINT64 value);
     bool fail(HRESULT failure, const char* operation);
