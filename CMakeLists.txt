@@ -372,6 +372,11 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS AND WIN32)
     target_link_libraries(dingosdk_multiplayer_mesh_tests PRIVATE dingosdk_logging dingosdk_launcher_support dingosdk_lz4 dingosdk_zstd bcrypt
         dingosdk_word_filter dingosdk_json)
     add_test(NAME multiplayer_mesh COMMAND dingosdk_multiplayer_mesh_tests)
+    add_executable(dingosdk_local_loopback_transport_tests
+        Extension/Multiplayer/Test/local_loopback_transport_tests.cpp)
+    target_include_directories(dingosdk_local_loopback_transport_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(dingosdk_local_loopback_transport_tests PRIVATE ws2_32 bcrypt)
+    add_test(NAME local_loopback_transport COMMAND dingosdk_local_loopback_transport_tests)
     add_executable(dingosdk_developer_identity_tests
         Extension/Multiplayer/Test/developer_identity_tests.cpp Extension/Multiplayer/developer_identity.cpp
         Extension/Multiplayer/developer_identity_fetch.cpp Extension/Multiplayer/word_lists.cpp)

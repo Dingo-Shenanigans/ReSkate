@@ -79,6 +79,13 @@ class SteamTransport {
     // A host that also takes connections straight to this UDP port, without Steam's relays.
     // For a dedicated server with a public address. False when Steam could not open it.
     bool listen_direct(std::uint16_t port);
+    // Authenticated local-only loopback transport (127.0.0.1, SO_EXCLUSIVEADDRUSE, 128-bit token)
+    // for multi-instance co-op sessions without modifying SteamNetworkingSockets auth or bindings.
+    bool host_local_loopback(std::uint64_t local_id, std::uint16_t port, unsigned capacity,
+                             std::array<std::uint8_t, 16> &out_token, std::uint16_t &out_port);
+    bool join_local_loopback(std::uint64_t local_id, std::uint64_t host_id, std::uint16_t port,
+                             const std::array<std::uint8_t, 16> &token);
+    bool is_local_loopback() const noexcept;
     // Lets Steam hold a message back for up to this many milliseconds to send it in the same
     // packet as the next ones (0: every message is its own packet, at once, as a game sends
     // them). A dedicated server sends each player hundreds of small messages a second, and
