@@ -123,6 +123,12 @@ int main() {
         }
         expect(tick(5200, true, true) && tick(5449, true, true) && !tick(5450, true, true), "menu grace period");
         expect(tick(12500, true, false), "resume after a long menu");
+        {
+            const auto editor = world::play_input(true, false, true, true, false);
+            expect(editor.playing && !editor.menu, "the replay editor is drawn, not a menu (world shaders and world views)");
+            const auto pause = world::play_input(true, true, true, false, false);
+            expect(pause.menu, "a game menu over the level still is one");
+        }
         expect(tick(12600, true, true, false, true) && tick(13000, true, true, false, true), "replay draws over menu");
         expect(tick(13100, true, true) && !tick(13400, true, true) && !tick(14000, false, true, true),
                "loading during a menu cancels the long-menu shortcut");
