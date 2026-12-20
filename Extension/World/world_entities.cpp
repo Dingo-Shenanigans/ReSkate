@@ -837,12 +837,11 @@ namespace {
 void apply_parameters(std::uintptr_t base, std::uint64_t now) {
     auto& s = state();
     static const parameters::Values none;
-    // What an object to be given its values needs, copied under the lock. One that holds them already, its render
+    // What an object to be given its values needs, found under the lock. One that holds them already, its render
     // entity still the one its state went on (a few reads), is passed over there: a tick copies nothing of it.
     struct Job {
         Key key;
         std::uintptr_t entity{}, blueprint{};
-        parameters::Held held;
         parameters::Values wanted;
     };
     std::vector<parameters::Held> released;
@@ -859,15 +858,36 @@ void apply_parameters(std::uintptr_t base, std::uint64_t now) {
             }
             const auto& wanted = w != s.parameters.end() ? w->second : none;
             if (wanted == l.held.applied && parameters::current(base, l.held)) continue;
-            Job job{key, l.entity, 0, l.held, wanted};
+            Job job{key, l.entity, 0, wanted};
             if (const auto a = s.assets.find(l.asset); a != s.assets.end()) job.blueprint = a->second.asset;
             jobs.push_back(std::move(job));
         }
     }
     for (auto& held : released) parameters::release(base, held);
     for (auto& job : jobs) {
+        // (What it holds is this call's alone while its values are given, out of the live object: one the game takes away
+        // meanwhile, or whose level goes, has no state there for anyone else to let go of.)
+        parameters::Held held;
+        {
+            std::lock_guard lock(s.mutex);
+            const auto at = s.live.find(job.key);
+            if (at == s.live.end() || at->second.entity != job.entity) continue;
+            held = at->second.held;
+            at->second.held.state = {};
+        }
         std::string why;
-        const auto result = parameters::apply(base, job.entity, job.blueprint, job.held, job.wanted, now, why);
+        const auto result = parameters::apply(base, job.entity, job.blueprint, held, job.wanted, now, why);
+        // Failed (and logged there): not tried again until its owner gives other values, and then looked for anew.
+        if (result == parameters::Result::failed) {
+            held.applied = std::move(job.wanted);
+            held.first = held.next_look = 0;
+            held.told = false;
+        }
+        {
+            std::lock_guard lock(s.mutex);
+            if (const auto at = s.live.find(job.key); at != s.live.end() && at->second.entity == job.entity) at->second.held = std::exchange(held, {});
+        }
+        parameters::release(base, held); // (its object gone meanwhile: nothing else has it)
         if (result == parameters::Result::remake) {
             // (destroy takes its state out of the live object, under the lock: only what finds it is copied here.)
             Live l;
@@ -880,16 +900,7 @@ void apply_parameters(std::uintptr_t base, std::uint64_t now) {
             destroy(base, l);
             std::lock_guard lock(s.mutex);
             s.live.erase(job.key);
-            continue;
         }
-        // Failed (and logged there): not tried again until its owner gives other values, and then looked for anew.
-        if (result == parameters::Result::failed) {
-            job.held.applied = std::move(job.wanted);
-            job.held.first = job.held.next_look = 0;
-            job.held.told = false;
-        }
-        std::lock_guard lock(s.mutex);
-        if (const auto at = s.live.find(job.key); at != s.live.end() && at->second.entity == job.entity) at->second.held = std::move(job.held);
     }
 }
 } // namespace
