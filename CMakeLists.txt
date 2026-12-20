@@ -715,10 +715,10 @@ if(DINGOSDK_BUILD_PLUGIN_TESTS AND WIN32)
     target_include_directories(dingosdk_effect_lifetime_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(dingosdk_effect_lifetime_tests PRIVATE dingosdk_logging)
     add_test(NAME effect_lifetime COMMAND dingosdk_effect_lifetime_tests)
-    # The plugins' zoom on the game's view (Extension/Rendering/view_zoom.h): never its own zoom zoomed again.
-    add_executable(dingosdk_view_zoom_tests Extension/Rendering/Test/view_zoom_tests.cpp)
-    target_include_directories(dingosdk_view_zoom_tests PRIVATE "${PROJECT_SOURCE_DIR}")
-    add_test(NAME view_zoom COMMAND dingosdk_view_zoom_tests)
+    # The plugins' zoom and shift on the game's view (Extension/Rendering/game_view_change.h): never their own changed again.
+    add_executable(dingosdk_game_view_change_tests Extension/Rendering/Test/game_view_change_tests.cpp)
+    target_include_directories(dingosdk_game_view_change_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME game_view_change COMMAND dingosdk_game_view_change_tests)
     # Tricks read from the score HUD's values (Extension/Skater/trick_watch.h), what plugins hear.
     add_executable(dingosdk_trick_watch_tests Extension/Skater/Test/trick_watch_tests.cpp Extension/Skater/trick_watch.cpp)
     target_include_directories(dingosdk_trick_watch_tests PRIVATE "${PROJECT_SOURCE_DIR}")

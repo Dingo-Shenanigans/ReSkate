@@ -1,0 +1,72 @@
+#pragma once
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <optional>
+
+// The plugins' changes to the player's own view: its zoom (reskate.camera.zoom) and its shift (reskate.camera.shift).
+// Extension/Rendering/world_views.cpp puts them on the view as the game builds its list each frame. The game sets the
+// view's field of view and camera from its camera as it builds the list, and its setters leave a value they already have
+// alone: so a value found that is not the one written here last is the game's own, and the one written here is never
+// changed again. The game's own is given back as the change ends.
+namespace dingosdk::zoomed_view {
+struct Zoomed {
+    std::uintptr_t view{};
+    float own{}, written{};
+};
+// This frame's: `view` the player's own (0 none), `fov` its field of view now (radians), `zoom` the plugins' (1 none). The
+// field of view to set, or none to leave it as it is.
+inline std::optional<float> step(Zoomed& z, std::uintptr_t view, float fov, float zoom) noexcept {
+    if (zoom == 1.0f && !z.view) return std::nullopt;
+    if (!view || !(fov > 0.01f && fov < 3.1f)) {
+        z = {};
+        return std::nullopt;
+    }
+    if (view != z.view) z = {view, fov, fov};
+    else if (fov != z.written) z.own = fov;
+    const float want = zoom == 1.0f ? z.own : std::clamp(z.own * zoom, 0.01f, 3.1f);
+    if (zoom == 1.0f) z = {};
+    else z.written = want;
+    if (want == fov) return std::nullopt;
+    return want;
+}
+} // namespace dingosdk::zoomed_view
+
+namespace dingosdk::shifted_view {
+// The view's camera as the game lays it out (Engine/Game/Build/20260929/world_views.h): its matrix with the position
+// measured from an origin, the same with the position in the world (rows right, up, back, position), and the origin.
+using Camera = std::array<float, 36>;
+struct Shifted {
+    std::uintptr_t view{};
+    Camera own{}, written{};
+};
+// The camera moved by `offset` (metres along its own right, up and back).
+inline Camera moved(Camera camera, const std::array<float, 3>& offset) noexcept {
+    for (int axis = 0; axis < 3; ++axis) {
+        const float d = camera[16 + 0 + axis] * offset[0] + camera[16 + 4 + axis] * offset[1] + camera[16 + 8 + axis] * offset[2];
+        camera[12 + axis] += d;      // (measured from the origin)
+        camera[16 + 12 + axis] += d; // (in the world)
+    }
+    return camera;
+}
+// This frame's: `view` the player's own (0 none), `now` its camera now, `offset` the plugins' (all 0: none). The camera to
+// set, or none to leave it as it is.
+inline std::optional<Camera> step(Shifted& z, std::uintptr_t view, const Camera& now, const std::array<float, 3>& offset) noexcept {
+    const bool none = offset[0] == 0.0f && offset[1] == 0.0f && offset[2] == 0.0f;
+    if (none && !z.view) return std::nullopt;
+    bool sound = view != 0;
+    for (const float v : now) sound = sound && std::isfinite(v);
+    if (!sound) {
+        z = {};
+        return std::nullopt;
+    }
+    if (view != z.view) z = {view, now, now};
+    else if (now != z.written) z.own = now;
+    const Camera want = none ? z.own : moved(z.own, offset);
+    if (none) z = {};
+    else z.written = want;
+    if (want == now) return std::nullopt;
+    return want;
+}
+} // namespace dingosdk::shifted_view

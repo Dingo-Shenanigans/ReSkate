@@ -1,7 +1,7 @@
 #include "world_views.h"
 #include "picture_copy.h"
 #include "world_detail.h"
-#include "view_zoom.h"
+#include "game_view_change.h"
 #include "Engine/Core/Hooks/hooks.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/memory.h"
@@ -130,7 +130,10 @@ struct State {
     // And each one's last size, until a while after it was dropped: frames the game had under way still draw it.
     std::array<std::atomic<std::uint64_t>, most> dropped_sizes{}, dropped_until{};
     unsigned refusals_said{}, views_said{}; // (under the lock)
-    zoomed_view::Zoomed zoomed; // the plugins' zoom on the player's own view (zoom_game_view; only on the thread that builds the list)
+    // The plugins' zoom and shift on the player's own view (change_game_view; only on the thread that builds the list): the
+    // shift on its camera and on the description's own copy of it.
+    zoomed_view::Zoomed zoomed;
+    shifted_view::Shifted shifted, shifted_copy;
 };
 State& state() {
     static auto* value = new State; // the process's lifetime: the game's threads call in until the end
@@ -678,11 +681,33 @@ bool set_view_fov(std::uintptr_t base, std::uintptr_t view, float fov) noexcept 
         return false;
     }
 }
-// The plugins' zoom (game_view.h, view_zoom) on the player's own view, after the game built the list (view_zoom.h), through
-// the game's own setter, which marks it so what the renderer works out from it is made again.
-void zoom_game_view(State& s, ViewList* list) noexcept {
+bool set_view_camera(std::uintptr_t base, std::uintptr_t view, const shifted_view::Camera& camera) noexcept {
+    __try {
+        alignas(16) float block[36];
+        std::memcpy(block, camera.data(), sizeof(block));
+        reinterpret_cast<SetCamera>(base + build::set_camera_contract.rva)(reinterpret_cast<void*>(view), block);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+bool write_camera_copy(std::uintptr_t view, const shifted_view::Camera& camera) noexcept {
+    __try {
+        std::memcpy(reinterpret_cast<void*>(view + build::description_camera_offset), camera.data(), sizeof(camera));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+// The plugins' zoom and shift (game_view.h: view_zoom, view_shift) on the player's own view, after the game built the
+// list (game_view_change.h): its field of view and its camera through the game's own setters, which mark them so what the
+// renderer works out from them is made again; and the description's own copy of the camera, as a view added has it
+// written (fill).
+void change_game_view(State& s, ViewList* list) noexcept {
     const float zoom = view_zoom();
-    if (zoom == 1.0f && !s.zoomed.view) return;
+    const auto shift = view_shift();
+    const bool shifting = shift != std::array<float, 3>{};
+    if (zoom == 1.0f && !s.zoomed.view && !shifting && !s.shifted.view && !s.shifted_copy.view) return;
     ViewList l{};
     const bool listed = memory::peek(reinterpret_cast<std::uintptr_t>(list), l) && l.descriptions && l.pointers && l.count >= 1 &&
                         l.count <= build::most_views;
@@ -690,6 +715,14 @@ void zoom_game_view(State& s, ViewList* list) noexcept {
     float fov{};
     if (view && !memory::peek(view + build::view_fov_offset, fov)) fov = 0;
     if (const auto set = zoomed_view::step(s.zoomed, view, fov, zoom); set && !set_view_fov(s.base, view, *set)) s.zoomed = {};
+    shifted_view::Camera camera{}, copy{};
+    const bool read = view && memory::peek(view + build::camera_relative_offset, camera) &&
+                      memory::peek(view + build::description_camera_offset, copy);
+    if (const auto set = shifted_view::step(s.shifted, read ? view : 0, camera, shift); set && !set_view_camera(s.base, view, *set))
+        s.shifted = {};
+    if (const auto set = shifted_view::step(s.shifted_copy, read ? view : 0, copy, shift);
+        set && !write_camera_copy(view, *set))
+        s.shifted_copy = {};
 }
 
 void* build_views_hook(ViewList* list, void* context) {
@@ -707,7 +740,7 @@ void* build_views_hook(ViewList* list, void* context) {
             add_views(s, list);
         } catch (...) { /* A view not added is never worth the game's frame. */ }
     }
-    zoom_game_view(s, list); // (last: the views added are copies of the player's own as the game set it)
+    change_game_view(s, list); // (last: the views added are copies of the player's own as the game set it)
     return result;
 }
 

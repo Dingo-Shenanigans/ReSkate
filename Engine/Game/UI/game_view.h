@@ -22,6 +22,7 @@ inline std::mutex mutex;
 inline GameView latest;
 inline std::chrono::steady_clock::time_point at;
 inline std::atomic<float> zoom{1.0f};
+inline std::array<float, 3> shift{}; // (under mutex)
 } // namespace game_view_detail
 inline void publish_game_view(const GameView &view) noexcept {
     std::lock_guard lock(game_view_detail::mutex);
@@ -30,9 +31,25 @@ inline void publish_game_view(const GameView &view) noexcept {
 }
 // The plugins' zoom (reskate.camera.zoom): the view the game draws has its field of view times this (1: none). Set on
 // the client thread each tick; the game's view takes it as the frame's views are built (Extension/Rendering/world_views.h),
-// and whatever places things over the picture by the camera's field of view times it too, to match.
+// and whatever places things over the picture by the camera takes it too (and the shift below), to match.
 inline void set_view_zoom(float zoom) noexcept { game_view_detail::zoom.store(zoom, std::memory_order_relaxed); }
 inline float view_zoom() noexcept { return game_view_detail::zoom.load(std::memory_order_relaxed); }
+// And the plugins' shift (reskate.camera.shift): the view the game draws moved along its camera's own right, up and back by
+// this (metres; all 0: none). The same threads as the zoom.
+inline void set_view_shift(const std::array<float, 3>& shift) noexcept {
+    std::lock_guard lock(game_view_detail::mutex);
+    game_view_detail::shift = shift;
+}
+inline std::array<float, 3> view_shift() noexcept {
+    std::lock_guard lock(game_view_detail::mutex);
+    return game_view_detail::shift;
+}
+// A camera's world matrix (rows right, up, back, position) as drawn: moved by the plugins' shift.
+inline std::array<float, 16> shift_view_matrix(std::array<float, 16> world) noexcept {
+    const auto shift = view_shift();
+    for (int axis = 0; axis < 3; ++axis) world[12 + axis] += world[axis] * shift[0] + world[4 + axis] * shift[1] + world[8 + axis] * shift[2];
+    return world;
+}
 // Nothing while the camera has not updated recently (loading, no local camera).
 inline std::optional<GameView> latest_game_view(std::chrono::milliseconds max_age = std::chrono::milliseconds(250)) noexcept {
     std::lock_guard lock(game_view_detail::mutex);

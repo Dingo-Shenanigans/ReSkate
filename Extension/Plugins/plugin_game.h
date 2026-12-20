@@ -999,6 +999,10 @@ public:
     // zoom counts, multiplied. No camera is touched: neither its place, its own field of view, nor which has the view.
     // Empty, or why not.
     virtual std::string camera_zoom(std::string_view /*plugin*/, float /*scale*/) { return unavailable; }
+    // The view the game draws moved by `offset`, metres along its camera's own right, up and back, while the plugin asks
+    // (reskate.camera.shift: every tick; all 0 lets it go). Every plugin's shift counts, added. No camera is touched, as
+    // with camera_zoom. Empty, or why not.
+    virtual std::string camera_shift(std::string_view /*plugin*/, const std::array<float, 3>& /*offset*/) { return unavailable; }
     // Holds the skater where it is (noclip, with no input), while any plugin asks.
     virtual std::string freeze(std::string_view /*plugin*/, bool) { return unavailable; }
     // The local skater's sounds as on the surface a physics material word names, wherever it is, in the

@@ -2837,6 +2837,16 @@ public:
         else zooms_.insert_or_assign(std::string(plugin), Zoom{scale, GetTickCount64()});
         return {};
     }
+    std::string camera_shift(std::string_view plugin, const std::array<float, 3>& offset) override {
+        const bool none = offset == std::array<float, 3>{};
+        if (!none) {
+            world_views::prepare(base_);
+            if (!world_views::hooked()) return "the game's views are not as ReSkate knows them in this build";
+        }
+        if (none) shifts_.erase(std::string(plugin));
+        else shifts_.insert_or_assign(std::string(plugin), Shift{offset, GetTickCount64()});
+        return {};
+    }
     void release_camera(std::string_view plugin) override {
         if (follower_ == plugin) follow_player(plugin, 0);
         if (camera_holder_ != plugin) return;
@@ -2869,6 +2879,13 @@ public:
         float zoom = 1.0f;
         for (const auto& entry : zooms_) zoom *= entry.second.scale;
         set_view_zoom(std::clamp(zoom, 0.25f, 2.0f));
+        // And their shifts, added (2 m each way at most).
+        std::erase_if(shifts_, [&](const auto& z) { return now - z.second.at > zoom_hold_ms; });
+        std::array<float, 3> shift{};
+        for (const auto& entry : shifts_)
+            for (std::size_t i = 0; i < 3; ++i) shift[i] += entry.second.offset[i];
+        for (auto& v : shift) v = std::clamp(v, -2.0f, 2.0f);
+        set_view_shift(shift);
         if (multiplayer::party_spectating()) {
             // Spectate has the lease now, and gives the game's camera back itself.
             camera_shown_ = camera_releasing_ = false;
@@ -3029,6 +3046,7 @@ public:
         }
         if (free_camera_owner_ == plugin) (void)free_camera(plugin, false);
         zooms_.erase(std::string(plugin));
+        shifts_.erase(std::string(plugin));
         if (pad_flight_owner_ == plugin) (void)pad_flight(plugin, false);
         if (competition_owner_ == plugin) competition(plugin, false);
         stop_clip(plugin);
@@ -3337,6 +3355,12 @@ private:
     };
     static constexpr ULONGLONG zoom_hold_ms = 300;
     std::map<std::string, Zoom, std::less<>> zooms_;
+    // And their shifts (camera_shift), as long.
+    struct Shift {
+        std::array<float, 3> offset{};
+        ULONGLONG at{};
+    };
+    std::map<std::string, Shift, std::less<>> shifts_;
     std::array<float, 16> camera_pose_{};
     float camera_fov_{};
     bool camera_shown_{}, camera_releasing_{};

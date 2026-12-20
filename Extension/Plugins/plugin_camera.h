@@ -36,8 +36,8 @@ inline std::optional<GameView> camera_now() {
     if (!std::isfinite(fov) || fov <= 1 || fov >= 175) return view;
     for (const auto value : world)
         if (!std::isfinite(value) || std::abs(value) > 1e7f) return view;
-    view->world = world;
-    view->vertical_fov = fov * view_zoom(); // (as drawn: with the plugins' zoom)
+    view->world = shift_view_matrix(world); // (as drawn: with the plugins' shift and zoom)
+    view->vertical_fov = fov * view_zoom();
     return view;
 }
 

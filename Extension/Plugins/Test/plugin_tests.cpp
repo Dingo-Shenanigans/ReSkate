@@ -554,6 +554,10 @@ struct FakeGame final : Game {
         calls.push_back(std::format("camera zoom {} {:.2f}", plugin, scale));
         return {};
     }
+    std::string camera_shift(std::string_view plugin, const std::array<float, 3>& offset) override {
+        calls.push_back(std::format("camera shift {} {:.2f} {:.2f} {:.2f}", plugin, offset[0], offset[1], offset[2]));
+        return {};
+    }
     std::string camera_carry(std::string_view plugin, const std::array<float, 4>& rotation, std::uint32_t hold_ms) override {
         calls.push_back(std::format("camera carry {} turned {:.2f} {:.2f} {:.2f} {:.2f} held {}", plugin, rotation[0], rotation[1], rotation[2], rotation[3], hold_ms));
         return {};
@@ -8388,6 +8392,35 @@ void plugins_zoom_the_camera() {
     check(!game.called("camera zoom sneaky"), "Nothing of a plugin without it reaches the game");
 }
 
+// reskate.camera.shift: the view moved along the camera's own axes, at most 2 m each way, while asked; nil or a zero vector
+// letting it go. Refused without "camera".
+void plugins_shift_the_camera() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    host.apply({script("thrower", R"(
+        for i = 1, 10 do assert(reskate.camera.shift(vector.create(0, 0.3, 0.1))) end
+        assert(reskate.camera.shift(nil) and reskate.camera.shift(vector.create(-2, 2, 0)))
+        assert(not pcall(reskate.camera.shift, vector.create(0, 2.5, 0)), "2 m at the most")
+        assert(not pcall(reskate.camera.shift, 0.3), "a shift is a vector")
+        reskate.log("shifted")
+    )", R"("camera")")});
+    ticks(host, environment, 1);
+    running(host, "thrower", environment);
+    check(environment.logged("[thrower] shifted"), "The camera's shift works, every tick\n" + environment.all());
+    check(game.called("camera shift thrower 0.00 0.30 0.10") && game.called("camera shift thrower 0.00 0.00 0.00") &&
+              game.called("camera shift thrower -2.00 2.00 0.00"),
+          "A shift reaches the game, and nil lets it go\n" + environment.all());
+    check(std::count_if(game.calls.begin(), game.calls.end(), [](const std::string& call) { return call.starts_with("camera shift thrower"); }) == 12,
+          "Shifts out of range never reach the game");
+    host.apply({script("sneaky", R"(
+        reskate.log("shift " .. tostring(pcall(reskate.camera.shift, vector.create(0, 0.3, 0))))
+    )", R"("world.shader")")});
+    ticks(host, environment, 1);
+    check(environment.logged("[sneaky] shift false"), "camera is needed to shift the view\n" + environment.all());
+    check(!game.called("camera shift sneaky"), "Nothing of a plugin without it reaches the game");
+}
+
 // reskate.camera.cut and carry for the game's own camera: a carry's rotation made a unit, its hold at most 5 s. Refused
 // without "camera".
 void plugins_cut_and_carry_the_camera() {
@@ -11862,6 +11895,7 @@ int main() {
         run(plugins_ask_for_world_views);
         run(plugins_cut_and_carry_the_camera);
         run(plugins_zoom_the_camera);
+        run(plugins_shift_the_camera);
         run(plugins_link_two_doorways);
         run(plugins_copy_the_worlds_collision);
         run(plugins_need_permissions_and_limits_to_move_through_the_world);
