@@ -143,7 +143,8 @@ struct State {
     tuning::Values own, want;
     bool write_due{}, view_due{true}, save_due{};
     bool profile_due{}; // the loaded map's preset is still to be applied
-    bool refresh_due{}; // values were written while the skater had no cached copy to refresh
+    bool refresh_due{}; // the skater still needs the values held in the live asset
+    bool refresh_on_ride{true};
     std::uint64_t next_hold{}, next_save{}, next_skater{}, revision{};
     std::string status = "Waiting for the game.", last;
     bool ready{};
@@ -1069,6 +1070,9 @@ void sync_session() {
     for (const auto index : s.class_entries) want_class(s.entries[index]);
     changed(false);
 }
+bool has_touched_entries(const State &s) {
+    return std::ranges::any_of(s.entries, [](const Entry &e) { return e.touched; });
+}
 void hold(std::uint64_t now) {
     auto &s = state();
     if (!s.base) return;
@@ -1105,7 +1109,7 @@ void hold(std::uint64_t now) {
         if (const auto found = s.maps.find(s.map); found != s.maps.end() && !found->second.preset.empty())
             say(logging::Level::info, "Trainer: this map's preset - " + apply_preset(found->second.preset));
     }
-    const bool pending = s.write_due || std::ranges::any_of(s.entries, [](const Entry &e) { return e.touched; });
+    const bool pending = s.write_due || s.refresh_due || has_touched_entries(s);
     s.write_due = false;
     if (!pending) return;
     const auto written = tuning::write_live(s.base, s.entity, s.want);
@@ -1584,6 +1588,7 @@ void enter_map(const std::string &level) {
     s.map_file = {};
     start_map_file_read(level);
     s.motion = {};
+    s.refresh_on_ride = true;
     s.telemetry.last = {};
     s.telemetry.best = {};
     s.landing = {};
@@ -2004,6 +2009,7 @@ void observe(std::uintptr_t base, std::uintptr_t client, std::uint64_t now) {
         if (t.skater) { t.skater = false; m.valid = false; s.entity = 0; }
         return;
     }
+    if (s.entity != skater.skater_identity) s.refresh_on_ride = true;
     s.entity = skater.skater_identity;
     watch_physics_state(client, s.entity);
     const auto watch = watched_physics_state();
@@ -2015,6 +2021,16 @@ void observe(std::uintptr_t base, std::uintptr_t client, std::uint64_t now) {
     t.heading = std::atan2(matrix[8], matrix[10]) * 180.0f / std::numbers::pi_v<float>;
     if (t.heading < 0) t.heading += 360.0f;
     t.physics_state = watch.valid ? watch.state : 0;
+    // Mounting can replace the skater's copy even when the live asset already holds
+    // all plugin, preset and trainer edits. Only check for edits on the first ride frame.
+    if (watch.valid && watch.state == addr::no_bail::offboard_physics_state) s.refresh_on_ride = true;
+    if (s.refresh_on_ride && watch.valid && watch.state >= 100 && watch.state < 200) {
+        s.refresh_on_ride = false;
+        if (editable() && (!s.plugin_tunes.empty() || s.plugin_preset || has_touched_entries(s))) {
+            s.refresh_due = true;
+            s.next_hold = 0;
+        }
+    }
 #if defined(DINGOSDK_DEV_TOOLS)
     if (watch.valid) ++s.states[watch.state];
 #endif
@@ -2823,6 +2839,9 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool playing, const std::s
             s.waypoint_next_read = now + 250;
             refresh_waypoint();
         }
+        // A respawn can replace the tuning copy without changing entity or walking first.
+        const auto creations = skater_creations();
+        if (creations != s.class_creations) s.refresh_on_ride = true;
         if (playing) {
             if (match_blocks_markers()) s.return_at = 0;
             observe(base, client, now);
@@ -2890,8 +2909,8 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool playing, const std::s
             if (entity) s.class_entity = entity;
             // A respawn can keep the entity and still fill new copies (the push speeds' native
             // one among them): the old ones go on holding what was written, so nothing looks lost.
-            if (skater_creations() != s.class_creations) s.grind_stock.fill(-1); // a new skater starts from the game's own switches
-            if (const auto creations = skater_creations(); creations != s.class_creations) {
+            if (creations != s.class_creations) {
+                s.grind_stock.fill(-1); // a new skater starts from the game's own switches
                 new_skater = new_skater || s.class_creations != 0;
                 s.class_creations = creations;
             }

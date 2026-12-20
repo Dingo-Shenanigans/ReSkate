@@ -2910,6 +2910,17 @@ public:
         // (One answered why not stays asked for: what was not found yet may be found later.)
         return ambience::set_quiet(true);
     }
+    std::string skater_bushing_sounds(std::string_view plugin, bool on) override {
+        if (on) {
+            const auto found = bushing_quieters_.find(plugin);
+            if (found == bushing_quieters_.end()) return {};
+            bushing_quieters_.erase(found);
+        } else {
+            bushing_quieters_.insert(std::string(plugin));
+        }
+        multiplayer::set_bushing_sounds_quiet(!bushing_quieters_.empty());
+        return {};
+    }
     std::string freeze(std::string_view plugin, bool on) override {
         const bool before = !freezers_.empty();
         if (on) {
@@ -2972,6 +2983,7 @@ public:
             ambience_quieters_.erase(found);
             (void)ambience::set_quiet(!ambience_quieters_.empty());
         }
+        skater_bushing_sounds(plugin, true);
         grind_target::release(plugin);
         input::gameplay_options().release(plugin);
         placement_physics::release(plugin);
@@ -3312,6 +3324,7 @@ private:
         multiplayer::set_air_sounds_quiet(!air_quieters_.empty(), flicks);
     }
     std::set<std::string, std::less<>> ambience_quieters_; // the plugins keeping the game's background quiet (ambience_sounds)
+    std::set<std::string, std::less<>> bushing_quieters_;
     std::set<std::string, std::less<>> foot_quieters_; // the plugins keeping the footsteps quiet (skater_foot_sounds)
     std::map<std::string, bool, std::less<>> air_quieters_; // the plugins keeping the board quiet in the air, and whether each keeps flicks
     ULONGLONG hold_asked_{}; // when noclip was last asked for, for a hold (keep_hold)

@@ -53,7 +53,7 @@ struct State {
     std::unique_ptr<NativeAudioFrame> as_given = std::make_unique<NativeAudioFrame>();
     std::atomic<std::uint32_t> surface_sound{}, surface_fields{~0U};
     std::atomic<bool> surface_resend{}; // the whole state goes once (the surface sound changed)
-    // A plugin has set a surface sound in this run: from then on the local skater's sound is followed (outside
+    // A plugin has changed a sound in this run: from then on the local skater's sound is followed (outside
     // a session too) and read before it is passed on. Until then nothing of it changes from before.
     std::atomic<bool> surface_used{};
     int surface_resend_in{};            // local updates until it goes whole (0: not waiting); under mutex
@@ -65,9 +65,8 @@ struct State {
     // has ever stored one plus one. The bound grows before the component is stored.
     std::array<std::atomic<Address>, max_remote_players> components{};
     std::atomic<std::size_t> bound{};
-    // The board quiet in the air (and whether flicks still sound), the feet quiet; and the game's own flags to be put back
-    // once, as one of them goes (set_air_sounds_quiet, set_foot_sounds_quiet).
-    std::atomic<bool> air_quiet{}, air_flicks{}, feet_quiet{}, flags_restore{};
+    // Each quiet sound needs the game's last value back on release, even if the next update omits it.
+    std::atomic<bool> air_quiet{}, air_flicks{}, feet_quiet{}, bushings_quiet{}, sounds_restore{};
 };
 State &state() {
     static auto *s = new State;
@@ -155,7 +154,7 @@ void submit_hook(Address handle, const NativeAudioFrame *frame) {
         s.submit(handle, frame); // Every other skater's sound goes on unchanged.
         return;
     }
-    // The local skater's. Until a plugin first changes it (surface_used: a surface sound, or the air or foot
+    // The local skater's. Until a plugin first changes it (surface_used: a surface sound, or the air, foot or bushing
     // sounds kept quiet), it goes on as the game gave it and is only read afterwards, for a session's capture,
     // as before. From then on it is read first, what is asked for put in, and passed on.
     const bool shaping = s.surface_used.load(std::memory_order_acquire);
@@ -203,11 +202,11 @@ void submit_hook(Address handle, const NativeAudioFrame *frame) {
                     copy(&full, &given, masks.data());
                     send_full = true;
                 }
-                // The board quiet in the air, or the feet: their flags put into every update, the whole state sent (a value
-                // the game did not mark as changed is not read); and the game's own put back once as they go, or a step or
-                // a jump would be heard wrong until the game next changed one.
+                // Send the whole state while sounds are quiet and once on release. The game ignores
+                // fields it did not mark as changed, even if the plugin changed them.
                 const bool air = s.air_quiet.load(std::memory_order_acquire), feet = s.feet_quiet.load(std::memory_order_acquire);
-                if (air || feet || s.flags_restore.exchange(false, std::memory_order_acq_rel)) {
+                const bool bushings = s.bushings_quiet.load(std::memory_order_acquire);
+                if (air || feet || bushings || s.sounds_restore.exchange(false, std::memory_order_acq_rel)) {
                     if (!send_full) {
                         full = *s.accumulated;
                         copy(&full, &snapshot, masks.data());
@@ -223,6 +222,7 @@ void submit_hook(Address handle, const NativeAudioFrame *frame) {
                     // The feet held at 0: either value quiets the steps, and 0 is what both are while riding, so riding's
                     // sounds are as the game has them.
                     for (const auto foot : audio_foot_flags) audio_put(full, foot, feet ? std::uint8_t{0} : own(foot));
+                    audio_put(full, audio_bushing_turn, bushings ? 0.0f : audio_value<float>(game, audio_bushing_turn));
                 }
                 if (send_full) {
                     for (const auto off : {0x164, 0x130, 0x124})
@@ -365,12 +365,17 @@ void set_air_sounds_quiet(bool quiet, bool flicks) noexcept {
     auto &s = state();
     if (quiet) follow_local_sound();
     s.air_flicks.store(quiet && flicks, std::memory_order_release);
-    if (s.air_quiet.exchange(quiet, std::memory_order_acq_rel) && !quiet) s.flags_restore.store(true, std::memory_order_release);
+    if (s.air_quiet.exchange(quiet, std::memory_order_acq_rel) && !quiet) s.sounds_restore.store(true, std::memory_order_release);
 }
 void set_foot_sounds_quiet(bool quiet) noexcept {
     auto &s = state();
     if (quiet) follow_local_sound();
-    if (s.feet_quiet.exchange(quiet, std::memory_order_acq_rel) && !quiet) s.flags_restore.store(true, std::memory_order_release);
+    if (s.feet_quiet.exchange(quiet, std::memory_order_acq_rel) && !quiet) s.sounds_restore.store(true, std::memory_order_release);
+}
+void set_bushing_sounds_quiet(bool quiet) noexcept {
+    auto &s = state();
+    if (quiet) follow_local_sound();
+    if (s.bushings_quiet.exchange(quiet, std::memory_order_acq_rel) && !quiet) s.sounds_restore.store(true, std::memory_order_release);
 }
 void set_surface_sound(std::uint32_t word, std::uint32_t fields) noexcept {
     auto &s = state();

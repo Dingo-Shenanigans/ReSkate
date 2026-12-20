@@ -105,6 +105,14 @@ struct WorldApi {
         luaL_checktype(L, 1, LUA_TBOOLEAN);
         return result(L, game_of(plugin).skater_foot_sounds(plugin.id(), lua_toboolean(L, 1) != 0));
     }
+    // bushing_sounds(false) quiets the local board's squeak in turns until every caller releases
+    // it with true or stops. Others in a session hear the same sound.
+    static int bushing_sounds(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "skater.control", "reskate.skater.bushing_sounds");
+        luaL_checktype(L, 1, LUA_TBOOLEAN);
+        return result(L, game_of(plugin).skater_bushing_sounds(plugin.id(), lua_toboolean(L, 1) != 0));
+    }
     static int control(lua_State* L, const char* action) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "skater.control", "reskate.skater control");
@@ -5025,7 +5033,8 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
     lua_pushstring(L, "locked");
     lua_setfield(L, -2, "__metatable");
     lua_setfield(L, LUA_REGISTRYINDEX, "reskate.permissions");
-    add_functions(L, "skater", {{"state", state}, {"surface_sound", surface_sound}, {"air_sounds", air_sounds}, {"foot_sounds", foot_sounds}, {"noclip", noclip}, {"boost", boost}, {"freeze", freeze}, {"wipeout", wipeout}, {"skydive", skydive}, {"xray", xray},
+    add_functions(L, "skater", {{"state", state}, {"surface_sound", surface_sound}, {"air_sounds", air_sounds}, {"foot_sounds", foot_sounds},
+                                {"bushing_sounds", bushing_sounds}, {"noclip", noclip}, {"boost", boost}, {"freeze", freeze}, {"wipeout", wipeout}, {"skydive", skydive}, {"xray", xray},
                                 {"shape_launch", shape_launch}, {"hide", hide_skater}, {"reach", reach}, {"carry", carry}, {"hand", hand}, {"joint", skater_joint}, {"pose", skater_pose}, {"pose_others", skater_pose_others},
                                 {"read_pose", skater_read_pose}});
     add_functions(L, "board", {{"motion", board_motion}, {"bones", board_bones}, {"set", board_set}, {"mount", board_mount}, {"hide", board_hide}, {"clear", board_clear}, {"scale", board_scale},

@@ -446,6 +446,11 @@ struct FakeGame final : Game {
         ambience_set.push_back(on);
         return {};
     }
+    std::vector<bool> bushing_sounds_set;
+    std::string skater_bushing_sounds(std::string_view, bool on) override {
+        bushing_sounds_set.push_back(on);
+        return {};
+    }
     std::vector<bool> foot_sounds_set;
     std::string skater_foot_sounds(std::string_view, bool on) override {
         foot_sounds_set.push_back(on);
@@ -2229,6 +2234,26 @@ void a_plugin_moves_the_sun_and_lets_it_go() {
         check(close(sun::toward_of(sun::angles_of(d)), d), "a direction comes back from its angles");
     check(std::abs(sun::angles_of({1, 0, 0}).heading - 90.0f) < 1e-4f && std::abs(sun::angles_of({0, 1, 0}).height - 90.0f) < 1e-4f,
           "the heading goes from +z toward +x, the height from the horizon up");
+}
+
+void bushing_sounds_need_skater_control_and_a_boolean() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("bushings", R"(
+        assert(reskate.skater.bushing_sounds(false))
+        assert(not pcall(reskate.skater.bushing_sounds))
+        assert(not pcall(reskate.skater.bushing_sounds, 0))
+        assert(reskate.skater.bushing_sounds(true))
+    )", R"("skater.control")")});
+    running(host, "bushings", environment);
+    check(environment.fake.bushing_sounds_set == std::vector<bool>{false, true}, "quiet the bushings and give them back");
+    TestEnvironment denied_environment;
+    Host denied(denied_environment, Side::client);
+    denied.apply({script("bushings-denied", R"(
+        assert(not pcall(reskate.skater.bushing_sounds, false), "needs skater.control")
+    )")});
+    running(denied, "bushings-denied", denied_environment);
+    check(denied_environment.fake.bushing_sounds_set.empty(), "no change without skater.control");
 }
 
 void a_variant_can_wait_for_the_next_launch() {
@@ -11693,6 +11718,7 @@ int main() {
         run(the_skater_air_and_foot_sounds_are_kept_quiet_and_given_back);
         run(the_games_background_is_kept_quiet_and_given_back);
         run(a_plugin_moves_the_sun_and_lets_it_go);
+        run(bushing_sounds_need_skater_control_and_a_boolean);
         run(the_time_of_day_and_world_controls_are_read);
         run(ui_value_reservations_enforce_limits_and_collisions);
         run(plugins_publish_only_their_own_ui_values);
