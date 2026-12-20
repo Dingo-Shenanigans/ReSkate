@@ -116,11 +116,10 @@ struct Picture {
     // Its depth, when asked for and copied as newly as the picture (null without): a float a pixel, 1 at the near plane and
     // 0 far away, so a pixel's distance along the view is near_plane / depth. The number changes with the texture.
     Microsoft::WRL::ComPtr<ID3D12Resource> depth;
+    DXGI_FORMAT depth_format{}; // the format to read it as
     std::uint64_t depth_generation{};
     float near_plane{};
 };
-// The format the depth's copy is read as.
-inline constexpr DXGI_FORMAT depth_format = DXGI_FORMAT_R32_FLOAT;
 bool picture(int slot, Picture& out) noexcept;
 // Whether any view's picture is being looked for: the barrier hook asks before anything else.
 bool on() noexcept;

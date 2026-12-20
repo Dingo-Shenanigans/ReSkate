@@ -23,7 +23,8 @@ inline constexpr std::size_t group_parent = 0x08; // the group above it
 inline constexpr std::size_t group_marks = 0x20;  // u8
 inline constexpr std::uint8_t mark_changed = 0x20; // worked out in the next update, and cleared by it once at rest
 // Its gain, the first of its values (dB): the parent's, its own and the mixers' offset together, when they are added. The
-// offset can be kept between two limits (the least first, then the most); no group of the game's data has them.
+// offset can be kept between two limits, as 0x151ae10 works the gain out (0x151b0b9: no less than the first, then no more
+// than the second); no group of the game's data has them.
 inline constexpr std::size_t gain_limited = 0x5c; // u8
 inline constexpr std::size_t gain_least = 0x60, gain_most = 0x64; // float
 inline constexpr std::size_t gain_joined = 0x6c;  // u32: how the three go together

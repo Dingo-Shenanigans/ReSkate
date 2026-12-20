@@ -1493,7 +1493,7 @@ bool build_list(Shared& s) {
         s.world_view_generation = {};
         for (std::size_t part = 0; part < detail::views_parts; ++part)
             for (std::size_t i = 0; i < world_view_views; ++i) {
-                write_world_view(s, part, i, nullptr, i < world_views::most ? DXGI_FORMAT_R8G8B8A8_UNORM : i < sun_shadow_view ? world_views::depth_format : sun_shadow::none_format);
+                write_world_view(s, part, i, nullptr, i < world_views::most ? DXGI_FORMAT_R8G8B8A8_UNORM : i < sun_shadow_view ? DXGI_FORMAT_R32_FLOAT : sun_shadow::none_format);
                 if (s.world_view_held[part][i]) retire(s, s.world_view_held[part][i]);
                 s.world_view_held[part][i].Reset();
             }
@@ -2532,8 +2532,8 @@ void fill_slice(Shared& s, Asked& a, const Drawn& drawn, std::uint8_t* slice, Da
         if (have) bind(i, p.texture, p.format, p.generation);
         else bind(i, {}, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
         const bool depth = have && p.depth;
-        if (depth) bind(world_views::most + i, p.depth, world_views::depth_format, p.depth_generation);
-        else bind(world_views::most + i, {}, world_views::depth_format, 0);
+        if (depth) bind(world_views::most + i, p.depth, p.depth_format, p.depth_generation);
+        else bind(world_views::most + i, {}, DXGI_FORMAT_R32_FLOAT, 0);
         if (!have) continue;
         float* const v = view_constants.data() + i * view_floats;
         const float row[view_floats] = {p.camera[0], p.camera[1], p.camera[2],  p.focal,  p.camera[3], p.camera[4],  p.camera[5], p.width,

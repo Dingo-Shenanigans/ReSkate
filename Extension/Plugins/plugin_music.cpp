@@ -107,11 +107,13 @@ private:
             const auto sound = plugins::Vorbis::open(file_->ogg, why);
             const unsigned channels = file_->channels;
             bool more = sound != nullptr;
+            if (!more) return done_.store(true, std::memory_order_release);
+            plugins::VorbisRun run(*sound, loop_, first_, end_);
             for (auto& block : blocks_) block.resize(static_cast<std::size_t>(file_->rate * block_seconds) * channels);
             for (std::size_t next = 0; more; next = (next + 1) % blocks) {
                 while (!stop_.load(std::memory_order_acquire) && queued(*source_) >= blocks) WaitForSingleObject(wake_, INFINITE);
                 if (stop_.load(std::memory_order_acquire)) return;
-                const auto frames = fill(*sound, blocks_[next], more);
+                const auto frames = run.read(blocks_[next], more, stop_);
                 if (stop_.load(std::memory_order_acquire)) return;
                 XAUDIO2_BUFFER buffer{};
                 buffer.Flags = more ? 0u : XAUDIO2_END_OF_STREAM;
@@ -123,30 +125,6 @@ private:
         }
         done_.store(true, std::memory_order_release);
     }
-    // A block of it, over the loop's end and on from its start as often as that comes; how many frames, and no `more` after the last.
-    std::size_t fill(plugins::Vorbis& sound, std::vector<std::int16_t>& block, bool& more) {
-        const std::size_t channels = file_->channels, room = block.size() / channels;
-        std::size_t made = 0;
-        while (made < room && !stop_.load(std::memory_order_acquire)) { // (a loop of a few frames turns back thousands of times in a block)
-            // (The first time through, the loop's start is kept as it is come to.)
-            if (loop_ && !sound.kept() && at_ == first_) sound.keep(), since_ = 0;
-            const auto until = loop_ && !sound.kept() ? first_ : end_;
-            const auto want = std::min<std::size_t>(room - made, until - at_);
-            const auto got = want ? sound.read(std::span(block).subspan(made * channels, want * channels)) : 0;
-            made += got;
-            at_ += static_cast<std::uint32_t>(got);
-            since_ += got;
-            if (got) continue;
-            // (Its end, or where a damaged file breaks off. A loop with nothing in it is the end too.)
-            if (!loop_ || !since_ || !sound.back()) {
-                more = false;
-                break;
-            }
-            at_ = first_;
-            since_ = 0;
-        }
-        return made;
-    }
     void STDMETHODCALLTYPE OnBufferEnd(void*) noexcept override { SetEvent(wake_); }
     void STDMETHODCALLTYPE OnVoiceError(void*, HRESULT) noexcept override {}
     void STDMETHODCALLTYPE OnVoiceProcessingPassStart(UINT32) noexcept override {}
@@ -157,8 +135,7 @@ private:
 
     std::shared_ptr<const plugins::StreamWave> file_;
     bool loop_{};
-    std::uint32_t first_{}, end_{}, at_{}; // frames: the loop's start, where it turns back (or ends), and where the decoder is
-    std::size_t since_{};                  // frames decoded since it last turned back
+    std::uint32_t first_{}, end_{}; // frames: the loop's start, and where it turns back (or ends)
     std::array<std::vector<std::int16_t>, blocks> blocks_;
     HANDLE wake_{};
     std::atomic<bool> stop_{}, done_{};

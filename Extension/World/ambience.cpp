@@ -115,6 +115,12 @@ void mark(const Groups& groups, std::uintptr_t top) noexcept {
     }
 }
 
+// Nothing for the update to do until it is asked for again (asked for in between: not missed).
+void rest(State& s) noexcept {
+    (void)s.busy.exchange(false, std::memory_order_acq_rel);
+    if (s.quiet.load(std::memory_order_acquire)) s.busy.store(true, std::memory_order_release);
+}
+
 void before_update(State& s, std::uintptr_t system) noexcept {
     auto& m = s.mixer;
     const auto now = GetTickCount64();
@@ -122,6 +128,7 @@ void before_update(State& s, std::uintptr_t system) noexcept {
     Groups groups;
     if (!groups_of(system, groups)) {
         // (Nothing is turned down then, and who asks is told so, until a look finds the group after all.)
+        if (!quiet && !m.group) rest(s);
         if (!quiet || m.group) return;
         s.missing.store(true, std::memory_order_release);
         if (!std::exchange(s.unknown_said, true))
@@ -150,9 +157,7 @@ void before_update(State& s, std::uintptr_t system) noexcept {
                                 "Ambience: the game's mixer has no group of it that was recognised; its background sounds stay for now.");
         }
         if (!m.group) {
-            if (!quiet) (void)s.busy.exchange(false, std::memory_order_acq_rel);
-            // (Asked for in between: not missed.)
-            if (s.quiet.load(std::memory_order_acquire)) s.busy.store(true, std::memory_order_release);
+            if (!quiet) rest(s);
             return;
         }
     }
@@ -172,8 +177,7 @@ void before_update(State& s, std::uintptr_t system) noexcept {
         mark(groups, m.group);
     } else if (!quiet && level >= 0.0f) {
         m = {};
-        (void)s.busy.exchange(false, std::memory_order_acq_rel);
-        if (s.quiet.load(std::memory_order_acquire)) s.busy.store(true, std::memory_order_release);
+        rest(s);
     }
 }
 
@@ -220,7 +224,12 @@ std::string set_quiet(bool quiet) noexcept {
         std::lock_guard lock(s.mutex);
         if (s.refused) return quiet ? s.refused : std::string{};
         s.asked = s.asked || quiet;
-        if (s.quiet.exchange(quiet, std::memory_order_acq_rel) != quiet) s.busy.store(true, std::memory_order_release);
+        if (s.quiet.load(std::memory_order_acquire) != quiet) {
+            // (What an earlier look found is not told to who asks now: the level may have loaded since.)
+            s.missing.store(false, std::memory_order_release);
+            s.quiet.store(quiet, std::memory_order_release);
+            s.busy.store(true, std::memory_order_release);
+        }
         if (quiet && s.missing.load(std::memory_order_acquire)) return "the game's background sounds were not found in its mixer; they are looked for again every few seconds";
         return {};
     } catch (...) {

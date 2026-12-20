@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -34,5 +35,19 @@ private:
     void* decoder_{};
     unsigned rate_{}, channels_{};
     std::uint32_t frames_{}, at_{}, kept_at_{};
+};
+// An Ogg file from its start to frame `end`, and for a loop on from frame `first` again each time, a block at a time.
+class VorbisRun {
+public:
+    VorbisRun(Vorbis& sound, bool loop, std::uint32_t first, std::uint32_t end) : sound_(sound), loop_(loop), first_(first), end_(end) {}
+    // As many frames as `block` takes (fewer where it ends, or once `stop` is set: looked at between pieces); how many.
+    // No `more` after the last.
+    std::size_t read(std::span<std::int16_t> block, bool& more, const std::atomic<bool>& stop);
+
+private:
+    Vorbis& sound_;
+    bool loop_{};
+    std::uint32_t first_{}, end_{}, at_{}; // frames: the loop's start, where it turns back (or ends), and where it is
+    std::size_t since_{};                  // frames decoded since it last turned back
 };
 }

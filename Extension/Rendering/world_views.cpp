@@ -688,6 +688,22 @@ bool has_depth(const Slot& slot, std::uint64_t now) noexcept {
     return slot.ask.depth && slot.depth_copy && slot.depth_copies >= 2 && slot.depth_built.focal > 0 && now - slot.depth_copied < fresh_ms;
 }
 
+// What a copy of a depth buffer is made as: the game's own typeless format (a copy from one texture to another is only
+// allowed within one), or unknown for one whose depth plane is not a 32-bit float (the game's own are). And what that
+// plane of it is read as.
+DXGI_FORMAT depth_family(DXGI_FORMAT format) noexcept {
+    switch (format) {
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return DXGI_FORMAT_R32G8X24_TYPELESS;
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT: return DXGI_FORMAT_R32_TYPELESS;
+    default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+DXGI_FORMAT depth_read_as(DXGI_FORMAT family) noexcept {
+    return family == DXGI_FORMAT_R32G8X24_TYPELESS ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : DXGI_FORMAT_R32_FLOAT;
+}
+
 // The view whose size this is, which nothing else of the game's has (add_views), or `most`.
 std::size_t slot_of_size(const State& s, std::uint64_t width, std::uint64_t height) noexcept {
     const std::uint64_t size = (width << 32) | height;
@@ -705,10 +721,8 @@ void on_depth_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_TRAN
     const std::size_t at_slot = slot_of_size(s, desc.Width, desc.Height);
     if (at_slot == most || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1) return;
-    // (The formats whose depth plane is a 32-bit float: the game's own are.)
-    if (desc.Format != DXGI_FORMAT_R32G8X24_TYPELESS && desc.Format != DXGI_FORMAT_D32_FLOAT_S8X24_UINT &&
-        desc.Format != DXGI_FORMAT_R32_TYPELESS && desc.Format != DXGI_FORMAT_D32_FLOAT)
-        return;
+    const auto family = depth_family(desc.Format);
+    if (family == DXGI_FORMAT_UNKNOWN) return;
     const auto now = GetTickCount64();
     std::unique_lock lock(s.mutex);
     auto& slot = s.slots[at_slot];
@@ -724,7 +738,7 @@ void on_depth_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_TRAN
     slot.depth_from = resource;
     if (slot.depth_copy) {
         const auto ours = slot.depth_copy->GetDesc();
-        if (ours.Width != desc.Width || ours.Height != desc.Height || !picture_copy::same_device(slot.depth_copy.Get(), resource)) {
+        if (ours.Width != desc.Width || ours.Height != desc.Height || ours.Format != family || !picture_copy::same_device(slot.depth_copy.Get(), resource)) {
             keep_a_while(s, slot.depth_copy);
             slot.depth_copies = 0;
         }
@@ -743,7 +757,8 @@ void on_depth_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_TRAN
         copy.Height = desc.Height;
         copy.DepthOrArraySize = 1;
         copy.MipLevels = 1;
-        copy.Format = depth_format;
+        copy.Format = family;
+        copy.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL; // (a format with a depth plane is made no other way)
         copy.SampleDesc.Count = 1;
         ComPtr<ID3D12Resource> made;
         const bool failed = FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &copy, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
@@ -942,6 +957,7 @@ bool picture(int slot_index, Picture& out) noexcept {
         // (The depth is copied before the picture: in between, it is a newer frame's, and goes with no camera here.)
         if (has_depth(slot, now) && slot.depth_built == slot.copy_built) {
             out.depth = slot.depth_copy;
+            out.depth_format = depth_read_as(slot.depth_copy->GetDesc().Format);
             out.depth_generation = slot.depth_generation;
             out.near_plane = slot.depth_built.near_plane;
         }
