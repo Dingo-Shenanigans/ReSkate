@@ -134,6 +134,7 @@ struct State {
     // shift on its camera and on the description's own copy of it.
     zoomed_view::Zoomed zoomed;
     shifted_view::Shifted shifted, shifted_copy;
+    bool change_said{}, change_refused_said{}; // (once a session each: the first change put on, the first not)
 };
 State& state() {
     static auto* value = new State; // the process's lifetime: the game's threads call in until the end
@@ -712,8 +713,19 @@ void change_game_view(State& s, ViewList* list) noexcept {
     const bool listed = memory::peek(reinterpret_cast<std::uintptr_t>(list), l) && l.descriptions && l.pointers && l.count >= 1 &&
                         l.count <= build::most_views;
     const std::uintptr_t view = listed ? game_view_in(l) : 0;
+    if (!view && (zoom != 1.0f || shifting) && !s.change_refused_said) {
+        s.change_refused_said = true;
+        logging::log(logging::Level::warning, logging::Channel::graphics,
+                     "World views: the plugins' zoom and shift are not put on: the game's own view is not in its list as ReSkate knows it.");
+    }
     float fov{};
     if (view && !memory::peek(view + build::view_fov_offset, fov)) fov = 0;
+    if (view && (zoom != 1.0f || shifting) && !s.change_said) {
+        s.change_said = true;
+        logging::printf(logging::Level::info, logging::Channel::graphics,
+                        "World views: the plugins' zoom %.3f and shift %.2f %.2f %.2f put on the game's view (its field of view %.4f).", zoom,
+                        shift[0], shift[1], shift[2], fov);
+    }
     if (const auto set = zoomed_view::step(s.zoomed, view, fov, zoom); set && !set_view_fov(s.base, view, *set)) s.zoomed = {};
     shifted_view::Camera camera{}, copy{};
     const bool read = view && memory::peek(view + build::camera_relative_offset, camera) &&
