@@ -2,6 +2,7 @@
 
 #include "overlay.h"
 #include "park_editor.h"
+#include "Extension/Plugins/plugin_ui.h"
 #include <imgui.h>
 #include <optional>
 #include <map>
@@ -80,8 +81,11 @@ struct SkateMenu {
     struct RecentPage {
         int page = -1, tab = -1;
         std::string label, plugin;
+        plugin_ui::PluginTabKey plugin_tab;
     };
     std::vector<RecentPage> recent;
+    // Active injected plugin tab per overlay page, tracked by stable (plugin, title) identity.
+    std::map<int, plugin_ui::PluginTabKey> plugin_tabs;
     // The layout, the side sheet's width and the window's size as just chosen or dragged (the last two in
     // pixels at 1080 lines and scale 1), until the saved setting comes back through the model.
     std::optional<int> layout_pending;

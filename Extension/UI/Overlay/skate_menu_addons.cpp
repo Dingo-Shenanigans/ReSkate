@@ -170,7 +170,24 @@ void where_you_are(SkateMenu& menu, const Model& model) {
 }
 
 void home_page(SkateMenu& menu, const Model& model, const CallbacksV3& callbacks) {
+    const auto all_tabs = plugin_ui::latest_tabs();
+    const bool has_hub_tabs = all_tabs && std::ranges::any_of(*all_tabs, [](const plugin_ui::TabEntry& t) {
+        return t.target == "overlay.hub";
+    });
+    static int home_tab = 0;
+    const plugin_ui::TabEntry* plugin_tab = nullptr;
+    if (has_hub_tabs) {
+        plugin_tab = category_tabs_with_plugins(menu, home_tab, {"HOME"}, "overlay.hub", "home-tabs");
+    } else {
+        home_tab = 0;
+        menu.plugin_tabs.erase(page_home);
+    }
     ImGui::BeginChild("home", ImVec2(0, page_body_height(menu)), ImGuiChildFlags_NavFlattened);
+    if (plugin_tab) {
+        draw_plugin_tab(menu, *plugin_tab);
+        ImGui::EndChild();
+        return;
+    }
     where_you_are(menu, model);
 
     // ---- the switches people reach for while skating: three to a row
@@ -226,14 +243,20 @@ void home_page(SkateMenu& menu, const Model& model, const CallbacksV3& callbacks
     {
         const auto go = [&](const SkateMenu::RecentPage& recent) {
             open_page(menu, recent.page, recent.tab);
+            if (!recent.plugin_tab.empty()) menu.plugin_tabs[recent.page] = recent.plugin_tab;
+            else menu.plugin_tabs.erase(recent.page);
             if (recent.page == page_plugins) menu.plugin_page = recent.plugin.empty() ? std::string(plugin_manager_entry) : recent.plugin;
         };
         int rows = 0;
         // (Copied: going to one reorders the list.)
         const auto recent = menu.recent;
+        const auto tabs_now = plugin_ui::latest_tabs();
+        const bool has_mp_plugin_tab = tabs_now && std::any_of(tabs_now->begin(), tabs_now->end(), [](const plugin_ui::TabEntry& t) {
+            return t.target == "overlay.multiplayer";
+        });
         for (std::size_t i = 0; i < recent.size(); ++i) {
             const auto& entry = recent[i];
-            if (entry.page == page_online && model.steam_offline) continue;
+            if (entry.page == page_online && model.steam_offline && !has_mp_plugin_tab) continue;
             LibraryRow row;
             row.name = entry.label;
             row.side = entry.plugin.empty() ? "Last opened \xe2\x80\xba" : "Plugin page \xe2\x80\xba";

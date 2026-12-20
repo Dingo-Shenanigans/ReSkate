@@ -375,6 +375,7 @@ void Plugin::close() {
     shapes_.clear();
     panels_.clear();
     page_.reset();
+    tabs_.clear();
     pending_.clear();
     building_ = nullptr;
     drawing_ = false;
@@ -622,9 +623,47 @@ void Plugin::draw() {
     drawing_ = false;
 }
 
+bool Plugin::tab_is_visible(TabSpec& tab, bool evaluate_dynamic) {
+    if (tab.visible_fn != 0 && L_) {
+        if (!evaluate_dynamic && tab.visibility_evaluated) return tab.last_visible;
+        lua_getref(L_, tab.visible_fn);
+        if (!call(0, "the tab visibility predicate for " + tab.title, limits_.call_ms, 1)) {
+            tab.last_visible = false;
+            tab.visibility_evaluated = true;
+            return false;
+        }
+        const bool vis = lua_toboolean(L_, -1) != 0;
+        lua_pop(L_, 1);
+        tab.last_visible = vis;
+        tab.visibility_evaluated = true;
+        return vis;
+    }
+    tab.last_visible = tab.visible;
+    tab.visibility_evaluated = true;
+    return tab.visible;
+}
+
+std::vector<plugin_ui::TabEntry> Plugin::tab_entries(bool evaluate_dynamic) {
+    std::vector<plugin_ui::TabEntry> result;
+    if (state_ != State::running || !has("menu") || tabs_.empty()) return result;
+    struct Guard {
+        bool& flag;
+        explicit Guard(bool& f) noexcept : flag(f) { flag = true; }
+        ~Guard() noexcept { flag = false; }
+    } guard(evaluating_tabs_);
+    for (std::size_t i = 0; i < tabs_.size(); ++i) {
+        if (state_ != State::running) break;
+        if (tab_is_visible(tabs_[i], evaluate_dynamic)) {
+            const auto& tab = tabs_[i];
+            result.push_back({id_, tab.target, tab.title, tab.order, tab.after, tab.columns});
+        }
+    }
+    return result;
+}
+
 std::vector<plugin_ui::Panel> Plugin::build_panels(const std::vector<plugin_ui::Action>& actions) {
     std::vector<plugin_ui::Panel> result;
-    if (state_ != State::running || !has("menu") || (panels_.empty() && !page_)) return result;
+    if (state_ != State::running || !has("menu") || (panels_.empty() && !page_ && tabs_.empty())) return result;
     pending_ = actions;
     std::vector<std::pair<PanelEntry, bool>> entries;
     if (page_) entries.emplace_back(*page_, true);
@@ -633,10 +672,35 @@ std::vector<plugin_ui::Panel> Plugin::build_panels(const std::vector<plugin_ui::
         if (state_ != State::running) break;
         plugin_ui::Panel panel{id_, entry.title, {}};
         panel.page = page;
+        panel.columns = entry.columns;
         building_ = &panel;
         lua_getref(L_, entry.function);
         lua_getref(L_, ui_table_);
         call(1, (page ? "the page " : "the panel ") + entry.title, limits_.call_ms);
+        building_ = nullptr;
+        result.push_back(std::move(panel));
+    }
+    struct Guard {
+        bool& flag;
+        explicit Guard(bool& f) noexcept : flag(f) { flag = true; }
+        ~Guard() noexcept { flag = false; }
+    } guard(evaluating_tabs_);
+    for (std::size_t i = 0; i < tabs_.size(); ++i) {
+        if (state_ != State::running) break;
+        auto& tab = tabs_[i];
+        // Reuse this tick's tab_entries() visibility result (only evaluate if never evaluated yet).
+        const bool vis = tab.visibility_evaluated ? tab.last_visible : tab_is_visible(tab, true);
+        if (!vis) continue;
+        plugin_ui::Panel panel{id_, tab.title, {}};
+        panel.page = true;
+        panel.columns = tab.columns;
+        panel.target = tab.target;
+        panel.order = tab.order;
+        panel.after = tab.after;
+        building_ = &panel;
+        lua_getref(L_, tab.function);
+        lua_getref(L_, ui_table_);
+        call(1, "the tab " + tab.title, limits_.call_ms);
         building_ = nullptr;
         result.push_back(std::move(panel));
     }

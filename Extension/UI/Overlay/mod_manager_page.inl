@@ -1418,6 +1418,10 @@ void plugin_list_tab(Ui &ui, ModPage &m, ImVec2 a, ImVec2 z) {
 // reads them for the page's own focus, and let go when the page closes.
 void feed_page_keys(ModPage &m, bool on) {
     if (!on && !m.keys_fed) return;
+    if (!ImGui::GetCurrentContext()) {
+        if (!on) m.keys_fed = false;
+        return;
+    }
     static constexpr std::array<std::pair<int, ImGuiKey>, 6> keys{{{VK_UP, ImGuiKey_UpArrow}, {VK_DOWN, ImGuiKey_DownArrow}, {VK_LEFT, ImGuiKey_LeftArrow},
                                                                    {VK_RIGHT, ImGuiKey_RightArrow}, {VK_RETURN, ImGuiKey_Enter}, {VK_ESCAPE, ImGuiKey_Escape}}};
     auto &io = ImGui::GetIO();
