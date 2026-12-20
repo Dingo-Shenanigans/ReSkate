@@ -15,6 +15,7 @@
 #include "Engine/Vfs/thunderstore_package.h"
 #include "Engine/Vfs/initfs.h"
 #include "Engine/Core/Log/logging.h"
+#include "Engine/Core/Platform/splitscreen_paths.h"
 #include "Engine/Core/Platform/user_data_paths.h"
 #include "Engine/Core/Profiling/profiler.h"
 #include "Engine/Game/Multiplayer/session_tools.h"
@@ -114,6 +115,7 @@ public:
         return candidate.sources && approvals->state(candidate.id, candidate.plugin_fingerprint) == Approval::on && is_verified(candidate);
     }
     void approve(const Candidate& candidate, bool on) override {
+        if (!approvals || approvals->read_only()) return;
         approvals->set(candidate.id, candidate.plugin_fingerprint, on);
         if (!on) forget_verified(candidate.id, candidate.plugin_fingerprint);
         wake_watch();
@@ -377,6 +379,7 @@ std::vector<Row> rows; // under rows_mutex: the plugins discovery found that may
 // that is replaced or never finished leaves only the rest to ask about, the next time this is
 // called. Called by the discovery thread, which is not the game's.
 void ask_next() {
+    if (!approvals || approvals->read_only()) return;
     if (overlay::question_asking() || overlay::message_asking()) return;
     std::vector<Row> waiting;
     {
@@ -558,7 +561,7 @@ void watch() {
             }
             // Which of them are a server's own. A mod that was taken out is forgotten, so the same
             // plugin installed by the player later is theirs.
-            if (!mods.empty()) {
+            if (!mods.empty() && !splitscreen_paths::is_guest_process()) {
                 std::vector<std::string> folders;
                 for (const auto& mod : mods) folders.push_back(mod.folder);
                 server_scope::keep_only(mods_root(), folders);
@@ -631,9 +634,18 @@ void watch() {
 // root that cannot be used stops plugins with its reason: the folder beside the game is not
 // separate. Otherwise empty, as before, when LocalAppData cannot be found, and storage then goes
 // beside the game.
+std::filesystem::path host_data_root() {
+    if (user_data::development_requested()) return user_data::known_folder_root();
+    try { return user_data::known_folder_root(); } catch (...) { return {}; }
+}
+
 std::filesystem::path local_storage() {
-    if (user_data::development_requested()) return user_data::known_folder_root() / L"Plugins";
-    try { return user_data::known_folder_root() / L"Plugins"; } catch (...) { return {}; }
+    auto root = host_data_root();
+    if (root.empty()) return {};
+    if (const auto slot = splitscreen_paths::current_guest_slot()) {
+        return splitscreen_paths::guest_profile_root(root, *slot) / L"Plugins";
+    }
+    return root / L"Plugins";
 }
 }
 
@@ -648,12 +660,20 @@ bool start(std::uintptr_t image_base) noexcept {
         data_root = std::filesystem::path(std::wstring(path.data(), length)).parent_path();
         auto storage = local_storage();
         if (storage.empty()) storage = data_root / L"ReSkate.Plugins";
-        approvals = new Approvals(storage.parent_path() / L"plugin_approvals.json");
+        const bool is_guest = splitscreen_paths::is_guest_process();
+        if (is_guest) {
+            // Guests mirror the host's signed-off plugin approvals read-only with developer mode off.
+            const auto root = host_data_root();
+            const auto approval_dir = root.empty() ? data_root : root;
+            approvals = new Approvals(approval_dir / L"plugin_approvals.json", true);
+        } else {
+            approvals = new Approvals(storage.parent_path() / L"plugin_approvals.json");
+            try { approvals->set_developer(initfs::plugin_developer_mode(data_root)); } catch (const std::exception&) {}
+        }
         listings = new Listings(storage.parent_path() / L"plugin_listings.json");
         // (Beside them, in the player's own folder: the game's folder may not be writable.) Puts back the
         // game's sound where an earlier run ended, or crashed, with a plugin's mute on.
         game_mute::start(storage.parent_path() / L"plugin_muted_sounds.txt");
-        try { approvals->set_developer(initfs::plugin_developer_mode(data_root)); } catch (const std::exception&) {}
         server_environment = new GameEnvironment(storage / L"server", true);
         environment = new GameEnvironment(std::move(storage), false);
         try {
@@ -996,6 +1016,7 @@ LimitChoices limit_choices() {
     return limit_choices_now;
 }
 bool set_limit_choices(const LimitChoices& wanted) noexcept {
+    if (splitscreen_paths::is_guest_process() || (approvals && approvals->read_only())) return false;
     LimitChoices choices = wanted;
     choices.tick_ms = std::clamp(choices.tick_ms, 6.0, 50.0);
     choices.memory_mb = std::clamp(choices.memory_mb, 128, 1024);
@@ -1011,7 +1032,7 @@ bool set_limit_choices(const LimitChoices& wanted) noexcept {
 }
 
 bool set_developer_mode(bool on) noexcept {
-    if (!approvals) return false;
+    if (!approvals || approvals->read_only() || splitscreen_paths::is_guest_process()) return false;
     try { initfs::set_plugin_developer_mode(data_root, on); } catch (const std::exception&) { return false; }
     approvals->set_developer(on);
     wake_watch();
@@ -1060,7 +1081,7 @@ std::string fingerprint_of(std::string_view id) {
 }
 
 void set_enabled(std::string_view id, bool on) {
-    if (!approvals) return;
+    if (!approvals || approvals->read_only()) return;
     std::lock_guard lock(rows_mutex);
     for (const auto& row : rows)
         if (row.id == id) {
@@ -1072,7 +1093,7 @@ void set_enabled(std::string_view id, bool on) {
 }
 
 void set_server_only(std::string_view id, bool on) {
-    if (!host) return;
+    if (!host || (approvals && approvals->read_only()) || splitscreen_paths::is_guest_process()) return;
     if (!server_scope::set(mods_root(), id, on)) {
         logging::log(logging::Level::warning, logging::Channel::plugins, "Plugins: {} could not be saved as {}.", id,
                      on ? "a server's plugin" : "your own plugin");

@@ -44,6 +44,9 @@ std::vector<BoardShape> make_board_shapes(const std::filesystem::path& data_root
 // (With another way to read the game's documents, for the tests' made-up ones: board_shape_maker.h.)
 std::vector<BoardShape> make_board_shapes(const std::filesystem::path& data_root, const Mod& owner, const std::vector<Mod>& variants,
                                           std::vector<std::string>& notes, const DocumentCodec& documents) noexcept;
+// Read-only counterpart to make_board_shapes: reads cached records only and skips building on a miss.
+std::vector<BoardShape> read_board_shapes(const std::filesystem::path& data_root, const Mod& owner, const std::vector<Mod>& variants,
+                                          std::vector<std::string>& notes) noexcept;
 // The folders of the shapes that are kept of `variants`, all of which the game has together; empty when they are merged in
 // place, or when nothing was made of one of them yet. Only looks.
 std::vector<std::filesystem::path> kept_board_shapes(const std::filesystem::path& data_root, const Mod& owner,

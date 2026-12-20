@@ -2985,6 +2985,23 @@ void plugin_approval_follows_the_plugins_own_files() {
     check(again.state("pack", "1-changed") == Approval::on && again.state("pack", "1-a") == Approval::asking,
           "The answer moved to the new files, so the old ones ask again");
 
+    {
+        const auto read_file_bytes = [](const std::filesystem::path& path) {
+            std::ifstream in(path, std::ios::binary);
+            return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        };
+        const auto before = read_file_bytes(file);
+        Approvals ro(file, true);
+        check(ro.read_only(), "Read-only approvals reports read_only");
+        ro.set_developer(true);
+        check(!ro.developer(), "Read-only approvals refuses developer mode");
+        check(ro.state("pack", "1-changed") == Approval::on, "Read-only approvals keeps matching approval");
+        check(ro.state("pack", "1-mutated") == Approval::asking, "Read-only approvals does not rewrite on fingerprint change");
+        ro.set("new-plugin", "9-z", true);
+        check(ro.state("new-plugin", "9-z") == Approval::asking, "Read-only approvals refuses set()");
+        check(read_file_bytes(file) == before, "Read-only approvals never modifies the file on disk");
+    }
+
     const auto groups = permission_groups(parse_manifest(manifest(R"("net.http", "audio", "files", "audio.ui", "settings.write", "storage")")));
     check(groups.size() == 5 && groups[0].risk == Risk::red && groups[1].risk == Risk::red && groups[2].risk == Risk::amber &&
               groups[3].risk == Risk::grey && groups[4].risk == Risk::grey,

@@ -3,6 +3,8 @@
 #include "input_capture.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Game/Input/controller_bindings.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
+#include "Extension/Splitscreen/splitscreen_model.h"
 #include <array>
 #include <cfloat>
 #include <climits>
@@ -129,6 +131,7 @@ void request_window_cursor_sync(HWND window) {
 }
 
 void sync_menu_cursor(bool release) {
+    if (dingosdk::splitscreen::guest_blocks_cursor_mutation(dingosdk::splitscreen::is_guest())) return;
     auto& s = state();
     bool changed{};
     const auto window = s.window.load();
@@ -166,6 +169,7 @@ void sync_menu_cursor(bool release) {
 }
 
 BOOL WINAPI clip_cursor(const RECT* rectangle) {
+    if (dingosdk::splitscreen::guest_blocks_cursor_mutation(dingosdk::splitscreen::is_guest())) return TRUE;
     auto& s = state();
     std::lock_guard lock(s.cursor_mutex);
     const auto native = original<ClipCursorFn>(s.clip_cursor);
@@ -185,6 +189,7 @@ BOOL WINAPI clip_cursor(const RECT* rectangle) {
 }
 
 BOOL WINAPI set_cursor_pos(int x, int y) {
+    if (dingosdk::splitscreen::guest_blocks_cursor_mutation(dingosdk::splitscreen::is_guest())) return TRUE;
     if (block_polled_input()) return TRUE;
     return original<SetCursorPosFn>(state().set_cursor_pos)(x, y);
 }

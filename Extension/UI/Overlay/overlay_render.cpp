@@ -14,6 +14,7 @@
 #include "viewmodel.h"
 #include "park_previews.h"
 #include "chat_emotes.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 #include "input_capture.h"
 #include "cursor.h"
 #include <algorithm>
@@ -415,7 +416,9 @@ bool setup_graphics() {
     };
     const auto emote_count = reserve_chat_emotes(*ImGui::GetIO().Fonts, left());
     reserve_game_images(*ImGui::GetIO().Fonts, left());
-    const auto preview_count = load_park_previews(*ImGui::GetIO().Fonts, left());
+    const auto preview_count = dingosdk::splitscreen::is_guest()
+        ? std::size_t{0}
+        : load_park_previews(*ImGui::GetIO().Fonts, left());
     fill_chat_emotes(*ImGui::GetIO().Fonts);
     fill_game_images(*ImGui::GetIO().Fonts);
     if (emote_count)

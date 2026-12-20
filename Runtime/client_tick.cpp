@@ -56,6 +56,7 @@
 #include "Engine/Vfs/mod_catalog.h"
 #include "Engine/Vfs/mod_list.h"
 #include "Engine/Vfs/mod_merge.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 #include "Extension/Skater/ai_skaters.h"
 #include "Extension/World/world_entities.h"
 #include "Extension/World/owned_bodies.h"
@@ -174,7 +175,9 @@ void apply_performance_settings() {
     next_attempt = now + 500;
     try {
         const auto jobs = std::to_string(
-            under_macos_wine() ? 2u : std::clamp(std::thread::hardware_concurrency() / 2, 2u, 8u));
+            (under_macos_wine() || dingosdk::splitscreen::is_guest())
+                ? 2u
+                : std::clamp(std::thread::hardware_concurrency() / 2, 2u, 8u));
         const std::array<std::pair<const char*, std::string>, 13> settings{{
             {"DingoTelemetry.Enable", "0"},
             {"DingoTelemetry.EnablePlayerTickEvents", "0"},
@@ -2151,7 +2154,7 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
             dingosdk::trainer::tick(r.base, client, multiplayer_ready, r.catalog_level.empty() ? r.last_level : r.catalog_level);
             dingosdk::bonecam::tick_bone_cam(r.base,client,multiplayer_ready);
         }
-        {
+        if (!dingosdk::splitscreen::is_guest()) {
             DINGO_PROFILE_ZONE("tick/Steam friend join");
             dingosdk::multiplayer::tick_steam_friend_join();
         }

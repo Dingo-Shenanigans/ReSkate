@@ -5,8 +5,10 @@
 #include "Engine/Game/Abi/native_data.h"
 #include "Engine/Game/Build/20260929/engine.h"
 #include "Engine/Game/World/custom_level_manifest.h"
+#include "Engine/Core/Platform/game_instance.h"
 #include "Engine/Core/Platform/memory.h"
 #include "Engine/Core/Platform/path_text.h"
+#include "Engine/Core/Platform/splitscreen_paths.h"
 #include "Engine/Game/Build/20260929/live_mods.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Vfs/builtin_packs.h"
@@ -356,6 +358,13 @@ void set_status(std::string text, logging::Level level = logging::Level::info) {
     last_status = std::move(text);
 }
 
+std::filesystem::path executable_directory() {
+    std::array<wchar_t, 32768> module_path{};
+    const auto length = GetModuleFileNameW(nullptr, module_path.data(), static_cast<DWORD>(module_path.size()));
+    if (!length || length >= module_path.size()) return {};
+    return std::filesystem::path(std::wstring(module_path.data(), length)).parent_path();
+}
+
 // The mods as they are on disk now, merged. As at launch (mods::load_catalog): a mod that cannot be merged
 // cleanly is left out and the others merged again without it, so applying mods now never loads one a restart
 // would not.
@@ -397,6 +406,18 @@ mods::Catalog merge_installed(const std::vector<std::string> &before, mods::Merg
 }
 
 void apply_now(mods::VariantChoice requested) {
+    if (splitscreen_paths::is_guest_process()) {
+        merging = false;
+        return;
+    }
+    const auto data_root = mods::engine_data_root();
+    game_instance::MergeGuard merge_guard(data_root);
+    const auto game_dir = executable_directory();
+    if (!game_dir.empty() && game_instance::any_guest_running(game_dir)) {
+        set_status("mods cannot be applied while splitscreen guests are running", logging::Level::warning);
+        merging = false;
+        return;
+    }
     const auto started = GetTickCount64();
     const auto before = applied_mods();
     mods::MergeReport report;
@@ -525,6 +546,11 @@ void run(mods::VariantChoice requested) {
     }
 }
 std::string start_apply(bool reload_level, mods::VariantChoice requested) {
+    if (splitscreen_paths::is_guest_process())
+        return "Splitscreen guests cannot apply mods; apply mods on Player 1.";
+    const auto game_dir = executable_directory();
+    if (!game_dir.empty() && game_instance::any_guest_running(game_dir))
+        return "Mods cannot be applied while splitscreen guests are running.";
     if (!layout_objects().manager) return "No merged mod patch was mounted at launch; restart the game to load mods.";
     if (merging.exchange(true)) return "Mods are already being applied.";
     {

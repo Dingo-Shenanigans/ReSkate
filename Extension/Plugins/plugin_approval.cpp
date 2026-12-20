@@ -415,7 +415,8 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
     return text;
 }
 
-Approvals::Approvals(std::filesystem::path file) : file_(std::move(file)) {
+Approvals::Approvals(std::filesystem::path file, bool read_only)
+    : read_only_(read_only), file_(std::move(file)) {
     try {
         std::ifstream input(file_, std::ios::binary);
         const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
@@ -431,7 +432,7 @@ Approval Approvals::state(std::string_view id, std::string_view fingerprint) {
     const auto found = records_.find(id);
     if (found == records_.end()) return Approval::asking;
     if (found->second.fingerprint != fingerprint) {
-        if (!developer_) return Approval::asking;
+        if (read_only_ || !developer_) return Approval::asking;
         const bool on = found->second.on;
         lock.unlock();
         set(id, fingerprint, on);
@@ -441,6 +442,7 @@ Approval Approvals::state(std::string_view id, std::string_view fingerprint) {
 }
 
 void Approvals::set(std::string_view id, std::string_view fingerprint, bool on) {
+    if (read_only_) return;
     std::lock_guard lock(mutex_);
     records_[std::string(id)] = {std::string(fingerprint), on};
     auto json = Json::object();

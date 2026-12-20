@@ -300,13 +300,15 @@ add_library(dingosdk_runtime SHARED
     Extension/Progression/fixed_stop_entitlement_observation.cpp
     Extension/Progression/neighborhood_unlock_override.cpp
     Extension/Boot/user_data_redirect.cpp
+    Extension/Boot/instance_guard.cpp
     Extension/Boot/offline_local_settings.cpp
     Extension/Boot/ea_app_block.cpp
     Extension/Boot/ea_service_block.cpp
     Extension/Boot/eadp_errors_arena.cpp
     Extension/Boot/descriptor_heap_size.cpp
     Extension/Rendering/frame_generation_retain.cpp
-    Extension/Boot/game_fatal_dump.cpp)
+    Extension/Boot/game_fatal_dump.cpp
+    Extension/Splitscreen/splitscreen_service.cpp)
 
 # The research tools that are whole files (cmake/ProjectOptions.cmake, DINGOSDK_DEV_TOOLS): `ui dump`
 # and `capture depth`. The rest are guarded where they are.
