@@ -63,6 +63,7 @@
 #include "Extension/Trainer/trainer.h"
 #include "Extension/World/level_loading.h"
 #include "Extension/World/loading_screen.h"
+#include "Extension/Rendering/graphics_labels.h"
 #include <Windows.h>
 #include <dxgi1_4.h>
 #include <Psapi.h>
@@ -1918,6 +1919,9 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
             // Plugins' clips on the skater's body (reskate.animation).
             if (state == 13 || state == 21) dingosdk::plugins::tick_plugin_animation(r.base, client);
             dingosdk::plugins::tick_plugin_sounds(r.base, client, state == 13 || state == 21);
+        }
+        if (!loading && (state == 13 || state == 21)) {
+            (void)dingosdk::consume_pending_tier_rebuild();
         }
         if (state == 13 || state == 21) {
             DINGO_PROFILE_ZONE("tick/camera view");
