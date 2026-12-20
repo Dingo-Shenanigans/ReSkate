@@ -230,6 +230,15 @@
       "steamuniverse.h": "2b9c0834ae5a71eac07e6d415ded853c0d0ce3bd91f3e6991597973ed3dee394"
     }
   },
+  "stb_vorbis": {
+    "repository": "https://github.com/nothings/stb",
+    "revision": "033efa1bcb750136ac98e997d53833b758e0089b",
+    "configuration": "Unmodified single file. Built with STB_VORBIS_NO_STDIO, STB_VORBIS_NO_PUSHDATA_API and STB_VORBIS_NO_COMMENTS.",
+    "files": {
+      "stb_vorbis.c": "97a8febc738e6a29fafc8d8bc557c7f17ad3db7ba6544485f59395cc6008b764",
+      "LICENSE.txt": "eb36e45c704dd0b59730115523e089b051852625b4db0a6fe76c991900af20e7"
+    }
+  },
   "lz4": {
     "repository": "https://github.com/lz4/lz4",
     "version": "1.10.0",

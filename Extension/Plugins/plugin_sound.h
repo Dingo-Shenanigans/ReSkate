@@ -9,7 +9,7 @@
 #include <string>
 #include <string_view>
 
-// Plugins' sounds in the game (reskate.audio): their own WAVE files, or a synthesised motor, played
+// Plugins' sounds in the game (reskate.audio): their own WAVE and Ogg files, or a synthesised motor, played
 // through the game's positioned voice sound (Multiplayer/Voice/native_voice.h, as players' voices
 // are), so the level's mix, echo and walls apply. In a level only. Client thread.
 namespace dingosdk::plugin_sound {

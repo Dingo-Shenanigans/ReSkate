@@ -152,7 +152,7 @@ commands and a `Test/` folder.
 | `Trainer/` | trick trainer: waypoints, jumps, landings, presets |
 | `Travel/` | location travel |
 | `UI/` | the in-game UI (see below) |
-| `World/` | level loading, loading screens, time/atmosphere (and `time_of_day_lighting`: the shadow and sky caches held off after a change of time), population, park rotation, world layers, engine guards, native bodies plugins own, which can also carry the local skater |
+| `World/` | level loading, loading screens, time/atmosphere (and `time_of_day_lighting`: the shadow and sky caches held off after a change of time), population, park rotation, world layers, engine guards, native bodies plugins own, which can also carry the local skater, the game's background sounds kept quiet for plugins (`ambience`) |
 | `AnimationStudio/` | animation core |
 
 ### `Extension/Multiplayer/`
@@ -184,7 +184,7 @@ The Luau plugin host. A plugin is a folder in `Mods/` with a `reskate-plugin.jso
 - `plugin_vm`, `plugin_runtime`, `plugin_host` — the sandboxed Luau VM and plugin lifecycle.
 - `plugin_api*.cpp` — the `reskate.*` API (game, world, physics, UI, more); `plugin_game*`, `plugin_camera`, `plugin_joystick`.
 - `Test/` — the host tests, and in `Test/fixtures/` the plugins they load.
-- `plugin_ui`, `plugin_sound`, `plugin_wave`, `plugin_http`, `plugin_session_feed`, `plugin_wire` — pages, audio, HTTP, multiplayer messages.
+- `plugin_ui`, `plugin_sound`, `plugin_wave`, `plugin_stream_wave`, `plugin_music`, `plugin_vorbis` (Ogg), `plugin_http`, `plugin_session_feed`, `plugin_wire` — pages, audio, HTTP, multiplayer messages.
 - `plugin_picture`, `plugin_api_picture` — [`reskate.picture`](https://docs.reskate.dev/plugins/api/picture): a picture composed
   from drawing steps and written as a PNG, drawn off the client thread (WIC for pictures, DirectWrite for fonts; Windows only).
 - `plugin_zip_file` — a zip that is a file of a plugin's data folder ([`reskate.zip.list`, `reskate.files.unzip`](https://docs.reskate.dev/plugins/api/files)):
@@ -246,7 +246,7 @@ library linked into `ReSkate.dll`. It makes the game a Spotify Connect device. N
 ## `External/`
 
 Vendored libraries, versions and hashes in `External/manifest.json` and [External/README.md](External/README.md):
-Dear ImGui, Microsoft Detours, Luau, RapidJSON, spdlog, SQLite, LZ4, Zstandard, miniz, bcdec,
+Dear ImGui, Microsoft Detours, Luau, RapidJSON, spdlog, SQLite, LZ4, Zstandard, miniz, bcdec, stb_vorbis,
 Valve's Steam networking headers, and fonts (Montserrat, Permanent Marker).
 
 ## `assets/` and `config/`

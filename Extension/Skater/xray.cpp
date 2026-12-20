@@ -54,6 +54,11 @@ bool hide(std::string_view owner, bool on) {
     return true;
 }
 
+void watch_views() noexcept {
+    static bool tried{};
+    if (!tried && state().ready.load(std::memory_order_acquire)) tried = true, (void)enable_render_hooks();
+}
+
 void tick() noexcept {
     auto& s = state();
     if (!s.ready.load(std::memory_order_acquire)) return;

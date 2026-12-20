@@ -8,6 +8,7 @@
 #include "Extension/Rendering/plugin_effects.h"
 #include "Extension/Objects/placement_physics.h"
 #include "Extension/Skater/skater_movement.h"
+#include "Extension/World/ambience.h"
 #include "plugin_session_feed.h"
 #include "plugin_content.h"
 #include "plugin_font.h"
@@ -2009,7 +2010,10 @@ public:
         }
         return why;
     }
-    void prepare_world_views() override { world_views::prepare(base_); }
+    void prepare_world_views() override {
+        world_views::prepare(base_);
+        xray::watch_views(); // (which camera each view was drawn with is seen there)
+    }
     DoorwayState doorway_state(std::string_view plugin) override {
         const auto s = doorways::state(plugin);
         return {s.held, s.holes, s.crossings, s.last_from, s.last_ago_ms, s.why, s.carry};
@@ -2028,12 +2032,13 @@ public:
         ask.opening = view->opening;
         ask.shadows = view->shadows, ask.seen_through = view->seen_through;
         ask.keep_ms = view->keep_ms;
+        ask.depth = view->depth;
         ask.opening_right = view->opening_right, ask.opening_up = view->opening_up;
         return world_views::set(base_, plugin, slot, ask);
     }
     WorldViewState world_view_state(std::string_view plugin, int slot) override {
         auto s = world_views::status(plugin, slot);
-        return {std::move(s.state), std::move(s.why), s.width, s.height, s.age_ms, s.fitted};
+        return {std::move(s.state), std::move(s.why), s.width, s.height, s.age_ms, s.fitted, s.depth};
     }
     // ---- viewmodel -----------------------------------------------------------------------------------
     std::string viewmodel_load(std::string_view plugin, const std::filesystem::path& file, const std::vector<std::filesystem::path>& attachments) override {
@@ -2829,6 +2834,7 @@ public:
         return camera_shown_ ? std::string{} : camera_status_.empty() ? "waiting for the game's camera" : camera_status_;
     }
     void apply_camera(std::uintptr_t base, std::uintptr_t client, bool ready, bool phase, bool world_playing) {
+        ambience::tick(base);
         // A plugin's world shader only over a level in play, with no game menu open (world_shader.h); and in the
         // replay editor, whose picture is the world, though the game counts it a menu.
         const bool replay = base && multiplayer::replay_editor_open(base);
@@ -2874,6 +2880,16 @@ public:
         }
         multiplayer::set_foot_sounds_quiet(!foot_quieters_.empty());
         return {};
+    }
+    std::string ambience_sounds(std::string_view plugin, bool on) override {
+        if (on) {
+            if (const auto found = ambience_quieters_.find(plugin); found != ambience_quieters_.end()) ambience_quieters_.erase(found);
+            (void)ambience::set_quiet(!ambience_quieters_.empty()); // (another plugin's quiet is no word against this one's)
+            return {};
+        }
+        ambience_quieters_.insert(std::string(plugin));
+        // (One answered why not stays asked for: what was not found yet may be found later.)
+        return ambience::set_quiet(true);
     }
     std::string freeze(std::string_view plugin, bool on) override {
         const bool before = !freezers_.empty();
@@ -2932,6 +2948,10 @@ public:
         if (const auto found = foot_quieters_.find(plugin); found != foot_quieters_.end()) {
             foot_quieters_.erase(found);
             multiplayer::set_foot_sounds_quiet(!foot_quieters_.empty());
+        }
+        if (const auto found = ambience_quieters_.find(plugin); found != ambience_quieters_.end()) {
+            ambience_quieters_.erase(found);
+            (void)ambience::set_quiet(!ambience_quieters_.empty());
         }
         grind_target::release(plugin);
         input::gameplay_options().release(plugin);
@@ -3270,6 +3290,7 @@ private:
         for (const auto& [name, keeps] : air_quieters_) flicks = flicks && keeps;
         multiplayer::set_air_sounds_quiet(!air_quieters_.empty(), flicks);
     }
+    std::set<std::string, std::less<>> ambience_quieters_; // the plugins keeping the game's background quiet (ambience_sounds)
     std::set<std::string, std::less<>> foot_quieters_; // the plugins keeping the footsteps quiet (skater_foot_sounds)
     std::map<std::string, bool, std::less<>> air_quieters_; // the plugins keeping the board quiet in the air, and whether each keeps flicks
     ULONGLONG hold_asked_{}; // when noclip was last asked for, for a hold (keep_hold)

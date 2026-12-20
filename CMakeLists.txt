@@ -583,7 +583,9 @@ option(DINGOSDK_BUILD_PLUGIN_TESTS "Build plugin host regression tests" OFF)
 if(DINGOSDK_BUILD_PLUGIN_TESTS)
     enable_testing()
     if(WIN32)
-        add_executable(dingosdk_stream_wave_tests Extension/Plugins/Test/stream_wave_tests.cpp Extension/Plugins/plugin_stream_wave.cpp)
+        add_executable(dingosdk_stream_wave_tests Extension/Plugins/Test/stream_wave_tests.cpp Extension/Plugins/plugin_stream_wave.cpp
+            Extension/Plugins/plugin_vorbis.cpp)
+        target_link_libraries(dingosdk_stream_wave_tests PRIVATE dingosdk_stb_vorbis)
         add_test(NAME stream_wave COMMAND dingosdk_stream_wave_tests)
     endif()
     add_executable(dingosdk_native_menu_observation_tests

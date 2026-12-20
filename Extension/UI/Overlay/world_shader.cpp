@@ -69,11 +69,11 @@ constexpr DXGI_FORMAT stencil_copy_format = DXGI_FORMAT_R8_UINT;
 // table (root parameter 4).
 constexpr UINT memory_views_first = 5;
 constexpr UINT views_each = memory_views_first + static_cast<UINT>(most_layers);
-// After every part's views, the world views' pictures (t8 and t9, reskate.world.view): a pair for each part, as the rest
-// are, a table of its own (root parameter 5). A null view without a picture; a part's pair is written again only when a
-// view's picture is another texture, and only as that part is recorded again, so a list in flight keeps the pair it was
-// recorded with (one pair for every draw was rewritten under lists still waiting on the GPU when a view's copy was made anew).
-constexpr UINT world_view_views = static_cast<UINT>(world_views::most);
+// After every part's views, the world views' pictures (t8 and t9, reskate.world.view) and their depths (t10 and t11): a
+// set for each part, as the rest are, a table of its own (root parameter 5). A null view without one; one of a part's is
+// written again only when it is another texture, and only as that part is recorded again, so a list in flight keeps the set
+// it was recorded with (one for every draw was rewritten under lists still waiting on the GPU when a view's copy was made anew).
+constexpr UINT world_view_views = 2 * static_cast<UINT>(world_views::most);
 // The local skater's body coordinates (t5, body_reach): a float target the size of the picture, with a depth of its own
 // for the front-most, drawn from the x-ray's skeleton.
 constexpr DXGI_FORMAT body_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -533,10 +533,10 @@ struct Shared {
     std::uint64_t last_drawn_frame{~std::uint64_t{0}};
     ComPtr<ID3D12DescriptorHeap> views, targets;
     // Which picture each part's t8 and t9 are a view of (0: none).
-    std::array<std::array<std::uint64_t, world_views::most>, detail::views_parts> world_view_generation{};
+    std::array<std::array<std::uint64_t, world_view_views>, detail::views_parts> world_view_generation{};
     // And the picture itself, held while a list may read it through that part's view: the one before is retired (let go
     // of once the GPU is past every list that can use it).
-    std::array<std::array<ComPtr<ID3D12Resource>, world_views::most>, detail::views_parts> world_view_held{};
+    std::array<std::array<ComPtr<ID3D12Resource>, world_view_views>, detail::views_parts> world_view_held{};
     ComPtr<ID3D12RootSignature> root;
     // The plugin's shader's pipelines, by its program and the picture's format.
     std::map<std::tuple<std::uint64_t, DXGI_FORMAT, bool>, ComPtr<ID3D12PipelineState>> pipelines; // (with a second target: a memory)
@@ -1222,7 +1222,7 @@ float ps_measure(Interpolated input) : SV_Target {
 UINT world_views_first(std::size_t part) {
     return views_each * static_cast<UINT>(detail::views_parts) + world_view_views * static_cast<UINT>(part);
 }
-// A world view's picture (t8 or t9) of a part in the heap: its texture, or a null view.
+// A world view's picture (t8 or t9) or depth (t10 or t11) of a part in the heap: its texture, or a null view.
 void write_world_view(Shared& s, std::size_t part, std::size_t index, ID3D12Resource* texture, DXGI_FORMAT format) {
     D3D12_SHADER_RESOURCE_VIEW_DESC view{};
     view.Format = format;
@@ -1254,7 +1254,7 @@ bool build_root(Shared& s) {
     memory_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     memory_range.NumDescriptors = 1;
     memory_range.BaseShaderRegister = 7;
-    // t8 and t9, the world views' pictures: a table of their own, the same for every draw.
+    // t8 and t9, the world views' pictures, and t10 and t11, their depths: a table of their own, the same for every draw.
     D3D12_DESCRIPTOR_RANGE world_views_range{};
     world_views_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     world_views_range.NumDescriptors = world_view_views;
@@ -1477,8 +1477,8 @@ bool build_list(Shared& s) {
         }
         s.world_view_generation = {};
         for (std::size_t part = 0; part < detail::views_parts; ++part)
-            for (std::size_t i = 0; i < world_views::most; ++i) {
-                write_world_view(s, part, i, nullptr, DXGI_FORMAT_R8G8B8A8_UNORM);
+            for (std::size_t i = 0; i < world_view_views; ++i) {
+                write_world_view(s, part, i, nullptr, i < world_views::most ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R32_FLOAT);
                 if (s.world_view_held[part][i]) retire(s, s.world_view_held[part][i]);
                 s.world_view_held[part][i].Reset();
             }
@@ -2502,23 +2502,29 @@ void fill_slice(Shared& s, Asked& a, const Drawn& drawn, std::uint8_t* slice, Da
         const auto scene_desc = s.scene_depth->GetDesc();
         scene_width = static_cast<float>(scene_desc.Width), scene_height = static_cast<float>(scene_desc.Height);
     }
-    // The world views (reskate.world.view): each one's camera as its picture was asked, and its picture in t8 or t9 (the
-    // same for every layer).
+    // The world views (reskate.world.view): each one's camera as its picture was asked, and its picture in t8 or t9 and its
+    // depth in t10 or t11 (the same for every layer).
     std::array<float, view_floats * world_views::most> view_constants{};
+    const auto bind = [&](std::size_t i, const ComPtr<ID3D12Resource>& texture, DXGI_FORMAT format, std::uint64_t generation) {
+        if (generation == s.world_view_generation[part][i]) return;
+        write_world_view(s, part, i, texture.Get(), format);
+        s.world_view_generation[part][i] = generation;
+        if (s.world_view_held[part][i]) retire(s, s.world_view_held[part][i]);
+        s.world_view_held[part][i] = texture;
+    };
     for (std::size_t i = 0; i < world_views::most; ++i) {
         world_views::Picture p;
         const bool have = world_views::picture(static_cast<int>(i), p);
-        if (const std::uint64_t generation = have ? p.generation : 0; generation != s.world_view_generation[part][i]) {
-            write_world_view(s, part, i, have ? p.texture.Get() : nullptr, have ? p.format : DXGI_FORMAT_R8G8B8A8_UNORM);
-            s.world_view_generation[part][i] = generation;
-            if (s.world_view_held[part][i]) retire(s, s.world_view_held[part][i]);
-            s.world_view_held[part][i] = have ? p.texture : ComPtr<ID3D12Resource>{};
-        }
+        if (have) bind(i, p.texture, p.format, p.generation);
+        else bind(i, {}, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+        const bool depth = have && p.depth;
+        if (depth) bind(world_views::most + i, p.depth, p.depth_format, p.depth_generation);
+        else bind(world_views::most + i, {}, DXGI_FORMAT_R32_FLOAT, 0);
         if (!have) continue;
         float* const v = view_constants.data() + i * view_floats;
         const float row[view_floats] = {p.camera[0], p.camera[1], p.camera[2],  p.focal,  p.camera[3], p.camera[4],  p.camera[5], p.width,
                                         p.camera[6], p.camera[7], p.camera[8],  p.height, p.camera[9], p.camera[10], p.camera[11], 1.0f,
-                                        p.fit_x,     p.fit_y,     0,            0};
+                                        p.fit_x,     p.fit_y,     depth ? p.near_plane : 0.0f, depth ? 1.0f : 0.0f};
         std::memcpy(v, row, sizeof(row));
     }
     for (std::size_t layer = 0; layer < drawn.count; ++layer) {

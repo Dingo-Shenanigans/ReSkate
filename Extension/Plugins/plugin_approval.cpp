@@ -101,7 +101,7 @@ constexpr Capability capabilities[] = {
     {"music.listen", "SOUND", Risk::grey, "Read your music's loudness, spectrum and beat"},
     // Amber, though it only reads: other players' voice chat is in the game's sound.
     {"game.listen", "SOUND", Risk::amber, "Read the loudness, spectrum and beat of all the game's sound, voice chat included"},
-    {"audio", "SOUND", Risk::grey, "Play, stop and adjust sounds"},
+    {"audio", "SOUND", Risk::grey, "Play, stop and adjust sounds, and keep the game's background sounds quiet"},
     {"audio.ui", "SOUND", Risk::grey, "Play interface sounds"},
     {"files", "FILES", Risk::amber, "Read and write files in its own data folder"},
     // Red: files outside the Mods folder, where the player's own things may be.
@@ -365,7 +365,7 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
             else if (has("music")) actions.push_back("read and control music playback");
             else if (has("music.listen")) actions.push_back(game_too ? "hear your music's and the game's loudness and beat, voice chat included" : "hear your music's loudness and beat");
             if (game_too && !has("music.listen")) actions.push_back("hear the game's loudness and beat, voice chat included");
-            if (has("audio")) actions.push_back("play, stop, and adjust sounds");
+            if (has("audio")) actions.push_back("play, stop, and adjust sounds, and quiet the game's background");
             if (has("audio.ui")) actions.push_back("play interface sounds");
         } else if (group.category == "FILES") {
             actions.push_back("read and write files in its own data folder");
