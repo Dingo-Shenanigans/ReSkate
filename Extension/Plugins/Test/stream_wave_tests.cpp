@@ -150,6 +150,32 @@ int main() {
                 ogg &= got == 4000 - from && std::equal(part.begin(), part.begin() + static_cast<std::ptrdiff_t>(got), all.begin() + from) && again->back();
             }
         }
+        // A loop, of a few frames or of many, in blocks of any size: the tone to its end, and on from its start again without a
+        // frame too many or too few.
+        const std::atomic<bool> stop{}, stopped{true};
+        for (const auto& [first, end] : {std::pair{0u, 1u}, {0u, 4000u}, {700u, 701u}, {700u, 707u}, {700u, 1500u}, {2000u, 3999u}, {3990u, 4000u}})
+            for (const std::size_t room : {1u, 5u, 64u, 800u, 3200u}) {
+                const auto again = dingosdk::plugins::Vorbis::open(wave->ogg, why);
+                if (!again) return std::cerr << "Ogg music does not open again\n", 1;
+                dingosdk::plugins::VorbisRun run(*again, true, first, end);
+                std::vector<std::int16_t> block(room);
+                bool more = true;
+                std::size_t at = 0;
+                for (int blocks = 0; blocks < 12 || at < 9000; ++blocks, at += room) {
+                    ogg &= run.read(block, more, stop) == room && more;
+                    for (std::size_t i = 0; i < room; ++i)
+                        ogg &= block[i] == all[at + i < end ? at + i : first + (at + i - first) % (end - first)];
+                    if (!ogg) break;
+                }
+                ogg &= run.read(block, more, stopped) == 0 && more;
+            }
+        // And played once: to its end, and no more after it.
+        const auto once = dingosdk::plugins::Vorbis::open(wave->ogg, why);
+        if (!once) return std::cerr << "Ogg music does not open again\n", 1;
+        dingosdk::plugins::VorbisRun run(*once, false, 0, 4000);
+        std::vector<std::int16_t> block(3000);
+        bool more = true;
+        ogg &= run.read(block, more, stop) == 3000 && more && run.read(block, more, stop) == 1000 && !more;
     } else {
         ogg = false;
     }

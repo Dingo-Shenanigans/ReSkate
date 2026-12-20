@@ -74,4 +74,33 @@ bool Vorbis::back() noexcept {
     at_ = kept_at_;
     return true;
 }
+std::size_t VorbisRun::read(std::span<std::int16_t> block, bool& more, const std::atomic<bool>& stop) {
+    const std::size_t channels = sound_.channels(), room = block.size() / channels;
+    std::size_t made = 0;
+    while (made < room && !stop.load(std::memory_order_acquire)) {
+        // (The first time through, the loop's start is kept as it is come to.)
+        if (loop_ && !sound_.kept() && at_ == first_) sound_.keep(), since_ = 0;
+        const auto until = loop_ && !sound_.kept() ? first_ : end_;
+        const auto want = std::min<std::size_t>(room - made, until - at_);
+        const auto got = want ? sound_.read(block.subspan(made * channels, want * channels)) : 0;
+        made += got;
+        at_ += static_cast<std::uint32_t>(got);
+        since_ += got;
+        if (got) continue;
+        // (Its end, or where a damaged file breaks off. A loop with nothing in it is the end too.)
+        if (!loop_ || !since_ || !sound_.back()) {
+            more = false;
+            break;
+        }
+        // (A loop all in this block is the same again as often as it still fits: copied, not decoded. Turning back costs a
+        // copy of all the decoder works in, and one of a few frames would turn thousands of times in a block.)
+        if (since_ <= made)
+            for (; room - made >= since_; made += since_)
+                std::copy_n(block.begin() + static_cast<std::ptrdiff_t>((made - since_) * channels), since_ * channels,
+                            block.begin() + static_cast<std::ptrdiff_t>(made * channels));
+        at_ = first_;
+        since_ = 0;
+    }
+    return made;
+}
 }
