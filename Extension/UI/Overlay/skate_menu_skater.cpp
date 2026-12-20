@@ -447,14 +447,18 @@ void style_tab(SkateMenu& menu, const Model& model, const CallbacksV3&) {
 } // namespace
 
 void skater_page(SkateMenu& menu, const Model& model, const CallbacksV3& callbacks) {
-    category_tabs(menu, menu.skater_tab, {"FREECAM", "FIRST PERSON", "CHEATS", "STYLE"}, "skater-tabs");
+    const auto* plugin_tab = category_tabs_with_plugins(menu, menu.skater_tab, {"FREECAM", "FIRST PERSON", "CHEATS", "STYLE"}, "overlay.skater", "skater-tabs");
     ImGui::PushID(menu.skater_tab);
     ImGui::BeginChild("skater-tab", ImVec2(0, page_body_height(menu)), ImGuiChildFlags_NavFlattened);
-    switch (menu.skater_tab) {
-    case 0: camera_controls(menu, model, callbacks); break;
-    case 1: first_person_controls(menu, model, callbacks); break;
-    case 2: cheats_tab(menu, model, callbacks); break;
-    default: style_tab(menu, model, callbacks); break;
+    if (plugin_tab) {
+        draw_plugin_tab(menu, *plugin_tab);
+    } else {
+        switch (menu.skater_tab) {
+        case 0: camera_controls(menu, model, callbacks); break;
+        case 1: first_person_controls(menu, model, callbacks); break;
+        case 2: cheats_tab(menu, model, callbacks); break;
+        default: style_tab(menu, model, callbacks); break;
+        }
     }
     ImGui::EndChild();
     ImGui::PopID();

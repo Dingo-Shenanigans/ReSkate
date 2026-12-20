@@ -12,6 +12,7 @@
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/launcher_support.h"
 #include "Extension/Profile/local_profile_runtime.h"
+#include "Extension/Plugins/plugin_ui.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/engine.h"
 #include "Engine/Game/Build/20260929/native_menu.h"
@@ -171,7 +172,18 @@ unsigned social_index(const Context& context, Value menu) {
     const auto list = context.path(menu, {content, items});
     unsigned count{}, stride{};
     context.array(list, 16, count, stride);
-    return find_tab(context, list, count, social_tab_label).value_or(social_tab_index);
+    const auto found = find_tab(context, list, count, social_tab_label);
+    if (found) return *found;
+    // When Social is absent (offline mode), fall back to any valid resident page.
+    const auto page_type = context.type(page);
+    for (unsigned i = 0; i < count; ++i) {
+        try {
+            const auto item = context.element(list, i);
+            const auto widget = read<Widget>(context.address(context.field(item, content)));
+            if (widget.data.handle && context.type_of(widget.data.handle) == page_type) return i;
+        } catch (...) {}
+    }
+    return count > 1 ? 1 : 0;
 }
 // Each time the pause menu opens the game rebuilds its native tabs (new keys,
 // the Store back in place) without ours and selects its default slot. Remember
@@ -312,7 +324,13 @@ void insert(const Context& context) {
     }
     bool has_tools{};
     { std::lock_guard callbacks_lock(callbacks_mutex); has_tools = tools_callbacks.read_model != nullptr; }
-    const bool offline = launcher::offline_mode();
+    const bool has_social_plugin_tabs = [&] {
+        const auto tabs = plugin_ui::latest_tabs();
+        return tabs && std::any_of(tabs->begin(), tabs->end(), [](const plugin_ui::TabEntry& t) {
+            return t.target == "pause.social";
+        });
+    }();
+    const bool offline = launcher::offline_mode() && !has_social_plugin_tabs;
     const auto missing = menu_view::missing_tabs(keys, our_key, has_tools, !offline);
     // Offline, the Multiplayer tab whose key ends the scan above never exists.
     if (offline && missing.empty()) return;

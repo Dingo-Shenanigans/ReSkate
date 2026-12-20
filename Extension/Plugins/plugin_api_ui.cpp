@@ -107,12 +107,16 @@ plugin_ui::Style style_of(lua_State* L, int index) {
     lua_pop(L, 1);
     return style;
 }
-const plugin_ui::Action* pending(Plugin& plugin, const std::vector<plugin_ui::Action>& actions, const std::string& panel,
+const plugin_ui::Action* pending(Plugin& plugin, std::vector<plugin_ui::Action>& actions, const std::string& panel,
                                  const std::string& widget) {
     (void)plugin;
     const auto found = std::find_if(actions.rbegin(), actions.rend(),
         [&](const auto& action) { return action.panel == panel && action.widget == widget; });
-    return found == actions.rend() ? nullptr : &*found;
+    if (found == actions.rend()) return nullptr;
+    thread_local plugin_ui::Action consumed;
+    consumed = *found;
+    actions.erase(std::next(found).base());
+    return &consumed;
 }
 }
 
@@ -582,19 +586,27 @@ struct UiApi {
     }
 
     // ---- menu: panels ----------------------------------------------------------------------
-    // menu.page(title, build): the plugin's own page in the menu's PLUGINS section, `title` its name
+    // menu.page(title, [opts,] build): the plugin's own page in the menu's PLUGINS section, `title` its name
     // there. Its panels show on it as cards, under what the page builds.
     static int page(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "menu", "reskate.menu.page");
         const auto title = checked_text(L, 1, 24, "a page's title");
-        luaL_checktype(L, 2, LUA_TFUNCTION);
+        int fn_idx = 2;
+        int cols = 0;
+        if (lua_istable(L, 2)) {
+            fn_idx = 3;
+            lua_getfield(L, 2, "columns");
+            if (lua_isnumber(L, -1)) cols = std::clamp(static_cast<int>(lua_tointeger(L, -1)), 1, 2);
+            lua_pop(L, 1);
+        }
+        luaL_checktype(L, fn_idx, LUA_TFUNCTION);
         if (title.empty()) luaL_argerror(L, 1, "a page needs a title");
         if (plugin.page_) luaL_error(L, "a plugin has one page");
         for (const auto& entry : plugin.panels_)
             if (entry.title == title) luaL_error(L, "the panel \"%s\" has the page's title", title.c_str());
-        lua_pushvalue(L, 2);
-        plugin.page_ = Plugin::PanelEntry{title, lua_ref(L, -1)};
+        lua_pushvalue(L, fn_idx);
+        plugin.page_ = Plugin::PanelEntry{title, lua_ref(L, -1), 0, 0.f, cols};
         lua_pop(L, 1);
         return 0;
     }
@@ -611,6 +623,72 @@ struct UiApi {
         lua_pushvalue(L, 2);
         plugin.panels_.push_back({title, lua_ref(L, -1)});
         lua_pop(L, 1);
+        return 0;
+    }
+    // menu.tab(target, title, [opts,] build): registers a plugin-owned tab inside a Pause Menu or Insert Overlay strip.
+    static int tab(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "menu", "reskate.menu.tab");
+        const auto raw_target = checked_text(L, 1, 40, "a tab's target");
+        const auto target = plugin_ui::normalize_tab_target(raw_target);
+        if (target.empty())
+            luaL_argerror(L, 1, "target is \"pause.social\", \"pause.mod_options\", \"pause.mod_manager\", \"overlay.multiplayer\", \"overlay.skater\", \"overlay.world\", \"overlay.build\", \"overlay.settings\" or \"overlay.hub\"");
+        const auto title = checked_text(L, 2, 24, "a tab's title");
+        if (title.empty()) luaL_argerror(L, 2, "a tab needs a title");
+        int fn_idx = 3;
+        int cols = 0;
+        int order = 0;
+        std::string after;
+        bool visible = true;
+        int visible_fn = 0;
+        if (lua_istable(L, 3)) {
+            fn_idx = 4;
+            lua_getfield(L, 3, "columns");
+            if (lua_isnumber(L, -1)) cols = std::clamp(static_cast<int>(lua_tointeger(L, -1)), 1, 2);
+            lua_pop(L, 1);
+            lua_getfield(L, 3, "order");
+            if (lua_isnumber(L, -1)) order = std::clamp(static_cast<int>(lua_tointeger(L, -1)), -1000, 1000);
+            lua_pop(L, 1);
+            lua_getfield(L, 3, "after");
+            if (!lua_isnil(L, -1)) after = checked_text(L, -1, 40, "opts.after");
+            lua_pop(L, 1);
+            lua_getfield(L, 3, "visible");
+            if (lua_isfunction(L, -1)) {
+                lua_pushvalue(L, -1);
+                visible_fn = lua_ref(L, -1);
+                lua_pop(L, 1);
+            } else if (!lua_isnil(L, -1)) {
+                visible = lua_toboolean(L, -1) != 0;
+            }
+            lua_pop(L, 1);
+        }
+        if (!lua_isfunction(L, fn_idx)) {
+            if (visible_fn) lua_unref(L, visible_fn);
+            luaL_checktype(L, fn_idx, LUA_TFUNCTION);
+        }
+        for (auto& existing : plugin.tabs_) {
+            if (existing.target == target && existing.title == title) {
+                if (existing.function) lua_unref(L, existing.function);
+                if (existing.visible_fn) lua_unref(L, existing.visible_fn);
+                lua_pushvalue(L, fn_idx);
+                existing.function = lua_ref(L, -1);
+                lua_pop(L, 1);
+                existing.columns = cols;
+                existing.order = order;
+                existing.after = std::move(after);
+                existing.visible = visible;
+                existing.visible_fn = visible_fn;
+                return 0;
+            }
+        }
+        if (plugin.tabs_.size() >= plugin.limits_.panels) {
+            if (visible_fn) lua_unref(L, visible_fn);
+            luaL_error(L, "more than %d tabs", static_cast<int>(plugin.limits_.panels));
+        }
+        lua_pushvalue(L, fn_idx);
+        const int fn_ref = lua_ref(L, -1);
+        lua_pop(L, 1);
+        plugin.tabs_.push_back({target, title, fn_ref, cols, order, std::move(after), visible, visible_fn});
         return 0;
     }
     static Plugin& building(lua_State* L) {
@@ -1103,7 +1181,7 @@ void UiApi::install(Plugin& plugin, lua_State* L) {
     lua_pop(L, 1);
 
     add_functions(L, "ui", {{"toast", F::toast}});
-    add_functions(L, "menu", {{"panel", F::panel}, {"page", F::page}});
+    add_functions(L, "menu", {{"panel", F::panel}, {"page", F::page}, {"tab", F::tab}});
     add_functions(L, "audio", {{"play_ui", F::play_ui}});
     add_functions(L, "mods", {{"installed", F::installed}, {"list", F::mods_list}, {"item_origins", F::item_origins}});
     add_functions(L, "session", {{"active", F::active}, {"is_dedicated", F::dedicated}, {"players", F::players}, {"me", F::me}, {"host", F::host}});

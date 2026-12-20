@@ -51,6 +51,8 @@ std::shared_ptr<const std::vector<plugin_ui::PageEntry>>& held_pages() {
 // One page or panel's widgets. A card opens with ui:card and closes at the next card or the end; a
 // panel is a card of its own, titled with its title.
 void draw_widgets(SkateMenu& menu, const plugin_ui::Panel& panel, double now) {
+    const bool prev_single = is_single_column_cards();
+    if (panel.columns == 1) set_single_column_cards(true);
     bool in_card = false;
     if (!panel.page) {
         begin_card(menu, "plugin-panel", panel.title.c_str());
@@ -246,6 +248,7 @@ void draw_widgets(SkateMenu& menu, const plugin_ui::Panel& panel, double now) {
         ImGui::PopID();
     }
     if (in_card) end_card();
+    set_single_column_cards(prev_single);
 }
 
 // A plugin's page body: its page first, then its panels as cards under it. False while it has
@@ -256,12 +259,26 @@ bool draw_plugin_panels(SkateMenu& menu, const std::string& plugin, double now) 
     bool any = false;
     for (const bool page : {true, false})
         for (const auto& panel : *panels) {
-            if (panel.screen || panel.page != page || panel.plugin != plugin) continue;
+            if (panel.screen || !panel.target.empty() || panel.page != page || panel.plugin != plugin) continue;
             any = true;
             ImGui::PushID(panel.title.c_str());
             draw_widgets(menu, panel, now);
             ImGui::PopID();
         }
+    return any;
+}
+
+bool draw_plugin_tab_panel(SkateMenu& menu, std::string_view target, std::string_view plugin, std::string_view title, double now) {
+    const auto panels = plugin_ui::latest_panels();
+    if (!panels) return false;
+    bool any = false;
+    for (const auto& panel : *panels) {
+        if (panel.screen || panel.target != target || panel.plugin != plugin || panel.title != title) continue;
+        any = true;
+        ImGui::PushID(panel.title.c_str());
+        draw_widgets(menu, panel, now);
+        ImGui::PopID();
+    }
     return any;
 }
 }
@@ -566,6 +583,62 @@ PausePluginPage pause_menu_plugin_page(SkateMenu& menu, const std::string& plugi
             std::erase_if(edits(), [&](const auto& item) { return now - item.second.at > 1.0; });
             ImGui::PushID(plugin.c_str());
             if (!draw_plugin_panels(menu, plugin, now)) note("Loading...");
+            ImGui::PopID();
+            focused_before = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+        }
+        ImGui::End();
+        ImGui::PopStyleColor();
+        const ImGuiID now_focused = ImGui::GetFocusID();
+        result.moved = input && now_focused && now_focused != heard && ImGui::GetCurrentContext()->NavCursorVisible;
+        heard = now_focused;
+        result.typing = ImGui::GetIO().WantTextInput;
+        result.busy = result.typing || ImGui::IsAnyItemActive() || any_popup();
+    });
+    return result;
+}
+
+void draw_plugin_tab(SkateMenu& menu, const plugin_ui::TabEntry& tab) {
+    plugin_ui::note_page_shown(tab.plugin);
+    const double now = ImGui::GetTime();
+    std::erase_if(edits(), [&](const auto& item) { return now - item.second.at > 1.0; });
+    ImGui::PushID(tab.plugin.c_str());
+    ImGui::PushID(tab.title.c_str());
+    if (!draw_plugin_tab_panel(menu, tab.target, tab.plugin, tab.title, now)) note("Loading...");
+    ImGui::PopID();
+    ImGui::PopID();
+}
+
+PausePluginPage pause_menu_plugin_tab(SkateMenu& menu, const plugin_ui::TabEntry& tab, ImVec2 a, ImVec2 b, float scale, bool input, bool take_focus) {
+    PausePluginPage result;
+    const auto tabs = plugin_ui::latest_tabs();
+    if (!tabs || std::ranges::none_of(*tabs, [&](const plugin_ui::TabEntry& t) {
+            return t.target == tab.target && t.plugin == tab.plugin && t.title == tab.title;
+        }))
+        return result;
+    result.shown = true;
+    draw_in_kit(menu, scale, [&] {
+        static bool focused_before = false;
+        static ImGuiID heard = 0;
+        const auto any_popup = [] { return ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel); };
+        if (input && (take_focus || (!focused_before && !any_popup()))) ImGui::SetNextWindowFocus();
+        ImGui::SetNextWindowPos(a);
+        ImGui::SetNextWindowSize(ImVec2(b.x - a.x, b.y - a.y));
+        ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
+                                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus;
+        if (!input) flags |= ImGuiWindowFlags_NoInputs;
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(0, 0, 0, 0));
+        if (ImGui::Begin("###pause-menu-plugin-tab", nullptr, flags)) {
+            if (input && take_focus && ImGui::GetCurrentContext()->NavWindow == ImGui::GetCurrentWindow()) {
+                ImGui::NavInitWindow(ImGui::GetCurrentWindow(), true);
+                ImGui::SetNavCursorVisible(true);
+            }
+            if (input) plugin_ui::note_page_shown(tab.plugin);
+            const double now = ImGui::GetTime();
+            std::erase_if(edits(), [&](const auto& item) { return now - item.second.at > 1.0; });
+            ImGui::PushID(tab.plugin.c_str());
+            ImGui::PushID(tab.title.c_str());
+            if (!draw_plugin_tab_panel(menu, tab.target, tab.plugin, tab.title, now)) note("Loading...");
+            ImGui::PopID();
             ImGui::PopID();
             focused_before = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
         }

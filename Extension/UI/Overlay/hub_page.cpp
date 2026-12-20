@@ -221,6 +221,8 @@ struct Hub {
     ULONGLONG join_asked{};
     std::string failed, failed_name; // why the last join did not get in, and where to; empty: nothing to say
     ULONGLONG notice_until{};
+    bool plugin_tab_active{}, plugin_tab_focus{}, plugin_tab_busy{};
+    int last_plugin_tab_section{-1}, last_plugin_tab_id{-1};
 };
 Hub &hub() {
     static Hub value;
@@ -2252,9 +2254,10 @@ void hub_frame(Hub &h, ImDrawList *draw, float u, ImVec2 a, ImVec2 z, float tabs
     if (ui.input && !typing_before) {
         // Back closes the game's menu, which takes a moment to say so: this goes at once.
         if (key_new(7) || (pressed & 0x2000)) {
-            if (on_mods && mods_hold_back(mods_page)) mods_back(h, mods_page), mods_page.hold_back_until = GetTickCount64() + 300, h.sound = sound_select;
+            if (h.plugin_tab_active && h.plugin_tab_busy) mods_page.hold_back_until = GetTickCount64() + 300;
+            else if (on_mods && mods_hold_back(mods_page)) mods_back(h, mods_page), mods_page.hold_back_until = GetTickCount64() + 300, h.sound = sound_select;
             else if (on_mods && guard_leave(mods_page)) offer_leave(mods_page), h.sound = sound_select;
-            else if (!on_mods || GetTickCount64() >= mods_page.hold_back_until) h.dismissed = true;
+            else if ((!on_mods && !h.plugin_tab_active) || GetTickCount64() >= mods_page.hold_back_until) h.dismissed = true;
         }
         const std::array<bool, 4> held{keys[0] || (ui.pad.buttons & 1), keys[1] || (ui.pad.buttons & 2), keys[2] || (ui.pad.buttons & 4), keys[3] || (ui.pad.buttons & 8)};
         const std::array<bool, 4> fresh{key_new(0) || (pressed & 1), key_new(1) || (pressed & 2), key_new(2) || (pressed & 4), key_new(3) || (pressed & 8)};
@@ -2267,7 +2270,8 @@ void hub_frame(Hub &h, ImDrawList *draw, float u, ImVec2 a, ImVec2 z, float tabs
                 if (held[static_cast<std::size_t>(i)]) direction = i, h.repeat_at = tick + 70;
         // A plugin's page on the Mod Manager has ImGui's own focus: the D-pad, the arrows and A are
         // its navigation's while it shows (State::hub_nav), and B still the page's way back.
-        const bool page_nav = on_mods && mods_imgui_nav(mods_page);
+        const bool drilled_plugin_nav = on_mods && mods_imgui_nav(mods_page);
+        const bool page_nav = drilled_plugin_nav || h.plugin_tab_active;
         if (direction >= 0 && !page_nav && (direction == 2 || direction == 3) && h.ring &&
             options_take_step(h.focus, direction == 2 ? -1 : 1)) {
             // (Held, a little slower than the focus moves: each step waits on the game.)
@@ -2284,8 +2288,9 @@ void hub_frame(Hub &h, ImDrawList *draw, float u, ImVec2 a, ImVec2 z, float tabs
             if (h.focus && std::any_of(h.last.begin(), h.last.end(), [&](const Item &entry) { return entry.id == h.focus; })) h.fire = h.focus, h.ring = true;
         }
         // (And LT and RT are its own tabs', as on the Insert menu: B goes back to the list first.)
-        previous_tab = !page_nav && (key_new(5) || (pressed & 0x10000));
-        next_tab = !page_nav && (key_new(6) || (pressed & 0x20000));
+        const bool block_outer_tabs = drilled_plugin_nav || (h.plugin_tab_active && h.plugin_tab_busy);
+        previous_tab = !block_outer_tabs && (key_new(5) || (pressed & 0x10000));
+        next_tab = !block_outer_tabs && (key_new(6) || (pressed & 0x20000));
     }
     if (back_down && GetTickCount64() < mods_page.hold_back_until) mods_page.hold_back_until = GetTickCount64() + 300;
     // The answer to leaving with changes not applied: LATER (or an apply that reloads nothing) lets go
@@ -2305,7 +2310,9 @@ void hub_frame(Hub &h, ImDrawList *draw, float u, ImVec2 a, ImVec2 z, float tabs
             overlay::play_pad({{0, back}, {6, neutral}, {12, neutral}});
         }
     }
-    dingosdk::multiplayer::hold_native_menu_back(on_mods && (mods_hold_back(mods_page) || guard_leave(mods_page) || GetTickCount64() < mods_page.hold_back_until));
+    dingosdk::multiplayer::hold_native_menu_back(
+        (h.plugin_tab_active && (h.plugin_tab_busy || GetTickCount64() < mods_page.hold_back_until)) ||
+        (on_mods && (mods_hold_back(mods_page) || guard_leave(mods_page) || GetTickCount64() < mods_page.hold_back_until)));
     h.keys_before = keys;
     // A key that ended the typing (Enter, Escape) is still down: it is not a fresh press of anything.
     // And so is one held while the game was not the window in front.
@@ -2316,6 +2323,10 @@ void hub_frame(Hub &h, ImDrawList *draw, float u, ImVec2 a, ImVec2 z, float tabs
     // ---- the page's tabs
     const bool tools = h.page.section == 1;
     const bool mods = h.page.section == 2;
+    const char *page_target = tools ? "pause.mod_options" : mods ? "pause.mod_manager" : "pause.social";
+    const auto held_plugin_tabs = plugin_ui::latest_tabs();
+    std::vector<plugin_ui::MergedTab> merged_tabs;
+    const plugin_ui::TabEntry *active_plugin_tab = nullptr;
     {
         // (Each page keeps the tab it was left on.)
         std::vector<std::pair<int, const char *>> tabs;
@@ -2335,24 +2346,27 @@ void hub_frame(Hub &h, ImDrawList *draw, float u, ImVec2 a, ImVec2 z, float tabs
             if (runs_session) tabs.emplace_back(static_cast<int>(Tab::settings), "SESSION SETTINGS");
             tabs.emplace_back(static_cast<int>(Tab::ignored), "IGNORED PLAYERS");
         }
-        if (previous_tab || next_tab) {
+        merged_tabs = plugin_ui::merge_tabs_for_target(page_target, tabs, held_plugin_tabs.get());
+        if (!merged_tabs.empty() && std::none_of(merged_tabs.begin(), merged_tabs.end(), [&](const auto &m) { return m.id == open; })) {
+            open = merged_tabs.front().id;
+        }
+        if ((previous_tab || next_tab) && !merged_tabs.empty()) {
             std::size_t at = 0;
-            for (std::size_t i = 0; i < tabs.size(); ++i)
-                if (tabs[i].first == open) at = i;
-            at = (at + tabs.size() + (next_tab ? 1 : 0) - (previous_tab ? 1 : 0)) % tabs.size();
-            open = tabs[at].first;
+            for (std::size_t i = 0; i < merged_tabs.size(); ++i)
+                if (merged_tabs[i].id == open) at = i;
+            at = (at + merged_tabs.size() + (next_tab ? 1 : 0) - (previous_tab ? 1 : 0)) % merged_tabs.size();
+            open = merged_tabs[at].id;
             h.focus = 0;
             h.sound = sound_tab;
             set_typing(h, 0);
         }
-        // Every page's strip as the Insert menu's segmented tabs: each tab on its own near-black tile,
-        // so it reads over a bright part of the world as well as a dark one (bare grey names over the
-        // world could not be read on a light background), the open tab white with dark ink, the one
-        // under the pointer the kit's lighter grey, and the one under the D-pad or the keys a light
-        // tile (the open one, already white, a blue line under it). The strip is as wide as its tabs,
-        // with LT and RT (Z and C) at its ends, each on a tile of its own too.
         const float top = tabs_y, bottom = top + tabs_height * u, size = 44 * u, segment_gap = 8 * u;
         float x = a.x;
+        const auto cap_width = [&](std::uint32_t pad_button, const char *key) {
+            const auto name = ui.pad.available ? controller_combo_label(pad_button, ui.pad.style) : std::string(key);
+            const float scale = u * 2.2f, pad = 18 * u;
+            return ui.bold->CalcTextSizeA(12 * scale, FLT_MAX, 0, name.c_str()).x + 12 * scale + pad * 2 + segment_gap;
+        };
         const auto cap = [&](std::uint32_t pad_button, const char *key) {
             const auto name = ui.pad.available ? controller_combo_label(pad_button, ui.pad.style) : std::string(key);
             const float scale = u * 2.2f, pad = 18 * u;
@@ -2361,24 +2375,88 @@ void hub_frame(Hub &h, ImDrawList *draw, float u, ImVec2 a, ImVec2 z, float tabs
             theme::keycap(ui.draw, ui.bold, scale, ImVec2(x + pad, top + (bottom - top - 20 * scale) * .5f), name.c_str(), "");
             x += w + pad * 2 + segment_gap;
         };
+        std::size_t active_idx = 0;
+        std::vector<float> tab_widths(merged_tabs.size());
+        float total_tabs_w = 0.0f;
+        for (std::size_t i = 0; i < merged_tabs.size(); ++i) {
+            if (merged_tabs[i].id == open) active_idx = i;
+            tab_widths[i] = width_of(ui.bold, size, merged_tabs[i].label) + 56 * u;
+            total_tabs_w += tab_widths[i] + segment_gap;
+        }
+        const float avail_strip = (z.x - a.x) - cap_width(0x10000, "Z") - cap_width(0x20000, "C");
+        std::size_t first_vis = 0, last_vis = merged_tabs.size();
+        const float overflow_btn_w = width_of(ui.bold, size, "<") + 56 * u + segment_gap;
+        if (total_tabs_w > avail_strip && merged_tabs.size() > 1) {
+            first_vis = active_idx;
+            last_vis = active_idx + 1;
+            const float budget = std::max(200 * u, avail_strip - overflow_btn_w * 2.0f);
+            float used = tab_widths[active_idx] + segment_gap;
+            while (first_vis > 0 || last_vis < merged_tabs.size()) {
+                bool grew = false;
+                if (first_vis > 0) {
+                    const float next_w = tab_widths[first_vis - 1] + segment_gap;
+                    if (used + next_w <= budget) {
+                        --first_vis;
+                        used += next_w;
+                        grew = true;
+                    }
+                }
+                if (last_vis < merged_tabs.size()) {
+                    const float next_w = tab_widths[last_vis] + segment_gap;
+                    if (used + next_w <= budget) {
+                        ++last_vis;
+                        used += next_w;
+                        grew = true;
+                    }
+                }
+                if (!grew) break;
+            }
+        }
         cap(0x10000, "Z");
-        for (const auto &[tab, name] : tabs) {
-            const float w = width_of(ui.bold, size, name) + 56 * u;
+        if (first_vis > 0) {
+            const float w = width_of(ui.bold, size, "<") + 56 * u;
             const ImVec2 p(x, top), q(x + w, bottom);
-            const Hit hit = item(ui, hash(name, 1), p, q);
+            const Hit hit = item(ui, hash("tab-overflow-prev", 1), p, q);
+            const auto [focused, pointed] = lit_of(hit);
+            theme::tile_rect(ui.draw, p, q, focused ? theme::focus_fill : pointed ? row_hover : tile_dark, 0x7a1, u * 2);
+            ui.draw->AddText(ui.bold, size, ImVec2(p.x + 28 * u, top + (bottom - top - size) * .5f), focused ? focus_ink : pointed ? theme::paper : chip_ink, "<");
+            if (hit.press && active_idx > 0) open = merged_tabs[active_idx - 1].id, h.sound = sound_tab, set_typing(h, 0);
+            x = q.x + segment_gap;
+        }
+        for (std::size_t i = first_vis; i < last_vis; ++i) {
+            const int tab = merged_tabs[i].id;
+            const char *name = merged_tabs[i].label.c_str();
+            const float w = tab_widths[i];
+            const ImVec2 p(x, top), q(x + w, bottom);
+            const Hit hit = item(ui, hash(name, 1 + i), p, q);
             const bool on = open == tab;
             const auto [focused, pointed] = lit_of(hit);
             const ImU32 fill = focused ? theme::focus_fill : on ? primary_rest : pointed ? row_hover : tile_dark;
             const ImU32 ink = on || focused ? focus_ink : pointed ? theme::paper : chip_ink;
             theme::tile_rect(ui.draw, p, q, fill, hash(name) & 0xfff, u * 2);
             ui.draw->AddText(ui.bold, size, ImVec2(p.x + 28 * u, top + (bottom - top - size) * .5f), ink, name);
-            // The open tab's brush line, cut a little crooked as skate.'s is.
             if (on) ui.draw->AddQuadFilled(ImVec2(p.x + 16 * u, bottom - 2 * u), ImVec2(q.x - 12 * u, bottom - 6 * u), ImVec2(q.x - 16 * u, bottom + 6 * u),
                                            ImVec2(p.x + 20 * u, bottom + 9 * u), accent);
             if (hit.press && !on) open = tab, h.sound = sound_tab, set_typing(h, 0);
             x = q.x + segment_gap;
         }
+        if (last_vis < merged_tabs.size()) {
+            const float w = width_of(ui.bold, size, ">") + 56 * u;
+            const ImVec2 p(x, top), q(x + w, bottom);
+            const Hit hit = item(ui, hash("tab-overflow-next", 1), p, q);
+            const auto [focused, pointed] = lit_of(hit);
+            theme::tile_rect(ui.draw, p, q, focused ? theme::focus_fill : pointed ? row_hover : tile_dark, 0x7a2, u * 2);
+            ui.draw->AddText(ui.bold, size, ImVec2(p.x + 28 * u, top + (bottom - top - size) * .5f), focused ? focus_ink : pointed ? theme::paper : chip_ink, ">");
+            if (hit.press && active_idx + 1 < merged_tabs.size()) open = merged_tabs[active_idx + 1].id, h.sound = sound_tab, set_typing(h, 0);
+            x = q.x + segment_gap;
+        }
         cap(0x20000, "C");
+        for (const auto &m : merged_tabs) {
+            if (m.id == open) {
+                active_plugin_tab = m.plugin;
+                break;
+            }
+        }
         if (!tools && !mods) h.tab = static_cast<Tab>(multiplayer_tab);
     }
 
@@ -2386,16 +2464,43 @@ void hub_frame(Hub &h, ImDrawList *draw, float u, ImVec2 a, ImVec2 z, float tabs
     const bool page_input = ui.input, page_clicked = ui.clicked, page_doubled = ui.doubled;
     const bool failed = !connecting && !h.failed.empty() && !in_session;
     if ((connecting || failed) && !tools && !mods) ui.input = ui.clicked = ui.doubled = false;
-    if (tools) tools_page(ui, a, z);
-    else if (mods) mod_manager_page(ui, a, z);
-    else switch (h.tab) {
-    case Tab::browser: browser_page(ui, a, z); break;
-    case Tab::friends: friends_page(ui, a, z); break;
-    case Tab::host: host_page(ui, a, z); break;
-    case Tab::session: session_page(ui, a, z); break;
-    case Tab::voice: voice_page(ui, a, z); break;
-    case Tab::settings: settings_page(ui, a, z); break;
-    case Tab::ignored: ignored_page(ui, a, z); break;
+    if (active_plugin_tab) {
+        if (mods) mods_page.details.clear(), mods_page.categories_open = false, mods_page.plugin_open.clear();
+        const int current_open = tools ? h.tools_tab : mods ? mod_page().tab : static_cast<int>(h.tab);
+        if (!h.plugin_tab_active || h.last_plugin_tab_section != h.page.section || h.last_plugin_tab_id != current_open) {
+            h.plugin_tab_focus = true;
+            h.focus = 0;
+            h.ring = false;
+        }
+        h.plugin_tab_active = true;
+        h.last_plugin_tab_section = h.page.section;
+        h.last_plugin_tab_id = current_open;
+        const bool take_focus = ui.input && std::exchange(h.plugin_tab_focus, false);
+        const auto shown = menu::pause_menu_plugin_tab(state().menu, *active_plugin_tab, a, z, u * 2.2f, ui.input, take_focus);
+        h.plugin_tab_busy = shown.busy;
+        if (shown.moved) h.sound = sound_navigate;
+        if (shown.typing && !h.typing) set_typing(h, plugin_typing);
+        else if (!shown.typing && h.typing == plugin_typing) set_typing(h, 0);
+        feed_page_keys(mods_page, ui.input && !h.typing);
+    } else {
+        if (std::exchange(h.plugin_tab_active, false)) {
+            if (h.typing == plugin_typing) set_typing(h, 0);
+            if (!(mods && mods_imgui_nav(mods_page))) feed_page_keys(mods_page, false);
+        }
+        h.plugin_tab_busy = false;
+        h.last_plugin_tab_section = -1;
+        h.last_plugin_tab_id = -1;
+        if (tools) tools_page(ui, a, z);
+        else if (mods) mod_manager_page(ui, a, z);
+        else switch (h.tab) {
+        case Tab::browser: browser_page(ui, a, z); break;
+        case Tab::friends: friends_page(ui, a, z); break;
+        case Tab::host: host_page(ui, a, z); break;
+        case Tab::session: session_page(ui, a, z); break;
+        case Tab::voice: voice_page(ui, a, z); break;
+        case Tab::settings: settings_page(ui, a, z); break;
+        case Tab::ignored: ignored_page(ui, a, z); break;
+        }
     }
     if ((connecting || failed) && !tools && !mods) {
         ui.input = page_input, ui.clicked = page_clicked, ui.doubled = page_doubled;
@@ -2404,7 +2509,7 @@ void hub_frame(Hub &h, ImDrawList *draw, float u, ImVec2 a, ImVec2 z, float tabs
         else failed_page(ui, a, z);
     }
     if (ui.input) h.pad_before = ui.pad.buttons;
-    s.hub_nav.store(mods && ui.input && mods_imgui_nav(mod_page()));
+    s.hub_nav.store(ui.input && ((mods && mods_imgui_nav(mod_page())) || h.plugin_tab_active));
     // A press that found nothing to land on is forgotten; the focus stays on a control that is
     // still there, or goes to the first one.
     if (h.focus_next) {

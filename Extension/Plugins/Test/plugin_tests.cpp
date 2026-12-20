@@ -2027,6 +2027,8 @@ struct TestEnvironment final : Environment {
     std::string shown_page() override { return shown; }
     std::vector<plugin_ui::PageEntry> pages;
     void publish_pages(std::vector<plugin_ui::PageEntry> value) override { pages = std::move(value); }
+    std::vector<plugin_ui::TabEntry> tabs;
+    void publish_tabs(std::vector<plugin_ui::TabEntry> value) override { tabs = std::move(value); }
     void publish_panels(std::vector<plugin_ui::Panel> value) override { panels = std::move(value); }
     std::vector<plugin_ui::Action> take_actions() override { return std::exchange(actions, {}); }
     std::vector<HttpRequest> requests;
@@ -9421,6 +9423,77 @@ void plugins_have_menu_panels() {
 
 // A plugin's own page in the menu's PLUGINS section: named in the section, built only while the menu
 // shows it, page first and its panels after, with cards, tabs, info lines and help.
+void plugins_have_menu_tabs() {
+    TestEnvironment environment;
+    environment.panels_open = true;
+    Host host(environment, Side::client);
+    host.apply({
+        script("tabs-ok", R"(
+            local vis = true
+            local clicks = 0
+            local function build(ui)
+                if ui:button("go", "Go", true) then
+                    clicks = clicks + 1
+                end
+                ui:info("Clicks", tostring(clicks))
+            end
+            reskate.menu.page("MyPage", { columns = 1 }, build)
+            reskate.menu.tab("pause.social", "First", { columns = 1, order = 20, after = "FRIENDS" }, build)
+            reskate.menu.tab("overlay.multiplayer", "Second", { columns = 2, order = 10, visible = function() return vis end }, build)
+            reskate.menu.tab("overlay.settings", "StaticHidden", { visible = false }, build)
+            assert(not pcall(reskate.menu.tab, "invalid.target", "Bad", build))
+            assert(not pcall(reskate.menu.tab, "pause.social", "", build))
+            reskate.console.command("hide_second", "x", function() vis = false end)
+            reskate.console.command("report", "x", function() reskate.log("clicks=" .. tostring(clicks)) end)
+            -- Enforce limits.panels cap across distinct tabs
+            for i = 3, 20 do
+                local ok = pcall(reskate.menu.tab, "overlay.world", "T" .. tostring(i), build)
+                if not ok then
+                    reskate.log("cap_hit=" .. tostring(i))
+                    break
+                end
+            end
+        )", R"("menu", "console")"),
+        script("tabs-denied", R"(
+            assert(not pcall(reskate.menu.tab, "pause.social", "Nope", function() end))
+            reskate.log("tabs denied")
+        )", R"("chat.local")")
+    });
+    running(host, "tabs-ok", environment);
+    running(host, "tabs-denied", environment);
+    environment.shown = "tabs-ok";
+    ticks(host, environment, 3);
+    check(environment.logged("tabs denied"), "menu.tab requires menu permission\n" + environment.all());
+    check(environment.logged("cap_hit="), "menu.tab enforces limits.panels cap\n" + environment.all());
+    bool saw_first = false, saw_second = false, saw_hidden = false;
+    for (const auto& t : environment.tabs) {
+        if (t.target == "pause.social" && t.title == "First" && t.columns == 1 && t.order == 20 && t.after == "FRIENDS") saw_first = true;
+        if (t.target == "overlay.multiplayer" && t.title == "Second" && t.columns == 2 && t.order == 10) saw_second = true;
+        if (t.title == "StaticHidden") saw_hidden = true;
+    }
+    check(saw_first && saw_second && !saw_hidden, "menu.tab publishes visible tabs with options and skips hidden\n" + environment.all());
+    bool page_single_col = false;
+    for (const auto& p : environment.panels) {
+        if (p.page && p.target.empty() && p.title == "MyPage" && p.columns == 1) page_single_col = true;
+    }
+    check(page_single_col, "menu.page honors columns = 1\n" + environment.all());
+    // Pending action is consumed once (not double-fired across tabs using the same widget id).
+    environment.actions.push_back({"tabs-ok", "First", "go", false, 0.f, 0, {}});
+    ticks(host, environment, 8);
+    host.run_console("report");
+    check(environment.logged("clicks=1"), "pending action consumed exactly once\n" + environment.all());
+    // Dynamic visibility predicate hides Second.
+    host.run_console("hide_second");
+    ticks(host, environment, 8);
+    const bool still_second = std::any_of(environment.tabs.begin(), environment.tabs.end(),
+                                          [](const auto& t) { return t.title == "Second"; });
+    check(!still_second, "menu.tab visible predicate hides tab dynamically\n" + environment.all());
+    // Stopping/unloading removes all published tabs cleanly.
+    host.apply({});
+    ticks(host, environment, 8);
+    check(environment.tabs.empty(), "unloading plugin removes all its tabs cleanly\n" + environment.all());
+}
+
 void plugins_have_pages() {
     TestEnvironment environment;
     Host host(environment, Side::client);
@@ -11922,6 +11995,7 @@ int main() {
         run(plugins_stream_packaged_music);
         run(plugins_have_menu_panels);
         run(plugins_have_pages);
+        run(plugins_have_menu_tabs);
         run(plugins_spatialize_the_station);
         run(plugins_read_where_the_song_is);
         run(plugins_play_sounds_and_read_the_mods);

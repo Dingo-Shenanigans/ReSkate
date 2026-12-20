@@ -312,15 +312,20 @@ void replays_page(SkateMenu& menu, const Model& model, const CallbacksV3& callba
 }
 
 void settings_page(SkateMenu& menu, const Model& model, const CallbacksV3& callbacks) {
-    category_tabs(menu, menu.settings_tab, {"CONTROLS", "SCREEN", "PERFORMANCE", "MUSIC", "REPLAYS"}, "settings-tabs");
+    const auto* plugin_tab = category_tabs_with_plugins(
+        menu, menu.settings_tab, {"CONTROLS", "SCREEN", "PERFORMANCE", "MUSIC", "REPLAYS"}, "overlay.settings", "settings-tabs");
     ImGui::PushID(menu.settings_tab);
     ImGui::BeginChild("settings-tab", ImVec2(0, page_body_height(menu)), ImGuiChildFlags_NavFlattened);
-    switch (menu.settings_tab) {
-    case settings_controls_tab: binds_page(menu, model, callbacks); break;
-    case settings_screen_tab: screen_page(menu, model, callbacks); break;
-    case settings_performance_tab: performance_page(menu, model, callbacks); break;
-    case settings_music_tab: music_page(menu, model, callbacks); break;
-    case settings_replays_tab: replays_page(menu, model, callbacks); break;
+    if (plugin_tab) {
+        draw_plugin_tab(menu, *plugin_tab);
+    } else {
+        switch (menu.settings_tab) {
+        case settings_controls_tab: binds_page(menu, model, callbacks); break;
+        case settings_screen_tab: screen_page(menu, model, callbacks); break;
+        case settings_performance_tab: performance_page(menu, model, callbacks); break;
+        case settings_music_tab: music_page(menu, model, callbacks); break;
+        case settings_replays_tab: replays_page(menu, model, callbacks); break;
+        }
     }
     ImGui::EndChild();
     ImGui::PopID();

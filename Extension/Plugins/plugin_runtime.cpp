@@ -206,6 +206,9 @@ public:
     void publish_pages(std::vector<plugin_ui::PageEntry> pages) override {
         if (!server_) plugin_ui::publish_pages(std::move(pages));
     }
+    void publish_tabs(std::vector<plugin_ui::TabEntry> tabs) override {
+        if (!server_) plugin_ui::publish_tabs(std::move(tabs));
+    }
     void publish_panels(std::vector<plugin_ui::Panel> panels) override {
         if (!server_) plugin_ui::publish_panels(std::move(panels));
     }
