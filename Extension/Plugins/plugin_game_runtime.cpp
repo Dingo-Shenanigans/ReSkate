@@ -9,6 +9,7 @@
 #include "Extension/Objects/placement_physics.h"
 #include "Extension/Skater/skater_movement.h"
 #include "Extension/World/ambience.h"
+#include "Extension/World/sun.h"
 #include "plugin_session_feed.h"
 #include "plugin_content.h"
 #include "plugin_font.h"
@@ -96,6 +97,7 @@
 #include "Extension/UI/Overlay/world_shader.h"
 #include "Extension/UI/Overlay/world_shader_play.h"
 #include "Extension/Rendering/world_detail.h"
+#include "Extension/Rendering/sun_shadow.h"
 #include "Extension/Rendering/world_views.h"
 #include "Extension/Skater/camera_carry.h"
 #include "Extension/UI/Overlay/viewmodel.h"
@@ -1918,15 +1920,19 @@ public:
     std::string world_shader(std::string_view plugin, std::optional<WorldShader> shader) override {
         if (!shader) {
             world_shader::clear(plugin);
+            sun_shadow::want(plugin, false);
             world_entities::follow(plugin, {});
             return {};
         }
         std::vector<world_entities::Follow> follows;
         for (const auto& [id, at] : shader->follow) follows.push_back({id, at});
         auto why = world_shader::set(plugin, shader->file, shader->bytes, shader->kind, shader->values, shader->heights, shader->body, shader->data_most,
-                                     shader->layer, shader->memory);
-        // (Refused, the shader running stays as it was, and so do its follows.)
-        if (why.empty()) world_entities::follow(plugin, std::move(follows));
+                                     shader->layer, shader->memory, shader->sun_shadow);
+        // (Refused, the shader running stays as it was, and so do its follows and the sun's shadows.)
+        if (why.empty()) {
+            world_entities::follow(plugin, std::move(follows));
+            sun_shadow::want(plugin, shader->sun_shadow);
+        }
         return why;
     }
     template <class Layers>
@@ -2835,6 +2841,8 @@ public:
     }
     void apply_camera(std::uintptr_t base, std::uintptr_t client, bool ready, bool phase, bool world_playing) {
         ambience::tick(base);
+        sun::tick(base);
+        sun_shadow::tick(base);
         // A plugin's world shader only over a level in play, with no game menu open (world_shader.h); and in the
         // replay editor, Quick Drop and Build Kit, whose picture is the world, though the game counts them menus.
         const bool replay = base && multiplayer::replay_editor_open(base);
@@ -2883,6 +2891,14 @@ public:
         }
         multiplayer::set_foot_sounds_quiet(!foot_quieters_.empty());
         return {};
+    }
+    std::string sun(std::string_view plugin, std::optional<SunChange> change) override {
+        if (!change) return sun::set(plugin, std::nullopt);
+        return sun::set(plugin, sun::Change{change->direction, change->intensity, change->color});
+    }
+    std::optional<Sun> sun_state() override {
+        const auto now = sun::level();
+        return now ? std::optional(Sun{now->toward, now->intensity, now->color}) : std::nullopt;
     }
     std::string ambience_sounds(std::string_view plugin, bool on) override {
         if (on) {
@@ -3030,6 +3046,8 @@ public:
         }
         screen_shader::clear(plugin);
         world_shader::clear(plugin);
+        sun_shadow::want(plugin, false);
+        (void)sun::set(plugin, std::nullopt);
         world_views::clear(plugin);
         doorways::end(plugin); // (its pair, and the level opened in it, end with it: none waits out the 300 ms)
         world_detail::release(plugin);

@@ -1,4 +1,5 @@
 #include "world_views.h"
+#include "picture_copy.h"
 #include "world_detail.h"
 #include "Engine/Core/Hooks/hooks.h"
 #include "Engine/Core/Log/logging.h"
@@ -21,6 +22,7 @@ namespace dingosdk::world_views {
 namespace {
 namespace build = addr::world_views;
 using Microsoft::WRL::ComPtr;
+using picture_copy::reads, picture_copy::writes;
 
 // The game's list of views, as its builder fills it.
 struct ViewList {
@@ -58,11 +60,8 @@ constexpr std::size_t camera_world_at = build::camera_world_offset / sizeof(floa
 static_assert(build::camera_relative_offset == 0 && camera_origin_at + 3 <= build::camera_block_size / sizeof(float));
 constexpr std::size_t description_room = 0x100; // a texture's description as make_texture fills it: more than the game's own
 static_assert(description_room >= build::texture_description_size);
-constexpr D3D12_RESOURCE_STATES writes = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 constexpr D3D12_RESOURCE_STATES depth_reads = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
                                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-constexpr D3D12_RESOURCE_STATES reads = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
-                                        D3D12_RESOURCE_STATE_COPY_SOURCE;
 
 struct Slot {
     // What is asked (the client thread writes, the game's view builder reads).
@@ -689,39 +688,6 @@ bool has_depth(const Slot& slot, std::uint64_t now) noexcept {
     return slot.ask.depth && slot.depth_copy && slot.depth_copies >= 2 && slot.depth_built.focal > 0 && now - slot.depth_copied < fresh_ms;
 }
 
-// Our copy still of the device of the game's resource, and that device not lost (the game makes its device anew at times,
-// and everything with it).
-bool same_device(ID3D12Resource* copy, ID3D12Resource* theirs) noexcept {
-    ComPtr<ID3D12Device> ours, its;
-    return SUCCEEDED(copy->GetDevice(IID_PPV_ARGS(&ours))) && ours && SUCCEEDED(ours->GetDeviceRemovedReason()) &&
-           SUCCEEDED(theirs->GetDevice(IID_PPV_ARGS(&its))) && ours.Get() == its.Get();
-}
-// A copy of a texture of the game's, on the game's own list before its barrier: the game's is still in the state the
-// barrier says it was in, and put back in it; ours is a pixel shader resource before and after.
-void record_copy(ID3D12GraphicsCommandList* list, BarrierFn original, ID3D12Resource* from, UINT subresource, D3D12_RESOURCE_STATES state,
-                 ID3D12Resource* to) noexcept {
-    D3D12_RESOURCE_BARRIER moves[2]{};
-    moves[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    moves[0].Transition.pResource = to;
-    moves[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    moves[0].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    moves[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-    moves[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    moves[1].Transition.pResource = from;
-    moves[1].Transition.Subresource = subresource;
-    moves[1].Transition.StateBefore = state;
-    moves[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    original(list, 2, moves);
-    D3D12_TEXTURE_COPY_LOCATION target{}, source{};
-    target.pResource = to;
-    target.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    source.pResource = from;
-    source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    list->CopyTextureRegion(&target, 0, 0, 0, &source, nullptr);
-    for (auto& move : moves) std::swap(move.Transition.StateBefore, move.Transition.StateAfter);
-    original(list, 2, moves);
-}
-
 // What a copy of a depth buffer is made as: the game's own typeless format (a copy from one texture to another is only
 // allowed within one), or unknown for one whose depth plane is not a 32-bit float (the game's own are). And what that
 // plane of it is read as.
@@ -772,7 +738,7 @@ void on_depth_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_TRAN
     slot.depth_from = resource;
     if (slot.depth_copy) {
         const auto ours = slot.depth_copy->GetDesc();
-        if (ours.Width != desc.Width || ours.Height != desc.Height || ours.Format != family || !same_device(slot.depth_copy.Get(), resource)) {
+        if (ours.Width != desc.Width || ours.Height != desc.Height || ours.Format != family || !picture_copy::same_device(slot.depth_copy.Get(), resource)) {
             keep_a_while(s, slot.depth_copy);
             slot.depth_copies = 0;
         }
@@ -808,7 +774,7 @@ void on_depth_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_TRAN
         slot.depth_generation = ++s.generations;
         slot.depth_copies = 0;
     }
-    record_copy(list, original, resource, b.Subresource, b.StateBefore, slot.depth_copy.Get());
+    picture_copy::record(list, original, resource, b.Subresource, b.StateBefore, slot.depth_copy.Get());
     ++slot.depth_copies;
     slot.depth_copied = now;
     if (slot.drawn.focal > 0) slot.depth_built = slot.drawn;
@@ -1140,7 +1106,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
         // Our copy: the same size and format, made the first time and when the game's changed.
         if (slot.copy) {
             // (Made again at once when the game's device was made anew, and its pictures with it.)
-            if (!same_device(slot.copy.Get(), resource)) {
+            if (!picture_copy::same_device(slot.copy.Get(), resource)) {
                 keep_a_while(s, slot.copy);
             } else {
                 const auto ours = slot.copy->GetDesc();
@@ -1181,7 +1147,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
             slot.copies = 0;
             slot.copy_built = {};
         }
-        record_copy(list, original, resource, b.Transition.Subresource, before, slot.copy.Get());
+        picture_copy::record(list, original, resource, b.Transition.Subresource, before, slot.copy.Get());
         ++slot.copies;
         slot.copied = now;
         if (slot.drawn.focal > 0) slot.copy_built = slot.drawn;

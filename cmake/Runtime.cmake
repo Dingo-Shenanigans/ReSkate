@@ -113,6 +113,7 @@ add_library(dingosdk_runtime SHARED
     Extension/UI/ui_pointer_skip.cpp
     Extension/Settings/named_settings.cpp
     Extension/World/ambience.cpp
+    Extension/World/sun.cpp
     Extension/World/console_commands.cpp
     Extension/World/world_entities.cpp
     Extension/World/entity_parameters.cpp

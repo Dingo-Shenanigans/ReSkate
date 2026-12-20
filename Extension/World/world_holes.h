@@ -11,7 +11,8 @@ namespace dingosdk::world_holes {
 // game's physics finds between a moving body (a skater's, a board, anything dynamic) and a still
 // piece of the world (fixed or keyframed, not an actor's) whose point lies inside one of the holes
 // is switched off before it is solved (Engine/Game/Build/20260929/contact_batches.h); the rest of
-// that piece stays as solid as it was. Rays and other queries still meet the surface across the
+// that piece stays as solid as it was. In a wall's hole, so is every contact of a body whose own centre
+// is in the hole, wherever its point is, but for those that face up or down. Rays and other queries still meet the surface across the
 // hole: only bodies go through it, but for the rays a hole may ask to open too (`rays`): a
 // skater's own, with which the game finds the ground under one off its board. Held for 300 ms a
 // call, so every tick, as openings are.

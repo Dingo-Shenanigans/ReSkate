@@ -14,6 +14,7 @@
 #include "Extension/Plugins/plugin_wire.h"
 #include "Extension/Throwdowns/challenge_registry.h"
 #include "Extension/World/ambience.h"
+#include "Extension/World/sun.h"
 #include "Extension/Throwdowns/custom_modes.h"
 #include "Extension/Throwdowns/throwdown_kit.h"
 #include "Engine/Vfs/mod_list.h"
@@ -433,6 +434,13 @@ struct FakeGame final : Game {
         atmosphere_set.insert(atmosphere_set.end(), values.begin(), values.end());
         return {};
     }
+    std::vector<std::optional<SunChange>> suns_set;
+    std::string sun(std::string_view, std::optional<SunChange> change) override {
+        suns_set.push_back(std::move(change));
+        return {};
+    }
+    std::optional<Sun> sun_now;
+    std::optional<Sun> sun_state() override { return sun_now; }
     std::vector<bool> ambience_set;
     std::string ambience_sounds(std::string_view, bool on) override {
         ambience_set.push_back(on);
@@ -946,6 +954,7 @@ struct FakeGame final : Game {
                                     s->heights, s->values[0], s->values[47]));
         if (s->body) calls.push_back(std::format("world body {} {}", plugin, s->file));
         if (s->memory) calls.push_back(std::format("world memory {} {}", plugin, s->file));
+        if (s->sun_shadow) calls.push_back(std::format("world sun shadow {} {}", plugin, s->file));
         for (const auto& [id, at] : s->follow) calls.push_back(std::format("world follow {} {} {}", plugin, id, at));
         if (s->data_most != dingosdk::screen_shader::world_data_most_bytes) calls.push_back(std::format("world room {} {}", plugin, s->data_most));
         if (s->layer != 0) calls.push_back(std::format("world layer {} {}", plugin, s->layer));
@@ -2171,6 +2180,55 @@ void the_games_background_is_kept_quiet_and_given_back() {
     check(dingosdk::ambience::faded(level, false, 5000) < -80.0f, "a long wait between two updates does not skip the fade");
     for (int i = 0; i < 200; ++i) level = dingosdk::ambience::faded(level, false, 16);
     check(level == 0.0f, "and back at the game's own");
+}
+
+void a_plugin_moves_the_sun_and_lets_it_go() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("sun", R"(
+        assert(reskate.world.sun_state() == nil, "not known yet")
+        assert(reskate.world.sun({direction = vector.create(0, 2, 0), intensity = 3.5, color = {1, 0.5, 0.25}}))
+        assert(reskate.world.sun({intensity = 0}))
+        assert(reskate.world.sun(nil))
+        assert(not pcall(reskate.world.sun, 1), "a table")
+        assert(not pcall(reskate.world.sun, {direction = vector.create(0, 0, 0)}), "a direction")
+        assert(not pcall(reskate.world.sun, {direction = vector.create(0/0, 1, 0)}), "a finite direction")
+        assert(not pcall(reskate.world.sun, {direction = "up"}), "a direction is a vector")
+        assert(not pcall(reskate.world.sun, {intensity = -1}), "not below 0")
+        assert(not pcall(reskate.world.sun, {intensity = 0/0}), "a number")
+        assert(not pcall(reskate.world.sun, {color = {1, 1}}), "three numbers")
+        assert(not pcall(reskate.world.sun, {color = 1}), "a table of them")
+    )", R"("world.environment")")});
+    running(host, "sun", environment);
+    const auto& suns = environment.fake.suns_set;
+    check(suns.size() == 3 && suns[0] && suns[0]->direction == Vec3{0, 1, 0} && suns[0]->intensity == 3.5f &&
+              suns[0]->color == std::array<float, 3>{1, 0.5f, 0.25f} && suns[1] && !suns[1]->direction && suns[1]->intensity == 0.0f && !suns[1]->color && !suns[2],
+          "the sun passes what is given, its direction of length 1, then is let go");
+    TestEnvironment known_environment;
+    known_environment.fake.sun_now = Game::Sun{{0, 1, 0}, 2, {1, 0.5f, 0.25f}};
+    Host known(known_environment, Side::client);
+    known.apply({script("sun-known", R"(
+        local s = reskate.world.sun_state()
+        assert(s.direction == vector.create(0, 1, 0) and s.intensity == 2 and s.color[2] == 0.5 and #s.color == 3)
+    )", R"("world.environment")")});
+    running(known, "sun-known", known_environment);
+    TestEnvironment denied_environment;
+    Host denied(denied_environment, Side::client);
+    denied.apply({script("sun-denied", R"(
+        assert(not pcall(reskate.world.sun, {intensity = 1}), "needs world.environment")
+        assert(not pcall(reskate.world.sun_state), "needs world.environment")
+    )")});
+    running(denied, "sun-denied", denied_environment);
+    check(denied_environment.fake.suns_set.empty(), "a plugin without world.environment moved no sun");
+    // The two angles the game keeps, there and back.
+    namespace sun = dingosdk::sun;
+    const auto close = [](const std::array<float, 3>& a, const std::array<float, 3>& b) {
+        return std::abs(a[0] - b[0]) < 1e-5f && std::abs(a[1] - b[1]) < 1e-5f && std::abs(a[2] - b[2]) < 1e-5f;
+    };
+    for (const std::array<float, 3> d : {std::array<float, 3>{0.6f, 0.48f, 0.64f}, {-0.6f, 0.48f, -0.64f}, {0, 1, 0}, {0, 0, -1}, {0.8f, -0.6f, 0}})
+        check(close(sun::toward_of(sun::angles_of(d)), d), "a direction comes back from its angles");
+    check(std::abs(sun::angles_of({1, 0, 0}).heading - 90.0f) < 1e-4f && std::abs(sun::angles_of({0, 1, 0}).height - 90.0f) < 1e-4f,
+          "the heading goes from +z toward +x, the height from the horizon up");
 }
 
 void a_variant_can_wait_for_the_next_launch() {
@@ -8062,6 +8120,8 @@ void plugins_run_a_world_shader() {
         assert(reskate.world.shader("shaders/tint.hlsl", {values = values, heights = true}))
         assert(reskate.world.shader("shaders/tint.dxil", {memory = true}))
         assert(not pcall(reskate.world.shader, "shaders/tint.dxil", {memory = 1}), "memory is true or false")
+        assert(reskate.world.shader("shaders/tint.dxil", {sun_shadow = true}))
+        assert(not pcall(reskate.world.shader, "shaders/tint.dxil", {sun_shadow = 1}), "sun_shadow is true or false")
         assert(reskate.world.shader("shaders/tint.dxil"))
         local data = buffer.create(32)
         buffer.writef32(data, 0, 1.5)
@@ -8124,6 +8184,7 @@ void plugins_run_a_world_shader() {
     check(game.called(std::format("world world shaders/tint.dxil 2 {} false 0.00 0.00", files.at("shaders/tint.dxil").size())),
           "DXIL reaches the game as DXIL, with no heights unless asked\n" + environment.all());
     check(game.called("world memory world shaders/tint.dxil"), "Its memory is asked for\n" + environment.all());
+    check(game.called("world sun shadow world shaders/tint.dxil"), "The sun's shadows are asked for\n" + environment.all());
     check(game.called("world data world 32 1.50") && game.called("world data world none"), "Its data as float4s, and none");
     check(game.called("world data world 16 2.50 at 7") && game.called("world data world 16 2.50 at 4095") &&
               game.called("world data world 16 2.50 at 16383"), "Part of its data, from a float4 on\n" + environment.all());
@@ -11631,6 +11692,7 @@ int main() {
         run(the_skater_surface_sound_is_set_for_some_fields);
         run(the_skater_air_and_foot_sounds_are_kept_quiet_and_given_back);
         run(the_games_background_is_kept_quiet_and_given_back);
+        run(a_plugin_moves_the_sun_and_lets_it_go);
         run(the_time_of_day_and_world_controls_are_read);
         run(ui_value_reservations_enforce_limits_and_collisions);
         run(plugins_publish_only_their_own_ui_values);
