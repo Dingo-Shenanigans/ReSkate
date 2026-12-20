@@ -830,9 +830,9 @@ struct WorldApi {
     // set_parameter(id, key, value): one of the object's own shader parameters, a colour {r, g, b} or a
     // number, by its 16 hex digit key (the 64-bit key a material lists it by); nil lets the key go. Only
     // this object draws with it, over its blueprint's materials. The keys it holds are fixed when its
-    // first values reach it: give every key at once (one added or let go later has it made again). A world
-    // object made from a blueprint is also made again for new values: give them only when they change. At most 16
-    // keys an object and 64 calls a tick. True, or false and why.
+    // first values reach it: give every key at once (one added or let go later has it made again). New values
+    // for the same keys keep the object as it is, so they may change every tick. At most 16 keys an object and 64
+    // calls a tick. True, or false and why.
     static int entities_set_parameter(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "world.entities", "reskate.entities.set_parameter");

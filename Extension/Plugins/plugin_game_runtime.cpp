@@ -2836,12 +2836,15 @@ public:
     void apply_camera(std::uintptr_t base, std::uintptr_t client, bool ready, bool phase, bool world_playing) {
         ambience::tick(base);
         // A plugin's world shader only over a level in play, with no game menu open (world_shader.h); and in the
-        // replay editor, whose picture is the world, though the game counts it a menu.
+        // replay editor, Quick Drop and Build Kit, whose picture is the world, though the game counts them menus.
         const bool replay = base && multiplayer::replay_editor_open(base);
-        const bool in_menu = base && multiplayer::sample_game_ui_state(base).in_menu;
-        const auto play = world_shader::detail::play_input(base != 0, world_playing, in_menu, replay);
+        const auto ui = base ? multiplayer::sample_game_ui_state(base) : multiplayer::GameUiState{};
+        const bool in_menu = ui.in_menu;
+        const auto play = world_shader::detail::play_input(base != 0, world_playing, in_menu, replay, ui.placing);
         world_shader::allow(play.playing, play.menu);
-        world_views::allow(base && ready && !in_menu); // (a second view of the world only while it is played)
+        // (A second view of the world only while it is played, or an object placed in it: the world shaders that show it are
+        // drawn then.)
+        world_views::allow(base && ready && (!in_menu || ui.placing));
         if (multiplayer::party_spectating()) {
             // Spectate has the lease now, and gives the game's camera back itself.
             camera_shown_ = camera_releasing_ = false;
