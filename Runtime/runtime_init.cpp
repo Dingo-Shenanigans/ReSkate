@@ -28,6 +28,7 @@
 #include "Extension/World/stack_check_report.h"
 #include "Extension/World/world_entities.h"
 #include "Extension/Objects/placement_physics.h"
+#include "Extension/Music/local_music_playback.h"
 #include "Extension/Music/music_inject.h"
 #include "Extension/Music/spotify_web.h"
 #include "Extension/Music/plex_web.h"
@@ -201,6 +202,9 @@ extern "C" __declspec(dllexport) BOOL WINAPI DingoSDKDebugInitialize() {
         dingosdk::initialize_client_source_spawn(r.base);
         std::string bootstrap_failure;
         if (!dingosdk::runtime::initialize_bootstrap(r.base, bootstrap_failure)) return startup_failed(bootstrap_failure);
+        if (is_splitscreen_guest) {
+            dingosdk::splitscreen::install_focus_hooks();
+        }
 
         // Skate imports its graphics factory from the sibling Streamline
         // interposer. Load that ordinary dependency while the game is still
@@ -607,6 +611,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI DingoSDKDebugInitialize() {
             [](std::uintptr_t base, unsigned next) noexcept {
                 if (next == 24 || next == 25) dingosdk::set_game_shutting_down(true);
                 dingosdk::trainer::before_level_transition(next);
+                dingosdk::profile_runtime::clear_host_music_channel_pointer();
+                dingosdk::splitscreen::before_level_transition(base, next);
                 dingosdk::effects::before_level_transition(next);
                 dingosdk::skater_events::before_level_transition(next);
                 dingosdk::live_mods::before_level_transition(next);

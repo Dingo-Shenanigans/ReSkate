@@ -984,6 +984,7 @@ void Api::install(Plugin& plugin, lua_State* L) {
     install_replay_api(plugin, L);
     install_system_api(plugin, L);
     install_graphics_api(plugin, L);
+    install_splitscreen_api(plugin, L);
     readonly();
     lua_setglobal(L, "reskate");
     lua_pushcfunction(L, ApiFunctions::print, "print");

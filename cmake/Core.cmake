@@ -180,6 +180,7 @@ add_library(dingosdk_plugins STATIC
     Extension/Plugins/plugin_secrets.cpp
     Extension/Plugins/plugin_upload.cpp
     Extension/Plugins/plugin_api_graphics.cpp
+    Extension/Plugins/plugin_api_splitscreen.cpp
     Extension/Plugins/plugin_zip_file.cpp
     Extension/Plugins/plugin_effects.cpp
     # The throwdown kit's store and the plugins' modes, which the plugin host and the game's

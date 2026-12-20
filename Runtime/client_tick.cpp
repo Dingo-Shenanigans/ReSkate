@@ -2134,6 +2134,15 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
             dingosdk::ai_skaters::tick(r.base,client,multiplayer_ready);
         }
         {
+            DINGO_PROFILE_ZONE("tick/splitscreen");
+            bool skater_live = false;
+            {
+                std::lock_guard lock(r.mutex);
+                skater_live = r.debug_model.skater_position_valid;
+            }
+            dingosdk::splitscreen::tick(r.base, client, multiplayer_ready, skater_live);
+        }
+        {
             DINGO_PROFILE_ZONE("tick/world objects");
             dingosdk::world_entities::tick(r.base, client, multiplayer_ready);
             // The objects world shaders follow, where they were just put: four float4s each in its shader's data, its

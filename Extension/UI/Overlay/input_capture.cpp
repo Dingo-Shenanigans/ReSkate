@@ -11,8 +11,8 @@
 #include "scripted_pad.h"
 #include "Engine/Game/Input/pad_output.h"
 #include "Extension/UI/NativeMenu/throwdown_menu.h"
-#include "Extension/Splitscreen/splitscreen_model.h"
 #include "Extension/Splitscreen/splitscreen_service.h"
+#include "Extension/Splitscreen/splitscreen_press_latch.h"
 #include "Extension/Throwdowns/throwdown_kit.h"
 #include "Engine/Game/Input/playstation_report.h"
 #include "Engine/Game/Input/owned_menu_input.h"
@@ -638,37 +638,49 @@ bool passive_copy(const XINPUT_STATE* source, XINPUT_STATE& target) noexcept {
 template<std::size_t I>
 DWORD WINAPI captured_front(DWORD user, XINPUT_STATE* output) {
     const bool capture = block_polled_input();
+    const DWORD query_user = user;
+    DWORD physical_user = user;
+    if ((overlay_input_access == 0) && !dingosdk::splitscreen::remap_pad_slot(user, physical_user)) {
+        if (output) *output = {};
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    user = physical_user;
     const bool menu = suppress_challenge_menu();
     const bool outer = overlay_input_access == 0;
     const auto entry_error = GetLastError();
     native_input_source::Poll passive_poll;
-    native_input_source::begin(outer, user, passive_poll);
+    native_input_source::begin(outer, query_user, passive_poll);
     note_prompt_read(prompt_xinput);
     DWORD result;
-    { // It may go on to XInput's own entry point, which is hooked as well.
+    if (outer && dingosdk::splitscreen::read_shared_xinput_state(user, output, result)) {
+        // Read directly from host-authoritative deduplicated shared state.
+    } else {
         OverlayInputAccess access;
         SetLastError(entry_error);
         result = original<DWORD(WINAPI*)(DWORD, XINPUT_STATE*)>(input_hooks().xinput_front[I])(user, output);
     }
     const auto original_error = GetLastError();
+    if (outer) {
+        dingosdk::splitscreen::log_xinput_poll("captured_front", query_user, user, result, output);
+    }
     XINPUT_STATE raw{};
     const bool raw_known = passive_poll.observed() && result == ERROR_SUCCESS && passive_copy(output, raw);
     const auto staged_revision = passive_poll.observed() ? native_input_source::publication_revision() : 0;
     bool sdk_written{};
     const auto returned_result = [&]() -> DWORD {
-    if (result == ERROR_SUCCESS && output) note_xinput(user, *output);
+    if (result == ERROR_SUCCESS && output) note_xinput(query_user, *output);
     // Only the game gets a scripted pad (the character room's walk): ReSkate's own reads get the real one.
-    if (outer && output && scripted_pad(user, *output, &sdk_written)) return ERROR_SUCCESS;
+    if (outer && output && scripted_pad(query_user, *output, &sdk_written)) return ERROR_SUCCESS;
     if (result == ERROR_SUCCESS && output && capture) {
         (void)native_input_source::read_pad_output(0, GetTickCount64(), false);
         const auto& g = output->Gamepad;
-        const bool kept = filter_keeps_menu(static_cast<unsigned>(user), g.wButtons, g.bLeftTrigger, g.bRightTrigger);
+        const bool kept = filter_keeps_menu(static_cast<unsigned>(query_user), g.wButtons, g.bLeftTrigger, g.bRightTrigger);
         const auto start = menu_controls_pass() && !kept ? static_cast<WORD>(g.wButtons & input::menu_button) : WORD{};
         output->Gamepad = {};
         output->Gamepad.wButtons = start;
         output->dwPacketNumber ^= 0x80000000u;
     } else if (result == ERROR_SUCCESS && output) {
-        if (outer) game_pad_read(user, output);
+        if (outer) game_pad_read(query_user, output);
         if (menu) {
             output->Gamepad.wButtons=game::owned_menu_buttons(output->Gamepad.wButtons,true);
             output->dwPacketNumber ^= 0x40000000u;
@@ -1184,32 +1196,44 @@ DWORD WINAPI captured_xinput(DWORD user, XINPUT_STATE* output) {
     const auto& hook = Extended ? input_hooks().xinput_extended[I] : input_hooks().xinput_state[I];
     const bool game_poll = !overlay_input_access;
     const bool capture = block_polled_input();
+    const DWORD query_user = user;
+    DWORD physical_user = user;
+    if ((overlay_input_access == 0) && !dingosdk::splitscreen::remap_pad_slot(user, physical_user)) {
+        if (output) *output = {};
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    user = physical_user;
     const auto hidden = overlay_input_access ? std::uint16_t{} : static_cast<std::uint16_t>(
         gameplay_hidden_buttons() |
         (suppress_challenge_menu()?XINPUT_GAMEPAD_START:0));
     const auto entry_error = GetLastError();
     native_input_source::Poll passive_poll;
-    native_input_source::begin(game_poll, user, passive_poll);
+    native_input_source::begin(game_poll, query_user, passive_poll);
     note_prompt_read(prompt_xinput);
     DWORD result;
-    { // XInput exports can forward through another hooked XInput export.
+    if (game_poll && dingosdk::splitscreen::read_shared_xinput_state(user, output, result)) {
+        // Read directly from host-authoritative deduplicated shared state.
+    } else { // XInput exports can forward through another hooked XInput export.
         OverlayInputAccess access;
         SetLastError(entry_error);
         result = original<DWORD(WINAPI*)(DWORD, XINPUT_STATE*)>(hook)(user, output);
     }
     const auto original_error = GetLastError();
+    if (game_poll) {
+        dingosdk::splitscreen::log_xinput_poll(Extended ? "xinput_ext" : "xinput_norm", query_user, user, result, output);
+    }
     XINPUT_STATE raw{};
     const bool raw_known = passive_poll.observed() && result == ERROR_SUCCESS && passive_copy(output, raw);
     const auto staged_revision = passive_poll.observed() ? native_input_source::publication_revision() : 0;
     bool sdk_written{};
     const auto returned_result = [&]() -> DWORD {
-    if (result == ERROR_SUCCESS && output) note_xinput(user, *output);
+    if (result == ERROR_SUCCESS && output) note_xinput(query_user, *output);
     // Only the game gets a scripted pad (the character room's walk): ReSkate's own reads get the real one.
-    if (game_poll && output && scripted_pad(user, *output, &sdk_written)) return ERROR_SUCCESS;
+    if (game_poll && output && scripted_pad(query_user, *output, &sdk_written)) return ERROR_SUCCESS;
     if (result == ERROR_SUCCESS && output && capture) {
         (void)native_input_source::read_pad_output(0, GetTickCount64(), false);
         const auto& g = output->Gamepad;
-        const bool kept = filter_keeps_menu(static_cast<unsigned>(user), g.wButtons, g.bLeftTrigger, g.bRightTrigger);
+        const bool kept = filter_keeps_menu(static_cast<unsigned>(query_user), g.wButtons, g.bLeftTrigger, g.bRightTrigger);
         const auto start = menu_controls_pass() && !kept ? static_cast<WORD>(g.wButtons & input::menu_button) : WORD{};
         output->Gamepad = {};
         output->Gamepad.wButtons = start;
@@ -1217,7 +1241,7 @@ DWORD WINAPI captured_xinput(DWORD user, XINPUT_STATE* output) {
         // not change between opening the menu and its next controller poll.
         output->dwPacketNumber ^= 0x80000000u;
     } else if (result == ERROR_SUCCESS && output) {
-        if (game_poll) game_pad_read(user, output);
+        if (game_poll) game_pad_read(query_user, output);
         if (hidden) {
             output->Gamepad.wButtons &= static_cast<WORD>(~hidden);
             output->dwPacketNumber ^= 0x40000000u;
@@ -1235,10 +1259,23 @@ DWORD WINAPI captured_xinput(DWORD user, XINPUT_STATE* output) {
 }
 template<std::size_t I>
 DWORD WINAPI captured_capabilities(DWORD user, DWORD flags, XINPUT_CAPABILITIES* output) {
-    const auto result = original<DWORD(WINAPI*)(DWORD, DWORD, XINPUT_CAPABILITIES*)>(input_hooks().xinput_capabilities[I])(user, flags, output);
+    const DWORD query_user = user;
+    DWORD physical_user = user;
+    if (!overlay_input_access && !dingosdk::splitscreen::remap_pad_slot(user, physical_user)) {
+        if (output) *output = {};
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    user = physical_user;
+    DWORD result;
+    if (dingosdk::splitscreen::read_shared_xinput_capabilities(user, output, result)) {
+        // Handled via authoritative capabilities.
+    } else {
+        OverlayInputAccess access;
+        result = original<DWORD(WINAPI*)(DWORD, DWORD, XINPUT_CAPABILITIES*)>(input_hooks().xinput_capabilities[I])(user, flags, output);
+    }
     // The stand-in pad is connected while a script plays (the character room's walk): a game that has no controller reads
     // only pads it has seen arrive (scripted_pad.h, wake_controller_reads).
-    if (result != ERROR_SUCCESS && user == 0 && output && stand_in_connected()) {
+    if (result != ERROR_SUCCESS && query_user == 0 && output && stand_in_connected()) {
         *output = {};
         output->Type = XINPUT_DEVTYPE_GAMEPAD;
         output->SubType = XINPUT_DEVSUBTYPE_GAMEPAD;
@@ -1306,7 +1343,13 @@ bool filter_drops_keystroke(const XINPUT_KEYSTROKE& stroke, const XINPUT_GAMEPAD
 }
 template<std::size_t I>
 DWORD WINAPI captured_keystroke(DWORD user, DWORD reserved, PXINPUT_KEYSTROKE output) {
-    const auto result = original<DWORD(WINAPI*)(DWORD, DWORD, PXINPUT_KEYSTROKE)>(
+    DWORD physical_user = user;
+    if (!overlay_input_access && !dingosdk::splitscreen::remap_pad_slot(user, physical_user)) {
+        if (output) *output = {};
+        return ERROR_EMPTY;
+    }
+    user = physical_user;
+    const DWORD result = original<DWORD(WINAPI*)(DWORD, DWORD, PXINPUT_KEYSTROKE)>(
         input_hooks().xinput_keystroke[I])(user, reserved, output);
     if (result == ERROR_SUCCESS && output && block_polled_input() &&
         (output->VirtualKey != VK_PAD_START || !menu_controls_pass())) { *output = {}; return ERROR_EMPTY; }
