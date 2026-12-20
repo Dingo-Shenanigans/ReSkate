@@ -186,8 +186,9 @@ add_library(dingosdk_plugins STATIC
     Extension/Skater/pose_place.cpp
     Extension/Skater/pose_replay.cpp
     Extension/Plugins/plugin_stream_wave.cpp
+    Extension/Plugins/plugin_vorbis.cpp
     Extension/Plugins/plugin_wave.cpp)
-target_link_libraries(dingosdk_plugins PUBLIC dingosdk_json dingosdk_console_core PRIVATE dingosdk_luau dingosdk_launcher_support dingosdk_miniz)
+target_link_libraries(dingosdk_plugins PUBLIC dingosdk_json dingosdk_console_core PRIVATE dingosdk_luau dingosdk_launcher_support dingosdk_miniz dingosdk_stb_vorbis)
 if(WIN32)
     target_sources(dingosdk_plugins PRIVATE Extension/Plugins/plugin_discovery.cpp)
     target_link_libraries(dingosdk_plugins PUBLIC dingosdk_mod_list)

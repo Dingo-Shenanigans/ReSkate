@@ -70,7 +70,7 @@ constexpr Capability capabilities[] = {
     {"world.physics.follow", "WORLD", Risk::red, "Let one of its physical bodies carry your skater, anywhere it goes, for as long as it keeps asking"},
     {"objects.physics", "WORLD", Risk::red, "Make your own park's objects fall, roll and get knocked over (offline)"},
     {"travel", "WORLD", Risk::red, "Travel to locations and levels"},
-    {"world.environment", "WORLD", Risk::red, "Change the time of day, world controls and parks"},
+    {"world.environment", "WORLD", Risk::red, "Change the time of day, the sun, world controls and parks"},
     {"world.entities", "WORLD", Risk::amber, "Spawn objects that only you see"},
     {"world.sets", "WORLD", Risk::grey, "Place the game's studio lights and backdrops, for you only"},
     {"skater.copy", "WORLD", Risk::grey, "Show a copy of your skater somewhere else, for you only"},
@@ -101,7 +101,7 @@ constexpr Capability capabilities[] = {
     {"music.listen", "SOUND", Risk::grey, "Read your music's loudness, spectrum and beat"},
     // Amber, though it only reads: other players' voice chat is in the game's sound.
     {"game.listen", "SOUND", Risk::amber, "Read the loudness, spectrum and beat of all the game's sound, voice chat included"},
-    {"audio", "SOUND", Risk::grey, "Play, stop and adjust sounds"},
+    {"audio", "SOUND", Risk::grey, "Play, stop and adjust sounds, and keep the game's background sounds quiet"},
     {"audio.ui", "SOUND", Risk::grey, "Play interface sounds"},
     {"files", "FILES", Risk::amber, "Read and write files in its own data folder"},
     // Red: files outside the Mods folder, where the player's own things may be.
@@ -329,7 +329,7 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
             if (has("world.physics.copy")) actions.push_back("copy pieces of the world's collision and place the copies");
             if (has("objects.physics")) actions.push_back("make your own park's objects fall, roll, and get knocked over (offline)");
             if (has("travel")) actions.push_back("travel to locations and levels");
-            if (has("world.environment")) actions.push_back("change parks, world controls, and time of day");
+            if (has("world.environment")) actions.push_back("change parks, world controls, the sun, and time of day");
             if (has("world.entities")) actions.push_back("spawn objects visible only to you");
             if (has("world.sets")) actions.push_back("place the game's studio lights and backdrops");
             if (has("skater.copy")) actions.push_back("show a copy of your skater somewhere else");
@@ -365,7 +365,7 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
             else if (has("music")) actions.push_back("read and control music playback");
             else if (has("music.listen")) actions.push_back(game_too ? "hear your music's and the game's loudness and beat, voice chat included" : "hear your music's loudness and beat");
             if (game_too && !has("music.listen")) actions.push_back("hear the game's loudness and beat, voice chat included");
-            if (has("audio")) actions.push_back("play, stop, and adjust sounds");
+            if (has("audio")) actions.push_back("play, stop, and adjust sounds, and quiet the game's background");
             if (has("audio.ui")) actions.push_back("play interface sounds");
         } else if (group.category == "FILES") {
             actions.push_back("read and write files in its own data folder");

@@ -8,6 +8,7 @@
 namespace dingosdk::multiplayer {
 struct GameUiState {
     bool in_menu{};           // the main menu, the pause menu or another game menu is up
+    bool placing{};           // that menu is Quick Drop's or Build Kit's: the world is still the picture under it
     bool ui_hidden{};         // the game's UI is hidden (captures)
     bool nametags_hidden{};   // the game's nametag setting is off
     bool indicators_hidden{}; // the game's player indicator setting is off

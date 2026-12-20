@@ -32,7 +32,8 @@
 // checks. Its bindings, which ReSkate gives it and nothing else:
 //   b0  the cbuffer in `prelude` (the camera the picture was drawn with, last frame's, the measured near distance,
 //       an anchor, a clock, the plugin's 48 values, the picture's brightness eased, the game's view, the size the
-//       scene is drawn at (below the picture's with an upscaler), and the world views' cameras (t8 and t9's));
+//       scene is drawn at (below the picture's with an upscaler), the world views' cameras (t8 and t9's), and the size
+//       of the sun's shadows' picture (t12));
 //   t0  a copy of the world's picture before the shader (float, linear, not tone-mapped);
 //   t1  the world's depth, copied (R32_FLOAT, reversed: 1 at the near plane, 0 far away, 0 the sky; a pixel's
 //       distance along the view is near / depth);
@@ -58,6 +59,12 @@
 //   t8, t9  the world views' pictures (reskate.world.view, views 1 and 2; Extension/Rendering/world_views.h): the world as
 //       another camera sees it, lit and before the game's tone mapping as t0 is (the same measure of light), with
 //       reskate_view_a_* and reskate_view_b_* saying which camera and how the screen lies in it; black without one;
+//   t10, t11  the depth each of them was drawn with, when the view asks for it (`depth = true`): R32_FLOAT, the picture's
+//       size, as t1 is (1 at the view's near plane, 0 far away); 0 without one, and reskate_view_*_fit.w says whether there is;
+//   t12  the game's own picture of the sun's shadows (when asked for: `sun_shadow`; Extension/Rendering/sun_shadow.h): how much
+//       of the sun each pixel of the scene sees (1 all of it, 0 in shadow), skaters, boards, level and clouds in it, the size
+//       the scene is drawn at (reskate_scene): with an upscaler not t1's, so read at the same uv. It is of the surface the
+//       game drew there. reskate_sun_shadow_size.w is 1 while there is one: none while the game draws no sun shadows;
 //   s0  linear filtering, clamped; s1 the nearest pixel, clamped.
 // Its input: SV_Position (pixels) and TEXCOORD0 (0..1 across, y down); its output one float4 at SV_Target0, which
 // replaces the pixel of the world's picture (alpha is not blended), and with `memory` one at SV_Target1 too (t7 next frame).
@@ -127,12 +134,16 @@ cbuffer ReSkateWorld : register(b0) {
     float4 reskate_view_a_fit;         // a view through a move: the screen position uv is its picture's
                                        // 0.5 + (uv - 0.5) * xy (1 and 1 for a camera of the plugin's own); 0 and 0
                                        // while it is drawn of its opening alone (world_views.h's Ask::opening): a
-                                       // pixel's place in it is found by the pixel's direction and its camera then
+                                       // pixel's place in it is found by the pixel's direction and its camera then.
+                                       // z: the near distance its depth (t10) is over: what a pixel of it shows is z / depth
+                                       // along the view from its camera; w 1 while there is a depth (both 0 without)
     float4 reskate_view_b_right_focal; // world view 2 (t9), the same way
     float4 reskate_view_b_up_width;
     float4 reskate_view_b_back_height;
     float4 reskate_view_b_eye_on;
     float4 reskate_view_b_fit;
+    float4 reskate_sun_shadow_size;    // the size of the sun's shadows' picture (t12), z 0, w 1 while there is one (all of it
+                                       // 0 without, or not asked for)
 };
 Texture2D<float4> reskate_picture : register(t0);
 Texture2D<float> reskate_depth : register(t1);
@@ -144,6 +155,11 @@ Texture2D<float4> reskate_body_ray : register(t6);
 Texture2D<float4> reskate_memory : register(t7);
 Texture2D<float4> reskate_view_a : register(t8); // world view 1's picture, as the game finished it (black without one)
 Texture2D<float4> reskate_view_b : register(t9); // world view 2's
+#define RESKATE_VIEW_DEPTH 1 // (for a shader that is to work with a ReSkate from before these two, and their z and w above)
+Texture2D<float> reskate_view_a_depth : register(t10); // world view 1's depth, when asked for (0 without one)
+Texture2D<float> reskate_view_b_depth : register(t11); // world view 2's
+#define RESKATE_SUN_SHADOW 1 // (for a shader that is to work with a ReSkate from before this one, and its size above)
+Texture2D<float> reskate_sun_shadow : register(t12); // how much of the sun each pixel of the scene sees, when asked for
 // reskate_body's w: 1 + the part of the body (Engine/Game/Skater/skater_body.h), 0 off the skater.
 static const float reskate_body_head = 2, reskate_body_left_hand = 4, reskate_body_right_hand = 8;
 // The game's mark in the stencil on every skater and every board: the player's, other players', one dropped on the
@@ -179,12 +195,14 @@ inline constexpr std::size_t value_count = screen_shader::value_count;
 // `body` whether the local skater's body coordinates are drawn for it (t5), `data_most` the room for its data (t2) in
 // bytes: whole float4s, most_data_bytes unless it asks for more, largest_data_bytes at most (data already set past a
 // smaller room is cut to it), `layer` its place among the plugins' world shaders on (lowest_layer..highest_layer),
-// `memory` whether what it writes through SV_Target1 is kept for it (t7).
+// `memory` whether what it writes through SV_Target1 is kept for it (t7), `sun_shadow` whether the game's picture of the
+// sun's shadows is given to it (t12).
 // Empty, or why it is not drawn (most_layers others are on, or their data leaves too little room for its; it did not
 // compile, the driver refused it, or it took too long on the GPU, which keeps the same file off for the rest of the run).
 std::string set(std::string_view owner, std::string_view name, std::shared_ptr<const std::string> bytes, Kind kind,
                 const std::array<float, value_count>& values, bool heights, bool body = false,
-                std::size_t data_most = most_data_bytes, int layer = 0, bool memory = false) noexcept;
+                std::size_t data_most = most_data_bytes, int layer = 0, bool memory = false,
+                bool sun_shadow = false) noexcept;
 void clear(std::string_view owner = {}) noexcept;
 // The world shaders on, in the order they are drawn.
 struct Layer {
@@ -223,7 +241,8 @@ bool on() noexcept;
 using GroundTop = std::optional<float> (*)(float x, float z, float top, float bottom);
 // Client thread, every tick: while a world shader asks for the ground heights, some cells round the camera are measured.
 void measure_heights(GroundTop ground_top) noexcept;
-// Client thread, every tick: whether a level is in play and whether a game menu is open. Wait for two seconds
+// Client thread, every tick: whether a level is in play and whether a game menu is open over the world (not the
+// replay editor, Quick Drop or Build Kit, which show the world itself). Wait for two seconds
 // when entering play. A menu over a ready level suspends drawing after a quarter second and resumes at once;
 // a brief interruption outside a menu only suspends drawing after 2.5 s.
 void allow(bool playing, bool in_menu = false) noexcept;

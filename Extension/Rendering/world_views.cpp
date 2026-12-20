@@ -1,4 +1,5 @@
 #include "world_views.h"
+#include "picture_copy.h"
 #include "world_detail.h"
 #include "Engine/Core/Hooks/hooks.h"
 #include "Engine/Core/Log/logging.h"
@@ -21,6 +22,7 @@ namespace dingosdk::world_views {
 namespace {
 namespace build = addr::world_views;
 using Microsoft::WRL::ComPtr;
+using picture_copy::reads, picture_copy::writes;
 
 // The game's list of views, as its builder fills it.
 struct ViewList {
@@ -58,9 +60,8 @@ constexpr std::size_t camera_world_at = build::camera_world_offset / sizeof(floa
 static_assert(build::camera_relative_offset == 0 && camera_origin_at + 3 <= build::camera_block_size / sizeof(float));
 constexpr std::size_t description_room = 0x100; // a texture's description as make_texture fills it: more than the game's own
 static_assert(description_room >= build::texture_description_size);
-constexpr D3D12_RESOURCE_STATES writes = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-constexpr D3D12_RESOURCE_STATES reads = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
-                                        D3D12_RESOURCE_STATE_COPY_SOURCE;
+constexpr D3D12_RESOURCE_STATES depth_reads = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 struct Slot {
     // What is asked (the client thread writes, the game's view builder reads).
@@ -78,16 +79,18 @@ struct Slot {
     std::array<float, 3> game_eye{}; // and the game's own
     // The view as last built: for the shaders.
     std::array<float, 12> camera{};
-    float focal{}, fit_x{1}, fit_y{1};
+    float focal{}, near_plane{}, fit_x{1}, fit_y{1};
     // (The same of the frames before, newest first: the renderer draws a frame some frames after it was built.)
     struct Built {
         std::array<float, 12> camera{};
-        float focal{};
+        float focal{}, near_plane{}, fov{}; // (fov: in radians, as the renderer's copy has it)
+        bool operator==(const Built&) const = default;
     };
     std::array<Built, 6> built{}; // (added_camera)
     // The one of them the renderer last drew the view with (added_camera), and the one of the picture last copied
     // (on_barrier): the picture's own camera, a frame or two older than the newest built.
     Built drawn{}, copy_built{};
+    Built depth_built{}; // and the one of the depth last copied (on_depth_barrier)
     // Its picture (the threads recording the game's command lists).
     ID3D12Resource* target{};          // the game's own resource it was last copied from (not ours to keep)
     std::uint64_t target_kind{};       // its kind then (world_shader::picture_kind_of)
@@ -95,6 +98,11 @@ struct Slot {
     ComPtr<ID3D12Resource> copy;
     DXGI_FORMAT format{};
     std::uint64_t generation{}, copied{}, copy_made{}, copy_retry_at{};
+    // Its depth (Ask::depth), copied the same way: the copy, and the game's own it was last copied from.
+    ComPtr<ID3D12Resource> depth_copy;
+    ID3D12Resource* depth_from{};
+    std::uint64_t depth_generation{}, depth_copied{}, depth_retry_at{};
+    unsigned depth_copies{}, depth_said{};
     std::string copy_why; // why its picture is not copied (on_barrier's own: what the builder finds leaves it as it is)
     bool said_added{}, said_unseen{};
 };
@@ -286,6 +294,14 @@ void keep_a_while(State& s, ComPtr<ID3D12Resource>& resource) {
     }
     resource.Reset();
 }
+// A view's depth's copy let go of: not asked for any more, or of another texture.
+void drop_depth(State& s, Slot& slot) {
+    keep_a_while(s, slot.depth_copy);
+    slot.depth_from = nullptr;
+    slot.depth_copied = slot.depth_retry_at = 0;
+    slot.depth_copies = 0;
+    slot.depth_built = {};
+}
 // The copies kept a while let go of once their presents are counted (released after the lock is let go).
 void prune(State& s) {
     std::vector<Old> done;
@@ -331,6 +347,7 @@ void drop_texture(State& s, Slot& slot, std::vector<Freed>& freed) {
     // (Its cameras built are kept: frames already under way are still the view's, and added_camera lets them go a second
     // after it was last used.)
     keep_a_while(s, slot.copy);
+    drop_depth(s, slot);
     know(s);
 }
 // The textures owed given back, never under the lock: the game's renderer may wait on its render threads, and they ask
@@ -612,8 +629,9 @@ void add_views(State& s, ViewList* list) {
         slot.why.clear();
         slot.camera = {right[0], right[1], right[2], up[0], up[1], up[2], back[0], back[1], back[2], eye[0], eye[1], eye[2]};
         slot.focal = static_cast<float>(height) * 0.5f / view_tan;
+        slot.near_plane = f.nearer ? f.near_plane : main_near;
         std::move_backward(slot.built.begin(), slot.built.end() - 1, slot.built.end());
-        slot.built[0] = {slot.camera, slot.focal};
+        slot.built[0] = {slot.camera, slot.focal, slot.near_plane, f.fov};
         if (!slot.said_added) {
             slot.said_added = true;
             // (Once: what the game's streaming takes of the view, beside the game's own view's.)
@@ -663,6 +681,105 @@ void* build_views_hook(ViewList* list, void* context) {
     return result;
 }
 
+// Whether a view has a depth to read: asked for, copied as newly as its picture has to be (only once a second copy is
+// recorded, as the picture's: until the first has run on the GPU the copy is all far away), and with the camera it was
+// drawn with known.
+bool has_depth(const Slot& slot, std::uint64_t now) noexcept {
+    return slot.ask.depth && slot.depth_copy && slot.depth_copies >= 2 && slot.depth_built.focal > 0 && now - slot.depth_copied < fresh_ms;
+}
+
+// What a copy of a depth buffer is made as: the game's own typeless format (a copy from one texture to another is only
+// allowed within one), or unknown for one whose depth plane is not a 32-bit float (the game's own are). And what that
+// plane of it is read as.
+DXGI_FORMAT depth_family(DXGI_FORMAT format) noexcept {
+    switch (format) {
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return DXGI_FORMAT_R32G8X24_TYPELESS;
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT: return DXGI_FORMAT_R32_TYPELESS;
+    default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+DXGI_FORMAT depth_read_as(DXGI_FORMAT family) noexcept {
+    return family == DXGI_FORMAT_R32G8X24_TYPELESS ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : DXGI_FORMAT_R32_FLOAT;
+}
+
+// The view whose size this is, which nothing else of the game's has (add_views), or `most`.
+std::size_t slot_of_size(const State& s, std::uint64_t width, std::uint64_t height) noexcept {
+    const std::uint64_t size = (width << 32) | height;
+    std::size_t found = most;
+    for (std::size_t i = 0; i < most; ++i)
+        if (s.sizes[i].load(std::memory_order_relaxed) == size) found = i;
+    return found;
+}
+
+// A depth buffer of a view's own, finished: its depth plane (subresource 0) copied, when the view asks for it.
+void on_depth_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_TRANSITION_BARRIER& b, BarrierFn original) {
+    auto& s = state();
+    auto* const resource = b.pResource;
+    const auto desc = resource->GetDesc();
+    const std::size_t at_slot = slot_of_size(s, desc.Width, desc.Height);
+    if (at_slot == most || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1) return;
+    const auto family = depth_family(desc.Format);
+    if (family == DXGI_FORMAT_UNKNOWN) return;
+    const auto now = GetTickCount64();
+    std::unique_lock lock(s.mutex);
+    auto& slot = s.slots[at_slot];
+    const auto wanted = [&] { return slot.ask.depth && !slot.owner.empty() && slot.texture && desc.Width == slot.width && desc.Height == slot.height; };
+    if (!wanted()) return;
+    if (resource != slot.depth_from && slot.depth_said < most_said) {
+        ++slot.depth_said;
+        logging::printf(logging::Level::info, logging::Channel::graphics,
+                        "World view %zu: its depth copied from %p (format %d, flags 0x%x, state 0x%x to 0x%x), on thread %lu.", at_slot + 1,
+                        static_cast<void*>(resource), static_cast<int>(desc.Format), static_cast<unsigned>(desc.Flags),
+                        static_cast<unsigned>(b.StateBefore), static_cast<unsigned>(b.StateAfter), GetCurrentThreadId());
+    }
+    slot.depth_from = resource;
+    if (slot.depth_copy) {
+        const auto ours = slot.depth_copy->GetDesc();
+        if (ours.Width != desc.Width || ours.Height != desc.Height || ours.Format != family || !picture_copy::same_device(slot.depth_copy.Get(), resource)) {
+            keep_a_while(s, slot.depth_copy);
+            slot.depth_copies = 0;
+        }
+    }
+    if (!slot.depth_copy) {
+        if (now < slot.depth_retry_at) return;
+        // (Made with the lock let go, as the picture's copy is.)
+        lock.unlock();
+        ComPtr<ID3D12Device> device;
+        if (FAILED(resource->GetDevice(IID_PPV_ARGS(&device))) || !device) return;
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC copy{};
+        copy.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        copy.Width = desc.Width;
+        copy.Height = desc.Height;
+        copy.DepthOrArraySize = 1;
+        copy.MipLevels = 1;
+        copy.Format = family;
+        copy.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL; // (a format with a depth plane is made no other way)
+        copy.SampleDesc.Count = 1;
+        ComPtr<ID3D12Resource> made;
+        const bool failed = FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &copy, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                                                   nullptr, IID_PPV_ARGS(&made)));
+        lock.lock();
+        if (!wanted()) return;
+        if (slot.depth_copy) return keep_a_while(s, made);
+        if (failed) { // (the view is drawn without it, and it is asked for again a while later)
+            slot.depth_retry_at = now + retry_ms;
+            return;
+        }
+        slot.depth_copy = std::move(made);
+        slot.depth_generation = ++s.generations;
+        slot.depth_copies = 0;
+    }
+    picture_copy::record(list, original, resource, b.Subresource, b.StateBefore, slot.depth_copy.Get());
+    ++slot.depth_copies;
+    slot.depth_copied = now;
+    if (slot.drawn.focal > 0) slot.depth_built = slot.drawn;
+}
+
 // The game's code is as it was read, and its list's builder hooked. Once: the game is running, so in a batch.
 bool start(State& s, std::uintptr_t base) noexcept {
     if (s.started) return s.sound;
@@ -689,6 +806,8 @@ bool start(State& s, std::uintptr_t base) noexcept {
             if (status != HookOk) (void)hook_remove(target);
         }
     }
+    // (In a batch it is only put down to be attached: whether it was is told by asking again.)
+    if (status == HookOk && (status = hook_enable(target)) != HookOk) (void)hook_remove(target);
     if (status != HookOk) {
         logging::log(logging::Level::warning, logging::Channel::graphics, "World views: hooking the game's view list failed ({}).",
                      hook_status_string(status));
@@ -717,8 +836,8 @@ std::string set(std::uintptr_t base, std::string_view owner, int slot_index, std
     try {
         if (slot_index < 0 || slot_index >= most) return "there is no such view";
         auto& s = state();
-        const auto now = GetTickCount64();
         std::lock_guard lock(s.mutex);
+        const auto now = GetTickCount64(); // (under the lock: no tick stored by another thread is after it)
         auto& slot = s.slots[static_cast<std::size_t>(slot_index)];
         const bool theirs = slot.owner == owner;
         if (!ask) {
@@ -747,7 +866,10 @@ std::string set(std::uintptr_t base, std::string_view owner, int slot_index, std
             slot.copy_why.clear();
             slot.copies = 0;
             slot.copy_built = {};
+            slot.depth_copies = 0;
+            slot.depth_built = {};
         }
+        if (!ask->depth && slot.depth_copy) drop_depth(s, slot);
         slot.owner = owner;
         slot.ask = *ask;
         slot.until = now + lease_ms;
@@ -777,8 +899,8 @@ Status status(std::string_view owner, int slot_index) noexcept {
     try {
         if (slot_index < 0 || slot_index >= most) return out;
         auto& s = state();
-        const auto now = GetTickCount64();
         std::lock_guard lock(s.mutex);
+        const auto now = GetTickCount64(); // (under the lock: no tick stored by another thread is after it)
         const auto& slot = s.slots[static_cast<std::size_t>(slot_index)];
         if (slot.owner != owner || slot.until <= now) return out;
         if (const std::string& why = slot.why.empty() ? slot.copy_why : slot.why; !why.empty()) {
@@ -788,7 +910,7 @@ Status status(std::string_view owner, int slot_index) noexcept {
         }
         out.state = "waiting";
         // (Why, while it is: what it waits for.)
-        if (!slot.added || !slot.texture) out.why = "not in the game's views yet (a level in play, no menu open)";
+        if (!slot.added || !slot.texture) out.why = "not in the game's views yet (a level in play, no menu open but Quick Drop or Build Kit)";
         else if (!world_shader::picture_kind()) out.why = "no world shader has drawn yet: a view is copied in the picture they are drawn into";
         else if (!slot.copies) out.why = "no picture of it copied yet";
         if (slot.texture) out.width = static_cast<int>(slot.width), out.height = static_cast<int>(slot.height);
@@ -797,6 +919,7 @@ Status status(std::string_view owner, int slot_index) noexcept {
             out.state = "drawn";
             out.why.clear();
             out.age_ms = static_cast<double>(now - slot.copied);
+            out.depth = has_depth(slot, now);
         }
     } catch (...) {}
     return out;
@@ -815,8 +938,8 @@ bool picture(int slot_index, Picture& out) noexcept {
         if (slot_index < 0 || slot_index >= most) return false;
         auto& s = state();
         if (!s.textures.load(std::memory_order_relaxed)) return false;
-        const auto now = GetTickCount64();
         std::lock_guard lock(s.mutex);
+        const auto now = GetTickCount64(); // (under the lock: no tick stored by another thread is after it)
         const auto& slot = s.slots[static_cast<std::size_t>(slot_index)];
         // (Only once a second copy is recorded: until the first has run on the GPU the copy is black, as a committed
         // resource starts zeroed, and by the time the game records another frame's the first's has most often run. A
@@ -831,6 +954,13 @@ bool picture(int slot_index, Picture& out) noexcept {
         out.focal = known ? slot.copy_built.focal : slot.focal;
         out.width = static_cast<float>(slot.width), out.height = static_cast<float>(slot.height);
         out.fit_x = slot.fit_x, out.fit_y = slot.fit_y;
+        // (The depth is copied before the picture: in between, it is a newer frame's, and goes with no camera here.)
+        if (has_depth(slot, now) && slot.depth_built == slot.copy_built) {
+            out.depth = slot.depth_copy;
+            out.depth_format = depth_read_as(slot.depth_copy->GetDesc().Format);
+            out.depth_generation = slot.depth_generation;
+            out.near_plane = slot.depth_built.near_plane;
+        }
         return true;
     } catch (...) {
         return false;
@@ -843,6 +973,7 @@ void release() noexcept {
         std::lock_guard lock(s.mutex);
         for (auto& slot : s.slots) {
             keep_a_while(s, slot.copy);
+            drop_depth(s, slot);
             slot.target = nullptr;
             slot.target_kind = 0;
             slot.copies = 0;
@@ -870,12 +1001,17 @@ bool sized(std::uint64_t width, std::uint64_t height) noexcept {
     return false;
 }
 
-bool added_camera(const std::array<float, 16>& m) noexcept {
+bool added_camera(const std::array<float, 16>& m, float fov) noexcept {
     try {
         auto& s = state();
         if (!s.textures.load(std::memory_order_relaxed)) return false;
-        const auto now = GetTickCount64();
         std::lock_guard lock(s.mutex);
+        const auto now = GetTickCount64(); // (under the lock: no tick stored by another thread is after it)
+        // The nearest of them all: a camera that only turns a little is as good as the same from one frame to the next, and
+        // two views may look from one place, each as wide as it is.
+        Slot* of = nullptr;
+        Slot::Built found;
+        float nearest = 0;
         for (auto& slot : s.slots) {
             // (Not a second after it was last among the game's views, its owner's lease over or not: no frame the renderer
             // has under way is its then. Until then the frames under way may still be, after it stopped.)
@@ -887,11 +1023,14 @@ bool added_camera(const std::array<float, 16>& m) noexcept {
                 if (std::hypot(c[9] - slot.game_eye[0], c[10] - slot.game_eye[1], c[11] - slot.game_eye[2]) < 0.01f) continue;
                 const float place = std::hypot(m[12] - c[9], m[13] - c[10], m[14] - c[11]);
                 const float back = std::hypot(m[8] - c[6], m[9] - c[7], m[10] - c[8]);
-                if (place < 0.01f && back < 0.01f) {
-                    slot.drawn = b;
-                    return true;
-                }
+                const float up = std::hypot(m[4] - c[3], m[5] - c[4], m[6] - c[5]); // (one that only rolls)
+                const float apart = place + back + up + (fov > 0 ? std::abs(fov - b.fov) : 0.0f);
+                if (place < 0.01f && back < 0.01f && (!of || apart < nearest)) of = &slot, found = b, nearest = apart;
             }
+        }
+        if (of) {
+            of->drawn = found;
+            return true;
         }
     } catch (...) {}
     return false;
@@ -902,8 +1041,8 @@ bool place(int slot_index, std::array<float, 12>& camera, std::array<float, 3>* 
         if (slot_index < 0 || slot_index >= most) return false;
         auto& s = state();
         if (!s.textures.load(std::memory_order_relaxed)) return false;
-        const auto now = GetTickCount64();
         std::lock_guard lock(s.mutex);
+        const auto now = GetTickCount64(); // (under the lock: no tick stored by another thread is after it)
         const auto& slot = s.slots[static_cast<std::size_t>(slot_index)];
         if (!slot.added || now - slot.used > 1000) return false;
         camera = slot.camera;
@@ -920,6 +1059,13 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
     // leaves it in no state at all.)
     if (b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE) return;
     const auto before = b.Transition.StateBefore, after = b.Transition.StateAfter;
+    const bool depth = before == D3D12_RESOURCE_STATE_DEPTH_WRITE && (after & depth_reads);
+    if (depth && (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || b.Transition.Subresource == 0)) {
+        try {
+            on_depth_barrier(list, b.Transition, original);
+        } catch (...) { /* (nor a depth) */ }
+        return;
+    }
     if (!(before & writes) || !(after & reads) || (after & writes)) return;
     if (b.Transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && b.Transition.Subresource != 0) return;
     try {
@@ -927,10 +1073,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
         auto* const resource = b.Transition.pResource;
         const auto desc = resource->GetDesc();
         // A view's own: of its size, which nothing else of the game's has (add_views).
-        const std::uint64_t size = (desc.Width << 32) | desc.Height;
-        std::size_t at_slot = most;
-        for (std::size_t i = 0; i < most; ++i)
-            if (s.sizes[i].load(std::memory_order_relaxed) == size) at_slot = i;
+        const std::size_t at_slot = slot_of_size(s, desc.Width, desc.Height);
         if (at_slot == most) return;
         if (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
         // The world as the game lit it, before its tone mapping, of the kind the shaders are drawn into in the game's own
@@ -962,11 +1105,8 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
         slot.target = resource;
         // Our copy: the same size and format, made the first time and when the game's changed.
         if (slot.copy) {
-            // (Of a device that is lost, or not the device of the game's picture now: the game's device was made anew,
-            // and its pictures with it. Made again at once.)
-            ComPtr<ID3D12Device> made_by, theirs;
-            if (FAILED(slot.copy->GetDevice(IID_PPV_ARGS(&made_by))) || !made_by || FAILED(made_by->GetDeviceRemovedReason()) ||
-                FAILED(resource->GetDevice(IID_PPV_ARGS(&theirs))) || made_by.Get() != theirs.Get()) {
+            // (Made again at once when the game's device was made anew, and its pictures with it.)
+            if (!picture_copy::same_device(slot.copy.Get(), resource)) {
                 keep_a_while(s, slot.copy);
             } else {
                 const auto ours = slot.copy->GetDesc();
@@ -1007,28 +1147,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, const D3D12_RESOURCE_BARRIER& b
             slot.copies = 0;
             slot.copy_built = {};
         }
-        // The copy, on the game's own list before its barrier: the game's picture is still as the barrier's before says.
-        D3D12_RESOURCE_BARRIER moves[2]{};
-        moves[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        moves[0].Transition.pResource = slot.copy.Get();
-        moves[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        moves[0].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        moves[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-        moves[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        moves[1].Transition.pResource = resource;
-        moves[1].Transition.Subresource = b.Transition.Subresource;
-        moves[1].Transition.StateBefore = before;
-        moves[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        original(list, 2, moves);
-        D3D12_TEXTURE_COPY_LOCATION to{}, from{};
-        to.pResource = slot.copy.Get();
-        to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        from.pResource = resource;
-        from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
-        std::swap(moves[0].Transition.StateBefore, moves[0].Transition.StateAfter);
-        std::swap(moves[1].Transition.StateBefore, moves[1].Transition.StateAfter);
-        original(list, 2, moves);
+        picture_copy::record(list, original, resource, b.Transition.Subresource, before, slot.copy.Get());
         ++slot.copies;
         slot.copied = now;
         if (slot.drawn.focal > 0) slot.copy_built = slot.drawn;

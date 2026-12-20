@@ -11,8 +11,8 @@
 // (xray_render.h), seen by the camera of that same picture. The overlay draws it, each body in the
 // colour a plugin gives it (Extension/UI/Overlay/xray_overlay.cpp).
 //
-// The renderer's two hooks are on while any plugin keeps the x-ray ready (off, the renderer never
-// calls them), and the picture is read only while one draws it.
+// The renderer's two hooks go in once any plugin keeps the x-ray ready, hides the skater or has views of
+// the world (watch_views), and stay for the session; the picture is read only while one draws it.
 namespace dingosdk::xray {
 // Requires the validated build: prepares the renderer's hooks, which patches nothing.
 bool start(std::uintptr_t image_base) noexcept;
@@ -20,6 +20,8 @@ bool available() noexcept;
 // Client thread: a plugin wants the x-ray ready (true) or no longer (false). The mesh is read in the
 // background the first time.
 void prepare(std::string_view owner, bool on);
+// Client thread: the renderer's hooks in, for the cameras its views are drawn with (world_views::added_camera). Tried once.
+void watch_views() noexcept;
 // Client thread, every tick: the hooks on while any plugin keeps it ready; the picture read while it
 // was drawn lately.
 void tick() noexcept;

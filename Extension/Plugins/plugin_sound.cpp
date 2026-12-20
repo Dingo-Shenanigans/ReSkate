@@ -29,7 +29,7 @@ constexpr float longest_frame = 0.1f, tail_seconds = 0.4f;
 
 struct Playing {
     Voice voice;
-    MusicSource music; // Release the source before its mapped samples.
+    std::unique_ptr<Music> music; // Release the source before its mapped samples.
     double cursor{};
     // Seconds of the sound the game holds beyond what it has played, as far as can be told: what
     // was made, less the time gone by. Each frame makes it up to the lead again, however long the
@@ -78,8 +78,7 @@ std::uint64_t start(Voice voice) {
             if (active.voice.owner == voice.owner) ++owned;
         }
         if (owned >= 2 || total >= 8) return 0;
-        playing.music = play_pcm(std::as_bytes(voice.stream->pcm), voice.stream->channels, voice.stream->rate,
-                                 voice.loop, voice.music_loop, voice.volume, voice.pitch);
+        playing.music = play_music(voice.stream, voice.loop, voice.music_loop, voice.volume, voice.pitch);
         if (!playing.music) return 0;
     } else if (voice.clear && voice.wave) {
         const auto samples = std::span(voice.wave->samples).subspan(voice.sample_range.first, voice.sample_range.frames);
@@ -151,14 +150,11 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool ready) noexcept {
             auto& [id, playing] = *it;
             auto& v = playing.voice;
             if (playing.music) {
-                XAUDIO2_VOICE_STATE state{};
-                playing.music->GetState(&state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
-                if (!state.BuffersQueued) {
+                if (!playing.music->playing()) {
                     it = p.voices.erase(it);
                     continue;
                 }
-                playing.music->SetVolume(v.volume);
-                playing.music->SetFrequencyRatio(v.pitch);
+                playing.music->set(v.volume, v.pitch);
                 ++it;
                 continue;
             }
