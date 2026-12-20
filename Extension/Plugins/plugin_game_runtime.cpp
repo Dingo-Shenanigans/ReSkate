@@ -40,6 +40,7 @@
 #include <mutex>
 #include "Extension/Assets/live_mods.h"
 #include "Extension/Skater/game_speed.h"
+#include "Extension/Rendering/graphics_labels.h"
 #include "Extension/Skater/launches.h"
 #include "Extension/Skater/pad_hide.h"
 #include "Engine/Game/Skater/first_person_cycle.h"
@@ -2992,6 +2993,21 @@ public:
         if (error || !std::filesystem::is_directory(at, error)) return "not a folder";
         const auto done = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", at.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
         return done > 32 ? std::string{} : std::string("the folder could not be opened");
+    }
+    bool graphics_apply_tier_setting(std::string_view key, std::string_view value) override {
+        return dingosdk::apply_tier_user_setting(key, value);
+    }
+    std::string graphics_read_tier_setting(std::string_view key) override {
+        return dingosdk::read_tier_user_setting(key);
+    }
+    void graphics_request_tier_rebuild() override {
+        dingosdk::request_tier_rebuild(false);
+    }
+    std::vector<std::string> graphics_presets() override {
+        return dingosdk::discovered_graphics_presets();
+    }
+    bool graphics_monitor_windows_hdr(std::size_t monitor) override {
+        return dingosdk::is_monitor_windows_hdr_enabled(monitor);
     }
     void release(std::string_view plugin) override {
         native_input_source::release_pad_output(plugin);

@@ -1691,6 +1691,12 @@ public:
         Vec3 position{}, x{}, y{}, z{};
     };
     virtual std::optional<ViewmodelBone> viewmodel_bone(std::string_view /*plugin*/, std::string_view /*bone*/) { return std::nullopt; }
+    // Live TierManager graphics settings and per-monitor Windows HDR query (reskate.graphics).
+    virtual bool graphics_apply_tier_setting(std::string_view /*key*/, std::string_view /*value*/) { return false; }
+    virtual std::string graphics_read_tier_setting(std::string_view /*key*/) { return {}; }
+    virtual void graphics_request_tier_rebuild() {}
+    virtual std::vector<std::string> graphics_presets() { return {"Low", "Medium", "High", "Ultra"}; }
+    virtual bool graphics_monitor_windows_hdr(std::size_t /*monitor*/) { return false; }
     // Everything a plugin holds of the game (its HUD hide, nametags, binds), when it stops.
     virtual void release(std::string_view /*plugin*/) {}
 };
