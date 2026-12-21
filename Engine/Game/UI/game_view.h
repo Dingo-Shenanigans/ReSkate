@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -41,12 +42,19 @@ inline std::mutex mutex;
 inline GameView latest;
 inline std::chrono::steady_clock::time_point at;
 inline ViewChange drawn;
+// Whether drawn holds anything but the default. Only the thread building the views writes drawn.
+inline std::atomic<bool> changed{};
 } // namespace game_view_detail
 
 // A render update can land between any two client reads. Publish the whole change at once.
+// The view hook calls this every frame, so skip the lock the overlay and client tick share
+// while nothing is or was changed.
 inline void set_drawn_view_change(ViewChange change) noexcept {
+    const bool changed = change != ViewChange{};
+    if (!changed && !game_view_detail::changed.load(std::memory_order_relaxed)) return;
     std::lock_guard lock(game_view_detail::mutex);
     game_view_detail::drawn = change;
+    game_view_detail::changed.store(changed, std::memory_order_relaxed);
 }
 inline ViewChange drawn_view_change() noexcept {
     std::lock_guard lock(game_view_detail::mutex);

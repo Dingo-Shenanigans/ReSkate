@@ -2,7 +2,9 @@
 #include "Extension/Rendering/game_view_list.h"
 #include "Extension/Rendering/view_requests.h"
 #include <cmath>
+#include <chrono>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 
@@ -402,6 +404,26 @@ void requests_expire_independently() {
     now = 500;
     check(requests.current(clock) == ViewChange{}, "The renderer stops even without a client tick");
 }
+// The view hook publishes the default every frame. That must not take the lock the overlay and client
+// tick share, but the frame that ends a change must still clear it.
+void the_default_change_skips_the_lock() {
+    using namespace std::chrono_literals;
+    const auto publish_while_locked = [](dingosdk::ViewChange change) {
+        std::unique_lock lock(dingosdk::game_view_detail::mutex);
+        auto done = std::async(std::launch::async, [change] { dingosdk::set_drawn_view_change(change); });
+        const bool skipped = done.wait_for(200ms) == std::future_status::ready;
+        lock.unlock();
+        done.wait();
+        return skipped;
+    };
+    dingosdk::set_drawn_view_change({});
+    check(publish_while_locked({}), "Nothing changed: the lock is not taken");
+    check(!publish_while_locked({0.5f, {}}), "A change takes the lock");
+    check(dingosdk::drawn_view_change() == dingosdk::ViewChange{0.5f, {}}, "And is published");
+    check(!publish_while_locked({}), "The frame that ends it takes the lock");
+    check(dingosdk::drawn_view_change() == dingosdk::ViewChange{}, "And clears it");
+    check(publish_while_locked({}), "Then the lock is skipped again");
+}
 } // namespace
 
 int main() {
@@ -422,6 +444,7 @@ int main() {
         restores_after_interruptions();
         shift_is_a_pair();
         requests_expire_independently();
+        the_default_change_skips_the_lock();
     } catch (const std::exception& e) {
         std::cerr << "FAILED: " << e.what() << '\n';
         return 1;
