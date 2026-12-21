@@ -2,6 +2,7 @@
 #include "picture_copy.h"
 #include "world_detail.h"
 #include "game_view_change.h"
+#include "game_view_list.h"
 #include "view_requests.h"
 #include "Engine/Core/Hooks/hooks.h"
 #include "Engine/Core/Log/logging.h"
@@ -27,12 +28,6 @@ namespace build = addr::world_views;
 using Microsoft::WRL::ComPtr;
 using picture_copy::reads, picture_copy::writes;
 
-// The game's list of views, as its builder fills it.
-struct ViewList {
-    std::uintptr_t descriptions;
-    std::uintptr_t* pointers;
-    std::uint32_t count;
-};
 using BuildViews = void* (*)(ViewList* list, void* context);
 using SetCamera = void (*)(void* view, const void* camera);
 using SetNumber = void (*)(void* view, float value); // (the number in xmm1, as the game passes it)
@@ -369,20 +364,9 @@ void give_back(State& s, std::vector<Freed>& freed) noexcept {
     freed.clear();
 }
 
-// The player's own view in the game's list: on the game's screen, drawn into no texture. Its place in the list is checked
-// against the list's own pointer to it. 0 when there is none.
-std::uintptr_t game_view_in(const ViewList& l) noexcept {
-    for (std::uint32_t i = 0; i < l.count; ++i) {
-        const std::uintptr_t d = l.descriptions + i * build::description_size;
-        std::uintptr_t pointer{}, target{};
-        std::int32_t screen{-1};
-        std::uint16_t id{};
-        if (!memory::peek(reinterpret_cast<std::uintptr_t>(l.pointers + i), pointer) || pointer != d + build::description_pointer_offset) return 0;
-        if (memory::peek(d + build::description_screen_offset, screen) && memory::peek(d + build::description_target_offset, target) &&
-            screen == 0 && !target && memory::peek(d + build::description_id_offset, id) && id == 0)
-            return d;
-    }
-    return 0;
+PlayerView read_game_view(const ViewList* list, ViewList& snapshot) noexcept {
+    if (!memory::peek(reinterpret_cast<std::uintptr_t>(list), snapshot)) return {0, 0, "the view list is unreadable"};
+    return game_view_in(snapshot, [](std::uintptr_t address, auto& value) { return memory::peek(address, value); });
 }
 
 // After the game built its list: each view asked for, added to it.
@@ -398,11 +382,8 @@ void add_views(State& s, ViewList* list) {
     owed.freed.reserve(most); // (a slot's at most each frame: nothing taken from a slot is lost to a failed allocation)
     std::unique_lock lock(s.mutex);
     ViewList l{};
-    const bool listed = memory::peek(reinterpret_cast<std::uintptr_t>(list), l) && l.descriptions && l.pointers && l.count >= 1 &&
-                        l.count <= build::most_views;
-    // The player's own view: on the game's screen, drawn into no texture. Its place in the list is checked against the
-    // list's own pointer to it.
-    const std::uintptr_t game_view = listed ? game_view_in(l) : 0;
+    const auto player = read_game_view(list, l);
+    const std::uintptr_t game_view = player.description;
     const std::uint32_t screen_width = s.screen_width.load(std::memory_order_relaxed), screen_height = s.screen_height.load(std::memory_order_relaxed);
     const bool playing = s.playing.load(std::memory_order_relaxed);
     std::array<std::pair<std::uint32_t, std::uint32_t>, most> sizes_now{}; // (this frame's, to keep each view's its own)
@@ -417,7 +398,7 @@ void add_views(State& s, ViewList* list) {
         }
         if (!game_view) {
             slot.added = false;
-            refuse(s, slot, "the game's own view is not in its list as ReSkate knows it");
+            refuse(s, slot, player.why);
             continue;
         }
         // Its size: the screen's by its scale, in whole fours, and a few rows fewer that no other texture of the game's
@@ -728,9 +709,8 @@ void change_game_view(State& s, ViewList* list) {
         return;
     }
     ViewList l{};
-    const bool listed = memory::peek(reinterpret_cast<std::uintptr_t>(list), l) && l.descriptions && l.pointers && l.count >= 1 &&
-                        l.count <= build::most_views;
-    const std::uintptr_t view = listed ? game_view_in(l) : 0;
+    const auto player = read_game_view(list, l);
+    const std::uintptr_t view = player.description;
     auto* entry = s.changes.for_build(view, requested);
     float fov{};
     bool read{};
@@ -753,12 +733,13 @@ void change_game_view(State& s, ViewList* list) {
     if (entry && applied && !s.change_said) {
         s.change_said = true;
         logging::printf(logging::Level::info, logging::Channel::graphics,
-                        "World views: the plugins' zoom %.3f and shift %.2f %.2f %.2f put on the game's view (its field of view %.4f).",
-                        drawn.zoom, drawn.shift[0], drawn.shift[1], drawn.shift[2], entry->zoom.view ? entry->zoom.own : fov);
+                        "World views: the plugins' zoom %.3f and shift %.2f %.2f %.2f put on the game's view (id %u, field of view %.4f).",
+                        drawn.zoom, drawn.shift[0], drawn.shift[1], drawn.shift[2], static_cast<unsigned>(player.id),
+                        entry->zoom.view ? entry->zoom.own : fov);
     } else if (asked && !applied && !s.change_refused_said) {
         s.change_refused_said = true;
         logging::printf(logging::Level::warning, logging::Channel::graphics, "World views: the plugins' zoom and shift are not put on: %s.",
-                        !view ? "the game's own view is not in its list as ReSkate knows it"
+                        !view ? player.why
                               : !read ? "the game's own view's camera could not be read"
                                       : "its camera is not whole, or the game's setter refused it");
     }

@@ -1,6 +1,8 @@
 #include "Extension/Rendering/game_view_change.h"
+#include "Extension/Rendering/game_view_list.h"
 #include "Extension/Rendering/view_requests.h"
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 
@@ -237,6 +239,70 @@ struct Description {
     }
 };
 
+void selects_the_screen_view_before_adjusting() {
+    namespace build = dingosdk::addr::world_views;
+    std::array<unsigned char, 2 * build::description_size> bytes{};
+    const auto a = reinterpret_cast<std::uintptr_t>(bytes.data());
+    const auto b = a + build::description_size;
+    std::uintptr_t pointers[]{a + build::description_pointer_offset, b + build::description_pointer_offset};
+    views::ViewList list{a, pointers, 2};
+    const auto put = [](std::uintptr_t address, auto value) {
+        std::memcpy(reinterpret_cast<void*>(address), &value, sizeof(value));
+    };
+    const auto select = [&](std::uintptr_t unreadable = 0) {
+        return views::game_view_in(list, [&](std::uintptr_t address, auto& value) {
+            if (address == unreadable) return false;
+            std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
+            return true;
+        });
+    };
+
+    // A texture can say screen 0 and even id 0. Only the second view draws to the screen.
+    put(a + build::description_target_offset, std::uintptr_t{1});
+    put(b + build::description_id_offset, std::uint16_t{1});
+    const auto selected = select();
+    check(selected.description == b && selected.id == 1 && !selected.why, "The sole screen view can have a nonzero id");
+    Description d;
+    const ViewChange aim{0.8f, {-0.35f, 0.8f, 0}};
+    for (int frame = 0; frame < 60; ++frame) {
+        const auto drawn = d.build(aim, Description::none, select().description);
+        check(near(drawn.zoom, aim.zoom) && drawn.shift == aim.shift, "Hold zoom and shift on the selected view");
+        d.expect(48, 2.3f);
+        check(near(d.camera[28], 0.65f) && near(d.copy[28], 0.65f), "Both cameras moved left once");
+    }
+    put(b + build::description_screen_offset, std::int32_t{1});
+    check(!select().description, "Neither a texture nor a different screen can receive the restore");
+    d.build({}, Description::none, select().description);
+    d.expect(48, 2.3f);
+    put(b + build::description_screen_offset, std::int32_t{0});
+    d.build({}, Description::none, select().description);
+    d.expect(60, 1.5f);
+    check(near(d.camera[28], 1) && near(d.copy[28], 1), "The returning screen view restores both cameras");
+
+    put(a + build::description_target_offset, std::uintptr_t{0});
+    check(select().description == a, "Prefer the player id before another screen view");
+    put(a + build::description_id_offset, std::uint16_t{2});
+    check(!select().description, "Two alternate ids are ambiguous");
+    put(b + build::description_id_offset, std::uint16_t{0});
+    check(select().description == b, "Prefer the player id after another screen view");
+    put(a + build::description_id_offset, std::uint16_t{0});
+    check(!select().description, "Duplicate player ids are ambiguous");
+    put(a + build::description_id_offset, std::uint16_t{1});
+    for (auto address : {reinterpret_cast<std::uintptr_t>(&pointers[1]), b + build::description_screen_offset,
+                         b + build::description_target_offset, b + build::description_id_offset}) {
+        const auto failed = select(address);
+        check(!failed.description && failed.why, "A failed read cannot make the first view unique");
+    }
+    ++pointers[1];
+    check(!select().description, "A pointer mismatch invalidates the list");
+    for (const auto invalid : {views::ViewList{a, pointers, 0}, views::ViewList{a, pointers, static_cast<std::uint32_t>(build::most_views + 1)},
+                               views::ViewList{0, pointers, 1}, views::ViewList{a, nullptr, 1}}) {
+        unsigned reads{};
+        const auto failed = views::game_view_in(invalid, [&](auto, auto&) { ++reads; return false; });
+        check(!failed.description && failed.why && !reads, "Reject invalid lists before touching the entries");
+    }
+}
+
 void native_input_can_equal_the_last_write() {
     for (const float degrees : {29.f, 30.f, 31.f}) {
         Description d;
@@ -351,6 +417,7 @@ int main() {
         shifts_with_no_number_in_the_fourths();
         the_drawn_zoom_is_what_was_put_on();
         spectate_and_cached_camera();
+        selects_the_screen_view_before_adjusting();
         native_input_can_equal_the_last_write();
         restores_after_interruptions();
         shift_is_a_pair();
