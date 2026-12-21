@@ -2783,7 +2783,7 @@ public:
     // ---- camera ------------------------------------------------------------------------------------
     std::optional<CameraView> camera_view() override {
         const auto view = plugin_camera::camera_now();
-        if (!view || !(view->vertical_fov > 1 && view->vertical_fov < 175)) return std::nullopt;
+        if (!view || !valid_view_fov(view->vertical_fov)) return std::nullopt;
         const auto& m = view->world;
         const auto free = client_free_camera_view();
         return CameraView{{m[12], m[13], m[14]}, {-m[8], -m[9], -m[10]}, view->vertical_fov, {m[0], m[1], m[2]}, {m[4], m[5], m[6]},
@@ -2828,21 +2828,16 @@ public:
         return {};
     }
     std::string camera_zoom(std::string_view plugin, float scale) override {
-        if (scale != 1.0f) {
-            // (The game's view list hooked, as a view asked for would: the zoom is put on the game's view as it is built.)
-            world_views::prepare(base_);
-            if (!world_views::hooked()) return "the game's views are not as ReSkate knows them in this build";
-        }
+        if (scale != 1.0f && camera_hooks_ == false)
+            return "the game's views are not as ReSkate knows them in this build";
         if (scale == 1.0f) zooms_.erase(std::string(plugin));
         else zooms_.insert_or_assign(std::string(plugin), Zoom{scale, GetTickCount64()});
         return {};
     }
     std::string camera_shift(std::string_view plugin, const std::array<float, 3>& offset) override {
         const bool none = offset == std::array<float, 3>{};
-        if (!none) {
-            world_views::prepare(base_);
-            if (!world_views::hooked()) return "the game's views are not as ReSkate knows them in this build";
-        }
+        if (!none && camera_hooks_ == false)
+            return "the game's views are not as ReSkate knows them in this build";
         if (none) shifts_.erase(std::string(plugin));
         else shifts_.insert_or_assign(std::string(plugin), Shift{offset, GetTickCount64()});
         return {};
@@ -2872,18 +2867,27 @@ public:
         world_shader::allow(play.playing, play.menu);
         // (A second view of the world only when the world shaders that show it are drawn: in play, while an object is placed,
         // and in the replay editor.)
-        world_views::allow(base && ready && !play.menu);
-        // The plugins' zoom on the view the game draws: each asked for within the last zoom_hold_ms, multiplied.
+        const bool allow_views = base && ready && !play.menu;
+        world_views::allow(allow_views);
+        // Expire requests even while a menu owns the view. Hook setup can stall, so do it here on the
+        // client tick, outside the calling plugin's time budget, and only if a plugin needs it.
         const auto now = GetTickCount64();
         std::erase_if(zooms_, [&](const auto& z) { return now - z.second.at > zoom_hold_ms; });
-        float zoom = 1.0f;
-        for (const auto& entry : zooms_) zoom *= entry.second.scale;
-        set_view_zoom(std::clamp(zoom, 0.25f, 2.0f));
-        // And their shifts, added (2 m each way at most).
         std::erase_if(shifts_, [&](const auto& z) { return now - z.second.at > zoom_hold_ms; });
+        float zoom = 1.0f;
         std::array<float, 3> shift{};
-        for (const auto& entry : shifts_)
-            for (std::size_t i = 0; i < 3; ++i) shift[i] += entry.second.offset[i];
+        if (allow_views && (!zooms_.empty() || !shifts_.empty())) {
+            if (!camera_hooks_.has_value()) {
+                world_views::prepare(base);
+                camera_hooks_ = world_views::hooked();
+            }
+            if (*camera_hooks_) {
+                for (const auto& entry : zooms_) zoom *= entry.second.scale;
+                for (const auto& entry : shifts_)
+                    for (std::size_t i = 0; i < 3; ++i) shift[i] += entry.second.offset[i];
+            }
+        }
+        set_view_zoom(std::clamp(zoom, 0.25f, 2.0f));
         for (auto& v : shift) v = std::clamp(v, -2.0f, 2.0f);
         set_view_shift(shift);
         if (multiplayer::party_spectating()) {
@@ -3348,6 +3352,7 @@ private:
     std::uintptr_t base_;
     std::string capture_owner_, capture_file_; // the plugin whose capture it is, and where it saved to
     std::string camera_holder_, follower_, camera_status_;
+    std::optional<bool> camera_hooks_; // unset until the first request reaches apply_camera
     // The plugins' zooms (camera_zoom): each one's, and when it last asked; gone zoom_hold_ms after.
     struct Zoom {
         float scale{1};

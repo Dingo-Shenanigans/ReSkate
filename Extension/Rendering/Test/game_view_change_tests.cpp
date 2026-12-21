@@ -44,6 +44,26 @@ void starts_again_on_another_view() {
     check(!step(z, 0x2000, std::nanf(""), 0.5f), "No number: nothing");
     check(near(step(z, 0x2000, 1.0f, 0.5f), 0.5f), "Then from the view's own again");
 }
+// The overlay and camera.get must agree with the drawn view even at both limits. A frame
+// holding a clamped value still belongs to this zoom, so releasing restores the original.
+void projection_matches_clamped_zoom() {
+    constexpr auto radians = std::numbers::pi_v<float> / 180.0f;
+    const auto check_limit = [&](float degrees, float scale, float limit) {
+        Zoomed z;
+        const float own = degrees * radians;
+        dingosdk::set_view_zoom(scale);
+        const float projected = dingosdk::zoomed_view_fov(degrees);
+        check(dingosdk::valid_view_fov(projected) && std::tan(projected * radians / 2) > 0, "A usable projection");
+        check(near(projected * radians, limit), "Projected FOV is clamped");
+        check(near(step(z, 0x1000, own, scale), limit), "Drawn FOV is clamped");
+        check(!step(z, 0x1000, limit, scale), "A held limit is not scaled again");
+        check(near(step(z, 0x1000, limit, 1.0f), own), "Release restores the FOV at the limit");
+    };
+    check_limit(120.0f, 2.0f, 3.1f);
+    check_limit(2.0f, 0.25f, 0.01f);
+    dingosdk::set_view_zoom(1.0f);
+    check(near(dingosdk::zoomed_view_fov(72.0f), 72.0f), "Unzoomed FOV");
+}
 // A camera looking along -z from (1, 2, 3), its origin at (1, 0, 0): its rows right, up, back and position.
 shift::Camera camera_at(float y) {
     shift::Camera c{};
@@ -84,6 +104,7 @@ int main() {
         never_zooms_its_own_zoom();
         gives_the_games_own_back();
         starts_again_on_another_view();
+        projection_matches_clamped_zoom();
         shifts_the_games_own_every_frame();
         never_shifts_its_own_shift();
     } catch (const std::exception& e) {

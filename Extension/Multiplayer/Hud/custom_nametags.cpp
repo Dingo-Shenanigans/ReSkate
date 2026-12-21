@@ -114,7 +114,7 @@ void read_live_view(Address base, GameView &view) noexcept {
     for (const auto value : world)
         if (!std::isfinite(value) || std::abs(value) > 1e7f) return;
     view.world = shift_view_matrix(world); // (as drawn: with the plugins' shift and zoom)
-    view.vertical_fov = fov * view_zoom();
+    view.vertical_fov = zoomed_view_fov(fov);
 }
 } // namespace
 

@@ -37,7 +37,7 @@ inline std::optional<GameView> camera_now() {
     for (const auto value : world)
         if (!std::isfinite(value) || std::abs(value) > 1e7f) return view;
     view->world = shift_view_matrix(world); // (as drawn: with the plugins' shift and zoom)
-    view->vertical_fov = fov * view_zoom();
+    view->vertical_fov = zoomed_view_fov(fov);
     return view;
 }
 
@@ -56,7 +56,7 @@ struct Projector {
 // The camera now, for a screen of this size; empty without a camera.
 inline std::optional<Projector> projector(float width, float height) {
     const auto view = camera_now();
-    if (!view || !(view->vertical_fov > 1 && view->vertical_fov < 175) || width <= 0 || height <= 0) return std::nullopt;
+    if (!view || !valid_view_fov(view->vertical_fov) || width <= 0 || height <= 0) return std::nullopt;
     Projector p;
     p.m = view->world;
     p.width = width;

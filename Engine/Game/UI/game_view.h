@@ -1,5 +1,7 @@
 #pragma once
+#include <algorithm>
 #include <array>
+#include <numbers>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -34,6 +36,16 @@ inline void publish_game_view(const GameView &view) noexcept {
 // and whatever places things over the picture by the camera takes it too (and the shift below), to match.
 inline void set_view_zoom(float zoom) noexcept { game_view_detail::zoom.store(zoom, std::memory_order_relaxed); }
 inline float view_zoom() noexcept { return game_view_detail::zoom.load(std::memory_order_relaxed); }
+// The renderer takes radians. Keep the same limits when projecting the drawn view in degrees.
+inline constexpr float view_fov_min_rad = 0.01f, view_fov_max_rad = 3.1f;
+inline constexpr float view_fov_min_deg = view_fov_min_rad * (180.0f / std::numbers::pi_v<float>);
+inline constexpr float view_fov_max_deg = view_fov_max_rad * (180.0f / std::numbers::pi_v<float>);
+inline bool valid_view_fov(float degrees) noexcept {
+    return degrees >= view_fov_min_deg && degrees <= view_fov_max_deg;
+}
+inline float zoomed_view_fov(float degrees) noexcept {
+    return std::clamp(degrees * view_zoom(), view_fov_min_deg, view_fov_max_deg);
+}
 // And the plugins' shift (reskate.camera.shift): the view the game draws moved along its camera's own right, up and back by
 // this (metres; all 0: none). The same threads as the zoom.
 inline void set_view_shift(const std::array<float, 3>& shift) noexcept {

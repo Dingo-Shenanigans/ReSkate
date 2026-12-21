@@ -1,4 +1,5 @@
 #pragma once
+#include "Engine/Game/UI/game_view.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -19,13 +20,13 @@ struct Zoomed {
 // field of view to set, or none to leave it as it is.
 inline std::optional<float> step(Zoomed& z, std::uintptr_t view, float fov, float zoom) noexcept {
     if (zoom == 1.0f && !z.view) return std::nullopt;
-    if (!view || !(fov > 0.01f && fov < 3.1f)) {
+    if (!view || !(fov >= view_fov_min_rad && fov <= view_fov_max_rad)) {
         z = {};
         return std::nullopt;
     }
     if (view != z.view) z = {view, fov, fov};
     else if (fov != z.written) z.own = fov;
-    const float want = zoom == 1.0f ? z.own : std::clamp(z.own * zoom, 0.01f, 3.1f);
+    const float want = zoom == 1.0f ? z.own : std::clamp(z.own * zoom, view_fov_min_rad, view_fov_max_rad);
     if (zoom == 1.0f) z = {};
     else z.written = want;
     if (want == fov) return std::nullopt;
