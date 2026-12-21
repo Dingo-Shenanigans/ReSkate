@@ -51,7 +51,7 @@ void projection_matches_clamped_zoom() {
     const auto check_limit = [&](float degrees, float scale, float limit) {
         Zoomed z;
         const float own = degrees * radians;
-        dingosdk::set_view_zoom(scale);
+        dingosdk::set_drawn_view_change(scale, {});
         const float projected = dingosdk::zoomed_view_fov(degrees);
         check(dingosdk::valid_view_fov(projected) && std::tan(projected * radians / 2) > 0, "A usable projection");
         check(near(projected * radians, limit), "Projected FOV is clamped");
@@ -61,7 +61,7 @@ void projection_matches_clamped_zoom() {
     };
     check_limit(120.0f, 2.0f, 3.1f);
     check_limit(2.0f, 0.25f, 0.01f);
-    dingosdk::set_view_zoom(1.0f);
+    dingosdk::set_drawn_view_change(1.0f, {});
     check(near(dingosdk::zoomed_view_fov(72.0f), 72.0f), "Unzoomed FOV");
 }
 // A camera looking along -z from (1, 2, 3), its origin at (1, 0, 0): its rows right, up, back and position.
@@ -96,18 +96,37 @@ void never_shifts_its_own_shift() {
     broken[5] = std::nanf("");
     check(!shift::step(z, 0x1000, broken, {0, 0.3f, 0}), "A camera that is no number: left alone");
 }
-// The shift as set is the shift read, and the drawn camera (camera.get, the overlay) is moved by it along its own axes.
+// The shift asked for is the shift read; and the drawn camera (camera.get, the overlay) is moved by the shift put on the view,
+// along its own axes, not by the one asked for.
 void the_drawn_camera_takes_the_shift() {
     dingosdk::set_view_shift({0.5f, 0.3f, -0.2f});
     const auto shift = dingosdk::view_shift();
     check(shift[0] == 0.5f && shift[1] == 0.3f && shift[2] == -0.2f, "The shift read is the one set");
+    check(dingosdk::drawn_view_shift() == std::array<float, 3>{}, "Asked for, not yet put on: none drawn");
+    dingosdk::set_drawn_view_change(1.0f, shift);
     // A camera turned a quarter round (right along -z, up along y, back along x) at (1, 2, 3).
     const std::array<float, 16> world = {0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 2, 3, 1};
     const auto drawn = dingosdk::shift_view_matrix(world);
     check(std::abs(drawn[12] - 0.8f) < 1e-6f && std::abs(drawn[13] - 2.3f) < 1e-6f && std::abs(drawn[14] - 2.5f) < 1e-6f,
           "Moved along its own right, up and back");
     dingosdk::set_view_shift({0, 0, 0});
+    dingosdk::set_drawn_view_change(1.0f, {});
     check(dingosdk::shift_view_matrix(world) == world, "No shift: as it is");
+}
+// The fourth number of each row is nothing the game keeps and is often no number at all: the camera is still shifted, its
+// own still told from the one written here, and given back as the shift ends.
+void shifts_with_no_number_in_the_fourths() {
+    shift::Shifted z;
+    shift::Camera c = camera_at(2);
+    for (std::size_t i = 3; i < c.size(); i += 4) c[i] = std::nanf("");
+    const auto moved = shift::step(z, 0x1000, c, {0, 0.3f, 0});
+    check(moved && std::abs((*moved)[16 + 13] - 2.3f) < 1e-5f, "Shifted with no number in the fourths");
+    check(!shift::step(z, 0x1000, *moved, {0, 0.3f, 0}), "Its own found again, the fourths no number: left as it is");
+    const auto back = shift::step(z, 0x1000, *moved, {0, 0, 0});
+    check(back && std::abs((*back)[16 + 13] - 2.0f) < 1e-5f, "The game's own given back");
+    shift::Camera broken = c;
+    broken[16 + 13] = std::nanf("");
+    check(!shift::step(z, 0x1000, broken, {0, 0.3f, 0}), "A number it keeps that is no number: left alone");
 }
 } // namespace
 
@@ -121,6 +140,7 @@ int main() {
         shifts_the_games_own_every_frame();
         never_shifts_its_own_shift();
         the_drawn_camera_takes_the_shift();
+        shifts_with_no_number_in_the_fourths();
     } catch (const std::exception& e) {
         std::cerr << "FAILED: " << e.what() << '\n';
         return 1;

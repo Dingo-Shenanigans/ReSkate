@@ -703,29 +703,22 @@ bool write_camera_copy(std::uintptr_t view, const shifted_view::Camera& camera) 
 // The plugins' zoom and shift (game_view.h: view_zoom, view_shift) on the player's own view, after the game built the
 // list (game_view_change.h): its field of view and its camera through the game's own setters, which mark them so what the
 // renderer works out from them is made again; and the description's own copy of the camera, as a view added has it
-// written (fill).
-void change_game_view(State& s, ViewList* list) noexcept {
+// written (fill). What was put on is kept for what places things over the picture (set_drawn_view_change): none while
+// the game's view is not found, its camera is not whole, or a setter failed, so they never drift off the picture.
+void change_game_view(State& s, ViewList* list) {
     const float zoom = view_zoom();
     const auto shift = view_shift();
     const bool shifting = shift != std::array<float, 3>{};
-    if (zoom == 1.0f && !s.zoomed.view && !shifting && !s.shifted.view && !s.shifted_copy.view) return;
+    if (zoom == 1.0f && !s.zoomed.view && !shifting && !s.shifted.view && !s.shifted_copy.view) {
+        set_drawn_view_change(1.0f, {});
+        return;
+    }
     ViewList l{};
     const bool listed = memory::peek(reinterpret_cast<std::uintptr_t>(list), l) && l.descriptions && l.pointers && l.count >= 1 &&
                         l.count <= build::most_views;
     const std::uintptr_t view = listed ? game_view_in(l) : 0;
-    if (!view && (zoom != 1.0f || shifting) && !s.change_refused_said) {
-        s.change_refused_said = true;
-        logging::log(logging::Level::warning, logging::Channel::graphics,
-                     "World views: the plugins' zoom and shift are not put on: the game's own view is not in its list as ReSkate knows it.");
-    }
     float fov{};
     if (view && !memory::peek(view + build::view_fov_offset, fov)) fov = 0;
-    if (view && (zoom != 1.0f || shifting) && !s.change_said) {
-        s.change_said = true;
-        logging::printf(logging::Level::info, logging::Channel::graphics,
-                        "World views: the plugins' zoom %.3f and shift %.2f %.2f %.2f put on the game's view (its field of view %.4f).", zoom,
-                        shift[0], shift[1], shift[2], fov);
-    }
     if (const auto set = zoomed_view::step(s.zoomed, view, fov, zoom); set && !set_view_fov(s.base, view, *set)) s.zoomed = {};
     shifted_view::Camera camera{}, copy{};
     const bool read = view && memory::peek(view + build::camera_relative_offset, camera) &&
@@ -735,6 +728,24 @@ void change_game_view(State& s, ViewList* list) noexcept {
     if (const auto set = shifted_view::step(s.shifted_copy, read ? view : 0, copy, shift);
         set && !write_camera_copy(view, *set))
         s.shifted_copy = {};
+    // (The zoom drawn: the field of view written over the game's own, so at the renderer's limits too.)
+    const float drawn_zoom = s.zoomed.view && s.zoomed.own > 0 ? s.zoomed.written / s.zoomed.own : 1.0f;
+    const auto drawn_shift = s.shifted.view ? shift : std::array<float, 3>{};
+    set_drawn_view_change(drawn_zoom, drawn_shift);
+    const bool asked = zoom != 1.0f || shifting;
+    const bool applied = drawn_zoom != 1.0f || drawn_shift != std::array<float, 3>{};
+    if (applied && !s.change_said) {
+        s.change_said = true;
+        logging::printf(logging::Level::info, logging::Channel::graphics,
+                        "World views: the plugins' zoom %.3f and shift %.2f %.2f %.2f put on the game's view (its field of view %.4f).",
+                        drawn_zoom, drawn_shift[0], drawn_shift[1], drawn_shift[2], s.zoomed.view ? s.zoomed.own : fov);
+    } else if (asked && !applied && !s.change_refused_said) {
+        s.change_refused_said = true;
+        logging::printf(logging::Level::warning, logging::Channel::graphics, "World views: the plugins' zoom and shift are not put on: %s.",
+                        !view ? "the game's own view is not in its list as ReSkate knows it"
+                              : !read ? "the game's own view's camera could not be read"
+                                      : "its camera is not whole, or the game's setter refused it");
+    }
 }
 
 void* build_views_hook(ViewList* list, void* context) {
@@ -752,7 +763,13 @@ void* build_views_hook(ViewList* list, void* context) {
             add_views(s, list);
         } catch (...) { /* A view not added is never worth the game's frame. */ }
     }
-    change_game_view(s, list); // (last: the views added are copies of the player's own as the game set it)
+    // (Last: the views added are copies of the player's own as the game set it. A change not put on is never worth the
+    // game's frame either.)
+    try {
+        change_game_view(s, list);
+    } catch (...) {
+        set_drawn_view_change(1.0f, {});
+    }
     return result;
 }
 

@@ -38,6 +38,19 @@ namespace dingosdk::shifted_view {
 // The view's camera as the game lays it out (Engine/Game/Build/20260929/world_views.h): its matrix with the position
 // measured from an origin, the same with the position in the world (rows right, up, back, position), and the origin.
 using Camera = std::array<float, 36>;
+// The numbers the game keeps: three a row of its nine (the fourth is nothing it keeps, and often no number at all, as
+// add_views found, 2026-12-14). Only these are checked, and only these tell one camera from another.
+inline bool kept(std::size_t i) noexcept { return i % 4 != 3; }
+inline bool sound(const Camera& c) noexcept {
+    for (std::size_t i = 0; i < c.size(); ++i)
+        if (kept(i) && !std::isfinite(c[i])) return false;
+    return true;
+}
+inline bool same(const Camera& a, const Camera& b) noexcept {
+    for (std::size_t i = 0; i < a.size(); ++i)
+        if (kept(i) && a[i] != b[i]) return false;
+    return true;
+}
 struct Shifted {
     std::uintptr_t view{};
     Camera own{}, written{};
@@ -56,18 +69,16 @@ inline Camera moved(Camera camera, const std::array<float, 3>& offset) noexcept 
 inline std::optional<Camera> step(Shifted& z, std::uintptr_t view, const Camera& now, const std::array<float, 3>& offset) noexcept {
     const bool none = offset[0] == 0.0f && offset[1] == 0.0f && offset[2] == 0.0f;
     if (none && !z.view) return std::nullopt;
-    bool sound = view != 0;
-    for (const float v : now) sound = sound && std::isfinite(v);
-    if (!sound) {
+    if (!view || !sound(now)) {
         z = {};
         return std::nullopt;
     }
     if (view != z.view) z = {view, now, now};
-    else if (now != z.written) z.own = now;
+    else if (!same(now, z.written)) z.own = now;
     const Camera want = none ? z.own : moved(z.own, offset);
     if (none) z = {};
     else z.written = want;
-    if (want == now) return std::nullopt;
+    if (same(want, now)) return std::nullopt;
     return want;
 }
 } // namespace dingosdk::shifted_view

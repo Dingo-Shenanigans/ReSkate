@@ -2786,9 +2786,9 @@ public:
         if (!view || !valid_view_fov(view->vertical_fov)) return std::nullopt;
         const auto& m = view->world;
         const auto free = client_free_camera_view();
-        const auto shift = view_shift();
+        const auto shift = drawn_view_shift();
         return CameraView{{m[12], m[13], m[14]}, {-m[8], -m[9], -m[10]}, view->vertical_fov, {m[0], m[1], m[2]}, {m[4], m[5], m[6]},
-                          free != 0 && view->camera == free, view_zoom(), {shift[0], shift[1], shift[2]}};
+                          free != 0 && view->camera == free, drawn_view_zoom(), {shift[0], shift[1], shift[2]}};
     }
     std::string set_camera(std::string_view plugin, const std::array<float, 16>& pose, float fov) override {
         if (!camera_holder_.empty() && camera_holder_ != plugin) return camera_holder_ + " has the camera";
