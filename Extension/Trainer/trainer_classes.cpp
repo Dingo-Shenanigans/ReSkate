@@ -113,27 +113,39 @@ std::uint32_t bits(float value) {
     std::memcpy(&result, &value, 4);
     return result;
 }
+// The game's own numbers, indexed like class_fields: what a fresh copy holds.
+const float *stock_values() noexcept {
+    static const auto values = [] {
+        std::array<float, class_field_count> result{};
+        for (std::size_t i = 0; i < class_field_count; ++i) result[i] = class_fields[i].stock;
+        return result;
+    }();
+    return values.data();
+}
 // Does the memory at `base` hold class `spec` with every field at its default (or, for a copy
 // the trainer has written, at what it wrote)? `low`/`high` bound the readable region.
-bool matches(const ClassSpec &spec, Copy copy, std::uintptr_t low, std::uintptr_t high, const float *expected) noexcept {
+// `or_else`: other numbers a field may hold instead.
+bool matches(const ClassSpec &spec, Copy copy, std::uintptr_t low, std::uintptr_t high, const float *expected, const float *or_else = nullptr) noexcept {
     for (std::size_t i = 0; i < spec.count; ++i) {
         const auto address = copy.base + field_offset(spec, i, copy.slots);
         if (address < low || address + 4 > high) return false;
         const float want = expected[spec.first + i];
         if (want == 0) continue; // a field with no default of its own: whatever the game put there
-        if (*reinterpret_cast<const std::uint32_t *>(address) != bits(want)) return false;
+        const auto word = *reinterpret_cast<const std::uint32_t *>(address);
+        if (word != bits(want) && !(or_else && (or_else[spec.first + i] == 0 || word == bits(or_else[spec.first + i])))) return false;
     }
     return true;
 }
 // Does the memory at `base` hold mirror `m`, its followed slots at `expected` (indexed like class_fields)?
 bool mirror_matches(std::size_t m, const std::array<int, 15> &fields, std::uintptr_t base, std::uintptr_t low, std::uintptr_t high,
-                    const float *expected) noexcept {
+                    const float *expected, const float *or_else = nullptr) noexcept {
     const auto &mirror = mirrors[m];
     if (base < low || base + mirror.slots.size() * 4 > high) return false;
     for (std::size_t i = 0; i < mirror.slots.size(); ++i) {
         if (!mirror.slots[i].checked) continue;
         const float want = fields[i] >= 0 ? expected[fields[i]] : mirror.slots[i].value;
-        if (*reinterpret_cast<const std::uint32_t *>(base + i * 4) != bits(want)) return false;
+        const auto word = *reinterpret_cast<const std::uint32_t *>(base + i * 4);
+        if (word != bits(want) && !(or_else && fields[i] >= 0 && word == bits(or_else[fields[i]]))) return false;
     }
     return true;
 }
@@ -170,25 +182,25 @@ void search_region(std::uintptr_t start, std::size_t size, const std::vector<Anc
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
-bool still_there(const ClassSpec &spec, Copy copy, const float *expected) noexcept {
+bool still_there(const ClassSpec &spec, Copy copy, const float *expected, const float *or_else = nullptr) noexcept {
     __try {
         const auto base = copy.base;
         MEMORY_BASIC_INFORMATION info{};
         if (VirtualQuery(reinterpret_cast<void *>(base), &info, sizeof(info)) != sizeof(info) || info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE)
             return false;
         const auto low = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
-        return matches(spec, copy, low, low + info.RegionSize, expected);
+        return matches(spec, copy, low, low + info.RegionSize, expected, or_else);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
 }
-bool mirror_still_there(std::size_t m, const std::array<int, 15> &fields, std::uintptr_t base, const float *expected) noexcept {
+bool mirror_still_there(std::size_t m, const std::array<int, 15> &fields, std::uintptr_t base, const float *expected, const float *or_else = nullptr) noexcept {
     __try {
         MEMORY_BASIC_INFORMATION info{};
         if (VirtualQuery(reinterpret_cast<void *>(base), &info, sizeof(info)) != sizeof(info) || info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE)
             return false;
         const auto low = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
-        return mirror_matches(m, fields, base, low, low + info.RegionSize, expected);
+        return mirror_matches(m, fields, base, low, low + info.RegionSize, expected, or_else);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -340,8 +352,7 @@ DWORD WINAPI search(void *) noexcept {
     auto &f = found();
     try {
         // The defaults are what a fresh copy holds.
-        std::array<float, class_field_count> stock{};
-        for (std::size_t i = 0; i < class_field_count; ++i) stock[i] = class_fields[i].stock;
+        const auto *stock = stock_values();
         std::vector<Anchor> anchors;
         std::uint64_t filter{};
         for (std::size_t c = 0; c < class_count; ++c) {
@@ -367,7 +378,7 @@ DWORD WINAPI search(void *) noexcept {
              at = reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize) {
             if (info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE || info.Type == MEM_IMAGE) continue;
             const auto start = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
-            search_region(start, info.RegionSize, anchors, filter, fresh, fresh_mirrors, f.mirror_fields, stock.data());
+            search_region(start, info.RegionSize, anchors, filter, fresh, fresh_mirrors, f.mirror_fields, stock);
             find_state_objects(start, info.RegionSize); // the flip states' objects (trainer_gamestate.cpp)
             collect_gates(start, info.RegionSize, gates);
             if (curve_type_known) collect_typed(start, info.RegionSize, curve_type_known, curve_objects);
@@ -377,13 +388,28 @@ DWORD WINAPI search(void *) noexcept {
         std::size_t classes{}, copies{}, native{};
         {
             std::lock_guard lock(f.mutex);
+            // The walk takes seconds, and a level unloaded meanwhile gives its copies back to the game's
+            // heap, readable still: only one that holds the defaults now is a copy. Writing the others put
+            // 0.2975, a plugin's CarveFrictionGrowResponsiveness, over a pointer in whatever the game made
+            // there next (Skate.exe+0x28424b, two seconds after such a search; 2026-12-21). One the trainer
+            // has written since the walk passed it is dropped here too, and kept below as a known one.
+            std::array<bool, class_count> too_many{};
+            for (std::size_t c = 0; c < class_count; ++c) {
+                too_many[c] = fresh[c].size() > max_copies;
+                std::erase_if(fresh[c], [&](Copy copy) { return !still_there(class_specs[c], copy, stock); });
+            }
+            std::array<bool, mirror_count> too_many_mirrors{};
+            for (std::size_t m = 0; m < mirror_count; ++m) {
+                too_many_mirrors[m] = fresh_mirrors[m].size() > max_copies;
+                std::erase_if(fresh_mirrors[m], [&](std::uintptr_t base) { return !mirror_still_there(m, f.mirror_fields[m], base, stock); });
+            }
             for (std::size_t c = 0; c < class_count; ++c) {
                 // Copies the trainer has already written no longer hold the defaults: keep the
                 // ones that still hold what it wrote.
                 std::vector<Copy> kept;
                 for (const auto copy : f.copies[c])
                     if (std::ranges::find(fresh[c], copy) == fresh[c].end() && still_there(class_specs[c], copy, f.written.data())) kept.push_back(copy);
-                if (fresh[c].size() > max_copies) fresh[c].clear();
+                if (too_many[c]) fresh[c].clear();
                 // A fresh copy holds the defaults: bring it level with what the older ones hold.
                 for (const auto copy : fresh[c])
                     for (std::size_t i = 0; i < class_specs[c].count; ++i)
@@ -399,7 +425,7 @@ DWORD WINAPI search(void *) noexcept {
                 for (const auto base : f.mirror_copies[m])
                     if (std::ranges::find(fresh_mirrors[m], base) == fresh_mirrors[m].end() && mirror_still_there(m, f.mirror_fields[m], base, f.written.data()))
                         kept.push_back(base);
-                if (fresh_mirrors[m].size() > max_copies) fresh_mirrors[m].clear();
+                if (too_many_mirrors[m]) fresh_mirrors[m].clear();
                 for (const auto base : fresh_mirrors[m])
                     for (std::size_t i = 0; i < mirrors[m].slots.size(); ++i)
                         if (const auto index = f.mirror_fields[m][i]; index >= 0 && f.written[index] != class_fields[index].stock)
@@ -481,7 +507,8 @@ DWORD WINAPI search(void *) noexcept {
 // teleport, a new session) and may build new ones beside them: what was written once does not
 // stay written. Once a second, every copy that is wanted different from the game's own is
 // checked: one that went back to the game's number is written again, one that holds neither is
-// someone else's memory now and is forgotten.
+// someone else's memory now and is forgotten. One number the game also uses elsewhere (1.0) is not
+// enough to write by: the rest of the copy must hold the game's or the trainer's too.
 bool same(float a, float b) noexcept { return std::abs(a - b) <= 1e-5f * std::max(1.0f, std::abs(b)); }
 // Brings every known copy of the flip gate's number to what is wanted; forgets the ones that are
 // someone else's memory now.
@@ -542,7 +569,7 @@ bool refresh_classes(std::uint64_t now) noexcept {
             float value{};
             if (!peek(copy.base + field_offset(spec, probe, copy.slots), value)) return true;
             if (same(value, f.written[spec.first + probe])) return false;
-            if (!same(value, class_fields[spec.first + probe].stock)) return true;
+            if (!same(value, class_fields[spec.first + probe].stock) || !still_there(spec, copy, f.written.data(), stock_values())) return true;
             for (std::size_t i = 0; i < spec.count; ++i)
                 if (const auto index = spec.first + i; f.written[index] != class_fields[index].stock)
                     (void)put(copy.base + field_offset(spec, i, copy.slots), f.written[index]);
@@ -561,7 +588,7 @@ bool refresh_classes(std::uint64_t now) noexcept {
             float value{};
             if (!peek(base + probe * 4, value)) return true;
             if (same(value, f.written[fields[probe]])) return false;
-            if (!same(value, class_fields[fields[probe]].stock)) return true;
+            if (!same(value, class_fields[fields[probe]].stock) || !mirror_still_there(m, fields, base, f.written.data(), stock_values())) return true;
             for (std::size_t i = 0; i < mirrors[m].slots.size(); ++i)
                 if (fields[i] >= 0 && f.written[fields[i]] != class_fields[fields[i]].stock) (void)put(base + i * 4, f.written[fields[i]]);
             ++repaired;
