@@ -5,36 +5,58 @@
 
 // First person looking round with the right stick while the skater is off the board: the view turned from the head's own,
 // as the head would turn, by a yaw (about the world's up) and a pitch (about the view's own right), both from the stick at
-// Freecam's rate (free_flight.h: 0.0025 radians a unit of look_x and look_y, 25 at a full stick). As far as a head turns:
-// yaw_most either way, and never past pitch_most up or down. On the board (or with first person off), eased back to the
-// head's own view, so the view never jumps.
+// Freecam's rate (free_flight.h: 0.0025 radians a unit of look_x and look_y, 25 at a full stick). The head turns as far as
+// a head does, yaw_most either way of the body and never past pitch_most up or down; the body drawn follows the head round
+// (body_turn_start and on, as SnowSkate's snowball aim turns its skater), so the view can go all the way round. On the
+// board (or with first person off), the view and the body are eased back together to the game's own, so neither jumps.
 namespace dingosdk::first_person {
 struct Look {
-    float yaw{}, pitch{}; // radians: to the left (seen from above, counterclockwise) and up
+    float yaw{}, pitch{}; // radians: the view to the left (seen from above, counterclockwise) and up, from the head's own
+    float body{};         // radians: the body drawn turned to the left from where the game has it, about the world's up
+    bool turning{};       // the body is turning to face the view
 };
 inline constexpr float look_rate = 0.0025f, yaw_most = 1.75f, pitch_most = 1.45f, look_return = 6.0f;
+// The body starts to turn once the view is this far round from it, or at once while walking, and turns until it faces the
+// view, at these rates (radians a second): SnowSkate's own (snowballs.lua, turn_body).
+inline constexpr float body_turn_start = 0.541f, body_turn_rate = 2.6f, body_turn_rate_walking = 4.0f, body_turn_done = 0.005f;
 // The look after one tick: `look_x`, `look_y` the stick as Freecam reads it (look_y under 0 is up), `on_foot` whether
-// the stick turns it now, `seconds` the tick.
-inline Look step_look(Look look, float look_x, float look_y, bool on_foot, float seconds) {
-    if (!std::isfinite(look.yaw) || !std::isfinite(look.pitch)) look = {};
+// the stick turns it now, `walking` whether the skater is moving over the ground, `seconds` the tick.
+inline Look step_look(Look look, float look_x, float look_y, bool on_foot, bool walking, float seconds) {
+    if (!std::isfinite(look.yaw) || !std::isfinite(look.pitch) || !std::isfinite(look.body)) look = {};
     if (!std::isfinite(seconds) || seconds < 0) seconds = 0;
+    // (The body and the view go round together: a whole turn off both changes nothing drawn, and the way back is the short one.)
+    constexpr float pi = 3.14159265f;
+    if (look.body > pi) look.body -= 2 * pi, look.yaw -= 2 * pi;
+    if (look.body < -pi) look.body += 2 * pi, look.yaw += 2 * pi;
     if (!on_foot) {
         const float keep = std::exp(-look_return * std::min(seconds, 0.1f));
         look.yaw *= keep;
         look.pitch *= keep;
-        if (std::abs(look.yaw) < 1e-4f && std::abs(look.pitch) < 1e-4f) look = {};
+        look.body *= keep;
+        look.turning = false;
+        if (std::abs(look.yaw) < 1e-4f && std::abs(look.pitch) < 1e-4f && std::abs(look.body) < 1e-4f) look = {};
         return look;
     }
-    if (std::isfinite(look_x)) look.yaw = std::clamp(look.yaw - std::clamp(look_x, -250.0f, 250.0f) * look_rate, -yaw_most, yaw_most);
+    if (std::isfinite(look_x))
+        look.yaw = std::clamp(look.yaw - std::clamp(look_x, -250.0f, 250.0f) * look_rate, look.body - yaw_most, look.body + yaw_most);
     if (std::isfinite(look_y)) look.pitch = std::clamp(look.pitch - std::clamp(look_y, -250.0f, 250.0f) * look_rate, -pitch_most, pitch_most);
+    const float apart = look.yaw - look.body;
+    if (walking || std::abs(apart) > body_turn_start) look.turning = true;
+    if (look.turning) {
+        const float most = (walking ? body_turn_rate_walking : body_turn_rate) * std::min(seconds, 0.1f);
+        const float step = std::clamp(apart, -most, most);
+        look.body += step;
+        if (std::abs(apart - step) < body_turn_done) look.turning = false;
+    }
     return look;
 }
 // The camera matrix (rows right, up, back, position; each row's fourth lane left as it is) turned by `look`: its axes
-// turned up by the pitch about its own right, then round by the yaw about the world's up; its place unchanged. The head's
-// own tilt is kept. The pitch is held so the view never goes past pitch_most from level.
-inline std::array<float, 16> looked(std::array<float, 16> m, Look look) {
-    if (look.yaw == 0 && look.pitch == 0) return m;
-    if (!std::isfinite(look.yaw) || !std::isfinite(look.pitch)) return m;
+// turned up by the pitch about its own right, then round by the yaw about the world's up; its place turned by the body's
+// turn about the world's up through `pivot` (the hips the body turns on), as the head drawn goes round with the body. The
+// head's own tilt is kept. The pitch is held so the view never goes past pitch_most from level.
+inline std::array<float, 16> looked(std::array<float, 16> m, Look look, const std::array<float, 3>& pivot) {
+    if (look.yaw == 0 && look.pitch == 0 && look.body == 0) return m;
+    if (!std::isfinite(look.yaw) || !std::isfinite(look.pitch) || !std::isfinite(look.body)) return m;
     using V = std::array<float, 3>;
     const auto row = [&](int r) { return V{m[r * 4], m[r * 4 + 1], m[r * 4 + 2]}; };
     const auto put = [&](int r, const V& v) { m[r * 4] = v[0], m[r * 4 + 1] = v[1], m[r * 4 + 2] = v[2]; };
@@ -56,6 +78,11 @@ inline std::array<float, 16> looked(std::array<float, 16> m, Look look) {
     up = turn(up, world_up, look.yaw);
     back = turn(back, world_up, look.yaw);
     put(0, right), put(1, up), put(2, back);
+    if (look.body != 0 && std::isfinite(pivot[0]) && std::isfinite(pivot[1]) && std::isfinite(pivot[2])) {
+        const V from{m[12] - pivot[0], m[13] - pivot[1], m[14] - pivot[2]};
+        const auto to = turn(from, world_up, look.body);
+        m[12] = pivot[0] + to[0], m[13] = pivot[1] + to[1], m[14] = pivot[2] + to[2];
+    }
     return m;
 }
 } // namespace dingosdk::first_person

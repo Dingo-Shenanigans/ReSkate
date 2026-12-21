@@ -485,7 +485,8 @@ void debug_flight_tick(SourceTrial& trial, std::uintptr_t client, bool ready, bo
         // Respawns, loads and bails can briefly leave no readable head. Hold the
         // last pose instead of dropping the view, and say why once.
         std::uintptr_t component{};
-        first_person::Vec3 origin{};
+        first_person::Vec3 origin{}, hips{};
+        double captured = now;
         auto& arm = first_person_arm();
         try {
             component = first_person_component(trial.base, client);
@@ -507,7 +508,9 @@ void debug_flight_tick(SourceTrial& trial, std::uintptr_t client, bool ready, bo
                 // with this frame's; this only covers frames without one.
                 for (const std::size_t i : {0u, 1u, 2u, 4u, 5u, 6u, 8u, 9u, 10u, 12u, 13u, 14u}) next[i] = latest->head[i];
                 origin = latest->origin;
-            } else origin = first_person_head_matrix(trial.base, component, next);
+                hips = latest->hips;
+                captured = latest->time;
+            } else origin = first_person_head_matrix(trial.base, component, next, &hips);
         } catch (const SourceGuard& guard) {
             first_person_disarm();
             debug.status = guard.message;
@@ -522,11 +525,25 @@ void debug_flight_tick(SourceTrial& trial, std::uintptr_t client, bool ready, bo
         arm.settings = debug.first_person_settings;
         arm.spring.begin(now);
         next = arm.spring.sample(next, arm.settings, origin);
-        // Off the board the right stick turns the head (first_person_look.h); on it, eased back to the head's own view.
+        // Walking: the skater's place moving over the ground faster than SnowSkate's walk (0.4 m/s), measured between
+        // captures (a tick can see the same one twice) under half a second apart.
+        if (captured != arm.last_origin_time) {
+            const double apart = captured - arm.last_origin_time;
+            if (arm.last_origin_time >= 0 && apart > 0 && apart < 0.5) {
+                const float dx = origin[0] - arm.last_origin[0], dz = origin[2] - arm.last_origin[2];
+                arm.walking = std::sqrt(dx * dx + dz * dz) / static_cast<float>(apart) > 0.4f;
+            } else arm.walking = false;
+            arm.last_origin = origin;
+            arm.last_origin_time = captured;
+        }
+        // Off the board the right stick turns the head, and past a point the body drawn turns after it
+        // (first_person_look.h); on it, both eased back to the game's own.
         const bool looking = debug.first_person_settings.look_on_foot && input && input->active &&
                              first_person_on_foot(trial.base, client).value_or(false);
-        arm.look = first_person::step_look(arm.look, looking ? input->look_x : 0.0f, looking ? input->look_y : 0.0f, looking, seconds);
-        next = first_person::looked(next, arm.look);
+        arm.look = first_person::step_look(arm.look, looking ? input->look_x : 0.0f, looking ? input->look_y : 0.0f, looking,
+                                           looking && arm.walking, seconds);
+        skater_animation::turn_drawn_body(arm.look.body, trial.base, component);
+        next = first_person::looked(next, arm.look, hips);
         source_require(valid_flight_transform(next), "First-person spring pose is invalid.");
         arm.matrix = next;
         arm.thread.store(GetCurrentThreadId(), std::memory_order_release);
@@ -791,7 +808,7 @@ void debug_action(SourceTrial& trial, std::uintptr_t client, bool can_control, b
             : request.action == Action::set_first_person_camera_cycle
             ? (settings.camera_cycle ? "Camera height button: high, low, first person." : "Camera height button: high and low only.")
             : request.action == Action::set_first_person_look_on_foot
-            ? (settings.look_on_foot ? "Off the board, the right stick turns your head." : "The view follows the head only.")
+            ? (settings.look_on_foot ? "Off the board, the right stick turns your head, and your body follows it round." : "The view follows the head only.")
             : "First-person settings updated.";
         return;
     }

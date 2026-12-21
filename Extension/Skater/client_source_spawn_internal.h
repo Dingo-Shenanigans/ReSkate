@@ -238,13 +238,17 @@ struct FirstPersonArm {
     float fov{};
     first_person::Settings settings;
     first_person::FrameSpring spring;
-    // Where the right stick has turned the head off the board (first_person_look.h): stepped by the tick, put on the view
-    // by the tick and the render handoff alike; both on the engine thread.
+    // Where the right stick has turned the head off the board, and the body drawn after it (first_person_look.h): stepped
+    // by the tick, put on the view by the tick and the render handoff alike; both on the engine thread.
     first_person::Look look;
+    // The skater's place (joint 1) in the last capture the tick looked at, and when, for whether he is walking.
+    first_person::Vec3 last_origin{};
+    double last_origin_time{-1};
+    bool walking{};
     // Head poses captured right after each animation update of `watched`, on
     // whichever thread ran it. Captures only read memory; the camera is always
     // written by the engine thread.
-    struct Snapshot { std::array<float, 16> head{}; first_person::Vec3 origin{}; double time{}; };
+    struct Snapshot { std::array<float, 16> head{}; first_person::Vec3 origin{}, hips{}; double time{}; };
     std::mutex snapshot_mutex;
     Snapshot latest;
     std::uint64_t captures{};
@@ -273,7 +277,8 @@ void free_camera_restore_fov(InteractiveDebug& debug) noexcept;
 std::uintptr_t first_person_component(std::uintptr_t base, std::uintptr_t client);
 // Whether the local skater is walking (physics state Offboard); empty if unreadable.
 std::optional<bool> first_person_on_foot(std::uintptr_t base, std::uintptr_t client) noexcept;
-first_person::Vec3 first_person_head_matrix(std::uintptr_t base, std::uintptr_t component, std::array<float, 16>& matrix);
+first_person::Vec3 first_person_head_matrix(std::uintptr_t base, std::uintptr_t component, std::array<float, 16>& matrix,
+                                            first_person::Vec3* hips = nullptr);
 void first_person_on_render(std::uintptr_t animation_interface) noexcept;
 void first_person_on_animation(std::uintptr_t component) noexcept;
 

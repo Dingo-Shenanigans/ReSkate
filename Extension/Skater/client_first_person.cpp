@@ -5,6 +5,7 @@
 #include "Engine/Game/Build/20260929/engine.h"
 #include "Engine/Game/Build/20260929/no_bail.h"
 #include "free_flight.h"
+#include "skater_animation.h"
 #include <cmath>
 
 namespace dingosdk::client_source::detail {
@@ -42,6 +43,9 @@ void first_person_disarm() noexcept {
     multiplayer::set_local_hidden_joint(0, 0, {1, 1, 1});
     arm.spring.reset();
     arm.look = {}; // (first person back on: straight ahead, as the head looks)
+    arm.last_origin_time = -1;
+    arm.walking = false;
+    skater_animation::turn_drawn_body(0); // (the body as the game has it again)
     std::lock_guard lock(arm.snapshot_mutex);
     arm.captures = 0;
 }
@@ -157,8 +161,11 @@ std::optional<bool> first_person_on_foot(std::uintptr_t base, std::uintptr_t cli
     } catch (...) { return std::nullopt; }
 }
 // Writes the head camera into the rows (right, up, backward, position) of a
-// native camera matrix, leaving each row's fourth lane as the camera had it.
-first_person::Vec3 first_person_head_matrix(std::uintptr_t base, std::uintptr_t component, std::array<float, 16>& matrix) {
+// native camera matrix, leaving each row's fourth lane as the camera had it;
+// `hips`, when asked, gets where the hips (joint 7) are, which the body drawn
+// turns on (first_person_look.h).
+first_person::Vec3 first_person_head_matrix(std::uintptr_t base, std::uintptr_t component, std::array<float, 16>& matrix,
+                                            first_person::Vec3* hips) {
     std::uintptr_t holder{};
     source_require(first_person_read(component + 0xa0, &holder, 8) && holder, "Skater animation is unavailable.");
     const auto pose = multiplayer::read_native_pose_layout(first_person_read, base, holder, 512);
@@ -169,6 +176,7 @@ first_person::Vec3 first_person_head_matrix(std::uintptr_t base, std::uintptr_t 
     for (const auto joint : first_person_head_chain) {
         head = first_person_child(head, pose.buffer, joint);
         if (joint == 1) origin = head.position;
+        if (joint == 7 && hips) *hips = head.position;
     }
     const auto face = first_person_child(head, pose.buffer, first_person_face);
     const auto right_eye = first_person_child(face, pose.buffer, first_person_right_eye).position;
@@ -218,7 +226,7 @@ void first_person_on_render(std::uintptr_t animation_interface) noexcept {
             auto matrix = arm.matrix;
             for (const std::size_t i : {0u, 1u, 2u, 4u, 5u, 6u, 8u, 9u, 10u, 12u, 13u, 14u}) matrix[i] = latest.head[i];
             matrix = arm.spring.sample(matrix, arm.settings, latest.origin);
-            matrix = first_person::looked(matrix, arm.look); // (as the tick left it: the stick's turn of the head)
+            matrix = first_person::looked(matrix, arm.look, latest.hips); // (as the tick left it: the stick's turn of the head)
             source_require(valid_flight_transform(matrix), "First-person spring pose is invalid.");
             arm.transform(arm.camera, &matrix);
             arm.matrix = matrix;
@@ -235,10 +243,11 @@ void first_person_on_animation(std::uintptr_t component) noexcept {
     try {
         std::array<float, 16> head{};
         head[15] = 1;
-        const auto origin = first_person_head_matrix(arm.watched_base.load(std::memory_order_acquire), component, head);
+        first_person::Vec3 hips{};
+        const auto origin = first_person_head_matrix(arm.watched_base.load(std::memory_order_acquire), component, head, &hips);
         {
             std::lock_guard lock(arm.snapshot_mutex);
-            arm.latest = {head, origin, now};
+            arm.latest = {head, origin, hips, now};
             ++arm.captures;
         }
         first_person_hide_head(arm.watched_base.load(std::memory_order_acquire), component);

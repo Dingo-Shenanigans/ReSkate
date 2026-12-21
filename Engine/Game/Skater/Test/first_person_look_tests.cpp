@@ -11,31 +11,66 @@ void check(bool ok, const char* why) {
 bool near(float a, float b, float e = 1e-4f) { return std::abs(a - b) < e; }
 // A head looking along -z from (1, 2, 3): rows right (+x), up (+y), back (+z), position; the fourth lanes 7 (kept as they are).
 std::array<float, 16> head() { return {1, 0, 0, 7, 0, 1, 0, 7, 0, 0, 1, 7, 1, 2, 3, 1}; }
+// The hips the body turns on, under the head.
+constexpr std::array<float, 3> pivot{1, 1, 3};
 std::array<float, 3> forward(const std::array<float, 16>& m) { return {-m[8], -m[9], -m[10]}; }
 
 // The stick turns it off the board, at Freecam's rate: right (look_x over 0) turns right, up (look_y under 0) looks up.
 void the_stick_turns_the_head_off_the_board() {
-    auto look = step_look({}, 25, 0, true, 1 / 60.0f);
+    auto look = step_look({}, 25, 0, true, false, 1 / 60.0f);
     check(near(look.yaw, -25 * look_rate) && look.pitch == 0, "A full stick right: a tick's turn at Freecam's rate");
-    const auto right = forward(looked(head(), look));
+    const auto right = forward(looked(head(), look, pivot));
     check(right[0] > 0 && near(right[1], 0), "Turned right, level");
-    look = step_look({}, 0, -25, true, 1 / 60.0f);
+    look = step_look({}, 0, -25, true, false, 1 / 60.0f);
     check(near(look.pitch, 25 * look_rate), "A full stick up: a tick's look up");
-    const auto up = forward(looked(head(), look));
+    const auto up = forward(looked(head(), look, pivot));
     check(up[1] > 0 && near(up[0], 0), "Looking up, not round");
 }
-// As far as a head turns, and the view never past pitch_most from level.
+// As far as a head turns from the body, and the view never past pitch_most from level.
 void as_far_as_a_head_turns() {
     Look look{};
-    for (int i = 0; i < 1000; ++i) look = step_look(look, -25, -25, true, 1 / 60.0f);
-    check(near(look.yaw, yaw_most) && near(look.pitch, pitch_most), "Held at the limits");
+    // (Faster than the body turns: the head goes to its limit, and the body comes round after it.)
+    for (int i = 0; i < 30; ++i) look = step_look(look, -250, -25, true, false, 1 / 60.0f);
+    check(near(look.yaw - look.body, yaw_most, 0.05f) && look.body > 0.5f, "The head held at its limit from the body, the body coming round");
+    for (int i = 0; i < 1000; ++i) look = step_look(look, 0, -25, true, false, 1 / 60.0f);
+    check(near(look.pitch, pitch_most), "Held at the pitch's limit");
     auto m = head();
     // (The head already looking up 1 radian: the look can only add what is left to pitch_most.)
     const float a = 1.0f;
     m[4] = 0, m[5] = std::cos(a), m[6] = std::sin(a);
     m[8] = 0, m[9] = -std::sin(a), m[10] = std::cos(a);
-    const auto f = forward(looked(m, {0, 1.2f}));
+    const auto f = forward(looked(m, {0, 1.2f}, pivot));
     check(near(std::asin(f[1]), pitch_most, 1e-3f), "Never past pitch_most from level");
+}
+// The body stays while the head turns a little; past body_turn_start it turns, at SnowSkate's rate, until it faces the view.
+// Walking, it turns to the view at once, faster. The view can go all the way round.
+void the_body_follows_the_head() {
+    Look look{};
+    for (int i = 0; i < 5; ++i) look = step_look(look, -25, 0, true, false, 1 / 60.0f);
+    check(near(look.yaw, 5 * 25 * look_rate) && look.body == 0 && !look.turning, "A little: the head alone");
+    look = {body_turn_start + 0.1f, 0, 0, false};
+    look = step_look(look, 0, 0, true, false, 0.1f);
+    check(look.turning && near(look.body, body_turn_rate * 0.1f), "Past the start: turning, at its rate");
+    for (int i = 0; i < 120; ++i) look = step_look(look, 0, 0, true, false, 1 / 60.0f);
+    check(!look.turning && near(look.body, look.yaw, 0.01f), "Then facing the view, and still");
+    look = step_look({0.2f, 0, 0, false}, 0, 0, true, true, 0.01f);
+    check(look.turning && near(look.body, body_turn_rate_walking * 0.01f), "Walking: at once, faster");
+    look = {};
+    for (int i = 0; i < 2000; ++i) look = step_look(look, -250, 0, true, false, 1 / 60.0f);
+    check(std::abs(look.body) <= 3.1416f + body_turn_rate / 60 && std::abs(look.yaw - look.body) <= yaw_most + 1e-4f, "Round and round: kept within one turn");
+}
+// The head goes round with the body: its place turned about the hips by the body's turn, its axes by the whole yaw.
+void the_head_goes_round_with_the_body() {
+    const auto m = head();
+    const auto out = looked(m, {1.0f, 0, 1.0f, false}, pivot);
+    // (The head at (1, 2, 3), straight over the hips at (1, 1, 3): the body's turn leaves it where it is.)
+    check(near(out[12], 1) && near(out[13], 2) && near(out[14], 3), "Over the hips: in place");
+    const std::array<float, 3> behind{1, 1, 3.5f}; // the hips half a metre behind the head
+    const auto round = looked(m, {1.5708f, 0, 1.5708f, false}, behind);
+    // (A quarter turn to the left about the hips: the head, 0.5 m along -z of them, goes to 0.5 m along -x of them.)
+    check(near(round[12], 0.5f, 1e-3f) && near(round[13], 2) && near(round[14], 3.5f, 1e-3f), "Round the hips by the body's turn");
+    const auto f = forward(round);
+    check(near(f[0], -1, 1e-3f) && near(f[2], 0, 1e-3f), "Looking where the whole yaw says");
 }
 // Its axes stay square and whole, its place and fourth lanes as they were, and the head's own tilt is kept.
 void keeps_its_place_and_tilt() {
@@ -44,7 +79,7 @@ void keeps_its_place_and_tilt() {
     const float t = 0.3f;
     m[0] = std::cos(t), m[1] = std::sin(t), m[2] = 0;
     m[4] = -std::sin(t), m[5] = std::cos(t), m[6] = 0;
-    const auto out = looked(m, {0.8f, 0.4f});
+    const auto out = looked(m, {0.8f, 0.4f}, pivot);
     for (int r = 0; r < 3; ++r) {
         float l = 0;
         for (int c = 0; c < 3; ++c) l += out[r * 4 + c] * out[r * 4 + c];
@@ -67,12 +102,16 @@ void keeps_its_place_and_tilt() {
 // On the board (or no stick), eased back to the head's own view and then exactly it.
 void eased_back_on_the_board() {
     Look look{1.2f, -0.6f};
-    look = step_look(look, 25, 25, false, 1 / 60.0f);
+    look = step_look(look, 25, 25, false, false, 1 / 60.0f);
     check(look.yaw < 1.2f && look.yaw > 1.0f && look.pitch > -0.6f, "On the board: eased back, the stick not read");
-    for (int i = 0; i < 300; ++i) look = step_look(look, 0, 0, false, 1 / 60.0f);
+    for (int i = 0; i < 300; ++i) look = step_look(look, 0, 0, false, false, 1 / 60.0f);
     check(look.yaw == 0 && look.pitch == 0, "Then the head's own view exactly");
-    check(looked(head(), look) == head(), "No look: the matrix as it is");
-    look = step_look({std::nanf(""), 0}, 0, 0, true, 1 / 60.0f);
+    look = step_look({2.5f, 0.3f, 2.0f, true}, 0, 0, false, false, 1 / 60.0f);
+    check(look.body < 2.0f && !look.turning && std::abs(look.yaw - look.body) < 0.5f, "On the board: the body eased back with the view");
+    for (int i = 0; i < 300; ++i) look = step_look(look, 0, 0, false, false, 1 / 60.0f);
+    check(look.body == 0 && look.yaw == 0, "Then the game's own body exactly");
+    check(looked(head(), look, pivot) == head(), "No look: the matrix as it is");
+    look = step_look({std::nanf(""), 0}, 0, 0, true, false, 1 / 60.0f);
     check(look.yaw == 0 && look.pitch == 0, "No number: started again from none");
 }
 } // namespace
@@ -81,6 +120,8 @@ int main() {
     try {
         the_stick_turns_the_head_off_the_board();
         as_far_as_a_head_turns();
+        the_body_follows_the_head();
+        the_head_goes_round_with_the_body();
         keeps_its_place_and_tilt();
         eased_back_on_the_board();
     } catch (const std::exception& e) {

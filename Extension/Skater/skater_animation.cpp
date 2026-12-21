@@ -457,6 +457,19 @@ Pending& pending() {
     static auto* p = new Pending;
     return *p;
 }
+// The body drawn turned (turn_drawn_body): the turn the client thread asked for and until when, and what a render
+// wrote over for it, put back once the renderer has copied the pose (on_drawn), as Pending's pose is and for the same
+// reason: left in the buffer, the game's next pose was posed from it.
+std::atomic<float> body_turn{};
+std::atomic<double> body_turn_until{};
+struct BodyTurnWritten {
+    std::uintptr_t buffer{}, animation_interface{};
+    NativeBone game{}, drawn{}; // the Hips as they were under the turn, and as the turn left them
+    bool restore{};             // to put back when this render is drawn
+    bool left{};                // the turned Hips may still be in the buffer (not put back yet)
+};
+BodyTurnWritten body_written; // under pending().mutex
+
 // Where the board's mount goes in the world, and how much of that.
 struct PendingBoard {
     std::mutex mutex;
@@ -1365,8 +1378,50 @@ static void read_shown(std::uintptr_t animation_interface) noexcept {
     }
     SetLastError(error);
 }
+// The body turned (turn_drawn_body) on the pose handed to the renderer, after everything above went on it: the Hips joint
+// turned about the world's up where it stands, so all of the body under it goes round. Not in the character room, which
+// places the skater itself.
+static void render_body_turn(std::uintptr_t animation_interface) noexcept {
+    const float yaw = body_turn.load(std::memory_order_acquire);
+    if (yaw == 0 || now_seconds() > body_turn_until.load(std::memory_order_acquire) || room_shown.load(std::memory_order_acquire)) return;
+    auto& l = live();
+    const auto component = l.component.load(std::memory_order_acquire);
+    if (!component) return;
+    const auto error = GetLastError();
+    try {
+        const auto layout = skater_pose_buffer(component, l.base.load(std::memory_order_acquire), animation_interface);
+        std::array<NativeBone, hips_joint + 1u> bones{};
+        if (layout.buffer && peek(layout.buffer, bones.data(), sizeof(bones))) {
+            auto& p = pending();
+            std::lock_guard lock(p.mutex);
+            auto& w = body_written;
+            // (A turn an earlier render left in the buffer, not put back: turned again from the Hips as they were under it,
+            // never on top of it. A pose here that wrote the Hips in this render has its own there instead.)
+            auto& hips = bones[hips_joint];
+            if (w.left && w.buffer == layout.buffer && std::memcmp(&hips, &w.drawn, sizeof(NativeBone)) == 0) hips = w.game;
+            std::array<Joint, hips_joint + 1u> pose;
+            for (std::size_t i = 0; i < pose.size(); ++i) pose[i] = joint_of(bones[i]);
+            const auto above = world(std::span<const Joint>(pose.data(), pose.size()), static_cast<std::uint16_t>(parent(hips_joint)));
+            const Quat turn{0, std::sin(yaw * 0.5f), 0, std::cos(yaw * 0.5f)};
+            auto turned = hips;
+            // (The Hips' turn in the world, turned about the world's up and taken back into their parent's frame.)
+            turned.rotation = normalised(multiply(conjugate(above.rotation), multiply(turn, multiply(above.rotation, hips.rotation))));
+            if (finite(above) && finite(joint_of(turned)) &&
+                poke(layout.buffer + hips_joint * sizeof(NativeBone), &turned, sizeof(NativeBone))) {
+                w.buffer = layout.buffer;
+                w.animation_interface = animation_interface;
+                w.game = hips;
+                w.drawn = turned;
+                w.restore = w.left = true;
+            }
+        }
+    } catch (...) {
+    }
+    SetLastError(error);
+}
 void on_render(std::uintptr_t animation_interface) noexcept {
     render_pose(animation_interface);
+    render_body_turn(animation_interface);
     read_shown(animation_interface);
 }
 
@@ -1376,6 +1431,11 @@ void on_drawn(std::uintptr_t animation_interface) noexcept {
     try {
         auto& p = pending();
         std::lock_guard lock(p.mutex);
+        // The body's turn first: it went on after the pose below, and the Hips it was put on may be that pose's.
+        if (auto& w = body_written; w.restore && animation_interface == w.animation_interface) {
+            if (poke(w.buffer + hips_joint * sizeof(NativeBone), &w.game, sizeof(NativeBone))) w.left = false;
+            w.restore = false;
+        }
         if (!p.game.empty() && animation_interface == p.game_interface &&
             poke(p.game_buffer + p.game_first * sizeof(NativeBone), p.game.data(), p.game.size() * sizeof(NativeBone)))
             p.written.clear(); // A completed restore makes a later matching native value genuine, not an old overlay.
@@ -1485,6 +1545,20 @@ void on_board_render(std::uintptr_t animation_interface, std::uintptr_t /*render
 bool hooked{};
 std::string failure;
 std::uint64_t serial{};
+// The skater's animation listened to, once something here is wanted (tick, turn_drawn_body). Client thread.
+void listen(std::uintptr_t base) {
+    if (hooked || !base) return;
+    std::string detail;
+    if (multiplayer::install_entity_hooks(base, detail)) {
+        multiplayer::set_pose_override_listener(&on_animation);
+        multiplayer::set_pose_override_render_listener(&on_render);
+        multiplayer::set_pose_override_drawn_listener(&on_drawn);
+        multiplayer::set_pose_override_board_listener(&on_board_render);
+        multiplayer::set_local_pose_filter(&on_send);
+        hooked = true;
+        logging::write(Level::info, Channel::skater, "Plugin animation: listening to the skater's animation.");
+    } else failure = "the animation hook is unavailable: " + detail;
+}
 }
 
 void watch_room(bool on) noexcept { room_watch.store(on, std::memory_order_release); }
@@ -1831,18 +1905,24 @@ void tick(std::uintptr_t base, std::uintptr_t component, bool allowed) {
                         (!plan_draft.offsets.empty() && now < plan_draft.offsets_until) ||
                         (!plan_draft.others_offsets.empty() && now < plan_draft.others_until) || room_watch.load(std::memory_order_acquire) ||
                         room_shown.load(std::memory_order_acquire) || now < room_restore_until.load(std::memory_order_acquire);
-    if (wanted && !hooked && base) {
-        std::string detail;
-        if (multiplayer::install_entity_hooks(base, detail)) {
-            multiplayer::set_pose_override_listener(&on_animation);
-            multiplayer::set_pose_override_render_listener(&on_render);
-            multiplayer::set_pose_override_drawn_listener(&on_drawn);
-            multiplayer::set_pose_override_board_listener(&on_board_render);
-            multiplayer::set_local_pose_filter(&on_send);
-            hooked = true;
-            logging::write(Level::info, Channel::skater, "Plugin animation: listening to the skater's animation.");
-        } else failure = "the animation hook is unavailable: " + detail;
+    if (wanted) listen(base);
+}
+
+void turn_drawn_body(float yaw, std::uintptr_t base, std::uintptr_t component) {
+    if (!std::isfinite(yaw) || yaw == 0) {
+        body_turn.store(0, std::memory_order_release);
+        body_turn_until.store(0, std::memory_order_release);
+        return;
     }
+    body_turn.store(yaw, std::memory_order_release);
+    body_turn_until.store(now_seconds() + 0.3, std::memory_order_release);
+    // (The same skater tick() is given, for when no plugin runs it; see turn_drawn_body.)
+    auto& l = live();
+    if (component && base && component != l.component.load(std::memory_order_acquire)) {
+        l.base.store(base, std::memory_order_release);
+        l.component.store(component, std::memory_order_release);
+    }
+    listen(l.base.load(std::memory_order_acquire));
 }
 
 std::string status() {
