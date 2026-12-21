@@ -786,7 +786,9 @@ void kit_blackout(const Context& c) {
 void kit_markers(const Context& c,const kit::Hud& hud) {
     auto& h=state().kit_hud;h.world_items.clear();
     const auto view=latest_game_view();
-    if(hud.markers.empty() || !view || !(view->vertical_fov>1 && view->vertical_fov<175))return;
+    if(hud.markers.empty() || !view)return;
+    const float focal=view_focal_length(view->vertical_fov,1.f);
+    if(!focal)return;
     const auto& camera=view->world;
     static float aspect=16.f/9.f;
     DWORD process{};const auto window=GetForegroundWindow();GetWindowThreadProcessId(window,&process);
@@ -797,7 +799,6 @@ void kit_markers(const Context& c,const kit::Hud& hud) {
         const std::array<float,3> delta{p[0]-camera[12],p[1]+1.5f-camera[13],p[2]-camera[14]};
         const auto dot=[&](unsigned i){return delta[0]*camera[i]+delta[1]*camera[i+1]+delta[2]*camera[i+2];};
         const float depth=-dot(8);if(depth<=.1f)return {};
-        const float focal=1.f/(2.f*std::tan(view->vertical_fov*3.14159265f/360.f));
         const float x=.5f+dot(0)*focal/depth/aspect,y=.5f-dot(4)*focal/depth;
         if(!std::isfinite(x) || !std::isfinite(y))return {};
         return std::array<float,2>{std::clamp(x,.08f,.92f),std::clamp(y,.08f,.9f)};

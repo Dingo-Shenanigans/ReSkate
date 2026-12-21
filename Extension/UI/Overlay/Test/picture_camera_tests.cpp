@@ -50,8 +50,20 @@ int main() {
         }
     }
     {
+        // The HUD uses pixels for nametags and a unit height for Throwdown markers.
+        for (const float fov : {dingosdk::view_degrees(0.01f), 1.f, 174.99f, 175.f, 176.f, dingosdk::view_degrees(3.1f)}) {
+            const float tags = dingosdk::view_focal_length(fov, 1080.f);
+            const float markers = dingosdk::view_focal_length(fov, 1.f);
+            expect(dingosdk::valid_view_fov(fov) && tags > 0 && markers > 0 && close_to(tags / 1080.f, markers),
+                   "nametags and marker projection accept the renderer's full FOV range");
+            const auto depth = view_for_depth(view_at(10, fov), 1080.f);
+            expect(depth.camera_known && close_to(depth.picture.focal, tags) && depth.planes[3] == 1,
+                   "the renderer's depth camera is still known at the limits");
+        }
+    }
+    {
         // A view that is not sound is not used.
-        expect(!rendered_picture_camera(view_at(10.0f, 0.5f), 1080.0f), "a field of view under a degree");
+        expect(!rendered_picture_camera(view_at(10.0f, 0.5f), 1080.0f), "a field of view below the renderer limit");
         expect(!rendered_picture_camera(view_at(10.0f, 180.0f), 1080.0f), "a field of view of 180 degrees");
         auto broken = view_at(10.0f);
         broken.camera[12] = std::nanf("");

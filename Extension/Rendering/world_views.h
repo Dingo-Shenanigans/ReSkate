@@ -77,10 +77,9 @@ std::string set(std::uintptr_t image_base, std::string_view owner, int slot, std
 // the game, and waits on one that is ending) is not counted in that plugin's handler's time. Once a session; after that
 // it costs one atomic load.
 void prepare(std::uintptr_t image_base) noexcept;
-// Client thread. The game's view list hooked now, and not its detailed world: all the plugins' zoom and shift of the game's
-// own view need (they draw no view of their own, so nothing has to be kept loaded round one). Once a session, as prepare.
-// Whether it is hooked.
-bool prepare_list(std::uintptr_t image_base) noexcept;
+// Client thread. Observe the game's camera setters during the list build for zoom and
+// shift. These requests draw no additional view and need no detailed world hook.
+bool prepare_changes(std::uintptr_t image_base) noexcept;
 // The owner's views let go of, their textures with them (as with keep_ms 0): the plugin is gone.
 void clear(std::string_view owner) noexcept;
 // "off", "waiting" (asked for, no picture yet), "drawn" or "refused" (and why); its picture's size; how old the newest

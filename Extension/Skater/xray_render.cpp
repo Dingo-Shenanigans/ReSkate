@@ -179,9 +179,9 @@ void observe_view(std::uintptr_t view) {
             for (std::size_t axis = 0; axis < 3; ++axis) dot += camera[row * 4 + axis] * camera[other * 4 + axis];
             if (std::abs(dot - (row == other ? 1.0f : 0.0f)) > 0.05f) return;
         }
-    const float fov = radians * 180.0f / std::numbers::pi_v<float>;
+    const float fov = view_degrees(radians);
     const auto client = latest_game_view();
-    if (!std::isfinite(fov) || fov <= 1 || fov >= 175 || !client) return;
+    if (!valid_view_fov(fov) || !client) return;
     float distance{};
     for (std::size_t axis = 0; axis < 3; ++axis) {
         const float delta = camera[12 + axis] - client->world[12 + axis];

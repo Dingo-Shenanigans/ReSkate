@@ -2,6 +2,7 @@
 #include "picture_copy.h"
 #include "world_detail.h"
 #include "game_view_change.h"
+#include "view_requests.h"
 #include "Engine/Core/Hooks/hooks.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/memory.h"
@@ -120,6 +121,9 @@ struct State {
     std::uint64_t generations{};
     std::uintptr_t base{};
     BuildViews original{};
+    SetNumber original_fov{};
+    SetCamera original_camera{};
+    std::optional<bool> observing;
     bool started{}, sound{};
     std::atomic<bool> playing{};
     std::atomic<std::uint32_t> screen_width{}, screen_height{};
@@ -130,10 +134,7 @@ struct State {
     // And each one's last size, until a while after it was dropped: frames the game had under way still draw it.
     std::array<std::atomic<std::uint64_t>, most> dropped_sizes{}, dropped_until{};
     unsigned refusals_said{}, views_said{}; // (under the lock)
-    // The plugins' zoom and shift on the player's own view (change_game_view; only on the thread that builds the list): the
-    // shift on its camera and on the description's own copy of it.
-    zoomed_view::Zoomed zoomed;
-    shifted_view::Shifted shifted, shifted_copy;
+    ViewAdjustments<build::most_views> changes; // only on the thread building the list
     bool change_said{}, change_refused_said{}; // (once a session each: the first change put on, the first not)
 };
 State& state() {
@@ -375,9 +376,10 @@ std::uintptr_t game_view_in(const ViewList& l) noexcept {
         const std::uintptr_t d = l.descriptions + i * build::description_size;
         std::uintptr_t pointer{}, target{};
         std::int32_t screen{-1};
+        std::uint16_t id{};
         if (!memory::peek(reinterpret_cast<std::uintptr_t>(l.pointers + i), pointer) || pointer != d + build::description_pointer_offset) return 0;
         if (memory::peek(d + build::description_screen_offset, screen) && memory::peek(d + build::description_target_offset, target) &&
-            screen == 0 && !target)
+            screen == 0 && !target && memory::peek(d + build::description_id_offset, id) && id == 0)
             return d;
     }
     return 0;
@@ -700,46 +702,59 @@ bool write_camera_copy(std::uintptr_t view, const shifted_view::Camera& camera) 
         return false;
     }
 }
-// The plugins' zoom and shift (game_view.h: view_zoom, view_shift) on the player's own view, after the game built the
-// list (game_view_change.h): its field of view and its camera through the game's own setters, which mark them so what the
-// renderer works out from them is made again; and the description's own copy of the camera, as a view added has it
-// written (fill). What was put on is kept for what places things over the picture (set_drawn_view_change): none while
-// the game's view is not found, its camera is not whole, or a setter failed, so they never drift off the picture.
+// The setters return early on equal input. Observe their calls during the game's own
+// build, even when the resulting bytes match our previous adjustment. Our setters
+// and those used by add_views run outside this scope.
+thread_local ViewAdjustments<build::most_views>* building{};
+void observe_fov(void* view, float value) {
+    state().original_fov(view, value);
+    if (!building) return;
+    if (auto* entry = building->find(reinterpret_cast<std::uintptr_t>(view))) entry->native_fov();
+}
+void observe_camera(void* view, const void* value) {
+    state().original_camera(view, value);
+    if (!building) return;
+    if (auto* entry = building->find(reinterpret_cast<std::uintptr_t>(view))) {
+        shifted_view::Camera input{};
+        entry->native_camera(memory::peek(reinterpret_cast<std::uintptr_t>(value), input) ? &input : nullptr);
+    }
+}
+
 void change_game_view(State& s, ViewList* list) {
-    const float zoom = view_zoom();
-    const auto shift = view_shift();
-    const bool shifting = shift != std::array<float, 3>{};
-    if (zoom == 1.0f && !s.zoomed.view && !shifting && !s.shifted.view && !s.shifted_copy.view) {
-        set_drawn_view_change(1.0f, {});
+    const auto requested = view_requests().current(GetTickCount64);
+    const bool asked = requested != ViewChange{};
+    if (!asked && std::none_of(s.changes.entries.begin(), s.changes.entries.end(), [](const auto& e) { return e.description() != 0; })) {
+        set_drawn_view_change({});
         return;
     }
     ViewList l{};
     const bool listed = memory::peek(reinterpret_cast<std::uintptr_t>(list), l) && l.descriptions && l.pointers && l.count >= 1 &&
                         l.count <= build::most_views;
     const std::uintptr_t view = listed ? game_view_in(l) : 0;
+    auto* entry = s.changes.for_build(view, requested);
     float fov{};
-    if (view && !memory::peek(view + build::view_fov_offset, fov)) fov = 0;
-    if (const auto set = zoomed_view::step(s.zoomed, view, fov, zoom); set && !set_view_fov(s.base, view, *set)) s.zoomed = {};
-    shifted_view::Camera camera{}, copy{};
-    const bool read = view && memory::peek(view + build::camera_relative_offset, camera) &&
-                      memory::peek(view + build::description_camera_offset, copy);
-    if (const auto set = shifted_view::step(s.shifted, read ? view : 0, camera, shift); set && !set_view_camera(s.base, view, *set))
-        s.shifted = {};
-    if (const auto set = shifted_view::step(s.shifted_copy, read ? view : 0, copy, shift);
-        set && !write_camera_copy(view, *set))
-        s.shifted_copy = {};
-    // (The zoom drawn: the field of view written over the game's own, so at the renderer's limits too.)
-    const float drawn_zoom = zoomed_view::drawn(s.zoomed);
-    // (The shift only once both the camera and the description's copy of it took it.)
-    const auto drawn_shift = s.shifted.view && s.shifted_copy.view ? shift : std::array<float, 3>{};
-    set_drawn_view_change(drawn_zoom, drawn_shift);
-    const bool asked = zoom != 1.0f || shifting;
-    const bool applied = drawn_zoom != 1.0f || drawn_shift != std::array<float, 3>{};
-    if (applied && !s.change_said) {
+    bool read{};
+    if (entry) {
+        if (memory::peek(view + build::view_fov_offset, fov))
+            entry->apply_zoom(view, fov, requested.zoom, [&](float value) { return set_view_fov(s.base, view, value); });
+        if (entry->main.view || entry->copy.view || requested.shift != std::array<float, 3>{}) {
+            shifted_view::Camera camera{}, copy{};
+            const bool have_main = memory::peek(view + build::camera_relative_offset, camera);
+            const bool have_copy = memory::peek(view + build::description_camera_offset, copy);
+            read = have_main && have_copy;
+            entry->apply_shift(view, have_main ? &camera : nullptr, have_copy ? &copy : nullptr, requested.shift,
+                               [&](const auto& value) { return set_view_camera(s.base, view, value); },
+                               [&](const auto& value) { return write_camera_copy(view, value); });
+        } else read = true;
+    }
+    const auto drawn = entry ? entry->drawn() : ViewChange{};
+    set_drawn_view_change(drawn);
+    const bool applied = drawn != ViewChange{};
+    if (entry && applied && !s.change_said) {
         s.change_said = true;
         logging::printf(logging::Level::info, logging::Channel::graphics,
                         "World views: the plugins' zoom %.3f and shift %.2f %.2f %.2f put on the game's view (its field of view %.4f).",
-                        drawn_zoom, drawn_shift[0], drawn_shift[1], drawn_shift[2], s.zoomed.view ? s.zoomed.own : fov);
+                        drawn.zoom, drawn.shift[0], drawn.shift[1], drawn.shift[2], entry->zoom.view ? entry->zoom.own : fov);
     } else if (asked && !applied && !s.change_refused_said) {
         s.change_refused_said = true;
         logging::printf(logging::Level::warning, logging::Channel::graphics, "World views: the plugins' zoom and shift are not put on: %s.",
@@ -751,7 +766,13 @@ void change_game_view(State& s, ViewList* list) {
 
 void* build_views_hook(ViewList* list, void* context) {
     auto& s = state();
+    struct Building {
+        ViewAdjustments<build::most_views>* previous{building};
+        ~Building() { building = previous; }
+    } scope;
+    building = &s.changes;
     void* const result = s.original(list, context);
+    building = nullptr; // exclude our own setters even in a nested build
     // (Nothing asked for and nothing to give back: the game's list as it is, and the copies kept a while let go of.)
     if (const auto now = GetTickCount64(); s.wanted_until.load(std::memory_order_relaxed) < now && !s.textures.load(std::memory_order_relaxed)) {
         if (s.keeping.load(std::memory_order_relaxed)) {
@@ -769,7 +790,7 @@ void* build_views_hook(ViewList* list, void* context) {
     try {
         change_game_view(s, list);
     } catch (...) {
-        set_drawn_view_change(1.0f, {});
+        set_drawn_view_change({});
     }
     return result;
 }
@@ -918,6 +939,49 @@ bool prepare_list(std::uintptr_t base) noexcept {
         auto& s = state();
         std::lock_guard lock(s.mutex);
         return start(s, base); // (once a session: tried again, it gives what the first try found)
+    } catch (...) {
+        return false;
+    }
+}
+
+// Only zoom and shift need to observe the two native inputs. Keep ordinary world
+// views available if either observer cannot be installed.
+bool prepare_changes(std::uintptr_t base) noexcept {
+    if (!prepare_list(base)) return false;
+    try {
+        auto& s = state();
+        std::lock_guard lock(s.mutex);
+        if (s.observing) return *s.observing;
+        s.observing = false;
+        // start() checked all contracts, possibly long before the first camera request.
+        for (const auto& contract : {build::set_fov_contract, build::set_camera_contract}) {
+            std::array<unsigned char, 32> bytes{};
+            if (!memory::peek(base + contract.rva, bytes) || bytes != contract.bytes) return false;
+        }
+        auto* const fov = reinterpret_cast<void*>(base + build::set_fov_contract.rva);
+        auto* const camera = reinterpret_cast<void*>(base + build::set_camera_contract.rva);
+        void* original_fov{};
+        void* original_camera{};
+        bool queued{};
+        {
+            HookBatch batch;
+            if (hook_prepare(fov, reinterpret_cast<void*>(&observe_fov), &original_fov) != HookOk) return false;
+            if (hook_prepare(camera, reinterpret_cast<void*>(&observe_camera), &original_camera) != HookOk) {
+                (void)hook_remove(fov);
+                return false;
+            }
+            s.original_fov = reinterpret_cast<SetNumber>(original_fov);
+            s.original_camera = reinterpret_cast<SetCamera>(original_camera);
+            queued = original_fov && original_camera && hook_enable(fov) == HookOk && hook_enable(camera) == HookOk;
+        }
+        if (!queued || hook_enable(fov) != HookOk || hook_enable(camera) != HookOk) {
+            (void)hook_remove(camera);
+            (void)hook_remove(fov);
+            logging::write(logging::Level::warning, logging::Channel::graphics, "World views: could not observe the game's camera inputs.");
+            return false;
+        }
+        s.observing = true;
+        return true;
     } catch (...) {
         return false;
     }

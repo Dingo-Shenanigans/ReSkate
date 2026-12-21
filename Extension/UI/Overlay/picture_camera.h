@@ -1,4 +1,5 @@
 #pragma once
+#include "Engine/Game/UI/game_view.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -33,13 +34,14 @@ struct PictureCamera {
 // then guesses, with the client's own focal length). Both from the one view: the position from the renderer's and the
 // zoom from the client's disagreed for a few frames while the game changed its field of view.
 inline std::optional<PictureCamera> rendered_picture_camera(const RenderedView& view, float height) {
-    if (!(view.vertical_fov > 1.0f && view.vertical_fov < 175.0f) || !(height > 0.0f)) return std::nullopt;
+    const float focal = view_focal_length(view.vertical_fov, height);
+    if (!focal) return std::nullopt;
     const auto& m = view.camera;
     PictureCamera out;
     out.camera = {m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10], m[12], m[13], m[14]};
     for (const float v : out.camera)
         if (!std::isfinite(v)) return std::nullopt;
-    out.focal = height / (2.0f * std::tan(view.vertical_fov * 3.14159265f / 360.0f));
+    out.focal = focal;
     return out;
 }
 
