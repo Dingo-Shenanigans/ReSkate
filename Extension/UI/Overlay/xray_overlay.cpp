@@ -1,6 +1,7 @@
 #include "xray_overlay.h"
 #include "Extension/Skater/xray.h"
 #include <algorithm>
+#include "Engine/Game/UI/game_view.h"
 #include <cmath>
 #include <utility>
 #include <vector>
@@ -30,13 +31,13 @@ void draw_xray(ImDrawList* draw, const std::array<ImU32, skater_body::count>& pa
     const auto count = positions.size();
     const auto* mesh = skeleton.mesh.get();
     if (!count || count > 0xffff || !mesh || mesh->parts.size() != count || skeleton.normals.size() != count ||
-        !(skeleton.vertical_fov > 1 && skeleton.vertical_fov < 175))
+        !valid_view_fov(skeleton.vertical_fov))
         return;
     constexpr float solid = 0.6f;
     const auto display = ImGui::GetIO().DisplaySize;
     const auto& m = skeleton.camera;
     const Vec3 right{m[0], m[1], m[2]}, up{m[4], m[5], m[6]}, back{m[8], m[9], m[10]}, origin{m[12], m[13], m[14]};
-    const float focal = display.y / (2.0f * std::tan(skeleton.vertical_fov * 3.14159265f / 360.0f));
+    const float focal = view_focal_length(skeleton.vertical_fov, display.y);
     const ImVec2 centre(display.x * 0.5f, display.y * 0.5f);
     // Render thread only: reused frame to frame.
     static std::vector<ImVec2> at;

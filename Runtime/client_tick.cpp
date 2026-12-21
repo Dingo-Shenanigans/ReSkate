@@ -1854,11 +1854,9 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
         }
         if (state == 13 || state == 21) {
             DINGO_PROFILE_ZONE("tick/camera view");
-            // The camera ReSkate's nametags start from, and the spectate camera's lesson in how
-            // the game frames the local skater.
-            if (dingosdk::publish_local_camera_view(r.base, client))
-                if (const auto view = dingosdk::latest_game_view())
-                    dingosdk::multiplayer::observe_gameplay_camera(r.base, *view);
+            // Spectate learns the game's framing before the plugins' zoom and shift.
+            if (const auto native = dingosdk::publish_local_camera_view(r.base, client))
+                dingosdk::multiplayer::observe_gameplay_camera(r.base, *native);
         }
         // Same verified client scope in which remote skater actors are created.
         {

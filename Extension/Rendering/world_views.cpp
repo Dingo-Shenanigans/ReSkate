@@ -1,11 +1,15 @@
 #include "world_views.h"
 #include "picture_copy.h"
 #include "world_detail.h"
+#include "game_view_change.h"
+#include "game_view_list.h"
+#include "view_requests.h"
 #include "Engine/Core/Hooks/hooks.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/memory.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/world_views.h"
+#include "Engine/Game/UI/game_view.h"
 #include "Extension/UI/Overlay/world_shader.h"
 #include <Windows.h>
 #include <algorithm>
@@ -24,12 +28,6 @@ namespace build = addr::world_views;
 using Microsoft::WRL::ComPtr;
 using picture_copy::reads, picture_copy::writes;
 
-// The game's list of views, as its builder fills it.
-struct ViewList {
-    std::uintptr_t descriptions;
-    std::uintptr_t* pointers;
-    std::uint32_t count;
-};
 using BuildViews = void* (*)(ViewList* list, void* context);
 using SetCamera = void (*)(void* view, const void* camera);
 using SetNumber = void (*)(void* view, float value); // (the number in xmm1, as the game passes it)
@@ -118,6 +116,9 @@ struct State {
     std::uint64_t generations{};
     std::uintptr_t base{};
     BuildViews original{};
+    SetNumber original_fov{};
+    SetCamera original_camera{};
+    std::optional<bool> observing;
     bool started{}, sound{};
     std::atomic<bool> playing{};
     std::atomic<std::uint32_t> screen_width{}, screen_height{};
@@ -128,6 +129,8 @@ struct State {
     // And each one's last size, until a while after it was dropped: frames the game had under way still draw it.
     std::array<std::atomic<std::uint64_t>, most> dropped_sizes{}, dropped_until{};
     unsigned refusals_said{}, views_said{}; // (under the lock)
+    ViewAdjustments<build::most_views> changes; // only on the thread building the list
+    bool change_said{}, change_refused_said{}; // (once a session each: the first change put on, the first not)
 };
 State& state() {
     static auto* value = new State; // the process's lifetime: the game's threads call in until the end
@@ -361,6 +364,11 @@ void give_back(State& s, std::vector<Freed>& freed) noexcept {
     freed.clear();
 }
 
+PlayerView read_game_view(const ViewList* list, ViewList& snapshot) noexcept {
+    if (!memory::peek(reinterpret_cast<std::uintptr_t>(list), snapshot)) return {0, 0, "the view list is unreadable"};
+    return game_view_in(snapshot, [](std::uintptr_t address, auto& value) { return memory::peek(address, value); });
+}
+
 // After the game built its list: each view asked for, added to it.
 void add_views(State& s, ViewList* list) {
     const auto now = GetTickCount64();
@@ -374,22 +382,8 @@ void add_views(State& s, ViewList* list) {
     owed.freed.reserve(most); // (a slot's at most each frame: nothing taken from a slot is lost to a failed allocation)
     std::unique_lock lock(s.mutex);
     ViewList l{};
-    const bool listed = memory::peek(reinterpret_cast<std::uintptr_t>(list), l) && l.descriptions && l.pointers && l.count >= 1 &&
-                        l.count <= build::most_views;
-    // The player's own view: on the game's screen, drawn into no texture. Its place in the list is checked against the
-    // list's own pointer to it.
-    std::uintptr_t game_view{};
-    if (listed) {
-        for (std::uint32_t i = 0; i < l.count && !game_view; ++i) {
-            const std::uintptr_t d = l.descriptions + i * build::description_size;
-            std::uintptr_t pointer{}, target{};
-            std::int32_t screen{-1};
-            if (!memory::peek(reinterpret_cast<std::uintptr_t>(l.pointers + i), pointer) || pointer != d + build::description_pointer_offset) break;
-            if (memory::peek(d + build::description_screen_offset, screen) && memory::peek(d + build::description_target_offset, target) &&
-                screen == 0 && !target)
-                game_view = d;
-        }
-    }
+    const auto player = read_game_view(list, l);
+    const std::uintptr_t game_view = player.description;
     const std::uint32_t screen_width = s.screen_width.load(std::memory_order_relaxed), screen_height = s.screen_height.load(std::memory_order_relaxed);
     const bool playing = s.playing.load(std::memory_order_relaxed);
     std::array<std::pair<std::uint32_t, std::uint32_t>, most> sizes_now{}; // (this frame's, to keep each view's its own)
@@ -404,7 +398,7 @@ void add_views(State& s, ViewList* list) {
         }
         if (!game_view) {
             slot.added = false;
-            refuse(s, slot, "the game's own view is not in its list as ReSkate knows it");
+            refuse(s, slot, player.why);
             continue;
         }
         // Its size: the screen's by its scale, in whole fours, and a few rows fewer that no other texture of the game's
@@ -663,9 +657,103 @@ void add_views(State& s, ViewList* list) {
     }
 }
 
+bool set_view_fov(std::uintptr_t base, std::uintptr_t view, float fov) noexcept {
+    __try {
+        reinterpret_cast<SetNumber>(base + build::set_fov_contract.rva)(reinterpret_cast<void*>(view), fov);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+bool set_view_camera(std::uintptr_t base, std::uintptr_t view, const shifted_view::Camera& camera) noexcept {
+    __try {
+        alignas(16) float block[36];
+        std::memcpy(block, camera.data(), sizeof(block));
+        reinterpret_cast<SetCamera>(base + build::set_camera_contract.rva)(reinterpret_cast<void*>(view), block);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+bool write_camera_copy(std::uintptr_t view, const shifted_view::Camera& camera) noexcept {
+    __try {
+        std::memcpy(reinterpret_cast<void*>(view + build::description_camera_offset), camera.data(), sizeof(camera));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+// The setters return early on equal input. Observe their calls during the game's own
+// build, even when the resulting bytes match our previous adjustment. Our setters
+// and those used by add_views run outside this scope.
+thread_local ViewAdjustments<build::most_views>* building{};
+void observe_fov(void* view, float value) {
+    state().original_fov(view, value);
+    if (!building) return;
+    if (auto* entry = building->find(reinterpret_cast<std::uintptr_t>(view))) entry->native_fov();
+}
+void observe_camera(void* view, const void* value) {
+    state().original_camera(view, value);
+    if (!building) return;
+    if (auto* entry = building->find(reinterpret_cast<std::uintptr_t>(view))) {
+        shifted_view::Camera input{};
+        entry->native_camera(memory::peek(reinterpret_cast<std::uintptr_t>(value), input) ? &input : nullptr);
+    }
+}
+
+void change_game_view(State& s, ViewList* list) {
+    const auto requested = view_requests().current(GetTickCount64);
+    const bool asked = requested != ViewChange{};
+    if (!asked && std::none_of(s.changes.entries.begin(), s.changes.entries.end(), [](const auto& e) { return e.description() != 0; })) {
+        set_drawn_view_change({});
+        return;
+    }
+    ViewList l{};
+    const auto player = read_game_view(list, l);
+    const std::uintptr_t view = player.description;
+    auto* entry = s.changes.for_build(view, requested);
+    float fov{};
+    bool read{};
+    if (entry) {
+        if (memory::peek(view + build::view_fov_offset, fov))
+            entry->apply_zoom(view, fov, requested.zoom, [&](float value) { return set_view_fov(s.base, view, value); });
+        if (entry->main.view || entry->copy.view || requested.shift != std::array<float, 3>{}) {
+            shifted_view::Camera camera{}, copy{};
+            const bool have_main = memory::peek(view + build::camera_relative_offset, camera);
+            const bool have_copy = memory::peek(view + build::description_camera_offset, copy);
+            read = have_main && have_copy;
+            entry->apply_shift(view, have_main ? &camera : nullptr, have_copy ? &copy : nullptr, requested.shift,
+                               [&](const auto& value) { return set_view_camera(s.base, view, value); },
+                               [&](const auto& value) { return write_camera_copy(view, value); });
+        } else read = true;
+    }
+    const auto drawn = entry ? entry->drawn() : ViewChange{};
+    set_drawn_view_change(drawn);
+    const bool applied = drawn != ViewChange{};
+    if (entry && applied && !s.change_said) {
+        s.change_said = true;
+        logging::printf(logging::Level::info, logging::Channel::graphics,
+                        "World views: the plugins' zoom %.3f and shift %.2f %.2f %.2f put on the game's view (id %u, field of view %.4f).",
+                        drawn.zoom, drawn.shift[0], drawn.shift[1], drawn.shift[2], static_cast<unsigned>(player.id),
+                        entry->zoom.view ? entry->zoom.own : fov);
+    } else if (asked && !applied && !s.change_refused_said) {
+        s.change_refused_said = true;
+        logging::printf(logging::Level::warning, logging::Channel::graphics, "World views: the plugins' zoom and shift are not put on: %s.",
+                        !view ? player.why
+                              : !read ? "the game's own view's camera could not be read"
+                                      : "its camera is not whole, or the game's setter refused it");
+    }
+}
+
 void* build_views_hook(ViewList* list, void* context) {
     auto& s = state();
+    struct Building {
+        ViewAdjustments<build::most_views>* previous{building};
+        ~Building() { building = previous; }
+    } scope;
+    building = &s.changes;
     void* const result = s.original(list, context);
+    building = nullptr; // exclude our own setters even in a nested build
     // (Nothing asked for and nothing to give back: the game's list as it is, and the copies kept a while let go of.)
     if (const auto now = GetTickCount64(); s.wanted_until.load(std::memory_order_relaxed) < now && !s.textures.load(std::memory_order_relaxed)) {
         if (s.keeping.load(std::memory_order_relaxed)) {
@@ -673,11 +761,18 @@ void* build_views_hook(ViewList* list, void* context) {
                 prune(s);
             } catch (...) {}
         }
-        return result;
+    } else {
+        try {
+            add_views(s, list);
+        } catch (...) { /* A view not added is never worth the game's frame. */ }
     }
+    // (Last: the views added are copies of the player's own as the game set it. A change not put on is never worth the
+    // game's frame either.)
     try {
-        add_views(s, list);
-    } catch (...) { /* A view not added is never worth the game's frame. */ }
+        change_game_view(s, list);
+    } catch (...) {
+        set_drawn_view_change({});
+    }
     return result;
 }
 
@@ -819,17 +914,65 @@ bool start(State& s, std::uintptr_t base) noexcept {
 
 }
 
-void prepare(std::uintptr_t base) noexcept {
-    static std::atomic<bool> prepared{};
-    if (!base || prepared.load(std::memory_order_acquire)) return;
+bool prepare_list(std::uintptr_t base) noexcept {
+    if (!base) return false;
     try {
         auto& s = state();
         std::lock_guard lock(s.mutex);
-        if (start(s, base)) world_detail::start(base); // (a view without it is still a view)
-        prepared.store(true, std::memory_order_release);
+        return start(s, base); // (once a session: tried again, it gives what the first try found)
     } catch (...) {
-        prepared.store(true, std::memory_order_release); // (as set() would find it: not tried again every tick)
+        return false;
     }
+}
+
+// Only zoom and shift need to observe the two native inputs. Keep ordinary world
+// views available if either observer cannot be installed.
+bool prepare_changes(std::uintptr_t base) noexcept {
+    if (!prepare_list(base)) return false;
+    try {
+        auto& s = state();
+        std::lock_guard lock(s.mutex);
+        if (s.observing) return *s.observing;
+        s.observing = false;
+        // start() checked all contracts, possibly long before the first camera request.
+        for (const auto& contract : {build::set_fov_contract, build::set_camera_contract}) {
+            std::array<unsigned char, 32> bytes{};
+            if (!memory::peek(base + contract.rva, bytes) || bytes != contract.bytes) return false;
+        }
+        auto* const fov = reinterpret_cast<void*>(base + build::set_fov_contract.rva);
+        auto* const camera = reinterpret_cast<void*>(base + build::set_camera_contract.rva);
+        void* original_fov{};
+        void* original_camera{};
+        bool queued{};
+        {
+            HookBatch batch;
+            if (hook_prepare(fov, reinterpret_cast<void*>(&observe_fov), &original_fov) != HookOk) return false;
+            if (hook_prepare(camera, reinterpret_cast<void*>(&observe_camera), &original_camera) != HookOk) {
+                (void)hook_remove(fov);
+                return false;
+            }
+            s.original_fov = reinterpret_cast<SetNumber>(original_fov);
+            s.original_camera = reinterpret_cast<SetCamera>(original_camera);
+            queued = original_fov && original_camera && hook_enable(fov) == HookOk && hook_enable(camera) == HookOk;
+        }
+        if (!queued || hook_enable(fov) != HookOk || hook_enable(camera) != HookOk) {
+            (void)hook_remove(camera);
+            (void)hook_remove(fov);
+            logging::write(logging::Level::warning, logging::Channel::graphics, "World views: could not observe the game's camera inputs.");
+            return false;
+        }
+        s.observing = true;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void prepare(std::uintptr_t base) noexcept {
+    static std::atomic<bool> prepared{};
+    if (!base || prepared.load(std::memory_order_acquire)) return;
+    if (prepare_list(base)) world_detail::start(base); // (a view without it is still a view)
+    prepared.store(true, std::memory_order_release); // (as set() would find it: not tried again every tick)
 }
 
 std::string set(std::uintptr_t base, std::string_view owner, int slot_index, std::optional<Ask> ask) noexcept {

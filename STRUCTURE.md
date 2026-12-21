@@ -143,7 +143,7 @@ commands and a `Test/` folder.
 | `Plugins/` | the Luau plugin host and its `reskate.*` API (see below) |
 | `Profile/` | offline profile storage: skater, progress, missions, objects, preferences |
 | `Progression/` | challenges, entitlements, neighborhood unlocks, fast travel unlock, rip score, board wear |
-| `Rendering/` | graphics controls and labels, display startup, replay export, plugin particles and surface decals, plugins' world views (`world_views`: other views of the world drawn beside the game's own) and the detailed world kept loaded round them (`world_detail`), the game's picture of the sun's shadows for plugins' world shaders (`sun_shadow`) |
+| `Rendering/` | graphics controls and labels, display startup, replay export, plugin particles and surface decals, plugins' world views (`world_views`: other views of the world drawn beside the game's own) and the detailed world kept loaded round them (`world_detail`), plugins' zoom and shift of the game's own view (`game_view_change`), the game's picture of the sun's shadows for plugins' world shaders (`sun_shadow`) |
 | `ReplayKeyframes/` | replay keyframe curves and settings |
 | `Scripting/` | Lua startup, native blocking |
 | `Settings/` | gameplay/native/user settings, input bindings, engine tweaks, replay drafts |

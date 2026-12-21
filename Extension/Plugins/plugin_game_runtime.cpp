@@ -99,6 +99,7 @@
 #include "Extension/Rendering/world_detail.h"
 #include "Extension/Rendering/sun_shadow.h"
 #include "Extension/Rendering/world_views.h"
+#include "Extension/Rendering/view_requests.h"
 #include "Extension/Skater/camera_carry.h"
 #include "Extension/UI/Overlay/viewmodel.h"
 #include "Extension/UI/Overlay/scripted_pad.h"
@@ -2783,11 +2784,12 @@ public:
     // ---- camera ------------------------------------------------------------------------------------
     std::optional<CameraView> camera_view() override {
         const auto view = plugin_camera::camera_now();
-        if (!view || !(view->vertical_fov > 1 && view->vertical_fov < 175)) return std::nullopt;
+        if (!view || !valid_view_fov(view->vertical_fov)) return std::nullopt;
         const auto& m = view->world;
         const auto free = client_free_camera_view();
+        const auto& shift = view->change.shift;
         return CameraView{{m[12], m[13], m[14]}, {-m[8], -m[9], -m[10]}, view->vertical_fov, {m[0], m[1], m[2]}, {m[4], m[5], m[6]},
-                          free != 0 && view->camera == free};
+                          free != 0 && view->camera == free, view->change.zoom, {shift[0], shift[1], shift[2]}};
     }
     std::string set_camera(std::string_view plugin, const std::array<float, 16>& pose, float fov) override {
         if (!camera_holder_.empty() && camera_holder_ != plugin) return camera_holder_ + " has the camera";
@@ -2827,6 +2829,21 @@ public:
         multiplayer::spectate_party_member(player);
         return {};
     }
+    std::string camera_zoom(std::string_view plugin, float scale) override {
+        if (scale != 1.0f && camera_hooks_ == false)
+            return "the game's views are not as ReSkate knows them in this build";
+        if (scale == 1.0f) zooms_.erase(std::string(plugin));
+        else zooms_.insert_or_assign(std::string(plugin), world_views::ViewRequest{{scale, {}}, GetTickCount64()});
+        return {};
+    }
+    std::string camera_shift(std::string_view plugin, const std::array<float, 3>& offset) override {
+        const bool none = offset == std::array<float, 3>{};
+        if (!none && camera_hooks_ == false)
+            return "the game's views are not as ReSkate knows them in this build";
+        if (none) shifts_.erase(std::string(plugin));
+        else shifts_.insert_or_assign(std::string(plugin), world_views::ViewRequest{{1.0f, offset}, GetTickCount64()});
+        return {};
+    }
     void release_camera(std::string_view plugin) override {
         if (follower_ == plugin) follow_player(plugin, 0);
         if (camera_holder_ != plugin) return;
@@ -2852,7 +2869,14 @@ public:
         world_shader::allow(play.playing, play.menu);
         // (A second view of the world only when the world shaders that show it are drawn: in play, while an object is placed,
         // and in the replay editor.)
-        world_views::allow(base && ready && !play.menu);
+        const bool allow_views = base && ready && !play.menu;
+        world_views::allow(allow_views);
+        // Expire requests even while a menu owns the view. Hook setup can stall, so do it here on the
+        // client tick, outside the calling plugin's time budget, and only if a plugin needs it.
+        world_views::view_requests().publish(zooms_, shifts_, allow_views, GetTickCount64, [&] {
+            if (!camera_hooks_.has_value()) camera_hooks_ = world_views::prepare_changes(base);
+            return *camera_hooks_;
+        });
         if (multiplayer::party_spectating()) {
             // Spectate has the lease now, and gives the game's camera back itself.
             camera_shown_ = camera_releasing_ = false;
@@ -3012,6 +3036,8 @@ public:
             buttons_owner_.clear();
         }
         if (free_camera_owner_ == plugin) (void)free_camera(plugin, false);
+        zooms_.erase(std::string(plugin));
+        shifts_.erase(std::string(plugin));
         if (pad_flight_owner_ == plugin) (void)pad_flight(plugin, false);
         if (competition_owner_ == plugin) competition(plugin, false);
         stop_clip(plugin);
@@ -3313,6 +3339,8 @@ private:
     std::uintptr_t base_;
     std::string capture_owner_, capture_file_; // the plugin whose capture it is, and where it saved to
     std::string camera_holder_, follower_, camera_status_;
+    std::optional<bool> camera_hooks_; // unset until the first request reaches apply_camera
+    world_views::Requests zooms_, shifts_;
     std::array<float, 16> camera_pose_{};
     float camera_fov_{};
     bool camera_shown_{}, camera_releasing_{};

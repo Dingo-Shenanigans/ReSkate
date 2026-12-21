@@ -48,6 +48,10 @@ struct CameraView {
     float fov{};
     Vec3 right{}, up{};
     bool free_camera{}; // the view is Freecam's, verified selected (not just asked for)
+    // The plugins' zoom and shift put on that view (camera.zoom, camera.shift; 1 and none: neither, or not put on): the
+    // position and field of view above are as drawn, with them, so a plugin can tell its own camera from what is drawn.
+    float zoom{1};
+    Vec3 shift{}; // metres along the camera's own right, up and back
 };
 // What a game layer reads of the local skater each tick (reskate.skater.telemetry): the trainer's
 // telemetry and its last measured jump, the physics state the skater's selector chose (with No
@@ -994,6 +998,15 @@ public:
     virtual std::string camera_carry(std::string_view /*plugin*/, const std::array<float, 4>& /*rotation*/, std::uint32_t /*hold_ms*/) {
         return unavailable;
     }
+    // The view the game draws, whichever camera has it (the game's, a plugin's, Spectate's, Freecam's, first person's), with
+    // its field of view times `scale` while the plugin asks (reskate.camera.zoom: every tick; 1 lets it go). Every plugin's
+    // zoom counts, multiplied. No camera is touched: neither its place, its own field of view, nor which has the view.
+    // Empty, or why not.
+    virtual std::string camera_zoom(std::string_view /*plugin*/, float /*scale*/) { return unavailable; }
+    // The view the game draws moved by `offset`, metres along its camera's own right, up and back, while the plugin asks
+    // (reskate.camera.shift: every tick; all 0 lets it go). Every plugin's shift counts, added. No camera is touched, as
+    // with camera_zoom. Empty, or why not.
+    virtual std::string camera_shift(std::string_view /*plugin*/, const std::array<float, 3>& /*offset*/) { return unavailable; }
     // Holds the skater where it is (noclip, with no input), while any plugin asks.
     virtual std::string freeze(std::string_view /*plugin*/, bool) { return unavailable; }
     // The local skater's sounds as on the surface a physics material word names, wherever it is, in the

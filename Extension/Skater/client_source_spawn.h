@@ -1,6 +1,8 @@
 #pragma once
+#include "Engine/Game/UI/game_view.h"
 #include <cstdint>
 #include <array>
+#include <optional>
 #include <string>
 #include "Extension/UI/Overlay/overlay.h"
 
@@ -195,7 +197,6 @@ bool update_party_camera(std::uintptr_t base, std::uintptr_t client, bool ready,
 // The local skater's animation component (what the pose hooks are called with), or 0. Client thread.
 std::uintptr_t local_skater_component(std::uintptr_t base, std::uintptr_t client) noexcept;
 bool read_local_camera_transform(std::uintptr_t base, std::uintptr_t client, std::array<float, 16>& transform) noexcept;
-// Publishes the local view's camera (Engine/Game/UI/game_view.h) for things drawn over the
-// world. Client thread, every tick while something needs it.
-bool publish_local_camera_view(std::uintptr_t base, std::uintptr_t client) noexcept;
+// Publishes the drawn view and returns the original camera for Spectate. Client thread.
+std::optional<GameView> publish_local_camera_view(std::uintptr_t base, std::uintptr_t client) noexcept;
 }

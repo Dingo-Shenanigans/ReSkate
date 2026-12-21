@@ -330,6 +330,45 @@ struct WorldApi {
         }
         return result(L, game_of(plugin).camera_cycle(plugin.id(), state));
     }
+    // camera.zoom(scale): the view the game draws, with its field of view times `scale`, 0.25 to 2 (under 1 narrower,
+    // closer), for 0.3 s, so every tick; nil or 1 lets it go. Every plugin's zoom counts, multiplied. Whichever camera has
+    // the view (the game's, a plugin's, Spectate's, Freecam's, first person's) is left as it is, so it goes with a camera
+    // another plugin holds; camera.get's fov, and what is placed over the picture, are as drawn. True, or false and why.
+    // (Whether this build's views can be changed is found on the client tick after the first ask: until then true means
+    // asked for, and an ask after that is false, with why, if they cannot.)
+    static int camera_zoom(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "camera", "reskate.camera.zoom");
+        float scale = 1.0f;
+        if (!lua_isnoneornil(L, 1)) {
+            const double value = luaL_checknumber(L, 1);
+            if (!(value >= 0.25 && value <= 2)) luaL_argerror(L, 1, "a zoom is 0.25 to 2 times the field of view");
+            scale = static_cast<float>(value);
+        }
+        return result(L, game_of(plugin).camera_zoom(plugin.id(), scale));
+    }
+    // camera.shift(offset): the view the game draws moved by `offset` (a vector: metres along the camera's own right, up and
+    // back, each -2 to 2), for 0.3 s, so every tick; nil or a zero vector lets it go. Every plugin's shift counts, added.
+    // As with camera.zoom, no camera is touched (it goes with a camera another plugin holds), and camera.get, and what is
+    // placed over the picture, are as drawn. True, or false and why. (The first ask, as with camera.zoom.)
+    static int camera_shift(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "camera", "reskate.camera.shift");
+        std::array<float, 3> offset{};
+        if (!lua_isnoneornil(L, 1)) {
+            const auto v = position_of(L, 1, "the camera's shift");
+            for (std::size_t i = 0; i < 3; ++i) {
+                if (!(v[i] >= -2 && v[i] <= 2)) luaL_argerror(L, 1, "a shift is at most 2 m each way");
+                offset[i] = v[i];
+            }
+        }
+        return result(L, game_of(plugin).camera_shift(plugin.id(), offset));
+    }
+    // camera.get(): the view as drawn: {position, forward, right, up, fov, free, zoom, shift}, or nil without a camera.
+    // position and fov are with every plugin's zoom and shift (camera.zoom, camera.shift), as the picture is: `zoom` the field
+    // of view's scale and `shift` the move (metres along right, up and back) in it now. The camera's own is fov / zoom (at
+    // the renderer's limits, near enough), and position - right * shift.x - up * shift.y + forward * shift.z: a plugin
+    // holding a camera of its own sets it from that, not from what is drawn, or the zoom and shift are put on twice.
     static int camera_get(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "camera", "reskate.camera.get");
@@ -351,6 +390,10 @@ struct WorldApi {
         lua_setfield(L, -2, "fov");
         lua_pushboolean(L, view->free_camera);
         lua_setfield(L, -2, "free");
+        lua_pushnumber(L, view->zoom);
+        lua_setfield(L, -2, "zoom");
+        push_position(L, view->shift);
+        lua_setfield(L, -2, "shift");
         return 1;
     }
     // camera.cut(): the game's own camera is where it means to be at its next update, with none of its easing: for
@@ -5041,7 +5084,7 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
                                {"park", board_park}, {"fit", board_fit}, {"toss", board_toss}, {"parameters", board_parameters},
                                {"set_parameter", board_set_parameter}, {"clear_parameter", board_clear_parameter}, {"parameter_scopes", board_parameter_scopes}});
     add_functions(L, "camera", {{"look", camera_look}, {"set", camera_set}, {"follow", camera_follow}, {"release", camera_release}, {"held", camera_held}, {"get", camera_get}, {"cycle", camera_cycle},
-                                {"cut", camera_cut}, {"carry", camera_carry}});
+                                {"cut", camera_cut}, {"carry", camera_carry}, {"zoom", camera_zoom}, {"shift", camera_shift}});
     add_functions(L, "trainer", {{"set_point", set_point}, {"back", back}, {"hold_preset", hold_preset}});
     add_functions(L, "hud", {{"hide", hide_hud}, {"corner", hud_corner}, {"score_line", score_line}});
     add_functions(L, "time", {{"slow", slow}, {"speed", speed}});
