@@ -4,8 +4,9 @@
 #include <cmath>
 
 // First person looking round with the right stick while the skater is off the board: the view turned from the head's own,
-// as the head would turn, by a yaw (about the world's up) and a pitch (about the view's own right), both from the stick at
-// Freecam's rate (free_flight.h: 0.0025 radians a unit of look_x and look_y, 25 at a full stick). The head turns as far as
+// as the head would turn, by a yaw (about the world's up) and a pitch (about the view's own right), both from the stick, by
+// time: at 60 ticks a second as Freecam turns (free_flight.h: 0.0025 radians a tick for each unit of look_x and look_y, 25
+// at a full stick), and as fast at any other frame rate. The head turns as far as
 // a head does, yaw_most either way of the body and never past pitch_most up or down; the body drawn follows the head round
 // (body_turn_start and on, as SnowSkate's snowball aim turns its skater), so the view can go all the way round. On the
 // board (or with first person off), the view and the body are eased back together to the game's own, so neither jumps.
@@ -15,12 +16,14 @@ struct Look {
     float body{};         // radians: the body drawn turned to the left from where the game has it, about the world's up
     bool turning{};       // the body is turning to face the view
 };
-inline constexpr float look_rate = 0.0025f, yaw_most = 1.75f, pitch_most = 1.45f, look_return = 6.0f;
+// (look_rate: radians a second for each unit of look_x and look_y.)
+inline constexpr float look_rate = 0.0025f * 60, yaw_most = 1.75f, pitch_most = 1.45f, look_return = 6.0f;
 // The body starts to turn once the view is this far round from it, or at once while walking, and turns until it faces the
 // view, at these rates (radians a second): SnowSkate's own (snowballs.lua, turn_body).
 inline constexpr float body_turn_start = 0.541f, body_turn_rate = 2.6f, body_turn_rate_walking = 4.0f, body_turn_done = 0.005f;
 // The look after one tick: `look_x`, `look_y` the stick as Freecam reads it (look_y under 0 is up), `on_foot` whether
-// the stick turns it now, `walking` whether the skater is moving over the ground, `seconds` the tick.
+// the skater is off the board with the look on (the stick at 0 then leaves the view where it is), `walking` whether the
+// skater is moving over the ground, `seconds` the tick.
 inline Look step_look(Look look, float look_x, float look_y, bool on_foot, bool walking, float seconds) {
     if (!std::isfinite(look.yaw) || !std::isfinite(look.pitch) || !std::isfinite(look.body)) look = {};
     if (!std::isfinite(seconds) || seconds < 0) seconds = 0;
@@ -37,9 +40,10 @@ inline Look step_look(Look look, float look_x, float look_y, bool on_foot, bool 
         if (std::abs(look.yaw) < 1e-4f && std::abs(look.pitch) < 1e-4f && std::abs(look.body) < 1e-4f) look = {};
         return look;
     }
+    const float turn = look_rate * std::min(seconds, 0.1f);
     if (std::isfinite(look_x))
-        look.yaw = std::clamp(look.yaw - std::clamp(look_x, -250.0f, 250.0f) * look_rate, look.body - yaw_most, look.body + yaw_most);
-    if (std::isfinite(look_y)) look.pitch = std::clamp(look.pitch - std::clamp(look_y, -250.0f, 250.0f) * look_rate, -pitch_most, pitch_most);
+        look.yaw = std::clamp(look.yaw - std::clamp(look_x, -250.0f, 250.0f) * turn, look.body - yaw_most, look.body + yaw_most);
+    if (std::isfinite(look_y)) look.pitch = std::clamp(look.pitch - std::clamp(look_y, -250.0f, 250.0f) * turn, -pitch_most, pitch_most);
     const float apart = look.yaw - look.body;
     if (walking || std::abs(apart) > body_turn_start) look.turning = true;
     if (look.turning) {

@@ -18,13 +18,28 @@ std::array<float, 3> forward(const std::array<float, 16>& m) { return {-m[8], -m
 // The stick turns it off the board, at Freecam's rate: right (look_x over 0) turns right, up (look_y under 0) looks up.
 void the_stick_turns_the_head_off_the_board() {
     auto look = step_look({}, 25, 0, true, false, 1 / 60.0f);
-    check(near(look.yaw, -25 * look_rate) && look.pitch == 0, "A full stick right: a tick's turn at Freecam's rate");
+    check(near(look.yaw, -25 * look_rate / 60) && look.pitch == 0, "A full stick right: a tick's turn at Freecam's rate");
     const auto right = forward(looked(head(), look, pivot));
     check(right[0] > 0 && near(right[1], 0), "Turned right, level");
     look = step_look({}, 0, -25, true, false, 1 / 60.0f);
-    check(near(look.pitch, 25 * look_rate), "A full stick up: a tick's look up");
+    check(near(look.pitch, 25 * look_rate / 60), "A full stick up: a tick's look up");
     const auto up = forward(looked(head(), look, pivot));
     check(up[1] > 0 && near(up[0], 0), "Looking up, not round");
+}
+// The same turn in the same time at any frame rate, and at 60 a second Freecam's.
+void as_fast_at_any_frame_rate() {
+    for (const int rate : {30, 60, 144, 240}) {
+        Look look{};
+        for (int i = 0; i < rate / 6; ++i) look = step_look(look, 25, -10, true, false, 1.0f / static_cast<float>(rate));
+        const float seconds = static_cast<float>(rate / 6) / static_cast<float>(rate);
+        check(near(look.yaw, -25 * 0.0025f * 60 * seconds, 1e-3f) && near(look.pitch, 10 * 0.0025f * 60 * seconds, 1e-3f), "As far in the same time");
+    }
+}
+// On foot with the stick at rest (a menu or the chat has the input): the view stays where it was turned.
+void stays_with_the_stick_at_rest() {
+    Look look{0.4f, -0.3f};
+    for (int i = 0; i < 300; ++i) look = step_look(look, 0, 0, true, false, 1 / 60.0f);
+    check(look.yaw == 0.4f && look.pitch == -0.3f && look.body == 0, "Not eased back while on foot");
 }
 // As far as a head turns from the body, and the view never past pitch_most from level.
 void as_far_as_a_head_turns() {
@@ -47,7 +62,7 @@ void as_far_as_a_head_turns() {
 void the_body_follows_the_head() {
     Look look{};
     for (int i = 0; i < 5; ++i) look = step_look(look, -25, 0, true, false, 1 / 60.0f);
-    check(near(look.yaw, 5 * 25 * look_rate) && look.body == 0 && !look.turning, "A little: the head alone");
+    check(near(look.yaw, 5 * 25 * look_rate / 60) && look.body == 0 && !look.turning, "A little: the head alone");
     look = {body_turn_start + 0.1f, 0, 0, false};
     look = step_look(look, 0, 0, true, false, 0.1f);
     check(look.turning && near(look.body, body_turn_rate * 0.1f), "Past the start: turning, at its rate");
@@ -119,6 +134,8 @@ void eased_back_on_the_board() {
 int main() {
     try {
         the_stick_turns_the_head_off_the_board();
+        as_fast_at_any_frame_rate();
+        stays_with_the_stick_at_rest();
         as_far_as_a_head_turns();
         the_body_follows_the_head();
         the_head_goes_round_with_the_body();
