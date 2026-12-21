@@ -114,12 +114,13 @@ bool stands_still(Address manager, float seconds) {
     return false;
 }
 
-// Whether the map's sections are in and nothing but textures is short of low.
+// Whether the map's sections are in and nothing but textures is short of low, or meshes that are all loaded.
 bool only_textures_behind(Address manager) {
     bool only = answer(manager, lw::part_sections) >= high;
     if (only)
         each_behind(manager, [&](std::string_view name, std::uint32_t quality) {
-            only = only && (quality >= low || name == lw::texture_provider);
+            only = only && (quality >= low || name == lw::texture_provider ||
+                            (name == lw::mesh_provider && meshes_there(quality, meshes_loaded())));
         });
     return only;
 }

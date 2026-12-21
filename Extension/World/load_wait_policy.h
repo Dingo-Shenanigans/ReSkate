@@ -21,13 +21,20 @@ constexpr float frame_time(float seconds) noexcept { return seconds > 0.0f ? (st
 
 // The quality a wait that asks for `asked` takes after `waited` seconds. `stalled`: loading stands
 // still (StallClock), so low is enough at once. `only_textures`: the map's sections round the skater
-// are in and nothing but textures is short of low. Until then there may be no ground or nothing to
-// see there, and the wait goes on for low, up to the game's own limit.
+// are in and nothing but textures is short of low (meshes: meshes_there). Until then there may be no
+// ground or nothing to see there, and the wait goes on for low, up to the game's own limit.
 constexpr std::uint32_t quality_taken(std::uint32_t asked, float waited, bool stalled, bool only_textures) noexcept {
     if (waited >= textures_can_wait && only_textures) return none;
     if (stalled || waited >= low_is_enough) return (std::min)(asked, low);
     return asked;
 }
+
+// Whether the meshes are there to be seen: at low or better, or as good as all of them loaded. The game
+// can answer none with every one of them in: a wait ran its whole minute with "MeshStreaming (none, 100%
+// loaded)" and nothing else but textures behind (a player's log, 2026-12-21). `share` is the share
+// loaded, 0 to 1; one that is no number is not all of them.
+inline constexpr float all_meshes = 0.995f;
+constexpr bool meshes_there(std::uint32_t quality, float share) noexcept { return quality >= low || share >= all_meshes; }
 
 // The share of the textures loaded, 0 to 1. The game's counts can go below zero for a moment and read
 // as about 4 billion then, so they are added as floats: as whole numbers the sum would wrap round.

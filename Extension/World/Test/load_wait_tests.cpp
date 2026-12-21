@@ -20,6 +20,10 @@ int main() {
         check(quality_taken(high, 20.0f, false, true) == none, "then textures are not waited for");
         check(quality_taken(high, 20.0f, true, true) == none, "standing still or not");
         check(quality_taken(low, 60.0f, true, false) == low, "with the ground or meshes missing it goes on for low");
+        check(meshes_there(low, 0.2f) && meshes_there(high, 1.0f), "meshes at low or better are there");
+        check(meshes_there(none, 1.0f) && meshes_there(none, 0.996f), "and so are all of them loaded, called none or not");
+        check(!meshes_there(none, 0.99f) && !meshes_there(none, 0.0f), "but not with some still to come");
+        check(!meshes_there(none, std::nanf("")), "nor when the share is no number");
         check(shortened(60.0f) && shortened(0.0f), "a marker's wait is shortened, and one with no limit");
         check(!shortened(180.0f) && !shortened(std::nanf("")), "a map's long one is not");
         {

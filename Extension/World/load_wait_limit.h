@@ -13,7 +13,8 @@
 // after 20 s go on without the textures if the rest is there; what is missing sharpens in view. That
 // is every teleport, and the end of a map's load too where the game gives it no more than 60 s; a
 // longer limit, 180 s for some maps, is left alone. A wait that the world meets in time ends as it
-// did. The log names what was behind each time.
+// did. The log names what was behind each time. Meshes count as there once all of them are loaded, even
+// where the game still answers none for them.
 namespace dingosdk::load_wait_limit {
 // Checks this build's code and hooks the waits' update; once. False when the build differs (the
 // game's own limits stay).
