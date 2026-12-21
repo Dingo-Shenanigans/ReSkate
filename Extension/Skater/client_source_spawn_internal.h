@@ -4,6 +4,7 @@
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/client_source_spawn.h"
 #include "Engine/Game/Skater/first_person_look.h"
+#include "Engine/Game/Skater/first_person_posed.h"
 #include "Engine/Game/Skater/first_person_spring.h"
 #include "Extension/UI/Overlay/overlay.h"
 #include <Windows.h>
