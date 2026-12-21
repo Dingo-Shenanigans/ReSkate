@@ -5,6 +5,7 @@
 #include "Engine/Game/Build/20260929/skater_state.h"
 #include "Extension/Multiplayer/Remote/native_pose_layout.h"
 #include "Extension/Multiplayer/Remote/native_skater.h"
+#include "Extension/Skater/drawn_over.h"
 #include "Extension/Skater/pose_offset.h"
 #include <Windows.h>
 #include <algorithm>
@@ -462,13 +463,7 @@ Pending& pending() {
 // reason: left in the buffer, the game's next pose was posed from it.
 std::atomic<float> body_turn{};
 std::atomic<double> body_turn_until{};
-struct BodyTurnWritten {
-    std::uintptr_t buffer{}, animation_interface{};
-    NativeBone game{}, drawn{}; // the Hips as they were under the turn, and as the turn left them
-    bool restore{};             // to put back when this render is drawn
-    bool left{};                // the turned Hips may still be in the buffer (not put back yet)
-};
-BodyTurnWritten body_written; // under pending().mutex
+DrawnOver<NativeBone> body_written; // the Hips; under pending().mutex
 
 // Where the board's mount goes in the world, and how much of that.
 struct PendingBoard {
@@ -1378,6 +1373,27 @@ static void read_shown(std::uintptr_t animation_interface) noexcept {
     }
     SetLastError(error);
 }
+// A turn of the body whose render was never drawn (no on_drawn came for it) is over as the next render of that skater starts,
+// before a pose here reads the buffer: the Hips under it go back only if the turned ones are still there. Put back later, by a
+// render that turned nothing, they went over a newer pose.
+static void settle_body_turn(std::uintptr_t animation_interface) noexcept {
+    const auto error = GetLastError();
+    try {
+        auto& p = pending();
+        std::lock_guard lock(p.mutex);
+        if (const auto left = body_written.take(animation_interface)) {
+            auto& l = live();
+            const auto component = l.component.load(std::memory_order_acquire);
+            const auto layout = component ? skater_pose_buffer(component, l.base.load(std::memory_order_acquire), animation_interface)
+                                          : multiplayer::NativePoseLayout{};
+            const auto at = layout.buffer + hips_joint * sizeof(NativeBone);
+            NativeBone now{};
+            if (layout.buffer && peek(at, &now, sizeof(now)) && left->still_there(at, now)) (void)poke(at, &left->game, sizeof(NativeBone));
+        }
+    } catch (...) {
+    }
+    SetLastError(error);
+}
 // The body turned (turn_drawn_body) on the pose handed to the renderer, after everything above went on it: the Hips joint
 // turned about the world's up where it stands, so all of the body under it goes round. Not in the character room, which
 // places the skater itself.
@@ -1394,11 +1410,8 @@ static void render_body_turn(std::uintptr_t animation_interface) noexcept {
         if (layout.buffer && peek(layout.buffer, bones.data(), sizeof(bones))) {
             auto& p = pending();
             std::lock_guard lock(p.mutex);
-            auto& w = body_written;
-            // (A turn an earlier render left in the buffer, not put back: turned again from the Hips as they were under it,
-            // never on top of it. A pose here that wrote the Hips in this render has its own there instead.)
-            auto& hips = bones[hips_joint];
-            if (w.left && w.buffer == layout.buffer && std::memcmp(&hips, &w.drawn, sizeof(NativeBone)) == 0) hips = w.game;
+            // (Never on top of an earlier turn: settle_body_turn took that off as this render started.)
+            const auto& hips = bones[hips_joint];
             std::array<Joint, hips_joint + 1u> pose;
             for (std::size_t i = 0; i < pose.size(); ++i) pose[i] = joint_of(bones[i]);
             const auto above = world(std::span<const Joint>(pose.data(), pose.size()), static_cast<std::uint16_t>(parent(hips_joint)));
@@ -1406,20 +1419,16 @@ static void render_body_turn(std::uintptr_t animation_interface) noexcept {
             auto turned = hips;
             // (The Hips' turn in the world, turned about the world's up and taken back into their parent's frame.)
             turned.rotation = normalised(multiply(conjugate(above.rotation), multiply(turn, multiply(above.rotation, hips.rotation))));
-            if (finite(above) && finite(joint_of(turned)) &&
-                poke(layout.buffer + hips_joint * sizeof(NativeBone), &turned, sizeof(NativeBone))) {
-                w.buffer = layout.buffer;
-                w.animation_interface = animation_interface;
-                w.game = hips;
-                w.drawn = turned;
-                w.restore = w.left = true;
-            }
+            const auto at = layout.buffer + hips_joint * sizeof(NativeBone);
+            if (finite(above) && finite(joint_of(turned)) && poke(at, &turned, sizeof(NativeBone)))
+                body_written.wrote(animation_interface, at, hips, turned);
         }
     } catch (...) {
     }
     SetLastError(error);
 }
 void on_render(std::uintptr_t animation_interface) noexcept {
+    settle_body_turn(animation_interface);
     render_pose(animation_interface);
     render_body_turn(animation_interface);
     read_shown(animation_interface);
@@ -1432,10 +1441,7 @@ void on_drawn(std::uintptr_t animation_interface) noexcept {
         auto& p = pending();
         std::lock_guard lock(p.mutex);
         // The body's turn first: it went on after the pose below, and the Hips it was put on may be that pose's.
-        if (auto& w = body_written; w.restore && animation_interface == w.animation_interface) {
-            if (poke(w.buffer + hips_joint * sizeof(NativeBone), &w.game, sizeof(NativeBone))) w.left = false;
-            w.restore = false;
-        }
+        if (const auto turned = body_written.take(animation_interface)) (void)poke(turned->at, &turned->game, sizeof(NativeBone));
         if (!p.game.empty() && animation_interface == p.game_interface &&
             poke(p.game_buffer + p.game_first * sizeof(NativeBone), p.game.data(), p.game.size() * sizeof(NativeBone)))
             p.written.clear(); // A completed restore makes a later matching native value genuine, not an old overlay.
