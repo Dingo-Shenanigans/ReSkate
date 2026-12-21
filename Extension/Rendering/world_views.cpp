@@ -912,27 +912,22 @@ bool start(State& s, std::uintptr_t base) noexcept {
 
 }
 
-void prepare(std::uintptr_t base) noexcept {
-    static std::atomic<bool> prepared{};
-    if (!base || prepared.load(std::memory_order_acquire)) return;
+bool prepare_list(std::uintptr_t base) noexcept {
+    if (!base) return false;
     try {
         auto& s = state();
         std::lock_guard lock(s.mutex);
-        if (start(s, base)) world_detail::start(base); // (a view without it is still a view)
-        prepared.store(true, std::memory_order_release);
-    } catch (...) {
-        prepared.store(true, std::memory_order_release); // (as set() would find it: not tried again every tick)
-    }
-}
-
-bool hooked() noexcept {
-    try {
-        auto& s = state();
-        std::lock_guard lock(s.mutex);
-        return s.sound;
+        return start(s, base); // (once a session: tried again, it gives what the first try found)
     } catch (...) {
         return false;
     }
+}
+
+void prepare(std::uintptr_t base) noexcept {
+    static std::atomic<bool> prepared{};
+    if (!base || prepared.load(std::memory_order_acquire)) return;
+    if (prepare_list(base)) world_detail::start(base); // (a view without it is still a view)
+    prepared.store(true, std::memory_order_release); // (as set() would find it: not tried again every tick)
 }
 
 std::string set(std::uintptr_t base, std::string_view owner, int slot_index, std::optional<Ask> ask) noexcept {

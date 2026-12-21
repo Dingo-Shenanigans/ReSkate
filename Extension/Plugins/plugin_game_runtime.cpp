@@ -2878,10 +2878,8 @@ public:
         float zoom = 1.0f;
         std::array<float, 3> shift{};
         if (allow_views && (!zooms_.empty() || !shifts_.empty())) {
-            if (!camera_hooks_.has_value()) {
-                world_views::prepare(base);
-                camera_hooks_ = world_views::hooked();
-            }
+            // (Only the view list: a zoom or shift draws no view of its own, so the detailed world needs no hook for it.)
+            if (!camera_hooks_.has_value()) camera_hooks_ = world_views::prepare_list(base);
             if (*camera_hooks_) {
                 for (const auto& entry : zooms_) zoom *= entry.second.scale;
                 for (const auto& entry : shifts_)
