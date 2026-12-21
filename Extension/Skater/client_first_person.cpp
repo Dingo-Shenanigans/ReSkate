@@ -43,6 +43,9 @@ void first_person_disarm() noexcept {
     multiplayer::set_local_hidden_joint(0, 0, {1, 1, 1});
     arm.spring.reset();
     arm.look = {}; // (first person back on: straight ahead, as the head looks)
+    arm.hold = {};
+    arm.moving = false;
+    arm.posed.time = arm.unposed.time = -1;
     arm.last_origin_time = -1;
     arm.walking = false;
     skater_animation::turn_drawn_body(0); // (the body as the game has it again)
@@ -205,14 +208,40 @@ first_person::Vec3 first_person_head_matrix(std::uintptr_t base, std::uintptr_t 
 // frame's pose and still on the camera's thread, so the head is published
 // there, from the capture its animation update just took: the camera then
 // matches the body being drawn on every frame, with no lag.
-void first_person_on_render(std::uintptr_t animation_interface) noexcept {
+namespace {
+// The watched skater's component when `animation_interface` is his and this is the camera's thread (the camera is only
+// written on the engine thread); otherwise 0.
+std::uintptr_t first_person_drawing(std::uintptr_t animation_interface) noexcept {
     auto& arm = first_person_arm();
     const auto component = arm.watched.load(std::memory_order_acquire);
-    if (!component) return;
+    if (!component) return 0;
     std::uintptr_t holder{};
-    if (!first_person_read(component + 0xa0, &holder, 8) || !holder || animation_interface != holder + 0xc0) return;
+    if (!first_person_read(component + 0xa0, &holder, 8) || !holder || animation_interface != holder + 0xc0) return 0;
     const auto thread = arm.thread.load(std::memory_order_acquire);
-    if (!thread || GetCurrentThreadId() != thread) return; // The camera is only written on the engine thread.
+    return thread && GetCurrentThreadId() == thread ? component : 0;
+}
+// The view on this frame's head, the stick's turn of it as the tick left it.
+void first_person_publish(const first_person::Eyes& eyes, const first_person::Settings& settings, bool hold) {
+    auto& arm = first_person_arm();
+    auto matrix = arm.matrix;
+    for (const std::size_t i : {0u, 1u, 2u, 4u, 5u, 6u, 8u, 9u, 10u, 12u, 13u, 14u}) matrix[i] = eyes.head[i];
+    matrix = arm.spring.sample(matrix, settings, eyes.origin);
+    if (hold) {
+        // (The head has turned since the tick saw it. The body's turn goes on in this same render, after this.)
+        const auto body = arm.look.body;
+        arm.look = first_person::hold_view(arm.look, arm.hold, matrix, arm.moving);
+        if (arm.look.body != body) skater_animation::turn_drawn_body(arm.look.body);
+    }
+    matrix = first_person::looked(matrix, arm.look, eyes.hips);
+    source_require(valid_flight_transform(matrix), "First-person spring pose is invalid.");
+    arm.transform(arm.camera, &matrix);
+    arm.matrix = matrix;
+    if (arm.fov > 0) (void)first_person_write_fov(arm.camera, arm.fov);
+}
+}
+void first_person_on_render(std::uintptr_t animation_interface) noexcept {
+    if (!first_person_drawing(animation_interface)) return;
+    auto& arm = first_person_arm();
     const auto error = GetLastError();
     try {
         FirstPersonArm::Snapshot latest;
@@ -221,18 +250,45 @@ void first_person_on_render(std::uintptr_t animation_interface) noexcept {
             std::lock_guard lock(arm.snapshot_mutex);
             if (arm.captures) { latest = arm.latest; have = true; }
         }
-        // Only this frame's capture (taken moments ago); otherwise keep the tick's.
-        if (have && source_flight_now() - latest.time < 0.02) {
-            auto matrix = arm.matrix;
-            for (const std::size_t i : {0u, 1u, 2u, 4u, 5u, 6u, 8u, 9u, 10u, 12u, 13u, 14u}) matrix[i] = latest.head[i];
-            matrix = arm.spring.sample(matrix, arm.settings, latest.origin);
-            matrix = first_person::looked(matrix, arm.look, latest.hips); // (as the tick left it: the stick's turn of the head)
-            source_require(valid_flight_transform(matrix), "First-person spring pose is invalid.");
-            arm.transform(arm.camera, &matrix);
-            arm.matrix = matrix;
-            if (arm.fov > 0) (void)first_person_write_fov(arm.camera, arm.fov);
-        }
+        // Only this frame's capture (taken moments ago); otherwise keep the tick's. (With a pose on the last frame this head is
+        // most likely not the one drawn, first_person_on_drawn_pose's is: its turn is not the skater's.)
+        if (have && source_flight_now() - latest.time < 0.02)
+            first_person_publish(latest, arm.settings, latest.time - arm.posed.time > 0.1);
     } catch (...) {}
+    SetLastError(error);
+}
+// A plugin's pose or a clip goes on the skater after the above, as he is handed to the renderer (skater_animation.h,
+// set_drawn_pose_listener): the head read before that is the game's, standing while the body drawn kneels to gather a
+// snowball. So the head is read again from the pose drawn, and where the pose moved it the view goes there.
+void first_person_on_drawn_pose(std::uintptr_t animation_interface, bool posed) noexcept {
+    const auto component = first_person_drawing(animation_interface);
+    if (!component) return;
+    auto& arm = first_person_arm();
+    const auto error = GetLastError();
+    try {
+        const auto now = source_flight_now();
+        const auto before = arm.unposed;
+        arm.unposed.time = -1;
+        FirstPersonArm::Snapshot drawn;
+        drawn.head = arm.matrix;
+        drawn.origin = first_person_head_matrix(arm.watched_base.load(std::memory_order_acquire), component, drawn.head, &drawn.hips);
+        drawn.time = now;
+        if (!posed) arm.unposed = drawn;
+        else if (before.time >= 0 && now - before.time < 0.02) {
+            auto read = before;
+            {
+                std::lock_guard lock(arm.snapshot_mutex);
+                if (arm.captures && now - arm.latest.time < 0.1) read = arm.latest;
+            }
+            // (Arms alone: the view stays as it is.)
+            if (const float share = first_person::posed_share(before, drawn); share > 0.01f) {
+                static_cast<first_person::Eyes&>(arm.posed) = first_person::posed_eyes(read, before, drawn, share);
+                arm.posed.time = read.time;
+                arm.posed_share = share;
+                first_person_publish(arm.posed, first_person::posed_settings(arm.settings, share), true);
+            }
+        }
+    } catch (...) {} // The view stays on the head as it was read.
     SetLastError(error);
 }
 void first_person_on_animation(std::uintptr_t component) noexcept {
@@ -247,7 +303,7 @@ void first_person_on_animation(std::uintptr_t component) noexcept {
         const auto origin = first_person_head_matrix(arm.watched_base.load(std::memory_order_acquire), component, head, &hips);
         {
             std::lock_guard lock(arm.snapshot_mutex);
-            arm.latest = {head, origin, hips, now};
+            arm.latest = {{head, origin, hips}, now};
             ++arm.captures;
         }
         first_person_hide_head(arm.watched_base.load(std::memory_order_acquire), component);

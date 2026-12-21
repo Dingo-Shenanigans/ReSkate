@@ -129,6 +129,52 @@ void eased_back_on_the_board() {
     look = step_look({std::nanf(""), 0}, 0, 0, true, false, 1 / 60.0f);
     check(look.yaw == 0 && look.pitch == 0, "No number: started again from none");
 }
+// The head level, `yaw` round to the left.
+std::array<float, 16> headed(float yaw) {
+    return {std::cos(yaw), 0, -std::sin(yaw), 0, 0, 1, 0, 0, std::sin(yaw), 0, std::cos(yaw), 0, 0, 0, 0, 1};
+}
+float off_by(float a, float b) { return std::remainder(a - b, 2 * 3.14159265f); }
+// Forward after a look round, to either side or behind: the view stays where the player put it while the skater comes round to
+// it by either side, his head swaying as it walks, and the body drawn ends up facing it too.
+void setting_off_holds_the_view() {
+    for (const float yaw : {0.4f, -0.9f, 1.7f, -2.4f, 3.0f, 3.6f})
+        for (const float side : {1.0f, -1.0f}) {
+            if (std::abs(yaw) < hold_behind && side * yaw < 0) continue; // (he takes the short way, but for behind)
+            Look look{yaw, 0, std::abs(yaw) > 1 ? yaw : 0};
+            Hold hold;
+            float facing = 1.0f;
+            const float view = facing + yaw;
+            (void)hold_view(look, hold, headed(facing), false);
+            float to_go = std::remainder(yaw, 2 * 3.14159265f);
+            if (to_go * side < 0) to_go += side * 2 * 3.14159265f;
+            for (int i = 0; i < 300; ++i) {
+                const float step = std::clamp(to_go, -7.0f / 60, 7.0f / 60);
+                facing += step, to_go -= step;
+                const float sway = 0.04f * std::sin(static_cast<float>(i) * 0.2f);
+                look = hold_view(look, hold, headed(facing + sway), true);
+                look = step_look(look, 0, 0, true, true, 1 / 60.0f);
+                check(std::abs(off_by(facing + sway + look.yaw, view)) < 0.09f, "The view where the player put it");
+            }
+            check(std::abs(look.yaw) < 0.05f && std::abs(look.body) < 0.05f, "The skater come round, nothing left of the look");
+        }
+}
+// Without a look, standing still, or turned away from it, the view goes with the head as before.
+void otherwise_the_view_goes_with_the_head() {
+    Hold hold;
+    Look look{};
+    for (int i = 0; i < 60; ++i) look = hold_view(look, hold, headed(0.1f * static_cast<float>(i)), true);
+    check(look.yaw == 0 && look.body == 0, "No look: steering turns the view");
+    look = {1, 0, 0.5f};
+    for (int i = 0; i < 10; ++i) look = hold_view(look, hold, headed(0.1f * static_cast<float>(i)), false);
+    check(look.yaw == 1 && look.body == 0.5f, "Standing: the look left alone");
+    for (int i = 8; i > -20; --i) look = hold_view(look, hold, headed(0.1f * static_cast<float>(i)), true);
+    check(near(look.yaw, 1 + hold_sway, 1e-3f), "Sent the other way: held for the sway, then with the head");
+    look = {1, 0, 0};
+    hold = {};
+    (void)hold_view(look, hold, headed(0), true);
+    look = hold_view(look, hold, headed(2), true);
+    check(look.yaw == 1, "A respawn is not a turn");
+}
 } // namespace
 
 int main() {
@@ -141,6 +187,8 @@ int main() {
         the_head_goes_round_with_the_body();
         keeps_its_place_and_tilt();
         eased_back_on_the_board();
+        setting_off_holds_the_view();
+        otherwise_the_view_goes_with_the_head();
     } catch (const std::exception& e) {
         std::cerr << "FAILED: " << e.what() << '\n';
         return 1;

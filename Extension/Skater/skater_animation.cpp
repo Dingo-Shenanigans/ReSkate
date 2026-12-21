@@ -1430,9 +1430,19 @@ static void render_body_turn(std::uintptr_t animation_interface) noexcept {
     }
     SetLastError(error);
 }
+std::atomic<DrawnPoseListener> drawn_pose_listener{};
+// Whether render_pose just put a pose on this skater (`game` is only ever what this render wrote over).
+static bool pose_went_on(std::uintptr_t animation_interface) noexcept {
+    auto& p = pending();
+    std::lock_guard lock(p.mutex);
+    return !p.game.empty() && p.game_interface == animation_interface;
+}
 void on_render(std::uintptr_t animation_interface) noexcept {
     settle_body_turn(animation_interface);
+    const auto listener = drawn_pose_listener.load(std::memory_order_acquire);
+    if (listener) listener(animation_interface, false);
     render_pose(animation_interface);
+    if (listener && pose_went_on(animation_interface)) listener(animation_interface, true);
     render_body_turn(animation_interface);
     read_shown(animation_interface);
 }
@@ -2000,6 +2010,8 @@ void turn_drawn_body(float yaw, std::uintptr_t base, std::uintptr_t component) {
     }
     listen(l.base.load(std::memory_order_acquire));
 }
+
+void set_drawn_pose_listener(DrawnPoseListener listener) noexcept { drawn_pose_listener.store(listener, std::memory_order_release); }
 
 std::string status() {
     if (!hooked) return failure.empty() ? "not hooked (no clip asked for yet)" : failure;

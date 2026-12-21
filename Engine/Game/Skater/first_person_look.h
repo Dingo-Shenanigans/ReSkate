@@ -54,6 +54,49 @@ inline Look step_look(Look look, float look_x, float look_y, bool on_foot, bool 
     }
     return look;
 }
+// Setting off after a look round. The view is the head's heading and the look on top of it, and the game turns the skater to
+// where the left stick sends him: left alone, the view swung on by as much as he turned, away from where the player had put
+// it, just as he set off for there. So while he moves, his turn is taken out of the look instead: the view stays where it is
+// while his head comes round to it, and with no look left it goes with his head again.
+struct Hold {
+    bool seen{};
+    float heading{};   // the head's, when last seen (radians, to the left)
+    float yaw{}, least{}; // the look's yaw as last left here, and the least it has come down to since the stick last turned it
+};
+// (The head sways as it walks: a turn away from the look puts this much back, and no more, or a sway would wear the look off
+// one way and never give it back. Behind: past this the skater may come round by either side.)
+inline constexpr float hold_sway = 0.15f, hold_behind = 2.1f;
+// The look after the head's turn since the last call: `m` the head's camera matrix before looked(), `moving` whether the
+// skater is off the board and walking, or sent off by the left stick.
+inline Look hold_view(Look look, Hold& hold, const std::array<float, 16>& m, bool moving) {
+    // (Looking nearly straight up or down says nothing of a heading.)
+    const float level = std::sqrt(m[8] * m[8] + m[10] * m[10]);
+    if (!std::isfinite(level) || level < 0.25f) return look;
+    const float heading = std::atan2(m[8], m[10]);
+    const float turned = std::remainder(heading - hold.heading, 2 * 3.14159265f);
+    const bool seen = hold.seen;
+    hold.seen = true;
+    hold.heading = heading;
+    if (look.yaw != hold.yaw) hold.least = std::abs(look.yaw);
+    // (Over this in one go is a respawn or a teleport, not a turn.)
+    if (seen && moving && look.yaw != 0 && std::abs(turned) < 0.8f) {
+        // Looking behind, he comes round by the side the game picks: the same view, counted the other way round.
+        if (std::abs(look.yaw) > hold_behind && look.yaw * turned < 0) {
+            const float round = std::copysign(2 * 3.14159265f, look.yaw);
+            look.yaw -= round;
+            look.body -= round;
+            hold.least = std::abs(look.yaw);
+        }
+        const float side = std::copysign(1.0f, look.yaw);
+        const float left = std::clamp(std::abs(look.yaw) - turned * side, 0.0f, hold.least + hold_sway);
+        // The body drawn is turned from the game's own, so what the game's has turned comes off it as well.
+        look.body -= look.yaw - left * side;
+        look.yaw = left * side;
+        hold.least = std::min(hold.least, left);
+    }
+    hold.yaw = look.yaw;
+    return look;
+}
 // The camera matrix (rows right, up, back, position; each row's fourth lane left as it is) turned by `look`: its axes
 // turned up by the pitch about its own right, then round by the yaw about the world's up; its place turned by the body's
 // turn about the world's up through `pivot` (the hips the body turns on), as the head drawn goes round with the body. The

@@ -140,6 +140,11 @@ bool take_board_before_mount(std::uintptr_t animation_interface, std::array<anim
 // nor does the character room. It holds for 0.3 s: set it every tick; 0 ends it. With a skater `component` (and `base`), it
 // listens to his animation as tick() does, for when nothing else has asked. Client thread.
 void turn_drawn_body(float yaw, std::uintptr_t base = 0, std::uintptr_t component = 0);
+// Told as the local skater's pose is handed to the renderer: with `posed` false before anything here goes on it, then, when a
+// clip, pose, carry or reach did go on, with `posed` true after it (and before turn_drawn_body's turn). First person reads the
+// head drawn there. On the thread that draws.
+using DrawnPoseListener = void (*)(std::uintptr_t animation_interface, bool posed) noexcept;
+void set_drawn_pose_listener(DrawnPoseListener listener) noexcept;
 // The hand joint's (joint()).
 std::optional<arm_reach::Placed> hand(arm_reach::Hand side);
 // The game menu's character room (Extension/World/character_room.h). While the walk looks for it,
