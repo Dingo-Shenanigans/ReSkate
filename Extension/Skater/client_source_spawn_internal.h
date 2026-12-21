@@ -3,6 +3,7 @@
 #include "Engine/Game/Build/supported_build.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/client_source_spawn.h"
+#include "Engine/Game/Skater/first_person_look.h"
 #include "Engine/Game/Skater/first_person_spring.h"
 #include "Extension/UI/Overlay/overlay.h"
 #include <Windows.h>
@@ -237,6 +238,9 @@ struct FirstPersonArm {
     float fov{};
     first_person::Settings settings;
     first_person::FrameSpring spring;
+    // Where the right stick has turned the head off the board (first_person_look.h): stepped by the tick, put on the view
+    // by the tick and the render handoff alike; both on the engine thread.
+    first_person::Look look;
     // Head poses captured right after each animation update of `watched`, on
     // whichever thread ran it. Captures only read memory; the camera is always
     // written by the engine thread.

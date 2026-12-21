@@ -1006,8 +1006,10 @@ void update_model(std::uintptr_t client, TickState& frame) {
         r.next_debug = now + 100;
         const bool debug_ready = !r.observer_failed && !debug_busy && (state == 13 || state == 21) && native_context_ready();
         dingosdk::overlay::FlightInput flight_input;
-        DingoSDKOverlayReadFlightInput(&flight_input, (r.debug_model.free_camera || r.debug_model.noclip) && debug_ready,
-            r.debug_model.noclip || (r.debug_model.free_camera && freecam_controller));
+        // (First person reads the pad's right stick too: off the board it turns the head, first_person_look.h.)
+        DingoSDKOverlayReadFlightInput(&flight_input,
+            (r.debug_model.free_camera || r.debug_model.noclip || r.debug_model.first_person) && debug_ready,
+            r.debug_model.noclip || (r.debug_model.free_camera && freecam_controller) || r.debug_model.first_person);
         // A plugin holding the skater still (reskate.skater.freeze): noclip with no input hovers.
         if (r.debug_model.noclip && dingosdk::plugins::plugin_freeze_active()) flight_input = {true};
         // A plugin's pad flight reserves the triggers for it (selecting what it places).

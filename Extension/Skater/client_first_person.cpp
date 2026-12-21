@@ -41,6 +41,7 @@ void first_person_disarm() noexcept {
     arm.watched.store(0, std::memory_order_release);
     multiplayer::set_local_hidden_joint(0, 0, {1, 1, 1});
     arm.spring.reset();
+    arm.look = {}; // (first person back on: straight ahead, as the head looks)
     std::lock_guard lock(arm.snapshot_mutex);
     arm.captures = 0;
 }
@@ -217,6 +218,7 @@ void first_person_on_render(std::uintptr_t animation_interface) noexcept {
             auto matrix = arm.matrix;
             for (const std::size_t i : {0u, 1u, 2u, 4u, 5u, 6u, 8u, 9u, 10u, 12u, 13u, 14u}) matrix[i] = latest.head[i];
             matrix = arm.spring.sample(matrix, arm.settings, latest.origin);
+            matrix = first_person::looked(matrix, arm.look); // (as the tick left it: the stick's turn of the head)
             source_require(valid_flight_transform(matrix), "First-person spring pose is invalid.");
             arm.transform(arm.camera, &matrix);
             arm.matrix = matrix;

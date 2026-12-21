@@ -522,6 +522,11 @@ void debug_flight_tick(SourceTrial& trial, std::uintptr_t client, bool ready, bo
         arm.settings = debug.first_person_settings;
         arm.spring.begin(now);
         next = arm.spring.sample(next, arm.settings, origin);
+        // Off the board the right stick turns the head (first_person_look.h); on it, eased back to the head's own view.
+        const bool looking = debug.first_person_settings.look_on_foot && input && input->active &&
+                             first_person_on_foot(trial.base, client).value_or(false);
+        arm.look = first_person::step_look(arm.look, looking ? input->look_x : 0.0f, looking ? input->look_y : 0.0f, looking, seconds);
+        next = first_person::looked(next, arm.look);
         source_require(valid_flight_transform(next), "First-person spring pose is invalid.");
         arm.matrix = next;
         arm.thread.store(GetCurrentThreadId(), std::memory_order_release);
@@ -573,6 +578,7 @@ constexpr const char* stabilize = "FirstPerson.Stabilize";
 constexpr const char* follow_flips = "FirstPerson.FollowFlips";
 constexpr const char* board_only = "FirstPerson.ThirdPersonOnFoot";
 constexpr const char* camera_cycle = "FirstPerson.CameraCycle";
+constexpr const char* look_on_foot = "FirstPerson.LookOnFoot";
 constexpr std::array<const char*, 4> steady{"FirstPerson.Smoothing", "FirstPerson.HeadPitch", "FirstPerson.HeadRoll", "FirstPerson.Bob"};
 constexpr ULONGLONG delay_ms = 750;
 
@@ -615,6 +621,7 @@ void save_debug(InteractiveDebug& debug) noexcept {
         values.emplace_back(saved::follow_flips, arm.follow_flips);
         values.emplace_back(saved::board_only, arm.board_only);
         values.emplace_back(saved::camera_cycle, arm.camera_cycle);
+        values.emplace_back(saved::look_on_foot, arm.look_on_foot);
         const std::array<float, 4> steady{arm.smoothing, arm.head_pitch, arm.head_roll, arm.bob};
         for (std::size_t i = 0; i < 4; ++i) values.emplace_back(saved::steady[i], static_cast<double>(steady[i]));
         profile_runtime::set_local_values(values);
@@ -664,6 +671,7 @@ void load_saved_debug(InteractiveDebug& debug) noexcept {
         if (const auto enabled = profile_runtime::local_preference(saved::follow_flips)) arm.follow_flips = *enabled;
         if (const auto enabled = profile_runtime::local_preference(saved::board_only)) arm.board_only = *enabled;
         if (const auto enabled = profile_runtime::local_preference(saved::camera_cycle)) arm.camera_cycle = *enabled;
+        if (const auto enabled = profile_runtime::local_preference(saved::look_on_foot)) arm.look_on_foot = *enabled;
         const std::array<float*, 4> steady{&arm.smoothing, &arm.head_pitch, &arm.head_roll, &arm.bob};
         for (std::size_t i = 0; i < 4; ++i)
             if (const auto value = saved::number(saved::steady[i])) *steady[i] = *value;
@@ -763,6 +771,7 @@ void debug_action(SourceTrial& trial, std::uintptr_t client, bool can_control, b
         case Action::set_first_person_bob: settings.bob = request.value; break;
         case Action::set_first_person_board_only: settings.board_only = request.enabled; break;
         case Action::set_first_person_camera_cycle: settings.camera_cycle = request.enabled; break;
+        case Action::set_first_person_look_on_foot: settings.look_on_foot = request.enabled; break;
         // Resets the view; which steps the camera height button goes through is kept.
         case Action::reset_first_person_arm: settings = {.camera_cycle = settings.camera_cycle}; break;
         default: break;
@@ -781,6 +790,8 @@ void debug_action(SourceTrial& trial, std::uintptr_t client, bool can_control, b
             ? (settings.board_only ? "Third person while walking; first person on the board." : "First person while walking too.")
             : request.action == Action::set_first_person_camera_cycle
             ? (settings.camera_cycle ? "Camera height button: high, low, first person." : "Camera height button: high and low only.")
+            : request.action == Action::set_first_person_look_on_foot
+            ? (settings.look_on_foot ? "Off the board, the right stick turns your head." : "The view follows the head only.")
             : "First-person settings updated.";
         return;
     }
