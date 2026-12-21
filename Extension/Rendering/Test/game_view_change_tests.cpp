@@ -96,6 +96,19 @@ void never_shifts_its_own_shift() {
     broken[5] = std::nanf("");
     check(!shift::step(z, 0x1000, broken, {0, 0.3f, 0}), "A camera that is no number: left alone");
 }
+// The shift as set is the shift read, and the drawn camera (camera.get, the overlay) is moved by it along its own axes.
+void the_drawn_camera_takes_the_shift() {
+    dingosdk::set_view_shift({0.5f, 0.3f, -0.2f});
+    const auto shift = dingosdk::view_shift();
+    check(shift[0] == 0.5f && shift[1] == 0.3f && shift[2] == -0.2f, "The shift read is the one set");
+    // A camera turned a quarter round (right along -z, up along y, back along x) at (1, 2, 3).
+    const std::array<float, 16> world = {0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 2, 3, 1};
+    const auto drawn = dingosdk::shift_view_matrix(world);
+    check(std::abs(drawn[12] - 0.8f) < 1e-6f && std::abs(drawn[13] - 2.3f) < 1e-6f && std::abs(drawn[14] - 2.5f) < 1e-6f,
+          "Moved along its own right, up and back");
+    dingosdk::set_view_shift({0, 0, 0});
+    check(dingosdk::shift_view_matrix(world) == world, "No shift: as it is");
+}
 } // namespace
 
 int main() {
@@ -107,6 +120,7 @@ int main() {
         projection_matches_clamped_zoom();
         shifts_the_games_own_every_frame();
         never_shifts_its_own_shift();
+        the_drawn_camera_takes_the_shift();
     } catch (const std::exception& e) {
         std::cerr << "FAILED: " << e.what() << '\n';
         return 1;

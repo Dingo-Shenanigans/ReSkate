@@ -1,11 +1,11 @@
 #pragma once
 #include <algorithm>
 #include <array>
-#include <numbers>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <numbers>
 #include <optional>
 
 namespace dingosdk {
@@ -24,7 +24,9 @@ inline std::mutex mutex;
 inline GameView latest;
 inline std::chrono::steady_clock::time_point at;
 inline std::atomic<float> zoom{1.0f};
-inline std::array<float, 3> shift{}; // (under mutex)
+// (Each its own atomic, as the zoom: read as each frame's views are built, with no lock shared with publish_game_view. A
+// frame may take one axis from a tick before the others; the shift is set once a tick and eased by its plugin.)
+inline std::array<std::atomic<float>, 3> shift{};
 } // namespace game_view_detail
 inline void publish_game_view(const GameView &view) noexcept {
     std::lock_guard lock(game_view_detail::mutex);
@@ -49,12 +51,12 @@ inline float zoomed_view_fov(float degrees) noexcept {
 // And the plugins' shift (reskate.camera.shift): the view the game draws moved along its camera's own right, up and back by
 // this (metres; all 0: none). The same threads as the zoom.
 inline void set_view_shift(const std::array<float, 3>& shift) noexcept {
-    std::lock_guard lock(game_view_detail::mutex);
-    game_view_detail::shift = shift;
+    for (std::size_t i = 0; i < 3; ++i) game_view_detail::shift[i].store(shift[i], std::memory_order_relaxed);
 }
 inline std::array<float, 3> view_shift() noexcept {
-    std::lock_guard lock(game_view_detail::mutex);
-    return game_view_detail::shift;
+    std::array<float, 3> shift{};
+    for (std::size_t i = 0; i < 3; ++i) shift[i] = game_view_detail::shift[i].load(std::memory_order_relaxed);
+    return shift;
 }
 // A camera's world matrix (rows right, up, back, position) as drawn: moved by the plugins' shift.
 inline std::array<float, 16> shift_view_matrix(std::array<float, 16> world) noexcept {
