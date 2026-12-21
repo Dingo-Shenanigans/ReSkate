@@ -32,6 +32,9 @@ inline std::optional<float> step(Zoomed& z, std::uintptr_t view, float fov, floa
     if (want == fov) return std::nullopt;
     return want;
 }
+// The zoom put on the view after a step: the field of view written over the game's own (so at the renderer's limits too);
+// 1 while none is (no zoom, no view, or nothing changed: a zoom asked for at a limit the view is already at).
+inline float drawn(const Zoomed& z) noexcept { return z.view && z.own > 0 ? z.written / z.own : 1.0f; }
 } // namespace dingosdk::zoomed_view
 
 namespace dingosdk::shifted_view {

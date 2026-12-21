@@ -729,8 +729,9 @@ void change_game_view(State& s, ViewList* list) {
         set && !write_camera_copy(view, *set))
         s.shifted_copy = {};
     // (The zoom drawn: the field of view written over the game's own, so at the renderer's limits too.)
-    const float drawn_zoom = s.zoomed.view && s.zoomed.own > 0 ? s.zoomed.written / s.zoomed.own : 1.0f;
-    const auto drawn_shift = s.shifted.view ? shift : std::array<float, 3>{};
+    const float drawn_zoom = zoomed_view::drawn(s.zoomed);
+    // (The shift only once both the camera and the description's copy of it took it.)
+    const auto drawn_shift = s.shifted.view && s.shifted_copy.view ? shift : std::array<float, 3>{};
     set_drawn_view_change(drawn_zoom, drawn_shift);
     const bool asked = zoom != 1.0f || shifting;
     const bool applied = drawn_zoom != 1.0f || drawn_shift != std::array<float, 3>{};

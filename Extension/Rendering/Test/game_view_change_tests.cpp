@@ -64,6 +64,20 @@ void projection_matches_clamped_zoom() {
     dingosdk::set_drawn_view_change(1.0f, {});
     check(near(dingosdk::zoomed_view_fov(72.0f), 72.0f), "Unzoomed FOV");
 }
+// What the overlay is told was put on (drawn): the zoom written, and 1 whenever nothing was: no zoom, no view, a step that
+// changed nothing (a zoom asked for at the limit the view is at already), and once the zoom ends.
+void the_drawn_zoom_is_what_was_put_on() {
+    Zoomed z;
+    check(!step(z, 0x1000, 1.0f, 1.0f) && drawn(z) == 1.0f, "No zoom: 1 drawn");
+    check(near(step(z, 0x1000, 1.0f, 0.8f), 0.8f) && near(drawn(z), 0.8f), "Zoomed: 0.8 drawn");
+    check(!step(z, 0x1000, 0.8f, 0.8f) && near(drawn(z), 0.8f), "Held: still 0.8 drawn");
+    check(near(step(z, 0x1000, 0.8f, 1.0f), 1.0f) && drawn(z) == 1.0f, "Let go: 1 drawn");
+    Zoomed limit;
+    check(!step(limit, 0x1000, dingosdk::view_fov_max_rad, 2.0f), "Wider asked for at the widest: nothing changed");
+    check(drawn(limit) == 1.0f, "Nothing changed: 1 drawn");
+    Zoomed none;
+    check(!step(none, 0, 0.0f, 0.5f) && drawn(none) == 1.0f, "No view: 1 drawn");
+}
 // A camera looking along -z from (1, 2, 3), its origin at (1, 0, 0): its rows right, up, back and position.
 shift::Camera camera_at(float y) {
     shift::Camera c{};
@@ -141,6 +155,7 @@ int main() {
         never_shifts_its_own_shift();
         the_drawn_camera_takes_the_shift();
         shifts_with_no_number_in_the_fourths();
+        the_drawn_zoom_is_what_was_put_on();
     } catch (const std::exception& e) {
         std::cerr << "FAILED: " << e.what() << '\n';
         return 1;
