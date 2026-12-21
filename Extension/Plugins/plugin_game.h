@@ -48,6 +48,10 @@ struct CameraView {
     float fov{};
     Vec3 right{}, up{};
     bool free_camera{}; // the view is Freecam's, verified selected (not just asked for)
+    // The plugins' zoom and shift in that view (camera.zoom, camera.shift; 1 and none: neither): the position and field of
+    // view above are as drawn, with them, so a plugin can tell its own camera from what is drawn.
+    float zoom{1};
+    Vec3 shift{}; // metres along the camera's own right, up and back
 };
 // What a game layer reads of the local skater each tick (reskate.skater.telemetry): the trainer's
 // telemetry and its last measured jump, the physics state the skater's selector chose (with No

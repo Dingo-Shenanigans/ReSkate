@@ -1785,7 +1785,7 @@ struct FakeGame final : Game {
     }
     std::vector<PollNews> poll_news;
     std::vector<PollNews> take_poll_news() override { return std::exchange(poll_news, {}); }
-    std::optional<CameraView> camera_view() override { return CameraView{{1, 2, 3}, {0, 0, 1}, 60}; }
+    std::optional<CameraView> camera_view() override { return CameraView{{1, 2, 3}, {0, 0, 1}, 60, {1, 0, 0}, {0, 1, 0}, false, 0.8f, {0, 0.3f, 0}}; }
     std::string set_camera(std::string_view plugin, const std::array<float, 16>& pose, float fov) override {
         calls.push_back(std::format("camera {} {:.1f} {:.1f} {:.1f} back {:.2f} {:.2f} {:.2f} fov {:.0f}", plugin, pose[12], pose[13], pose[14],
                                     pose[8], pose[9], pose[10], fov));
@@ -8374,6 +8374,9 @@ void plugins_zoom_the_camera() {
         assert(not pcall(reskate.camera.zoom, 0.2), "0.25 at the least")
         assert(not pcall(reskate.camera.zoom, 2.5), "2 at the most")
         assert(not pcall(reskate.camera.zoom, "close"), "a zoom is a number")
+        local view = reskate.camera.get()
+        assert(math.abs(view.zoom - 0.8) < 1e-6 and view.shift.x == 0 and math.abs(view.shift.y - 0.3) < 1e-6 and view.shift.z == 0,
+            "camera.get says the zoom and shift drawn")
         reskate.log("zoomed")
     )", R"("camera")")});
     ticks(host, environment, 1);
