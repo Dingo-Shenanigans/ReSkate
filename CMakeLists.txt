@@ -488,6 +488,11 @@ if(DINGOSDK_BUILD_ANIMATION_STUDIO_TESTS)
     target_include_directories(dingosdk_arm_reach_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(dingosdk_arm_reach_tests PRIVATE dingosdk_json)
     add_test(NAME arm_reach COMMAND dingosdk_arm_reach_tests)
+    # The board in the hands, turned with the body drawn (skater_animation.cpp, turn_drawn_body).
+    add_executable(dingosdk_board_turn_tests Extension/Skater/Test/board_turn_tests.cpp Extension/AnimationStudio/anim_core.cpp)
+    target_include_directories(dingosdk_board_turn_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(dingosdk_board_turn_tests PRIVATE dingosdk_json)
+    add_test(NAME board_turn COMMAND dingosdk_board_turn_tests)
     # Something carried (reskate.skater.carry): held out, aimed, both hands, crouched with the feet kept.
     add_executable(dingosdk_carry_tests Extension/Skater/Test/carry_tests.cpp Extension/Skater/carry.cpp Extension/Skater/arm_reach.cpp
         Extension/AnimationStudio/anim_core.cpp)

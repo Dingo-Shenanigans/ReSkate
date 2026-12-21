@@ -32,6 +32,9 @@ public:
         return taken;
     }
 
+    // The same, left to be taken (what the game has under it, for a reader of the pose in between).
+    const Written* held() const noexcept { return written_ ? &*written_ : nullptr; }
+
 private:
     std::uintptr_t owner_{};
     std::optional<Written> written_;

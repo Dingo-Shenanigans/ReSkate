@@ -18,7 +18,9 @@ void put_back_when_drawn() {
     check(!over.take(skater), "Nothing written: nothing to put back");
     over.wrote(skater, hips_at, posed, turned);
     check(!over.take(other), "Another skater drawn: not theirs");
+    check(over.held() && over.held()->still_there(hips_at, turned), "Seen, and left to be taken");
     const auto back = over.take(skater);
+    check(!over.held(), "Taken: no longer held");
     check(back && back->at == hips_at && back->game == posed, "Drawn: the game's own goes back where it was");
     check(!over.take(skater), "Once only");
 }
