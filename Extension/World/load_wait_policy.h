@@ -19,13 +19,14 @@ constexpr bool shortened(float limit) noexcept { return limit <= longest_limit; 
 inline constexpr float longest_frame = 1.0f;
 constexpr float frame_time(float seconds) noexcept { return seconds > 0.0f ? (std::min)(seconds, longest_frame) : 0.0f; }
 
-// The quality a wait that asks for `asked` takes after `waited` seconds. `stalled`: loading stands
-// still (StallClock), so low is enough at once. `only_textures`: the map's sections round the skater
+// The quality a wait that asks for `asked` takes after `waited` seconds. `stalled`: the world is there
+// at low, or as good as that, and loading stands still (StallClock), so waiting on brings nothing and
+// the wait ends, whatever the game answers. `only_textures`: the map's sections round the skater
 // are in and nothing but textures is short of low (meshes: meshes_there). Until then there may be no
 // ground or nothing to see there, and the wait goes on for low, up to the game's own limit.
 constexpr std::uint32_t quality_taken(std::uint32_t asked, float waited, bool stalled, bool only_textures) noexcept {
-    if (waited >= textures_can_wait && only_textures) return none;
-    if (stalled || waited >= low_is_enough) return (std::min)(asked, low);
+    if (stalled || (waited >= textures_can_wait && only_textures)) return none;
+    if (waited >= low_is_enough) return (std::min)(asked, low);
     return asked;
 }
 
@@ -35,6 +36,9 @@ constexpr std::uint32_t quality_taken(std::uint32_t asked, float waited, bool st
 // loaded, 0 to 1; one that is no number is not all of them.
 inline constexpr float all_meshes = 0.995f;
 constexpr bool meshes_there(std::uint32_t quality, float share) noexcept { return quality >= low || share >= all_meshes; }
+// The same for the textures, which that wait had as "none, 90% loaded": over 75% is what the game calls high.
+inline constexpr float most_textures = 0.75f;
+constexpr bool textures_there(std::uint32_t quality, float share) noexcept { return quality >= low || share > most_textures; }
 
 // The share of the textures loaded, 0 to 1. The game's counts can go below zero for a moment and read
 // as about 4 billion then, so they are added as floats: as whole numbers the sum would wrap round.
@@ -69,7 +73,7 @@ private:
 class StallClock {
 public:
     static constexpr float still_for = 3.0f, moved = 0.02f;
-    // Once a frame while the world is at low or better; reset() otherwise.
+    // Once a frame while the world is at low or as good as that; reset() otherwise.
     bool step(float meshes, float textures, float seconds) noexcept {
         // Written so that a share that is no number counts as a move.
         if (!begun_ || !(std::abs(meshes - meshes_) <= moved && std::abs(textures - textures_) <= moved)) {

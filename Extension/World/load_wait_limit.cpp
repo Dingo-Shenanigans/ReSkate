@@ -101,13 +101,15 @@ template <class Part> void each_behind(Address manager, Part&& part) {
     }
 }
 
-// Whether the world is at low or better and loading stands still. A part whose share is not known
-// may still be getting somewhere, so nothing stands still while one is behind.
+// Whether the map's sections are in, the meshes and textures are at low or as good as that, and loading
+// stands still. A part whose share is not known may still be getting somewhere, so nothing stands still
+// while one is behind.
 bool stands_still(Address manager, float seconds) {
-    bool known = answer(manager, lw::part_world) >= low;
+    bool known = answer(manager, lw::part_sections) >= high;
     if (known)
-        each_behind(manager, [&](std::string_view name, std::uint32_t) {
-            known = known && (name == lw::mesh_provider || name == lw::texture_provider);
+        each_behind(manager, [&](std::string_view name, std::uint32_t quality) {
+            known = known && ((name == lw::mesh_provider && meshes_there(quality, meshes_loaded())) ||
+                              (name == lw::texture_provider && textures_there(quality, textures_loaded())));
         });
     if (known) return stall.step(meshes_loaded(), textures_loaded(), seconds);
     stall.reset();
