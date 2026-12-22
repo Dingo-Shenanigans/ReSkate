@@ -9,7 +9,9 @@
 #include <Windows.h>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <format>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -36,17 +38,13 @@ constexpr std::array holders{Holder{lw::teleport_manager, lw::teleport_wait},
 // The client thread's alone: the update runs nowhere else.
 WaitClock waited;
 StallClock stall;
+StallClock shares; // the shares alone, whatever the providers answer; kept from one wait of a black screen to the next
 std::array<Address, holders.size()> pending{}; // each holder's wait while it is not over
 bool lowered{};                                // this black screen's waits took less than they asked for
 
 std::mutex destination_mutex;
 Destination destination; // under destination_mutex
-// What is known of the ground at the spot the skater goes to, looked for again every `ground_every` ms.
-enum class Ground { unknown, missing, there };
-constexpr ULONGLONG ground_every = 250;
-Ground ground{};
-ULONGLONG ground_at{};
-std::optional<Destination::Point> ground_spot; // where `ground` was looked for
+GroundWatch ground;
 
 template <class T> T& at(Address address) noexcept { return *reinterpret_cast<T*>(address); }
 
@@ -85,16 +83,18 @@ std::uint32_t answer(Address manager, std::uint32_t part) noexcept {
     return none;
 }
 
-// The shares of the meshes and textures loaded, 0 to 1, from where their providers read them.
+// The shares of the meshes and textures loaded, 0 to 1, from where their providers read them; no number
+// when they are not known, which is neither all of them nor a stand still.
+constexpr float not_known = std::numeric_limits<float>::quiet_NaN();
 float meshes_loaded() noexcept {
     const auto streaming = at<Address>(image + lw::mesh_streaming);
-    if (!streaming) return 1.0f;
+    if (!streaming) return not_known;
     const auto copy = at<std::uint32_t>(streaming + lw::mesh_counter) & 1;
     return at<float>(streaming + lw::mesh_copies + copy * lw::mesh_copy_size + lw::mesh_share);
 }
 float textures_loaded() noexcept {
     const auto streaming = at<Address>(image + lw::texture_streaming);
-    if (!streaming) return 1.0f;
+    if (!streaming) return not_known;
     const auto copy = streaming + lw::texture_copies +
                       (at<std::uint32_t>(streaming + lw::texture_counter) & 1) * lw::texture_copy_size;
     return texture_share(at<std::uint32_t>(copy + lw::textures_wanted), at<std::uint32_t>(copy + lw::textures_loaded),
@@ -142,16 +142,13 @@ bool only_textures_behind(Address manager) {
 // Whether there is ground at the spot this black screen goes to. No lock of the manager's is held: the
 // ray takes ReSkate's own.
 void look_for_ground(const std::optional<Destination::Point>& spot) noexcept {
-    const auto now = GetTickCount64();
-    if (spot == ground_spot && (!spot || now - ground_at < ground_every)) return;
-    ground_spot = spot;
-    ground_at = now;
-    ground = Ground::unknown;
-    if (!spot) return;
+    if (!ground.due(spot, GetTickCount64())) return;
+    bool there{};
     try {
         const auto& [x, y, z] = *spot;
-        ground = local_ground_height(x, z, y + ground_above, y - ground_below) ? Ground::there : Ground::missing;
-    } catch (...) { ground = Ground::missing; }
+        there = local_ground_height(x, z, y + ground_above, y - ground_below).has_value();
+    } catch (...) {}
+    ground.found(there);
 }
 
 std::string_view quality_name(std::uint32_t quality) noexcept {
@@ -159,13 +156,17 @@ std::string_view quality_name(std::uint32_t quality) noexcept {
     return quality < names.size() ? names[quality] : "unknown";
 }
 
+std::string share_text(float share) {
+    return std::isnan(share) ? std::string(", share not known") : std::format(", {:.0f}% loaded", 100.0f * share);
+}
+
 // The parts short of high, with the share loaded where it is known.
 std::string behind(Address manager) {
     std::string text;
     each_behind(manager, [&](std::string_view name, std::uint32_t quality) {
         std::string share;
-        if (name == lw::mesh_provider) share = std::format(", {:.0f}% loaded", 100.0f * meshes_loaded());
-        if (name == lw::texture_provider) share = std::format(", {:.0f}% loaded", 100.0f * textures_loaded());
+        if (name == lw::mesh_provider) share = share_text(meshes_loaded());
+        if (name == lw::texture_provider) share = share_text(textures_loaded());
         constexpr std::string_view suffix = "LoadStateProvider";
         if (name.ends_with(suffix)) name.remove_suffix(suffix.size());
         text += std::format("{}{} ({}{})", text.empty() ? "" : ", ", name, quality_name(quality), share);
@@ -181,14 +182,17 @@ __declspec(noinline) void note(Address manager, float seconds, bool timed_out) n
         logging::log(logging::Level::info, logging::Channel::level,
                      "Loading wait: the screen was held for {:.1f} s, then {}; short of high: {}; ground at the spot: {}.",
                      seconds, timed_out ? "the game's own limit ended it" : "the world was taken as it was", parts,
-                     ground == Ground::there ? "there" : ground == Ground::missing ? "not there" : "not known");
+                     ground.ground() == Ground::there     ? "there"
+                     : ground.ground() == Ground::missing ? "not there"
+                                                          : "not known");
     } catch (...) {}
 }
 
 void update(Address manager, float seconds) {
     original(manager, seconds);
     if (!manager) return;
-    bool waiting{}, ended{}, timed_out{}, fresh{};
+    bool waiting{}, ended{}, timed_out{};
+    std::uint32_t begun{}; // a bit for each holder whose wait is new
     {
         const Lock lock(manager);
         for (std::size_t i = 0; i < holders.size(); ++i) {
@@ -200,7 +204,7 @@ void update(Address manager, float seconds) {
                 timed_out = timed_out || at<std::uint8_t>(wait + lw::wait_timed_out);
             }
             const auto now = there && !over ? wait : 0;
-            fresh = fresh || (now && now != pending[i]);
+            if (now && now != pending[i]) begun |= 1u << i;
             pending[i] = now;
             waiting = waiting || now;
         }
@@ -209,14 +213,17 @@ void update(Address manager, float seconds) {
     std::optional<Destination::Point> going;
     {
         const std::lock_guard lock(destination_mutex);
-        going = destination.step(waiting, total <= 0.0f, GetTickCount64());
+        going = destination.step(begun, waiting, total <= 0.0f, GetTickCount64());
     }
     if (ended && (lowered || timed_out)) note(manager, total, timed_out);
     if (waiting || !going) look_for_ground(going);
     if (ended || total <= 0.0f) lowered = false;
-    if (fresh || !waiting) stall.reset();
+    if (begun || !waiting) stall.reset();
+    if (total <= 0.0f) shares.reset();
     if (waiting) {
         const auto stalled = stands_still(manager, seconds);
+        const auto still = shares.step(meshes_loaded(), textures_loaded(), seconds);
+        const auto grounded = ground.ground() == Ground::there;
         const auto only_textures = total >= textures_can_wait && only_textures_behind(manager);
         // The providers take locks of their own, so they are asked without this one.
         const Lock lock(manager);
@@ -224,7 +231,7 @@ void update(Address manager, float seconds) {
             if (!wait || !listed(manager, wait)) continue;
             // The next update ends the wait if the world is that far.
             auto& quality = at<std::uint32_t>(wait + lw::wait_quality);
-            const auto taken = quality_taken(quality, total, stalled, only_textures, ground == Ground::there);
+            const auto taken = quality_taken(quality, total, stalled, only_textures, grounded, still);
             lowered = lowered || taken < quality;
             quality = taken;
         }

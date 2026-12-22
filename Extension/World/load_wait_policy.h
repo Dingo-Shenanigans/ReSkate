@@ -11,8 +11,9 @@ namespace dingosdk::load_wait_limit {
 inline constexpr std::uint32_t none = 0, low = 1, high = 3;
 // Seconds in front of the black screen until low is enough, and until textures are not waited for.
 inline constexpr float low_is_enough = 10.0f, textures_can_wait = 20.0f;
-// And until ground at the spot the skater goes to is enough, whatever else is still to come.
-inline constexpr float ground_is_enough = 5.0f;
+// And until ground at the spot the skater goes to is enough: with loading at a stand still, and with the
+// rest still coming in.
+inline constexpr float ground_is_enough = 5.0f, ground_while_loading = 10.0f;
 // The longest limit, in seconds, of a wait that is shortened. The game gives more to what it knows to
 // be slow, such as the load of a map that asks for 180 s; those keep all of it. A wait with no limit
 // (0 or less) is shortened too: nothing else would end it.
@@ -29,10 +30,14 @@ constexpr float frame_time(float seconds) noexcept { return seconds > 0.0f ? (st
 // are in and nothing but textures is short of low (meshes: meshes_there). Until then there may be no
 // ground or nothing to see there, and the wait goes on for low, up to the game's own limit.
 // `grounded`: there is ground at the spot the skater goes to (Destination), so they have something to
-// stand on while the rest comes in, a section of the map the game still calls missing included.
+// stand on, a section of the map the game still calls missing included. `still`: the shares loaded stand
+// still, whatever the game answers. A teleport that is still loading keeps its wait for as long as any
+// other waits for more than low, and no longer: a log says how far a stuck one had got when its limit
+// ended it, not whether its shares crept on the way there.
 constexpr std::uint32_t quality_taken(std::uint32_t asked, float waited, bool stalled, bool only_textures,
-                                      bool grounded) noexcept {
-    if (stalled || (waited >= textures_can_wait && only_textures) || (waited >= ground_is_enough && grounded)) return none;
+                                      bool grounded, bool still) noexcept {
+    if (stalled || (waited >= textures_can_wait && only_textures)) return none;
+    if (grounded && waited >= (still ? ground_is_enough : ground_while_loading)) return none;
     if (waited >= low_is_enough) return (std::min)(asked, low);
     return asked;
 }
@@ -43,7 +48,9 @@ constexpr std::uint32_t quality_taken(std::uint32_t asked, float waited, bool st
 // loaded, 0 to 1; one that is no number is not all of them.
 inline constexpr float all_meshes = 0.995f;
 constexpr bool meshes_there(std::uint32_t quality, float share) noexcept { return quality >= low || share >= all_meshes; }
-// The same for the textures, which that wait had as "none, 90% loaded": over 75% is what the game calls high.
+// The same for the textures, which that wait had as "none, 90% loaded". Their provider's own rule for high
+// is over 75% (load_wait_limit.h; the share it reads is at texture_share_use, load_waits.h). Why it
+// answered none at 90% is not known.
 inline constexpr float most_textures = 0.75f;
 constexpr bool textures_there(std::uint32_t quality, float share) noexcept { return quality >= low || share > most_textures; }
 
@@ -78,7 +85,9 @@ private:
 // Where the skater goes behind the black screen, when that is known: what a session marker's return and
 // ReSkate's own teleports say as they start (load_wait_limit.h, going_to). The wait begins within a frame
 // or two of that, so what was said longer than `fresh_for` before a wait was for a teleport that never
-// came, and the wait is another's, whose spot is not known.
+// came, and the wait is another's, whose spot is not known. A teleport waits at most once with each of
+// the managers that hold the screen, so when one of them begins a second wait that is another teleport
+// too, even within the moment the black screen's count is kept (WaitClock).
 class Destination {
 public:
     using Point = std::array<float, 3>;
@@ -87,14 +96,19 @@ public:
         said_ = at;
         said_at_ = now;
     }
-    // Once a frame; `over`: the black screen is over, and its spot with it.
-    std::optional<Point> step(bool waiting, bool over, std::uint64_t now) noexcept {
+    // Once a frame. `begun`: a bit for each manager whose wait began in it; `over`: the black screen is
+    // over, and its spot with it.
+    std::optional<Point> step(std::uint32_t begun, bool waiting, bool over, std::uint64_t now) noexcept {
         if (said_ && now - said_at_ > fresh_for) said_.reset();
         if (waiting && said_) {
             going_ = said_;
             said_.reset();
-        } else if (over) {
+            seen_ = begun;
+        } else if (over || (begun & seen_)) {
             going_.reset();
+            seen_ = 0;
+        } else {
+            seen_ |= begun;
         }
         return going_;
     }
@@ -102,9 +116,38 @@ public:
 private:
     std::optional<Point> said_, going_;
     std::uint64_t said_at_{};
+    std::uint32_t seen_{}; // the managers that have waited for going_
+};
+
+// What is known of the ground at that spot, looked for again every `look_every` ms.
+enum class Ground { unknown, missing, there };
+class GroundWatch {
+public:
+    static constexpr std::uint64_t look_every = 250; // ms
+    // Once a frame with the spot gone to: whether to look for ground there now, and say so with found().
+    // What was known of another spot is forgotten.
+    bool due(const std::optional<Destination::Point>& spot, std::uint64_t now) noexcept {
+        if (spot != spot_) {
+            spot_ = spot;
+            ground_ = Ground::unknown;
+        } else if (now - looked_at_ < look_every) {
+            return false;
+        }
+        looked_at_ = now;
+        return spot.has_value();
+    }
+    void found(bool there) noexcept { ground_ = there ? Ground::there : Ground::missing; }
+    Ground ground() const noexcept { return ground_; }
+
+private:
+    std::optional<Destination::Point> spot_;
+    Ground ground_{};
+    std::uint64_t looked_at_{};
 };
 // The ray that looks for ground at a spot: from above the skater's feet to a drop they would survive.
-// Short, so that a roof above the spot or a street far below it is not taken for the ground there.
+// Short, so that a roof above the spot or a street far below it is not taken for the ground there. It is
+// the camera's ray, so what counts is what the camera stops at: placed objects too, and a car if one is
+// at the spot (rigid_bodies.h), but no skater, board or ragdoll (named_actor_categories, park_editor.h).
 inline constexpr float ground_above = 1.0f, ground_below = 4.0f;
 
 // Whether loading stands still: the shares loaded, 0 to 1, stay where they are for `still_for`

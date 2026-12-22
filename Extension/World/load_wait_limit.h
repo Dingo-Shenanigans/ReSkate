@@ -16,10 +16,11 @@
 // longer limit, 180 s for some maps, is left alone. A wait that the world meets in time ends as it
 // did. The log names what was behind each time. Meshes count as there once all of them are loaded, and
 // textures over 75%, even where the game still answers none for them.
-// Where the spot the skater goes to is known, a wait also ends after 5 s once there is ground at it. A
-// teleport to a spot 2 m from where the skater had just spawned waited out its whole 30 s because the
-// game called a section of the map missing, and the skater stood on the ground there right after (a
-// player's log, 2026-12-22). With no ground there yet, it goes on as before.
+// Where the spot the skater goes to is known, a wait also ends once there is ground at it: after 5 s if
+// loading has stood still for 3 s, and after 10 s if it has not. A teleport to a spot 2 m from where the
+// skater had just spawned waited out its whole 30 s because the game called a section of the map missing,
+// and the skater stood on the ground there right after (a player's log, 2026-12-22). With no ground there
+// yet, it goes on as before.
 namespace dingosdk::load_wait_limit {
 // Checks this build's code and hooks the waits' update; once. False when the build differs (the
 // game's own limits stay).

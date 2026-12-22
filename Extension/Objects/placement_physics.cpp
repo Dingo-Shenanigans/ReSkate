@@ -378,7 +378,7 @@ void return_hook(std::uintptr_t controller, const float* transform, std::uintptr
     const bool saved = reinterpret_cast<std::uintptr_t>(transform) == controller + abi::marker_transform &&
                        memory::peek(controller + abi::marker_transition, before) && before == 0;
     std::array<float, 3> at{};
-    const bool placed = saved && memory::peek(controller + abi::marker_transform + 12 * sizeof(float), at); // (its last row)
+    const bool placed = saved && memory::peek(controller + abi::marker_position, at);
     return_original(controller, transform, label, options);
     if (saved && memory::peek(controller + abi::marker_transition, after) && after == 1) {
         if (placed)
