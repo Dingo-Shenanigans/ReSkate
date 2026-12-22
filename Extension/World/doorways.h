@@ -186,6 +186,9 @@ struct LooseCrossing {
 // most 1.5 m, it is carried as from the opening, lifted straight up onto it); a warp of the skater's that took it along
 // (`moved`) forgets that. Carried exactly: what is turned and moved is the caller's.
 bool step_loose(const Loose& thing, LooseCrossing& out) noexcept;
+// Physics thread, just after step_loose found a crossing: where the caller put the thing's centre (carried, then moved
+// out in front of the way out or up onto the ground there), which its next step is measured from.
+void loose_placed(const Vec& centre) noexcept;
 // Any thread: whether a pair is held now (two relaxed loads and a clock read).
 bool active() noexcept;
 // Physics thread: whether this step of the skater is worth looking at. False while the last step found it too far from

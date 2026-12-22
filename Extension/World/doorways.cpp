@@ -685,11 +685,17 @@ bool step_loose(const Loose& thing, LooseCrossing& out) noexcept {
         // a ceiling's fell through the floor's while it was.)
         q.shut_until[1 - si] = now + std::max<std::uint64_t>(t.options.reenter_ms, 150);
         q.back_in = {};
-        q.last_at = 0;
+        // (The next step is measured from where it comes out, as carried, or as the caller put it (loose_placed). Not
+        // measured then, a board that crossed the gap between two openings in two steps went on unseen: at the game's
+        // 30 Hz setting, openings 3 m apart lost it from about 45 m/s.)
+        q.last = add(out.to, turned_by(out.turn, sub(thing.centre, out.from)));
         loose_crossings.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
     return false;
+}
+void loose_placed(const Vec& centre) noexcept {
+    if (std::isfinite(centre[0]) && std::isfinite(centre[1]) && std::isfinite(centre[2])) loose_physics.last = centre;
 }
 bool step(const Skater& skater, Crossing& out) noexcept {
     skater_rays.store(skater.ray_query, std::memory_order_relaxed);

@@ -41,10 +41,11 @@ constexpr float dt = 1.0f / 60.0f;
 
 float length(const Vec& v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
 
-// A board: its centre and velocity, moved a step at a time under gravity, and carried as the caller of step_loose carries
-// it (every point to + turn * (p - from), the velocity turned and `added` given, put out in front of the way out by 5 cm).
-// After each crossing the caller's settle looks at it for 150 ms (9 steps here) and puts it out again where
-// loose::put_back says the game put it back: the game here never does, so each it says is one too many (`pulled`).
+// A board: its centre and velocity, moved a step at a time under gravity (`step_length` a step: the game's 60 Hz or 30 Hz
+// setting), and carried as the caller of step_loose carries it (every point to + turn * (p - from), the velocity turned and
+// `added` given, put out in front of the way out by 5 cm, and where it was put said: loose_placed). After each crossing the
+// caller's settle looks at it for 150 ms and puts it out again where loose::put_back says the game put it back: the game
+// here never does, so each it says is one too many (`pulled`).
 struct Board {
     Vec centre{}, velocity{};
     std::uint64_t step{1};
@@ -53,16 +54,17 @@ struct Board {
     int settle_left{};
     Vec before{}, after{}, seen{};
     LooseCrossing last{};
+    float step_length = dt;
     bool step_once(bool gravity = true) {
-        if (gravity) velocity[1] -= 9.81f * dt;
-        for (int k = 0; k < 3; ++k) centre[k] += velocity[k] * dt;
+        if (gravity) velocity[1] -= 9.81f * step_length;
+        for (int k = 0; k < 3; ++k) centre[k] += velocity[k] * step_length;
         if (settle_left > 0) {
             --settle_left;
-            if (loose::put_back(seen, centre, before, after, length(velocity) + 9.81f * 0.15f, dt)) ++pulled;
+            if (loose::put_back(seen, centre, before, after, length(velocity) + 9.81f * 0.15f, step_length)) ++pulled;
             seen = centre;
         }
         LooseCrossing c;
-        const bool through = step_loose(Loose{centre, velocity, dt, ++step, moved, by_skater}, c);
+        const bool through = step_loose(Loose{centre, velocity, step_length, ++step, moved, by_skater}, c);
         moved = false;
         if (!through) return false;
         Vec p{}, v{};
@@ -77,8 +79,9 @@ struct Board {
         for (int k = 0; k < 3; ++k) in_front += (centre[k] - c.out_point[k]) * c.out_normal[k];
         if (in_front < 0.05f)
             for (int k = 0; k < 3; ++k) centre[k] += c.out_normal[k] * (0.05f - in_front);
+        loose_placed(centre);
         after = seen = centre;
-        settle_left = 9;
+        settle_left = static_cast<int>(std::ceil(0.15f / step_length));
         last = c;
         ++crossings;
         return true;
@@ -179,16 +182,19 @@ void away_from_the_skater_as_ever() {
     check(through && b.centre[0] > 39.0f, "through the wall's opening");
     end("test");
 }
-// Falling round between a floor's opening and a ceiling's over it for 10 s, faster every pass: never taken for put back by
-// the settle, never deeper behind either surface than the level is opened.
+// Falling round between a floor's opening and a ceiling's over it for 10 s, faster every pass, at either of the game's step
+// rates: never taken for put back by the settle, never deeper behind either surface than the level is opened. (At 30 Hz,
+// not measured from where it came out, it crossed the 3 m between them in two steps unseen and was lost.)
 void a_board_falls_round_for_ten_seconds() {
+    for (const float rate : {60.0f, 30.0f})
     for (const float gap : {3.0f, 5.0f}) {
         const End floor{{0, 0, 0}, {0, 1, 0}, {1, 0, 0}, 1.0f, 1.0f};
         const End ceiling{{0, gap, 0}, {0, -1, 0}, {1, 0, 0}, 1.0f, 1.0f};
         hold(floor, ceiling, 150);
         Board b{{0.2f, gap * 0.5f, 0.1f}, {}};
-        const auto at = " with the openings " + std::to_string(gap) + " m apart";
-        for (int i = 0; i < 600; ++i) {
+        b.step_length = 1.0f / rate;
+        const auto at = " with the openings " + std::to_string(gap) + " m apart at " + std::to_string(static_cast<int>(rate)) + " Hz";
+        for (int i = 0; i < static_cast<int>(10.0f * rate); ++i) {
             (void)b.step_once();
             check(b.centre[1] > -1.5f && b.centre[1] < gap + 1.5f, "lost after " + std::to_string(b.crossings) + " crossings" + at);
         }
@@ -197,15 +203,17 @@ void a_board_falls_round_for_ten_seconds() {
         end("test");
     }
 }
-// Two walls' openings facing each other 2 m apart, a board rolling round between them for 3 s.
+// Two walls' openings facing each other 2 m apart, a board rolling round between them for 3 s, at either step rate.
 void a_board_rolls_round_between_close_walls() {
     const End near_wall{{0, 1, 0}, {0, 0, 1}, {1, 0, 0}, 1.0f, 1.0f};
     const End far_wall{{0, 1, 2}, {0, 0, -1}, {1, 0, 0}, 1.0f, 1.0f};
+    for (const float rate : {60.0f, 30.0f})
     for (const float speed : {6.0f, 8.0f, 11.0f}) {
         hold(near_wall, far_wall, 150);
         Board b{{0.2f, 1.0f, 1.0f}, {0, 0, -speed}};
-        const auto at = " at " + std::to_string(speed) + " m/s";
-        for (int i = 0; i < 180; ++i) {
+        b.step_length = 1.0f / rate;
+        const auto at = " at " + std::to_string(speed) + " m/s, " + std::to_string(static_cast<int>(rate)) + " Hz";
+        for (int i = 0; i < static_cast<int>(3.0f * rate); ++i) {
             (void)b.step_once(false);
             check(b.centre[2] > -1.5f && b.centre[2] < 3.5f, "lost after " + std::to_string(b.crossings) + " crossings" + at);
         }

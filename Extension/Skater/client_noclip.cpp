@@ -3460,8 +3460,8 @@ void loose_board_step(std::uintptr_t core, std::uint64_t step_number) noexcept {
         std::uintptr_t core{};
         ULONGLONG at_ms{}, until{};
         std::array<std::uintptr_t, 9> at{};
-        std::array<Vec, 9> was{}, now{}, speed{}, last{}; // (last: each body where it was at the last look)
-        std::uint64_t step{};                              // (the step of the last look)
+        std::array<Vec, 9> was{}, now{}, speed{}, last{}; // (last: each body where it was when last dealt with)
+        std::array<std::uint64_t, 9> last_step{};          // (the step `last` was taken at)
         std::array<float, 9> turn{};
         Vec from{}, to{}, lift{};
     } settle;
@@ -3490,13 +3490,13 @@ void loose_board_step(std::uintptr_t core, std::uint64_t step_number) noexcept {
         if (reader.value<std::uint8_t>(p.entity, addr::rigid_bodies::entity_teleport) != 0) return;
         if (settle.until && now_ms >= settle.until) settle.until = 0;
         if (settle.until && settle.core == core) {
-            // (A body that jumped toward where it went in since the last look, doorways::loose::put_back; one with a pose
-            // write still waiting is left. Moved again from where it is now, turned again, its speed given back unless a
-            // velocity write is waiting. Its speed: as given, and what gravity may have added since.)
+            // (A body that jumped toward where it went in since it was last dealt with, doorways::loose::put_back; one with
+            // a pose write still waiting, or its rows not read, is left for the next look, from where it was before, so it
+            // still counts as having jumped then: taken as dealt with, it was left at the way in. Moved again from where
+            // it is now, turned again, its speed given back unless a velocity write is waiting. Its speed: as given, and
+            // what gravity may have added since.)
             const float elapsed = static_cast<float>(now_ms - settle.at_ms) / 1000.0f;
-            const auto steps = step_number > settle.step && settle.step ? std::min<std::uint64_t>(step_number - settle.step, 30) : 1;
-            const float seconds = physics_step_length_or_longest(bodies.context) * static_cast<float>(steps);
-            settle.step = step_number;
+            const float step_length = physics_step_length_or_longest(bodies.context);
             bool put = false;
             for (std::size_t i = 0; i < 9; ++i) {
                 if (settle.at[i] != bodies.parts[i]) { settle.until = 0; return; }
@@ -3504,8 +3504,12 @@ void loose_board_step(std::uintptr_t core, std::uint64_t step_number) noexcept {
                 if (!kept_place::finite(at)) continue;
                 const auto& sv = settle.speed[i];
                 const float speed = std::sqrt(sv[0] * sv[0] + sv[1] * sv[1] + sv[2] * sv[2]) + 9.81f * elapsed;
-                const auto last = std::exchange(settle.last[i], at);
-                if (!doorways::loose::put_back(last, at, settle.was[i], settle.now[i], speed, seconds)) continue;
+                const auto taken = settle.last_step[i];
+                const auto steps = step_number > taken && taken ? std::min<std::uint64_t>(step_number - taken, 30) : 1;
+                if (!doorways::loose::put_back(settle.last[i], at, settle.was[i], settle.now[i], speed, step_length * static_cast<float>(steps))) {
+                    settle.last[i] = at, settle.last_step[i] = step_number;
+                    continue;
+                }
                 const auto flags = reader.value<std::uint32_t>(bodies.parts[i], wf::body_flags);
                 if (flags & wf::body_flag_pose) continue;
                 std::array<Vec, 3> rows{};
@@ -3525,7 +3529,7 @@ void loose_board_step(std::uintptr_t core, std::uint64_t step_number) noexcept {
                     written |= wf::body_flag_velocity;
                 }
                 body_write(bodies.parts[i] + wf::body_flags, written);
-                settle.last[i] = again, put = true;
+                settle.last[i] = again, settle.last_step[i] = step_number, put = true;
             }
             // (Nothing put back: looked at for crossings as ever. Not looked at then, a board back at the way in within
             // the 150 ms went through it unseen.)
@@ -3571,7 +3575,8 @@ void loose_board_step(std::uintptr_t core, std::uint64_t step_number) noexcept {
             const auto q = warped(c.turn, c.from, c.to, place);
             return Vec{q[0] + lift[0], q[1] + lift[1], q[2] + lift[2]};
         };
-        settle.core = core, settle.at_ms = now_ms, settle.until = now_ms + loose_settle_ms, settle.step = step_number;
+        doorways::loose_placed(placed(centre));
+        settle.core = core, settle.at_ms = now_ms, settle.until = now_ms + loose_settle_ms;
         settle.turn = c.turn, settle.from = c.from, settle.to = c.to, settle.lift = lift;
         for (std::size_t i = 0; i < 9; ++i) {
             const auto& b = list[i];
@@ -3586,7 +3591,7 @@ void loose_board_step(std::uintptr_t core, std::uint64_t step_number) noexcept {
                 if (spin_turned) body_write(b.at + wf::body_spin, turned(c.turn, b.spin));
                 body_write(b.at + wf::body_flags, b.flags | wf::body_flag_pose | wf::body_flag_velocity | (spin_turned ? wf::body_flag_spin : 0u));
             } catch (...) {}
-            settle.at[i] = b.at, settle.was[i] = b.position, settle.now[i] = settle.last[i] = q;
+            settle.at[i] = b.at, settle.was[i] = b.position, settle.now[i] = settle.last[i] = q, settle.last_step[i] = step_number;
             settle.speed[i] = {v[0] + c.added[0], v[1] + c.added[1], v[2] + c.added[2]};
         }
         move_cached_places(*kept, 0, lift);

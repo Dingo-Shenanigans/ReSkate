@@ -17,6 +17,10 @@ constexpr std::size_t most_chords = 16;
 constexpr std::uint8_t trigger_held = 30; // XINPUT_GAMEPAD_TRIGGER_THRESHOLD
 // A pad not read for longer than this (gone and back, or the game not polling it) is taken to have held nothing then.
 constexpr std::uint32_t gap_ms = 250;
+// A pad not read for longer than this keeps nothing any more (gone, or another taken up): long past a hitch of the game,
+// so a button held through one stays kept, but a pad that does not come back does not keep the filter in for good (while
+// it is in, plugins' input leases and captures are refused).
+constexpr std::uint32_t kept_most_ms = 3000;
 // A pad's slot (overlay.h GamepadValues), changed whole in one word: what it held at its last read and the chords'
 // buttons kept from the game until let go of (18 bits each: XInput's buttons and the two triggers), and when that read
 // was (28 bits of the tick count, in ms; 0 never).
@@ -29,11 +33,13 @@ Pad unpacked(std::uint64_t v) noexcept {
     return {static_cast<std::uint32_t>(v & bits18), static_cast<std::uint32_t>(v >> 18 & bits18), static_cast<std::uint32_t>(v >> 36 & bits28)};
 }
 std::uint32_t now_ms() noexcept { return static_cast<std::uint32_t>(GetTickCount64() & bits28) | 1u; }
-// (A read stamped by another thread just after `now` was taken is fresh too, not 74 hours old.)
-bool fresh(const Pad& p, std::uint32_t now) noexcept {
+// Whether the pad was read in the last `ms`. (A read stamped by another thread just after `now` was taken is too, not 74
+// hours old.)
+bool read_within(const Pad& p, std::uint32_t now, std::uint32_t ms) noexcept {
     const auto age = (now - p.at) & bits28;
-    return p.at && (age <= gap_ms || age >= bits28 + 1 - gap_ms);
+    return p.at && (age <= ms || age >= bits28 + 1 - ms);
 }
+bool fresh(const Pad& p, std::uint32_t now) noexcept { return read_within(p, now, gap_ms); }
 struct Control {
     std::mutex mutex;
     std::map<std::string, Hidden, std::less<>> hidden;
@@ -49,13 +55,12 @@ Control& control() {
     static auto* value = new Control; // process lifetime: the game polls its pad until exit
     return *value;
 }
-// Whether a pad read lately still keeps a chord's button.
+// Whether a pad still keeps a chord's button, read in the last kept_most_ms: one held through a hitch of the game is kept
+// at its next read too (counted only if read in the last 250 ms, the filter went in the hitch and Start reached the game).
 bool any_kept(const Control& c) noexcept {
     const auto now = now_ms();
-    for (const auto& slot : c.pads) {
-        const auto p = unpacked(slot.load(std::memory_order_acquire));
-        if (p.kept && fresh(p, now)) return true;
-    }
+    for (const auto& slot : c.pads)
+        if (const auto p = unpacked(slot.load(std::memory_order_acquire)); p.kept && read_within(p, now, kept_most_ms)) return true;
     return false;
 }
 // A chord's button just pressed, with all of the chord held now (its others before it, or pressed with it), is kept until

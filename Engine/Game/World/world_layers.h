@@ -301,6 +301,38 @@ std::vector<bool> time_of_day_left_out(const std::array<std::vector<std::size_t>
     }
     return out;
 }
+// The lighting tiers' time layers (each time's past its first in `layers`, as time_of_day_layers gives them), indexed as
+// world_layers(). Forced on, one is wanted alone, not the layers it sits under: which tier is loaded stays the game's (by
+// its quality setting), and one it changes to during play is not loaded beside the one it left.
+inline std::vector<bool> time_of_day_tier_layers(const std::array<std::vector<std::size_t>, 7>& layers) {
+    std::vector<bool> out(world_layers().size());
+    for (const auto& time : layers)
+        for (std::size_t k = 1; k < time.size(); ++k)
+            if (time[k] < out.size()) out[time[k]] = true;
+    return out;
+}
+// What each layer of `map` had before ReSkate changed any (`original`, indexed as world_layer_nodes(): loaded or asked
+// for), read again at each look from `live(slot)` (its state now, the same; nullopt where it cannot be read). Read while
+// it is not known, and while ReSkate does not hold it (`managed`), unless the layer it sits under is one ReSkate holds on
+// that the level had off: what is under that one is ReSkate's doing, so the first reading stands (on it, the layer's
+// autoload, which loads it on its parent's first tick). Under a layer the level had on, what loads is still the level's
+// to choose, ReSkate holding that one or not: a lighting tier the game asks for after the first look (by its quality
+// setting, the level still loading) is in use (time_of_day_left_out). Parents are read before their children, as the
+// catalog has them.
+template <class Live>
+void world_layer_baselines(WorldMap map, std::vector<std::optional<bool>>& original, const std::vector<bool>& managed, Live&& live) {
+    const auto& nodes = world_layer_nodes();
+    for (std::size_t slot = 0; slot < nodes.size() && slot < original.size() && slot < managed.size(); ++slot) {
+        if (nodes[slot].map != map) continue;
+        const int parent = nodes[slot].parent;
+        const auto up = static_cast<std::size_t>(parent);
+        const bool parent_held = parent >= 0 && up < managed.size() && managed[up];
+        const bool under_ours = parent_held && !original[up].value_or(false);
+        if (original[slot] && (managed[slot] || under_ours)) continue;
+        if (const std::optional<bool> now = live(slot))
+            original[slot] = *now || (!original[slot] && parent_held && nodes[slot].autoload);
+    }
+}
 
 // A sibling time of day that is to be off but not fully unloaded yet, which `slot` must wait for;
 // world_layer_nodes().size() when there is none.

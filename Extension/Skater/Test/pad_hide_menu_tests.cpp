@@ -205,7 +205,28 @@ int main() {
     Sleep(300);
     assert(read(0x0010).buttons == 0x0010);
     assert(read(0).buttons == 0);
+    // LB + Start held through a hitch, the chord given back before the pad is read again: Start is still kept, the filter
+    // with it, until it is let go of.
+    assert(read(0x0100).buttons == 0x0100);
+    assert(read(0x0110).buttons == 0x0100);
+    Sleep(300);
     pad_hide::release("chord");
+    assert(filter);
+    assert(read(0x0110).buttons == 0x0100);
+    assert(read(0x0010).buttons == 0);
+    assert(read(0).buttons == 0);
+    assert(!filter);
+    // A pad gone while a button is kept, another pad taken up: the filter goes once the gone one has not been read for 3 s,
+    // not kept in for good.
+    assert(pad_hide::hide("chord", lb_start) == nullptr);
+    assert(read(0x0100).buttons == 0x0100);
+    assert(read(0x0110).buttons == 0x0100);
+    pad_hide::release("chord");
+    assert(filter);
+    assert(read_on(1, 0).buttons == 0);
+    assert(filter);
+    Sleep(3100);
+    assert(read_on(1, 0).buttons == 0);
     assert(!filter);
     // All plugins' chords together are at most 16, each counted once.
     for (int p = 0; p < 4; ++p) {
