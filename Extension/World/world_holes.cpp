@@ -3,6 +3,7 @@
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/memory.h"
 #include "Engine/Game/Build/addresses.h"
+#include "Engine/Game/Build/20260929/body_motion.h"
 #include "Engine/Game/Build/20260929/contact_batches.h"
 #include "Engine/Game/Build/20260929/offboard_flight.h"
 #include "Engine/Game/Build/20260929/park_editor.h"
@@ -12,6 +13,7 @@
 #include "Extension/World/guarded_bodies.h"
 #include "Extension/World/posted.h"
 #include <Windows.h>
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -34,6 +36,7 @@ struct Shape {
     bool keep;                // a keep region of keep_world's body keep_body, not a hole
     std::uintptr_t keep_world;
     std::uint32_t keep_body;
+    bool objects;             // (a hole) actors' still shapes opened too
 };
 struct Table {
     Shape holes[most];
@@ -114,14 +117,17 @@ bool shape_of(const Hole& h, Shape& out) noexcept {
     out.keep_world = h.keep_world;
     out.keep_body = h.keep_body;
     out.rays = h.rays && !out.keep;
+    out.objects = h.objects && !out.keep;
     out.ray_query = h.ray_query;
     if (out.keep) out.facing = 0.0f;
     for (int i = 0; i < 3; ++i) out.around[i] = h.around[i];
     out.near_r2 = h.near_radius * h.near_radius;
     // (The lowest the hole's rectangle reaches; the oval stays inside it.)
-    out.floor_below = h.keep_floor && h.facing > 0.0f && !out.keep
-                          ? h.point[1] - std::fabs(out.up[1]) * h.half_height - std::fabs(out.right[1]) * h.half_width + 0.05f
-                          : -std::numeric_limits<float>::infinity();
+    const float lowest = h.point[1] - std::fabs(out.up[1]) * h.half_height - std::fabs(out.right[1]) * h.half_width;
+    out.floor_below = h.keep_floor && h.facing > 0.0f && !out.keep ? lowest + 0.05f : -std::numeric_limits<float>::infinity();
+    // (The ground found in front, going on behind the face: kept up to 10 cm over it.)
+    if (h.keep_floor && h.facing > 0.0f && !out.keep && h.floor_known && h.floor_y < lowest + 0.4f)
+        out.floor_below = std::max(out.floor_below, h.floor_y + 0.1f);
     return true;
 }
 // The newest table as this thread last copied it, and which post it was: a physics step hands the contact pass batch
@@ -162,20 +168,22 @@ Counts pass_holes(std::uintptr_t batch, const Table& t, Disable off) noexcept {
         const auto records = at<std::uintptr_t>(state + cb::records + group * cb::small_stride);
         const auto bodies = at<std::uintptr_t>(state + cb::contact_bodies + group * cb::large_stride);
         const auto dynamic = at<std::uintptr_t>(state + rb::dynamic_bits);
+        // (Keyframed bodies move too: the skater's capsule on foot is one, moved by the game rather than by contacts.)
+        const auto keyframed = at<std::uintptr_t>(state + addr::body_motion::keyframed_bits);
         const auto categories = at<std::uintptr_t>(state + rb::shape_categories);
         const auto ring = at<body_contact_read::Ring>(state + rb::position_ring);
         const auto values = ring.values;
         const auto elements = ring.elements;
         const auto current = ring.current, planes = ring.planes;
-        if (!shapes || !records || !bodies || !dynamic || !categories || !values || !elements || elements > (1u << 20) || !planes || current >= planes) return c;
+        if (!shapes || !records || !bodies || !dynamic || !keyframed || !categories || !values || !elements || elements > (1u << 20) || !planes || current >= planes) return c;
         const std::uint64_t stride = (std::uint64_t{elements} * 16 + 60) & ~std::uint64_t{63};
         const auto plane = values + static_cast<std::uintptr_t>(stride * current);
         for (std::uint32_t i = first; i < end; ++i) {
             const std::uintptr_t j = (i & ~3u) + std::uintptr_t{i};
             const auto body_a = at<std::uint32_t>(bodies + j * 4), body_b = at<std::uint32_t>(bodies + (j + 4) * 4);
             if (body_a >= elements || body_b >= elements) continue;
-            const bool moving_a = (at<std::uint8_t>(dynamic + (body_a >> 3)) >> (body_a & 7)) & 1;
-            const bool moving_b = (at<std::uint8_t>(dynamic + (body_b >> 3)) >> (body_b & 7)) & 1;
+            const bool moving_a = ((at<std::uint8_t>(dynamic + (body_a >> 3)) | at<std::uint8_t>(keyframed + (body_a >> 3))) >> (body_a & 7)) & 1;
+            const bool moving_b = ((at<std::uint8_t>(dynamic + (body_b >> 3)) | at<std::uint8_t>(keyframed + (body_b >> 3))) >> (body_b & 7)) & 1;
             if (moving_a == moving_b) continue;
             const bool still_second = moving_a; // the still one's side
             const auto body = still_second ? body_b : body_a;
@@ -214,7 +222,13 @@ Counts pass_holes(std::uintptr_t batch, const Table& t, Disable off) noexcept {
             if (!near_holes) continue;
             const auto shape = at<std::uint32_t>(shapes + (j + (still_second ? 4 : 0)) * 4);
             const auto category = at<std::uint32_t>(categories + std::uintptr_t{shape} * 4);
-            if (!category || (category & addr::park_editor::named_actor_categories)) continue;
+            if (!category) continue;
+            // (An actor's, an object placed in the level: opened only by the holes that ask for it.)
+            if (category & addr::park_editor::named_actor_categories) {
+                for (std::uint32_t h = 0; h < t.count; ++h)
+                    if (!t.holes[h].objects) near_holes &= ~(1u << h);
+                if (!near_holes) continue;
+            }
             ++c.looked;
             const auto arm = records + std::uintptr_t{i} * cb::record_size + (still_second ? cb::second_arm : cb::first_arm);
             const auto centre = plane + std::uintptr_t{body} * 16;
@@ -297,7 +311,8 @@ template<std::size_t N> bool same_bytes(std::uintptr_t base, const game::build::
     return memory::peek_bytes(base + f.rva, bytes.data(), N) && bytes == f.bytes;
 }
 bool known(std::uintptr_t base) noexcept {
-    for (const auto* f : {&cb::contact_pass, &cb::disable_contact, &cb::first_shape, &cb::normal, &cb::arms, &cb::bodies})
+    for (const auto* f : {&cb::contact_pass, &cb::disable_contact, &cb::first_shape, &cb::normal, &cb::arms, &cb::bodies, &addr::body_motion::dynamic_test,
+                          &addr::body_motion::keyframed_test})
         if (!same_bytes<32>(base, *f)) return false;
     return true;
 }
@@ -414,6 +429,7 @@ std::string set_holes(std::string_view owner, std::span<const Hole> holes) {
             if (!(h.front >= 0.0f && h.front <= hole_front_most && h.back >= 0.0f && h.back <= hole_back_most)) return std::format("a hole reaches 0 to {} m in front and 0 to {} m behind", hole_front_most, hole_back_most);
         }
         if (!(h.facing >= 0.0f && h.facing <= 1.0f)) return "a hole's facing is 0 to 1";
+        if (h.floor_known && !std::isfinite(h.floor_y)) return "a hole's ground height is finite";
         if (!(h.near_radius >= 0.0f && h.near_radius <= 10.0f) || !std::isfinite(h.around[0]) || !std::isfinite(h.around[1]) || !std::isfinite(h.around[2]))
             return "a hole's near radius is 0 to 10 m, about a finite point";
         if (!shape_of(h, t.holes[t.count])) return "a hole's normal is a direction and its right lies along the surface";

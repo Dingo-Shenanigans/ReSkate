@@ -93,7 +93,8 @@ struct Status {
 };
 Status status(std::string_view owner, int slot) noexcept;
 // Client thread, every tick: whether the world is being played now (a level in play, and no game menu open but Quick Drop
-// and Build Kit, where an object is placed in the world). Views are only added then.
+// and Build Kit, where an object is placed in the world, or any while a world shader is drawn in menus too: world_shader.h's
+// drawn_in_menus). Views are only added then.
 void allow(bool playing) noexcept;
 // Each present: the screen's size (a view's own is `scale` of it). The presents are counted: a copy replaced is let go of
 // only some presents later (the GPU is past every list that can use it by then).

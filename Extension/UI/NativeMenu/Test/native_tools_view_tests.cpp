@@ -20,7 +20,26 @@ int main() {
                 catalog.nodes.push_back({std::string("Levels/Game/BAM_LevelRoot/TOD_") + time, WorldMap::bam, 0, false});
                 catalog.layers.push_back({std::string("bam_tod_") + time, time, "", WorldMap::bam, slot, slot, "Lighting"});
             }
+            // Its high lighting tier's seven, one of them with a schematic beside it, and a tier with only some.
+            for (const auto* time : time_of_day_keys) {
+                const auto slot = static_cast<unsigned>(catalog.nodes.size());
+                catalog.nodes.push_back({std::string("Levels/Game/BAM_LevelRoot/High_TOD_") + time, WorldMap::bam, 0, false});
+                catalog.layers.push_back({std::string("bam_high_tod_") + time, time, "", WorldMap::bam, slot, slot, "Lighting"});
+            }
+            for (const auto* key : {"bam_high_tod_5_night_schematic", "bam_low_tod_2_noon", "bam_low_tod_5_night"}) {
+                const auto slot = static_cast<unsigned>(catalog.nodes.size());
+                catalog.nodes.push_back({std::string("Levels/Game/BAM_LevelRoot/") + key, WorldMap::bam, 0, false});
+                catalog.layers.push_back({key, key, "", WorldMap::bam, slot, slot, "Lighting"});
+            }
             install_world_layer_catalog(std::move(catalog));
+            // Forcing a time switches the map's own layer and the complete tier's together; nothing else.
+            const auto groups = time_of_day_layers(WorldMap::bam);
+            for (std::size_t n = 0; n < groups.size(); ++n) {
+                check(groups[n].size() == 2, "the map's own and the high tier's, each time");
+                check(world_layers()[groups[n][0]].key == std::string("bam_tod_") + time_of_day_keys[n], "the map's own first");
+                check(world_layers()[groups[n][1]].key == std::string("bam_high_tod_") + time_of_day_keys[n], "then the high tier's");
+            }
+            check(time_of_day_layers(WorldMap::grom).front().empty(), "a map with no time layers has none");
         }
         State state;
         overlay::Model model;

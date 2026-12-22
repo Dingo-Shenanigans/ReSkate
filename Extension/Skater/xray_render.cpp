@@ -150,7 +150,7 @@ void draw_packet_hook(std::uintptr_t object, std::uintptr_t packet) {
 // The camera of the main picture: a sound world matrix, close to the client's own camera. Every main view gets the next
 // frame number first, whether or not it is kept, so a world shader's depth can be matched to its own frame's view
 // (view_frames.h) and a frame whose view was not sound has none instead of the one before.
-void observe_view(std::uintptr_t view) {
+void observe_view(std::uintptr_t view, bool jittered) {
     auto& s = state();
     std::uint32_t kind{};
     if (!memory::peek(view - build::view_kind_back, kind) || kind != build::main_view_kind) return;
@@ -165,6 +165,17 @@ void observe_view(std::uintptr_t view) {
     const std::uint64_t frame = s.view_frame.fetch_add(1, std::memory_order_acq_rel) + 1;
     if (!read) return;
     float near_plane{}, far_plane{};
+    std::array<float, 2> jitter{};
+    const auto projection = static_cast<std::uint8_t>(data[build::view_projection_offset]);
+    const auto minus_z = static_cast<std::uint8_t>(data[build::view_minus_z_offset]);
+    if (jittered && (projection == 0 || projection == 2) && minus_z == 1) {
+        float shift[2]{};
+        std::memcpy(shift, data.data() + build::view_jitter_offset, sizeof(shift));
+        // (Its window moved right and up: what it shows drawn left and down. A shift is a pixel or so of the scene; one of
+        // far more is not one.)
+        if (std::isfinite(shift[0]) && std::isfinite(shift[1]) && std::abs(shift[0]) < 0.01f && std::abs(shift[1]) < 0.01f)
+            jitter = {-shift[0], shift[1]};
+    }
     std::memcpy(&near_plane, data.data() + build::view_near_offset, sizeof(near_plane));
     std::memcpy(&far_plane, data.data() + build::view_far_offset, sizeof(far_plane));
     if (!(near_plane > 0.001f && near_plane < 10.0f && far_plane > near_plane)) near_plane = far_plane = 0; // (not known)
@@ -189,7 +200,7 @@ void observe_view(std::uintptr_t view) {
     }
     if (!(distance <= camera_reach * camera_reach)) return;
     std::lock_guard guard(s.lock);
-    s.frames.keep(frame, MainView{camera, fov, near_plane, far_plane});
+    s.frames.keep(frame, MainView{camera, fov, near_plane, far_plane, jitter});
     // The x-ray's picture (the skeleton posed by it) only while a plugin follows the skater, as before.
     if (GetTickCount64() > s.indices_until.load(std::memory_order_acquire)) return;
     s.camera = camera;
@@ -205,7 +216,7 @@ void render_view_hook(std::uintptr_t blackboard, std::uintptr_t current, std::ui
     // one: once a frame.)
     LastError error;
     try {
-        observe_view(current);
+        observe_view(current, jitter != 0);
     } catch (...) { /* A lost camera is never worth the renderer. */ }
 }
 std::array<void*, 2> render_targets(std::uintptr_t base) noexcept {

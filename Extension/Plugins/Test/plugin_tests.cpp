@@ -811,7 +811,8 @@ struct FakeGame final : Game {
         calls.push_back(std::format("hide {} {} {} {}", plugin, h.left_trigger, h.right_trigger, h.left_x_grinding) +
                         (h.right_stick || h.left_stick_click || h.right_stick_click
                              ? std::format(" stick {} {} {}", h.right_stick, h.left_stick_click, h.right_stick_click) : std::string{}) +
-                        (h.buttons ? std::format(" buttons {:04x}", h.buttons) : std::string{}));
+                        (h.buttons ? std::format(" buttons {:04x}", h.buttons) : std::string{}) +
+                        (h.chords[0] ? std::format(" chords {:x} {:x} {:x} {:x}", h.chords[0], h.chords[1], h.chords[2], h.chords[3]) : std::string{}));
         return {};
     }
     void game_buttons(std::string_view plugin, std::uint16_t hidden, std::uint16_t held, bool paused) override {
@@ -968,6 +969,7 @@ struct FakeGame final : Game {
         if (s->body) calls.push_back(std::format("world body {} {}", plugin, s->file));
         if (s->memory) calls.push_back(std::format("world memory {} {}", plugin, s->file));
         if (s->sun_shadow) calls.push_back(std::format("world sun shadow {} {}", plugin, s->file));
+        if (s->menus) calls.push_back(std::format("world menus {} {}", plugin, s->file));
         for (const auto& [id, at] : s->follow) calls.push_back(std::format("world follow {} {} {}", plugin, id, at));
         if (s->data_most != dingosdk::screen_shader::world_data_most_bytes) calls.push_back(std::format("world room {} {}", plugin, s->data_most));
         if (s->layer != 0) calls.push_back(std::format("world layer {} {}", plugin, s->layer));
@@ -8155,6 +8157,8 @@ void plugins_run_a_world_shader() {
         assert(not pcall(reskate.world.shader, "shaders/tint.dxil", {memory = 1}), "memory is true or false")
         assert(reskate.world.shader("shaders/tint.dxil", {sun_shadow = true}))
         assert(not pcall(reskate.world.shader, "shaders/tint.dxil", {sun_shadow = 1}), "sun_shadow is true or false")
+        assert(reskate.world.shader("shaders/tint.dxil", {menus = true}))
+        assert(not pcall(reskate.world.shader, "shaders/tint.dxil", {menus = 1}), "menus is true or false")
         assert(reskate.world.shader("shaders/tint.dxil"))
         local data = buffer.create(32)
         buffer.writef32(data, 0, 1.5)
@@ -8218,6 +8222,7 @@ void plugins_run_a_world_shader() {
           "DXIL reaches the game as DXIL, with no heights unless asked\n" + environment.all());
     check(game.called("world memory world shaders/tint.dxil"), "Its memory is asked for\n" + environment.all());
     check(game.called("world sun shadow world shaders/tint.dxil"), "The sun's shadows are asked for\n" + environment.all());
+    check(game.called("world menus world shaders/tint.dxil"), "Drawn in menus too when asked\n" + environment.all());
     check(game.called("world data world 32 1.50") && game.called("world data world none"), "Its data as float4s, and none");
     check(game.called("world data world 16 2.50 at 7") && game.called("world data world 16 2.50 at 4095") &&
               game.called("world data world 16 2.50 at 16383"), "Part of its data, from a float4 on\n" + environment.all());
@@ -8690,6 +8695,14 @@ void plugins_reach_cruise_and_read_the_mouse() {
         reskate.input.game_buttons(0xffff, 0xffff, false)
         reskate.input.game_buttons(0, 0, false)
         assert(not pcall(reskate.input.hide, {buttons = "y"}), "buttons is a list")
+        -- Chords: a button pressed with the rest of its chord held is kept from the game (Start too, as it is not alone).
+        assert(reskate.input.hide({chords = {{"lb", "start"}, {"left_trigger", "back", "y"}}}))
+        assert(not pcall(reskate.input.hide, {chords = {{"start"}}}), "a chord is two buttons or more")
+        assert(not pcall(reskate.input.hide, {chords = {{"lb", "lb"}}}), "each button once")
+        assert(not pcall(reskate.input.hide, {chords = {{"lb", "a", "b", "x", "y"}}}), "four buttons at most")
+        assert(not pcall(reskate.input.hide, {chords = {{"lb", "a"}, {"lb", "b"}, {"lb", "x"}, {"lb", "y"}, {"rb", "a"}}}), "four chords at most")
+        assert(not pcall(reskate.input.hide, {chords = {{"lb", "home"}}}), "a button's name")
+        assert(not pcall(reskate.input.hide, {chords = {"lb", "start"}}), "a list of chords")
         assert(reskate.input.hide({right_stick = true, right_stick_click = true}))
         -- Keys kept from the game: the mouse's buttons are keys too, Escape never is.
         reskate.input.game_keys({"R", "LeftMouse", "RightMouse", "MiddleMouse"})
@@ -8732,6 +8745,7 @@ void plugins_reach_cruise_and_read_the_mouse() {
     check(game.called("velocity filmer 1.0 5.0 -2.0") && game.called("velocity filmer 0.0 3.0 0.0 add"), "A velocity set, and one added");
     check(game.called("hide filmer false false false stick true false true"), "The right stick and its click kept from the game");
     check(game.called("hide filmer false false false buttons a000"), "Y and B kept from the game");
+    check(game.called("hide filmer false false false chords 110 18020 0 0"), "Chords kept from the game while the rest is held");
     check(game.called("game_buttons filmer ffff ffff false") && game.called("game_buttons filmer 0000 0000 false"),
           "A plugin can request raw Start masks, which the native input gate must remove");
     check(game.called("look filmer 0.80 110 0.35 truetruetruefalsefalsetruefalsefalsefalsefalsetrue 2.0 [#REC|0:00:02||4:05 PM|OCT.20 2026]") &&

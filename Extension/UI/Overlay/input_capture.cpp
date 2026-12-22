@@ -198,6 +198,18 @@ native_input_source::PublishedAtomic<dingosdk::overlay::GamepadFilter>& gamepad_
     static native_input_source::PublishedAtomic<dingosdk::overlay::GamepadFilter> value{};
     return value;
 }
+inline constexpr unsigned hid_filter_slot = 3; // the filter's pad slot for native PlayStation pads
+// Whether the gamepad filter keeps the menu button held on a pad from the game, as pad_hide keeps the last button of a
+// chord: then a capture does not pass it either (menu_controls_pass). A plugin's menu opened by a chord ending in it
+// takes the input as it opens, and the button, still held, reached the game from there. Shown the pad on each read a
+// capture empties, so the filter follows what is held through it too.
+bool filter_keeps_menu(unsigned user, std::uint16_t buttons, std::uint8_t left_trigger, std::uint8_t right_trigger) noexcept {
+    const auto filter = gamepad_filter().load(std::memory_order_acquire);
+    if (!filter) return false;
+    dingosdk::overlay::GamepadValues pad{buttons, left_trigger, right_trigger, 0, 0, 0, 0};
+    filter(user, pad);
+    return (buttons & input::menu_button) && !(pad.buttons & input::menu_button);
+}
 void neutral_hid(const InputCaptureHooks::HidRead& read, DWORD size) {
     const bool capture=block_polled_input();
     const bool menu=suppress_challenge_menu();
@@ -232,8 +244,9 @@ void neutral_hid(const InputCaptureHooks::HidRead& read, DWORD size) {
         data[7] = data[8] = 0;
     }
     // Options, the report's Start, stays as the pad has it (the bit the branch above clears for the
-    // challenge panel).
-    if (capture && menu_controls_pass() && (physical->buttons & input::menu_button)) data[sense_full ? 8 : 5] |= 0x20;
+    // challenge panel), unless the gamepad filter keeps it.
+    const bool kept = capture && filter_keeps_menu(hid_filter_slot, physical->buttons, physical->left_trigger, physical->right_trigger);
+    if (capture && menu_controls_pass() && !kept && (physical->buttons & input::menu_button)) data[sense_full ? 8 : 5] |= 0x20;
     refresh_playstation_bluetooth_crc(bytes, size);
     static std::atomic<bool> reported{};
     if (capture && !reported.exchange(true)) logging::printf(logging::Level::info, logging::Channel::input,
@@ -273,8 +286,7 @@ void hide_hid_buttons(const InputCaptureHooks::HidRead& read, DWORD size) {
 // The gamepad filter (DingoSDKOverlaySetGamepadFilter) on the game's own native PlayStation
 // reads, as filter_pad applies it to XInput: a DualShock 4 or DualSense read without Steam Input
 // never goes through XInput. The report is parsed into XInput's layout, filtered, and what the
-// filter changed (triggers, left stick X) is written back in the report's own layout.
-inline constexpr unsigned hid_filter_slot = 3; // the filter's pad slot for native PlayStation pads
+// filter changed (triggers, sticks, and the buttons it let go of) is written back in the report's own layout.
 // Input replacements have lower priority than every menu/camera capture. A menu observation
 // discards the lease, so returning to play always needs a fresh publication from the plugin.
 bool output_allowed() noexcept {
@@ -303,10 +315,14 @@ void filter_hid(const InputCaptureHooks::HidRead& read, DWORD size) noexcept {
         parsed->left_x, parsed->left_y, parsed->right_x, parsed->right_y};
     auto pad = before;
     replace_pad(input::PadOutputs::playstation, pad);
+    const auto replaced = pad.buttons;
     if (filter) filter(hid_filter_slot, pad);
     const PlayStationGamepad replacement{input::preserve_menu_button(before.buttons, pad.buttons),
         pad.left_trigger, pad.right_trigger, pad.left_x, pad.left_y, pad.right_x, pad.right_y};
     if (replace_playstation_report(read.kind, bluetooth, bytes, size, replacement)) refresh_playstation_bluetooth_crc(bytes, size);
+    // (What the filter let go of that the report has pressed: let go of in it too, Options in a chord as on XInput.)
+    if (const auto released = static_cast<std::uint16_t>(replaced & ~pad.buttons & before.buttons))
+        (void)hide_playstation_buttons(read.kind, bluetooth, bytes, size, released);
 }
 // A finished native PlayStation read of the game's: neutral while a menu holds the input, else
 // through the gamepad filter.
@@ -501,7 +517,9 @@ void filter_pad(bool outer, DWORD user, XINPUT_STATE* output) noexcept {
     dingosdk::overlay::GamepadValues pad{g.wButtons, g.bLeftTrigger, g.bRightTrigger, g.sThumbLX, g.sThumbLY, g.sThumbRX, g.sThumbRY};
     replace_pad(static_cast<unsigned>(user), pad);
     if (filter) filter(static_cast<unsigned>(user), pad);
-    g.wButtons = input::preserve_menu_button(g.wButtons, pad.buttons);
+    // The menu button is the pad's own (replace_pad keeps it so): the filter may let go of it, as pad_hide does while a
+    // chord is held with it (pad_hide.h), and never presses it.
+    g.wButtons = static_cast<WORD>(input::preserve_menu_button(g.wButtons, pad.buttons) & (pad.buttons | ~input::menu_button));
     g.bLeftTrigger = pad.left_trigger;
     g.bRightTrigger = pad.right_trigger;
     g.sThumbLX = pad.left_x;
@@ -570,7 +588,9 @@ DWORD WINAPI captured_front(DWORD user, XINPUT_STATE* output) {
     if (outer && output && scripted_pad(user, *output, &sdk_written)) return ERROR_SUCCESS;
     if (result == ERROR_SUCCESS && output && capture) {
         (void)native_input_source::read_pad_output(0, GetTickCount64(), false);
-        const auto start = menu_controls_pass() ? static_cast<WORD>(output->Gamepad.wButtons & input::menu_button) : WORD{};
+        const auto& g = output->Gamepad;
+        const bool kept = filter_keeps_menu(static_cast<unsigned>(user), g.wButtons, g.bLeftTrigger, g.bRightTrigger);
+        const auto start = menu_controls_pass() && !kept ? static_cast<WORD>(g.wButtons & input::menu_button) : WORD{};
         output->Gamepad = {};
         output->Gamepad.wButtons = start;
         output->dwPacketNumber ^= 0x80000000u;
@@ -1114,7 +1134,9 @@ DWORD WINAPI captured_xinput(DWORD user, XINPUT_STATE* output) {
     if (game_poll && output && scripted_pad(user, *output, &sdk_written)) return ERROR_SUCCESS;
     if (result == ERROR_SUCCESS && output && capture) {
         (void)native_input_source::read_pad_output(0, GetTickCount64(), false);
-        const auto start = menu_controls_pass() ? static_cast<WORD>(output->Gamepad.wButtons & input::menu_button) : WORD{};
+        const auto& g = output->Gamepad;
+        const bool kept = filter_keeps_menu(static_cast<unsigned>(user), g.wButtons, g.bLeftTrigger, g.bRightTrigger);
+        const auto start = menu_controls_pass() && !kept ? static_cast<WORD>(g.wButtons & input::menu_button) : WORD{};
         output->Gamepad = {};
         output->Gamepad.wButtons = start;
         // The game must notice a neutral state even if the physical packet did

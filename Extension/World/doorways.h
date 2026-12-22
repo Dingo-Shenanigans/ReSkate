@@ -21,12 +21,14 @@
 // rolled or walked into a wall's, fallen or stood into a floor's. Where the opening cannot be made, the skater goes
 // through as its body comes within a hand's breadth of the surface instead. What comes out: the centre carried to the
 // other end as a point on one doorway is to the same on the other (right to left: the far side is seen from the front);
-// its speed (the mean of its bodies' velocities) turned whole, then held to the other end's least_out and most_out;
-// turned as the doorways turn when that keeps the skater upright (the turn leaves the world's up within 14 degrees of
-// up: between two walls, or a floor's and a ceiling's), else only about the upright (a skater stays on its feet; see
-// rolling_turn). The gravity of the part of the step after the centre passed the surface is taken out of the
-// speed before it is turned and given back after: what fell after going through falls on as it
-// comes out, and a fall between two floors' openings does not gain speed every pass.
+// its speed (the mean of its bodies' velocities) turned whole, then held to the other end's least_out and most_out.
+// One turn carries everything: a point on one end goes to the same point of the other, a direction is turned with it.
+// On its board or in a ragdoll the skater is turned whole, every body as it was about the others, so a flip, a spin or a
+// fall goes on as it went in. On its feet it stays upright: it is turned about the upright by as much as the doorways
+// turn the way it faces (where that comes out straight up or down, the way across it). The gravity of the part of the
+// step after the centre passed the surface (the game's step length, while in the air) is taken out of the speed before
+// it is turned and given back after: what fell after going through falls on as it comes out, and a fall between two
+// floors' openings does not gain speed every pass.
 namespace dingosdk::doorways {
 using Vec = std::array<float, 3>;
 struct End {
@@ -51,6 +53,9 @@ struct Options {
     // on what a ray straight down meets, which is the floor across the opening otherwise, and it stood on a floor's
     // opening without going through it.
     bool floor_fall{false};
+    // (with holes) Objects placed in the level are opened in the openings too (world_holes.h's Hole::objects): an
+    // object the park editor placed, a plugin's own entities. Off: the level's own collision alone.
+    bool objects{false};
     float floor_angle{30.0f};      // an end within this of facing up is a floor's (of facing down, a ceiling's), degrees 0 to 60
     // An end is not gone into again this soon after something came out of it.
     std::uint32_t reenter_ms{150};
@@ -58,9 +63,7 @@ struct Options {
     // nothing is pulled back into it.
     std::uint32_t exit_solid_ms{600};
     bool room_check{true};         // an end whose way out has no room for the skater is not gone into (it stays solid)
-    // A skater on its board going straight into a wall's opening and out of a floor's (or a slope's: not one facing down)
-    // goes up along its deck, as off a vert ramp, its head back, not kept upright; levelled out it faces the way it went
-    // in (or the way it now goes along the ground, when it does).
+    // No longer used: a skater on its board is always turned whole (see above). Taken, so an older table is not refused.
     bool rolling_turn{false};
     // A skater on its board come out turned whole and leaning (its upright more than 10 degrees from the world's) is brought
     // upright, its up brought back to the world's: every physics step by what is left of the lean
@@ -120,10 +123,16 @@ struct Crossing {
     std::array<float, 9> turn{1, 0, 0, 0, 1, 0, 0, 0, 1};
     Vec from{}, to{}, velocity{};
     bool set_velocity{};
-    bool add_velocity{}; // the velocity is to be added to each body's own, as the warp turned it (exact, on the board)
+    bool add_velocity{}; // the velocity is to be added to each body's own, as the warp turned it (exact, turned whole)
     std::uint32_t bail_grace_ms{}; // (Options::bail_grace_ms)
     float level_half_life{};       // (Options::level_out, on the board)
     bool airborne{};               // (on the board) it comes out in the air, not onto the ground: see set_plugin_warp
+    // What a board carried with it off the board is kept out of (set_plugin_warp's WarpClear): the way out's surface, and
+    // the ground found in front of a wall's way out. (Not for a crossing made again or a skater put back: clear false.)
+    bool clear{};
+    Vec clear_point{}, clear_normal{};
+    bool clear_ground{};
+    float clear_ground_y{};
 };
 struct Skater {
     Vec root{};
@@ -135,14 +144,37 @@ struct Skater {
     // Where its bodies are (none: an upright skater about its centre is assumed), and their velocities, whose mean is the
     // skater's speed (none: measured from how its centre moves, which lags it by a few steps).
     std::span<const Vec> bodies{}, velocities{};
-    // The way it faces, along the ground (0: not known): off the board its body's, on the board its board's length
-    // (either end). Out of a floor's or a ceiling's opening with no speed along the ground to turn, it is turned to
-    // face the way out.
+    // The way its body faces, along the ground (0: not known; off the board). A skater on its feet is turned about the
+    // upright by as much as the doorways turn this (not known: the way it goes, else the way into the end).
     Vec facing{};
     // Its rig's ray query object (offboard_flight.h's rig_ray_query; 0: not known): an opening lets only its rays through.
     std::uintptr_t ray_query{};
+    // Off its board, its body a ragdoll (turned whole, as on the board).
+    bool ragdoll{};
+    // On the ground in this step (on the board not in an air state; off it, not in the air): no gravity is taken out.
+    bool grounded{};
+    // The game's physics step: its length (s; 0, not known: the time between looks is taken) and a count of the
+    // skater's steps (+1 every step, looked at or not), by which steps not looked at between two looks are told.
+    float step_seconds{};
+    std::uint64_t step_number{};
 };
 bool step(const Skater& skater, Crossing& out) noexcept;
+// Something of the skater's that goes through on its own: its board while the skater is off it and it is away from them
+// (dropped, rolling or falling loose; not in their hands). Its centre and its bodies' mean velocity this step.
+struct Loose {
+    Vec centre{}, velocity{};
+};
+// Where it went through: a point `p` of it goes to to + turn * (p - from), every direction is turned by turn (row-major,
+// as Crossing's); and the way out's surface (a point on it and its normal), which none of it is to be left behind.
+struct LooseCrossing {
+    std::array<float, 9> turn{};
+    Vec from{}, to{}, out_point{}, out_normal{};
+};
+// Physics thread: whether `thing` went through this step, as the skater's centre does (passing a surface over its
+// opening, the level opened there round it too; where it is not opened, coming up against it). Not by an end it came out
+// of this lately (reenter_ms), nor into one whose way out has no room. Carried
+// exactly: what is turned and moved is the caller's.
+bool step_loose(const Loose& thing, LooseCrossing& out) noexcept;
 // Any thread: whether a pair is held now (two relaxed loads and a clock read).
 bool active() noexcept;
 // Physics thread: whether this step of the skater is worth looking at. False while the last step found it too far from

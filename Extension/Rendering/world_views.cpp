@@ -31,6 +31,8 @@ using picture_copy::reads, picture_copy::writes;
 using BuildViews = void* (*)(ViewList* list, void* context);
 using SetCamera = void (*)(void* view, const void* camera);
 using SetNumber = void (*)(void* view, float value); // (the number in xmm1, as the game passes it)
+using SetObliqueFlag = void (*)(void* view, std::uint8_t value);
+using SetObliquePlane = void (*)(void* view, const float* plane);
 using DescribeTexture = void (*)(void* description, const char* name, std::uint32_t type, std::uint32_t format, std::uint32_t width,
                                  std::uint32_t height, std::uint32_t depth, bool sized_by_screen, std::uint64_t scales, bool mips,
                                  std::uint32_t output, void* more);
@@ -205,6 +207,8 @@ struct Fill {
     float camera[36]; // the camera block: 0x90 bytes
     float fov, aspect, near_plane;
     bool nearer, cut, plain;
+    bool oblique;                  // cut along oblique_plane, the near plane left at the game's own
+    alignas(16) float oblique_plane[4]; // (in the camera's measure: nx, ny, nz, d)
     float shadows;
     std::uint16_t id;
     ViewList* list; // the game's list, and the place in it
@@ -223,6 +227,8 @@ bool fill(const Fill& f) noexcept {
         reinterpret_cast<SetNumber>(f.base + build::set_fov_contract.rva)(d, f.fov);
         reinterpret_cast<SetNumber>(f.base + build::set_aspect_contract.rva)(d, f.aspect);
         if (f.nearer) reinterpret_cast<SetNumber>(f.base + build::set_near_contract.rva)(d, f.near_plane);
+        if (f.oblique) reinterpret_cast<SetObliquePlane>(f.base + build::set_oblique_plane_contract.rva)(d, f.oblique_plane);
+        reinterpret_cast<SetObliqueFlag>(f.base + build::set_oblique_flag_contract.rva)(d, f.oblique ? 1 : 0);
         // What the game's streaming takes of the view (its meshes' detail, and what it loads), from the view's own field of
         // view, as 0x3e776e0 works it out: the narrower view asks for the more detail.
         {
@@ -580,12 +586,25 @@ void add_views(State& s, ViewList* list) {
         f.fov = 2 * std::atan(view_tan);
         f.aspect = aspect;
         f.id = build::added_view_ids[i];
-        // Only what is in front of a plane: the near plane brought out as far as the plane lets it everywhere in the view.
+        // Only what is in front of a plane. Cut along the plane itself (the game's oblique clipping), the near plane left
+        // at the game's own (a near plane pushed out metres cut the ground and the skater near the opening, and the
+        // shadows, lights and hair worked out for the view with it); else, where the plane is seen edge on, the near
+        // plane brought out as far as the plane lets it everywhere in the view.
         if (slot.ask.clipped) {
             const auto& n = slot.ask.clip_normal;
             const float behind = -dot(n, {eye[0] - slot.ask.clip_point[0], eye[1] - slot.ask.clip_point[1], eye[2] - slot.ask.clip_point[2]});
             const float reach = -dot(n, back) + view_tan * aspect * std::abs(dot(n, right)) + view_tan * std::abs(dot(n, up));
-            if (behind > 0 && reach > 1e-4f) {
+            // (In the camera's measure, the plane 1.5 cm out along its normal. Not for a view whose depth a plugin reads:
+            // that depth is read as made with a plain near plane.)
+            const float nz = dot(n, back);
+            if (!slot.ask.depth && behind > 0.03f && nz < -0.02f && reach > 0.05f) {
+                const Vec nudged{slot.ask.clip_point[0] + n[0] * 0.015f, slot.ask.clip_point[1] + n[1] * 0.015f, slot.ask.clip_point[2] + n[2] * 0.015f};
+                f.oblique_plane[0] = dot(n, right), f.oblique_plane[1] = dot(n, up), f.oblique_plane[2] = nz;
+                f.oblique_plane[3] = dot(n, {eye[0] - nudged[0], eye[1] - nudged[1], eye[2] - nudged[2]});
+                f.oblique = std::isfinite(f.oblique_plane[0]) && std::isfinite(f.oblique_plane[1]) && std::isfinite(f.oblique_plane[2]) &&
+                            std::isfinite(f.oblique_plane[3]);
+            }
+            if (!f.oblique && behind > 0 && reach > 1e-4f) {
                 // (At most 1000 m: turned almost away from the plane, reach goes to nothing and the near plane past
                 // anything the view draws.)
                 f.near_plane = std::clamp(behind / reach, main_near, std::max(main_near, 1000.0f));
@@ -605,7 +624,7 @@ void add_views(State& s, ViewList* list) {
         const float jump = std::hypot(eye[0] - slot.eye[0], eye[1] - slot.eye[1], eye[2] - slot.eye[2]);
         // (Or turned at once, as when it goes from the whole view to an opening's or back.)
         const float turned_by = std::hypot(back[0] - slot.camera[6], back[1] - slot.camera[7], back[2] - slot.camera[8]);
-        f.cut = !slot.added || jump > 3.0f || turned_by > 0.25f;
+        f.cut = !slot.added || jump > 6.0f || turned_by > 0.75f;
         f.plain = !slot.ask.seen_through;
         f.shadows = std::clamp(slot.ask.shadows, 0.0f, 1.0f);
         f.list = list, f.pointer = l.pointers + l.count, f.count = l.count + 1;
@@ -644,9 +663,9 @@ void add_views(State& s, ViewList* list) {
                             static_cast<unsigned>(streamed[0]));
             logging::printf(logging::Level::info, logging::Channel::graphics,
                             "World view %zu: added to the game's views as number %u (id %u, %ux%u, field of view %.1f of the game's %.1f "
-                            "degrees, near %.2f of %.2f), on thread %lu.",
+                            "degrees, near %.2f of %.2f%s), on thread %lu.",
                             i + 1, l.count, static_cast<unsigned>(f.id), width, height, f.fov * (180.0f / std::numbers::pi_v<float>), main_fov * (180.0f / std::numbers::pi_v<float>),
-                            f.nearer ? f.near_plane : main_near, main_near, GetCurrentThreadId());
+                            f.nearer ? f.near_plane : main_near, main_near, f.oblique ? ", cut along its plane" : "", GetCurrentThreadId());
         }
         if (!slot.said_unseen && !slot.copies && now - slot.added_at > 3000) {
             slot.said_unseen = true;

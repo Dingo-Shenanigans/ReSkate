@@ -1419,10 +1419,13 @@ public:
     virtual std::string flip_speed(std::string_view /*plugin*/, float /*factor*/) { return unavailable; }
     // What of the pad the game does not see (reskate.input.hide): the triggers, the left stick's
     // sideways while grinding, the right stick, the stick clicks, and buttons (XInput's bits; never
-    // Start, which stays the player's way to the pause menu).
+    // Start, which stays the player's way to the pause menu); and chords (pad_hide.h's bits): a
+    // chord's button pressed while the rest of it is held, until it is let go of (Start too: alone it
+    // reaches the game).
     struct PadHidden {
         bool left_trigger{}, right_trigger{}, left_x_grinding{}, right_stick{}, left_stick_click{}, right_stick_click{};
         std::uint16_t buttons{};
+        std::array<std::uint32_t, 4> chords{};
     };
     virtual std::string hide_pad(std::string_view /*plugin*/, const PadHidden&) { return unavailable; }
     // A camcorder look over the game's picture (reskate.screen.look; Extension/UI/Overlay/screen_look.h
@@ -1469,6 +1472,7 @@ public:
         int layer{};
         bool memory{}; // what it writes through SV_Target1 kept for it, read back next frame (t7)
         bool sun_shadow{}; // the game's picture of the sun's shadows given to it (t12)
+        bool menus{};      // drawn while a game menu is open over the level in play too
         // Objects of the plugin it follows: each one's id and where in the data (float4s) its place goes.
         std::vector<std::pair<std::uint32_t, std::size_t>> follow;
     };
@@ -1542,7 +1546,7 @@ public:
         float floor_angle{30.0f}, level_out{0.0f};
         std::uint32_t reenter_ms{150}, exit_solid_ms{600}, camera_hold_ms{0}, bail_grace_ms{0};
         float loop_gain{1.0f}, exit_centring{0.0f}, exit_margin{0.1f};
-        bool unstick{false}, keep_floor{false}, keep_loaded{false}, carry{true};
+        bool unstick{false}, keep_floor{false}, keep_loaded{false}, carry{true}, objects{false};
     };
     virtual std::string doorways(std::string_view /*plugin*/, std::optional<std::array<Doorway, 2>>, const DoorwayOptions&) { return unavailable; }
     struct DoorwayState {

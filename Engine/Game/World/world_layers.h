@@ -212,6 +212,50 @@ inline bool world_layer_time_of_day(std::size_t slot) {
     return at < leaf.size() && leaf[at] >= '1' && leaf[at] <= '9';
 }
 
+// How a map's time layers' keys end, "<stem>_tod_<n>_<name>": 1 morning to 7 weathernight.
+inline constexpr std::array<std::string_view, 7> time_of_day_names{
+    "1_morning", "2_noon", "3_afternoon", "4_evening", "5_night", "6_weatherday", "7_weathernight"};
+// A map's layers for each time of day (time_of_day_names' order), as positions in world_layers(): its own
+// "<map>_tod_<n>_<name>" first, then those of each lighting tier that has all seven ("<map>_<tier>_tod_<n>_<name>",
+// the bundle's whole path where two leaves share a name), in the catalog's order. Forcing a time switches them all
+// together: a tier left out keeps the level's own time, and San Vansterdam's high one stayed at noon under a forced
+// night, lighting everything high over the map by it. All empty when the map has no seven of its own.
+inline std::array<std::vector<std::size_t>, 7> time_of_day_layers(WorldMap map) {
+    std::array<std::vector<std::size_t>, 7> out;
+    if (map == WorldMap::none) return out;
+    constexpr auto none = static_cast<std::size_t>(-1);
+    std::vector<std::pair<std::string, std::array<std::size_t, 7>>> stems; // (in the order first met)
+    const auto& layers = world_layers();
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        if (layers[i].map != map) continue;
+        const auto& key = layers[i].key;
+        for (std::size_t n = 0; n < time_of_day_names.size(); ++n) {
+            const auto tail = std::string("_tod_") + std::string(time_of_day_names[n]);
+            if (key.size() <= tail.size() || !key.ends_with(tail)) continue;
+            const auto stem = key.substr(0, key.size() - tail.size());
+            auto at = std::find_if(stems.begin(), stems.end(), [&](const auto& s) { return s.first == stem; });
+            if (at == stems.end()) {
+                std::array<std::size_t, 7> empty;
+                empty.fill(none);
+                stems.emplace_back(stem, empty);
+                at = stems.end() - 1;
+            }
+            if (at->second[n] == none) at->second[n] = i;
+        }
+    }
+    const auto complete = [&](const std::array<std::size_t, 7>& slots) {
+        return std::none_of(slots.begin(), slots.end(), [&](std::size_t s) { return s == none; });
+    };
+    const std::string own(world_map_key(map));
+    const auto main = std::find_if(stems.begin(), stems.end(), [&](const auto& s) { return s.first == own; });
+    if (main == stems.end() || !complete(main->second)) return out;
+    for (std::size_t n = 0; n < out.size(); ++n) out[n].push_back(main->second[n]);
+    for (const auto& [stem, slots] : stems)
+        if (stem != own && complete(slots))
+            for (std::size_t n = 0; n < out.size(); ++n) out[n].push_back(slots[n]);
+    return out;
+}
+
 // A sibling time of day that is to be off but not fully unloaded yet, which `slot` must wait for;
 // world_layer_nodes().size() when there is none.
 template <class FullyOff>
