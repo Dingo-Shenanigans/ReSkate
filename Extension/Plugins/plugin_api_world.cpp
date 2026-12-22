@@ -4501,10 +4501,10 @@ struct WorldApi {
     // are drawn for it (t5; needs "skater.read"). `data_most`: the room for its data (world.shader_data), whole float4s,
     // 64 KB unless asked, 256 KB at most (512 KB is shared by all those on). `memory`: what it writes through SV_Target1 is
     // kept and given back to it next frame (t7), its own. `sun_shadow`: the game's picture of the sun's shadows is given to it
-    // (t12). `menus`: it goes on being drawn while a game menu is open over the level in play (the others rest then), and so
-    // do the plugins' world views; a menu's own scene, such as the character room, is drawn into as the world is. True, or
-    // false and why it is not drawn; a file
-    // that is not a shader at all, or options that are not as said, are an error.
+    // (t12). `menus`: it goes on being drawn while a game menu is open over the level in play (the others rest then, their
+    // memories let go of), and so do its plugin's world views; a menu's own scene, such as the character room, is drawn
+    // into as the world is. True, or false and why it is not drawn; a file that is not a shader at all, or options that
+    // are not as said, are an error.
     static int world_shader_set(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "world.shader", "reskate.world.shader");
@@ -4689,20 +4689,18 @@ struct WorldApi {
     // `opening = {right, up}` in it (the doorway's half width and half height at `to`, as vectors, each 0.05 to 50 m long) the view takes in
     // only that opening, all its picture's pixels going to it and no more of the world drawn: a shader then finds a
     // pixel's place in the picture by the pixel's direction and the view's camera, not by the screen's position.
-    // `clip`: only what is in front of the plane through `point` is drawn, `normal` pointing at what is: the view is cut
-    // along the plane itself, nothing behind it drawn and nothing in front of it lost. Where that cannot be (the plane
-    // not facing the way the view looks, or seen edge on from far off) and for a view with `depth`, its near plane is
-    // brought out to the plane where the view's edges meet it nearest instead, so some of what is behind it may still be
-    // drawn where it is seen slantwise; with `strict = true` (a through with an opening only) it is then brought out to
-    // the opening's farthest point: nothing behind the plane is drawn in the opening, and what is in front of it nearer
-    // than that point is left out (the back of a wall behind a doorway's far side seen slantwise). `scale`: its
-    // picture's size against the game's (0.125 to 1; 0.5 unless given; both views together at most the screen's size, their
-    // scales' squares adding up to 1 at most). `keep_ms`: how long its texture is kept after it was last drawn (0 to
+    // `clip`: only what is in front of the plane through `point` is drawn, `normal` pointing at what is: the view's near
+    // plane is brought out to the plane where the view's edges meet it nearest, so nothing in front of it is lost and some
+    // of what is behind it may still be drawn where it is seen slantwise; with `strict = true` (a through with an opening
+    // only) it is brought out to the opening's farthest point instead: nothing behind the plane is drawn in the opening,
+    // and what is in front of it nearer than that point is left out (the back of a wall behind a doorway's far side seen
+    // slantwise, and so also what stands by the far side close up, such as a skater). `scale`: its picture's size against
+    // the game's (0.125 to 1; 0.5 unless given; both views together at most the screen's size, their scales' squares
+    // adding up to 1 at most). `keep_ms`: how long its texture is kept after it was last drawn (0 to
     // 120000; 5000 unless given), for a view that comes and goes to come back without the game making it anew (the
     // scene's depth is lost to the world shaders for a moment each time it is). For its cost a view may leave
     // out: `shadows` (0 to 1: how far its sun shadows reach against the game's own view's, 0 none) and `seen_through`
-    // (false: no particles, glass or flares in it). `depth` (false unless given; a clipped view then has its near plane
-    // brought out rather than being cut along its plane, so its depth is a plain one): the depth it was drawn with given to the
+    // (false: no particles, glass or flares in it). `depth` (false unless given): the depth it was drawn with given to the
     // world shaders too, as reskate_view_a_depth (t10) and reskate_view_b_depth (t11): how far off what each of its pixels
     // shows is, for a shadow cast from a light the view is drawn from, or anything placed in the view's world. The
     // plugins' world shaders read view 1 as
@@ -4811,8 +4809,8 @@ struct WorldApi {
     // (true: an end whose way out has no room for the skater stays solid), level_out (0: a half-life in
     // seconds, 0 to 1; a skater on its board come out leaning is brought upright, every physics step by what is left of
     // the lean times 1 - 2^(-dt / level_out), at least 10 degrees a second; 0.125 is quick), exact (false: true, the skater comes out exactly
-    // where going through carries it, the level opened at the way out before it gets there, and on its board every
-    // body's velocity its own, turned; false, put out in front of the way out), camera_hold_ms (0, 0 to 5000: as
+    // where going through carries it, the level opened at the way out before it gets there, and on its board or as a
+    // ragdoll every body's velocity its own, turned; false, put out in front of the way out), camera_hold_ms (0, 0 to 5000: as
     // camera.carry's hold_ms), bail_grace_ms (0, 0 to 1000: after a crossing, what the move itself makes of the skater's
     // contacts and pose is not a bail this long, as if nothing were solid while it is moved through), loop_gain (1, 0.9 to 1.1: the fall in the part of the step after the crossing, taken out before the speed
     // is turned, is given back times this; over 1 a fall between two floors' doorways loses a little speed every pass;

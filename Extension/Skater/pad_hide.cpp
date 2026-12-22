@@ -29,7 +29,11 @@ Pad unpacked(std::uint64_t v) noexcept {
     return {static_cast<std::uint32_t>(v & bits18), static_cast<std::uint32_t>(v >> 18 & bits18), static_cast<std::uint32_t>(v >> 36 & bits28)};
 }
 std::uint32_t now_ms() noexcept { return static_cast<std::uint32_t>(GetTickCount64() & bits28) | 1u; }
-bool fresh(const Pad& p, std::uint32_t now) noexcept { return p.at && ((now - p.at) & bits28) <= gap_ms; }
+// (A read stamped by another thread just after `now` was taken is fresh too, not 74 hours old.)
+bool fresh(const Pad& p, std::uint32_t now) noexcept {
+    const auto age = (now - p.at) & bits28;
+    return p.at && (age <= gap_ms || age >= bits28 + 1 - gap_ms);
+}
 struct Control {
     std::mutex mutex;
     std::map<std::string, Hidden, std::less<>> hidden;
@@ -80,9 +84,11 @@ void filter_pad(unsigned user, overlay::GamepadValues& pad) noexcept {
         auto value = slot.load(std::memory_order_acquire);
         for (;;) {
             const auto p = unpacked(value);
-            const auto was = fresh(p, now) ? p.down : 0u;
+            // (After a gap the pad held nothing then, and keeps nothing: a button pressed alone then is the game's.)
+            const bool live = fresh(p, now);
+            const auto was = live ? p.down : 0u;
             // (Looking only: the keystroke's button taken as pressed now, with what the pad held at its last read.)
-            kept = chords_kept(c, pad.look_only ? was | held : held, was, p.kept);
+            kept = chords_kept(c, pad.look_only ? was | held : held, was, live ? p.kept : 0u);
             if (pad.look_only || slot.compare_exchange_weak(value, packed({held, kept, now}), std::memory_order_acq_rel, std::memory_order_acquire))
                 break;
         }

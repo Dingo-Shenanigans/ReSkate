@@ -34,12 +34,11 @@ inline constexpr int most = 2;
 // A view asked for: a camera of the plugin's own (`pose`: rows right, up, back and position; `fov` its vertical field
 // of view in degrees, 0 the game's camera's), or the game's camera of each frame carried through the rigid move that
 // takes `from` to `to` turned by `rotation` (`through`). `clipped`: only what is in front of the plane through
-// `clip_point` is drawn, `clip_normal` pointing at what is (view_clip.h): cut along the plane itself, or, where the game's
-// clipping cannot take it (the plane not facing the way the view looks, seen edge on from far off) and for a view whose
-// `depth` a plugin reads, the view's near plane brought out to the plane where the view's edges meet it nearest, so some
-// of what is behind it, towards the edges, may still be drawn. `clip_strict` (with `opening`, where the near plane is
-// brought out): out to the opening's farthest point along the view instead, so nothing behind the plane is drawn in the
-// opening and what is in front of it nearer than that point is lost. `scale`: the picture's size against the screen's.
+// `clip_point` is drawn, `clip_normal` pointing at what is (view_clip.h): the view's near plane is brought out to that
+// plane where the view's edges meet it nearest, so nothing in front of the plane is lost and some of what is behind it,
+// towards the edges, may still be drawn. `clip_strict` (with `opening`): out to the opening's farthest point along the
+// view instead, so nothing behind the plane is drawn in the opening and what is in front of it nearer than that point is
+// lost. `scale`: the picture's size against the screen's.
 struct Ask {
     bool through{};
     std::array<float, 16> pose{};

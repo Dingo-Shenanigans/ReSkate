@@ -125,7 +125,7 @@ struct Crossing {
     std::uint32_t bail_grace_ms{}; // (Options::bail_grace_ms)
     float level_half_life{};       // (Options::level_out, on the board)
     bool airborne{};               // (on the board) it comes out in the air, not onto the ground: see set_plugin_warp
-    bool hold_level{};             // it comes out onto the ground: a velocity held after is held level (set_plugin_velocity)
+    bool hold_level{};             // on its feet, it comes out onto the ground: a velocity held after is held level (set_plugin_velocity)
     // What a board carried with it off the board is kept out of (set_plugin_warp's WarpClear): the way out's surface, and
     // the ground found in front of a wall's way out. (Not for a crossing made again or a skater put back: clear false.)
     bool clear{};
@@ -162,7 +162,9 @@ bool step(const Skater& skater, Crossing& out) noexcept;
 // (dropped, rolling or falling loose; not in their hands). Its centre and its bodies' mean velocity this step.
 struct Loose {
     Vec centre{}, velocity{};
-    float step_seconds{}; // the game's physics step (0, not known: the time between looks is taken)
+    float step_seconds{};       // the game's physics step (0, not known: the time between looks is taken)
+    std::uint64_t step_number{}; // the game's count of the skater's physics steps (0, not counted: one step since the last look)
+    bool moved{};               // moved by something else since the last look (the skater's warp carried it): not measured from there
 };
 // Where it went through: a point `p` of it goes to to + turn * (p - from), every direction is turned by turn (row-major,
 // as Crossing's); and the way out's surface (a point on it and its normal), which none of it is to be left behind.

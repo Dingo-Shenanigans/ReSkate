@@ -234,6 +234,9 @@ int main() {
             world.world.available = world.world.ready = true;
             world.world.map = WorldMap::bam;
             world.world.supported.assign(world_layers().size(), true);
+            // The high tier is the one the game loaded: its noon is on.
+            for (std::size_t i = 0; i < world_layers().size(); ++i)
+                if (world_layers()[i].key == "bam_high_tod_2_noon") world.world.enabled[i] = true;
             State tod;
             Capture log;
             overlay::CallbacksV3 record;
@@ -259,7 +262,34 @@ int main() {
             for (unsigned slot = 0; slot < 6; ++slot) world.world.choices[time_of_day_layer(WorldMap::bam, slot)] = "off";
             log.calls = 0;
             activate(tod, world, record, "time-of-day", {});
-            check(log.calls == 14 && log.command.ends_with(" default"), "Cycling past the last time returns them all to default");
+            check(log.calls == 7 && log.command == "world bam_tod_7_weathernight default",
+                "Cycling past the last time returns them all to default (the tier's already were: left out)");
+            // A tier not in use goes back to the level's own, never on: forcing it would load it beside the game's.
+            for (auto& choice : world.world.choices) choice = "default";
+            world.world.enabled.assign(world_layers().size(), std::nullopt);
+            for (std::size_t i = 0; i < world_layers().size(); ++i)
+                if (world_layers()[i].key == "bam_high_tod_1_morning") world.world.choices[i] = "on";
+            {
+                const auto lines = time_of_day_commands(world, 2);
+                check(lines.size() == 8 && lines.back() == "world bam_tod_2_noon on" &&
+                          std::find(lines.begin(), lines.end(), "world bam_high_tod_1_morning default") != lines.end() &&
+                          std::none_of(lines.begin(), lines.end(), [](const auto& l) { return l.find("high") != std::string::npos && l.ends_with(" on"); }),
+                      "A tier not in use is put back to the level's own");
+            }
+            for (auto& choice : world.world.choices) choice = "default";
+            // A dedicated server's admin asks the server, as the console's tod does; failing that, short requests.
+            world.world.controlled_by_host = true;
+            world.multiplayer.dedicated = true;
+            world.multiplayer.server_commands = {"tod", "layers"};
+            check(time_of_day_commands(world, 5) == std::vector<std::string>{"mp server tod night"}, "An admin asks the server for the time");
+            world.multiplayer.server_commands = {"layers"};
+            for (const auto& line : time_of_day_commands(world, 5))
+                check(line.starts_with("mp server layers ") && line.size() - std::string_view("mp server ").size() <= 320,
+                      "Each request to the server fits its limit");
+            world.world.controlled_by_host = false;
+            world.multiplayer = {};
+            for (std::size_t i = 0; i < world_layers().size(); ++i)
+                if (world_layers()[i].key == "bam_high_tod_2_noon") world.world.enabled[i] = true;
             // A tier this level does not have is left alone.
             for (std::size_t i = 0; i < world_layers().size(); ++i)
                 if (world_layers()[i].key.starts_with("bam_high_")) world.world.supported[i] = false;

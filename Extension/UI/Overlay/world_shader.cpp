@@ -806,11 +806,12 @@ Drawn ready_layers(Shared& s, Asked& a, UINT64 width, UINT height) {
         drawn.memory[drawn.count] = memory;
         ++drawn.count;
     }
-    // A memory whose layer is gone, keeps none now, or is not drawn (turned off by the player, or refused): let go of, once
-    // the GPU is done with it.
+    // A memory whose layer is gone, keeps none now, or is not drawn (turned off by the player, or refused, or resting in a
+    // game menu): let go of, once the GPU is done with it. (Kept through a menu, it came back with what it held before.)
     s.memories.keep_only(
         [&](std::uint64_t id) {
-            return std::any_of(a.shaders.begin(), a.shaders.end(), [&](const Shader& sh) { return sh.id == id && sh.memory && live(a, sh); });
+            return std::any_of(a.shaders.begin(), a.shaders.end(),
+                               [&](const Shader& sh) { return sh.id == id && sh.memory && live(a, sh) && (in_play || sh.menus); });
         },
         [&](ComPtr<ID3D12Resource>& texture) { retire(s, texture); });
     return drawn;

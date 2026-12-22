@@ -32,8 +32,6 @@ using picture_copy::reads, picture_copy::writes;
 using BuildViews = void* (*)(ViewList* list, void* context);
 using SetCamera = void (*)(void* view, const void* camera);
 using SetNumber = void (*)(void* view, float value); // (the number in xmm1, as the game passes it)
-using SetObliqueFlag = void (*)(void* view, std::uint8_t value);
-using SetObliquePlane = void (*)(void* view, const float* plane);
 using DescribeTexture = void (*)(void* description, const char* name, std::uint32_t type, std::uint32_t format, std::uint32_t width,
                                  std::uint32_t height, std::uint32_t depth, bool sized_by_screen, std::uint64_t scales, bool mips,
                                  std::uint32_t output, void* more);
@@ -81,8 +79,7 @@ struct Slot {
     // The view as last built: for the shaders.
     std::array<float, 12> camera{};
     float focal{}, near_plane{}, fit_x{1}, fit_y{1};
-    bool oblique{};                         // cut along its plane
-    std::array<float, 3> through_to{};      // (through) the way through it was carried by
+    std::array<float, 3> through_from{}, through_to{}; // (through) the way through it was carried by
     std::array<float, 4> through_rotation{0, 0, 0, 1};
     // (The same of the frames before, newest first: the renderer draws a frame some frames after it was built.)
     struct Built {
@@ -211,8 +208,6 @@ struct Fill {
     float camera[36]; // the camera block: 0x90 bytes
     float fov, aspect, near_plane;
     bool nearer, cut, plain;
-    bool oblique;                  // cut along oblique_plane, the near plane left at the game's own
-    alignas(16) float oblique_plane[4]; // (in the camera's measure: nx, ny, nz, d)
     float shadows;
     std::uint16_t id;
     ViewList* list; // the game's list, and the place in it
@@ -231,8 +226,6 @@ bool fill(const Fill& f) noexcept {
         reinterpret_cast<SetNumber>(f.base + build::set_fov_contract.rva)(d, f.fov);
         reinterpret_cast<SetNumber>(f.base + build::set_aspect_contract.rva)(d, f.aspect);
         if (f.nearer) reinterpret_cast<SetNumber>(f.base + build::set_near_contract.rva)(d, f.near_plane);
-        if (f.oblique) reinterpret_cast<SetObliquePlane>(f.base + build::set_oblique_plane_contract.rva)(d, f.oblique_plane);
-        reinterpret_cast<SetObliqueFlag>(f.base + build::set_oblique_flag_contract.rva)(d, f.oblique ? 1 : 0);
         // What the game's streaming takes of the view (its meshes' detail, and what it loads), from the view's own field of
         // view, as 0x3e776e0 works it out: the narrower view asks for the more detail.
         {
@@ -492,10 +485,9 @@ void add_views(State& s, ViewList* list) {
         // The player's own view's camera (rows right, up, back, position; its position in the world and against the
         // view's origin), field of view, shape and near plane.
         std::array<float, 36> block{};
-        float main_fov{}, main_aspect{}, main_near{}, main_far{};
+        float main_fov{}, main_aspect{}, main_near{};
         const bool read = memory::peek(game_view + build::camera_relative_offset, block) && memory::peek(game_view + build::view_fov_offset, main_fov) &&
-                          memory::peek(game_view + build::view_aspect_offset, main_aspect) && memory::peek(game_view + build::view_near_offset, main_near) &&
-                          memory::peek(game_view + build::view_far_offset, main_far);
+                          memory::peek(game_view + build::view_aspect_offset, main_aspect) && memory::peek(game_view + build::view_near_offset, main_near);
         // Three numbers a row: the fourth is nothing the game keeps (it is often no number at all: every view was
         // refused for it, 2026-12-14).
         bool camera_sound = read;
@@ -592,27 +584,27 @@ void add_views(State& s, ViewList* list) {
         f.fov = 2 * std::atan(view_tan);
         f.aspect = aspect;
         f.id = build::added_view_ids[i];
-        // Only what is in front of a plane (view_clip.h): cut along it, or the near plane brought out to it.
+        // Only what is in front of a plane: the near plane brought out to it (view_clip.h).
         if (slot.ask.clipped) {
-            const view_clip::View v{right, up, back, eye, view_tan, aspect, main_near, main_far};
+            const view_clip::View v{right, up, back, eye, view_tan, aspect, main_near};
             const view_clip::Opening o{slot.ask.opening, slot.ask.to, slot.ask.opening_right, slot.ask.opening_up};
-            const auto c = view_clip::choose(v, {slot.ask.clip_point, slot.ask.clip_normal}, slot.ask.depth, slot.ask.clip_strict, o);
-            f.oblique = c.oblique;
-            std::copy(c.plane.begin(), c.plane.end(), f.oblique_plane);
+            const auto c = view_clip::choose(v, {slot.ask.clip_point, slot.ask.clip_normal}, slot.ask.clip_strict, o);
             f.nearer = c.nearer, f.near_plane = c.near_plane;
         }
         // Its camera somewhere else than last frame's by more than a camera moves in one: nothing of last frame's is its.
+        // (A view of an opening alone is aimed at the opening: near it, it turns faster than the game's camera does.)
+        const bool fitted = slot.fit_x == 0;
         const float jump = std::hypot(eye[0] - slot.eye[0], eye[1] - slot.eye[1], eye[2] - slot.eye[2]);
         // (Or turned at once.)
         const float turned_by = std::hypot(back[0] - slot.camera[6], back[1] - slot.camera[7], back[2] - slot.camera[8]);
         // (Or another view than last frame's: from the whole view to an opening's or back, which mostly changes its field of
-        // view; cut along the plane or not; or the way through moved, a doorway put somewhere else.)
-        const bool fitted = slot.fit_x == 0;
+        // view; or the way through moved at once, a doorway put somewhere else, not one carried along by what it is on.)
         const auto& a = slot.ask;
-        const bool moved = std::hypot(a.to[0] - slot.through_to[0], a.to[1] - slot.through_to[1], a.to[2] - slot.through_to[2]) > 0.01f ||
+        const bool moved = std::hypot(a.to[0] - slot.through_to[0], a.to[1] - slot.through_to[1], a.to[2] - slot.through_to[2]) > 0.25f ||
+                           std::hypot(a.from[0] - slot.through_from[0], a.from[1] - slot.through_from[1], a.from[2] - slot.through_from[2]) > 0.25f ||
                            std::abs(a.rotation[0] * slot.through_rotation[0] + a.rotation[1] * slot.through_rotation[1] +
-                                    a.rotation[2] * slot.through_rotation[2] + a.rotation[3] * slot.through_rotation[3]) < 0.99995f;
-        f.cut = !slot.added || jump > 6.0f || turned_by > 0.75f || fitted != was_fitted || f.oblique != slot.oblique || (a.through && moved);
+                                    a.rotation[2] * slot.through_rotation[2] + a.rotation[3] * slot.through_rotation[3]) < 0.999f;
+        f.cut = !slot.added || jump > (fitted ? 6.0f : 3.0f) || turned_by > (fitted ? 0.75f : 0.25f) || fitted != was_fitted || (a.through && moved);
         f.plain = !slot.ask.seen_through;
         f.shadows = std::clamp(slot.ask.shadows, 0.0f, 1.0f);
         f.list = list, f.pointer = l.pointers + l.count, f.count = l.count + 1;
@@ -629,8 +621,7 @@ void add_views(State& s, ViewList* list) {
         slot.game_eye = game_eye;
         slot.why.clear();
         slot.camera = {right[0], right[1], right[2], up[0], up[1], up[2], back[0], back[1], back[2], eye[0], eye[1], eye[2]};
-        slot.oblique = f.oblique;
-        slot.through_to = slot.ask.to, slot.through_rotation = slot.ask.rotation;
+        slot.through_from = slot.ask.from, slot.through_to = slot.ask.to, slot.through_rotation = slot.ask.rotation;
         slot.focal = static_cast<float>(height) * 0.5f / view_tan;
         slot.near_plane = f.nearer ? f.near_plane : main_near;
         std::move_backward(slot.built.begin(), slot.built.end() - 1, slot.built.end());
@@ -653,9 +644,9 @@ void add_views(State& s, ViewList* list) {
                             static_cast<unsigned>(streamed[0]));
             logging::printf(logging::Level::info, logging::Channel::graphics,
                             "World view %zu: added to the game's views as number %u (id %u, %ux%u, field of view %.1f of the game's %.1f "
-                            "degrees, near %.2f of %.2f%s), on thread %lu.",
+                            "degrees, near %.2f of %.2f), on thread %lu.",
                             i + 1, l.count, static_cast<unsigned>(f.id), width, height, f.fov * (180.0f / std::numbers::pi_v<float>), main_fov * (180.0f / std::numbers::pi_v<float>),
-                            f.nearer ? f.near_plane : main_near, main_near, f.oblique ? ", cut along its plane" : "", GetCurrentThreadId());
+                            f.nearer ? f.near_plane : main_near, main_near, GetCurrentThreadId());
         }
         if (!slot.said_unseen && !slot.copies && now - slot.added_at > 3000) {
             slot.said_unseen = true;

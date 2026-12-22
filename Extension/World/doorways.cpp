@@ -301,7 +301,7 @@ Moving moving_now;
 Posted<Moving> loose_moving;
 struct LoosePhysics {
     Vec last{};
-    std::uint64_t last_at{}, placed{};
+    std::uint64_t last_at{}, placed{}, last_step{};
     std::array<std::uint64_t, 2> shut_until{};
 };
 LoosePhysics loose_physics;
@@ -370,6 +370,7 @@ std::string set(std::string_view owner, const End& a, const End& b, const Option
         o.refusals_said = refusals.load(std::memory_order_acquire);
         o.closed_until = {};
         o.told_until = {}, o.in_front_at = {}, o.blocked_said = {-1, -1}, o.near_said_at = 0;
+        o.loose_front_at = {}, o.loose_said = loose_crossings.load(std::memory_order_relaxed);
         o.why.clear();
         holes_failed.store(false, std::memory_order_relaxed);
     }
@@ -589,11 +590,13 @@ bool step_loose(const Loose& thing, LooseCrossing& out) noexcept {
         q.last_at = 0;
         return false;
     }
-    // (Moved by something else since the last step, or not looked at lately: not measured from there.)
-    const bool had_last = q.last_at && now - q.last_at < last_ms && length(sub(thing.centre, q.last)) < moved_most;
+    // (Moved by something else since the last step, or not looked at lately: not measured from there. The time since: the
+    // game's steps since the last look, those not looked at too, or failing that the clock's.)
+    const bool had_last = !thing.moved && q.last_at && now - q.last_at < last_ms && length(sub(thing.centre, q.last)) < moved_most;
     const Vec last = had_last ? q.last : thing.centre;
-    const float since = had_last ? (thing.step_seconds > 0 ? thing.step_seconds : static_cast<float>(now - q.last_at) / 1000.0f) : 0.0f;
-    q.last = thing.centre, q.last_at = now;
+    const std::uint64_t steps = thing.step_number > q.last_step && q.last_step ? std::min<std::uint64_t>(thing.step_number - q.last_step, 30) : 1;
+    const float since = had_last ? (thing.step_seconds > 0 ? thing.step_seconds * static_cast<float>(steps) : static_cast<float>(now - q.last_at) / 1000.0f) : 0.0f;
+    q.last = thing.centre, q.last_at = now, q.last_step = thing.step_number;
     loose_moving.post(Moving{thing.centre, thing.velocity, now});
     for (int i = 0; i < 2; ++i) {
         const auto si = static_cast<std::size_t>(i);
@@ -942,8 +945,8 @@ bool step(const Skater& skater, Crossing& out) noexcept {
                              (t.options.room_check && room.known && !(ground && target[1] <= room.ground_y + middle_up + 0.3f)));
         out.airborne = on_board && !lands;
         // (On its feet, set whole and held a few steps) held as given where it comes out onto the ground: held with
-        // gravity taken off, one walking out of a wall's way out was pushed down into the floor.
-        out.hold_level = lands;
+        // gravity taken off, one walking out of a wall's way out was pushed down into the floor. (Not a ragdoll: it falls.)
+        out.hold_level = lands && !on_board && !skater.ragdoll;
         out.from = middle;
         out.to = target;
         out.clear = true, out.clear_point = b.point, out.clear_normal = b.normal;

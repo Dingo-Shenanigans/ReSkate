@@ -15,6 +15,7 @@ bool overlay_owns{};
 bool fixture_script{};
 bool fixture_countdown{};
 WORD fixture_pad_key = VK_PAD_START;
+WORD fixture_pad_flags = XINPUT_KEYSTROKE_KEYDOWN;
 USHORT fixture_raw_key = VK_ESCAPE;
 }
 #define GetTickCount64 fixture_tick_count
@@ -95,7 +96,7 @@ HRESULT STDMETHODCALLTYPE fake_state(void*, DWORD size, LPVOID data) {
 DWORD WINAPI fake_keystroke(DWORD, DWORD, PXINPUT_KEYSTROKE output) {
     *output = {};
     output->VirtualKey = fixture_pad_key;
-    output->Flags = XINPUT_KEYSTROKE_KEYDOWN;
+    output->Flags = fixture_pad_flags;
     return ERROR_SUCCESS;
 }
 DWORD WINAPI fake_xinput(DWORD, XINPUT_STATE* output) {
@@ -272,6 +273,15 @@ void filter_lanes() {
     assert(capture::captured_keystroke<0>(0, 0, &stroke) == ERROR_SUCCESS && stroke.VirtualKey == VK_PAD_START);
     filter_drops_start = true;
     assert(capture::captured_keystroke<0>(0, 0, &stroke) == ERROR_EMPTY);
+    // (Its repeats and its letting go go with the press, though the filter lets the button through by then.)
+    filter_drops_start = false;
+    fixture_pad_flags = XINPUT_KEYSTROKE_KEYDOWN | XINPUT_KEYSTROKE_REPEAT;
+    assert(capture::captured_keystroke<0>(0, 0, &stroke) == ERROR_EMPTY);
+    fixture_pad_flags = XINPUT_KEYSTROKE_KEYUP;
+    assert(capture::captured_keystroke<0>(0, 0, &stroke) == ERROR_EMPTY);
+    assert(capture::captured_keystroke<0>(0, 0, &stroke) == ERROR_SUCCESS); // (a second letting go: the game's)
+    fixture_pad_flags = XINPUT_KEYSTROKE_KEYDOWN;
+    filter_drops_start = true;
     overlay::pause_game_input(true);
     XINPUT_STATE xbox{}, steam{};
     assert(capture::captured_xinput<0>(0, &xbox) == ERROR_SUCCESS && xbox.Gamepad.wButtons == 0);

@@ -55,7 +55,6 @@ inline constexpr std::uintptr_t camera_world_offset = 0x40;    // float[16]
 inline constexpr std::uintptr_t camera_origin_offset = 0x80;   // float[4]
 inline constexpr std::uintptr_t view_fov_offset = 0x104;       // float, radians
 inline constexpr std::uintptr_t view_near_offset = 0x114;      // float, metres
-inline constexpr std::uintptr_t view_far_offset = 0x118;       // float, metres
 inline constexpr std::uintptr_t view_aspect_offset = 0x11c;    // float
 // What the game's mesh and texture streaming take of each drawn view (read in its code 2026-12-14, 0x50864b0 and
 // 0x3e776e0): a reference field of view at +0x110 and, worked out from it, the factor a view's distances are
@@ -88,16 +87,6 @@ inline constexpr Fingerprint set_aspect_contract{0x3e741a0, {
 inline constexpr Fingerprint set_near_contract{0x3e74470, {
     0xc5,0xfa,0x10,0x81,0x14,0x01,0x00,0x00,0xc5,0xf8,0x2e,0xc1,0x7a,0x02,0x74,0x0f,
     0x83,0x89,0x40,0x01,0x00,0x00,0x0b,0xc5,0xfa,0x11,0x89,0x14,0x01,0x00,0x00,0xc3}};
-// A view's oblique clip plane: 0x3e744a0 sets whether it is used (the byte at view+135), 0x3e744c0 sets the plane (four
-// floats to view+b0, in the camera's measure, what has dot(n, p) + d >= 0 kept); each marks the view changed (+140 |= b).
-// The projection builder (0x3e63ea0, from 0x3e63d30) hands them to 0x3e5db60, which makes the projection's near plane
-// that plane while +135 is set.
-inline constexpr Fingerprint set_oblique_flag_contract{0x3e744a0, {
-    0x38,0x91,0x35,0x01,0x00,0x00,0x74,0x0d,0x83,0x89,0x40,0x01,0x00,0x00,0x0b,0x88,
-    0x91,0x35,0x01,0x00,0x00,0xc3,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc}};
-inline constexpr Fingerprint set_oblique_plane_contract{0x3e744c0, {
-    0xc5,0xf8,0x10,0x02,0xc5,0xf8,0xc2,0x89,0xb0,0x00,0x00,0x00,0x00,0xc5,0xf8,0x50,
-    0xc1,0x83,0xf8,0x0f,0x74,0x0f,0x83,0x89,0x40,0x01,0x00,0x00,0x0b,0xc5,0xf8,0x11}};
 
 // A texture for a view to be drawn into, made as the game makes its own render textures
 // (0x143e9bb04 on): a description filled by 0x3e32dc0(description, name, type, format, width,
@@ -146,7 +135,7 @@ inline constexpr Fingerprint resource_error_own_contract{0x40eb27b, {
     0xdf,0x41,0xb9,0x6e,0x04,0x00,0x00,0x48,0x89,0x4c,0x24,0x30,0x4c,0x8d,0x05,0x92}};
 inline constexpr std::array<std::uintptr_t, 2> resource_errors_shown{0x718fe2c, 0x718fe2d};
 
-inline constexpr std::array<Fingerprint, 12> contracts{build_views_contract, set_camera_contract, set_fov_contract, set_aspect_contract,
-    set_near_contract, set_oblique_flag_contract, set_oblique_plane_contract, make_target_contract, forget_target_contract, describe_texture_contract, resource_error_contract,
+inline constexpr std::array<Fingerprint, 10> contracts{build_views_contract, set_camera_contract, set_fov_contract, set_aspect_contract,
+    set_near_contract, make_target_contract, forget_target_contract, describe_texture_contract, resource_error_contract,
     resource_error_own_contract};
 }

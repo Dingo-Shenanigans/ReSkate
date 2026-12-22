@@ -265,16 +265,22 @@ struct TimeOfDayChange {
 };
 // What forcing time of day `slot` (1 to 7, time_of_day_names' order; 0 the level's own) on `map` sets, in order: the other
 // times' layers first, off (or back to the level's own), then this one's on, so two never load together. Each time's
-// layers go with it: the map's own, and each lighting tier's where `has(layer)` says this level has it. Empty when the map
-// has no seven of its own. (The console's `tod`, the World page's button and the plugins' time_of_day all set these.)
-template <class Has>
-std::vector<TimeOfDayChange> time_of_day_changes(WorldMap map, std::size_t slot, Has&& has) {
+// layers go with it: the map's own, and each lighting tier's where `has(layer)` says this level has it. A tier's are
+// forced only while the tier is in use, one of its seven `loaded(layer)` now: the game loads one tier, by its quality
+// setting, and a layer forced on loads its tier with it; the others' go back to the level's own. Empty when the map has
+// no seven of its own. (The console's `tod`, the World page's button and the plugins' world.set_time all set these.)
+template <class Has, class Loaded>
+std::vector<TimeOfDayChange> time_of_day_changes(WorldMap map, std::size_t slot, Has&& has, Loaded&& loaded) {
     std::vector<TimeOfDayChange> out;
     const auto groups = time_of_day_layers(map);
     if (groups.front().empty() || slot > groups.size()) return out;
+    std::vector<bool> in_use(groups.front().size());
+    for (std::size_t k = 1; k < in_use.size(); ++k)
+        for (const auto& group : groups) in_use[k] = in_use[k] || (has(group[k]) && loaded(group[k]));
     const auto add = [&](const std::vector<std::size_t>& group, const char* mode) {
         for (std::size_t k = 0; k < group.size(); ++k)
-            if (k == 0 || has(group[k])) out.push_back({group[k], mode});
+            if (k == 0) out.push_back({group[k], mode});
+            else if (has(group[k])) out.push_back({group[k], in_use[k] ? mode : "default"});
     };
     for (std::size_t i = 0; i < groups.size(); ++i)
         if (i + 1 != slot) add(groups[i], slot ? "off" : "default");

@@ -186,13 +186,19 @@ int main() {
     // A keystroke's button asked about alone: what the pad holds now is not changed by it.
     assert(read(0x0100).buttons == 0x0100);
     assert(look(0, 0x0010) == 0);           // Start pressed with LB held: kept
-    assert(read(0x0100).buttons == 0x0100); // (nothing followed)
+    assert(read(0x0100).buttons == 0x0100);
     assert(read(0).buttons == 0);
     assert(look(0, 0x0010) == 0x0010);      // alone: the game's
+    assert(look(0, 0x0100) == 0x0100);      // LB looked at: not followed, so...
+    assert(read(0x0110).buttons == 0);      // ...LB and Start come as pressed at once: both kept
+    assert(read(0).buttons == 0);
     // A pad not read for a while: what it held then is not taken as still held.
     assert(read(0x0100).buttons == 0x0100);
     Sleep(300);
     assert(read(0x0110).buttons == 0); // both taken as pressed now: both kept
+    // A kept button is not kept across a gap: let go of meanwhile, and pressed alone after, it is the game's.
+    Sleep(300);
+    assert(read(0x0010).buttons == 0x0010);
     assert(read(0).buttons == 0);
     pad_hide::release("chord");
     assert(!filter);

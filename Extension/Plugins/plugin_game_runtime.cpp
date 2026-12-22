@@ -3319,10 +3319,12 @@ private:
         const auto world = local_profile_world_layers();
         if (world.controlled_by_host) return "the host chooses the time of day";
         if (world.map == WorldMap::none) return "no map is loaded";
-        const auto changes = time_of_day_changes(world.map, slot, [&](std::size_t layer) { return layer < world.supported.size() && world.supported[layer]; });
+        const auto changes = time_of_day_changes(
+            world.map, slot, [&](std::size_t layer) { return layer < world.supported.size() && world.supported[layer]; },
+            [&](std::size_t layer) { return layer < world.enabled.size() && world.enabled[layer].value_or(false); });
         if (changes.empty()) return "this map has no time of day";
         bool saved = true;
-        for (const auto& change : changes) saved = set_local_world_layer(world_layers()[change.layer].key, change.mode) && saved;
+        for (const auto& change : changes) saved = saved && set_local_world_layer(world_layers()[change.layer].key, change.mode);
         return saved ? std::string{} : local_profile_world_layers().feedback;
     }
 

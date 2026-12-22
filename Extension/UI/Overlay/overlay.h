@@ -173,7 +173,8 @@ struct FlightInput {
 // slot (0 to 3), or 4 to 7 for a PlayStation pad the game reads itself (gamepad_hid_slot). Called on
 // whatever thread the game polls from: on each poll that returns a pad, and again on a read a menu's
 // capture empties, shown what the pad holds (whether the filter keeps the menu button). With
-// `look_only` (a keystroke's button alone) it only tells what it would let go of, and follows nothing.
+// `look_only` (a keystroke's button, with what the pad holds as it comes) it only tells what it would let go of, and
+// follows nothing.
 // Plugins' hidden pad controls (Extension/Skater/pad_hide.h, reskate.input.hide). The menu button
 // (Start) stays the pad's own: a filter may let go of it, never press it.
 struct GamepadValues {

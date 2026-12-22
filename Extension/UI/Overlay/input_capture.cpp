@@ -401,7 +401,20 @@ BOOL WINAPI captured_read_file(HANDLE file, LPVOID buffer, DWORD size, LPDWORD b
         const auto found = h.hid_devices.find(file);
         if (found != h.hid_devices.end() && found->second != PlayStationPad::none) {
             read.kind = found->second;
-            read.slot = h.hid_slots.try_emplace(file, dingosdk::overlay::gamepad_hid_slot + (h.hid_slots_given++ & 3u)).first->second;
+            auto slot = h.hid_slots.find(file);
+            if (slot == h.hid_slots.end()) {
+                // (The first of the four no other open handle has; past four, in turn.)
+                unsigned free = dingosdk::overlay::gamepad_hid_slot + (h.hid_slots_given++ & 3u);
+                for (unsigned s = 0; s < 4; ++s) {
+                    const auto candidate = dingosdk::overlay::gamepad_hid_slot + s;
+                    if (std::none_of(h.hid_slots.begin(), h.hid_slots.end(), [&](const auto& e) { return e.second == candidate; })) {
+                        free = candidate;
+                        break;
+                    }
+                }
+                slot = h.hid_slots.emplace(file, free).first;
+            }
+            read.slot = slot->second;
             if (request) h.hid_reads[request] = read;
         }
     }
@@ -411,15 +424,24 @@ BOOL WINAPI captured_read_file(HANDLE file, LPVOID buffer, DWORD size, LPDWORD b
         if (result && request) {
             // (Done at once: handled here, and not again when the game asks how its request went. A report filtered twice
             // was followed as if the filter's own let-go buttons were the pad's.)
+            // (Only if no completion port's waiter took it first: that one handled it.)
             const auto size_read = bytes ? *bytes : static_cast<DWORD>(request->InternalHigh);
+            bool here{};
             {
                 std::lock_guard lock(h.hid_mutex);
-                h.hid_reads.erase(request);
+                here = h.hid_reads.erase(request) == 1;
             }
+            if (here) {
+                handle_hid(read, size_read);
+                hide_hid_dpad(read, size_read);
+                hide_hid_buttons(read, size_read);
+            }
+        } else if (result) {
+            const auto size_read = bytes ? *bytes : 0;
             handle_hid(read, size_read);
             hide_hid_dpad(read, size_read);
             hide_hid_buttons(read, size_read);
-        } else if (result) handle_hid(read, bytes ? *bytes : 0);
+        }
         if (!result && error != ERROR_IO_PENDING && request) complete_hid(request, 0, false, true);
     }
     SetLastError(error);
@@ -1211,20 +1233,39 @@ WORD keystroke_button(WORD key) noexcept {
     default: return 0;
     }
 }
+// Each XInput pad's keystrokes the filter took the press of (XInput's button bits; the triggers above them): their repeats
+// and their letting go are the filter's too, whatever the pad's state says by then.
+std::array<std::atomic<std::uint32_t>, dingosdk::overlay::gamepad_hid_slot> dropped_strokes{};
+constexpr std::uint32_t stroke_left_trigger = 0x10000, stroke_right_trigger = 0x20000;
 // Whether the gamepad filter lets go of a keystroke's button or trigger (a plugin's hidden one, or a chord's kept), asked
-// without its following anything.
-bool filter_drops_keystroke(const XINPUT_KEYSTROKE& stroke) noexcept {
+// without its following anything. `now` is what the pad holds as the keystroke comes (read for it: the keystrokes may be
+// read before the pad's state, and a chord pressed at once comes with both its buttons).
+bool filter_drops_keystroke(const XINPUT_KEYSTROKE& stroke, const XINPUT_GAMEPAD& now) noexcept {
+    if (stroke.UserIndex >= dropped_strokes.size()) return false;
+    const auto key = keystroke_button(stroke.VirtualKey);
+    const std::uint32_t bit = key ? key : stroke.VirtualKey == VK_PAD_LTRIGGER ? stroke_left_trigger :
+                                          stroke.VirtualKey == VK_PAD_RTRIGGER ? stroke_right_trigger : 0;
+    if (!bit) return false;
+    auto& dropped = dropped_strokes[stroke.UserIndex];
+    if (!(stroke.Flags & XINPUT_KEYSTROKE_KEYDOWN) || (stroke.Flags & XINPUT_KEYSTROKE_REPEAT)) {
+        const bool was_dropped = (dropped.load(std::memory_order_acquire) & bit) != 0;
+        if (stroke.Flags & XINPUT_KEYSTROKE_KEYUP) dropped.fetch_and(~bit, std::memory_order_acq_rel);
+        return was_dropped;
+    }
     const auto filter = gamepad_filter().load(std::memory_order_acquire);
-    if (!filter || stroke.UserIndex >= dingosdk::overlay::gamepad_hid_slot) return false;
-    dingosdk::overlay::GamepadValues pad{};
-    pad.look_only = true;
-    pad.buttons = keystroke_button(stroke.VirtualKey);
-    if (stroke.VirtualKey == VK_PAD_LTRIGGER) pad.left_trigger = 255;
-    if (stroke.VirtualKey == VK_PAD_RTRIGGER) pad.right_trigger = 255;
-    if (!pad.buttons && !pad.left_trigger && !pad.right_trigger) return false;
-    const auto asked = pad;
-    filter(stroke.UserIndex, pad);
-    return (asked.buttons & ~pad.buttons) || (asked.left_trigger && !pad.left_trigger) || (asked.right_trigger && !pad.right_trigger);
+    bool drop = false;
+    if (filter) {
+        dingosdk::overlay::GamepadValues pad{};
+        pad.look_only = true;
+        pad.buttons = static_cast<std::uint16_t>(now.wButtons | key);
+        pad.left_trigger = bit == stroke_left_trigger ? std::uint8_t{255} : now.bLeftTrigger;
+        pad.right_trigger = bit == stroke_right_trigger ? std::uint8_t{255} : now.bRightTrigger;
+        filter(stroke.UserIndex, pad);
+        drop = key ? (pad.buttons & key) == 0 : bit == stroke_left_trigger ? pad.left_trigger == 0 : pad.right_trigger == 0;
+    }
+    if (drop) dropped.fetch_or(bit, std::memory_order_acq_rel);
+    else dropped.fetch_and(~bit, std::memory_order_acq_rel);
+    return drop;
 }
 template<std::size_t I>
 DWORD WINAPI captured_keystroke(DWORD user, DWORD reserved, PXINPUT_KEYSTROKE output) {
@@ -1240,7 +1281,10 @@ DWORD WINAPI captured_keystroke(DWORD user, DWORD reserved, PXINPUT_KEYSTROKE ou
     if (result == ERROR_SUCCESS && output && !overlay_input_access) {
         if (const auto hidden = gameplay_hidden_buttons())
             if (keystroke_button(output->VirtualKey) & hidden) { *output = {}; return ERROR_EMPTY; }
-        if (filter_drops_keystroke(*output)) { *output = {}; return ERROR_EMPTY; }
+        XINPUT_STATE now{};
+        if (output->UserIndex < XUSER_MAX_COUNT && input_hooks().xinput_state[I].target)
+            (void)original<DWORD(WINAPI*)(DWORD, XINPUT_STATE*)>(input_hooks().xinput_state[I])(output->UserIndex, &now);
+        if (filter_drops_keystroke(*output, now.Gamepad)) { *output = {}; return ERROR_EMPTY; }
     }
     // VK_PAD_DPAD_DOWN 0x5811, LEFT 0x5812, RIGHT 0x5813 (UP 0x5810 stays), while Dark Pop hides the D-pad.
     if (result == ERROR_SUCCESS && output && !overlay_input_access && output->VirtualKey >= 0x5811 && output->VirtualKey <= 0x5813 &&
