@@ -31,8 +31,9 @@ inline constexpr std::uintptr_t marker_save = 0x544640, marker_return = 0x53e7a0
 inline constexpr std::array<unsigned char, 16> marker_save_prefix{0x48,0x89,0x5c,0x24,0x08,0x57,0x48,0x83,0xec,0x20,0x80,0xb9,0x90,0x00,0x00,0x00};
 inline constexpr std::array<unsigned char, 16> marker_return_prefix{0x40,0x57,0x41,0x54,0x41,0x55,0x41,0x57,0x48,0x83,0xec,0x58,0x4c,0x8b,0xe2,0x48};
 // The controller's owner handle (whose first u64 is the skater's entity), its transition state (0
-// before a return, 1 once one starts) and its own saved transform, which a real return passes.
-inline constexpr std::uintptr_t marker_owner = 0x18, marker_transition = 0x40, marker_transform = 0x50;
+// before a return, 1 once one starts) and its own saved transform, which a real return passes; the
+// position (three floats) is the transform's last row.
+inline constexpr std::uintptr_t marker_owner = 0x18, marker_transition = 0x40, marker_transform = 0x50, marker_position = 0x80;
 
 // A physics world's state (world + world_state) holds the per-body buffers: the velocities, paged
 // (velocity_page is the page in use, each page velocity_page_stride(velocity_count) bytes of 16-byte

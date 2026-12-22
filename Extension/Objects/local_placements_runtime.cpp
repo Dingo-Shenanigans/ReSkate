@@ -11,6 +11,7 @@
 #include "Extension/Skater/no_bail.h"
 #include "Extension/Throwdowns/throwdown_kit.h"
 #include "Extension/Throwdowns/throwdown_relay.h"
+#include "Extension/World/load_wait_limit.h"
 #include "Extension/World/local_world_layers.h"
 #include <algorithm>
 #include <atomic>
@@ -622,7 +623,9 @@ std::uint32_t send_placement_teleport(std::uintptr_t manager, const profile::Pla
     alignas(16) std::array<std::uint64_t, 2> transition{};
     r.transition_ctor(transition.data());
     struct Destroy { decltype(r.transition_destroy) call; void* value; ~Destroy() { call(value); } } destroy{r.transition_destroy, transition.data()};
-    return r.teleport(manager, transform.data(), 1, transition.data());
+    const auto request = r.teleport(manager, transform.data(), 1, transition.data());
+    if (request != UINT32_MAX) load_wait_limit::going_to({transform[12], transform[13], transform[14]});
+    return request;
 }
 
 void update_position_teleport() {
@@ -667,6 +670,7 @@ void update_position_teleport() {
                 "{\"event\":\"position_teleport_equipment_kept\"}");
     }
     const auto request = r.teleport(manager, transform.data(), 1, transition.data());
+    if (request != UINT32_MAX) load_wait_limit::going_to(at);
     dingosdk::logging::event(dingosdk::logging::Channel::objects, dingosdk::Json{{"event", "position_teleport_requested"},
         {"x", at[0]}, {"y", at[1]}, {"z", at[2]}, {"request", request}}.dump().c_str());
 }
