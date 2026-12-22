@@ -719,6 +719,10 @@ if(DINGOSDK_BUILD_PLUGIN_TESTS AND WIN32)
     add_executable(dingosdk_game_view_change_tests Extension/Rendering/Test/game_view_change_tests.cpp)
     target_include_directories(dingosdk_game_view_change_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME game_view_change COMMAND dingosdk_game_view_change_tests)
+    # How a plugin's world view is kept to what is in front of its clip plane (Extension/Rendering/view_clip.h).
+    add_executable(dingosdk_view_clip_tests Extension/Rendering/Test/view_clip_tests.cpp)
+    target_include_directories(dingosdk_view_clip_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME view_clip COMMAND dingosdk_view_clip_tests)
     # Tricks read from the score HUD's values (Extension/Skater/trick_watch.h), what plugins hear.
     add_executable(dingosdk_trick_watch_tests Extension/Skater/Test/trick_watch_tests.cpp Extension/Skater/trick_watch.cpp)
     target_include_directories(dingosdk_trick_watch_tests PRIVATE "${PROJECT_SOURCE_DIR}")

@@ -8,8 +8,9 @@
 namespace dingosdk::world_holes {
 // (Used by doorways.h.) Holes in the level's own collision: a region of space, an oval
 // prism through a surface, inside which the level's still collision is not solid. Every contact the
-// game's physics finds between a moving body (a skater's, a board, anything dynamic) and a still
-// piece of the world (fixed or keyframed, not an actor's unless the hole asks: `objects`) whose point lies inside one of the holes
+// game's physics finds between a moving body and a still piece of the world whose point lies inside one of the holes
+// (moving: a skater's, a board, anything dynamic, or against a fixed piece a keyframed body such as the skater's capsule
+// on foot; still: a fixed or keyframed piece, not an actor's unless the hole asks: `objects`)
 // is switched off before it is solved (Engine/Game/Build/20260929/contact_batches.h); the rest of
 // that piece stays as solid as it was. In a wall's hole, so is every contact of a body whose own centre
 // is in the hole, wherever its point is, but for those that face up or down. Rays and other queries still meet the surface across the

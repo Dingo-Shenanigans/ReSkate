@@ -253,9 +253,9 @@ void measure_heights(GroundTop ground_top) noexcept;
 // a brief interruption outside a menu only suspends drawing after 2.5 s. A layer that asked for it (set's `menus`) goes on
 // being drawn in a menu, the others not.
 void allow(bool playing, bool in_menu = false) noexcept;
-// Whether a layer with a place is drawn in game menus too (set's `menus`): what shows its world views (world_views.h) goes
-// on in a menu then.
-bool drawn_in_menus() noexcept;
+// Whether one of `owner`'s layers with a place is drawn in game menus too (set's `menus`): its world views
+// (world_views.h), which those show, go on in a menu then, and no other plugin's.
+bool drawn_in_menus(std::string_view owner) noexcept;
 
 // Render thread (the overlay), with its graphics: the device, the game's queue and the queues' table (through the
 // overlay's own). Nothing is hooked until a plugin first asks for a world shader.

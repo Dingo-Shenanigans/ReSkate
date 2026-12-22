@@ -102,23 +102,21 @@ inline unsigned time_of_day(const overlay::Model& m) {
     }
     return forced;
 }
-// The console lines that select a time of day (0: the level's own). The others
-// switch off before the new one comes on, so two never load together. A
-// dedicated server's admin sends them to the server as one request.
+// The console lines that select a time of day (0: the level's own), as the
+// console's tod sets it (time_of_day_changes): each lighting tier's layers the
+// level has go with the map's own, and the others switch off before the new one
+// comes on, so two never load together. A dedicated server's admin sends them to
+// the server as one request.
 inline std::vector<std::string> time_of_day_commands(const overlay::Model& m, unsigned next) {
-    std::vector<std::string> commands, pairs;
-    for (unsigned slot = 0; slot < time_of_day_keys.size(); ++slot) {
-        const auto mode = !next ? "default" : slot + 1 == next ? "on" : "off";
-        const auto& key = world_layers()[time_of_day_layer(m.world.map, slot)].key;
-        const auto line = "world " + std::string(key) + " " + mode;
-        if (slot + 1 == next) { commands.push_back(line); pairs.push_back(std::string(key) + "=" + mode); }
-        else { commands.insert(commands.begin(), line); pairs.insert(pairs.begin(), std::string(key) + "=" + mode); }
+    std::vector<std::string> commands;
+    std::string batch = "mp server layers";
+    const auto has = [&](std::size_t layer) { return layer < m.world.supported.size() && m.world.supported[layer]; };
+    for (const auto& change : time_of_day_changes(m.world.map, next, has)) {
+        const auto& key = world_layers()[change.layer].key;
+        commands.push_back("world " + std::string(key) + " " + change.mode);
+        batch += " " + std::string(key) + "=" + change.mode;
     }
-    if (server_can(m.multiplayer, "layers") && m.world.controlled_by_host) {
-        std::string batch = "mp server layers";
-        for (const auto& pair : pairs) batch += " " + pair;
-        return {batch};
-    }
+    if (server_can(m.multiplayer, "layers") && m.world.controlled_by_host) return {batch};
     return commands;
 }
 inline void cycle(std::string& current, const std::vector<std::string>& choices) {

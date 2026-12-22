@@ -225,12 +225,14 @@ inline std::array<std::vector<std::size_t>, 7> time_of_day_layers(WorldMap map) 
     if (map == WorldMap::none) return out;
     constexpr auto none = static_cast<std::size_t>(-1);
     std::vector<std::pair<std::string, std::array<std::size_t, 7>>> stems; // (in the order first met)
+    std::array<std::string, 7> tails;
+    for (std::size_t n = 0; n < tails.size(); ++n) tails[n] = "_tod_" + std::string(time_of_day_names[n]);
     const auto& layers = world_layers();
     for (std::size_t i = 0; i < layers.size(); ++i) {
         if (layers[i].map != map) continue;
         const auto& key = layers[i].key;
-        for (std::size_t n = 0; n < time_of_day_names.size(); ++n) {
-            const auto tail = std::string("_tod_") + std::string(time_of_day_names[n]);
+        for (std::size_t n = 0; n < tails.size(); ++n) {
+            const auto& tail = tails[n];
             if (key.size() <= tail.size() || !key.ends_with(tail)) continue;
             const auto stem = key.substr(0, key.size() - tail.size());
             auto at = std::find_if(stems.begin(), stems.end(), [&](const auto& s) { return s.first == stem; });
@@ -253,6 +255,30 @@ inline std::array<std::vector<std::size_t>, 7> time_of_day_layers(WorldMap map) 
     for (const auto& [stem, slots] : stems)
         if (stem != own && complete(slots))
             for (std::size_t n = 0; n < out.size(); ++n) out[n].push_back(slots[n]);
+    return out;
+}
+
+// A change of a world layer for a time of day.
+struct TimeOfDayChange {
+    std::size_t layer{}; // in world_layers()
+    const char* mode{};  // "on", "off" or "default"
+};
+// What forcing time of day `slot` (1 to 7, time_of_day_names' order; 0 the level's own) on `map` sets, in order: the other
+// times' layers first, off (or back to the level's own), then this one's on, so two never load together. Each time's
+// layers go with it: the map's own, and each lighting tier's where `has(layer)` says this level has it. Empty when the map
+// has no seven of its own. (The console's `tod`, the World page's button and the plugins' time_of_day all set these.)
+template <class Has>
+std::vector<TimeOfDayChange> time_of_day_changes(WorldMap map, std::size_t slot, Has&& has) {
+    std::vector<TimeOfDayChange> out;
+    const auto groups = time_of_day_layers(map);
+    if (groups.front().empty() || slot > groups.size()) return out;
+    const auto add = [&](const std::vector<std::size_t>& group, const char* mode) {
+        for (std::size_t k = 0; k < group.size(); ++k)
+            if (k == 0 || has(group[k])) out.push_back({group[k], mode});
+    };
+    for (std::size_t i = 0; i < groups.size(); ++i)
+        if (i + 1 != slot) add(groups[i], slot ? "off" : "default");
+    if (slot) add(groups[slot - 1], "on");
     return out;
 }
 

@@ -168,7 +168,8 @@ Counts pass_holes(std::uintptr_t batch, const Table& t, Disable off) noexcept {
         const auto records = at<std::uintptr_t>(state + cb::records + group * cb::small_stride);
         const auto bodies = at<std::uintptr_t>(state + cb::contact_bodies + group * cb::large_stride);
         const auto dynamic = at<std::uintptr_t>(state + rb::dynamic_bits);
-        // (Keyframed bodies move too: the skater's capsule on foot is one, moved by the game rather than by contacts.)
+        // (Keyframed bodies move too, the skater's capsule on foot among them: moved by the game, not by contacts. Against
+        // a dynamic body a keyframed one is the still side, as a guarded collision copy or a moving level piece is.)
         const auto keyframed = at<std::uintptr_t>(state + addr::body_motion::keyframed_bits);
         const auto categories = at<std::uintptr_t>(state + rb::shape_categories);
         const auto ring = at<body_contact_read::Ring>(state + rb::position_ring);
@@ -182,10 +183,14 @@ Counts pass_holes(std::uintptr_t batch, const Table& t, Disable off) noexcept {
             const std::uintptr_t j = (i & ~3u) + std::uintptr_t{i};
             const auto body_a = at<std::uint32_t>(bodies + j * 4), body_b = at<std::uint32_t>(bodies + (j + 4) * 4);
             if (body_a >= elements || body_b >= elements) continue;
-            const bool moving_a = ((at<std::uint8_t>(dynamic + (body_a >> 3)) | at<std::uint8_t>(keyframed + (body_a >> 3))) >> (body_a & 7)) & 1;
-            const bool moving_b = ((at<std::uint8_t>(dynamic + (body_b >> 3)) | at<std::uint8_t>(keyframed + (body_b >> 3))) >> (body_b & 7)) & 1;
-            if (moving_a == moving_b) continue;
-            const bool still_second = moving_a; // the still one's side
+            // How much each moves: 2 dynamic, 1 keyframed, 0 fixed. The one that moves more is the mover.
+            const auto motion = [&](std::uint32_t b) {
+                const auto bit = [&](std::uintptr_t bits) { return (at<std::uint8_t>(bits + (b >> 3)) >> (b & 7)) & 1; };
+                return bit(dynamic) ? 2 : bit(keyframed) ? 1 : 0;
+            };
+            const int motion_a = motion(body_a), motion_b = motion(body_b);
+            if (motion_a == motion_b) continue;
+            const bool still_second = motion_a > motion_b; // the still one's side
             const auto body = still_second ? body_b : body_a;
             const bool is_guarded = guards && guarded_bodies::guarded(world, state, body);
             // (No hole held and no guarded body: nothing more of the contact is read.)

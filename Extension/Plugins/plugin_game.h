@@ -1542,7 +1542,7 @@ public:
         owned_body::Handle behind{};
     };
     struct DoorwayOptions {
-        bool holes{true}, floor_fall{false}, room_check{true}, rolling_turn{false}, exact{false};
+        bool holes{true}, floor_fall{false}, room_check{true}, exact{false};
         float floor_angle{30.0f}, level_out{0.0f};
         std::uint32_t reenter_ms{150}, exit_solid_ms{600}, camera_hold_ms{0}, bail_grace_ms{0};
         float loop_gain{1.0f}, exit_centring{0.0f}, exit_margin{0.1f};

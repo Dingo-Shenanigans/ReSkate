@@ -55,6 +55,7 @@ inline constexpr std::uintptr_t camera_world_offset = 0x40;    // float[16]
 inline constexpr std::uintptr_t camera_origin_offset = 0x80;   // float[4]
 inline constexpr std::uintptr_t view_fov_offset = 0x104;       // float, radians
 inline constexpr std::uintptr_t view_near_offset = 0x114;      // float, metres
+inline constexpr std::uintptr_t view_far_offset = 0x118;       // float, metres
 inline constexpr std::uintptr_t view_aspect_offset = 0x11c;    // float
 // What the game's mesh and texture streaming take of each drawn view (read in its code 2026-12-14, 0x50864b0 and
 // 0x3e776e0): a reference field of view at +0x110 and, worked out from it, the factor a view's distances are

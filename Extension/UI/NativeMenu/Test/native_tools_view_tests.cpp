@@ -243,7 +243,8 @@ int main() {
             };
             check(time_of_day_available(world, record) && time_of_day(world) == 0, "Time of day starts at the level's default");
             activate(tod, world, record, "time-of-day", {});
-            check(log.calls == 7 && log.command == "world bam_tod_1_morning on", "Cycling selects Morning last, after the others are off");
+            check(log.calls == 14 && log.command == "world bam_high_tod_1_morning on",
+                "Cycling selects Morning last, after the others are off, the high tier's with the map's own");
             for (unsigned slot = 0; slot < time_of_day_keys.size(); ++slot)
                 world.world.choices[time_of_day_layer(WorldMap::bam, slot)] = slot == 4 ? "on" : "off";
             check(time_of_day(world) == 5, "A single forced layer reads back as that time");
@@ -258,7 +259,14 @@ int main() {
             for (unsigned slot = 0; slot < 6; ++slot) world.world.choices[time_of_day_layer(WorldMap::bam, slot)] = "off";
             log.calls = 0;
             activate(tod, world, record, "time-of-day", {});
-            check(log.calls == 7 && log.command.ends_with(" default"), "Cycling past the last time returns all seven to default");
+            check(log.calls == 14 && log.command.ends_with(" default"), "Cycling past the last time returns them all to default");
+            // A tier this level does not have is left alone.
+            for (std::size_t i = 0; i < world_layers().size(); ++i)
+                if (world_layers()[i].key.starts_with("bam_high_")) world.world.supported[i] = false;
+            for (auto& choice : world.world.choices) choice = "default";
+            log.calls = 0;
+            activate(tod, world, record, "time-of-day", {});
+            check(log.calls == 7 && log.command == "world bam_tod_1_morning on", "Without the tier, the map's own seven alone");
             world.world.controlled_by_host = true;
             log.calls = 0;
             activate(tod, world, record, "time-of-day", {});

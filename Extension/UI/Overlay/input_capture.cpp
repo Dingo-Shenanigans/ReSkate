@@ -158,9 +158,12 @@ HeldInput& held_input() { static auto* value = new HeldInput; return *value; }
 
 struct InputCaptureHooks {
     Hook hid_attributes, read_file, overlapped, overlapped_ex, completion, completion_ex, close_handle;
-    struct HidRead { HANDLE file; void* buffer; DWORD capacity; PlayStationPad kind; };
+    struct HidRead { HANDLE file; void* buffer; DWORD capacity; PlayStationPad kind; unsigned slot{}; };
     std::mutex hid_mutex;
     std::map<HANDLE, PlayStationPad> hid_devices;
+    // Each PlayStation pad's slot for the gamepad filter (overlay.h gamepad_hid_slot on), so two are followed apart.
+    std::map<HANDLE, unsigned> hid_slots;
+    unsigned hid_slots_given{};
     std::map<OVERLAPPED*, HidRead> hid_reads;
     Hook register_raw;
     Hook async_key, key, keyboard, raw_data, raw_buffer, capture, release_capture, cursor, show_cursor, physical_cursor, cursor_position;
@@ -198,7 +201,6 @@ native_input_source::PublishedAtomic<dingosdk::overlay::GamepadFilter>& gamepad_
     static native_input_source::PublishedAtomic<dingosdk::overlay::GamepadFilter> value{};
     return value;
 }
-inline constexpr unsigned hid_filter_slot = 3; // the filter's pad slot for native PlayStation pads
 // Whether the gamepad filter keeps the menu button held on a pad from the game, as pad_hide keeps the last button of a
 // chord: then a capture does not pass it either (menu_controls_pass). A plugin's menu opened by a chord ending in it
 // takes the input as it opens, and the button, still held, reached the game from there. Shown the pad on each read a
@@ -245,7 +247,7 @@ void neutral_hid(const InputCaptureHooks::HidRead& read, DWORD size) {
     }
     // Options, the report's Start, stays as the pad has it (the bit the branch above clears for the
     // challenge panel), unless the gamepad filter keeps it.
-    const bool kept = capture && filter_keeps_menu(hid_filter_slot, physical->buttons, physical->left_trigger, physical->right_trigger);
+    const bool kept = capture && filter_keeps_menu(read.slot, physical->buttons, physical->left_trigger, physical->right_trigger);
     if (capture && menu_controls_pass() && !kept && (physical->buttons & input::menu_button)) data[sense_full ? 8 : 5] |= 0x20;
     refresh_playstation_bluetooth_crc(bytes, size);
     static std::atomic<bool> reported{};
@@ -316,7 +318,7 @@ void filter_hid(const InputCaptureHooks::HidRead& read, DWORD size) noexcept {
     auto pad = before;
     replace_pad(input::PadOutputs::playstation, pad);
     const auto replaced = pad.buttons;
-    if (filter) filter(hid_filter_slot, pad);
+    if (filter) filter(read.slot, pad);
     const PlayStationGamepad replacement{input::preserve_menu_button(before.buttons, pad.buttons),
         pad.left_trigger, pad.right_trigger, pad.left_x, pad.left_y, pad.right_x, pad.right_y};
     if (replace_playstation_report(read.kind, bluetooth, bytes, size, replacement)) refresh_playstation_bluetooth_crc(bytes, size);
@@ -399,13 +401,25 @@ BOOL WINAPI captured_read_file(HANDLE file, LPVOID buffer, DWORD size, LPDWORD b
         const auto found = h.hid_devices.find(file);
         if (found != h.hid_devices.end() && found->second != PlayStationPad::none) {
             read.kind = found->second;
+            read.slot = h.hid_slots.try_emplace(file, dingosdk::overlay::gamepad_hid_slot + (h.hid_slots_given++ & 3u)).first->second;
             if (request) h.hid_reads[request] = read;
         }
     }
     const auto result = original<decltype(&ReadFile)>(h.read_file)(file, buffer, size, bytes, request);
     const auto error = GetLastError();
     if (read.kind != PlayStationPad::none) {
-        if (result) handle_hid(read, bytes ? *bytes : request ? static_cast<DWORD>(request->InternalHigh) : 0);
+        if (result && request) {
+            // (Done at once: handled here, and not again when the game asks how its request went. A report filtered twice
+            // was followed as if the filter's own let-go buttons were the pad's.)
+            const auto size_read = bytes ? *bytes : static_cast<DWORD>(request->InternalHigh);
+            {
+                std::lock_guard lock(h.hid_mutex);
+                h.hid_reads.erase(request);
+            }
+            handle_hid(read, size_read);
+            hide_hid_dpad(read, size_read);
+            hide_hid_buttons(read, size_read);
+        } else if (result) handle_hid(read, bytes ? *bytes : 0);
         if (!result && error != ERROR_IO_PENDING && request) complete_hid(request, 0, false, true);
     }
     SetLastError(error);
@@ -444,6 +458,7 @@ BOOL WINAPI captured_close_handle(HANDLE file) {
         std::lock_guard lock(h.hid_mutex);
         if (h.hid_devices.erase(file))
             std::erase_if(h.hid_reads, [&](const auto& entry) { return entry.second.file == file; });
+        h.hid_slots.erase(file);
     }
     return original<decltype(&CloseHandle)>(h.close_handle)(file);
 }
@@ -1176,6 +1191,41 @@ DWORD WINAPI captured_capabilities(DWORD user, DWORD flags, XINPUT_CAPABILITIES*
     }
     return result;
 }
+// A keystroke's button (XInput's bit), or 0.
+WORD keystroke_button(WORD key) noexcept {
+    switch (key) {
+    case VK_PAD_A: return XINPUT_GAMEPAD_A;
+    case VK_PAD_B: return XINPUT_GAMEPAD_B;
+    case VK_PAD_X: return XINPUT_GAMEPAD_X;
+    case VK_PAD_Y: return XINPUT_GAMEPAD_Y;
+    case VK_PAD_RSHOULDER: return XINPUT_GAMEPAD_RIGHT_SHOULDER;
+    case VK_PAD_LSHOULDER: return XINPUT_GAMEPAD_LEFT_SHOULDER;
+    case VK_PAD_DPAD_UP: return XINPUT_GAMEPAD_DPAD_UP;
+    case VK_PAD_DPAD_DOWN: return XINPUT_GAMEPAD_DPAD_DOWN;
+    case VK_PAD_DPAD_LEFT: return XINPUT_GAMEPAD_DPAD_LEFT;
+    case VK_PAD_DPAD_RIGHT: return XINPUT_GAMEPAD_DPAD_RIGHT;
+    case VK_PAD_START: return XINPUT_GAMEPAD_START;
+    case VK_PAD_BACK: return XINPUT_GAMEPAD_BACK;
+    case VK_PAD_LTHUMB_PRESS: return XINPUT_GAMEPAD_LEFT_THUMB;
+    case VK_PAD_RTHUMB_PRESS: return XINPUT_GAMEPAD_RIGHT_THUMB;
+    default: return 0;
+    }
+}
+// Whether the gamepad filter lets go of a keystroke's button or trigger (a plugin's hidden one, or a chord's kept), asked
+// without its following anything.
+bool filter_drops_keystroke(const XINPUT_KEYSTROKE& stroke) noexcept {
+    const auto filter = gamepad_filter().load(std::memory_order_acquire);
+    if (!filter || stroke.UserIndex >= dingosdk::overlay::gamepad_hid_slot) return false;
+    dingosdk::overlay::GamepadValues pad{};
+    pad.look_only = true;
+    pad.buttons = keystroke_button(stroke.VirtualKey);
+    if (stroke.VirtualKey == VK_PAD_LTRIGGER) pad.left_trigger = 255;
+    if (stroke.VirtualKey == VK_PAD_RTRIGGER) pad.right_trigger = 255;
+    if (!pad.buttons && !pad.left_trigger && !pad.right_trigger) return false;
+    const auto asked = pad;
+    filter(stroke.UserIndex, pad);
+    return (asked.buttons & ~pad.buttons) || (asked.left_trigger && !pad.left_trigger) || (asked.right_trigger && !pad.right_trigger);
+}
 template<std::size_t I>
 DWORD WINAPI captured_keystroke(DWORD user, DWORD reserved, PXINPUT_KEYSTROKE output) {
     const auto result = original<DWORD(WINAPI*)(DWORD, DWORD, PXINPUT_KEYSTROKE)>(
@@ -1188,27 +1238,9 @@ DWORD WINAPI captured_keystroke(DWORD user, DWORD reserved, PXINPUT_KEYSTROKE ou
     // The buttons a plugin keeps from the game: their presses and releases are not the game's either (a
     // menu of the game's that reads keystrokes, not the pad's state, still opened on them).
     if (result == ERROR_SUCCESS && output && !overlay_input_access) {
-        if (const auto hidden = gameplay_hidden_buttons()) {
-            WORD bit = 0;
-            switch (output->VirtualKey) {
-            case VK_PAD_A: bit = XINPUT_GAMEPAD_A; break;
-            case VK_PAD_B: bit = XINPUT_GAMEPAD_B; break;
-            case VK_PAD_X: bit = XINPUT_GAMEPAD_X; break;
-            case VK_PAD_Y: bit = XINPUT_GAMEPAD_Y; break;
-            case VK_PAD_RSHOULDER: bit = XINPUT_GAMEPAD_RIGHT_SHOULDER; break;
-            case VK_PAD_LSHOULDER: bit = XINPUT_GAMEPAD_LEFT_SHOULDER; break;
-            case VK_PAD_DPAD_UP: bit = XINPUT_GAMEPAD_DPAD_UP; break;
-            case VK_PAD_DPAD_DOWN: bit = XINPUT_GAMEPAD_DPAD_DOWN; break;
-            case VK_PAD_DPAD_LEFT: bit = XINPUT_GAMEPAD_DPAD_LEFT; break;
-            case VK_PAD_DPAD_RIGHT: bit = XINPUT_GAMEPAD_DPAD_RIGHT; break;
-            case VK_PAD_START: bit = XINPUT_GAMEPAD_START; break;
-            case VK_PAD_BACK: bit = XINPUT_GAMEPAD_BACK; break;
-            case VK_PAD_LTHUMB_PRESS: bit = XINPUT_GAMEPAD_LEFT_THUMB; break;
-            case VK_PAD_RTHUMB_PRESS: bit = XINPUT_GAMEPAD_RIGHT_THUMB; break;
-            default: break;
-            }
-            if (bit & hidden) { *output = {}; return ERROR_EMPTY; }
-        }
+        if (const auto hidden = gameplay_hidden_buttons())
+            if (keystroke_button(output->VirtualKey) & hidden) { *output = {}; return ERROR_EMPTY; }
+        if (filter_drops_keystroke(*output)) { *output = {}; return ERROR_EMPTY; }
     }
     // VK_PAD_DPAD_DOWN 0x5811, LEFT 0x5812, RIGHT 0x5813 (UP 0x5810 stays), while Dark Pop hides the D-pad.
     if (result == ERROR_SUCCESS && output && !overlay_input_access && output->VirtualKey >= 0x5811 && output->VirtualKey <= 0x5813 &&

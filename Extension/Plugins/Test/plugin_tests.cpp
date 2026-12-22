@@ -569,9 +569,9 @@ struct FakeGame final : Game {
         }
         const auto& a = (*pair)[0];
         const auto& b = (*pair)[1];
-        calls.push_back(std::format("doorways {} {:.1f} {:.1f} {:.2f} {:.2f} and {:.1f} {:.1f} {:.2f} {:.2f} holes {} fall {} room {} rolling {} exact {} level {:.1f} floor {:.0f} reenter {} hold {} grace {}", plugin,
+        calls.push_back(std::format("doorways {} {:.1f} {:.1f} {:.2f} {:.2f} and {:.1f} {:.1f} {:.2f} {:.2f} holes {} fall {} room {} objects {} exact {} level {:.1f} floor {:.0f} reenter {} hold {} grace {}", plugin,
                                     a.half_width, a.half_height, a.least_out, a.most_out, b.half_width, b.half_height, b.least_out, b.most_out, o.holes,
-                                    o.floor_fall, o.room_check, o.rolling_turn, o.exact, o.level_out, o.floor_angle, o.reenter_ms, o.camera_hold_ms, o.bail_grace_ms) +
+                                    o.floor_fall, o.room_check, o.objects, o.exact, o.level_out, o.floor_angle, o.reenter_ms, o.camera_hold_ms, o.bail_grace_ms) +
                         std::format(" gain {:.2f} centring {:.1f} margin {:.2f} unstick {} keep_floor {}", o.loop_gain, o.exit_centring, o.exit_margin, o.unstick,
                                     o.keep_floor) +
                         (o.keep_loaded ? " keep_loaded" : "") + (o.carry ? "" : " not_carried") +
@@ -8483,7 +8483,7 @@ void plugins_link_two_doorways() {
         assert(reskate.world.doorways({E(0), E(5)}))
         local a, b = E(0), E(5)
         a.least_out, b.most_out = 7.5, 20
-        assert(reskate.world.doorways({a, b}, {holes = false, floor_fall = true, room_check = false, rolling_turn = true, exact = true, level_out = 0.5, floor_angle = 45, reenter_ms = 300, exit_solid_ms = 0, camera_hold_ms = 400, bail_grace_ms = 120}))
+        assert(reskate.world.doorways({a, b}, {holes = false, floor_fall = true, room_check = false, objects = true, exact = true, level_out = 0.5, floor_angle = 45, reenter_ms = 300, exit_solid_ms = 0, camera_hold_ms = 400, bail_grace_ms = 120}))
         local sizeless = E(0)
         sizeless.half_width = nil
         assert(not pcall(reskate.world.doorways, {sizeless, E(5)}), "a doorway's size is given")
@@ -8517,14 +8517,14 @@ void plugins_link_two_doorways() {
     ticks(host, environment, 1);
     running(host, "doors", environment);
     check(environment.logged("[doors] doors"), "Doorways' calls work\n" + environment.all());
-    check(game.called("doorways doors 0.5 1.0 0.00 0.00 and 0.5 1.0 0.00 0.00 holes true fall false room true rolling false exact false level 0.0 floor 30 reenter 150 hold 0 grace 0 "
+    check(game.called("doorways doors 0.5 1.0 0.00 0.00 and 0.5 1.0 0.00 0.00 holes true fall false room true objects false exact false level 0.0 floor 30 reenter 150 hold 0 grace 0 "
                       "gain 1.00 centring 0.0 margin 0.10 unstick false keep_floor false"),
           "Doorways open the openings and check for room, and do nothing else unless asked\n" + environment.all());
-    check(game.called("holes true fall false room true rolling false exact false level 0.0 floor 30 reenter 150 hold 0 grace 0 "
+    check(game.called("holes true fall false room true objects false exact false level 0.0 floor 30 reenter 150 hold 0 grace 0 "
                       "gain 1.01 centring 12.0 margin 0.20 unstick true keep_floor true"),
           "Doorways' loop gain, exit centring and margin, unstick and keep_floor reach the game\n" + environment.all());
-    check(game.called("doorways doors 0.5 1.0 7.50 0.00 and 0.5 1.0 0.00 20.00 holes false fall true room false rolling true exact true level 0.5 floor 45 reenter 300 hold 400 grace 120"),
-          "Each doorway's speeds and the options reach the game\n" + environment.all());
+    check(game.called("doorways doors 0.5 1.0 7.50 0.00 and 0.5 1.0 0.00 20.00 holes false fall true room false objects true exact true level 0.5 floor 45 reenter 300 hold 400 grace 120"),
+          "Each doorway's speeds and the options, objects among them, reach the game\n" + environment.all());
     check(game.called(" solid 0"), "exit_solid_ms reaches the game\n" + environment.all());
     check(game.called("doorways doors none"), "nil ends the doorways");
     check(std::count_if(game.calls.begin(), game.calls.end(), [](const std::string& call) { return call.starts_with("doorways doors"); }) == 4,
@@ -8690,7 +8690,7 @@ void plugins_reach_cruise_and_read_the_mouse() {
         assert(reskate.input.hide({right_stick = true, right_stick_click = true}))
         -- Buttons kept from the game by name; Start never is.
         assert(reskate.input.hide({buttons = {"y", "b"}}))
-        assert(not pcall(reskate.input.hide, {buttons = {"start"}}), "Start always reaches the game")
+        assert(not pcall(reskate.input.hide, {buttons = {"start"}}), "Start alone always reaches the game")
         -- Raw button masks are accepted here; the native gate must remove Start from both masks.
         reskate.input.game_buttons(0xffff, 0xffff, false)
         reskate.input.game_buttons(0, 0, false)

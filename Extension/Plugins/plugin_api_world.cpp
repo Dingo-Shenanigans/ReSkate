@@ -4197,8 +4197,8 @@ struct WorldApi {
     }
     // input.hide({left_trigger = true, right_trigger = true, left_x = "grinding", chords = {{"lb", "start"}}}): those kept
     // from the game while asked; nil or {} gives them back. chords: up to four, of two to four buttons each: one pressed
-    // while the rest of its chord is held is kept from the game until it is let go of (Start too: pressed alone, or before
-    // the rest, it reaches the game as ever).
+    // while the rest of its chord is held is kept from the game until it is let go of, given back or not (Start too:
+    // pressed alone, or before the rest, it reaches the game as ever). All plugins' chords together are at most 16.
     static int input_hide(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "input", "reskate.input.hide");
@@ -4689,17 +4689,20 @@ struct WorldApi {
     // `opening = {right, up}` in it (the doorway's half width and half height at `to`, as vectors, each 0.05 to 50 m long) the view takes in
     // only that opening, all its picture's pixels going to it and no more of the world drawn: a shader then finds a
     // pixel's place in the picture by the pixel's direction and the view's camera, not by the screen's position.
-    // `clip`: only what is in front of the plane through `point` is drawn, `normal` pointing at what is; the view's near
-    // plane is brought out to it where the view's edges meet it nearest, so some of what is behind it may still be drawn
-    // where it is seen slantwise. With `strict = true` (a through with an opening only) it is brought out to the
-    // opening's farthest point: nothing behind the plane is drawn in the opening, and what is in front of it nearer than
-    // that point is left out (the back of a wall behind a doorway's far side seen slantwise). `scale`: its
+    // `clip`: only what is in front of the plane through `point` is drawn, `normal` pointing at what is: the view is cut
+    // along the plane itself, nothing behind it drawn and nothing in front of it lost. Where that cannot be (the plane
+    // not facing the way the view looks, or seen edge on from far off) and for a view with `depth`, its near plane is
+    // brought out to the plane where the view's edges meet it nearest instead, so some of what is behind it may still be
+    // drawn where it is seen slantwise; with `strict = true` (a through with an opening only) it is then brought out to
+    // the opening's farthest point: nothing behind the plane is drawn in the opening, and what is in front of it nearer
+    // than that point is left out (the back of a wall behind a doorway's far side seen slantwise). `scale`: its
     // picture's size against the game's (0.125 to 1; 0.5 unless given; both views together at most the screen's size, their
     // scales' squares adding up to 1 at most). `keep_ms`: how long its texture is kept after it was last drawn (0 to
     // 120000; 5000 unless given), for a view that comes and goes to come back without the game making it anew (the
     // scene's depth is lost to the world shaders for a moment each time it is). For its cost a view may leave
     // out: `shadows` (0 to 1: how far its sun shadows reach against the game's own view's, 0 none) and `seen_through`
-    // (false: no particles, glass or flares in it). `depth` (false unless given): the depth it was drawn with given to the
+    // (false: no particles, glass or flares in it). `depth` (false unless given; a clipped view then has its near plane
+    // brought out rather than being cut along its plane, so its depth is a plain one): the depth it was drawn with given to the
     // world shaders too, as reskate_view_a_depth (t10) and reskate_view_b_depth (t11): how far off what each of its pixels
     // shows is, for a shadow cast from a light the view is drawn from, or anything placed in the view's world. The
     // plugins' world shaders read view 1 as
@@ -4805,8 +4808,7 @@ struct WorldApi {
     // reenter_ms (150, 0 to 5000: an end is not gone into again this soon after something came out of it), exit_solid_ms
     // (600, 0 to 5000: put out in front of the way out, not exact, its surface is solid this long, so nothing is pulled
     // back into it), room_check
-    // (true: an end whose way out has no room for the skater stays solid), rolling_turn (no longer used: a skater on its
-    // board is always turned whole), level_out (0: a half-life in
+    // (true: an end whose way out has no room for the skater stays solid), level_out (0: a half-life in
     // seconds, 0 to 1; a skater on its board come out leaning is brought upright, every physics step by what is left of
     // the lean times 1 - 2^(-dt / level_out), at least 10 degrees a second; 0.125 is quick), exact (false: true, the skater comes out exactly
     // where going through carries it, the level opened at the way out before it gets there, and on its board every
@@ -4824,8 +4826,10 @@ struct WorldApi {
     // each end as round a player, collision and all, as its own teleport loads where it is going first: a far end is
     // there to come out into; two places of the game's sixteen), carry (true: false, a crossing is told by doorway_state
     // but the skater is not moved, turned or carried with the camera, for the plugin to move it its own way; the openings
-    // stay open as ever, so it goes into the surface first). The skater's centre is its pelvis and its speed its
-    // bodies' own. Refused in a session whose host turned teleporting or boosts off (as skater.set_velocity is), in a
+    // stay open as ever, so it goes into the surface first; nor is the board). The skater's centre is its pelvis and its
+    // speed its bodies' own. On its board or in a ragdoll the skater is turned whole; on its feet, about the upright. With
+    // carry, the skater's board goes through on its own too while the skater is off it and away from it (dropped,
+    // rolling or falling loose), its speed held to the way out's least_out and most_out as the skater's. Refused in a session whose host turned teleporting or boosts off (as skater.set_velocity is), in a
     // competition, and while a throwdown runs. An end may also have `behind`: a guarded collision copy of this plugin's
     // (world.physics.copy_collision), what is beyond the other end put behind this one, solid while the skater goes
     // into this end. At most four calls a tick (nil, letting the pair go, always). True, or false and why.
@@ -4876,7 +4880,6 @@ struct WorldApi {
             flag("floor_fall", options.floor_fall);
             flag("objects", options.objects);
             flag("room_check", options.room_check);
-            flag("rolling_turn", options.rolling_turn);
             flag("exact", options.exact);
             options.floor_angle = static_cast<float>(number_option(L, 2, "floor_angle", 30, 0, 60, "floor_angle is 0 to 60 degrees"));
             options.reenter_ms = static_cast<std::uint32_t>(number_option(L, 2, "reenter_ms", 150, 0, 5000, "reenter_ms is 0 to 5000"));

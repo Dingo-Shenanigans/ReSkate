@@ -1556,9 +1556,9 @@ public:
         return trainer::plugin_flip_speed(plugin, factor, 300);
     }
     std::string hide_pad(std::string_view plugin, const PadHidden& h) override {
-        if (!pad_hide::available()) return "hiding pad controls is unavailable for this game build";
-        pad_hide::hide(plugin, {h.left_trigger, h.right_trigger, h.left_x_grinding, h.right_stick, h.left_stick_click, h.right_stick_click,
-            static_cast<std::uint16_t>(h.buttons & ~input::menu_button), h.chords});
+        if (const char* why = pad_hide::hide(plugin, {h.left_trigger, h.right_trigger, h.left_x_grinding, h.right_stick, h.left_stick_click,
+                                                      h.right_stick_click, static_cast<std::uint16_t>(h.buttons & ~input::menu_button), h.chords}))
+            return why;
         return {};
     }
     std::optional<Vec3> board_spin() override { return skater_events::board_spin(); }
@@ -1999,7 +1999,7 @@ public:
             }
         }
         doorways::Options o;
-        o.holes = options.holes, o.floor_fall = options.floor_fall, o.room_check = options.room_check, o.rolling_turn = options.rolling_turn, o.exact = options.exact;
+        o.holes = options.holes, o.floor_fall = options.floor_fall, o.room_check = options.room_check, o.exact = options.exact;
         o.floor_angle = options.floor_angle, o.level_out = options.level_out, o.reenter_ms = options.reenter_ms, o.camera_hold_ms = options.camera_hold_ms;
         o.exit_solid_ms = options.exit_solid_ms;
         o.bail_grace_ms = options.bail_grace_ms;
@@ -2868,9 +2868,9 @@ public:
         const auto play = world_shader::detail::play_input(base != 0, world_playing, in_menu, replay, ui.placing);
         world_shader::allow(play.playing, play.menu);
         // (A second view of the world only when the world shaders that show it are drawn: in play, while an object is placed,
-        // and in the replay editor; and in a game menu while a world shader is drawn in menus too.)
-        const bool allow_views = base && ready && (!play.menu || world_shader::drawn_in_menus());
-        world_views::allow(allow_views);
+        // and in the replay editor; and in a game menu, a plugin's whose world shader is drawn in menus too.)
+        world_views::allow(base && ready, play.menu);
+        const bool allow_views = base && ready && !play.menu;
         // Expire requests even while a menu owns the view. Hook setup can stall, so do it here on the
         // client tick, outside the calling plugin's time budget, and only if a plugin needs it.
         world_views::view_requests().publish(zooms_, shifts_, allow_views, GetTickCount64, [&] {
@@ -3319,20 +3319,10 @@ private:
         const auto world = local_profile_world_layers();
         if (world.controlled_by_host) return "the host chooses the time of day";
         if (world.map == WorldMap::none) return "no map is loaded";
-        const auto groups = time_of_day_layers(world.map);
-        if (groups.front().empty()) return "this map has no time of day";
-        // The others switch off before the new one comes on, so two never load together. (A tier's layer only where this
-        // level has it.)
+        const auto changes = time_of_day_changes(world.map, slot, [&](std::size_t layer) { return layer < world.supported.size() && world.supported[layer]; });
+        if (changes.empty()) return "this map has no time of day";
         bool saved = true;
-        const auto set = [&](std::size_t layer, bool own, const char* mode) {
-            if (!own && (layer >= world.supported.size() || !world.supported[layer])) return;
-            saved = set_local_world_layer(world_layers()[layer].key, mode) && saved;
-        };
-        for (std::size_t i = 0; i < groups.size(); ++i)
-            if (i + 1 != slot)
-                for (std::size_t k = 0; k < groups[i].size(); ++k) set(groups[i][k], k == 0, slot ? "off" : "default");
-        if (slot)
-            for (std::size_t k = 0; k < groups[slot - 1].size(); ++k) set(groups[slot - 1][k], k == 0, "on");
+        for (const auto& change : changes) saved = set_local_world_layer(world_layers()[change.layer].key, change.mode) && saved;
         return saved ? std::string{} : local_profile_world_layers().feedback;
     }
 

@@ -44,12 +44,13 @@ void set_plugin_cruise(float speed, bool may_slow) noexcept;
 // velocity the game's own state keeps (a fall's, a dive's) is set or added to as well. With `hold_off_board` (a set one, not
 // added): off the board it is set again for that many physics steps after the first, gravity taken off it
 // each step, so the game's own on-foot and ragdoll states, which work their velocity out from how far the
-// skater moved, take it up rather than what a warp's jump made of it. With `spin` (world axis times rad/s), the first
+// skater moved, take it up rather than what a warp's jump made of it; with `hold_level`, set again as given, no gravity
+// taken off (one coming out onto the ground). With `spin` (world axis times rad/s), the first
 // step turns the skater as one piece about its middle at that rate as well. One asked while a warp waits, or still
 // waiting when one is asked, is that warp's: given after it, and dropped if the warp is refused.
 // Returns the velocity's number (for cancel_plugin_velocity), 0 when it is not one.
 std::uint64_t set_plugin_velocity(const std::array<float, 3>& velocity, bool add, std::uint32_t hold_off_board = 0,
-                                  const std::array<float, 3>* spin = nullptr) noexcept;
+                                  const std::array<float, 3>* spin = nullptr, bool hold_level = false) noexcept;
 // A plugin's warp (reskate.skater.warp): the local skater and its board moved as one rigid
 // piece by the next physics step, within 250 ms: a point p of them goes to turn * (p - from) + to, and
 // their velocities and spins are turned with them. turn is a proper rotation, row-major. Empty when it
@@ -68,7 +69,7 @@ std::uint64_t set_plugin_velocity(const std::array<float, 3>& velocity, bool add
 // clear: off the board, what a board carried with the skater (one in their hands, or going along under or with them) is
 // kept out of where it comes out: the surface of the way out (a point on it and its normal), and the ground in front of a
 // wall's way out (its height), when there is one. The skater's own place is the caller's; the board is carried by the
-// skater's turn, which off the board is about the upright alone, and out of a floor's way out a board rolling under the
+// skater's turn, which on foot is about the upright alone, and out of a floor's way out a board rolling under the
 // skater came out under the floor. A board with a body behind either is lifted out of it, whole, by at most 1.5 m.
 struct WarpClear {
     std::array<float, 3> point{}, normal{};
