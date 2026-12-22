@@ -155,7 +155,7 @@ inline constexpr float ground_above = 1.0f, ground_below = 4.0f;
 class StallClock {
 public:
     static constexpr float still_for = 3.0f, moved = 0.02f;
-    // Once a frame while the world is at low or as good as that; reset() otherwise.
+    // Once a frame for as long as its caller watches the shares; reset() to begin again.
     bool step(float meshes, float textures, float seconds) noexcept {
         // Written so that a share that is no number counts as a move.
         if (!begun_ || !(std::abs(meshes - meshes_) <= moved && std::abs(textures - textures_) <= moved)) {
