@@ -295,9 +295,16 @@ void update_world_layers(std::uintptr_t manager, std::uint64_t now) {
     // except that on a custom map "on" is honoured; anything else there is still "off".
     // A custom map may say what a layer is while the player's choice for it is "default"
     // (its manifest row's worldLayers): a map made of a seasonal layer's content has it on.
+    // A lighting tier's time layers are left at the level's own while the tier is not in use, whatever time was picked
+    // (time_of_day_left_out), told from what the level had loaded before any was changed (original).
+    if (r.tod_map != map) r.tod_map = map, r.tod_layers = time_of_day_layers(map);
+    const auto left_out = time_of_day_left_out(r.tod_layers, [&](std::size_t layer) {
+        const auto slot = world_leaf(static_cast<unsigned>(layer));
+        return slot < r.original.size() && r.original[slot].value_or(false);
+    });
     const auto choice_of = [&](unsigned i) -> std::string {
         const auto& key = world_layers()[i].key;
-        std::string choice = r.model.choices[i];
+        std::string choice = left_out[i] ? std::string("default") : r.model.choices[i];
         if (choice == "default")
             if (auto declared = world_layer_map_default(key); !declared.empty()) choice = std::move(declared);
         if (!world_layer_kept_off(key)) return choice;

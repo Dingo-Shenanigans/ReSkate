@@ -84,11 +84,13 @@ void filter_pad(unsigned user, overlay::GamepadValues& pad) noexcept {
         auto value = slot.load(std::memory_order_acquire);
         for (;;) {
             const auto p = unpacked(value);
-            // (After a gap the pad held nothing then, and keeps nothing: a button pressed alone then is the game's.)
+            // (After a gap the pad held nothing then: a button pressed alone then is the game's. One it kept before the
+            // gap stays kept while it is still held, as ever until let go of: forgotten in a hitch of the game, Start held
+            // on after LB was let go of opened the pause menu.)
             const bool live = fresh(p, now);
             const auto was = live ? p.down : 0u;
             // (Looking only: the keystroke's button taken as pressed now, with what the pad held at its last read.)
-            kept = chords_kept(c, pad.look_only ? was | held : held, was, live ? p.kept : 0u);
+            kept = chords_kept(c, pad.look_only ? was | held : held, was, p.kept);
             if (pad.look_only || slot.compare_exchange_weak(value, packed({held, kept, now}), std::memory_order_acq_rel, std::memory_order_acquire))
                 break;
         }

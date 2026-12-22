@@ -263,18 +263,34 @@ int main() {
             log.calls = 0;
             activate(tod, world, record, "time-of-day", {});
             check(log.calls == 7 && log.command == "world bam_tod_7_weathernight default",
-                "Cycling past the last time returns them all to default (the tier's already were: left out)");
-            // A tier not in use goes back to the level's own, never on: forcing it would load it beside the game's.
+                "Cycling past the last time returns them all to default (the tier's already were default: left out)");
+            // Every tier the level has is given the time picked, in use or not, so one the game takes up later has it too
+            // (where the choices are applied, a tier not in use is left at the level's own: time_of_day_left_out).
             for (auto& choice : world.world.choices) choice = "default";
             world.world.enabled.assign(world_layers().size(), std::nullopt);
             for (std::size_t i = 0; i < world_layers().size(); ++i)
                 if (world_layers()[i].key == "bam_high_tod_1_morning") world.world.choices[i] = "on";
             {
                 const auto lines = time_of_day_commands(world, 2);
-                check(lines.size() == 8 && lines.back() == "world bam_tod_2_noon on" &&
-                          std::find(lines.begin(), lines.end(), "world bam_high_tod_1_morning default") != lines.end() &&
-                          std::none_of(lines.begin(), lines.end(), [](const auto& l) { return l.find("high") != std::string::npos && l.ends_with(" on"); }),
-                      "A tier not in use is put back to the level's own");
+                check(lines.size() == 14 && lines.back() == "world bam_high_tod_2_noon on" &&
+                          std::find(lines.begin(), lines.end(), "world bam_tod_2_noon on") != lines.end() &&
+                          std::find(lines.begin(), lines.end(), "world bam_high_tod_1_morning off") != lines.end(),
+                      "A tier not loaded now is given the time too");
+            }
+            // Where the choices are applied: a tier none of whose seven the level had is left at its own, the map's own
+            // seven never; one whose noon it had is in use, between two times too, when nothing of it is loaded.
+            {
+                const auto layers = time_of_day_layers(WorldMap::bam);
+                std::vector<bool> had(world_layers().size());
+                const auto was_loaded = [&](std::size_t layer) { return static_cast<bool>(had[layer]); };
+                auto left_out = time_of_day_left_out(layers, was_loaded);
+                check(layers.front().size() >= 2 && left_out[layers[0][1]] && left_out[layers[4][1]] &&
+                          std::none_of(layers.begin(), layers.end(), [&](const auto& time) { return static_cast<bool>(left_out[time[0]]); }),
+                      "A tier the level did not have is left out, the map's own never");
+                for (std::size_t i = 0; i < world_layers().size(); ++i)
+                    if (world_layers()[i].key == "bam_high_tod_2_noon") had[i] = true;
+                left_out = time_of_day_left_out(layers, was_loaded);
+                check(std::none_of(left_out.begin(), left_out.end(), [](bool out) { return out; }), "A tier the level had is in use");
             }
             for (auto& choice : world.world.choices) choice = "default";
             // A dedicated server's admin asks the server, as the console's tod does; failing that, short requests.

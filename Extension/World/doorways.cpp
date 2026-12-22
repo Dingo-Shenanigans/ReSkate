@@ -13,6 +13,7 @@
 #include <format>
 #include <mutex>
 #include <numbers>
+#include <optional>
 
 namespace dingosdk::doorways {
 namespace {
@@ -32,6 +33,9 @@ constexpr std::uint64_t armed_ms = 400; // the centre in front of an end's openi
 constexpr std::uint64_t told_ms = 1000; // (carry off) after a crossing told, its end opened as deep as its hole this long
 constexpr float unseen_most = 1.5f;   // (so found) no farther behind the surface than this, m: the level is opened that deep
 constexpr float opening_more = 0.25f; // the centre goes through this far past the opening's rectangle too, m
+// A loose thing gone in over an opening while it could not go through falls behind the surface (the level is open there,
+// under it too): carried later from at most this far below the opening, lifted back onto it, m.
+constexpr float sunk_most = 1.5f;
 constexpr float hole_more = 0.1f;     // the level is opened this far past the opening's rectangle, m
 constexpr float hole_front = 0.3f;    // and this far in front of its surface, m
 // (behind) What is kept of the world beyond a doorway reaches this far past the opening on every side, and this far more
@@ -622,15 +626,40 @@ bool step_loose(const Loose& thing, LooseCrossing& out) noexcept {
             if (d1 > 0) q.back_in[si] = false;
             continue;
         }
-        // (Gone in while it could not go through, and behind it still: through now, whichever way it moves.)
-        bool through = swept || (q.back_in[si] && d1 < 0 && d1 > -unseen_most && over_opening(thing.centre));
+        // (Gone in while it could not go through, and behind it still: through now, whichever way it moves. Sunk below the
+        // opening meanwhile, a board waiting by a skater at a wall's, it is lifted straight up onto it, by the least that
+        // puts it 0.1 m inside, at most sunk_most, and carried as from there: asked to be level with the opening still, a
+        // slow one by a skater lying at an opening on the ground fell out of it and was lost.)
+        const auto lift_onto = [&](const Vec& p) -> std::optional<float> {
+            if (over_opening(p)) return 0.0f;
+            const Vec rel = sub(p, a.point);
+            float lo = 0.0f, hi = sunk_most;
+            const auto keep = [&](float at, float rise, float half) {
+                if (std::abs(rise) < 1e-4f) {
+                    if (!(std::abs(at) <= half + opening_more)) lo = 1.0f, hi = 0.0f;
+                    return;
+                }
+                const float s0 = (-(half - 0.1f) - at) / rise, s1 = (half - 0.1f - at) / rise;
+                lo = std::max(lo, std::min(s0, s1)), hi = std::min(hi, std::max(s0, s1));
+            };
+            keep(dot(rel, a.right), a.right[1], a.half_width);
+            keep(dot(rel, a.up), a.up[1], a.half_height);
+            // (Still behind the surface once lifted: a slope's comes up toward its front.)
+            if (a.normal[1] > 1e-4f) hi = std::min(hi, -dot(rel, a.normal) / a.normal[1] - 0.01f);
+            if (!(lo <= hi)) return std::nullopt;
+            return lo;
+        };
+        bool through = swept;
+        float lifted = 0.0f;
+        if (!through && q.back_in[si] && d1 < 0 && d1 > -unseen_most)
+            if (const auto s = lift_onto(thing.centre)) through = true, lifted = *s;
         q.back_in[si] = false;
         // (Not opened: against the surface over the opening and going into it.)
         if (!through && !t.holes_on && d1 > -0.2f && std::abs(x_now) <= a.half_width && std::abs(y_now) <= a.half_height)
             through = d1 < 0.25f + std::max(0.0f, approach) * 0.05f && approach > 0.3f;
         if (!through || way_out_blocked(t, 1 - i)) continue;
         out.turn = carried_matrix(a, b);
-        out.from = a.point, out.to = b.point;
+        out.from = sub(a.point, Vec{0.0f, lifted, 0.0f}), out.to = b.point;
         out.out_point = b.point, out.out_normal = b.normal;
         // Its speed as the skater's (step): what gravity gave it after its centre passed a floor's surface, falling into
         // it, taken out before the turn and given back after times loop_gain, then the way out's least and most and the

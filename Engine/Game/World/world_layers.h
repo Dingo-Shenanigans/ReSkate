@@ -265,26 +265,40 @@ struct TimeOfDayChange {
 };
 // What forcing time of day `slot` (1 to 7, time_of_day_names' order; 0 the level's own) on `map` sets, in order: the other
 // times' layers first, off (or back to the level's own), then this one's on, so two never load together. Each time's
-// layers go with it: the map's own, and each lighting tier's where `has(layer)` says this level has it. A tier's are
-// forced only while the tier is in use, one of its seven `loaded(layer)` now: the game loads one tier, by its quality
-// setting, and a layer forced on loads its tier with it; the others' go back to the level's own. Empty when the map has
-// no seven of its own. (The console's `tod`, the World page's button and the plugins' world.set_time all set these.)
-template <class Has, class Loaded>
-std::vector<TimeOfDayChange> time_of_day_changes(WorldMap map, std::size_t slot, Has&& has, Loaded&& loaded) {
+// layers go with it: the map's own, and each lighting tier's where `has(layer)` says this level has it, in use or not, so
+// a tier the game takes up later (another quality setting) has the time too. Where the choices are applied, a tier not
+// in use is left at the level's own (time_of_day_left_out). Empty when the map has no seven of its own. (The console's
+// `tod`, the World page's button, the plugins' world.set_time and a dedicated server's `tod` all set these.)
+template <class Has>
+std::vector<TimeOfDayChange> time_of_day_changes(WorldMap map, std::size_t slot, Has&& has) {
     std::vector<TimeOfDayChange> out;
     const auto groups = time_of_day_layers(map);
     if (groups.front().empty() || slot > groups.size()) return out;
-    std::vector<bool> in_use(groups.front().size());
-    for (std::size_t k = 1; k < in_use.size(); ++k)
-        for (const auto& group : groups) in_use[k] = in_use[k] || (has(group[k]) && loaded(group[k]));
     const auto add = [&](const std::vector<std::size_t>& group, const char* mode) {
         for (std::size_t k = 0; k < group.size(); ++k)
-            if (k == 0) out.push_back({group[k], mode});
-            else if (has(group[k])) out.push_back({group[k], in_use[k] ? mode : "default"});
+            if (k == 0 || has(group[k])) out.push_back({group[k], mode});
     };
     for (std::size_t i = 0; i < groups.size(); ++i)
         if (i + 1 != slot) add(groups[i], slot ? "off" : "default");
     if (slot) add(groups[slot - 1], "on");
+    return out;
+}
+// The lighting tiers' time layers left at the level's own where the choices are applied, whatever was chosen for them:
+// those of a tier not in use, none of its seven loaded as the level had them before ReSkate changed any
+// (`was_loaded(layer)`). The game loads one tier, by its quality setting, and a layer forced on loads its tier with it:
+// forced beside the game's, a second tier was loaded. Told from what the level had, not what is loaded now, so a tier
+// between two times (the old one gone, the new not yet asked for) is still in use: told from what was loaded when the
+// time was picked, it went back to the level's own noon under a forced night. Indexed as world_layers(); `layers` as
+// time_of_day_layers gives them.
+template <class WasLoaded>
+std::vector<bool> time_of_day_left_out(const std::array<std::vector<std::size_t>, 7>& layers, WasLoaded&& was_loaded) {
+    std::vector<bool> out(world_layers().size());
+    for (std::size_t k = 1; k < layers.front().size(); ++k) {
+        bool in_use = false;
+        for (const auto& time : layers) in_use = in_use || was_loaded(time[k]);
+        if (!in_use)
+            for (const auto& time : layers) out[time[k]] = true;
+    }
     return out;
 }
 

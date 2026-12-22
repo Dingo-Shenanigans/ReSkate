@@ -196,7 +196,12 @@ int main() {
     assert(read(0x0100).buttons == 0x0100);
     Sleep(300);
     assert(read(0x0110).buttons == 0); // both taken as pressed now: both kept
-    // A kept button is not kept across a gap: let go of meanwhile, and pressed alone after, it is the game's.
+    // A kept button stays kept across a gap (a hitch of the game) while it is still held: LB let go of meanwhile, Start
+    // held on is not the game's.
+    Sleep(300);
+    assert(read(0x0010).buttons == 0);
+    assert(read(0).buttons == 0);
+    // Nothing kept before a gap: a button pressed alone after it is the game's.
     Sleep(300);
     assert(read(0x0010).buttons == 0x0010);
     assert(read(0).buttons == 0);

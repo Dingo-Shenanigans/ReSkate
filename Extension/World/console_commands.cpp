@@ -244,8 +244,7 @@ void register_world_commands(Commands &registry) {
         }
         // (Each time's layers with it: the map's own, and each lighting tier's where this level has it.)
         const auto changes = time_of_day_changes(
-            m.world.map, slot, [&](std::size_t layer) { return layer < m.world.supported.size() && m.world.supported[layer]; },
-            [&](std::size_t layer) { return layer < m.world.enabled.size() && m.world.enabled[layer].value_or(false); });
+            m.world.map, slot, [&](std::size_t layer) { return layer < m.world.supported.size() && m.world.supported[layer]; });
         if (changes.empty()) { out(m.world.map == WorldMap::none ? "error: Load a map first." : "error: This map has no time-of-day layers."); return; }
         bool saved = true;
         for (const auto &change : changes) saved = saved && set_local_world_layer(world_layers()[change.layer].key, change.mode);

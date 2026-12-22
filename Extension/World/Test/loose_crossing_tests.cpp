@@ -2,6 +2,7 @@
 // it would ask of the game answered here. Timed by the real clock, every step taken at once: an end shut after something
 // came out of it stays shut for all of a run.
 #include "Extension/World/doorways.h"
+#include "Extension/World/loose_rules.h"
 #include "Extension/Multiplayer/Hud/native_party.h"
 #include "Extension/Profile/local_profile_runtime.h"
 #include "Extension/Skater/client_source_spawn.h"
@@ -38,17 +39,28 @@ void check(bool ok, const std::string& why) {
 }
 constexpr float dt = 1.0f / 60.0f;
 
+float length(const Vec& v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
+
 // A board: its centre and velocity, moved a step at a time under gravity, and carried as the caller of step_loose carries
 // it (every point to + turn * (p - from), the velocity turned and `added` given, put out in front of the way out by 5 cm).
+// After each crossing the caller's settle looks at it for 150 ms (9 steps here) and puts it out again where
+// loose::put_back says the game put it back: the game here never does, so each it says is one too many (`pulled`).
 struct Board {
     Vec centre{}, velocity{};
     std::uint64_t step{1};
     bool by_skater{}, moved{};
-    int crossings{};
+    int crossings{}, pulled{};
+    int settle_left{};
+    Vec before{}, after{}, seen{};
     LooseCrossing last{};
     bool step_once(bool gravity = true) {
         if (gravity) velocity[1] -= 9.81f * dt;
         for (int k = 0; k < 3; ++k) centre[k] += velocity[k] * dt;
+        if (settle_left > 0) {
+            --settle_left;
+            if (loose::put_back(seen, centre, before, after, length(velocity) + 9.81f * 0.15f, dt)) ++pulled;
+            seen = centre;
+        }
         LooseCrossing c;
         const bool through = step_loose(Loose{centre, velocity, dt, ++step, moved, by_skater}, c);
         moved = false;
@@ -59,11 +71,14 @@ struct Board {
                 p[r] += c.turn[r * 3 + k] * (centre[k] - c.from[k]);
                 v[r] += c.turn[r * 3 + k] * velocity[k];
             }
+        before = centre;
         for (int k = 0; k < 3; ++k) centre[k] = c.to[k] + p[k], velocity[k] = v[k] + c.added[k];
         float in_front = 0;
         for (int k = 0; k < 3; ++k) in_front += (centre[k] - c.out_point[k]) * c.out_normal[k];
         if (in_front < 0.05f)
             for (int k = 0; k < 3; ++k) centre[k] += c.out_normal[k] * (0.05f - in_front);
+        after = seen = centre;
+        settle_left = 9;
         last = c;
         ++crossings;
         return true;
@@ -164,6 +179,74 @@ void away_from_the_skater_as_ever() {
     check(through && b.centre[0] > 39.0f, "through the wall's opening");
     end("test");
 }
+// Falling round between a floor's opening and a ceiling's over it for 10 s, faster every pass: never taken for put back by
+// the settle, never deeper behind either surface than the level is opened.
+void a_board_falls_round_for_ten_seconds() {
+    for (const float gap : {3.0f, 5.0f}) {
+        const End floor{{0, 0, 0}, {0, 1, 0}, {1, 0, 0}, 1.0f, 1.0f};
+        const End ceiling{{0, gap, 0}, {0, -1, 0}, {1, 0, 0}, 1.0f, 1.0f};
+        hold(floor, ceiling, 150);
+        Board b{{0.2f, gap * 0.5f, 0.1f}, {}};
+        const auto at = " with the openings " + std::to_string(gap) + " m apart";
+        for (int i = 0; i < 600; ++i) {
+            (void)b.step_once();
+            check(b.centre[1] > -1.5f && b.centre[1] < gap + 1.5f, "lost after " + std::to_string(b.crossings) + " crossings" + at);
+        }
+        check(b.crossings >= 10, "round and round" + at);
+        check(b.pulled == 0, std::to_string(b.pulled) + " times taken for put back" + at);
+        end("test");
+    }
+}
+// Two walls' openings facing each other 2 m apart, a board rolling round between them for 3 s.
+void a_board_rolls_round_between_close_walls() {
+    const End near_wall{{0, 1, 0}, {0, 0, 1}, {1, 0, 0}, 1.0f, 1.0f};
+    const End far_wall{{0, 1, 2}, {0, 0, -1}, {1, 0, 0}, 1.0f, 1.0f};
+    for (const float speed : {6.0f, 8.0f, 11.0f}) {
+        hold(near_wall, far_wall, 150);
+        Board b{{0.2f, 1.0f, 1.0f}, {0, 0, -speed}};
+        const auto at = " at " + std::to_string(speed) + " m/s";
+        for (int i = 0; i < 180; ++i) {
+            (void)b.step_once(false);
+            check(b.centre[2] > -1.5f && b.centre[2] < 3.5f, "lost after " + std::to_string(b.crossings) + " crossings" + at);
+        }
+        check(b.crossings >= static_cast<int>(speed), "round and round" + at);
+        check(b.pulled == 0, std::to_string(b.pulled) + " times taken for put back" + at);
+        end("test");
+    }
+}
+// What the game does do: a body put back where it went in the step after it came out is put out again; one moving on, or
+// one flying back round toward the way in, is not.
+void a_body_the_game_put_back() {
+    const loose::Point before{0.0f, 1.0f, -0.05f}, after{40.0f, 1.0f, 0.05f};
+    check(loose::put_back(after, {0.0f, 1.0f, -0.1f}, before, after, 3.0f, dt), "back at the way in: put out again");
+    check(!loose::put_back(after, {40.0f, 1.0f, 0.1f}, before, after, 3.0f, dt), "moving on: left");
+    check(!loose::put_back({20.5f, 1.0f, 0.05f}, {20.0f, 1.0f, 0.05f}, before, after, 30.0f, dt), "fast, nearer its old place: left");
+    check(!loose::put_back(after, {39.9f, 1.0f, 0.05f}, {39.8f, 1.0f, 0.05f}, after, 3.0f, dt), "old and new places too close to tell");
+}
+// A slow board rolling into a wall's opening on the ground by a skater lying in front of it, with no ground behind the
+// surface (the level opened there): it waits by them, falls, and goes through once clear of them, out of the other at
+// the opening, not below it.
+void a_slow_board_by_a_lying_skater() {
+    const End door{{0, 1, 0}, {0, 0, 1}, {1, 0, 0}, 1.0f, 1.0f}; // (its lower edge on the ground, y 0)
+    const End other{{40, 1, 0}, {0, 0, 1}, {1, 0, 0}, 1.0f, 1.0f};
+    for (const float hips_out : {0.3f, 0.6f})
+        for (const float speed : {1.0f, 2.0f}) {
+            hold(door, other, 150);
+            const loose::Point hips{0.2f, 0.3f, hips_out};
+            Board b{{0.2f, 0.05f, hips_out}, {0, 0, -speed}};
+            const auto at = " (hips " + std::to_string(hips_out) + " m out, " + std::to_string(speed) + " m/s)";
+            bool waited = false;
+            for (int i = 0; i < 180 && !b.crossings; ++i) {
+                b.by_skater = loose::by_skater(b.centre, hips);
+                waited = waited || (b.by_skater && in_front_of(door, b.centre) < 0);
+                (void)b.step_once(in_front_of(door, b.centre) < 0);
+            }
+            check(waited, "gone in by the skater" + at);
+            check(b.crossings == 1, "through once clear of them" + at);
+            check(b.centre[0] > 39.0f && b.centre[1] >= 0.05f && b.centre[1] <= 2.0f, "out of the other at the opening" + at);
+            end("test");
+        }
+}
 }
 
 int main() {
@@ -174,6 +257,10 @@ int main() {
         taken_along_by_the_skater();
         in_and_out_by_the_skater();
         away_from_the_skater_as_ever();
+        a_board_falls_round_for_ten_seconds();
+        a_board_rolls_round_between_close_walls();
+        a_body_the_game_put_back();
+        a_slow_board_by_a_lying_skater();
     } catch (const std::exception& e) {
         std::cerr << "FAILED: " << e.what() << '\n';
         return 1;

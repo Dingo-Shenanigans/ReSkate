@@ -71,7 +71,7 @@ inline bool can_park(const overlay::Model& m, const overlay::CallbacksV3& cb) {
     return m.world.map == WorldMap::bam && m.parks.available && !parks_locked(m) && cb.queue_console_command;
 }
 // Time of day is a group of seven world layers per map, "<map>_tod_<n>", with
-// each lighting tier's seven in use (time_of_day_changes). The selector forces
+// each lighting tier's seven the level has (time_of_day_changes). The selector forces
 // one on and the others off; Default returns them all to the level's own choice.
 inline constexpr std::array<const char*, 7> time_of_day_keys{
     "1_morning", "2_noon", "3_afternoon", "4_evening", "5_night", "6_weatherday", "7_weathernight"};
@@ -103,8 +103,8 @@ inline unsigned time_of_day(const overlay::Model& m) {
     return forced;
 }
 // The console lines that select a time of day (0: the level's own), as the
-// console's tod sets it (time_of_day_changes): each lighting tier's layers in use
-// go with the map's own, and the others switch off before the new one comes on,
+// console's tod sets it (time_of_day_changes): each lighting tier's layers the level
+// has go with the map's own, and the others switch off before the new one comes on,
 // so two never load together; a layer already as wanted is left out. A dedicated
 // server's admin asks the server for the time, as the console's tod does, or
 // failing that sends the layers in requests short enough for it.
@@ -115,8 +115,7 @@ inline std::vector<std::string> time_of_day_commands(const overlay::Model& m, un
     const bool batched = m.world.controlled_by_host && server_can(m.multiplayer, "layers");
     std::vector<std::string> commands;
     const auto has = [&](std::size_t layer) { return layer < m.world.supported.size() && m.world.supported[layer]; };
-    const auto loaded = [&](std::size_t layer) { return layer < m.world.enabled.size() && m.world.enabled[layer].value_or(false); };
-    for (const auto& change : time_of_day_changes(m.world.map, next, has, loaded)) {
+    for (const auto& change : time_of_day_changes(m.world.map, next, has)) {
         const auto& key = world_layers()[change.layer].key;
         if (change.layer < m.world.choices.size() && m.world.choices[change.layer] == change.mode) continue;
         if (!batched) {

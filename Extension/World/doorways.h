@@ -182,8 +182,9 @@ struct LooseCrossing {
 // opening, the level opened there round it too; where it is not opened, coming up against it). Not into one whose way out
 // has no room. Not by the end it came out of, for reenter_ms, nor while it is `by_skater`, whose own crossing may
 // take it along: gone in over the opening then, it goes through once neither holds, if it is still behind the surface
-// over the opening (as the skater who goes back into the way out it came out of); a warp of the skater's that took it
-// along (`moved`) forgets that. Carried exactly: what is turned and moved is the caller's.
+// over the opening (as the skater who goes back into the way out it came out of; sunk below the opening meanwhile, by at
+// most 1.5 m, it is carried as from the opening, lifted straight up onto it); a warp of the skater's that took it along
+// (`moved`) forgets that. Carried exactly: what is turned and moved is the caller's.
 bool step_loose(const Loose& thing, LooseCrossing& out) noexcept;
 // Any thread: whether a pair is held now (two relaxed loads and a clock read).
 bool active() noexcept;
