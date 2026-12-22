@@ -412,7 +412,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI DingoSDKDebugInitialize() {
         (void)dingosdk::texture_handle_guard::install(r.base);
         (void)dingosdk::reference_list_guard::install(r.base);
         (void)dingosdk::physics_wake_guard::install(r.base);
-        (void)dingosdk::load_wait_limit::install(r.base);
+        if (dingosdk::load_wait_limit::install(r.base)) (void)dingosdk::placement_physics::watch_markers(r.base);
         (void)dingosdk::streaming_copy_guard::install(r.base);
         (void)dingosdk::load_error_guard::install(r.base);
         (void)dingosdk::texture_handle_limit::install(r.base);

@@ -1,7 +1,9 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 
 // How long a black screen waits for the world to load, and for how much of it (load_wait_limit.h).
 namespace dingosdk::load_wait_limit {
@@ -9,6 +11,8 @@ namespace dingosdk::load_wait_limit {
 inline constexpr std::uint32_t none = 0, low = 1, high = 3;
 // Seconds in front of the black screen until low is enough, and until textures are not waited for.
 inline constexpr float low_is_enough = 10.0f, textures_can_wait = 20.0f;
+// And until ground at the spot the skater goes to is enough, whatever else is still to come.
+inline constexpr float ground_is_enough = 5.0f;
 // The longest limit, in seconds, of a wait that is shortened. The game gives more to what it knows to
 // be slow, such as the load of a map that asks for 180 s; those keep all of it. A wait with no limit
 // (0 or less) is shortened too: nothing else would end it.
@@ -24,8 +28,11 @@ constexpr float frame_time(float seconds) noexcept { return seconds > 0.0f ? (st
 // the wait ends, whatever the game answers. `only_textures`: the map's sections round the skater
 // are in and nothing but textures is short of low (meshes: meshes_there). Until then there may be no
 // ground or nothing to see there, and the wait goes on for low, up to the game's own limit.
-constexpr std::uint32_t quality_taken(std::uint32_t asked, float waited, bool stalled, bool only_textures) noexcept {
-    if (stalled || (waited >= textures_can_wait && only_textures)) return none;
+// `grounded`: there is ground at the spot the skater goes to (Destination), so they have something to
+// stand on while the rest comes in, a section of the map the game still calls missing included.
+constexpr std::uint32_t quality_taken(std::uint32_t asked, float waited, bool stalled, bool only_textures,
+                                      bool grounded) noexcept {
+    if (stalled || (waited >= textures_can_wait && only_textures) || (waited >= ground_is_enough && grounded)) return none;
     if (waited >= low_is_enough) return (std::min)(asked, low);
     return asked;
 }
@@ -67,6 +74,38 @@ public:
 private:
     float waited_{}, idle_{};
 };
+
+// Where the skater goes behind the black screen, when that is known: what a session marker's return and
+// ReSkate's own teleports say as they start (load_wait_limit.h, going_to). The wait begins within a frame
+// or two of that, so what was said longer than `fresh_for` before a wait was for a teleport that never
+// came, and the wait is another's, whose spot is not known.
+class Destination {
+public:
+    using Point = std::array<float, 3>;
+    static constexpr std::uint64_t fresh_for = 2000; // ms
+    void say(const Point& at, std::uint64_t now) noexcept {
+        said_ = at;
+        said_at_ = now;
+    }
+    // Once a frame; `over`: the black screen is over, and its spot with it.
+    std::optional<Point> step(bool waiting, bool over, std::uint64_t now) noexcept {
+        if (said_ && now - said_at_ > fresh_for) said_.reset();
+        if (waiting && said_) {
+            going_ = said_;
+            said_.reset();
+        } else if (over) {
+            going_.reset();
+        }
+        return going_;
+    }
+
+private:
+    std::optional<Point> said_, going_;
+    std::uint64_t said_at_{};
+};
+// The ray that looks for ground at a spot: from above the skater's feet to a drop they would survive.
+// Short, so that a roof above the spot or a street far below it is not taken for the ground there.
+inline constexpr float ground_above = 1.0f, ground_below = 4.0f;
 
 // Whether loading stands still: the shares loaded, 0 to 1, stay where they are for `still_for`
 // seconds. A share also falls when more is asked for, so a move either way is loading.

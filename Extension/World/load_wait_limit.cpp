@@ -5,10 +5,13 @@
 #include "Engine/Core/Platform/memory.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/load_waits.h"
+#include "Extension/Profile/local_profile_runtime.h"
 #include <Windows.h>
 #include <array>
 #include <atomic>
 #include <format>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -35,6 +38,15 @@ WaitClock waited;
 StallClock stall;
 std::array<Address, holders.size()> pending{}; // each holder's wait while it is not over
 bool lowered{};                                // this black screen's waits took less than they asked for
+
+std::mutex destination_mutex;
+Destination destination; // under destination_mutex
+// What is known of the ground at the spot the skater goes to, looked for again every `ground_every` ms.
+enum class Ground { unknown, missing, there };
+constexpr ULONGLONG ground_every = 250;
+Ground ground{};
+ULONGLONG ground_at{};
+std::optional<Destination::Point> ground_spot; // where `ground` was looked for
 
 template <class T> T& at(Address address) noexcept { return *reinterpret_cast<T*>(address); }
 
@@ -127,6 +139,21 @@ bool only_textures_behind(Address manager) {
     return only;
 }
 
+// Whether there is ground at the spot this black screen goes to. No lock of the manager's is held: the
+// ray takes ReSkate's own.
+void look_for_ground(const std::optional<Destination::Point>& spot) noexcept {
+    const auto now = GetTickCount64();
+    if (spot == ground_spot && (!spot || now - ground_at < ground_every)) return;
+    ground_spot = spot;
+    ground_at = now;
+    ground = Ground::unknown;
+    if (!spot) return;
+    try {
+        const auto& [x, y, z] = *spot;
+        ground = local_ground_height(x, z, y + ground_above, y - ground_below) ? Ground::there : Ground::missing;
+    } catch (...) { ground = Ground::missing; }
+}
+
 std::string_view quality_name(std::uint32_t quality) noexcept {
     constexpr std::array<std::string_view, 4> names{"none", "low", "medium", "high"};
     return quality < names.size() ? names[quality] : "unknown";
@@ -152,8 +179,9 @@ __declspec(noinline) void note(Address manager, float seconds, bool timed_out) n
         const auto parts = behind(manager);
         if (parts.empty()) return;
         logging::log(logging::Level::info, logging::Channel::level,
-                     "Loading wait: the screen was held for {:.1f} s, then {}; short of high: {}.", seconds,
-                     timed_out ? "the game's own limit ended it" : "the world was taken as it was", parts);
+                     "Loading wait: the screen was held for {:.1f} s, then {}; short of high: {}; ground at the spot: {}.",
+                     seconds, timed_out ? "the game's own limit ended it" : "the world was taken as it was", parts,
+                     ground == Ground::there ? "there" : ground == Ground::missing ? "not there" : "not known");
     } catch (...) {}
 }
 
@@ -178,7 +206,13 @@ void update(Address manager, float seconds) {
         }
     }
     const auto total = waited.step(waiting, seconds);
+    std::optional<Destination::Point> going;
+    {
+        const std::lock_guard lock(destination_mutex);
+        going = destination.step(waiting, total <= 0.0f, GetTickCount64());
+    }
     if (ended && (lowered || timed_out)) note(manager, total, timed_out);
+    if (waiting || !going) look_for_ground(going);
     if (ended || total <= 0.0f) lowered = false;
     if (fresh || !waiting) stall.reset();
     if (waiting) {
@@ -190,7 +224,7 @@ void update(Address manager, float seconds) {
             if (!wait || !listed(manager, wait)) continue;
             // The next update ends the wait if the world is that far.
             auto& quality = at<std::uint32_t>(wait + lw::wait_quality);
-            const auto taken = quality_taken(quality, total, stalled, only_textures);
+            const auto taken = quality_taken(quality, total, stalled, only_textures, ground == Ground::there);
             lowered = lowered || taken < quality;
             quality = taken;
         }
@@ -202,6 +236,13 @@ template <class Bytes> bool same(Address base, Address rva, const Bytes& expecte
     return memory::peek(base + rva, found) && found == expected;
 }
 } // namespace
+
+void going_to(const std::array<float, 3>& spot) noexcept {
+    try {
+        const std::lock_guard lock(destination_mutex);
+        destination.say(spot, GetTickCount64());
+    } catch (...) {}
+}
 
 bool install(std::uintptr_t base) noexcept {
     if (installed.exchange(true)) return original != nullptr;

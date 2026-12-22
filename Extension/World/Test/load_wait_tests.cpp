@@ -7,19 +7,23 @@ void check(bool value, const char* message) { if (!value) throw std::runtime_err
 int main() {
     try {
         for (const bool only_textures : {false, true}) {
-            check(quality_taken(high, 0.0f, false, only_textures) == high, "a wait begins with what it asks for");
-            check(quality_taken(high, 9.9f, false, only_textures) == high, "and keeps it until low is enough");
-            check(quality_taken(high, 10.0f, false, only_textures) == low, "then low will do");
-            check(quality_taken(2, 10.0f, false, only_textures) == low, "for medium too");
-            check(quality_taken(low, 10.0f, false, only_textures) == low, "low stays low");
-            check(quality_taken(none, 10.0f, false, only_textures) == none, "a wait is never asked for more than it asked");
-            check(quality_taken(high, 3.0f, true, only_textures) == none, "a wait ends at once when loading stands still");
-            check(quality_taken(none, 3.0f, true, only_textures) == none, "one that asked for nothing too");
+            check(quality_taken(high, 0.0f, false, only_textures, false) == high, "a wait begins with what it asks for");
+            check(quality_taken(high, 9.9f, false, only_textures, false) == high, "and keeps it until low is enough");
+            check(quality_taken(high, 10.0f, false, only_textures, false) == low, "then low will do");
+            check(quality_taken(2, 10.0f, false, only_textures, false) == low, "for medium too");
+            check(quality_taken(low, 10.0f, false, only_textures, false) == low, "low stays low");
+            check(quality_taken(none, 10.0f, false, only_textures, false) == none, "a wait is never asked for more than it asked");
+            check(quality_taken(high, 3.0f, true, only_textures, false) == none, "a wait ends at once when loading stands still");
+            check(quality_taken(none, 3.0f, true, only_textures, false) == none, "one that asked for nothing too");
         }
-        check(quality_taken(high, 19.9f, false, true) == low, "still low just before the second limit");
-        check(quality_taken(high, 20.0f, false, true) == none, "then textures are not waited for");
-        check(quality_taken(high, 20.0f, true, true) == none, "standing still or not");
-        check(quality_taken(low, 60.0f, false, false) == low, "with the ground or meshes missing it goes on for low");
+        check(quality_taken(high, 19.9f, false, true, false) == low, "still low just before the second limit");
+        check(quality_taken(high, 20.0f, false, true, false) == none, "then textures are not waited for");
+        check(quality_taken(high, 20.0f, true, true, false) == none, "standing still or not");
+        check(quality_taken(low, 60.0f, false, false, false) == low, "with the ground or meshes missing it goes on for low");
+        check(quality_taken(high, 4.9f, false, false, true) == high, "ground at the spot is not enough at once");
+        check(quality_taken(high, 5.0f, false, false, true) == none, "after 5 s it is, with a section missing or not");
+        check(quality_taken(low, 5.0f, false, false, true) == none, "for a wait that asks for low too");
+        check(quality_taken(low, 29.0f, false, false, false) == low, "with no ground there it goes on for low");
         check(meshes_there(low, 0.2f) && meshes_there(high, 1.0f), "meshes at low or better are there");
         check(meshes_there(none, 1.0f) && meshes_there(none, 0.996f), "and so are all of them loaded, called none or not");
         check(!meshes_there(none, 0.99f) && !meshes_there(none, 0.0f), "but not with some still to come");
@@ -57,6 +61,25 @@ int main() {
             check(clock.step(true, -1.0f) == longest_frame, "time never goes back");
             check(clock.step(false, 30.0f) == longest_frame, "nor does a stall part two waits");
             check(clock.step(false, 30.0f) == 0.0f, "a longer pause does");
+        }
+        {
+            const Destination::Point spot{1.0f, 2.0f, 3.0f}, other{4.0f, 5.0f, 6.0f};
+            Destination going;
+            check(!going.step(true, false, 1000), "a wait nobody said the spot of");
+            going.say(spot, 1000);
+            check(!going.step(false, true, 1016), "nothing waits yet");
+            check(going.step(true, false, 1032) == spot, "the wait that follows is for the spot");
+            check(going.step(true, false, 60000) == spot, "for as long as it lasts");
+            check(going.step(false, false, 60016) == spot, "and until the second wait of the same teleport");
+            check(!going.step(false, true, 62100), "then it is over");
+            check(!going.step(true, false, 62200), "and the next wait is another's");
+            going.say(spot, 70000);
+            check(!going.step(true, false, 72001), "a teleport that never came says nothing of a later wait");
+            going.say(spot, 80000);
+            going.say(other, 80010);
+            check(going.step(true, false, 80020) == other, "the last one said counts");
+            going.say(spot, 81000);
+            check(going.step(true, false, 81010) == spot, "one said during a wait too");
         }
         {
             StallClock clock;
