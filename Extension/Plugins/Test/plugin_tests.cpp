@@ -569,9 +569,9 @@ struct FakeGame final : Game {
         }
         const auto& a = (*pair)[0];
         const auto& b = (*pair)[1];
-        calls.push_back(std::format("doorways {} {:.1f} {:.1f} {:.2f} {:.2f} and {:.1f} {:.1f} {:.2f} {:.2f} holes {} fall {} room {} rolling {} exact {} level {:.1f} floor {:.0f} reenter {} hold {} grace {}", plugin,
+        calls.push_back(std::format("doorways {} {:.1f} {:.1f} {:.2f} {:.2f} and {:.1f} {:.1f} {:.2f} {:.2f} holes {} fall {} room {} objects {} exact {} level {:.1f} floor {:.0f} reenter {} hold {} grace {}", plugin,
                                     a.half_width, a.half_height, a.least_out, a.most_out, b.half_width, b.half_height, b.least_out, b.most_out, o.holes,
-                                    o.floor_fall, o.room_check, o.rolling_turn, o.exact, o.level_out, o.floor_angle, o.reenter_ms, o.camera_hold_ms, o.bail_grace_ms) +
+                                    o.floor_fall, o.room_check, o.objects, o.exact, o.level_out, o.floor_angle, o.reenter_ms, o.camera_hold_ms, o.bail_grace_ms) +
                         std::format(" gain {:.2f} centring {:.1f} margin {:.2f} unstick {} keep_floor {}", o.loop_gain, o.exit_centring, o.exit_margin, o.unstick,
                                     o.keep_floor) +
                         (o.keep_loaded ? " keep_loaded" : "") + (o.carry ? "" : " not_carried") +
@@ -811,7 +811,8 @@ struct FakeGame final : Game {
         calls.push_back(std::format("hide {} {} {} {}", plugin, h.left_trigger, h.right_trigger, h.left_x_grinding) +
                         (h.right_stick || h.left_stick_click || h.right_stick_click
                              ? std::format(" stick {} {} {}", h.right_stick, h.left_stick_click, h.right_stick_click) : std::string{}) +
-                        (h.buttons ? std::format(" buttons {:04x}", h.buttons) : std::string{}));
+                        (h.buttons ? std::format(" buttons {:04x}", h.buttons) : std::string{}) +
+                        (h.chords[0] ? std::format(" chords {:x} {:x} {:x} {:x}", h.chords[0], h.chords[1], h.chords[2], h.chords[3]) : std::string{}));
         return {};
     }
     void game_buttons(std::string_view plugin, std::uint16_t hidden, std::uint16_t held, bool paused) override {
@@ -968,6 +969,7 @@ struct FakeGame final : Game {
         if (s->body) calls.push_back(std::format("world body {} {}", plugin, s->file));
         if (s->memory) calls.push_back(std::format("world memory {} {}", plugin, s->file));
         if (s->sun_shadow) calls.push_back(std::format("world sun shadow {} {}", plugin, s->file));
+        if (s->menus) calls.push_back(std::format("world menus {} {}", plugin, s->file));
         for (const auto& [id, at] : s->follow) calls.push_back(std::format("world follow {} {} {}", plugin, id, at));
         if (s->data_most != dingosdk::screen_shader::world_data_most_bytes) calls.push_back(std::format("world room {} {}", plugin, s->data_most));
         if (s->layer != 0) calls.push_back(std::format("world layer {} {}", plugin, s->layer));
@@ -8155,6 +8157,8 @@ void plugins_run_a_world_shader() {
         assert(not pcall(reskate.world.shader, "shaders/tint.dxil", {memory = 1}), "memory is true or false")
         assert(reskate.world.shader("shaders/tint.dxil", {sun_shadow = true}))
         assert(not pcall(reskate.world.shader, "shaders/tint.dxil", {sun_shadow = 1}), "sun_shadow is true or false")
+        assert(reskate.world.shader("shaders/tint.dxil", {menus = true}))
+        assert(not pcall(reskate.world.shader, "shaders/tint.dxil", {menus = 1}), "menus is true or false")
         assert(reskate.world.shader("shaders/tint.dxil"))
         local data = buffer.create(32)
         buffer.writef32(data, 0, 1.5)
@@ -8218,6 +8222,7 @@ void plugins_run_a_world_shader() {
           "DXIL reaches the game as DXIL, with no heights unless asked\n" + environment.all());
     check(game.called("world memory world shaders/tint.dxil"), "Its memory is asked for\n" + environment.all());
     check(game.called("world sun shadow world shaders/tint.dxil"), "The sun's shadows are asked for\n" + environment.all());
+    check(game.called("world menus world shaders/tint.dxil"), "Drawn in menus too when asked\n" + environment.all());
     check(game.called("world data world 32 1.50") && game.called("world data world none"), "Its data as float4s, and none");
     check(game.called("world data world 16 2.50 at 7") && game.called("world data world 16 2.50 at 4095") &&
               game.called("world data world 16 2.50 at 16383"), "Part of its data, from a float4 on\n" + environment.all());
@@ -8478,7 +8483,7 @@ void plugins_link_two_doorways() {
         assert(reskate.world.doorways({E(0), E(5)}))
         local a, b = E(0), E(5)
         a.least_out, b.most_out = 7.5, 20
-        assert(reskate.world.doorways({a, b}, {holes = false, floor_fall = true, room_check = false, rolling_turn = true, exact = true, level_out = 0.5, floor_angle = 45, reenter_ms = 300, exit_solid_ms = 0, camera_hold_ms = 400, bail_grace_ms = 120}))
+        assert(reskate.world.doorways({a, b}, {holes = false, floor_fall = true, room_check = false, objects = true, exact = true, level_out = 0.5, floor_angle = 45, reenter_ms = 300, exit_solid_ms = 0, camera_hold_ms = 400, bail_grace_ms = 120}))
         local sizeless = E(0)
         sizeless.half_width = nil
         assert(not pcall(reskate.world.doorways, {sizeless, E(5)}), "a doorway's size is given")
@@ -8512,14 +8517,14 @@ void plugins_link_two_doorways() {
     ticks(host, environment, 1);
     running(host, "doors", environment);
     check(environment.logged("[doors] doors"), "Doorways' calls work\n" + environment.all());
-    check(game.called("doorways doors 0.5 1.0 0.00 0.00 and 0.5 1.0 0.00 0.00 holes true fall false room true rolling false exact false level 0.0 floor 30 reenter 150 hold 0 grace 0 "
+    check(game.called("doorways doors 0.5 1.0 0.00 0.00 and 0.5 1.0 0.00 0.00 holes true fall false room true objects false exact false level 0.0 floor 30 reenter 150 hold 0 grace 0 "
                       "gain 1.00 centring 0.0 margin 0.10 unstick false keep_floor false"),
           "Doorways open the openings and check for room, and do nothing else unless asked\n" + environment.all());
-    check(game.called("holes true fall false room true rolling false exact false level 0.0 floor 30 reenter 150 hold 0 grace 0 "
+    check(game.called("holes true fall false room true objects false exact false level 0.0 floor 30 reenter 150 hold 0 grace 0 "
                       "gain 1.01 centring 12.0 margin 0.20 unstick true keep_floor true"),
           "Doorways' loop gain, exit centring and margin, unstick and keep_floor reach the game\n" + environment.all());
-    check(game.called("doorways doors 0.5 1.0 7.50 0.00 and 0.5 1.0 0.00 20.00 holes false fall true room false rolling true exact true level 0.5 floor 45 reenter 300 hold 400 grace 120"),
-          "Each doorway's speeds and the options reach the game\n" + environment.all());
+    check(game.called("doorways doors 0.5 1.0 7.50 0.00 and 0.5 1.0 0.00 20.00 holes false fall true room false objects true exact true level 0.5 floor 45 reenter 300 hold 400 grace 120"),
+          "Each doorway's speeds and the options, objects among them, reach the game\n" + environment.all());
     check(game.called(" solid 0"), "exit_solid_ms reaches the game\n" + environment.all());
     check(game.called("doorways doors none"), "nil ends the doorways");
     check(std::count_if(game.calls.begin(), game.calls.end(), [](const std::string& call) { return call.starts_with("doorways doors"); }) == 4,
@@ -8685,11 +8690,19 @@ void plugins_reach_cruise_and_read_the_mouse() {
         assert(reskate.input.hide({right_stick = true, right_stick_click = true}))
         -- Buttons kept from the game by name; Start never is.
         assert(reskate.input.hide({buttons = {"y", "b"}}))
-        assert(not pcall(reskate.input.hide, {buttons = {"start"}}), "Start always reaches the game")
+        assert(not pcall(reskate.input.hide, {buttons = {"start"}}), "Start alone always reaches the game")
         -- Raw button masks are accepted here; the native gate must remove Start from both masks.
         reskate.input.game_buttons(0xffff, 0xffff, false)
         reskate.input.game_buttons(0, 0, false)
         assert(not pcall(reskate.input.hide, {buttons = "y"}), "buttons is a list")
+        -- Chords: a button pressed with the rest of its chord held is kept from the game (Start too, as it is not alone).
+        assert(reskate.input.hide({chords = {{"lb", "start"}, {"left_trigger", "back", "y"}}}))
+        assert(not pcall(reskate.input.hide, {chords = {{"start"}}}), "a chord is two buttons or more")
+        assert(not pcall(reskate.input.hide, {chords = {{"lb", "lb"}}}), "each button once")
+        assert(not pcall(reskate.input.hide, {chords = {{"lb", "a", "b", "x", "y"}}}), "four buttons at most")
+        assert(not pcall(reskate.input.hide, {chords = {{"lb", "a"}, {"lb", "b"}, {"lb", "x"}, {"lb", "y"}, {"rb", "a"}}}), "four chords at most")
+        assert(not pcall(reskate.input.hide, {chords = {{"lb", "home"}}}), "a button's name")
+        assert(not pcall(reskate.input.hide, {chords = {"lb", "start"}}), "a list of chords")
         assert(reskate.input.hide({right_stick = true, right_stick_click = true}))
         -- Keys kept from the game: the mouse's buttons are keys too, Escape never is.
         reskate.input.game_keys({"R", "LeftMouse", "RightMouse", "MiddleMouse"})
@@ -8732,6 +8745,7 @@ void plugins_reach_cruise_and_read_the_mouse() {
     check(game.called("velocity filmer 1.0 5.0 -2.0") && game.called("velocity filmer 0.0 3.0 0.0 add"), "A velocity set, and one added");
     check(game.called("hide filmer false false false stick true false true"), "The right stick and its click kept from the game");
     check(game.called("hide filmer false false false buttons a000"), "Y and B kept from the game");
+    check(game.called("hide filmer false false false chords 110 18020 0 0"), "Chords kept from the game while the rest is held");
     check(game.called("game_buttons filmer ffff ffff false") && game.called("game_buttons filmer 0000 0000 false"),
           "A plugin can request raw Start masks, which the native input gate must remove");
     check(game.called("look filmer 0.80 110 0.35 truetruetruefalsefalsetruefalsefalsefalsefalsetrue 2.0 [#REC|0:00:02||4:05 PM|OCT.20 2026]") &&
@@ -9165,8 +9179,10 @@ void plugins_type_and_use_the_room() {
     auto& game = environment.fake;
     Host host(environment, Side::client);
     const std::string main = R"(
-        reskate.ui.screen("Editor", function() end, {panel = false})
+        reskate.ui.screen("Editor", function() end, {panel = false, covers = true})
         assert(not pcall(reskate.ui.screen, "Docked", function() end, {panel = false, dock = "left"}), "no panel, no dock")
+        assert(not pcall(reskate.ui.screen, "Side", function() end, {dock = "left", covers = true}), "a docked screen does not cover")
+        assert(not pcall(reskate.ui.screen, "Odd", function() end, {covers = 1}), "covers is true or false")
         assert(reskate.input.text(true) == "", "nothing without its screen open")
         reskate.ui.open("Editor")
         local typed = reskate.input.text(true)
@@ -9198,6 +9214,10 @@ void plugins_type_and_use_the_room() {
     check(game.called("room quiet editor"), "The room is opened with the game's interface hidden\n" + environment.all());
     check(game.called("room show editor true true") && game.called("room show editor true false") && game.called("room show editor false true"),
           "The room's set is shown without the menu, with the skater or not, and taken away\n" + environment.all());
+    ticks(host, environment, 10);
+    const auto editor = std::find_if(environment.panels.begin(), environment.panels.end(), [](const auto& p) { return p.screen; });
+    check(editor != environment.panels.end() && editor->title == "Editor" && editor->dock == 3 && editor->covers,
+          "A screen without a panel that covers the window is built saying so\n" + environment.all());
     host.apply({package("sneaky", {{manifest_file, manifest(R"("input")")}, {"plugin/main.lua", R"(
         reskate.log(tostring(pcall(reskate.room.open)) .. " " .. tostring(pcall(reskate.room.state)) .. " " ..
                     tostring(pcall(reskate.room.show, true)) .. " " .. tostring(pcall(reskate.room.place)))
@@ -11052,7 +11072,8 @@ void the_wider_set_reaches_the_game() {
     check(game.called("skydive"), "The game's skydive is asked for\n" + environment.all());
     ticks(host, environment, 10);
     const auto screen = std::find_if(environment.panels.begin(), environment.panels.end(), [](const auto& p) { return p.screen; });
-    check(screen != environment.panels.end() && screen->title == "Big" && screen->widgets.size() == 2, "Its open screen is built, without the menu");
+    check(screen != environment.panels.end() && screen->title == "Big" && screen->widgets.size() == 2 && !screen->covers,
+          "Its open screen is built, without the menu, not covering the window unless asked");
     environment.actions = {plugin_ui::Action{"wide", "Big", "ok"}};
     ticks(host, environment, 10);
     check(environment.logged("[wide] screen ok"), "and answers its widgets");

@@ -272,18 +272,12 @@ void update_world_layers(std::uintptr_t manager, std::uint64_t now) {
             r.model.supported[i] = world_layer_supported(i, present);
             if (r.model.supported[i]) r.model.enabled[i] = observed[world_leaf(i)];
         }
-    // Refresh untouched baselines, allowing normal native auto-load to finish.
-    // Children materialized by an overridden parent retain their original
-    // baseline across destruction/recreation; AutoLoad covers their first tick.
-    for (unsigned slot = 0; slot < targets.size(); ++slot) {
-        if (world_layer_nodes()[slot].map != map) continue;
-        const auto parent = world_parent(static_cast<int>(slot));
-        const bool parent_owned = parent >= 0 && r.managed[parent];
+    // Refresh untouched baselines, allowing normal native auto-load to finish (world_layer_baselines).
+    world_layer_baselines(map, r.original, r.managed, [&](std::size_t slot) -> std::optional<bool> {
         SeasonalState state;
-        if (targets[slot] && (!r.original[slot] || (!r.managed[slot] && !parent_owned)) &&
-            seasonal_state(r.nodes.at(targets[slot]), state))
-            r.original[slot] = state.requested || state.loaded || (parent_owned && world_autoload(slot));
-    }
+        if (!targets[slot] || !seasonal_state(r.nodes.at(targets[slot]), state)) return std::nullopt;
+        return state.requested || state.loaded;
+    });
     std::vector<std::optional<bool>> desired(targets.size());
     std::vector<bool> explicit_choice(targets.size());
     for (unsigned slot = 0; slot < targets.size(); ++slot)
@@ -295,9 +289,16 @@ void update_world_layers(std::uintptr_t manager, std::uint64_t now) {
     // except that on a custom map "on" is honoured; anything else there is still "off".
     // A custom map may say what a layer is while the player's choice for it is "default"
     // (its manifest row's worldLayers): a map made of a seasonal layer's content has it on.
+    // A lighting tier's time layers are left at the level's own while the tier is not in use, whatever time was picked
+    // (time_of_day_left_out), told from what the level had loaded before any was changed (original).
+    if (r.tod_map != map) r.tod_map = map, r.tod_layers = time_of_day_layers(map), r.tod_tiers = time_of_day_tier_layers(r.tod_layers);
+    const auto left_out = time_of_day_left_out(r.tod_layers, [&](std::size_t layer) {
+        const auto slot = world_leaf(static_cast<unsigned>(layer));
+        return slot < r.original.size() && r.original[slot].value_or(false);
+    });
     const auto choice_of = [&](unsigned i) -> std::string {
         const auto& key = world_layers()[i].key;
-        std::string choice = r.model.choices[i];
+        std::string choice = left_out[i] ? std::string("default") : r.model.choices[i];
         if (choice == "default")
             if (auto declared = world_layer_map_default(key); !declared.empty()) choice = std::move(declared);
         if (!world_layer_kept_off(key)) return choice;
@@ -314,8 +315,11 @@ void update_world_layers(std::uintptr_t manager, std::uint64_t now) {
         bool blocked{};
         for (int at = static_cast<int>(world_leaf(i)); at >= 0; at = world_parent(at)) blocked = blocked || disabled[at];
         if (blocked) continue;
+        // (A lighting tier's time layer alone, not the layers it sits under: time_of_day_tier_layers.)
+        const bool tier_time = i < r.tod_tiers.size() && r.tod_tiers[i];
         for (int at = static_cast<int>(world_leaf(i)); at >= 0; at = world_parent(at)) {
             desired[at] = true; explicit_choice[at] = true;
+            if (tier_time) break;
         }
     }
     // Baselines must be captured before acquiring ownership, especially for
@@ -369,6 +373,11 @@ void update_world_layers(std::uintptr_t manager, std::uint64_t now) {
         const auto choice = choice_of(i);
         const auto slot = choice == "off" ? world_switch(i) : world_leaf(i);
         r.model.status[i] = done[slot] ? (choice == "default" ? "Default" : inactive[slot] ? "Disabled" : "Loaded") : status[slot];
+        // (A choice saved for a tier's time that is not applied, the tier not in use: said, or the row read as switched on
+        // with nothing to show. Left out, or its tier's own layer let go of by the game, its quality setting changed.)
+        const auto up = world_parent(static_cast<int>(world_leaf(i)));
+        const bool tier_gone = i < r.tod_tiers.size() && r.tod_tiers[i] && up >= 0 && done[up] && inactive[up] && !explicit_choice[up];
+        if ((left_out[i] || tier_gone) && r.model.choices[i] != "default") r.model.status[i] = "Its lighting tier isn't in use.";
     }
 }
 

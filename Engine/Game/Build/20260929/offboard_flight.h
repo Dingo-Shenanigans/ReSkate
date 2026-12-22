@@ -49,6 +49,9 @@ inline constexpr std::array<std::array<std::uintptr_t, 3>, 3> offboard_ragdoll_s
 // kept at +160 as the velocity at +10 (that over dt), and keep the new one; their entering puts the context's +830 (or
 // +7c0) there. FollowSimulatedRagdoll (48386D0) works +10 out itself, and its +160 is a timer.
 inline constexpr std::uintptr_t ragdoll_velocity_offset = 0x10, ragdoll_target_before_offset = 0x160;
+// Every one of those states, the flight ones and the ragdoll ones, keeps its world velocity at +10.
+inline constexpr std::uintptr_t state_velocity_offset = 0x10;
+static_assert(state_velocity_offset == ragdoll_velocity_offset);
 inline constexpr std::array<bool, 3> ragdoll_keeps_target{true, true, false}; // (as offboard_ragdoll_states)
 // Where those targets come from: the context's places at +7c0 and +830, copied every step (47D7AC0) from the pose input
 // (the core's +3c8) at +200 and +250.
@@ -70,6 +73,7 @@ inline constexpr Fingerprint ragdoll_velocity_write{0x48380de, {
 inline constexpr std::uintptr_t core_offboard_offset = 0x3b0; // core: the state object, Offboard while off the board
 inline constexpr std::uintptr_t core_context_offset = 0x3c0;  // core: its context, which Offboard keeps at +8
 inline constexpr std::uintptr_t core_selector_offset = 0x440; // core: its physics state selector
+inline constexpr std::uintptr_t offboard_context_offset = 0x8; // Offboard: the core's context (core_context_offset)
 inline constexpr std::uintptr_t state_now_offset = 0x48;      // Offboard: the state it is in, a pointer into itself
 inline constexpr std::uintptr_t state_asked_offset = 0x50;    // Offboard: the state asked for, taken up at its next update
 inline constexpr std::uintptr_t mode_flags_offset = 0x9c0;    // context: the word FollowGround reads (bit 13: on its feet)

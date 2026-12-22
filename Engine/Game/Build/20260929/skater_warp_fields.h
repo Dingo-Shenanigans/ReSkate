@@ -26,6 +26,8 @@ enum class Object : std::uint8_t {
     air,     // the physics air state's object (200), [core + 0x2f8]
     known_air, // Known Air's object (201), [core + 0x308]
     frames,  // the board's frames, [rig + 0x59b0] (launches.h)
+    context, // the physics context, [core + 0x3c0]
+    hub2,    // the third of the core's hub of state objects, [[core + 0x3b8] + 0x10] (core_hub)
 };
 struct Field {
     Object object;
@@ -40,7 +42,7 @@ struct Field {
 inline constexpr std::uintptr_t core_rig = rigid_bodies::core_rig, core_contact = 0x430, core_air = 0x2f8, core_known_air = 0x308, rig_frames = 0x59b0;
 // The sizes the core makes those two state objects with (0x1447be5d0: 0x990 for the air state, 0x4e0 for Known Air).
 inline constexpr std::size_t air_size = 0x990, known_air_size = 0x4e0;
-inline constexpr std::array<Field, 28> fields{{
+inline constexpr std::array<Field, 31> fields{{
     // The rig's record of its bodies (constructed in 0x4764d20 at rig + 0x2f20; filled from the bodies by 0x4776bb0 at the
     // start of each physics step): each body's place the step before, its velocity worked out from it, and the change in
     // that velocity. 0x47695e0 reads the velocities of the hips, the spine and the feet.
@@ -60,11 +62,14 @@ inline constexpr std::array<Field, 28> fields{{
     // A direction the pose update works out each step from the board's first frame (0x476f370), against which it
     // measures the skater's turn over the step.
     {Object::rig, 0x4170, 1, 0x10, Kind::direction, false},
-    // The board's support place the step before (the post-step: core + 0x110 = the place now less this one), that
-    // difference, and the velocity smoothed from it.
-    {Object::core, 0xf0, 1, 0x10, Kind::place, true},
-    {Object::core, 0x110, 1, 0x10, Kind::direction, true},
-    {Object::core, 0x120, 1, 0x10, Kind::direction, true},
+    // The support place the step before (the post-step: core + 0x110 = the place now less this one), that difference,
+    // and the velocity smoothed from it (+0x120: 0.95 of the last plus 0.05 of the difference over the step; copied to
+    // the context's +0x450, +0x470). On the board the place is the board's; off it (the post-step's state 500) it is the
+    // skater's own, the context's +0x7a0, and it is kept on while the skater is on the ground: written off the board too
+    // (left at the way in, the first step on the ground after a warp reads the whole jump as the difference).
+    {Object::core, 0xf0, 1, 0x10, Kind::place, false},
+    {Object::core, 0x110, 1, 0x10, Kind::direction, false},
+    {Object::core, 0x120, 1, 0x10, Kind::direction, false},
     // The board's heading the step before, from which its turn rate (core + 0x160) is worked out.
     {Object::core, 0x150, 1, 0x10, Kind::direction, true},
     // A direction the contact object smooths over the steps.
@@ -97,6 +102,15 @@ inline constexpr std::array<Field, 28> fields{{
     // direction now, over the step, as the skater's turn rate, and then it is overwritten). Left, a warp that turned the
     // skater read as a turn of the whole angle in one step.
     {Object::core, 0x5d0, 1, 0x10, Kind::direction, false},
+    // The velocity at the last take-off (0x1447dda10, before each step: when the hub's third object flags a take-off,
+    // +0x1fa, the core's +0x130 is set from its +0x90; the count of steps since, +0x17c, starts again; the context's +0x5f0
+    // is set from the core's every step). For the first twelve steps of the air state (0x1448347b0) the board's velocity
+    // is set to it plus gravity over the steps since (0x14482aac0; the way the board goes kept where it differs by 3 m/s
+    // or more across, its speed then no more than that one's). Left, a warp in those steps that turned the way up or the
+    // way across set the board going the way in's again.
+    {Object::core, 0x130, 1, 0x10, Kind::direction, false},
+    {Object::context, 0x5f0, 1, 0x10, Kind::direction, false},
+    {Object::hub2, 0x90, 1, 0x10, Kind::direction, false},
     // The board's frames: the two up filters fed from its up each step (0x144752bc0; the one at +0x780 is turned with the
     // frames, launches.h), their last input, filtered error, output change and input change. Left, the first step after a
     // tilt read the whole tilt as the input's jump.
@@ -185,6 +199,13 @@ inline constexpr std::uintptr_t core_state_now = launches::core_state_now, state
 // directions (the velocity +0x80, the vector +0x90). Left at the way in, the next walk made the record there again,
 // and for that step the board was driven back across the gap (101 m/s, seen with the record carried).
 inline constexpr std::uintptr_t trajectory_launch = 0x1210;
+// The flights the record's maker tried (above: sixteen of 0x110 bytes from the trajectory's +0, and the chosen one's copy
+// at +0x1110), their starts among the places kept below and their velocities beside them. 0x144747b20 makes the record
+// again from the chosen one (the pointer at +0x1100: its start +0xb0, velocity +0xc0, gravity +0xd0, copied to +0x1880),
+// moving the start to the skater and the velocity only a capped amount toward it: a flight whose start a warp moved and
+// whose velocity it left drove the board the way it went in, faster each step.
+inline constexpr std::uintptr_t flight_tries = 0x0, flight_chosen = 0x1110, flight_start = 0xb0, flight_velocity = 0xc0;
+inline constexpr std::size_t flight_try_count = 16, flight_size = 0x110;
 inline constexpr std::array<std::uint16_t, 4> launch_places{0x30, 0x70, 0xc0, 0xd0};
 inline constexpr std::array<std::uint16_t, 2> launch_directions{0x80, 0x90};
 // How long after a warp on the board the record and the launch are looked at (each physics step).
@@ -211,6 +232,16 @@ inline constexpr std::uintptr_t body_owner = 0x10;
 inline constexpr std::uintptr_t body_rows = 0x20, body_place = 0x50, body_flags = 0x60, body_velocity = 0x70, body_spin = 0x90;
 inline constexpr std::uint32_t body_flag_pose = 1u, body_flag_velocity = 8u, body_flag_spin = 0x20u;
 inline constexpr std::uintptr_t rig_anchors = 0x2f18, anchors_bodies = 0x240;
+// The skeleton's bodies in the physics world. The core's animation part (core + 0x4a0, its table 0x146176e90 as the
+// core's constructor 0x140fd8f90 sets it, with its post-physics step 0x140ff6460 at +0x20) keeps a handle (16 bytes: the
+// world, then the body's index and generation) for each of the skeleton's first 24 bodies from core + 0x6e8, in the order
+// of the skeleton's body array; 0x140fef770 makes them and sets the byte at core + 0x6e4, and the post-physics step reads
+// each body back from its handle while that byte is set. On the board those bodies follow the animation: a place written
+// to their records was not taken, and physics drew each body from the way in to its target at the way out at up to about
+// 1000 m/s.
+inline constexpr std::uintptr_t core_animation = 0x4a0, animation_table = 0x6176e90;
+inline constexpr std::uintptr_t core_rig_handles_made = 0x6e4, core_rig_handles = 0x6e8, rig_handle_size = 0x10;
+inline constexpr std::size_t rig_handles = 24;
 inline constexpr std::uintptr_t rig_target_place = 0x5870, rig_target_turn = 0x5890, rig_previous = 0x4720;
 inline constexpr std::uintptr_t context_root = 0x8e0;
 inline constexpr std::array<std::uintptr_t, 3> context_places{context_root, 0x7c0, 0x830};

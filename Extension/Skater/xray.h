@@ -42,6 +42,7 @@ struct View {
     std::array<float, 16> camera{}; // world matrix: right, up, back, position rows
     float vertical_fov{};           // degrees
     float near_plane{}, far_plane{}; // metres; 0 when not known
+    std::array<float, 2> jitter{};  // the scene's shift that frame (xray_render.h's MainView)
 };
 // Any thread: the frame number of the main view the renderer set up last (0: none yet). Taken as a list records the
 // barrier that finishes the world's depth, it names that depth's frame.

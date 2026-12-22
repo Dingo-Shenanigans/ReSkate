@@ -908,11 +908,18 @@ void render(IDXGISwapChain* presented, UINT flags) {
         draw_console();
         draw_perf_window();
     }
+    // What is over the world in play, the players' nametags and chat bubbles and the game's own text and S.K.A.T.E.
+    // board, goes first on the background list, so the pause menu's page and plugins' drawing (a plugin's own menu)
+    // are over it; ReSkate's performance readout is drawn after them. A plugin's screen that covers the whole window
+    // (reskate.ui.screen's covers) hides it, as the game's menus do: what the world shows there (the game's own models,
+    // a world shader's drawing) is under everything the overlay draws.
+    if (!plugin_screen_covers()) {
+        draw_nametags();
+        draw_game_text();
+        draw_skate_hud();
+    }
     draw_hub_page();
     draw_plugins();
-    draw_nametags();
-    draw_game_text();
-    draw_skate_hud();
     draw_perf_hud();
     draw_trainer_hud();
     draw_notices();

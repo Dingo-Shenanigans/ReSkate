@@ -13,6 +13,7 @@
 #include <format>
 #include <mutex>
 #include <numbers>
+#include <optional>
 
 namespace dingosdk::doorways {
 namespace {
@@ -32,6 +33,9 @@ constexpr std::uint64_t armed_ms = 400; // the centre in front of an end's openi
 constexpr std::uint64_t told_ms = 1000; // (carry off) after a crossing told, its end opened as deep as its hole this long
 constexpr float unseen_most = 1.5f;   // (so found) no farther behind the surface than this, m: the level is opened that deep
 constexpr float opening_more = 0.25f; // the centre goes through this far past the opening's rectangle too, m
+// A loose thing gone in over an opening while it could not go through falls behind the surface (the level is open there,
+// under it too): carried later from at most this far below the opening, lifted back onto it, m.
+constexpr float sunk_most = 1.5f;
 constexpr float hole_more = 0.1f;     // the level is opened this far past the opening's rectangle, m
 constexpr float hole_front = 0.3f;    // and this far in front of its surface, m
 // (behind) What is kept of the world beyond a doorway reaches this far past the opening on every side, and this far more
@@ -174,6 +178,17 @@ std::array<float, 9> levelled(const std::array<float, 9>& m) noexcept {
     const Vec f = turned_by(turn_about(mul(axis, 1 / across), std::acos(std::clamp(up[1], -1.0f, 1.0f))), forward);
     return yaw_matrix(heading_of(f));
 }
+// How far about the upright a turn takes something upright that faces `facing` (level, of length one): the way it faces
+// through the turn, laid along the ground, against the way it faced. Where that comes out straight up or down, the way
+// across it (`facing` a quarter turn about the upright) is taken instead: it stays level through any turn of an upright
+// thing whose facing goes upright.
+float upright_turn(const std::array<float, 9>& m, const Vec& facing) noexcept {
+    const auto level = [](const Vec& v) { return Vec{v[0], 0.0f, v[2]}; };
+    if (const Vec f = level(turned_by(m, facing)); length(f) > 1e-3f) return heading_of(f) - heading_of(facing);
+    const Vec across = turned_by(yaw_matrix(std::numbers::pi_v<float> / 2), facing);
+    if (const Vec f = level(turned_by(m, across)); length(f) > 1e-3f) return heading_of(f) - heading_of(across);
+    return 0.0f;
+}
 
 // What is in front of an end, by rays (the client thread, every half second, with room_check or unstick): the world in front of
 // the other end is what the skater meets going through this one. An end whose way out has no room for the skater stays
@@ -210,9 +225,7 @@ std::atomic<std::uint64_t> placed_now{0}; // the newest table's `placed`
 struct Said {
     int from{};
     int rule{};                  // 0 the centre crossed, 2 came up to a surface not opened
-    // 0 about the upright only, 1 as the doorways turn, 2 as off a vert ramp (rolling_turn), 3 turned to face the way
-    // out, 4 levelled out
-    int turn_kind{};
+    bool upright{};              // on its feet, turned about the upright; else turned whole, as the doorways turn
     bool airborne{};
     bool exact{};                // came out exactly where it was carried (Options::exact)
     bool carried{true};          // moved through (Options::carry); else only told
@@ -246,8 +259,11 @@ struct Physics {
     Vec speed_out{};             // and the one it came out with, and its turn (a skater taken back is carried again)
     std::array<float, 9> turn_out{1, 0, 0, 0, 1, 0, 0, 0, 1};
     LARGE_INTEGER last_count{};  // (the clock of the last step, for the speed)
+    std::uint64_t last_step{};   // (the game's count of the last step looked at: Skater::step_number)
     Vec velocity{};              // the skater's: its bodies' mean, or its middle's smoothed over a few steps
     std::array<std::uint64_t, 2> shut_until{}, armed_until{};
+    // (Gone back in over an end's opening while it was shut: through it as it opens again, if still behind it then.)
+    std::array<bool, 2> back_in{};
     // The last crossing: the end gone into, when, the centre's way in and way out.
     int from{};
     std::uint64_t at{};
@@ -284,6 +300,17 @@ struct Moving {
 };
 Posted<Moving> moving;
 Moving moving_now;
+// (step_loose) The loose thing as the physics thread last measured it (posted for the holes round it), and its own last
+// place, the end it came out of shut after it, and the ends it went into while it could not go through (back_in).
+Posted<Moving> loose_moving;
+struct LoosePhysics {
+    Vec last{};
+    std::uint64_t last_at{}, placed{}, last_step{};
+    std::array<std::uint64_t, 2> shut_until{};
+    std::array<bool, 2> back_in{};
+};
+LoosePhysics loose_physics;
+std::atomic<std::uint32_t> loose_crossings{0}; // (said by the client thread)
 std::atomic<std::uintptr_t> skater_rays{0}; // the skater's ray query object, as the last step was given it
 std::atomic<std::uint64_t> active_until{0};
 
@@ -300,6 +327,8 @@ struct Owner {
     // the owner moves the skater its own way (told_ms).
     std::array<std::uint64_t, 2> told_until{};
     std::array<std::uint64_t, 2> in_front_at{}; // when the skater was last seen in front of each end, coming to its opening
+    std::array<std::uint64_t, 2> loose_front_at{}; // and the loose thing (step_loose)
+    std::uint32_t loose_said{};
     std::array<Room, 2> room{};
     std::uint64_t measured_at{};
     std::array<int, 2> blocked_said{-1, -1};
@@ -346,6 +375,7 @@ std::string set(std::string_view owner, const End& a, const End& b, const Option
         o.refusals_said = refusals.load(std::memory_order_acquire);
         o.closed_until = {};
         o.told_until = {}, o.in_front_at = {}, o.blocked_said = {-1, -1}, o.near_said_at = 0;
+        o.loose_front_at = {}, o.loose_said = loose_crossings.load(std::memory_order_relaxed);
         o.why.clear();
         holes_failed.store(false, std::memory_order_relaxed);
     }
@@ -442,7 +472,7 @@ void refused(const char* why) noexcept {
         p.retrying = true;
         p.retry_until = now + armed_ms;
         p.armed_until[static_cast<std::size_t>(p.from)] = now + armed_ms;
-        p.shut_until = {};
+        p.shut_until = {}, p.back_in = {};
         p.last_at = 0;
         p.velocity = p.velocity_in;
         p.back_until = 0; // (still where it went in because it was never moved: not taken back)
@@ -550,6 +580,123 @@ bool taken_back(const Table& t, Physics& p, const Vec& middle, bool jumped, std:
     put_back.store(p.from, std::memory_order_release);
     return true;
 }
+bool step_loose(const Loose& thing, LooseCrossing& out) noexcept {
+    if (!tables.newest.load(std::memory_order_relaxed)) return false;
+    Table t;
+    const auto now = GetTickCount64();
+    auto& q = loose_physics;
+    if (!newest_table(t) || now >= t.until || !t.options.carry) {
+        q.last_at = 0;
+        return false;
+    }
+    if (t.placed != q.placed) q.placed = t.placed, q.shut_until = {}, q.back_in = {}, q.last_at = 0;
+    const auto finite = [](const Vec& v) { return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]); };
+    if (!finite(thing.centre) || !finite(thing.velocity) || length(thing.velocity) > measured_most) {
+        q.last_at = 0;
+        return false;
+    }
+    // (Moved by something else since the last step, or not looked at lately: not measured from there. The time since: the
+    // game's steps since the last look, those not looked at too, or failing that the clock's.)
+    const bool had_last = !thing.moved && q.last_at && now - q.last_at < last_ms && length(sub(thing.centre, q.last)) < moved_most;
+    if (thing.moved) q.back_in = {};
+    const Vec last = had_last ? q.last : thing.centre;
+    const std::uint64_t steps = thing.step_number > q.last_step && q.last_step ? std::min<std::uint64_t>(thing.step_number - q.last_step, 30) : 1;
+    const float since = had_last ? (thing.step_seconds > 0 ? thing.step_seconds * static_cast<float>(steps) : static_cast<float>(now - q.last_at) / 1000.0f) : 0.0f;
+    q.last = thing.centre, q.last_at = now, q.last_step = thing.step_number;
+    loose_moving.post(Moving{thing.centre, thing.velocity, now});
+    for (int i = 0; i < 2; ++i) {
+        const auto si = static_cast<std::size_t>(i);
+        const auto& a = t.ends[si];
+        const auto& b = t.ends[1 - si];
+        const float d0 = dot(sub(last, a.point), a.normal), d1 = dot(sub(thing.centre, a.point), a.normal);
+        const float approach = -dot(thing.velocity, a.normal);
+        const Vec rel_now = sub(thing.centre, a.point);
+        const float x_now = dot(rel_now, a.right), y_now = dot(rel_now, a.up);
+        const auto over_opening = [&](const Vec& p) {
+            const Vec rel = sub(p, a.point);
+            return std::abs(dot(rel, a.right)) <= a.half_width + opening_more && std::abs(dot(rel, a.up)) <= a.half_height + opening_more;
+        };
+        // (Its centre passed the surface over the opening: there is no other way it got behind it.)
+        const bool swept = had_last && d0 > 0 && d1 < 0 && over_opening(add(last, mul(sub(thing.centre, last), d0 / (d0 - d1))));
+        // Shut, just come out of it, or by the skater: gone in now is not gone through yet, but not lost either. Left behind
+        // the surface in its opened level, it fell out of the world (a board by a skater lying at an opening, or one going
+        // round between two openings close together).
+        if (now < q.shut_until[si] || thing.by_skater) {
+            if (swept) q.back_in[si] = true;
+            if (d1 > 0) q.back_in[si] = false;
+            continue;
+        }
+        // (Gone in while it could not go through, and behind it still: through now, whichever way it moves. Sunk below the
+        // opening meanwhile, a board waiting by a skater at a wall's, it is lifted straight up onto it, by the least that
+        // puts it 0.1 m inside, at most sunk_most, and carried as from there: asked to be level with the opening still, a
+        // slow one by a skater lying at an opening on the ground fell out of it and was lost.)
+        const auto lift_onto = [&](const Vec& p) -> std::optional<float> {
+            if (over_opening(p)) return 0.0f;
+            const Vec rel = sub(p, a.point);
+            float lo = 0.0f, hi = sunk_most;
+            const auto keep = [&](float at, float rise, float half) {
+                if (std::abs(rise) < 1e-4f) {
+                    if (!(std::abs(at) <= half + opening_more)) lo = 1.0f, hi = 0.0f;
+                    return;
+                }
+                const float s0 = (-(half - 0.1f) - at) / rise, s1 = (half - 0.1f - at) / rise;
+                lo = std::max(lo, std::min(s0, s1)), hi = std::min(hi, std::max(s0, s1));
+            };
+            keep(dot(rel, a.right), a.right[1], a.half_width);
+            keep(dot(rel, a.up), a.up[1], a.half_height);
+            // (Still behind the surface once lifted: a slope's comes up toward its front.)
+            if (a.normal[1] > 1e-4f) hi = std::min(hi, -dot(rel, a.normal) / a.normal[1] - 0.01f);
+            if (!(lo <= hi)) return std::nullopt;
+            return lo;
+        };
+        bool through = swept;
+        float lifted = 0.0f;
+        if (!through && q.back_in[si] && d1 < 0 && d1 > -unseen_most)
+            if (const auto s = lift_onto(thing.centre)) through = true, lifted = *s;
+        q.back_in[si] = false;
+        // (Not opened: against the surface over the opening and going into it.)
+        if (!through && !t.holes_on && d1 > -0.2f && std::abs(x_now) <= a.half_width && std::abs(y_now) <= a.half_height)
+            through = d1 < 0.25f + std::max(0.0f, approach) * 0.05f && approach > 0.3f;
+        if (!through || way_out_blocked(t, 1 - i)) continue;
+        out.turn = carried_matrix(a, b);
+        out.from = sub(a.point, Vec{0.0f, lifted, 0.0f}), out.to = b.point;
+        out.out_point = b.point, out.out_normal = b.normal;
+        // Its speed as the skater's (step): what gravity gave it after its centre passed a floor's surface, falling into
+        // it, taken out before the turn and given back after times loop_gain, then the way out's least and most and the
+        // safety limit. Turned whole, a board falling between two floors' openings came out faster every pass.
+        float after = 0.0f;
+        if (had_last && d0 > 0 && d1 < 0 && a.normal[1] > t.floor_cos) after = since * (-d1 / (d0 - d1));
+        const Vec fallen{0.0f, -gravity * std::clamp(after, 0.0f, 0.1f), 0.0f};
+        const Vec turned_speed = carried(a, b, thing.velocity);
+        Vec speed = add(carried(a, b, sub(thing.velocity, fallen)), mul(fallen, t.options.loop_gain));
+        const float least = t.least_out[1 - si], most = t.most_out[1 - si];
+        const float out_speed = dot(speed, b.normal);
+        if (least > 0 && out_speed < least) speed = add(speed, mul(b.normal, least - out_speed));
+        else if (const float l = length(speed); most > 0 && l > most) speed = mul(speed, most / l);
+        if (const float l = length(speed); l > safety_most) speed = mul(speed, safety_most / l);
+        out.added = finite(speed) ? sub(speed, turned_speed) : Vec{};
+        // (The ground found in front of a wall's way out, as for the skater.)
+        const bool floor_exit = b.normal[1] > t.floor_cos, ceiling_exit = b.normal[1] < -t.floor_cos;
+        const auto& room = t.room[1 - si];
+        out.ground = t.options.room_check && !floor_exit && !ceiling_exit && room.ground && room.ground_y > b.point[1] - b.vertical_half() - 0.6f &&
+                     room.ground_y < b.point[1] + b.vertical_half();
+        out.ground_y = room.ground_y;
+        // (Only the way out shut, as for the skater: the way in shut too, a board going round between a floor's opening and
+        // a ceiling's fell through the floor's while it was.)
+        q.shut_until[1 - si] = now + std::max<std::uint64_t>(t.options.reenter_ms, 150);
+        q.back_in = {};
+        // (The next step is measured from where it comes out, as carried, or as the caller put it (loose_placed). Not
+        // measured then, a board that crossed the gap between two openings in two steps went on unseen: at the game's
+        // 30 Hz setting, openings 3 m apart lost it from about 45 m/s.)
+        q.last = add(out.to, turned_by(out.turn, sub(thing.centre, out.from)));
+        loose_crossings.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
+}
+void loose_placed(const Vec& centre) noexcept {
+    if (std::isfinite(centre[0]) && std::isfinite(centre[1]) && std::isfinite(centre[2])) loose_physics.last = centre;
+}
 bool step(const Skater& skater, Crossing& out) noexcept {
     skater_rays.store(skater.ray_query, std::memory_order_relaxed);
     if (!tables.newest.load(std::memory_order_relaxed)) return false;
@@ -563,7 +710,7 @@ bool step(const Skater& skater, Crossing& out) noexcept {
     // (An end put somewhere else: what was known of the skater and the old one is not of the new.)
     if (t.placed != p.placed) {
         p.placed = t.placed;
-        p.armed_until = {}, p.shut_until = {};
+        p.armed_until = {}, p.shut_until = {}, p.back_in = {};
         p.last_at = 0;
         p.back_until = 0;
         p.skip_until.store(0, std::memory_order_relaxed);
@@ -591,7 +738,12 @@ bool step(const Skater& skater, Crossing& out) noexcept {
     const bool had_last = lately && same_point;
     const Vec last = had_last ? p.last : middle;
     const float elapsed = had_last ? static_cast<float>(count.QuadPart - p.last_count.QuadPart) * count_seconds : 0.0f;
+    // The game's own time between the two looks: its step's length, times the steps since the last look (those not looked
+    // at count too). Not known, the clock's.
+    const std::uint64_t steps = had_last && skater.step_number > p.last_step ? skater.step_number - p.last_step : 0;
+    const float step_elapsed = skater.step_seconds > 0 && steps > 0 && steps <= 30 ? skater.step_seconds * static_cast<float>(steps) : elapsed;
     p.last = middle, p.last_at = now, p.last_count = count, p.last_on_board = on_board, p.last_centre_known = centre_known;
+    p.last_step = skater.step_number;
     const Vec moved = sub(middle, last);
     // (Moved by something else: a respawn, a teleport. Steps not looked at, far from the ends, may lie between the two.)
     const bool jumped = length(moved) > std::max(moved_most, measured_most * elapsed);
@@ -647,7 +799,18 @@ bool step(const Skater& skater, Crossing& out) noexcept {
             p.nearby.speed[si] = approach;
             p.nearby_changed = true;
         }
-        if (now < p.shut_until[si]) continue;
+        const bool swept = had_last && d0 > 0 && d1 < 0;
+        const auto over_opening = [&](const Vec& q) {
+            const Vec rel = sub(q, a.point);
+            return std::abs(dot(rel, a.right)) <= a.half_width + opening_more && std::abs(dot(rel, a.up)) <= a.half_height + opening_more;
+        };
+        if (now < p.shut_until[si]) {
+            // Just come out of it and straight back in over its opening: not gone through while it is shut, but not lost
+            // either. Left behind the surface in its opened level, a skater on foot fell through the world.
+            if (swept && over_opening(add(last, mul(moved, d0 / (d0 - d1))))) p.back_in[si] = true;
+            if (d1 > 0) p.back_in[si] = false;
+            continue;
+        }
         int rule = -1;
         Vec at = middle; // the centre where it went through
         // Through, whatever way the surface faces (one rule for walls, floors and ceilings): the centre
@@ -655,12 +818,13 @@ bool step(const Skater& skater, Crossing& out) noexcept {
         // opening. However far behind: a fast skater is a long way through in one step.
         // (Over the opening's rectangle and a little more, by what the level is opened past it and half a board's width:
         // what came behind the surface there came through the opening, and left there it would be inside the level.)
-        const bool swept = had_last && d0 > 0 && d1 < 0;
         if (swept || (d1 < 0 && d1 > -unseen_most && now < p.armed_until[si] && approach > 0)) {
             if (swept) at = add(last, mul(moved, d0 / (d0 - d1)));
-            const Vec rel = sub(at, a.point);
-            if (std::abs(dot(rel, a.right)) <= a.half_width + opening_more && std::abs(dot(rel, a.up)) <= a.half_height + opening_more) rule = 0;
+            if (over_opening(at)) rule = 0;
         }
+        // (Gone back in while it was shut, and behind it still: through now, whichever way it moves.)
+        if (rule < 0 && p.back_in[si] && d1 < 0 && d1 > -unseen_most && over_opening(middle)) rule = 0;
+        p.back_in[si] = false;
         // Where the level cannot be opened, the surface stops the skater short of it: through once its body all but
         // touches it, moving into it.
         if (rule < 0 && !t.holes_on && d1 > -0.3f && d1 < body_half + 0.1f + std::max(0.0f, approach) * 0.05f && approach > 0.3f &&
@@ -708,15 +872,16 @@ bool step(const Skater& skater, Crossing& out) noexcept {
         Vec target = add(b.point, carried(a, b, rule == 2 ? cross_rel : sub(middle, a.point)));
         float pushed = 0.0f;
         if (!exact) pushed = put_in_front(b, t.floor_cos, target);
-        // Out of a wall: standing on the ground found in front of it, never in it; a little above it is left to fall.
-        if (ground) target[1] = std::max(target[1], room.ground_y + middle_up + 0.03f);
+        // (The way out solid) Out of a wall: standing on the ground found in front of it, never in it; a little above it
+        // is left to fall. Come out exactly, the centre is where going through carries it.
+        if (ground && !exact) target[1] = std::max(target[1], room.ground_y + middle_up + 0.03f);
         // The speed: turned whole, then the plugin's least out along the other's normal, else its most in all, and the
-        // safety limit always. What gravity gave it in the part of the step after its
-        // centre passed the surface (the swept test's share of the step; found behind it, the time since at its speed into
-        // it) is taken out before it is turned and given back after, times loop_gain. Turned with
-        // the rest, a fall between two floors' openings came out of the lower faster every pass.
+        // safety limit always. What gravity gave it in the part of the step after its centre passed the surface (in the
+        // air: the swept test's share of the game's step; found behind it, the time since at its speed into it) is taken
+        // out before it is turned and given back after, times loop_gain. Turned with the rest, a fall between two floors'
+        // openings came out of the lower faster every pass. On the ground the ground held it up: nothing to take out.
         float after = 0.0f;
-        if (rule == 0) after = swept ? elapsed * (1.0f - d0 / (d0 - d1)) : -d1 / std::max(approach, 0.5f);
+        if (rule == 0 && !skater.grounded) after = swept ? step_elapsed * (1.0f - d0 / (d0 - d1)) : -d1 / std::max(approach, 0.5f);
         const Vec fallen{0.0f, -gravity * std::clamp(after, 0.0f, 0.1f), 0.0f};
         Vec speed = add(carried(a, b, sub(velocity, fallen)), mul(fallen, t.options.loop_gain));
         const float least = t.least_out[1 - i], most = t.most_out[1 - i];
@@ -724,58 +889,21 @@ bool step(const Skater& skater, Crossing& out) noexcept {
         if (least > 0 && out_speed < least) speed = add(speed, mul(b.normal, least - out_speed));
         else if (const float l = length(speed); most > 0 && l > most) speed = mul(speed, most / l);
         if (const float l = length(speed); l > safety_most) speed = mul(speed, safety_most / l);
-        // The skater's facing: turned whole where the doorways' turn keeps the upright up (between two walls, or a floor's
-        // and a ceiling's: within 14 degrees); else about the upright only,
-        // the way it now goes (or out of the other surface) against the way it went (or into this one). With
-        // rolling_turn, a skater on its board going straight into a wall's opening and out of a floor's (or a slope's) goes
-        // up along its deck, as off a vert ramp (kept upright, it went up across its deck and bailed): the way it went
-        // along the ground tipped up onto the way it now goes, about the level axis across it, its head back. Its heading
-        // is the way it now goes along the ground, or, going nearly straight up, the one it had: levelled out (level_out,
-        // or the game's own) it faces that, as the camera does. (Turned whole instead, its heading was the other floor's
-        // to say, sideways to the camera, 2026-12-15. Out of an end facing down it is not tipped: on its nose out of a
-        // ceiling's, the game took it off its board.)
-        const Vec up_after = carried(a, b, {0, 1, 0});
-        std::array<float, 9> turn{};
+        // The skater's turn, one for all of it. On its board or in a ragdoll: the doorways' own, whole, so every body is
+        // as it was about the others and goes on turning as it did (a flip, a spin, a tumble), however the ends face. On
+        // its feet the game keeps it upright: turned about the upright by as much as the doorways turn the way it faces,
+        // that way carried through and laid along the ground (where it comes out straight up or down, the way across it
+        // instead). Its speed is turned whole either way, above.
         const float in_speed = length(velocity);
-        const Vec in_level{velocity[0], 0, velocity[2]};
-        const float out_length = length(speed);
-        const bool rolling = t.options.rolling_turn && on_board && b.normal[1] > -0.5f && std::abs(a.normal[1]) < 0.5f && in_speed > 1.0f &&
-                             approach > 0.5f * in_speed && std::abs(velocity[1]) < 0.5f * in_speed && length(in_level) > 0.5f && out_length > 0.5f;
-        int turn_kind = 0;
-        if (up_after[1] > 0.97f) {
-            turn = m, turn_kind = 1;
-        } else if (rolling) {
-            const Vec way = mul(speed, 1 / out_length), way_level{way[0], 0, way[2]};
-            const auto heading = yaw_matrix(length(way_level) > 0.5f ? heading_of(way_level) - heading_of(in_level) : 0.0f);
-            const Vec along = turned_by(heading, mul(in_level, 1 / length(in_level)));
-            turn = times(turn_about(cross(along, {0, 1, 0}), std::asin(std::clamp(way[1], -1.0f, 1.0f))), heading);
-            turn_kind = 2;
-        } else {
-            // Gone into a floor's or a ceiling's with no speed along the ground: the skater's own facing is turned onto
-            // the way out along the ground, so it faces out of the other end, not into the wall it comes out of. On the
-            // board the board's length, either end, the one levelling out comes nearer. Where there is
-            // nothing to turn, as levelling out leaves it after the whole turn.
-            const Vec facing{skater.facing[0], 0.0f, skater.facing[2]};
-            Vec in = {velocity[0], 0, velocity[2]};
-            Vec went = {speed[0], 0, speed[2]};
-            if (length(went) < 0.5f) went = {b.normal[0], 0, b.normal[2]};
-            const bool went_known = length(went) > 0.05f;
-            const float doorway_yaw = heading_of(turned_by(levelled(m), {0, 0, 1}));
-            const auto near_doorway = [&](float yaw) { return std::abs(std::remainder(yaw - doorway_yaw, (2 * std::numbers::pi_v<float>))); };
-            if (length(in) < 0.5f && went_known && finite(facing) && length(facing) > 0.1f) {
-                in = facing;
-                const float yaw = heading_of(went) - heading_of(in);
-                if (on_board && near_doorway(yaw + std::numbers::pi_v<float>) < near_doorway(yaw)) in = mul(in, -1.0f);
-                turn_kind = 3;
-            } else if (length(in) < 0.5f) {
-                in = {-a.normal[0], 0, -a.normal[2]};
-            }
-            if (length(in) > 0.05f && went_known) {
-                turn = yaw_matrix(heading_of(went) - heading_of(in));
-            } else {
-                turn = levelled(m);
-                turn_kind = 4;
-            }
+        std::array<float, 9> turn = m;
+        bool upright = false;
+        if (!on_board && !skater.ragdoll) {
+            Vec facing{skater.facing[0], 0.0f, skater.facing[2]};
+            if (!(finite(facing) && length(facing) > 0.1f)) facing = {velocity[0], 0.0f, velocity[2]};
+            if (!(length(facing) > 0.1f)) facing = {-a.normal[0], 0.0f, -a.normal[2]};
+            if (!(length(facing) > 0.1f)) facing = {a.up[0], 0.0f, a.up[2]};
+            turn = yaw_matrix(length(facing) > 0.1f ? upright_turn(m, mul(facing, 1 / length(facing))) : 0.0f);
+            upright = true;
         }
         // Where the bodies come out, about the centre, along the way out's right and up (from its middle).
         const auto spread = [&](float& x_low, float& x_high, float& y_low, float& y_high) {
@@ -862,18 +990,26 @@ bool step(const Skater& skater, Crossing& out) noexcept {
         out.turn = turn;
         // (On the board) out in the air: out of a floor's or a ceiling's, or a wall's with no ground found in front of it or
         // above that ground. The game's ground state lets it go (set_plugin_warp).
-        out.airborne = on_board && (floor_exit || ceiling_exit ||
-                                    (t.options.room_check && room.known && !(ground && target[1] <= room.ground_y + middle_up + 0.3f)));
+        const bool lands = !(floor_exit || ceiling_exit ||
+                             (t.options.room_check && room.known && !(ground && target[1] <= room.ground_y + middle_up + 0.3f)));
+        out.airborne = on_board && !lands;
+        // (On its feet, set whole and held a few steps) held as given where it comes out onto the ground: held with
+        // gravity taken off, one walking out of a wall's way out was pushed down into the floor. Only where the ground was
+        // found in front of it (room_check): with nothing looked for there, one held level out in the air hung in it for
+        // those steps. (Not a ragdoll: it falls.)
+        out.hold_level = lands && t.options.room_check && room.known && !on_board && !skater.ragdoll;
         out.from = middle;
         out.to = target;
+        out.clear = true, out.clear_point = b.point, out.clear_normal = b.normal;
+        out.clear_ground = ground, out.clear_ground_y = room.ground_y;
         out.bail_grace_ms = t.options.bail_grace_ms;
         out.velocity = speed;
         out.set_velocity = true;
         out.add_velocity = false;
-        if (exact && on_board) {
-            // (Each body keeps its own velocity, turned by the warp: a board flipping or spinning goes on doing so. What
-            // the least and most out change of the turned measured velocity is added to every body alike. Off its board
-            // the game's own states carry the skater: they are given the speed whole.)
+        if (exact && (on_board || skater.ragdoll)) {
+            // (Turned whole, each body keeps its own velocity, turned by the warp: a board flipping or spinning, or a body
+            // tumbling, goes on doing so. What the least and most out change of the turned measured velocity is added to
+            // every body alike. On its feet the game's own states carry the skater: they are given the speed whole.)
             out.velocity = sub(speed, turned_by(turn, velocity));
             out.add_velocity = true;
             out.set_velocity = length(out.velocity) > 0.05f;
@@ -883,7 +1019,7 @@ bool step(const Skater& skater, Crossing& out) noexcept {
         Said s;
         s.from = i;
         s.rule = rule;
-        s.turn_kind = turn_kind;
+        s.upright = upright;
         s.airborne = out.airborne;
         s.exact = exact;
         s.speed = in_speed;
@@ -1005,11 +1141,7 @@ void tick(std::uintptr_t base) noexcept {
             // (Put out in front of the way out, that surface is solid a while (exit_solid_ms): it stops a pull back into
             // it. Come out exactly, part of the skater is still in it: it stays open.)
             if (!p.exact) o.closed_until[static_cast<std::size_t>(1 - p.from)] = now + o.table.options.exit_solid_ms;
-            const char* turned = p.turn_kind == 4   ? "turned and levelled out"
-                                 : p.turn_kind == 3 ? "turned to face the way out"
-                                 : p.turn_kind == 2 ? "turned as off a vert ramp"
-                                 : p.turn_kind == 1 ? "turned as the doorways turn"
-                                                    : "turned about the upright only";
+            const char* turned = p.upright ? "on its feet, turned about the upright" : "turned whole, as the doorways turn";
             // (Its speed each tenth of a second after the crossing before: what the game made of the speed it came out with.)
             std::string lap;
             for (std::size_t i = 0; i < p.lap.size(); ++i)
@@ -1124,7 +1256,8 @@ void tick(std::uintptr_t base) noexcept {
         // The contacts of those bodies with the level there are switched off (world_holes): those whose normal is near
         // the surface's (its face, and the edge where a wall meets the ground), not the ground in front of a wall. With
         // floor_fall the skater's own rays go through there too; with keep_floor, the ground behind a wall's below its
-        // opening stays. An end is opened while the skater's centre is in front of it within 3 m (or within what it goes
+        // opening stays, and the ground found in front of it going on behind its face. An end is opened while the
+        // skater's centre is in front of it within 3 m (or within what it goes
         // in a quarter of a second, when that is farther: at 60 m/s, 3 m was 3 ticks), or a little behind it (going
         // through), and where it meets the surface going as it goes (straight in front of it, when it is not going in) is
         // where step takes it through: the opening and
@@ -1136,6 +1269,12 @@ void tick(std::uintptr_t base) noexcept {
         static_assert(world_holes::most >= 2 * 4, "room for both ends' holes and keep regions, and their ways out's");
         std::array<world_holes::Hole, world_holes::most> holes{};
         std::size_t hole_count = 0;
+        // (keep_floor) The ground found in front of an end (Room), for its hole.
+        const auto floor_of = [&](world_holes::Hole& h, std::size_t end) {
+            const auto& r = o.table.room[end];
+            h.floor_known = h.keep_floor && r.known && r.ground && std::isfinite(r.ground_y);
+            h.floor_y = h.floor_known ? r.ground_y : 0.0f;
+        };
         // (behind) The linked world behind an end opened for the skater, for the same bodies.
         const auto keep_behind = [&](const Square& e, const Vec& around, float near_radius) {
             if (!e.behind_world || hole_count >= holes.size()) return;
@@ -1187,6 +1326,8 @@ void tick(std::uintptr_t base) noexcept {
                 h.ray_query = skater_rays.load(std::memory_order_relaxed);
                 h.rays = o.table.options.floor_fall && h.ray_query;
                 h.keep_floor = o.table.options.keep_floor && std::abs(e.normal[1]) <= o.table.floor_cos && !e.behind_world;
+                floor_of(h, i);
+                h.objects = o.table.options.objects;
                 if (hole_count >= holes.size()) break;
                 holes[hole_count++] = h;
                 keep_behind(e, middle, near_radius);
@@ -1200,11 +1341,47 @@ void tick(std::uintptr_t base) noexcept {
                     g.facing = hole_facing(f, o.table.floor_cos);
                     g.around = add(f.point, carried(e, f, sub(middle, e.point)));
                     g.keep_floor = o.table.options.keep_floor && std::abs(f.normal[1]) <= o.table.floor_cos && !f.behind_world;
+                    floor_of(g, 1 - i);
                     if (hole_count >= holes.size()) break;
                     holes[hole_count++] = g;
                     keep_behind(f, g.around, near_radius);
                 }
             }
+        }
+        // The loose thing (step_loose) as last measured: the level opened round it too where it comes to an end's opening,
+        // the same as for the skater, while there is room for it among the holes (the skater's go first).
+        Moving lm{};
+        if (held && o.table.holes_on && loose_moving.read(lm) && lm.at + 500 > now) {
+            const float reach = std::max(1.5f, length(lm.speed) * hole_lead);
+            const float near_radius = std::min(near_most, 1.5f + length(lm.speed) * near_lead);
+            for (std::size_t i = 0; i < 2 && hole_count < holes.size(); ++i) {
+                const auto& e = o.table.ends[i];
+                if (now < o.closed_until[i] || way_out_blocked(o.table, static_cast<int>(1 - i))) continue;
+                const float d = dot(sub(lm.middle, e.point), e.normal);
+                if (d > reach || d < -unseen_most || (d <= 0 && now - o.loose_front_at[i] >= came_in_ms)) continue;
+                const float approach = -dot(lm.speed, e.normal);
+                const Vec meets = sub(d > 0 && approach > 0.5f ? add(lm.middle, mul(lm.speed, d / approach)) : sub(lm.middle, mul(e.normal, d)), e.point);
+                if (std::abs(dot(meets, e.right)) > e.half_width + opening_more || std::abs(dot(meets, e.up)) > e.half_height + opening_more) continue;
+                if (d > 0) o.loose_front_at[i] = now;
+                world_holes::Hole h;
+                h.point = e.point, h.normal = e.normal, h.right = e.right;
+                h.half_width = e.half_width + hole_more, h.half_height = e.half_height + hole_more;
+                h.box = true;
+                h.front = hole_front, h.back = unseen_most;
+                h.facing = hole_facing(e, o.table.floor_cos);
+                h.facing_in_front_only = true;
+                h.around = lm.middle, h.near_radius = near_radius;
+                h.keep_floor = o.table.options.keep_floor && std::abs(e.normal[1]) <= o.table.floor_cos && !e.behind_world;
+                floor_of(h, i);
+                h.objects = o.table.options.objects;
+                holes[hole_count++] = h;
+            }
+        }
+        // (The first 10, then every 50th.)
+        if (const auto n = loose_crossings.load(std::memory_order_relaxed); n != o.loose_said) {
+            o.loose_said = n;
+            if (n <= 10 || n % 50 == 0)
+                logging::log(logging::Level::info, logging::Channel::plugins, "Doorways: the skater's board went through on its own ({} so far).", n);
         }
         if (hole_count) {
             const auto why = world_holes::set_holes("doorways", std::span<const world_holes::Hole>(holes.data(), hole_count));

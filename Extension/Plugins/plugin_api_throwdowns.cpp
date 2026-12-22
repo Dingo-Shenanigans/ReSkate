@@ -290,7 +290,8 @@ struct KitApi {
         return result(L, game_of(plugin).cruise(plugin.id(), static_cast<float>(speed), lua_toboolean(L, 2) != 0));
     }
     // set_velocity(velocity, add, options): the board's velocity (m/s, in the world) set, or added to, by the
-    // next physics step with the skater on its board, on the ground or in the air. Options: hold_steps (0, 0 to 30: a
+    // next physics step with the skater on its board, on the ground or in the air; off the board, the velocity the game's
+    // own state keeps (a fall's, a dive's) is set or added to as well. Options: hold_steps (0, 0 to 30: a
     // set velocity off the board is set again for that many physics steps after the first, gravity taken off each, so
     // the game's on-foot and ragdoll states take it up; with add it is not held, though hold_steps is still checked),
     // spin (none: a vector, world axis times rad/s, at most 30 on each axis: the first step turns the skater about its

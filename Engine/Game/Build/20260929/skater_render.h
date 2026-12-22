@@ -74,6 +74,14 @@ inline constexpr std::uintptr_t view_camera_offset = 0x40;  // float[16]
 inline constexpr std::uintptr_t view_fov_offset = 0x104;    // float, radians
 inline constexpr std::uintptr_t view_near_offset = 0x114;   // float, metres
 inline constexpr std::uintptr_t view_far_offset = 0x118;    // float, metres
+// The scene's shift for smoothing over frames (an upscaler's, the game's own): two floats at +0xa0, a part of the view's
+// width and height. The projection (0x143e63ea0, through 0x143e63d30) moves its window by them, times its width and
+// height, while the view's +0x13a byte is set, which render_view's last argument sets on the copy it makes. A view looking
+// along -z (its +0x136 byte, set at its making, 0x143e59f60) with a perspective of either kind (its +0x100 byte 0 or 2)
+// draws what its window shows left and down on the picture as the window moves right and up.
+inline constexpr std::uintptr_t view_jitter_offset = 0xa0;      // float[2]
+inline constexpr std::uintptr_t view_projection_offset = 0x100; // byte: 0 or 2 a perspective
+inline constexpr std::uintptr_t view_minus_z_offset = 0x136;    // byte: 1 looking along -z
 inline constexpr std::uintptr_t view_kind_back = 0x38;      // uint32, before the view
 inline constexpr std::uint32_t main_view_kind = 0;
 

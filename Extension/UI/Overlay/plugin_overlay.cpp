@@ -176,11 +176,19 @@ static const plugin_ui::Panel* open_screen() {
     closed_screen().clear();
     return nullptr;
 }
+// Whether the open screen covers the window, as plugins_pending found it this frame (or Esc closed it since).
+static bool& covering() {
+    static bool value{};
+    return value;
+}
+bool plugin_screen_covers() { return covering(); }
 
 // Called before the overlay's ImGui context exists or is made current, too: its size is read from
 // the context itself (what its last frame had), never through ImGui's current one.
 bool plugins_pending() {
-    detail::state().plugin_screen_visible.store(open_screen() != nullptr);
+    const auto* screen = open_screen();
+    detail::state().plugin_screen_visible.store(screen != nullptr);
+    covering() = screen && screen->covers;
     if (const auto* context = detail::state().context) {
         const auto display = context->IO.DisplaySize;
         if (display.x > 0 && display.y > 0) plugin_ui::set_display(display.x, display.y);
@@ -206,6 +214,7 @@ void draw_plugin_screen() {
             plugin_ui::act({screen->plugin, screen->title, plugin_ui::close_widget});
             closed_screen() = screen->plugin + '\n' + screen->title;
             s.plugin_screen_visible.store(false);
+            covering() = false;
         }
         return;
     }
@@ -400,6 +409,7 @@ void draw_plugin_screen() {
             plugin_ui::act({screen->plugin, screen->title, plugin_ui::close_widget});
             closed_screen() = screen->plugin + '\n' + screen->title;
             s.plugin_screen_visible.store(false);
+            covering() = false;
         }
     }
     ImGui::End();

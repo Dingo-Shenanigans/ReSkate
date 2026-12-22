@@ -17,10 +17,12 @@
 #include "Engine/Game/Build/20260929/skater_state.h"
 #include "Engine/Game/Build/20260929/skater_warp_fields.h"
 #include "Engine/Game/Build/20260929/rigid_bodies.h"
+#include "Engine/Game/Build/20260929/remote_collision.h"
 #include "Engine/Game/Build/supported_build.h"
 #include "free_flight.h"
 #include "Engine/Game/Multiplayer/session_competition.h"
 #include "Extension/World/doorways.h"
+#include "Extension/World/loose_rules.h"
 #include "Extension/World/owned_bodies.h"
 #include "Extension/Trainer/trainer_jump.h"
 #include <algorithm>
@@ -60,6 +62,53 @@ bool copy_to(std::uintptr_t address, const void* data, std::size_t size) noexcep
         return false;
     }
 }
+// A body of the physics world, as a handle (remote_collision.h), and the world's own setters for one: its transform
+// ({quaternion x y z w, place x y z 1}), its velocity and its spin, for any motion type.
+struct WorldBody {
+    std::uintptr_t world{};
+    std::uint32_t index = 0xffffffff, generation{};
+};
+static_assert(sizeof(WorldBody) == 16);
+struct WorldSetters {
+    using Set = void (*)(WorldBody*, const float*);
+    using Valid = bool (*)(const WorldBody*);
+    Set transform{}, velocity{}, spin{};
+    Valid valid{};
+};
+// The setters, when the game's code at each is as it was read (checked once per game; asked only under the warp's lock).
+const WorldSetters* world_setters(std::uintptr_t base) noexcept {
+    namespace rc = addr::remote_collision;
+    static WorldSetters setters;
+    static std::uintptr_t checked{};
+    static bool held{};
+    if (checked != base) {
+        checked = base;
+        held = true;
+        for (const auto* contract : {&rc::set_transform, &rc::set_linear_velocity, &rc::set_angular_velocity, &rc::body_valid}) {
+            std::array<unsigned char, 32> actual{};
+            if (!memory::peek(base + contract->rva, actual) || actual != contract->bytes) held = false;
+        }
+        setters.transform = reinterpret_cast<WorldSetters::Set>(base + rc::set_transform.rva);
+        setters.velocity = reinterpret_cast<WorldSetters::Set>(base + rc::set_linear_velocity.rva);
+        setters.spin = reinterpret_cast<WorldSetters::Set>(base + rc::set_angular_velocity.rva);
+        setters.valid = reinterpret_cast<WorldSetters::Valid>(base + rc::body_valid.rva);
+    }
+    return held ? &setters : nullptr;
+}
+// One body set in the physics world through its handle (at `handle_at`): its transform, velocity and, when given, spin.
+bool set_in_world(const WorldSetters& setters, std::uintptr_t handle_at, const float* transform, const float* velocity,
+                  const float* spin) noexcept {
+    __try {
+        WorldBody body = *reinterpret_cast<const WorldBody*>(handle_at);
+        if (!body.world || !setters.valid(&body)) return false;
+        setters.transform(&body, transform);
+        setters.velocity(&body, velocity);
+        if (spin) setters.spin(&body, spin);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 // debug_write for a physics body field inside the region debug_noclip_bodies
 // verified writable: a guarded copy and read-back instead of VirtualQuery,
 // WriteProcessMemory and a ReadProcessMemory on every simulation step.
@@ -68,11 +117,16 @@ template<class T> void body_write(std::uintptr_t address, const T& value) {
     T written{};
     source_require(memory::peek(address, written) && written == value, "Debug setting write could not be verified.");
 }
-// The skater's physics step, in seconds, from its context (1/60 when it cannot be read or is out of reason).
+// The skater's physics step length (s), 30 Hz or 60 Hz as the game is set; 0 when it cannot be read.
 float physics_step_length(std::uintptr_t context) noexcept {
     float seconds{};
-    if (!context || !memory::peek(context + addr::rigid_bodies::context_seconds, seconds) || !(seconds > 0.0f && seconds <= 0.1f)) return 1.0f / 60.0f;
+    if (!context || !memory::peek(context + addr::rigid_bodies::context_seconds, seconds) || !(seconds > 0.0f && seconds <= 0.1f)) return 0.0f;
     return seconds;
+}
+// (Where a limit needs a length all the same: the longer of the game's two, so it is loose rather than too tight.)
+float physics_step_length_or_longest(std::uintptr_t context) noexcept {
+    const float seconds = physics_step_length(context);
+    return seconds > 0.0f ? seconds : 1.0f / 30.0f;
 }
 }
 std::atomic<bool>& noclip_hold_flag() { static std::atomic<bool> value{}; return value; }
@@ -460,6 +514,7 @@ struct PluginVelocity {
     std::array<float, 3> velocity{};
     bool add{};
     std::uint32_t hold{}; // (off the board) steps it is set again after the first
+    bool hold_level{};    // (with hold) set again as given, no gravity taken off
     std::array<float, 3> spin{}; // (with spin_set) the spin given with it, the first step only
     bool spin_set{};
     bool with_warp{}; // asked while a warp waited (or one asked after it): the warp's, given after it and dropped if it is refused
@@ -554,14 +609,17 @@ void apply_plugin_velocity(std::uintptr_t core) noexcept {
         }
         v.spin_set = false;
         // (Off the board the game's own fall, dive or glide carries on from a velocity it keeps of
-        // its own: that one too, or the bodies are pulled back to it the next step.)
-        if (bodies.offboard && !v.add && bodies.context && bodies.rig_wrapper)
-            (void)set_offboard_velocity(state.trial.base, core, bodies.context, bodies.rig_wrapper, v.velocity);
+        // its own: that one too, or the bodies are pulled back to it the next step. An added one is added
+        // to it: a body lifted a little each step in a dive, the game's air tricks on foot, fell as fast as ever.)
+        if (bodies.offboard && bodies.context && bodies.rig_wrapper) {
+            if (v.add) (void)add_offboard_velocity(state.trial.base, core, bodies.context, bodies.rig_wrapper, v.velocity);
+            else (void)set_offboard_velocity(state.trial.base, core, bodies.context, bodies.rig_wrapper, v.velocity);
+        }
         if (!v.add) level_velocity_set(core, bodies.parts.data() + first, count - first, spin);
         // (Held: set again next step, as it would be by then under gravity alone.)
         if (bodies.offboard && !v.add && v.hold > 0) {
             --v.hold;
-            v.velocity[1] -= plugin_hold_gravity * bodies.seconds;
+            if (!v.hold_level) v.velocity[1] -= plugin_hold_gravity * bodies.seconds;
             v.expires = ticks + 500;
             return;
         }
@@ -586,6 +644,8 @@ struct PluginWarp {
     std::uint32_t grace_ms{};     // (set_plugin_warp's)
     float level_half_life{};      // (set_plugin_warp's)
     bool airborne{};              // (set_plugin_warp's)
+    bool clear{};                 // (set_plugin_warp's) clear_of given
+    WarpClear clear_of{};
     std::array<float, 3> from{}, to{};
     ULONGLONG expires{};
     std::atomic<ULONGLONG> waits_until{}; // `expires`, for a velocity asked without the lock: a warp past it waits for nothing
@@ -607,6 +667,7 @@ struct PluginWarp {
     std::array<float, 9> motion_rows{};
     // What happened, for the client thread to say.
     std::atomic<std::uint32_t> done{}, refused{}, reason{};
+    std::atomic<std::uint32_t> board_taken{}; // (the warps done, in full or in part, that took the board along)
     std::atomic<std::uint32_t> refusal{}; // the last refusal's reason alone (reason is the last warp's, done or not)
     std::uint64_t sequence{}; // (counts the warps asked, under the mutex: cancel_plugin_warp lets go of its own alone)
     // The steps after a warp: each body is looked at again, and one found back where it was (its
@@ -618,6 +679,8 @@ struct PluginWarp {
     std::size_t settle_count{};
     std::array<std::uintptr_t, 43> settle_at{};
     std::array<std::array<float, 3>, 43> settle_old{}, settle_new{};
+    std::size_t settle_board{};          // (off the board) the board's bodies carried, settle_at's first, lifted by settle_lift
+    std::array<float, 3> settle_lift{};
     std::array<std::uintptr_t, 43> settle_owner{};      // each body's +10 at the warp (checked each step)
     std::array<std::array<float, 3>, 43> settle_speed{}; // each body's velocity just after the warp
     bool settle_offboard{};
@@ -634,6 +697,10 @@ struct PluginWarp {
     // (Off the board.) A ragdoll's state at the warp, or asked for or taken up in the first 6 steps after it (a bail or a
     // dive begun on the way out): its target's sources still at the way in are moved once, when it is first seen.
     bool ragdoll_seen{};
+    // What the settle did after this warp: bodies put back out, speeds given back, riders slowed to the board, ragdoll
+    // targets moved. Said when it ends, when any was done: whether each still comes into play since the skeleton's bodies
+    // are put at the way out in the physics world too.
+    std::array<std::uint32_t, 4> settle_did{};
     std::atomic<std::uint32_t> refused_body{}, refused_check{}; // the last refusal for a body: which, and its check (warp_read)
     // (On the board.) What the skater's own objects keep of where it is (skater_warp_fields' kept, find_kept), moved with
     // it. (`object` a wf::Held.)
@@ -940,6 +1007,29 @@ bool carry_flight_record(std::uintptr_t core, const Vec& board, const std::array
         const Vec new_velocity = turned(turn, velocity);
         carried = copy_to(trajectory + wf::trajectory_start, new_start.data(), sizeof(new_start)) &&
                   copy_to(trajectory + wf::trajectory_velocity, new_velocity.data(), sizeof(new_velocity));
+    }
+    // The flights the record is made again from (skater_warp_fields: flight_tries, flight_chosen): at the warp, each whose
+    // start the warp's places moved has its velocity turned too; after it, one still the way in's (by the record's rule)
+    // is carried whole.
+    for (std::size_t i = 0; i <= wf::flight_try_count; ++i) {
+        const auto flight = trajectory + (i < wf::flight_try_count ? wf::flight_tries + i * wf::flight_size : wf::flight_chosen);
+        Vec flight_from{}, flight_velocity{};
+        if (!memory::peek(flight + wf::flight_start, flight_from) || !memory::peek(flight + wf::flight_velocity, flight_velocity)) continue;
+        bool finite = true;
+        for (std::size_t a = 0; a < 3; ++a) finite = finite && std::isfinite(flight_from[a]) && std::isfinite(flight_velocity[a]);
+        // (A try never filled: no place, left as it is.)
+        if (!finite || (flight_from[0] == 0 && flight_from[1] == 0 && flight_from[2] == 0) || !(length(flight_velocity) < wf::direction_most) ||
+            !source_writable(flight + wf::flight_start, 0x20))
+            continue;
+        const Vec new_velocity = turned(turn, flight_velocity);
+        if (scanned) {
+            if (moved_with_places(*scanned, flight + wf::flight_start)) (void)copy_to(flight + wf::flight_velocity, new_velocity.data(), sizeof(new_velocity));
+        } else if (apart(flight_from, board) > 1.0f && apart(warped(turn, from, to, flight_from), board) + 1.0f < apart(flight_from, board)) {
+            const Vec new_from = warped(turn, from, to, flight_from);
+            carried = (copy_to(flight + wf::flight_start, new_from.data(), sizeof(new_from)) &&
+                       copy_to(flight + wf::flight_velocity, new_velocity.data(), sizeof(new_velocity))) ||
+                      carried;
+        }
     }
     // The launch the walks start from: carried as a whole when its skater's place is (the same rule).
     Vec place{};
@@ -1320,7 +1410,8 @@ void keep_speed(PluginWarp& w, std::uintptr_t at) noexcept {
         if (w.kept_speeds[i] == at) return;
     if (w.kept_speed_count < w.kept_speeds.size()) w.kept_speeds[w.kept_speed_count++] = at;
 }
-// (On the board.) What the skater's objects keep of where it is and how it moves (skater_warp_fields' kept), as it is
+// (On the board; off it, the board object's alone while the board goes along.) What the skater's objects keep of where it is
+// and how it moves (skater_warp_fields' kept), as it is
 // before anything is written: each place within near_reach of the skater (flight_reach for one of its flight's, and
 // then not near the world's middle), with its rows when the three 0x30 before it are a rotation's; each speed that is the
 // board's own now (speed_like: in another state the same field holds another); each turn that is a unit quaternion. A
@@ -1373,10 +1464,11 @@ void find_kept(PluginWarp& w, const std::array<std::uintptr_t, static_cast<std::
     }
 }
 // Each place found moved as the skater is (and its rows turned).
-void move_cached_places(PluginWarp& w, std::uintptr_t state_object) noexcept {
+void move_cached_places(PluginWarp& w, std::uintptr_t state_object, const Vec& lift = {}) noexcept {
     for (std::size_t i = 0; i < w.cached_count; ++i) {
         const auto& c = w.cached[i];
-        const Vec new_place = warped(w.turn, w.from, w.to, c.old_place);
+        const Vec warped_place = warped(w.turn, w.from, w.to, c.old_place);
+        const Vec new_place{warped_place[0] + lift[0], warped_place[1] + lift[1], warped_place[2] + lift[2]};
         bool ok = source_writable(c.rows ? c.at - 0x30 : c.at, c.rows ? 0x3c : 12);
         if (ok && c.rows)
             for (std::size_t r = 0; r < 3; ++r) {
@@ -1545,6 +1637,7 @@ bool capsule_call(std::uintptr_t function, std::uintptr_t proxy, float* place, s
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 bool level_add_spin(PluginWarp& w, const Vec& spin_now); // (below; a failed write throws)
+void say_settle(PluginWarp& w) noexcept;                  // (below)
 void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
     auto& w = plugin_warp();
     if (!w.pending.load(std::memory_order_acquire)) return;
@@ -1573,7 +1666,7 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
     auto& state = source_state();
     if (!state.initialized.load(std::memory_order_acquire) || state.busy.test_and_set(std::memory_order_acquire)) return;
     SourceBusyScope scope{state.busy};
-    bool writing = false;
+    bool writing = false, board_taken = false;
     try {
         const auto bodies = debug_noclip_bodies(state.trial.base, p.client, p.entity);
         if (bodies.core != core) return;
@@ -1599,7 +1692,11 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
         // Or while it goes along with them: within 1.5 m of the pelvis and moving with it (both faster than 2 m/s, apart by
         // less than a quarter of the pelvis's speed or 2 m/s), as in a coffin, the skater lying on it (a ragdoll's state off
         // the board). Left at the way in, the game drew the skater back to it and the warp's take-back put them out again,
-        // three times, flung (2026-12-16).
+        // three times, flung. Or while it rolls on under them, as through a hippy jump (the game takes the
+        // skater off the board for it): within 1.5 m of the pelvis along the ground and up to 3.5 m below it, both going
+        // faster than 2 m/s along the ground and apart there by less than a quarter of the pelvis's speed or 2 m/s. (Up and
+        // down they part: the skater rises and falls over a board that rolls on level. Left at the way in, the skater came
+        // out with no board to land on.)
         bool board_with = true;
         if (bodies.offboard) {
             WarpBody first{};
@@ -1612,12 +1709,20 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
                 const float board_speed = std::sqrt(first.velocity[0] * first.velocity[0] + first.velocity[1] * first.velocity[1] + first.velocity[2] * first.velocity[2]);
                 board_with = apart(first.position, hips.position) < 1.5f && hips_speed > 2.0f && board_speed > 2.0f &&
                              apart(first.velocity, hips.velocity) < std::max(2.0f, 0.25f * hips_speed);
+                if (!board_with) {
+                    const auto along_ground = [](const Vec& v) { return Vec{v[0], 0.0f, v[2]}; };
+                    const float hips_level = std::hypot(hips.velocity[0], hips.velocity[2]);
+                    const float board_level = std::hypot(first.velocity[0], first.velocity[2]);
+                    const float below = hips.position[1] - first.position[1];
+                    board_with = apart(along_ground(first.position), along_ground(hips.position)) < 1.5f && below > 0.0f && below < 3.5f && hips_level > 2.0f &&
+                                 board_level > 2.0f && apart(along_ground(first.velocity), along_ground(hips.velocity)) < std::max(2.0f, 0.25f * hips_level);
+                }
             }
         }
         // Off the board, where the body is: 0.9 m below the skeleton's pelvis (body 23 of it, 31 here). In a bail the
         // game's own places (its root, the capsule, the motion target) stay behind while the body falls on. Moved as
-        // rigidly as the body, one left above a floor's opening came out as far behind the way out (2026-12-15: 2.4 m
-        // behind a ceiling, inside the level), the body was pulled back to it and fell out of the world. A place of the
+        // rigidly as the body, one left above a floor's opening came out as far behind the way out (2.4 m behind a
+        // ceiling, inside the level), the body was pulled back to it and fell out of the world. A place of the
         // skater's that far from the body is put with the body at the way out.
         Vec body_place = bodies.root;
         if (bodies.offboard) {
@@ -1628,6 +1733,7 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
         const auto carried = [&](const Vec& place) {
             return bodies.offboard && apart(place, body_place) > left_behind_most ? warped(w.turn, w.from, w.to, body_place) : warped(w.turn, w.from, w.to, place);
         };
+        std::size_t board_count = 0; // (the board's bodies taken: list's first)
         for (std::size_t index = 0; index < bodies.parts.size(); ++index) {
             if (index < 9 && !board_with) continue;
             const int check = warp_read(reader, bodies.parts[index], bodies.root, list[count]);
@@ -1636,7 +1742,7 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
             // step.)
             if (check == 3 && index < 9 && bodies.offboard) {
                 board_with = false;
-                count = 0; // (only the board's bodies were taken before it)
+                count = board_count = 0; // (only the board's bodies were taken before it)
                 continue;
             }
             if (check) {
@@ -1644,6 +1750,7 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
                 return refuse(warp_body_unlike);
             }
             ++count;
+            if (index < 9) board_count = count;
         }
         // The skeleton's bodies the velocity writers leave out (0, 24 and 25): moved too when they
         // read as bodies of this skeleton near the skater, so nothing is left behind to pull at it.
@@ -1805,6 +1912,18 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
         } else {
             w.cached_count = 0;
             w.facing_count = 0;
+            w.kept_speed_count = 0;
+            // Off the board with the board taken along (as when lying on it): the board object's own kept places and speeds
+            // go with it as they do on the board. (The others are the board-riding states' and are left.)
+            std::uintptr_t contact{}, board_object{}, board_parts{};
+            if (board_with && memory::peek(core + wf::core_contact, contact) && contact && !(contact & 7) &&
+                memory::peek(contact + wf::contact_board, board_object) && board_object && !(board_object & 7) &&
+                memory::peek(board_object + addr::skater_state::physics_bodies_offset, board_parts)) {
+                std::array<std::uintptr_t, static_cast<std::size_t>(wf::Held::count)> objects{};
+                objects[static_cast<std::size_t>(wf::Held::board)] = board_object;
+                find_kept(w, objects, bodies.root, list[0].velocity, {{{board_parts, board_parts + 9 * wf::body_size}, {rig_parts, rig_parts + 26 * wf::body_size},
+                    {anchor_parts, anchor_parts ? anchor_parts + PluginWarp::anchors_most * wf::body_size : 0}}});
+            }
         }
         // The fields the game keeps between steps (skater_warp_fields.h), as they are before anything is written (the place
         // scan above may hold some of them as well: it writes the same values).
@@ -1816,8 +1935,10 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
         std::array<Named, 128> named{};
         std::size_t named_count = 0;
         {
-            std::uintptr_t contact{}, air{}, known_air{}, frames_object{};
+            std::uintptr_t contact{}, air{}, known_air{}, frames_object{}, hub{}, hub2{};
             if (!memory::peek(core + wf::core_contact, contact)) contact = 0;
+            std::array<std::uintptr_t, 3> hub_first{}; // (the hub's first state objects: hub2 is the third)
+            if (memory::peek(core + wf::core_hub, hub) && hub && !(hub & 7) && memory::peek(hub, hub_first)) hub2 = hub_first[2];
             if (!memory::peek(core + wf::core_air, air)) air = 0;
             if (!memory::peek(core + wf::core_known_air, known_air)) known_air = 0;
             if (!memory::peek(bodies.rig_wrapper + wf::rig_frames, frames_object)) frames_object = 0;
@@ -1831,6 +1952,8 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
                 case wf::Object::air: object = air; break;
                 case wf::Object::known_air: object = known_air; break;
                 case wf::Object::frames: object = frames_object; break;
+                case wf::Object::context: object = bodies.context; break;
+                case wf::Object::hub2: object = hub2; break;
                 }
                 if (object & 7) object = 0;
                 for (std::size_t i = 0; i < f.count; ++i) {
@@ -1848,13 +1971,38 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
                 }
             }
         }
+        // Off the board, the board carried with the skater kept out of the way out's surface and above the ground in front of
+        // it (set_plugin_warp's clear), whole: 6 cm clear of each, by at most 1.5 m. Worked out before anything is written:
+        // the board object's kept places and its forces' points are lifted with its bodies.
+        Vec board_lift{0.0f, 0.0f, 0.0f};
+        if (bodies.offboard && board_count && w.clear) {
+            const auto& c = w.clear_of;
+            float out = 0.0f, up = 0.0f;
+            for (std::size_t i = 0; i < board_count; ++i) {
+                const auto q = warped(w.turn, w.from, w.to, list[i].position);
+                out = std::max(out, 0.06f - ((q[0] - c.point[0]) * c.normal[0] + (q[1] - c.point[1]) * c.normal[1] + (q[2] - c.point[2]) * c.normal[2]));
+                if (c.ground) up = std::max(up, c.ground_y + 0.06f - q[1]);
+            }
+            out = std::min(out, 1.5f), up = std::min(up, 1.5f);
+            if (std::isfinite(out) && std::isfinite(up))
+                board_lift = {c.normal[0] * out, c.normal[1] * out + up, c.normal[2] * out};
+        }
+        // (Off the board, a place of the board's goes where its bodies go: warped, then lifted. Not drawn to the skater's
+        // body, as `carried` draws a place left behind: the board may be well below the hips in a hippy jump.)
+        const auto board_carried = [&](const Vec& place) {
+            const auto q = warped(w.turn, w.from, w.to, place);
+            return Vec{q[0] + board_lift[0], q[1] + board_lift[1], q[2] + board_lift[2]};
+        };
         reader.verify();
         writing = true; // (from here the skater is being moved: a failure is a warp made in part, not one refused)
+        board_taken = board_with;
         if (!bodies.offboard) {
             std::uintptr_t state_object{};
             if (!memory::peek(core + wf::core_state, state_object)) state_object = 0;
             move_cached_places(w, state_object);
             (void)carry_flight_record(core, warped(w.turn, w.from, w.to, bodies.root), w.turn, w.from, w.to, &w);
+        } else if (board_with) {
+            move_cached_places(w, 0, board_lift); // (the board object's: none of them a copy of the pose input's)
         }
         // Written: a place moved and turned with the skater; a direction turned; a turn over one step turned as R q R^-1,
         // which turns its vector part as a direction and keeps its w.
@@ -1865,7 +2013,7 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
             (void)copy_to(n.at, out.data(), sizeof(out));
         }
         // The kept speeds turned (those of the fields above left to them).
-        if (!bodies.offboard)
+        if (!bodies.offboard || board_with)
             for (std::size_t i = 0; i < w.kept_speed_count; ++i) {
                 const auto at = w.kept_speeds[i];
                 bool named_here = false;
@@ -1877,7 +2025,8 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
             }
         (void)reset_as_the_game_does(core, bodies.rig_wrapper, !bodies.offboard);
         (void)carry_smoother(core, w.turn, bodies.root, body_place, carried);
-        if (board_with) (void)turn_board_forces(core, bodies.parts.data(), 9, w.turn, bodies.root, carried);
+        if (board_with && bodies.offboard) (void)turn_board_forces(core, bodies.parts.data(), 9, w.turn, bodies.root, board_carried);
+        else if (board_with) (void)turn_board_forces(core, bodies.parts.data(), 9, w.turn, bodies.root, carried);
         std::uintptr_t root_whole{};
         (void)carry_animation_root(state.trial.base, core, w.turn, bodies.root, carried, root_whole);
         (void)carry_pose(state.trial.base, core, w.turn, bodies.root, carried, root_whole);
@@ -1935,6 +2084,20 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
                     (void)copy_to(at, turned_v.data(), sizeof(turned_v));
                 }
             }
+            // On its feet (FollowGround, FollowGroundSlide, Falling: offboard_flight.h), the state keeps the skater's world
+            // velocity at +10 too: turned as every body's. Left as it was, the skater walked back the way it went in, into
+            // the wall it came out of where the doorways turn it round.
+            std::uintptr_t feet_parent{};
+            if (!ragdoll && memory::peek(core + addr::offboard_flight::core_offboard_offset, feet_parent) && feet_parent)
+                for (const auto& kin : addr::offboard_flight::offboard_flight_states) {
+                    if (on_foot_state != kin.offset) continue;
+                    const auto at = feet_parent + kin.offset + addr::offboard_flight::state_velocity_offset;
+                    Vec v{};
+                    if (memory::peek(at, v) && std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]) && source_writable(at, sizeof(v))) {
+                        const auto turned_v = turned(w.turn, v);
+                        (void)copy_to(at, turned_v.data(), sizeof(turned_v));
+                    }
+                }
             w.ragdoll_seen = ragdoll;
         }
         for (std::size_t i = 0; i < 2; ++i)
@@ -1966,6 +2129,13 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
         w.anchor_first = anchor_first;
         w.anchor_count = anchor_count;
         w.deferred = 0;
+        const auto placed = [&](std::size_t i) {
+            auto q = warped(w.turn, w.from, w.to, list[i].position);
+            if (i < board_count) q = {q[0] + board_lift[0], q[1] + board_lift[1], q[2] + board_lift[2]};
+            return q;
+        };
+        w.settle_board = bodies.offboard ? board_count : 0;
+        w.settle_lift = board_lift;
         // (A body whose write fails is passed over and the rest go on: everything else of the skater is already where it goes,
         // and the settle below moves a body still at its old place again. Given up there, the skater was left half moved.)
         for (std::size_t i = 0; i < count; ++i) {
@@ -1976,7 +2146,7 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
             const bool spin_turned = b.spin_valid && spin > 0.5f && spin < 60.0f;
             try {
                 for (std::size_t r = 0; r < 3; ++r) body_write(b.at + wf::body_rows + r * 0x10, turned(w.turn, b.rows[r]));
-                body_write(b.at + wf::body_place, warped(w.turn, w.from, w.to, b.position));
+                body_write(b.at + wf::body_place, placed(i));
                 body_write(b.at + wf::body_velocity, turned(w.turn, b.velocity));
                 if (spin_turned) body_write(b.at + wf::body_spin, turned(w.turn, b.spin));
                 body_write(b.at + wf::body_flags, b.flags | wf::body_flag_pose | wf::body_flag_velocity | (spin_turned ? wf::body_flag_spin : 0u));
@@ -1987,7 +2157,47 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
             w.settle_owner[i] = owner;
             w.settle_speed[i] = turned(w.turn, b.velocity);
             w.settle_old[i] = b.position;
-            w.settle_new[i] = warped(w.turn, w.from, w.to, b.position);
+            w.settle_new[i] = placed(i);
+        }
+        // The skeleton's bodies with a handle, put where they were written in the physics world itself, as the game's own
+        // reset does with the board's: on the board a place written to their records was not taken, and
+        // physics drew each from the way in to the way out at up to about 1000 m/s, which bent the rider through a trick
+        // and, over a long or turned gap, knocked them off the board and threw them. (Off the board too: the same values.)
+        std::size_t rig_listed = 0, rig_in_world = 0;
+        const char* rig_not_in_world = "a handle refused";
+        {
+            std::uintptr_t table{};
+            std::uint8_t made{};
+            const auto* setters = world_setters(state.trial.base);
+            if (!setters) rig_not_in_world = "the world's setters were not as read";
+            else if (!memory::peek(core + wf::core_animation, table) || table != state.trial.base + wf::animation_table)
+                rig_not_in_world = "the core's animation part was not as read";
+            else if (!memory::peek(core + wf::core_rig_handles_made, made) || !made) rig_not_in_world = "the handles were not made yet";
+            const bool handles = setters && table == state.trial.base + wf::animation_table && made;
+            if (rig_parts) {
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto& b = list[i];
+                    if (b.at < rig_parts || (b.at - rig_parts) % wf::body_size) continue;
+                    const std::size_t index = (b.at - rig_parts) / wf::body_size;
+                    if (index >= wf::rig_handles) continue;
+                    ++rig_listed;
+                    if (!handles) continue;
+                    const std::array<Vec, 3> rows{turned(w.turn, b.rows[0]), turned(w.turn, b.rows[1]), turned(w.turn, b.rows[2])};
+                    const auto q = quat_of(rows); // (the physics world's quaternion is this one's conjugate)
+                    if (!std::isfinite(q[0]) || !std::isfinite(q[1]) || !std::isfinite(q[2]) || !std::isfinite(q[3])) continue;
+                    const auto place = warped(w.turn, w.from, w.to, b.position);
+                    const auto velocity = turned(w.turn, b.velocity);
+                    const auto spin = turned(w.turn, b.spin);
+                    const float spin_size = std::sqrt(b.spin[0] * b.spin[0] + b.spin[1] * b.spin[1] + b.spin[2] * b.spin[2]);
+                    alignas(16) const float transform[8]{-q[0], -q[1], -q[2], q[3], place[0], place[1], place[2], 1.0f};
+                    alignas(16) const float speed[4]{velocity[0], velocity[1], velocity[2], 0.0f};
+                    alignas(16) const float turning[4]{spin[0], spin[1], spin[2], 0.0f};
+                    const bool spin_turned = b.spin_valid && spin_size > 0.5f && spin_size < 60.0f;
+                    if (set_in_world(*setters, core + wf::core_rig_handles + index * wf::rig_handle_size, transform, speed,
+                                     spin_turned ? turning : nullptr))
+                        ++rig_in_world;
+                }
+            }
         }
         w.settle_count = count;
         w.settle_core.store(core, std::memory_order_release);
@@ -2059,6 +2269,7 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
         }
         w.settle_until.store(ticks + settle_most_ms, std::memory_order_relaxed);
         w.flight_watch_until.store(bodies.offboard ? 0 : GetTickCount64() + wf::flight_watch_ms, std::memory_order_relaxed);
+        say_settle(w); // (what the last warp's settle did, cut short by this one)
         w.settle_left.store(settle_steps, std::memory_order_release);
         if (previous_valid && bodies.offboard) {
             for (std::size_t r = 0; r < 3; ++r) {
@@ -2138,7 +2349,20 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
             if (said.fetch_add(1, std::memory_order_relaxed) < 3)
                 logging::log(logging::Level::info, logging::Channel::skater, "Skater: a warp's bail grace was not given: No Bail does not follow this skater yet.");
         }
+        if (rig_listed != rig_in_world) {
+            static std::atomic<unsigned> said{};
+            if (said.fetch_add(1, std::memory_order_relaxed) < 6)
+                logging::log(logging::Level::info, logging::Channel::skater,
+                             "Skater: a warp put {} of the skeleton's {} bodies in the physics world itself; the rest only in their records ({}).",
+                             rig_in_world, rig_listed, rig_not_in_world);
+        } else if (rig_in_world) {
+            static std::atomic<unsigned> said{};
+            if (said.fetch_add(1, std::memory_order_relaxed) < 3)
+                logging::log(logging::Level::info, logging::Channel::skater, "Skater: a warp put the skeleton's {} bodies in the physics world itself.",
+                             rig_in_world);
+        }
         w.reason.store(0, std::memory_order_relaxed);
+        if (board_taken) w.board_taken.fetch_add(1, std::memory_order_relaxed);
         w.done.fetch_add(1, std::memory_order_relaxed);
         w.pending.store(false, std::memory_order_release);
     } catch (...) {
@@ -2146,6 +2370,7 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
         // (A write failed part of the way: the skater was moved, in part. Done, warp_in_part, so a camera carried with it
         // turns.)
         w.reason.store(warp_in_part, std::memory_order_relaxed);
+        if (board_taken) w.board_taken.fetch_add(1, std::memory_order_relaxed);
         w.done.fetch_add(1, std::memory_order_relaxed);
         w.pending.store(false, std::memory_order_release);
     }
@@ -2159,10 +2384,22 @@ void watch_flight(PluginWarp& w, std::uintptr_t core) noexcept {
     (void)reanchor_flight(w, core);
     (void)rematch_known_air(core);
 }
+// What the settle did after a warp (PluginWarp::settle_did), said once as it ends where it did anything (the warp's lock
+// held).
+void say_settle(PluginWarp& w) noexcept {
+    const auto& d = w.settle_did;
+    if (!(d[0] | d[1] | d[2] | d[3])) return;
+    static std::atomic<unsigned> said{};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 20)
+        logging::log(logging::Level::info, logging::Channel::skater,
+                     "Skater: after a warp {} bodies were put back out, {} speeds given back, {} riders slowed to the board, {} ragdoll targets moved.",
+                     d[0], d[1], d[2], d[3]);
+    w.settle_did = {};
+}
 // The physics steps after a warp, for the skater it moved: every body looked at again. One back near
 // its old place whose pose write is no longer waiting is moved again; one nearer its old place than its
 // new one but farther from it (the game's target left at the old place for a call, 306 m away: the bodies
-// were found between the two, then at 200 to 720 m/s, and the skater fell out of the level, 2026-12-15) is
+// were found between the two, then at 200 to 720 m/s, and the skater fell out of the level) is
 // put back at its new place, gone on with the root. Either is given the speed of a body still at the new
 // place (else its own after the warp): the speed it was dragged back at is not its own.
 void settle_plugin_warp(std::uintptr_t core) noexcept {
@@ -2184,7 +2421,10 @@ void settle_plugin_warp(std::uintptr_t core) noexcept {
     // (Its skater gone, made anew under another core: no step of it comes to count the settle down.)
     if (GetTickCount64() > w.settle_until.load(std::memory_order_relaxed)) {
         std::unique_lock lock(w.mutex, std::try_to_lock);
-        if (lock && GetTickCount64() > w.settle_until.load(std::memory_order_relaxed)) w.settle_left.store(0, std::memory_order_release);
+        if (lock && GetTickCount64() > w.settle_until.load(std::memory_order_relaxed)) {
+            say_settle(w);
+            w.settle_left.store(0, std::memory_order_release);
+        }
         return;
     }
     if (core != w.settle_core.load(std::memory_order_acquire)) return;
@@ -2193,11 +2433,14 @@ void settle_plugin_warp(std::uintptr_t core) noexcept {
     const auto left = w.settle_left.load(std::memory_order_relaxed);
     if (!left) return; // (stopped since it was looked at, unlocked)
     const std::size_t step = settle_steps - left;
-    const float step_length = physics_step_length(w.settle_context);
+    const float step_length = physics_step_length_or_longest(w.settle_context);
     auto& state = source_state();
     if (!state.initialized.load(std::memory_order_acquire) || state.busy.test_and_set(std::memory_order_acquire)) return;
     SourceBusyScope scope{state.busy};
-    const auto stop = [&] { w.settle_left.store(0, std::memory_order_release); };
+    const auto stop = [&] {
+        say_settle(w);
+        w.settle_left.store(0, std::memory_order_release);
+    };
     try {
         // Still the skater the warp moved, its bodies where they were (the game may make them anew): else no more.
         std::uintptr_t rig{};
@@ -2239,13 +2482,20 @@ void settle_plugin_warp(std::uintptr_t core) noexcept {
             if (!ok) continue;
             for (std::size_t r = 0; r < 3; ++r) body_write(at + wf::body_rows + r * 0x10, turned(w.motion_turn, rows[r]));
             const Vec put_back{w.settle_new[i][0] + gone_on[0], w.settle_new[i][1] + gone_on[1], w.settle_new[i][2] + gone_on[2]};
-            body_write(at + wf::body_place, apart(position, w.settle_old[i]) < 30.0f ? warped(w.motion_turn, w.motion_from, w.motion_to, position) : put_back);
+            // (put_back holds the board's lift already: settle_new.)
+            Vec again = put_back;
+            if (apart(position, w.settle_old[i]) < 30.0f) {
+                again = warped(w.motion_turn, w.motion_from, w.motion_to, position);
+                if (i < w.settle_board) again = {again[0] + w.settle_lift[0], again[1] + w.settle_lift[1], again[2] + w.settle_lift[2]};
+            }
+            body_write(at + wf::body_place, again);
             std::uint32_t written = flags | wf::body_flag_pose;
             if (!(flags & wf::body_flag_velocity)) { // (a velocity write already waiting is left)
                 body_write(at + wf::body_velocity, kept_speed_ok ? kept_speed : w.settle_speed[i]);
                 written |= wf::body_flag_velocity;
             }
             body_write(at + wf::body_flags, written);
+            ++w.settle_did[0];
         }
         // On the board, while still riding: the rider's bodies, not the board's (the first 9). One the game sends off
         // much faster (12 m/s more) than both the board and its own speed after the warp (it was driven toward something
@@ -2285,7 +2535,7 @@ void settle_plugin_warp(std::uintptr_t core) noexcept {
                             return;
                         const auto to = warped(w.motion_turn, w.motion_from, w.motion_to, apart(v, w.old_body) > left_behind_most ? w.old_body : v);
                         if (!(apart(to, skater_at) < apart(v, skater_at))) return;
-                        (void)copy_to(at, to.data(), sizeof(to));
+                        if (copy_to(at, to.data(), sizeof(to))) ++w.settle_did[3];
                     };
                     std::uintptr_t pose{};
                     if (memory::peek(core + off::core_pose_input_offset, pose) && pose)
@@ -2323,10 +2573,14 @@ void settle_plugin_warp(std::uintptr_t core) noexcept {
                 const float speed = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
                 if (!std::isfinite(speed)) return stop(); // (not a body as it was: nothing more written)
                 const auto& after = w.settle_speed[i];
-                const float own = std::sqrt(after[0] * after[0] + after[1] * after[1] + after[2] * after[2]) + w.settle_given + fall_allowed;
+                // (Off the board a plugin's velocity given with the warp replaces the body's, so the larger of the two is its
+                // own, not both added.)
+                const float kept = std::sqrt(after[0] * after[0] + after[1] * after[1] + after[2] * after[2]);
+                const float own = (w.settle_offboard ? std::max(kept, w.settle_given) : kept + w.settle_given) + fall_allowed;
                 if (!(speed > 2.0f * own && speed > own + 15.0f)) continue;
                 body_write(w.settle_at[i] + wf::body_velocity, after);
                 body_write(w.settle_at[i] + wf::body_flags, flags | wf::body_flag_velocity);
+                ++w.settle_did[1];
                 if (i == 0 && !w.settle_offboard) board_kept = after, board_ran = true;
             }
         }
@@ -2349,12 +2603,14 @@ void settle_plugin_warp(std::uintptr_t core) noexcept {
                     if (speed <= std::max(board_speed, own) + 12.0f) continue;
                     body_write(w.settle_at[i] + wf::body_velocity, board);
                     body_write(w.settle_at[i] + wf::body_flags, flags | wf::body_flag_velocity);
+                    ++w.settle_did[2];
                 }
             }
         }
         // (On the board.) Its flight record made again by the game from the way in's (a walk through the world begun
         // before the warp): carried again.
         if (!w.settle_offboard) watch_flight(w, core);
+        if (left == 1) say_settle(w);
         w.settle_left.store(left - 1, std::memory_order_release);
     } catch (...) { stop(); }
 }
@@ -2494,6 +2750,7 @@ void level_plugin_warp(std::uintptr_t core) noexcept {
         }
         // (The step's own length: steps run back to back to catch up are each a whole step.)
         const float dt = physics_step_length(w.settle_context);
+        if (!(dt > 0.0f)) return; // (its length not read: this step is not turned)
         float turn_by = angle * (1.0f - std::exp2(-dt / w.level_half));
         turn_by = std::min(std::max(turn_by, level_min_rate * dt), angle);
         // The level axis it leans across (up x world up turns up toward the world's); straight upside down, the pelvis's
@@ -2553,28 +2810,31 @@ bool warp_motion_target(std::uintptr_t rig, const std::array<float, 16>* supplie
             for (std::size_t a = 0; a < 3; ++a) target[12 + a] = anchor[a];
         return valid_flight_transform(target);
     }
-    // The game has followed: by its target's place where the warp moved the skater far enough to tell by that; for a warp
-    // in place that only turns it, by its rows (still the ones from before while turning them brings them nearer the
-    // kept target's turned), or at once where those were not kept.
-    bool followed = true;
-    if (apart(w.new_root, w.old_root) > settle_apart) {
-        followed = apart(at, w.new_root) <= apart(at, w.old_root);
-    } else if (w.motion_rows_ok) {
+    // The game has followed once both its target's place and its rows have: its place by where it is, where the warp moved
+    // the skater far enough to tell by that; its rows by whether turning them brings them nearer the kept target's turned
+    // (where those were kept). Each still behind is put right alone: a place followed with its rows not (or the other way)
+    // had both taken as followed, or both carried again.
+    const bool place_behind = apart(w.new_root, w.old_root) > settle_apart && apart(at, w.new_root) > apart(at, w.old_root);
+    bool rows_behind = false;
+    if (w.motion_rows_ok) {
         float as_is = 0, as_turned = 0;
         for (std::size_t r = 0; r < 3; ++r) {
             const Vec row{target[r * 4], target[r * 4 + 1], target[r * 4 + 2]};
             const auto row_turned = turned(w.motion_turn, row);
             for (std::size_t a = 0; a < 3; ++a) as_is += row[a] * w.motion_rows[r * 3 + a], as_turned += row_turned[a] * w.motion_rows[r * 3 + a];
         }
-        followed = !(as_turned > as_is + 0.3f);
+        rows_behind = as_turned > as_is + 0.3f;
     }
-    if (followed) { w.motion_rig.store(0, std::memory_order_release); return false; }
-    for (std::size_t r = 0; r < 3; ++r) {
-        const auto row = turned(w.motion_turn, {target[r * 4], target[r * 4 + 1], target[r * 4 + 2]});
-        for (std::size_t a = 0; a < 3; ++a) target[r * 4 + a] = row[a];
+    if (!place_behind && !rows_behind) { w.motion_rig.store(0, std::memory_order_release); return false; }
+    if (rows_behind)
+        for (std::size_t r = 0; r < 3; ++r) {
+            const auto row = turned(w.motion_turn, {target[r * 4], target[r * 4 + 1], target[r * 4 + 2]});
+            for (std::size_t a = 0; a < 3; ++a) target[r * 4 + a] = row[a];
+        }
+    if (place_behind) {
+        const auto moved = warped(w.motion_turn, w.motion_from, w.motion_to, at);
+        for (std::size_t a = 0; a < 3; ++a) target[12 + a] = moved[a];
     }
-    const auto moved = warped(w.motion_turn, w.motion_from, w.motion_to, at);
-    for (std::size_t a = 0; a < 3; ++a) target[12 + a] = moved[a];
     return valid_flight_transform(target);
 }
 // ---- pump power --------------------------------------------------------------------------------
@@ -3183,6 +3443,184 @@ void trainer_transition(std::uintptr_t core) noexcept {
 }
 // Linked doorways (Extension/World/doorways.h): each physics step of the local skater, whether it went through one, and
 // then the warp that carries it out of the other, carried out by apply_plugin_warp in this step (or the motion call's).
+// The skater's board on its own through the doorways (doorways::step_loose): off the board, dropped, rolling or falling
+// loose. Its nine bodies moved and turned as a warp moves the skater's, whole, put out in front of the way out's surface by
+// 5 cm and above the ground found in front of it, their velocities given what the crossing adds; the board object's own
+// kept places and speeds and the forces queued on its bodies go with them, as they do with a board carried off the board
+// by the skater's warp. For 150 ms after, a body the game put back (one that jumped toward where it went in:
+// doorways::loose::put_back) is put out again, and while none is the board is looked at for crossings as ever. Near the
+// skater (doorways::loose::by_skater: under them on the board, in their hands, or by them where they lie) it is measured but
+// not taken through: the skater's own warp may take it along. Gone in over an opening then, it goes through once it is
+// away from them, unless their warp took it (doorways::Loose::by_skater and moved; a board carried with the skater is not
+// moved twice). Near an end it is looked at every step, on the board too. `step_number`: the skater's physics steps so
+// far (doorways::Loose).
+constexpr ULONGLONG loose_settle_ms = 150;
+void loose_board_step(std::uintptr_t core, std::uint64_t step_number) noexcept {
+    static struct {
+        std::uintptr_t core{};
+        ULONGLONG at_ms{}, until{};
+        std::array<std::uintptr_t, 9> at{};
+        std::array<Vec, 9> was{}, now{}, speed{}, last{}; // (last: each body where it was when last dealt with)
+        std::array<std::uint64_t, 9> last_step{};          // (the step `last` was taken at)
+        std::array<float, 9> turn{};
+        Vec from{}, to{}, lift{};
+    } settle;
+    static ULONGLONG look_after{}; // (on the board at the last look: not looked at again before this)
+    static auto* kept = new PluginWarp; // (the board object's kept places and speeds: this thread's alone)
+    static std::uint32_t warps_seen{};
+    static bool warped_since{}; // (a warp of the skater's that took the board along, since the board was last measured)
+    if (const auto warps = plugin_warp().board_taken.load(std::memory_order_acquire); warps != warps_seen) warps_seen = warps, warped_since = true;
+    const auto now_ms = GetTickCount64();
+    if (now_ms < look_after && !settle.until && !doorways::wanted()) return;
+    auto& p = push_speed();
+    SourceLastError error;
+    auto& state = source_state();
+    if (!state.initialized.load(std::memory_order_acquire) || state.busy.test_and_set(std::memory_order_acquire)) return;
+    SourceBusyScope scope{state.busy};
+    try {
+        const auto bodies = debug_noclip_bodies(state.trial.base, p.client, p.entity);
+        const bool on_board = bodies.core == core && !bodies.offboard;
+        if (bodies.core != core || on_board) {
+            settle.until = 0;
+            look_after = now_ms + 100;
+            // (On the board near an end: measured all the same, so it is known where it was when the skater leaves it.)
+            if (!on_board || !doorways::wanted()) return;
+        }
+        SourceReader reader;
+        if (reader.value<std::uint8_t>(p.entity, addr::rigid_bodies::entity_teleport) != 0) return;
+        if (settle.until && now_ms >= settle.until) settle.until = 0;
+        if (settle.until && settle.core == core) {
+            // (A body that jumped toward where it went in since it was last dealt with, doorways::loose::put_back; one with
+            // a pose write still waiting, or its rows not read, is left for the next look, from where it was before, so it
+            // still counts as having jumped then: taken as dealt with, it was left at the way in. Moved again from where
+            // it is now, turned again, its speed given back unless a velocity write is waiting. Its speed: as given, and
+            // what gravity may have added since.)
+            const float elapsed = static_cast<float>(now_ms - settle.at_ms) / 1000.0f;
+            const float step_length = physics_step_length_or_longest(bodies.context);
+            bool put = false;
+            for (std::size_t i = 0; i < 9; ++i) {
+                if (settle.at[i] != bodies.parts[i]) { settle.until = 0; return; }
+                const auto at = reader.value<Vec>(bodies.parts[i], wf::body_place);
+                if (!kept_place::finite(at)) continue;
+                const auto& sv = settle.speed[i];
+                const float speed = std::sqrt(sv[0] * sv[0] + sv[1] * sv[1] + sv[2] * sv[2]) + 9.81f * elapsed;
+                const auto taken = settle.last_step[i];
+                const auto steps = step_number > taken && taken ? std::min<std::uint64_t>(step_number - taken, 30) : 1;
+                if (!doorways::loose::put_back(settle.last[i], at, settle.was[i], settle.now[i], speed, step_length * static_cast<float>(steps))) {
+                    settle.last[i] = at, settle.last_step[i] = step_number;
+                    continue;
+                }
+                const auto flags = reader.value<std::uint32_t>(bodies.parts[i], wf::body_flags);
+                if (flags & wf::body_flag_pose) continue;
+                std::array<Vec, 3> rows{};
+                bool ok = true;
+                for (std::size_t r = 0; r < 3; ++r) ok = ok && memory::peek(bodies.parts[i] + wf::body_rows + r * 0x10, rows[r]) && unit_row(rows[r]);
+                if (!ok) continue;
+                for (std::size_t r = 0; r < 3; ++r) body_write(bodies.parts[i] + wf::body_rows + r * 0x10, turned(settle.turn, rows[r]));
+                Vec again = settle.now[i];
+                if (apart(at, settle.was[i]) < 30.0f) {
+                    const auto q = warped(settle.turn, settle.from, settle.to, at);
+                    again = {q[0] + settle.lift[0], q[1] + settle.lift[1], q[2] + settle.lift[2]};
+                }
+                body_write(bodies.parts[i] + wf::body_place, again);
+                std::uint32_t written = flags | wf::body_flag_pose;
+                if (!(flags & wf::body_flag_velocity)) {
+                    body_write(bodies.parts[i] + wf::body_velocity, settle.speed[i]);
+                    written |= wf::body_flag_velocity;
+                }
+                body_write(bodies.parts[i] + wf::body_flags, written);
+                settle.last[i] = again, settle.last_step[i] = step_number, put = true;
+            }
+            // (Nothing put back: looked at for crossings as ever. Not looked at then, a board back at the way in within
+            // the 150 ms went through it unseen.)
+            if (put) return;
+        }
+        std::array<WarpBody, 9> list{};
+        const auto first = reader.value<Vec>(bodies.parts[0], wf::body_place);
+        Vec centre{}, velocity{};
+        for (std::size_t i = 0; i < 9; ++i) {
+            if (warp_read(reader, bodies.parts[i], first, list[i])) return;
+            for (std::size_t a = 0; a < 3; ++a) centre[a] += list[i].position[a] / 9.0f, velocity[a] += list[i].velocity[a] / 9.0f;
+        }
+        const auto hips = reader.value<Vec>(bodies.parts[31], wf::body_place);
+        reader.verify();
+        if (!on_board && !kept_place::finite(hips)) return;
+        const bool by_skater = on_board || doorways::loose::by_skater(centre, hips);
+        doorways::LooseCrossing c;
+        if (!doorways::step_loose(doorways::Loose{centre, velocity, physics_step_length(bodies.context), step_number, std::exchange(warped_since, false), by_skater}, c))
+            return;
+        // The board object's kept places and speeds, read before anything is written (find_kept, off the board as with a
+        // board carried along: the board object's alone).
+        kept->turn = c.turn, kept->from = c.from, kept->to = c.to;
+        kept->cached_count = kept->facing_count = kept->kept_speed_count = 0;
+        std::uintptr_t contact{}, board_object{}, board_parts{};
+        if (memory::peek(core + wf::core_contact, contact) && contact && !(contact & 7) && memory::peek(contact + wf::contact_board, board_object) &&
+            board_object && !(board_object & 7) && memory::peek(board_object + addr::skater_state::physics_bodies_offset, board_parts)) {
+            std::array<std::uintptr_t, static_cast<std::size_t>(wf::Held::count)> objects{};
+            objects[static_cast<std::size_t>(wf::Held::board)] = board_object;
+            find_kept(*kept, objects, centre, list[0].velocity, {{{board_parts, board_parts + 9 * wf::body_size}, {}, {}}});
+        }
+        // Out in front of the way out's surface by 5 cm, and above the ground in front of a wall's way out by as much,
+        // whole: by at most 1.5 m each.
+        float out = 0.0f, up = 0.0f;
+        for (const auto& b : list) {
+            const auto q = warped(c.turn, c.from, c.to, b.position);
+            out = std::max(out, 0.05f - ((q[0] - c.out_point[0]) * c.out_normal[0] + (q[1] - c.out_point[1]) * c.out_normal[1] + (q[2] - c.out_point[2]) * c.out_normal[2]));
+            if (c.ground) up = std::max(up, c.ground_y + 0.05f - q[1]);
+        }
+        out = std::isfinite(out) ? std::min(out, 1.5f) : 0.0f;
+        up = std::isfinite(up) ? std::min(up, 1.5f) : 0.0f;
+        const Vec lift{c.out_normal[0] * out, c.out_normal[1] * out + up, c.out_normal[2] * out};
+        const auto placed = [&](const Vec& place) {
+            const auto q = warped(c.turn, c.from, c.to, place);
+            return Vec{q[0] + lift[0], q[1] + lift[1], q[2] + lift[2]};
+        };
+        doorways::loose_placed(placed(centre));
+        settle.core = core, settle.at_ms = now_ms, settle.until = now_ms + loose_settle_ms;
+        settle.turn = c.turn, settle.from = c.from, settle.to = c.to, settle.lift = lift;
+        for (std::size_t i = 0; i < 9; ++i) {
+            const auto& b = list[i];
+            const auto q = placed(b.position);
+            const auto v = turned(c.turn, b.velocity);
+            const float spin = std::sqrt(b.spin[0] * b.spin[0] + b.spin[1] * b.spin[1] + b.spin[2] * b.spin[2]);
+            const bool spin_turned = b.spin_valid && spin > 0.5f && spin < 60.0f;
+            try {
+                for (std::size_t r = 0; r < 3; ++r) body_write(b.at + wf::body_rows + r * 0x10, turned(c.turn, b.rows[r]));
+                body_write(b.at + wf::body_place, q);
+                body_write(b.at + wf::body_velocity, Vec{v[0] + c.added[0], v[1] + c.added[1], v[2] + c.added[2]});
+                if (spin_turned) body_write(b.at + wf::body_spin, turned(c.turn, b.spin));
+                body_write(b.at + wf::body_flags, b.flags | wf::body_flag_pose | wf::body_flag_velocity | (spin_turned ? wf::body_flag_spin : 0u));
+            } catch (...) {}
+            settle.at[i] = b.at, settle.was[i] = b.position, settle.now[i] = settle.last[i] = q, settle.last_step[i] = step_number;
+            settle.speed[i] = {v[0] + c.added[0], v[1] + c.added[1], v[2] + c.added[2]};
+        }
+        move_cached_places(*kept, 0, lift);
+        for (std::size_t i = 0; i < kept->kept_speed_count; ++i) {
+            const auto at = kept->kept_speeds[i];
+            Vec v{};
+            if (!memory::peek(at, v) || !speed_like(v, list[0].velocity) || !source_writable(at, sizeof(v))) continue;
+            const Vec turned_v = turned(c.turn, v);
+            const Vec out_v{turned_v[0] + c.added[0], turned_v[1] + c.added[1], turned_v[2] + c.added[2]};
+            (void)copy_to(at, out_v.data(), sizeof(out_v));
+        }
+        (void)turn_board_forces(core, bodies.parts.data(), 9, c.turn, centre, placed);
+    } catch (...) {
+    }
+}
+// The local skater's core as the trainer's skater gives it now (0, not read): for a core learned before a map load or a
+// respawn, which no longer steps.
+std::uintptr_t local_skater_core() noexcept {
+    auto& p = push_speed();
+    SourceLastError error;
+    auto& state = source_state();
+    if (!state.initialized.load(std::memory_order_acquire) || state.busy.test_and_set(std::memory_order_acquire)) return 0;
+    SourceBusyScope scope{state.busy};
+    try {
+        return debug_noclip_bodies(state.trial.base, p.client, p.entity).core;
+    } catch (...) {
+        return 0;
+    }
+}
 void doorway_step(std::uintptr_t core) noexcept {
     auto& p = push_speed();
     if (GetTickCount64() >= p.expires.load(std::memory_order_acquire)) return;
@@ -3200,8 +3638,11 @@ void doorway_step(std::uintptr_t core) noexcept {
     static std::atomic<std::uint32_t> refusals_seen{w.refused.load(std::memory_order_relaxed)};
     static std::atomic<bool> own_waiting{false};
     static std::atomic<std::uint32_t> own_done{0};
+    // The local skater's physics steps, every one, looked at or not (doorways::Skater::step_number).
+    static std::atomic<std::uint64_t> steps{0};
     // (Another core: its bodies are read below, and if it is the local skater's now, it is known from then on.)
     if (!known_core || known_core == core) {
+        steps.fetch_add(1, std::memory_order_relaxed);
         if (own_waiting.load(std::memory_order_relaxed) && w.done.load(std::memory_order_acquire) != own_done.load(std::memory_order_relaxed))
             own_waiting.store(false, std::memory_order_relaxed);
         if (const auto refusals = w.refused.load(std::memory_order_acquire); refusals != refusals_seen.exchange(refusals, std::memory_order_relaxed)) {
@@ -3212,6 +3653,18 @@ void doorway_step(std::uintptr_t core) noexcept {
     // (Nor in the first steps after a warp, while the game may still move the bodies back and forth: no speed is
     // measured across the move, and nothing goes through again on such a jump.)
     if (w.settle_left.load(std::memory_order_acquire) > settle_steps - 6) return;
+    // (A core learned before is no one's now, after a map load or a respawn: looked for again from any skater's step, at
+    // most once a second, so the loose board below is looked at before the skater comes near an end.)
+    static std::atomic<ULONGLONG> core_checked{0};
+    if (known_core && known_core != core) {
+        const auto now = GetTickCount64();
+        auto checked = core_checked.load(std::memory_order_relaxed);
+        if (now - checked >= 1000 && core_checked.compare_exchange_strong(checked, now, std::memory_order_relaxed))
+            if (const auto local = local_skater_core(); local && local != known_core) local_core.store(local, std::memory_order_release);
+    }
+    // (The skater's board, off it and away from them, goes through on its own: looked at whether the skater is near an end
+    // or not. Only the local skater's, once known.)
+    if (known_core == core) loose_board_step(core, steps.load(std::memory_order_relaxed));
     // (Far from both ends lately: nothing of the skater is read until it could be near one.)
     if (!doorways::wanted()) return;
     doorways::Skater skater;
@@ -3237,11 +3690,29 @@ void doorway_step(std::uintptr_t core) noexcept {
             SourceReader reader;
             if (reader.value<std::uint8_t>(p.entity, addr::rigid_bodies::entity_teleport) != 0) return; // (the game's own teleport under way)
             root = bodies.root, skater.on_board = !bodies.offboard;
+            skater.step_seconds = physics_step_length(bodies.context);
+            skater.step_number = steps.load(std::memory_order_relaxed);
+            // On the ground, and off the board a ragdoll: on the board by the physics state (its air states), off it by
+            // the offboard state's flags (skater_physics' read_offboard). Not known: in the air, not a ragdoll.
+            {
+                namespace st = addr::skater_state;
+                std::uint32_t physics_state{};
+                std::uintptr_t trick_state{}, offboard{};
+                std::uint8_t ragdoll{}, in_the_air{1};
+                const bool state_known = memory::peek(bodies.context + st::physics_state_offset, physics_state);
+                if (!bodies.offboard) {
+                    skater.grounded = state_known && std::find(st::board_air_states.begin(), st::board_air_states.end(), physics_state) == st::board_air_states.end();
+                } else if (memory::peek(core + st::trick_state_offset, trick_state) && memory::peek(trick_state + st::offboard_state_offset, offboard) &&
+                           memory::peek(offboard + st::ragdoll_offset, ragdoll) && memory::peek(offboard + st::in_the_air_offset, in_the_air)) {
+                    skater.ragdoll = ragdoll != 0;
+                    skater.grounded = in_the_air == 0 && ragdoll == 0;
+                }
+            }
             const auto finite = [](const std::array<float, 3>& v) { return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]); };
             // The point that goes through, on the board and off it: the skeleton's pelvis (skater_body.h's hips: body 23 of
             // the skeleton, 31 here), the body's centre. In a bail or a fall the game leaves its own place behind while the
-            // body falls (2026-12-15: a bail fell through a floor's opening and out of the world, and no crossing was seen),
-            // and on the board a skater diving or flipped is not over its root.
+            // body falls (a bail fell through a floor's opening and out of the world, and no crossing was seen), and on the
+            // board a skater diving or flipped is not over its root.
             {
                 const auto hips = reader.value<std::array<float, 3>>(bodies.parts[31], wf::body_place);
                 skater.centre = hips;
@@ -3250,9 +3721,6 @@ void doorway_step(std::uintptr_t core) noexcept {
             const auto centre = skater.centre_known ? skater.centre : std::array<float, 3>{root[0], root[1] + 0.9f, root[2]};
             // (Places read only while an opening is near: the step takes no bodies otherwise.)
             const bool wanted = doorways::bodies_wanted(centre);
-            std::array<float, 2> board_sum{};    // (the board's bodies along the ground, from the centre: x, z)
-            std::array<float, 3> board_square{}; // (and x x, z z, x z)
-            int board_bodies = 0;
             for (std::size_t i = bodies.offboard ? 9 : 0; i < bodies.parts.size(); ++i) {
                 if (const auto v = reader.value<std::array<float, 3>>(bodies.parts[i], wf::body_velocity); finite(v) && velocity_count < velocities.size())
                     velocities[velocity_count++] = v;
@@ -3260,26 +3728,13 @@ void doorway_step(std::uintptr_t core) noexcept {
                 const auto at = reader.value<std::array<float, 3>>(bodies.parts[i], wf::body_place);
                 if (!finite(at) || !(apart(at, centre) < 4.0f)) continue;
                 if (place_count < places.size()) places[place_count++] = at;
-                if (i < 9) {
-                    const float x = at[0] - centre[0], z = at[2] - centre[2]; // (from the centre: squares of world places lose the board in a float)
-                    board_sum[0] += x, board_sum[1] += z;
-                    board_square[0] += x * x, board_square[1] += z * z, board_square[2] += x * z;
-                    ++board_bodies;
-                }
             }
-            // The way it faces, along the ground. Off the board, square to the line from its right thigh to its left
-            // (skater_body.h's right_upleg and left_upleg: 30 and 26 here), as carry.cpp's body_facing. On the board, its
-            // board's length (either end): the long axis of where the board's bodies lie.
+            // Off the board, the way it faces along the ground: square to the line from its right thigh to its left
+            // (skater_body.h's right_upleg and left_upleg: 30 and 26 here), as carry.cpp's body_facing. (On the board, or in
+            // a ragdoll, the skater is turned whole and its facing is not asked.)
             if (wanted && bodies.offboard) {
                 const auto left = reader.value<std::array<float, 3>>(bodies.parts[26], wf::body_place), right = reader.value<std::array<float, 3>>(bodies.parts[30], wf::body_place);
                 if (finite(left) && finite(right)) skater.facing = {-(left[2] - right[2]), 0.0f, left[0] - right[0]};
-            } else if (board_bodies >= 3) {
-                const float n = static_cast<float>(board_bodies), mx = board_sum[0] / n, mz = board_sum[1] / n;
-                const float xx = board_square[0] / n - mx * mx, zz = board_square[1] / n - mz * mz, xz = board_square[2] / n - mx * mz;
-                if (std::hypot(xx - zz, 2 * xz) > 0.01f) {
-                    const float angle = 0.5f * std::atan2(2 * xz, xx - zz);
-                    skater.facing = {std::cos(angle), 0.0f, std::sin(angle)};
-                }
             }
         } catch (...) {
             return;
@@ -3291,17 +3746,19 @@ void doorway_step(std::uintptr_t core) noexcept {
     if (!doorways::step(skater, crossing)) return;
     // (Read before the warp is asked: one carried out before the line after it is still told from this count.)
     const auto done_before = w.done.load(std::memory_order_acquire);
+    WarpClear clear{crossing.clear_point, crossing.clear_normal, crossing.clear_ground, crossing.clear_ground_y};
     if (const char* why = dingosdk::set_plugin_warp(crossing.turn, crossing.from, crossing.to, crossing.bail_grace_ms, crossing.level_half_life,
-                                                    crossing.airborne)) {
+                                                    crossing.airborne, nullptr, crossing.clear ? &clear : nullptr)) {
         doorways::refused(why);
         return;
     }
     own_done.store(done_before, std::memory_order_relaxed);
     own_waiting.store(true, std::memory_order_relaxed);
-    // (Held off the board for the first steps after the warp, while the game may move the skeleton back and forth: its
-    // on-foot and ragdoll states took the jump for a speed, up to 180 m/s, and the skater bailed; 2026-12-15.)
-    // (An exact crossing's on the board is added to each body's own, turned with it.)
-    if (crossing.set_velocity) dingosdk::set_plugin_velocity(crossing.velocity, crossing.add_velocity, crossing.add_velocity ? 0 : 6);
+    // (Held on foot for the first steps after the warp, while the game may move the skeleton back and forth: its on-foot
+    // state took the jump for a speed, up to 180 m/s, and the skater bailed. An exact crossing's on the board or in a
+    // ragdoll is added to each body's own, turned with it, and not held.)
+    if (crossing.set_velocity)
+        dingosdk::set_plugin_velocity(crossing.velocity, crossing.add_velocity, crossing.add_velocity ? 0 : 6, nullptr, crossing.hold_level);
 }
 // The board's nine bodies' mean velocity and its height, for hold_warp_speed. False when not those the warp moved.
 bool board_motion(const PluginWarp& w, Vec& velocity, float& height) noexcept {
@@ -3529,7 +3986,8 @@ bool queue_jump_scale(std::uintptr_t client, std::uintptr_t entity, float factor
         return true;
     } catch (...) { return false; }
 }
-std::uint64_t set_plugin_velocity(const std::array<float, 3>& velocity, bool add, std::uint32_t hold_off_board, const std::array<float, 3>* spin) noexcept {
+std::uint64_t set_plugin_velocity(const std::array<float, 3>& velocity, bool add, std::uint32_t hold_off_board, const std::array<float, 3>* spin,
+                                  bool hold_level) noexcept {
     using namespace client_source::detail;
     // (Not a velocity, not a spin: nothing is asked. Written, it would be refused by every step until it ran out.)
     for (std::size_t a = 0; a < 3; ++a)
@@ -3545,6 +4003,7 @@ std::uint64_t set_plugin_velocity(const std::array<float, 3>& velocity, bool add
     else if (!adds_up) v.spin_set = false;
     v.add = add;
     v.hold = add ? 0 : std::min<std::uint32_t>(hold_off_board, 30);
+    v.hold_level = hold_level;
     // (A warp past its time, no physics step having taken it, waits for nothing: the velocity is not its.)
     const auto& warp = plugin_warp();
     const bool warp_waits = warp.pending.load(std::memory_order_acquire) && GetTickCount64() < warp.waits_until.load(std::memory_order_relaxed);
@@ -3582,7 +4041,8 @@ void cancel_plugin_velocity(std::uint64_t sequence) noexcept {
     v.pending.store(false, std::memory_order_release);
 }
 const char* set_plugin_warp(const std::array<float, 9>& turn, const std::array<float, 3>& from, const std::array<float, 3>& to,
-                            std::uint32_t grace_ms, float level_half_life, bool airborne, std::uint64_t* sequence) noexcept {
+                            std::uint32_t grace_ms, float level_half_life, bool airborne, std::uint64_t* sequence,
+                            const WarpClear* clear) noexcept {
     // A proper rotation: rows of length one, at right angles, right-handed (no mirror).
     const auto row = [&](std::size_t r) { return std::array<float, 3>{turn[r * 3], turn[r * 3 + 1], turn[r * 3 + 2]}; };
     const auto dot3 = [](const std::array<float, 3>& a, const std::array<float, 3>& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
@@ -3617,6 +4077,15 @@ const char* set_plugin_warp(const std::array<float, 9>& turn, const std::array<f
     w.grace_ms = std::min<std::uint32_t>(grace_ms, 1000);
     w.level_half_life = std::isfinite(level_half_life) ? std::clamp(level_half_life, 0.0f, 1.0f) : 0.0f;
     w.airborne = airborne;
+    // (A clear with a normal of length one and finite places only; else none.)
+    w.clear = false;
+    if (clear) {
+        const auto& n = clear->normal;
+        const float l = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+        bool finite = std::abs(l - 1.0f) < 1e-2f && std::isfinite(clear->ground_y);
+        for (std::size_t a = 0; a < 3; ++a) finite = finite && std::abs(clear->point[a]) <= 1e5f;
+        if (finite) w.clear = true, w.clear_of = *clear;
+    }
     w.expires = GetTickCount64() + 250;
     w.waits_until.store(w.expires, std::memory_order_relaxed);
     w.deferred = 0;

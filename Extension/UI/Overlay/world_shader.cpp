@@ -50,11 +50,12 @@ using Microsoft::WRL::ComPtr;
 
 // Slots of the D3D12 interfaces' tables (d3d12.h's declaration order).
 constexpr std::size_t queue_execute = 10;
-// The cbuffer (prelude): 36 float4s, in a part of its own of the upload buffer.
+// The cbuffer (prelude): 37 float4s (cbuffer_floats), in a part of its own of the upload buffer.
 constexpr std::size_t view_floats = 5 * 4;      // each world view's (reskate.world.view): its camera and how the screen lies in it
 constexpr std::size_t views_floats_first = 25 * 4; // (after reskate_scene)
 constexpr std::size_t sun_shadow_floats_first = views_floats_first + view_floats * world_views::most; // (reskate_sun_shadow_size)
-constexpr std::size_t cbuffer_floats = sun_shadow_floats_first + 4;
+constexpr std::size_t jitter_floats_first = sun_shadow_floats_first + 4; // (reskate_jitter)
+constexpr std::size_t cbuffer_floats = jitter_floats_first + 4;
 constexpr UINT64 cbuffer_bytes = (cbuffer_floats * sizeof(float) + 255) / 256 * 256; // (a constant buffer view is whole 256s)
 // Our copy of the game's depth, taken as soon as the game has finished it each frame (snapshot_depth):
 // read at the shader's moment the game's own had sometimes been used for something else by then, and
@@ -174,6 +175,15 @@ constexpr std::size_t stamp_count = allocator_count * layer_stamps + copy_alloca
 // moment as the time of day's shadow and sky caches came back on (the full one is made anew then), and the near
 // distance measured on it shifted the snow (2026-11-15).
 constexpr unsigned smaller_after = 300;
+// The scene's own depth (Shared::scene_depth) takes the world's place sooner, after this many presents in which it was
+// finished and the world's was not (Shared::scene_only; a menu that draws no scene counts none):
+// the game left its screen-sized copy out (it does while its interface is hidden, with an upscaler) and still draws the same
+// scene. The world stays the screen's size, our copy of the depth made up to it from the scene's own (snapshot_depth): within
+// the six frames the last copy is drawn with, so the shader goes on without a gap.
+constexpr unsigned scene_after = 6;
+// A world made up to the screen's size from a smaller depth (Shared::depth_width) with nothing drawn into it for this many
+// presents: no picture that size is the scene's after all, and the world is the depth's own size again.
+constexpr std::uint64_t made_up_most = 240;
 
 using ExecuteFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 
@@ -200,6 +210,7 @@ struct Shader {
     bool body{};
     bool memory{}; // what it writes through SV_Target1 kept for it, read back next frame as t7
     bool sun_shadow{}; // the game's picture of the sun's shadows given to it (t12)
+    bool menus{};      // drawn in a game menu over the level in play too (allow), where the others rest
     std::string data;                         // the plugin's float4s (set_data)
     std::size_t data_most{most_data_bytes};   // the room it asked for (set's data_most)
     std::uint64_t data_version{};             // (counted with Asked::counter: no two layers' are the same)
@@ -264,6 +275,10 @@ void refuse_heavy(screen_shader::detail::Budget& budget, std::string_view name, 
 }
 detail::DepthTracker depth_tracker;
 std::atomic<bool> body_wanted{}; // one asked for the body's coordinates (t5), and is not refused
+std::atomic<bool> menus_wanted{}; // a layer with a place is drawn in menus too (place)
+// The plugins with such a layer (place; drawn_in_menus).
+std::mutex menus_owners_mutex;
+std::vector<std::string> menus_owners;
 Shader* shader_of(Asked& a, std::string_view owner) {
     const auto found = std::find_if(a.shaders.begin(), a.shaders.end(), [&](const Shader& sh) { return sh.owner == owner; });
     return found == a.shaders.end() ? nullptr : &*found;
@@ -300,14 +315,22 @@ void place(Asked& a) {
     const auto places = screen_shader::detail::take_places(
         a.shaders, most_layers, data_pool_bytes, [&](const Shader& sh) { return live(a, sh); }, [](const Shader& sh) { return sh.placed; },
         [](const Shader& sh) { return data_room(sh.data_most); });
-    bool body = false, any = false;
+    bool body = false, any = false, menus = false;
+    std::vector<std::string> owners;
     for (std::size_t i = 0; i < a.shaders.size(); ++i) {
         auto& sh = a.shaders[i];
         sh.placed = places[i];
         if (!sh.placed) continue;
         any = true;
         body = body || sh.body;
+        menus = menus || sh.menus;
+        if (sh.menus && std::find(owners.begin(), owners.end(), sh.owner) == owners.end()) owners.push_back(sh.owner);
     }
+    {
+        std::lock_guard lock(menus_owners_mutex);
+        menus_owners = std::move(owners);
+    }
+    menus_wanted.store(menus);
     // Follow the x-ray pose while the body is asked for.
     if (body != body_wanted.load()) xray::prepare("world shader", body);
     body_wanted.store(body);
@@ -325,6 +348,9 @@ void settle(Asked& a) {
 // A timeout (16 frames, at first) could let a slot go that a later submission still needed (the review, 2026-12-03).
 std::atomic<unsigned> inside_unsubmitted{}; // slots recorded and not yet submitted: the Reset hook looks only while any are
 std::atomic<bool> allowed{};     // the world has been in play for a moment (allow)
+std::atomic<bool> allowed_menus{}; // the same, with a game menu open or not (allow): for the layers drawn in menus too
+// Whether any layer may be drawn now: all of them in play, those drawn in menus too in a menu as well.
+bool drawing() { return allowed.load() || (allowed_menus.load() && menus_wanted.load()); }
 // The calls followed on the game's lists while a world shader is on (each list's, counted in as it is next reset):
 // what the following costs the game's recording threads, which the GPU's budget does not see. Said with the cost.
 std::atomic<std::uint64_t> followed_calls{};
@@ -463,7 +489,15 @@ struct Shared {
     // and the pointer kept was read as a depth buffer after it had gone (a crash as the snowskate deck
     // went on, 2026-11-11). Let go (through `retiring`) whenever the shader rests: menus, loading.
     ComPtr<ID3D12Resource> main_depth_hold;
+    // The world's size: our copies of the depth and stencil, and the pictures the shader goes into. The game's depth's own
+    // (source_width), but the screen's for a depth smaller than the screen while the game finishes floating-point pictures
+    // the screen's size (the scene upscaled: screen_picture_frame), our copies made up to it from the smaller one: the shader
+    // goes into the upscaled scene then, as it does over the game's own copy of its depth at the screen's size.
     std::uint32_t depth_width{}, depth_height{};
+    std::uint32_t source_width{}, source_height{}; // the game's depth's own size (main_depth)
+    std::uint64_t screen_picture_frame{}; // 1 + the last frame a floating-point picture the screen's size was finished in; 0 none
+    std::uint64_t made_up_frame{};        // the frame the world was last made up to the screen's size from a smaller depth
+    ID3D12Resource* scene_let_go{};       // the scene's own, let go of as the world's went missing: it takes its place sooner
     ID3D12Resource* colour{};
     DXGI_FORMAT colour_format{};
     bool colour_state_known{};
@@ -495,6 +529,8 @@ struct Shared {
     bool depth_elsewhere{}; // a list for another queue changed the depth's state this frame
     bool main_seen{};      // the main depth went through a barrier since the last present
     unsigned main_missed{}; // presents in a row it did not: after 2 another of its size may take its place, after smaller_after a smaller one
+    bool scene_seen{};      // the scene's own depth was finished since the last present
+    unsigned scene_only{};  // presents in a row it was and the main depth was not: after scene_after the scene's own takes over
     // Those of the same size seen in its place, each with how many frames it was seen in (one takes over after 3).
     detail::DepthCandidates candidates;
     bool unsafe{};         // this frame's colour or depth went through a split or aliasing barrier
@@ -749,8 +785,10 @@ ID3D12PipelineState* plugin_pipeline(Shared& s, std::uint64_t key, Program& prog
 Shared::Memory* prepare_memory(Shared& s, std::uint64_t id, UINT64 width, UINT height);
 Drawn ready_layers(Shared& s, Asked& a, UINT64 width, UINT height) {
     Drawn drawn;
+    const bool in_play = allowed.load(); // (else a game menu is open: only the layers drawn in menus too)
     for (auto& sh : a.shaders) {
         if (drawn.count == most_layers) break;
+        if (!in_play && !sh.menus) continue;
         auto* const program = drawable(a, sh);
         if (!program) continue;
         // Its memory, where it asks for one: its pipeline has the second target then (as many targets as are bound). One that
@@ -768,11 +806,12 @@ Drawn ready_layers(Shared& s, Asked& a, UINT64 width, UINT height) {
         drawn.memory[drawn.count] = memory;
         ++drawn.count;
     }
-    // A memory whose layer is gone, keeps none now, or is not drawn (turned off by the player, or refused): let go of, once
-    // the GPU is done with it.
+    // A memory whose layer is gone, keeps none now, or is not drawn (turned off by the player, or refused, or resting in a
+    // game menu): let go of, once the GPU is done with it. (Kept through a menu, it came back with what it held before.)
     s.memories.keep_only(
         [&](std::uint64_t id) {
-            return std::any_of(a.shaders.begin(), a.shaders.end(), [&](const Shader& sh) { return sh.id == id && sh.memory && live(a, sh); });
+            return std::any_of(a.shaders.begin(), a.shaders.end(),
+                               [&](const Shader& sh) { return sh.id == id && sh.memory && live(a, sh) && (in_play || sh.menus); });
         },
         [&](ComPtr<ID3D12Resource>& texture) { retire(s, texture); });
     return drawn;
@@ -1153,8 +1192,14 @@ Interpolated vs_main(uint id : SV_VertexID) {
     o.uv = p;
     return o;
 }
-// The game's depth into ours (t1 is the game's own here).
-float ps_depth(Interpolated input) : SV_Target { return depth.Load(int3(int2(input.position.xy), 0)); }
+// The game's depth into ours (t1 is the game's own here), each pixel of ours from the one under it in the game's: the same
+// pixel where the two are one size, and a pixel of a smaller depth where ours is made up to the screen's (Shared::depth_width).
+float ps_depth(Interpolated input) : SV_Target {
+    uint w, h;
+    depth.GetDimensions(w, h);
+    const int2 at = min(int2(input.uv * float2(w, h)), int2(w, h) - 1);
+    return depth.Load(int3(at, 0));
+}
 // And its stencil into ours (t4 is the game's own here), each pixel of ours from the one under it in the game's: the same
 // pixel where the two are one size, and a pixel of the scene's smaller depth with an upscaler (Shared::scene_depth).
 uint ps_stencil(Interpolated input) : SV_Target {
@@ -1993,8 +2038,10 @@ DXGI_FORMAT stencil_read_format(Shared& s, const D3D12_RESOURCE_DESC& d) {
 bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, std::uint64_t depth_frame, bool stencil_ready) {
     if (s.failed || !s.main_depth || !s.device || s.depth_elsewhere) return false;
     const auto d = s.main_depth->GetDesc();
-    // Still the depth buffer it was found as.
-    if (!depth_shaped(d, s.depth_width, s.depth_height) || d.Width != s.depth_width || d.Height != s.depth_height) return false;
+    // Still the depth buffer it was found as. Ours are the world's size: its own, or the screen's made up from it.
+    if (!depth_shaped(d, s.source_width, s.source_height) || d.Width != s.source_width || d.Height != s.source_height) return false;
+    const UINT64 width = s.depth_width;
+    const UINT height = s.depth_height;
     const DXGI_FORMAT read = depth_read_format(s, d);
     if (read == DXGI_FORMAT_UNKNOWN) {
         if (!s.said_depth) {
@@ -2005,9 +2052,9 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, st
         return false;
     }
     if (!build_list(s) || !build_depth_pipeline(s)) return false;
-    // Our copies, the depth's size; ones replaced are kept until the GPU is done with them.
+    // Our copies, the world's size; ones replaced are kept until the GPU is done with them.
     bool stencil_new = false;
-    if (!s.depth_copy || !s.stencil_copy || s.depth_copy->GetDesc().Width != d.Width || s.depth_copy->GetDesc().Height != d.Height) {
+    if (!s.depth_copy || !s.stencil_copy || s.depth_copy->GetDesc().Width != width || s.depth_copy->GetDesc().Height != height) {
         retire(s, s.depth_copy);
         retire(s, s.stencil_copy);
         s.depth_copy.Reset();
@@ -2016,8 +2063,8 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, st
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC desc{};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        desc.Width = d.Width;
-        desc.Height = d.Height;
+        desc.Width = width;
+        desc.Height = height;
         desc.DepthOrArraySize = 1;
         desc.MipLevels = 1;
         desc.Format = depth_copy_format;
@@ -2126,8 +2173,8 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, st
     list->SetGraphicsRootDescriptorTable(1, table);
     list->SetGraphicsRootDescriptorTable(4, {table.ptr + UINT64{view_step} * memory_views_first}); // (a null view: every table is set)
     list->SetGraphicsRootDescriptorTable(5, world_views_table(s, views_at)); // (the copies' own: null views, as the heap was made)
-    const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(d.Width), static_cast<float>(d.Height), 0, 1};
-    const D3D12_RECT scissor{0, 0, static_cast<LONG>(d.Width), static_cast<LONG>(d.Height)};
+    const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(width), static_cast<float>(height), 0, 1};
+    const D3D12_RECT scissor{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
     list->RSSetViewports(1, &viewport);
     list->RSSetScissorRects(1, &scissor);
     list->OMSetRenderTargets(1, &target, FALSE, nullptr);
@@ -2162,10 +2209,10 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, st
     if (body_wanted.load()) {
         xray::View own;
         if (xray::view_of_frame(depth_frame, own))
-            seen = detail::view_for_depth(detail::RenderedView{own.camera, own.vertical_fov, own.near_plane, own.far_plane},
-                                          static_cast<float>(d.Height));
+            seen = detail::view_for_depth(detail::RenderedView{own.camera, own.vertical_fov, own.near_plane, own.far_plane, own.jitter},
+                                          static_cast<float>(height));
     }
-    draw_body(s, list, at, d.Width, d.Height, seen);
+    draw_body(s, list, at, width, height, seen);
     if (timing) {
         list->EndQuery(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, body_stamp(at) + 1);
         list->ResolveQueryData(s.timer_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, body_stamp(at), 2, s.timer_readback.Get(),
@@ -2581,6 +2628,8 @@ void fill_slice(Shared& s, Asked& a, const Drawn& drawn, std::uint8_t* slice, Da
             constants[sun_shadow_floats_first + 1] = scene_height;
             constants[sun_shadow_floats_first + 3] = 1.0f;
         }
+        // reskate_jitter: as reskate_view, the scene's shift that the body's frame was drawn with, 1 in w then.
+        for (std::size_t i = 0; i < 4; ++i) constants[jitter_floats_first + i] = sh.body && body_wanted.load() ? s.depth_view.jitter[i] : 0.0f;
         std::memcpy(slice + layer * cbuffer_bytes, constants.data(), sizeof(constants));
     }
     s.last_camera = camera;
@@ -3486,7 +3535,7 @@ static void compile(std::shared_ptr<Program> program, std::string name, std::sha
 
 std::string set(std::string_view owner, std::string_view name, std::shared_ptr<const std::string> bytes, Kind kind,
                 const std::array<float, value_count>& values, bool heights, bool body, std::size_t data_most, int layer, bool memory,
-                bool sun_shadow) noexcept {
+                bool sun_shadow, bool menus) noexcept {
     try {
         shader_choices::load(); // the player's say, before the lock (it is given through set_choices)
         if (!bytes) return "it has no content";
@@ -3542,6 +3591,7 @@ std::string set(std::string_view owner, std::string_view name, std::shared_ptr<c
             sh->body = body;
             sh->memory = memory;
             sh->sun_shadow = sun_shadow;
+            sh->menus = menus;
             for (std::size_t i = 0; i < value_count; ++i) sh->values[i] = std::isfinite(values[i]) ? values[i] : 0.0f;
             settle(a); // (sh points elsewhere after this)
         }
@@ -3655,7 +3705,7 @@ void measure_heights(GroundTop ground_top) noexcept {
         auto& a = asked();
         std::array<float, 3> eye{};
         std::array<std::size_t, 2> next{};
-        bool measuring = depth_tracker.wanted() && allowed.load();
+        bool measuring = depth_tracker.wanted() && drawing();
         {
             std::lock_guard lock(a.mutex);
             measuring = measuring && heights_wanted(a) && a.eye_known;
@@ -3823,14 +3873,17 @@ void measure_heights(GroundTop ground_top) noexcept {
 }
 void allow(bool playing, bool in_menu) noexcept {
     const std::uint64_t now = GetTickCount64();
-    static detail::PlayClock timer;
+    static detail::PlayClock timer, through_menus; // (the second as if no menu were open: the layers drawn in menus too)
     static bool said_off{};
     const auto stopped = timer.stopped;
     const bool yes = timer.update(now, playing, in_menu);
+    allowed_menus.store(through_menus.update(now, playing, false));
     if (!yes && allowed.load()) {
         said_off = true;
         logging::printf(logging::Level::info, logging::Channel::graphics, "World shader: resting (%s).",
-                        in_menu ? "a game menu is open" : "the game is not ready");
+                        !in_menu                ? "the game is not ready"
+                        : menus_wanted.load() ? "a game menu is open: only the layers drawn in menus too"
+                                              : "a game menu is open");
     } else if (said_off && stopped && !timer.stopped) {
         said_off = false;
         logging::printf(logging::Level::info, logging::Channel::graphics, "World shader: back after %llu ms.",
@@ -3839,6 +3892,15 @@ void allow(bool playing, bool in_menu) noexcept {
     allowed.store(yes);
 }
 bool on() noexcept { return depth_tracker.wanted(); }
+bool drawn_in_menus(std::string_view owner) noexcept {
+    if (!menus_wanted.load()) return false;
+    try {
+        std::lock_guard lock(menus_owners_mutex);
+        return std::find(menus_owners.begin(), menus_owners.end(), owner) != menus_owners.end();
+    } catch (...) {
+        return false;
+    }
+}
 
 std::uint64_t picture_kind() noexcept { return locked_now.load(std::memory_order_relaxed); }
 std::uint64_t picture_kind_of(const D3D12_RESOURCE_DESC& desc, D3D12_RESOURCE_STATES before) noexcept {
@@ -3869,7 +3931,7 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
         auto& s = shared();
         std::lock_guard lock(s.mutex);
         const bool ready = original_execute.load() && original_reset.load() && !s.failed && s.queue;
-        active.store(ready && depth_tracker.wanted() && allowed.load());
+        active.store(ready && depth_tracker.wanted() && drawing());
         tracking.store(active.load() && lists_followed.load());
         if (!active.load()) {
             s.active_frames = 0;
@@ -3888,7 +3950,10 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
                 main_depth_now.store(nullptr);
                 s.depth_done = false;
                 s.depth_width = s.depth_height = 0;
+                s.source_width = s.source_height = 0;
+                s.scene_let_go = nullptr;
                 s.main_missed = 0;
+                s.scene_only = 0;
                 s.colour = nullptr;
                 s.depth_copied_frame = ~std::uint64_t{0};
                 s.depth_view = {};
@@ -3915,6 +3980,18 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
         }
         s.last_present_us = now_us();
         s.main_missed = s.main_seen ? 0 : s.main_missed + 1;
+        s.scene_only = !s.main_seen && s.scene_seen ? s.scene_only + 1 : 0;
+        // A world made up to the screen's size from a smaller depth, and nothing drawn into it for a while: the game takes the
+        // scene to the screen at the depth's size after all (its pictures the screen's size are another's). Its own size then.
+        if (s.main_depth && (s.depth_width != s.source_width || s.depth_height != s.source_height) && s.frame - s.made_up_frame > made_up_most &&
+            (s.last_drawn_frame == ~std::uint64_t{0} || s.last_drawn_frame < s.made_up_frame || s.frame - s.last_drawn_frame > made_up_most)) {
+            logging::printf(logging::Level::info, logging::Channel::graphics,
+                            "World shader: nothing the screen's size (%ux%u) to draw into over the depth (%ux%u): drawn at the depth's size.", s.depth_width,
+                            s.depth_height, s.source_width, s.source_height);
+            s.depth_width = s.source_width, s.depth_height = s.source_height;
+            s.finals = {};
+            s.colour = nullptr;
+        }
         // How this frame went, counted; every 600 frames (the first eight times) said in the log.
         if (s.main_depth) {
             ++s.outcomes[s.drawn ? "drawn" : !s.tried ? "the frame's last batch (to the screen) not seen" : (s.why ? s.why : "not drawn")];
@@ -3992,13 +4069,17 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
             // (And as long as the game still makes its picture of the sun's shadows in it, whichever depths were seen.)
             const auto known = s.scene_size.now();
             if (known && finished != known && sun_shadow::made(known.width, known.height)) finished = known;
-            s.scene_size.present({s.depth_width, s.depth_height}, size_of(s.scene_depth), finished);
+            // (Ours made up to the screen's size from the scene's own depth, the world's: the scene drawn at that one's size.)
+            if (s.depth_width != s.source_width || s.depth_height != s.source_height)
+                s.scene_size.present({s.depth_width, s.depth_height}, {s.source_width, s.source_height}, {s.source_width, s.source_height});
+            else
+                s.scene_size.present({s.depth_width, s.depth_height}, size_of(s.scene_depth), finished);
         }
         s.frame_last = 0;
         s.depth_copies = 0;
         ++s.active_frames;
         s.locked_seen = false;
-        s.pending = s.drawn = s.depth_elsewhere = s.unsafe = s.main_seen = s.scene_unsafe = s.unnamed_aliasing = false;
+        s.pending = s.drawn = s.depth_elsewhere = s.unsafe = s.main_seen = s.scene_seen = s.scene_unsafe = s.unnamed_aliasing = false;
         s.colour_state_known = false;
         ++s.frame;
         // Notes left from lists recorded but never submitted would otherwise grow without end.
@@ -4126,9 +4207,11 @@ void note_finished_depth(Shared& s, ID3D12Resource* resource) {
         s.scene_main_done = true;
         return;
     }
+    // (The world's depth the scene's own already, ours made up to the screen's size from it: no other is.)
+    if (s.depth_width != s.source_width || s.depth_height != s.source_height) return;
     // Only a smaller one with a stencil plane: one of the world's own size is another of its kind, not the scene's.
     const auto desc = resource->GetDesc();
-    if (!depth_shaped(desc, s.width, s.height) || desc.Width >= s.depth_width || desc.Height >= s.depth_height ||
+    if (!depth_shaped(desc, s.width, s.height) || desc.Width >= s.source_width || desc.Height >= s.source_height ||
         stencil_read_format(s, desc) == DXGI_FORMAT_UNKNOWN)
         return;
     // (A world view's own depth is another camera's: one was taken for the scene's, 2026-12-14.)
@@ -4246,6 +4329,9 @@ void on_barrier(BarrierBatch& batch, const D3D12_RESOURCE_BARRIER& b, BarrierFn 
                     auto& n = s.notes[list];
                     if (to_screen && d.Width == s.width && d.Height == s.height) n.composite = true;
                     const DXGI_FORMAT f = hdr_view_format(d.Format);
+                    // (One the screen's size: the scene upscaled to it, whatever its depth's size. Shared::depth_width)
+                    if (finished && f != DXGI_FORMAT_UNKNOWN && d.Width == s.width && d.Height == s.height && d.MipLevels == 1 && d.DepthOrArraySize == 1)
+                        s.screen_picture_frame = s.frame + 1;
                     if (finished && !n.final_picture && f != DXGI_FORMAT_UNKNOWN && d.Width == s.depth_width && d.Height == s.depth_height &&
                         d.MipLevels == 1 && d.DepthOrArraySize == 1) {
                         n.final_picture = resource;
@@ -4365,12 +4451,14 @@ void on_barrier(BarrierBatch& batch, const D3D12_RESOURCE_BARRIER& b, BarrierFn 
             auto& s = shared();
             std::lock_guard lock(s.mutex);
             if (resource != s.scene_depth) return;
-            // The world's depth not seen for smaller_after presents (a render scale below 100%, the screen smaller): this
-            // one no longer the scene's, and on to the world's below, where a smaller one takes over. Returned here
-            // whatever, it never could: the world's depth copy went stale and the shader stopped drawing after six
-            // frames until it rested.
-            if (s.main_missed >= smaller_after) {
+            // The world's depth not seen for scene_after presents in which this one was finished (its screen-sized copy left
+            // out, a render scale below 100%, the screen smaller): this one no longer the scene's, and on to the world's below,
+            // where it takes over. Returned here whatever, it never could: the world's depth copy went stale and the shader
+            // stopped drawing after six frames until it rested.
+            if (finished) s.scene_seen = true;
+            if (s.scene_only >= scene_after) {
                 forget_scene_depth(s);
+                s.scene_let_go = resource;
             } else {
                 if (finished) note_finished_depth(s, resource);
                 if (!direct) {
@@ -4427,16 +4515,23 @@ void on_barrier(BarrierBatch& batch, const D3D12_RESOURCE_BARRIER& b, BarrierFn 
         // snow went off for the 30 presents it waited. Taken after two alone, a depth the game used for
         // half a second meanwhile was taken first, and the snow thinned out until the real one came
         // (2026-11-12).
-        const bool same_size = desc.Width == s.depth_width && desc.Height == s.depth_height;
+        // The scene's own, let go of as the world's went missing (scene_after), takes over sooner than another smaller one.
+        const bool same_size = desc.Width == s.source_width && desc.Height == s.source_height;
+        const unsigned smaller_wait = resource == s.scene_let_go ? scene_after : smaller_after;
         if (s.main_depth && same_size && resource != s.main_depth) {
             if (!s.candidates.seen(resource, s.frame, s.main_missed)) return;
-        } else if (s.main_depth && desc.Width * desc.Height <= UINT64{s.depth_width} * s.depth_height && s.main_missed < smaller_after) {
+        } else if (s.main_depth && desc.Width * desc.Height <= UINT64{s.source_width} * s.source_height && s.main_missed < smaller_wait) {
             return;
         }
         s.candidates.clear();
+        // Smaller than the screen while the game finishes floating-point pictures the screen's size: the scene upscaled, and
+        // this its depth (made up to the screen's size below).
+        const bool made_up = (desc.Width < s.width || desc.Height < s.height) && s.screen_picture_frame && s.frame + 1 - s.screen_picture_frame <= 4;
         // None yet (the shader was resting): the screen's own size first; the 960x540 one came by first
-        // and the shader went into a picture of another size until the big one took over (2026-11-11).
-        if (!s.main_depth && desc.Width < s.width && s.main_missed < smaller_after) return;
+        // and the shader went into a picture of another size until the big one took over (2026-11-11). The scene upscaled,
+        // there is none the screen's size: a smaller one as soon as the scene's own would be taken (a larger one coming
+        // after it still takes its place).
+        if (!s.main_depth && desc.Width < s.width && s.main_missed < (made_up ? scene_after : smaller_after)) return;
         // A new main depth buffer (a resize, a level): its views are looked for afresh; and the game has made its pictures
         // anew too, so the screen's ones known from before are forgotten.
         s.finals = {};
@@ -4451,13 +4546,21 @@ void on_barrier(BarrierBatch& batch, const D3D12_RESOURCE_BARRIER& b, BarrierFn 
         s.said_stencil = false;
         s.main_seen = true;
         s.main_missed = 0;
-        s.depth_width = static_cast<std::uint32_t>(desc.Width);
-        s.depth_height = desc.Height;
+        s.scene_only = 0;
+        s.source_width = static_cast<std::uint32_t>(desc.Width);
+        s.source_height = desc.Height;
+        // The scene upscaled (made_up): the world the screen's size, ours made up to it from this one (Shared::depth_width).
+        // Else this one's own.
+        s.depth_width = made_up ? s.width : s.source_width;
+        s.depth_height = made_up ? s.height : s.source_height;
+        s.made_up_frame = s.frame;
+        s.scene_let_go = nullptr;
         logging::printf(logging::Level::info, logging::Channel::graphics,
-                        "World shader: the world's depth is %llux%u, format %u, %u mip level(s), barrier on subresource %s, now in state 0x%x.",
+                        "World shader: the world's depth is %llux%u, format %u, %u mip level(s), barrier on subresource %s, now in state 0x%x%s.",
                         static_cast<unsigned long long>(desc.Width), desc.Height, static_cast<unsigned>(desc.Format), static_cast<unsigned>(desc.MipLevels),
                         b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ? "all" : "0",
-                        static_cast<unsigned>(b.Transition.StateAfter));
+                        static_cast<unsigned>(b.Transition.StateAfter),
+                        made_up ? std::format("; the scene's, upscaled: drawn at the screen's {}x{}, the depth made up to it", s.width, s.height).c_str() : "");
     } catch (...) {
         depth_tracker.invalidate();
     }

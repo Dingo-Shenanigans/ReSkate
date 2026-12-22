@@ -4,6 +4,7 @@
 #include "game_view_change.h"
 #include "game_view_list.h"
 #include "view_requests.h"
+#include "view_clip.h"
 #include "Engine/Core/Hooks/hooks.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/memory.h"
@@ -78,6 +79,8 @@ struct Slot {
     // The view as last built: for the shaders.
     std::array<float, 12> camera{};
     float focal{}, near_plane{}, fit_x{1}, fit_y{1};
+    std::array<float, 3> through_from{}, through_to{}; // (through) the way through it was carried by
+    std::array<float, 4> through_rotation{0, 0, 0, 1};
     // (The same of the frames before, newest first: the renderer draws a frame some frames after it was built.)
     struct Built {
         std::array<float, 12> camera{};
@@ -120,7 +123,7 @@ struct State {
     SetCamera original_camera{};
     std::optional<bool> observing;
     bool started{}, sound{};
-    std::atomic<bool> playing{};
+    std::atomic<bool> playing{}, in_menu{};
     std::atomic<std::uint32_t> screen_width{}, screen_height{};
     std::atomic<std::uint64_t> presents{}; // (screen)
     std::atomic<std::uint64_t> wanted_until{};
@@ -385,12 +388,12 @@ void add_views(State& s, ViewList* list) {
     const auto player = read_game_view(list, l);
     const std::uintptr_t game_view = player.description;
     const std::uint32_t screen_width = s.screen_width.load(std::memory_order_relaxed), screen_height = s.screen_height.load(std::memory_order_relaxed);
-    const bool playing = s.playing.load(std::memory_order_relaxed);
+    const bool playing = s.playing.load(std::memory_order_relaxed), in_menu = s.in_menu.load(std::memory_order_relaxed);
     std::array<std::pair<std::uint32_t, std::uint32_t>, most> sizes_now{}; // (this frame's, to keep each view's its own)
     for (std::size_t i = 0; i < s.slots.size(); ++i) {
         auto& slot = s.slots[i];
         const bool asked = !slot.owner.empty() && slot.until > now;
-        if (!asked || !playing || !screen_width || !screen_height) {
+        if (!asked || !playing || (in_menu && !world_shader::drawn_in_menus(slot.owner)) || !screen_width || !screen_height) {
             slot.added = false;
             if (!asked) slot.why.clear();
             if (slot.texture && now - slot.used > slot.ask.keep_ms) drop_texture(s, slot, owed.freed);
@@ -511,6 +514,7 @@ void add_views(State& s, ViewList* list) {
         const float aspect = static_cast<float>(width) / static_cast<float>(height);
         const float main_tan = std::tan(main_fov * 0.5f);
         float view_tan = main_tan;
+        const bool was_fitted = slot.added && slot.fit_x == 0; // (last frame's took in only the opening)
         slot.fit_x = slot.fit_y = 1;
         if (slot.ask.through) {
             const auto& a = slot.ask;
@@ -580,32 +584,27 @@ void add_views(State& s, ViewList* list) {
         f.fov = 2 * std::atan(view_tan);
         f.aspect = aspect;
         f.id = build::added_view_ids[i];
-        // Only what is in front of a plane: the near plane brought out as far as the plane lets it everywhere in the view.
+        // Only what is in front of a plane: the near plane brought out to it (view_clip.h).
         if (slot.ask.clipped) {
-            const auto& n = slot.ask.clip_normal;
-            const float behind = -dot(n, {eye[0] - slot.ask.clip_point[0], eye[1] - slot.ask.clip_point[1], eye[2] - slot.ask.clip_point[2]});
-            const float reach = -dot(n, back) + view_tan * aspect * std::abs(dot(n, right)) + view_tan * std::abs(dot(n, up));
-            if (behind > 0 && reach > 1e-4f) {
-                // (At most 1000 m: turned almost away from the plane, reach goes to nothing and the near plane past
-                // anything the view draws.)
-                f.near_plane = std::clamp(behind / reach, main_near, std::max(main_near, 1000.0f));
-                // (Strict: as far as the opening's farthest point along the view. Seen slantwise, the back of the wall
-                // behind the far side lies past the nearest one over most of the opening; 2026-12-15.)
-                if (slot.ask.clip_strict && slot.ask.opening) {
-                    const Vec ahead{-back[0], -back[1], -back[2]};
-                    const auto& c = slot.ask.to; // (the opening's middle)
-                    const float farthest = dot(ahead, {c[0] - eye[0], c[1] - eye[1], c[2] - eye[2]}) +
-                                           std::abs(dot(ahead, slot.ask.opening_right)) + std::abs(dot(ahead, slot.ask.opening_up));
-                    if (std::isfinite(farthest) && farthest > f.near_plane) f.near_plane = std::min(farthest, 1000.0f);
-                }
-                f.nearer = f.near_plane > main_near;
-            }
+            const view_clip::View v{right, up, back, eye, view_tan, aspect, main_near};
+            const view_clip::Opening o{slot.ask.opening, slot.ask.to, slot.ask.opening_right, slot.ask.opening_up};
+            const auto c = view_clip::choose(v, {slot.ask.clip_point, slot.ask.clip_normal}, slot.ask.clip_strict, o);
+            f.nearer = c.nearer, f.near_plane = c.near_plane;
         }
         // Its camera somewhere else than last frame's by more than a camera moves in one: nothing of last frame's is its.
+        // (A view of an opening alone is aimed at the opening: near it, it turns faster than the game's camera does.)
+        const bool fitted = slot.fit_x == 0;
         const float jump = std::hypot(eye[0] - slot.eye[0], eye[1] - slot.eye[1], eye[2] - slot.eye[2]);
-        // (Or turned at once, as when it goes from the whole view to an opening's or back.)
+        // (Or turned at once.)
         const float turned_by = std::hypot(back[0] - slot.camera[6], back[1] - slot.camera[7], back[2] - slot.camera[8]);
-        f.cut = !slot.added || jump > 3.0f || turned_by > 0.25f;
+        // (Or another view than last frame's: from the whole view to an opening's or back, which mostly changes its field of
+        // view; or the way through moved at once, a doorway put somewhere else, not one carried along by what it is on.)
+        const auto& a = slot.ask;
+        const bool moved = std::hypot(a.to[0] - slot.through_to[0], a.to[1] - slot.through_to[1], a.to[2] - slot.through_to[2]) > 0.25f ||
+                           std::hypot(a.from[0] - slot.through_from[0], a.from[1] - slot.through_from[1], a.from[2] - slot.through_from[2]) > 0.25f ||
+                           std::abs(a.rotation[0] * slot.through_rotation[0] + a.rotation[1] * slot.through_rotation[1] +
+                                    a.rotation[2] * slot.through_rotation[2] + a.rotation[3] * slot.through_rotation[3]) < 0.999f;
+        f.cut = !slot.added || jump > (fitted ? 6.0f : 3.0f) || turned_by > (fitted ? 0.75f : 0.25f) || fitted != was_fitted || (a.through && moved);
         f.plain = !slot.ask.seen_through;
         f.shadows = std::clamp(slot.ask.shadows, 0.0f, 1.0f);
         f.list = list, f.pointer = l.pointers + l.count, f.count = l.count + 1;
@@ -622,6 +621,7 @@ void add_views(State& s, ViewList* list) {
         slot.game_eye = game_eye;
         slot.why.clear();
         slot.camera = {right[0], right[1], right[2], up[0], up[1], up[2], back[0], back[1], back[2], eye[0], eye[1], eye[2]};
+        slot.through_from = slot.ask.from, slot.through_to = slot.ask.to, slot.through_rotation = slot.ask.rotation;
         slot.focal = static_cast<float>(height) * 0.5f / view_tan;
         slot.near_plane = f.nearer ? f.near_plane : main_near;
         std::move_backward(slot.built.begin(), slot.built.end() - 1, slot.built.end());
@@ -1068,7 +1068,10 @@ Status status(std::string_view owner, int slot_index) noexcept {
     return out;
 }
 
-void allow(bool playing) noexcept { state().playing.store(playing, std::memory_order_release); }
+void allow(bool playing, bool in_menu) noexcept {
+    state().in_menu.store(in_menu, std::memory_order_release);
+    state().playing.store(playing, std::memory_order_release);
+}
 void screen(std::uint32_t width, std::uint32_t height) noexcept {
     auto& s = state();
     s.presents.fetch_add(1, std::memory_order_relaxed);

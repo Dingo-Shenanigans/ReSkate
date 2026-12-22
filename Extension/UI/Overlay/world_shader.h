@@ -144,6 +144,10 @@ cbuffer ReSkateWorld : register(b0) {
     float4 reskate_view_b_fit;
     float4 reskate_sun_shadow_size;    // the size of the sun's shadows' picture (t12), z 0, w 1 while there is one (all of it
                                        // 0 without, or not asked for)
+    float4 reskate_jitter;             // with the body (t5), as reskate_view: the scene's shift this frame, which the game
+                                       // moves it by a little every frame to smooth it over frames (an upscaler's, its own):
+                                       // what the picture shows at uv the scene drew at uv + xy, so its depth (t1) and the
+                                       // skaters' marks there; z 0, w 1 then (all 0 without, and xy 0 while it is not moved)
 };
 Texture2D<float4> reskate_picture : register(t0);
 Texture2D<float> reskate_depth : register(t1);
@@ -160,6 +164,7 @@ Texture2D<float> reskate_view_a_depth : register(t10); // world view 1's depth, 
 Texture2D<float> reskate_view_b_depth : register(t11); // world view 2's
 #define RESKATE_SUN_SHADOW 1 // (for a shader that is to work with a ReSkate from before this one, and its size above)
 Texture2D<float> reskate_sun_shadow : register(t12); // how much of the sun each pixel of the scene sees, when asked for
+#define RESKATE_JITTER 1 // (for a shader that is to work with a ReSkate from before reskate_jitter above)
 // reskate_body's w: 1 + the part of the body (Engine/Game/Skater/skater_body.h), 0 off the skater.
 static const float reskate_body_head = 2, reskate_body_left_hand = 4, reskate_body_right_hand = 8;
 // The game's mark in the stencil on every skater and every board: the player's, other players', one dropped on the
@@ -196,13 +201,14 @@ inline constexpr std::size_t value_count = screen_shader::value_count;
 // bytes: whole float4s, most_data_bytes unless it asks for more, largest_data_bytes at most (data already set past a
 // smaller room is cut to it), `layer` its place among the plugins' world shaders on (lowest_layer..highest_layer),
 // `memory` whether what it writes through SV_Target1 is kept for it (t7), `sun_shadow` whether the game's picture of the
-// sun's shadows is given to it (t12).
+// sun's shadows is given to it (t12), `menus` whether it is drawn while a game menu is open over the level in play too,
+// where the others rest (allow): a menu's own scene, such as the character room, is drawn into then as the world is.
 // Empty, or why it is not drawn (most_layers others are on, or their data leaves too little room for its; it did not
 // compile, the driver refused it, or it took too long on the GPU, which keeps the same file off for the rest of the run).
 std::string set(std::string_view owner, std::string_view name, std::shared_ptr<const std::string> bytes, Kind kind,
                 const std::array<float, value_count>& values, bool heights, bool body = false,
                 std::size_t data_most = most_data_bytes, int layer = 0, bool memory = false,
-                bool sun_shadow = false) noexcept;
+                bool sun_shadow = false, bool menus = false) noexcept;
 void clear(std::string_view owner = {}) noexcept;
 // The world shaders on, in the order they are drawn.
 struct Layer {
@@ -244,8 +250,12 @@ void measure_heights(GroundTop ground_top) noexcept;
 // Client thread, every tick: whether a level is in play and whether a game menu is open over the world (not the
 // replay editor, Quick Drop or Build Kit, which show the world itself). Wait for two seconds
 // when entering play. A menu over a ready level suspends drawing after a quarter second and resumes at once;
-// a brief interruption outside a menu only suspends drawing after 2.5 s.
+// a brief interruption outside a menu only suspends drawing after 2.5 s. A layer that asked for it (set's `menus`) goes on
+// being drawn in a menu, the others not.
 void allow(bool playing, bool in_menu = false) noexcept;
+// Whether one of `owner`'s layers with a place is drawn in game menus too (set's `menus`): its world views
+// (world_views.h), which those show, go on in a menu then, and no other plugin's.
+bool drawn_in_menus(std::string_view owner) noexcept;
 
 // Render thread (the overlay), with its graphics: the device, the game's queue and the queues' table (through the
 // overlay's own). Nothing is hooked until a plugin first asks for a world shader.

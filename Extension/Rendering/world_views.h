@@ -34,11 +34,11 @@ inline constexpr int most = 2;
 // A view asked for: a camera of the plugin's own (`pose`: rows right, up, back and position; `fov` its vertical field
 // of view in degrees, 0 the game's camera's), or the game's camera of each frame carried through the rigid move that
 // takes `from` to `to` turned by `rotation` (`through`). `clipped`: only what is in front of the plane through
-// `clip_point` is drawn, `clip_normal` pointing at what is; as built now the view's near plane is brought out to that
-// plane where the view's edges meet it nearest, so nothing in front of the plane is lost and some of what is behind
-// it, towards the edges, may still be drawn. `clip_strict` (with `opening`): brought out to the opening's farthest point
-// along the view instead, so nothing behind the plane is drawn in the opening and what is in front of it nearer than that
-// point is lost. `scale`: the picture's size against the screen's.
+// `clip_point` is drawn, `clip_normal` pointing at what is (view_clip.h): the view's near plane is brought out to that
+// plane where the view's edges meet it nearest, so nothing in front of the plane is lost and some of what is behind it,
+// towards the edges, may still be drawn. `clip_strict` (with `opening`): out to the opening's farthest point along the
+// view instead, so nothing behind the plane is drawn in the opening and what is in front of it nearer than that point is
+// lost. `scale`: the picture's size against the screen's.
 struct Ask {
     bool through{};
     std::array<float, 16> pose{};
@@ -92,9 +92,10 @@ struct Status {
     bool depth{};  // with its depth (Ask::depth)
 };
 Status status(std::string_view owner, int slot) noexcept;
-// Client thread, every tick: whether the world is being played now (a level in play, and no game menu open but Quick Drop
-// and Build Kit, where an object is placed in the world). Views are only added then.
-void allow(bool playing) noexcept;
+// Client thread, every tick: whether the world is being played now (a level in play), and whether a game menu is open over
+// it (not Quick Drop or Build Kit, where an object is placed in the world, nor the replay editor). Views are only added in
+// play; in a menu only a plugin's whose world shader is drawn in menus too (world_shader.h's drawn_in_menus).
+void allow(bool playing, bool in_menu) noexcept;
 // Each present: the screen's size (a view's own is `scale` of it). The presents are counted: a copy replaced is let go of
 // only some presents later (the GPU is past every list that can use it by then).
 void screen(std::uint32_t width, std::uint32_t height) noexcept;

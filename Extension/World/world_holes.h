@@ -8,8 +8,9 @@
 namespace dingosdk::world_holes {
 // (Used by doorways.h.) Holes in the level's own collision: a region of space, an oval
 // prism through a surface, inside which the level's still collision is not solid. Every contact the
-// game's physics finds between a moving body (a skater's, a board, anything dynamic) and a still
-// piece of the world (fixed or keyframed, not an actor's) whose point lies inside one of the holes
+// game's physics finds between a moving body and a still piece of the world whose point lies inside one of the holes
+// (moving: a skater's, a board, anything dynamic, or against a fixed piece a keyframed body such as the skater's capsule
+// on foot; still: a fixed or keyframed piece, not an actor's unless the hole asks: `objects`)
 // is switched off before it is solved (Engine/Game/Build/20260929/contact_batches.h); the rest of
 // that piece stays as solid as it was. In a wall's hole, so is every contact of a body whose own centre
 // is in the hole, wherever its point is, but for those that face up or down. Rays and other queries still meet the surface across the
@@ -52,6 +53,12 @@ struct Hole {
     // what is beyond a wall's opening at the ground goes on under it. A wheel rolling into such an opening keeps the
     // ground under it instead of dropping into the gap behind the wall's face.
     bool keep_floor{false};
+    // (With keep_floor) The ground found in front of the surface, when it was (world y): an opening set on the ground
+    // reaches a little below it, and the ground behind its face was let go of there, a few cm too high to be kept. Behind
+    // the surface an upright contact lower than 10 cm over it is kept too, while that ground is no more than 40 cm above
+    // the hole's lowest edge.
+    bool floor_known{false};
+    float floor_y{};
     // A keep region instead of a hole, for a guarded body (guarded_bodies.h: a guarded collision copy of owned_bodies),
     // `keep_world`'s body `keep_body`. Contacts of moving bodies with a guarded body are switched off everywhere but inside
     // a keep region held for it, and only for the moving bodies near `around` (`near_radius`). A keep region is the
@@ -61,6 +68,9 @@ struct Hole {
     // way in, met only by what is in the opening.
     std::uintptr_t keep_world{};
     std::uint32_t keep_body{};
+    // Objects placed in the level are opened by the hole too: what the game counts as an actor's still shapes (an object
+    // the park editor placed, a plugin's own entities), which are otherwise left solid in it.
+    bool objects{false};
 };
 // At most this many holes and keep regions together in one call; each call holds them this long (ms).
 inline constexpr std::size_t most = 8;

@@ -1556,9 +1556,9 @@ public:
         return trainer::plugin_flip_speed(plugin, factor, 300);
     }
     std::string hide_pad(std::string_view plugin, const PadHidden& h) override {
-        if (!pad_hide::available()) return "hiding pad controls is unavailable for this game build";
-        pad_hide::hide(plugin, {h.left_trigger, h.right_trigger, h.left_x_grinding, h.right_stick, h.left_stick_click, h.right_stick_click,
-            static_cast<std::uint16_t>(h.buttons & ~input::menu_button)});
+        if (const char* why = pad_hide::hide(plugin, {h.left_trigger, h.right_trigger, h.left_x_grinding, h.right_stick, h.left_stick_click,
+                                                      h.right_stick_click, static_cast<std::uint16_t>(h.buttons & ~input::menu_button), h.chords}))
+            return why;
         return {};
     }
     std::optional<Vec3> board_spin() override { return skater_events::board_spin(); }
@@ -1928,7 +1928,7 @@ public:
         std::vector<world_entities::Follow> follows;
         for (const auto& [id, at] : shader->follow) follows.push_back({id, at});
         auto why = world_shader::set(plugin, shader->file, shader->bytes, shader->kind, shader->values, shader->heights, shader->body, shader->data_most,
-                                     shader->layer, shader->memory, shader->sun_shadow);
+                                     shader->layer, shader->memory, shader->sun_shadow, shader->menus);
         // (Refused, the shader running stays as it was, and so do its follows and the sun's shadows.)
         if (why.empty()) {
             world_entities::follow(plugin, std::move(follows));
@@ -1999,12 +1999,12 @@ public:
             }
         }
         doorways::Options o;
-        o.holes = options.holes, o.floor_fall = options.floor_fall, o.room_check = options.room_check, o.rolling_turn = options.rolling_turn, o.exact = options.exact;
+        o.holes = options.holes, o.floor_fall = options.floor_fall, o.room_check = options.room_check, o.exact = options.exact;
         o.floor_angle = options.floor_angle, o.level_out = options.level_out, o.reenter_ms = options.reenter_ms, o.camera_hold_ms = options.camera_hold_ms;
         o.exit_solid_ms = options.exit_solid_ms;
         o.bail_grace_ms = options.bail_grace_ms;
         o.loop_gain = options.loop_gain, o.exit_centring = options.exit_centring, o.exit_margin = options.exit_margin;
-        o.unstick = options.unstick, o.keep_floor = options.keep_floor, o.carry = options.carry;
+        o.unstick = options.unstick, o.keep_floor = options.keep_floor, o.carry = options.carry, o.objects = options.objects;
         auto why = doorways::set(plugin, ends[0], ends[1], o);
         // keep_loaded: the world round each end loaded as round a player, so going through to a far one comes out where
         // the game has the level's collision (as its own teleport loads where it is going first).
@@ -2868,9 +2868,9 @@ public:
         const auto play = world_shader::detail::play_input(base != 0, world_playing, in_menu, replay, ui.placing);
         world_shader::allow(play.playing, play.menu);
         // (A second view of the world only when the world shaders that show it are drawn: in play, while an object is placed,
-        // and in the replay editor.)
+        // and in the replay editor; and in a game menu, a plugin's whose world shader is drawn in menus too.)
+        world_views::allow(base && ready, play.menu);
         const bool allow_views = base && ready && !play.menu;
-        world_views::allow(allow_views);
         // Expire requests even while a menu owns the view. Hook setup can stall, so do it here on the
         // client tick, outside the calling plugin's time budget, and only if a plugin needs it.
         world_views::view_requests().publish(zooms_, shifts_, allow_views, GetTickCount64, [&] {
@@ -3294,12 +3294,10 @@ private:
         const auto world = local_profile_world_layers();
         if (world.map == WorldMap::none) return {};
         unsigned forced{};
+        const auto groups = time_of_day_layers(world.map);
         for (unsigned n = 1; n < times.size(); ++n) {
-            const auto prefix = std::string(world_map_key(world.map)) + "_tod_" + std::to_string(n) + "_";
-            const auto layer = std::find_if(world_layers().begin(), world_layers().end(),
-                                            [&](const auto& item) { return item.key.starts_with(prefix); });
-            if (layer == world_layers().end()) return "default";
-            const auto& choice = world.choices[static_cast<std::size_t>(layer - world_layers().begin())];
+            if (groups[n - 1].empty()) return "default";
+            const auto& choice = world.choices[groups[n - 1].front()];
             if (choice == "on") {
                 if (forced) return "default";
                 forced = n;
@@ -3310,7 +3308,8 @@ private:
         return std::string(times[forced]);
     }
     // As the console's `tod`: each map has seven time layers, "<map>_tod_<n>_<name>"; one is
-    // forced on and the rest off, or all seven go back to the level's own choice.
+    // forced on and the rest off, or all seven go back to the level's own choice. Each lighting
+    // tier's seven the level has go with them (time_of_day_layers).
     std::string time_of_day(std::string_view wanted) {
         static constexpr std::array<std::string_view, 8> times{"default", "morning", "noon", "afternoon", "evening", "night",
                                                                "weatherday", "weathernight"};
@@ -3320,19 +3319,11 @@ private:
         const auto world = local_profile_world_layers();
         if (world.controlled_by_host) return "the host chooses the time of day";
         if (world.map == WorldMap::none) return "no map is loaded";
-        std::vector<std::size_t> layers;
-        for (unsigned n = 1; n < times.size(); ++n) {
-            const auto prefix = std::string(world_map_key(world.map)) + "_tod_" + std::to_string(n) + "_";
-            const auto layer = std::find_if(world_layers().begin(), world_layers().end(),
-                                            [&](const auto& item) { return item.key.starts_with(prefix); });
-            if (layer == world_layers().end()) return "this map has no time of day";
-            layers.push_back(static_cast<std::size_t>(layer - world_layers().begin()));
-        }
-        // The others switch off before the new one comes on, so two never load together.
+        const auto changes = time_of_day_changes(
+            world.map, slot, [&](std::size_t layer) { return layer < world.supported.size() && world.supported[layer]; });
+        if (changes.empty()) return "this map has no time of day";
         bool saved = true;
-        for (std::size_t i = 0; i < layers.size(); ++i)
-            if (i + 1 != slot) saved = saved && set_local_world_layer(world_layers()[layers[i]].key, slot ? "off" : "default");
-        if (slot) saved = saved && set_local_world_layer(world_layers()[layers[slot - 1]].key, "on");
+        for (const auto& change : changes) saved = saved && set_local_world_layer(world_layers()[change.layer].key, change.mode);
         return saved ? std::string{} : local_profile_world_layers().feedback;
     }
 

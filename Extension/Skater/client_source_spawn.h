@@ -40,15 +40,17 @@ void set_push_speed(std::uintptr_t client, std::uintptr_t entity, float factor, 
 void set_plugin_cruise(float speed, bool may_slow) noexcept;
 // A plugin's velocity (reskate.skater.set_velocity): the board's bodies set to `velocity` (or it added
 // to theirs) by the next physics step with the local skater on its board, on the ground or in the air,
-// within 500 ms; dropped after. A new one replaces one still waiting (two added, `add`, add up). With `hold_off_board` (a set one, not
+// within 500 ms; dropped after. A new one replaces one still waiting (two added, `add`, add up). Off the board the
+// velocity the game's own state keeps (a fall's, a dive's) is set or added to as well. With `hold_off_board` (a set one, not
 // added): off the board it is set again for that many physics steps after the first, gravity taken off it
 // each step, so the game's own on-foot and ragdoll states, which work their velocity out from how far the
-// skater moved, take it up rather than what a warp's jump made of it. With `spin` (world axis times rad/s), the first
+// skater moved, take it up rather than what a warp's jump made of it; with `hold_level`, set again as given, no gravity
+// taken off (one coming out onto the ground). With `spin` (world axis times rad/s), the first
 // step turns the skater as one piece about its middle at that rate as well. One asked while a warp waits, or still
 // waiting when one is asked, is that warp's: given after it, and dropped if the warp is refused.
 // Returns the velocity's number (for cancel_plugin_velocity), 0 when it is not one.
 std::uint64_t set_plugin_velocity(const std::array<float, 3>& velocity, bool add, std::uint32_t hold_off_board = 0,
-                                  const std::array<float, 3>* spin = nullptr) noexcept;
+                                  const std::array<float, 3>* spin = nullptr, bool hold_level = false) noexcept;
 // A plugin's warp (reskate.skater.warp): the local skater and its board moved as one rigid
 // piece by the next physics step, within 250 ms: a point p of them goes to turn * (p - from) + to, and
 // their velocities and spins are turned with them. turn is a proper rotation, row-major. Empty when it
@@ -64,9 +66,19 @@ std::uint64_t set_plugin_velocity(const std::array<float, 3>& velocity, bool add
 // airborne: the warp leaves the skater in the air (out of a floor or a ceiling, or a wall's above the ground): on its
 // board in the game's ground state (100), it is handed to the physics air state at the next pick too, as the game hands a
 // skater that leaves the ground; the ground state holds the board to the ground it was on.
+// clear: off the board, what a board carried with the skater (one in their hands, or going along under or with them) is
+// kept out of where it comes out: the surface of the way out (a point on it and its normal), and the ground in front of a
+// wall's way out (its height), when there is one. The skater's own place is the caller's; the board is carried by the
+// skater's turn, which on foot is about the upright alone, and out of a floor's way out a board rolling under the
+// skater came out under the floor. A board with a body behind either is lifted out of it, whole, by at most 1.5 m.
+struct WarpClear {
+    std::array<float, 3> point{}, normal{};
+    bool ground{};
+    float ground_y{};
+};
 const char* set_plugin_warp(const std::array<float, 9>& turn, const std::array<float, 3>& from, const std::array<float, 3>& to,
                             std::uint32_t grace_ms = 0, float level_half_life = 0.0f, bool airborne = false,
-                            std::uint64_t* sequence = nullptr) noexcept;
+                            std::uint64_t* sequence = nullptr, const WarpClear* clear = nullptr) noexcept;
 // The warp numbered `sequence` (set_plugin_warp's), or the velocity (and its hold), let go of if it is still the one
 // waiting: for a plugin unloaded meanwhile; another asked since is left. A warp let go of counts as refused, reason
 // warp_cancelled (and its velocity is not given).

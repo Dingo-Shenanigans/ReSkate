@@ -212,6 +212,128 @@ inline bool world_layer_time_of_day(std::size_t slot) {
     return at < leaf.size() && leaf[at] >= '1' && leaf[at] <= '9';
 }
 
+// How a map's time layers' keys end, "<stem>_tod_<n>_<name>": 1 morning to 7 weathernight.
+inline constexpr std::array<std::string_view, 7> time_of_day_names{
+    "1_morning", "2_noon", "3_afternoon", "4_evening", "5_night", "6_weatherday", "7_weathernight"};
+// A map's layers for each time of day (time_of_day_names' order), as positions in world_layers(): its own
+// "<map>_tod_<n>_<name>" first, then those of each lighting tier that has all seven ("<map>_<tier>_tod_<n>_<name>",
+// the bundle's whole path where two leaves share a name), in the catalog's order. Forcing a time switches them all
+// together: a tier left out keeps the level's own time, and San Vansterdam's high one stayed at noon under a forced
+// night, lighting everything high over the map by it. All empty when the map has no seven of its own.
+inline std::array<std::vector<std::size_t>, 7> time_of_day_layers(WorldMap map) {
+    std::array<std::vector<std::size_t>, 7> out;
+    if (map == WorldMap::none) return out;
+    constexpr auto none = static_cast<std::size_t>(-1);
+    std::vector<std::pair<std::string, std::array<std::size_t, 7>>> stems; // (in the order first met)
+    std::array<std::string, 7> tails;
+    for (std::size_t n = 0; n < tails.size(); ++n) tails[n] = "_tod_" + std::string(time_of_day_names[n]);
+    const auto& layers = world_layers();
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        if (layers[i].map != map) continue;
+        const auto& key = layers[i].key;
+        for (std::size_t n = 0; n < tails.size(); ++n) {
+            const auto& tail = tails[n];
+            if (key.size() <= tail.size() || !key.ends_with(tail)) continue;
+            const auto stem = key.substr(0, key.size() - tail.size());
+            auto at = std::find_if(stems.begin(), stems.end(), [&](const auto& s) { return s.first == stem; });
+            if (at == stems.end()) {
+                std::array<std::size_t, 7> empty;
+                empty.fill(none);
+                stems.emplace_back(stem, empty);
+                at = stems.end() - 1;
+            }
+            if (at->second[n] == none) at->second[n] = i;
+        }
+    }
+    const auto complete = [&](const std::array<std::size_t, 7>& slots) {
+        return std::none_of(slots.begin(), slots.end(), [&](std::size_t s) { return s == none; });
+    };
+    const std::string own(world_map_key(map));
+    const auto main = std::find_if(stems.begin(), stems.end(), [&](const auto& s) { return s.first == own; });
+    if (main == stems.end() || !complete(main->second)) return out;
+    for (std::size_t n = 0; n < out.size(); ++n) out[n].push_back(main->second[n]);
+    for (const auto& [stem, slots] : stems)
+        if (stem != own && complete(slots))
+            for (std::size_t n = 0; n < out.size(); ++n) out[n].push_back(slots[n]);
+    return out;
+}
+
+// A change of a world layer for a time of day.
+struct TimeOfDayChange {
+    std::size_t layer{}; // in world_layers()
+    const char* mode{};  // "on", "off" or "default"
+};
+// What forcing time of day `slot` (1 to 7, time_of_day_names' order; 0 the level's own) on `map` sets, in order: the other
+// times' layers first, off (or back to the level's own), then this one's on, so two never load together. Each time's
+// layers go with it: the map's own, and each lighting tier's where `has(layer)` says this level has it, in use or not, so
+// a tier the game takes up later (another quality setting) has the time too. Where the choices are applied, a tier not
+// in use is left at the level's own (time_of_day_left_out). Empty when the map has no seven of its own. (The console's
+// `tod`, the World page's button, the plugins' world.set_time and a dedicated server's `tod` all set these.)
+template <class Has>
+std::vector<TimeOfDayChange> time_of_day_changes(WorldMap map, std::size_t slot, Has&& has) {
+    std::vector<TimeOfDayChange> out;
+    const auto groups = time_of_day_layers(map);
+    if (groups.front().empty() || slot > groups.size()) return out;
+    const auto add = [&](const std::vector<std::size_t>& group, const char* mode) {
+        for (std::size_t k = 0; k < group.size(); ++k)
+            if (k == 0 || has(group[k])) out.push_back({group[k], mode});
+    };
+    for (std::size_t i = 0; i < groups.size(); ++i)
+        if (i + 1 != slot) add(groups[i], slot ? "off" : "default");
+    if (slot) add(groups[slot - 1], "on");
+    return out;
+}
+// The lighting tiers' time layers left at the level's own where the choices are applied, whatever was chosen for them:
+// those of a tier not in use, none of its seven loaded as the level had them before ReSkate changed any
+// (`was_loaded(layer)`). The game loads one tier, by its quality setting, and a layer forced on loads its tier with it:
+// forced beside the game's, a second tier was loaded. Told from what the level had, not what is loaded now, so a tier
+// between two times (the old one gone, the new not yet asked for) is still in use: told from what was loaded when the
+// time was picked, it went back to the level's own noon under a forced night. Indexed as world_layers(); `layers` as
+// time_of_day_layers gives them.
+template <class WasLoaded>
+std::vector<bool> time_of_day_left_out(const std::array<std::vector<std::size_t>, 7>& layers, WasLoaded&& was_loaded) {
+    std::vector<bool> out(world_layers().size());
+    for (std::size_t k = 1; k < layers.front().size(); ++k) {
+        bool in_use = false;
+        for (const auto& time : layers) in_use = in_use || was_loaded(time[k]);
+        if (!in_use)
+            for (const auto& time : layers) out[time[k]] = true;
+    }
+    return out;
+}
+// The lighting tiers' time layers (each time's past its first in `layers`, as time_of_day_layers gives them), indexed as
+// world_layers(). Forced on, one is wanted alone, not the layers it sits under: which tier is loaded stays the game's (by
+// its quality setting), and one it changes to during play is not loaded beside the one it left.
+inline std::vector<bool> time_of_day_tier_layers(const std::array<std::vector<std::size_t>, 7>& layers) {
+    std::vector<bool> out(world_layers().size());
+    for (const auto& time : layers)
+        for (std::size_t k = 1; k < time.size(); ++k)
+            if (time[k] < out.size()) out[time[k]] = true;
+    return out;
+}
+// What each layer of `map` had before ReSkate changed any (`original`, indexed as world_layer_nodes(): loaded or asked
+// for), read again at each look from `live(slot)` (its state now, the same; nullopt where it cannot be read). Read while
+// it is not known, and while ReSkate does not hold it (`managed`), unless the layer it sits under is one ReSkate holds on
+// that the level had off: what is under that one is ReSkate's doing, so the first reading stands (on it, the layer's
+// autoload, which loads it on its parent's first tick). Under a layer the level had on, what loads is still the level's
+// to choose, ReSkate holding that one or not: a lighting tier the game asks for after the first look (by its quality
+// setting, the level still loading) is in use (time_of_day_left_out). Parents are read before their children, as the
+// catalog has them.
+template <class Live>
+void world_layer_baselines(WorldMap map, std::vector<std::optional<bool>>& original, const std::vector<bool>& managed, Live&& live) {
+    const auto& nodes = world_layer_nodes();
+    for (std::size_t slot = 0; slot < nodes.size() && slot < original.size() && slot < managed.size(); ++slot) {
+        if (nodes[slot].map != map) continue;
+        const int parent = nodes[slot].parent;
+        const auto up = static_cast<std::size_t>(parent);
+        const bool parent_held = parent >= 0 && up < managed.size() && managed[up];
+        const bool under_ours = parent_held && !original[up].value_or(false);
+        if (original[slot] && (managed[slot] || under_ours)) continue;
+        if (const std::optional<bool> now = live(slot))
+            original[slot] = *now || (!original[slot] && parent_held && nodes[slot].autoload);
+    }
+}
+
 // A sibling time of day that is to be off but not fully unloaded yet, which `slot` must wait for;
 // world_layer_nodes().size() when there is none.
 template <class FullyOff>

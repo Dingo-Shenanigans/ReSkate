@@ -12,7 +12,8 @@
 
 // ReSkate's nametags. The game side hands over each other player's head position,
 // name, colour and distance with the camera the client last used; they are placed here
-// on the background draw list, under ReSkate's own menus and chat, taking no input.
+// on the background draw list, under plugins' drawing and ReSkate's own menus and chat, taking
+// no input; not at all while a plugin's screen covers the window.
 
 namespace dingosdk::overlay {
 namespace {

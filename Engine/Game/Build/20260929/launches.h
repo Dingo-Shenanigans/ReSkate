@@ -81,8 +81,6 @@ inline constexpr std::uintptr_t frames_previous = 0x520, frames_parent = 0x670, 
                                 frames_up_copy = 0x710, frames_heading = 0x730, frames_up_target = 0x740, frames_up_filter = 0x790;
 // fill_trajectory's world vector (above): the context's +0x540, and the core's +0xe0 it is copied from.
 inline constexpr std::uintptr_t context_fill_direction = 0x540, core_fill_direction = 0xe0;
-// The rig (the core's +0x438) is 0x5ac0 bytes (made at 47BEAF3).
-inline constexpr std::size_t rig_size = 0x5ac0;
 inline constexpr std::uintptr_t trajectory_busy = 0xbb88, parameters_in_air = 0x10c;
 inline constexpr std::uint32_t known_air_state = 201;
 //

@@ -106,7 +106,7 @@ bool view_of_frame(std::uint64_t frame, View& view) {
     s.drawn_at.store(GetTickCount64(), std::memory_order_release); // (still followed while only the view is asked for)
     MainView kept;
     if (!main_view_of(frame, kept)) return false;
-    view = {kept.camera, kept.vertical_fov, kept.near_plane, kept.far_plane};
+    view = {kept.camera, kept.vertical_fov, kept.near_plane, kept.far_plane, kept.jitter};
     return true;
 }
 }
