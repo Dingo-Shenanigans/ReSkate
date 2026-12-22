@@ -176,6 +176,10 @@ static const plugin_ui::Panel* open_screen() {
     closed_screen().clear();
     return nullptr;
 }
+bool plugin_screen_covers() {
+    const auto* screen = open_screen();
+    return screen && screen->dock != 1 && screen->dock != 2;
+}
 
 // Called before the overlay's ImGui context exists or is made current, too: its size is read from
 // the context itself (what its last frame had), never through ImGui's current one.

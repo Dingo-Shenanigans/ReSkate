@@ -12,4 +12,6 @@ void render_viewmodel_surface(const viewmodel::Target& target);
 // A plugin's open full-screen screen (reskate.ui.screen), over everything, with the input while it
 // shows (State::plugin_screen_visible, set by plugins_pending). Esc closes it.
 void draw_plugin_screen();
+// Whether a plugin's screen over the whole window is open (reskate.ui.screen, not docked to a side).
+bool plugin_screen_covers();
 }
