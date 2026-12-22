@@ -323,6 +323,10 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS AND WIN32)
     add_executable(dingosdk_load_wait_tests Extension/World/Test/load_wait_tests.cpp)
     target_include_directories(dingosdk_load_wait_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME load_wait COMMAND dingosdk_load_wait_tests)
+    # Which body of a contact the holes and guards look at (Extension/World/still_side.h).
+    add_executable(dingosdk_still_side_tests Extension/World/Test/still_side_tests.cpp)
+    target_include_directories(dingosdk_still_side_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME still_side COMMAND dingosdk_still_side_tests)
     add_test(NAME native_menu_browser COMMAND dingosdk_native_menu_view_tests)
     add_executable(dingosdk_native_tools_view_tests Extension/UI/NativeMenu/Test/native_tools_view_tests.cpp)
     target_include_directories(dingosdk_native_tools_view_tests PRIVATE "${PROJECT_SOURCE_DIR}")
@@ -663,6 +667,12 @@ if(DINGOSDK_BUILD_PLUGIN_TESTS)
     endforeach()
 endif()
 if(DINGOSDK_BUILD_PLUGIN_TESTS AND WIN32)
+    # A loose thing through a pair of doorways (Extension/World/doorways.cpp's step_loose), what it asks of the game
+    # answered by the test.
+    add_executable(dingosdk_loose_crossing_tests Extension/World/Test/loose_crossing_tests.cpp Extension/World/doorways.cpp)
+    target_include_directories(dingosdk_loose_crossing_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(dingosdk_loose_crossing_tests PRIVATE dingosdk_logging)
+    add_test(NAME loose_crossing COMMAND dingosdk_loose_crossing_tests)
     add_executable(dingosdk_pad_hide_menu_tests Extension/Skater/Test/pad_hide_menu_tests.cpp
         Extension/Skater/pad_hide.cpp Extension/Input/native_menu_observation.cpp)
     target_include_directories(dingosdk_pad_hide_menu_tests PRIVATE "${PROJECT_SOURCE_DIR}")

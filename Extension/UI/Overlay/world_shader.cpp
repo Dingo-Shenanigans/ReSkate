@@ -50,7 +50,7 @@ using Microsoft::WRL::ComPtr;
 
 // Slots of the D3D12 interfaces' tables (d3d12.h's declaration order).
 constexpr std::size_t queue_execute = 10;
-// The cbuffer (prelude): 36 float4s, in a part of its own of the upload buffer.
+// The cbuffer (prelude): 37 float4s (cbuffer_floats), in a part of its own of the upload buffer.
 constexpr std::size_t view_floats = 5 * 4;      // each world view's (reskate.world.view): its camera and how the screen lies in it
 constexpr std::size_t views_floats_first = 25 * 4; // (after reskate_scene)
 constexpr std::size_t sun_shadow_floats_first = views_floats_first + view_floats * world_views::most; // (reskate_sun_shadow_size)

@@ -297,12 +297,13 @@ struct Moving {
 Posted<Moving> moving;
 Moving moving_now;
 // (step_loose) The loose thing as the physics thread last measured it (posted for the holes round it), and its own last
-// place and ends shut after it came out.
+// place, the end it came out of shut after it, and the ends it went into while it could not go through (back_in).
 Posted<Moving> loose_moving;
 struct LoosePhysics {
     Vec last{};
     std::uint64_t last_at{}, placed{}, last_step{};
     std::array<std::uint64_t, 2> shut_until{};
+    std::array<bool, 2> back_in{};
 };
 LoosePhysics loose_physics;
 std::atomic<std::uint32_t> loose_crossings{0}; // (said by the client thread)
@@ -584,7 +585,7 @@ bool step_loose(const Loose& thing, LooseCrossing& out) noexcept {
         q.last_at = 0;
         return false;
     }
-    if (t.placed != q.placed) q.placed = t.placed, q.shut_until = {}, q.last_at = 0;
+    if (t.placed != q.placed) q.placed = t.placed, q.shut_until = {}, q.back_in = {}, q.last_at = 0;
     const auto finite = [](const Vec& v) { return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]); };
     if (!finite(thing.centre) || !finite(thing.velocity) || length(thing.velocity) > measured_most) {
         q.last_at = 0;
@@ -593,6 +594,7 @@ bool step_loose(const Loose& thing, LooseCrossing& out) noexcept {
     // (Moved by something else since the last step, or not looked at lately: not measured from there. The time since: the
     // game's steps since the last look, those not looked at too, or failing that the clock's.)
     const bool had_last = !thing.moved && q.last_at && now - q.last_at < last_ms && length(sub(thing.centre, q.last)) < moved_most;
+    if (thing.moved) q.back_in = {};
     const Vec last = had_last ? q.last : thing.centre;
     const std::uint64_t steps = thing.step_number > q.last_step && q.last_step ? std::min<std::uint64_t>(thing.step_number - q.last_step, 30) : 1;
     const float since = had_last ? (thing.step_seconds > 0 ? thing.step_seconds * static_cast<float>(steps) : static_cast<float>(now - q.last_at) / 1000.0f) : 0.0f;
@@ -600,19 +602,29 @@ bool step_loose(const Loose& thing, LooseCrossing& out) noexcept {
     loose_moving.post(Moving{thing.centre, thing.velocity, now});
     for (int i = 0; i < 2; ++i) {
         const auto si = static_cast<std::size_t>(i);
-        if (now < q.shut_until[si]) continue;
         const auto& a = t.ends[si];
         const auto& b = t.ends[1 - si];
         const float d0 = dot(sub(last, a.point), a.normal), d1 = dot(sub(thing.centre, a.point), a.normal);
         const float approach = -dot(thing.velocity, a.normal);
         const Vec rel_now = sub(thing.centre, a.point);
         const float x_now = dot(rel_now, a.right), y_now = dot(rel_now, a.up);
-        bool through = false;
+        const auto over_opening = [&](const Vec& p) {
+            const Vec rel = sub(p, a.point);
+            return std::abs(dot(rel, a.right)) <= a.half_width + opening_more && std::abs(dot(rel, a.up)) <= a.half_height + opening_more;
+        };
         // (Its centre passed the surface over the opening: there is no other way it got behind it.)
-        if (had_last && d0 > 0 && d1 < 0) {
-            const Vec rel = sub(add(last, mul(sub(thing.centre, last), d0 / (d0 - d1))), a.point);
-            through = std::abs(dot(rel, a.right)) <= a.half_width + opening_more && std::abs(dot(rel, a.up)) <= a.half_height + opening_more;
+        const bool swept = had_last && d0 > 0 && d1 < 0 && over_opening(add(last, mul(sub(thing.centre, last), d0 / (d0 - d1))));
+        // Shut, just come out of it, or by the skater: gone in now is not gone through yet, but not lost either. Left behind
+        // the surface in its opened level, it fell out of the world (a board by a skater lying at an opening, or one going
+        // round between two openings close together).
+        if (now < q.shut_until[si] || thing.by_skater) {
+            if (swept) q.back_in[si] = true;
+            if (d1 > 0) q.back_in[si] = false;
+            continue;
         }
+        // (Gone in while it could not go through, and behind it still: through now, whichever way it moves.)
+        bool through = swept || (q.back_in[si] && d1 < 0 && d1 > -unseen_most && over_opening(thing.centre));
+        q.back_in[si] = false;
         // (Not opened: against the surface over the opening and going into it.)
         if (!through && !t.holes_on && d1 > -0.2f && std::abs(x_now) <= a.half_width && std::abs(y_now) <= a.half_height)
             through = d1 < 0.25f + std::max(0.0f, approach) * 0.05f && approach > 0.3f;
@@ -640,8 +652,10 @@ bool step_loose(const Loose& thing, LooseCrossing& out) noexcept {
         out.ground = t.options.room_check && !floor_exit && !ceiling_exit && room.ground && room.ground_y > b.point[1] - b.vertical_half() - 0.6f &&
                      room.ground_y < b.point[1] + b.vertical_half();
         out.ground_y = room.ground_y;
+        // (Only the way out shut, as for the skater: the way in shut too, a board going round between a floor's opening and
+        // a ceiling's fell through the floor's while it was.)
         q.shut_until[1 - si] = now + std::max<std::uint64_t>(t.options.reenter_ms, 150);
-        q.shut_until[si] = now + t.options.reenter_ms;
+        q.back_in = {};
         q.last_at = 0;
         loose_crossings.fetch_add(1, std::memory_order_relaxed);
         return true;
@@ -945,8 +959,10 @@ bool step(const Skater& skater, Crossing& out) noexcept {
                              (t.options.room_check && room.known && !(ground && target[1] <= room.ground_y + middle_up + 0.3f)));
         out.airborne = on_board && !lands;
         // (On its feet, set whole and held a few steps) held as given where it comes out onto the ground: held with
-        // gravity taken off, one walking out of a wall's way out was pushed down into the floor. (Not a ragdoll: it falls.)
-        out.hold_level = lands && !on_board && !skater.ragdoll;
+        // gravity taken off, one walking out of a wall's way out was pushed down into the floor. Only where the ground was
+        // found in front of it (room_check): with nothing looked for there, one held level out in the air hung in it for
+        // those steps. (Not a ragdoll: it falls.)
+        out.hold_level = lands && t.options.room_check && room.known && !on_board && !skater.ragdoll;
         out.from = middle;
         out.to = target;
         out.clear = true, out.clear_point = b.point, out.clear_normal = b.normal;

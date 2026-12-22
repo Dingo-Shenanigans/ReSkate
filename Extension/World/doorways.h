@@ -125,7 +125,7 @@ struct Crossing {
     std::uint32_t bail_grace_ms{}; // (Options::bail_grace_ms)
     float level_half_life{};       // (Options::level_out, on the board)
     bool airborne{};               // (on the board) it comes out in the air, not onto the ground: see set_plugin_warp
-    bool hold_level{};             // on its feet, it comes out onto the ground: a velocity held after is held level (set_plugin_velocity)
+    bool hold_level{};             // on its feet, it comes out onto ground found there (room_check): a velocity held after is held level (set_plugin_velocity)
     // What a board carried with it off the board is kept out of (set_plugin_warp's WarpClear): the way out's surface, and
     // the ground found in front of a wall's way out. (Not for a crossing made again or a skater put back: clear false.)
     bool clear{};
@@ -158,13 +158,14 @@ struct Skater {
     std::uint64_t step_number{};
 };
 bool step(const Skater& skater, Crossing& out) noexcept;
-// Something of the skater's that goes through on its own: its board while the skater is off it and it is away from them
-// (dropped, rolling or falling loose; not in their hands). Its centre and its bodies' mean velocity this step.
+// Something of the skater's that goes through on its own: its board, dropped, rolling or falling loose (looked at under
+// the skater too, `by_skater` then). Its centre and its bodies' mean velocity this step.
 struct Loose {
     Vec centre{}, velocity{};
     float step_seconds{};       // the game's physics step (0, not known: the time between looks is taken)
     std::uint64_t step_number{}; // the game's count of the skater's physics steps (0, not counted: one step since the last look)
-    bool moved{};               // moved by something else since the last look (the skater's warp carried it): not measured from there
+    bool moved{};               // moved by something else since the last look (the skater's warp took it along): not measured from there
+    bool by_skater{};           // by the skater (in their hands, under them, or by them where they lie): see step_loose
 };
 // Where it went through: a point `p` of it goes to to + turn * (p - from), every direction is turned by turn (row-major,
 // as Crossing's); and the way out's surface (a point on it and its normal), which none of it is to be left behind.
@@ -178,9 +179,11 @@ struct LooseCrossing {
     float ground_y{};
 };
 // Physics thread: whether `thing` went through this step, as the skater's centre does (passing a surface over its
-// opening, the level opened there round it too; where it is not opened, coming up against it). Not by an end it came out
-// of this lately (reenter_ms), nor into one whose way out has no room. Carried
-// exactly: what is turned and moved is the caller's.
+// opening, the level opened there round it too; where it is not opened, coming up against it). Not into one whose way out
+// has no room. Not by the end it came out of, for reenter_ms, nor while it is `by_skater`, whose own crossing may
+// take it along: gone in over the opening then, it goes through once neither holds, if it is still behind the surface
+// over the opening (as the skater who goes back into the way out it came out of); a warp of the skater's that took it
+// along (`moved`) forgets that. Carried exactly: what is turned and moved is the caller's.
 bool step_loose(const Loose& thing, LooseCrossing& out) noexcept;
 // Any thread: whether a pair is held now (two relaxed loads and a clock read).
 bool active() noexcept;

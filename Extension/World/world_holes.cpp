@@ -12,6 +12,7 @@
 #include "Engine/Game/World/body_contact_read.h"
 #include "Extension/World/guarded_bodies.h"
 #include "Extension/World/posted.h"
+#include "Extension/World/still_side.h"
 #include <Windows.h>
 #include <algorithm>
 #include <atomic>
@@ -168,8 +169,8 @@ Counts pass_holes(std::uintptr_t batch, const Table& t, Disable off) noexcept {
         const auto records = at<std::uintptr_t>(state + cb::records + group * cb::small_stride);
         const auto bodies = at<std::uintptr_t>(state + cb::contact_bodies + group * cb::large_stride);
         const auto dynamic = at<std::uintptr_t>(state + rb::dynamic_bits);
-        // (Keyframed bodies move too, the skater's capsule on foot among them: moved by the game, not by contacts. Against
-        // a dynamic body a keyframed one is the still side, as a guarded collision copy or a moving level piece is.)
+        // (Keyframed bodies move too, the skater's capsule on foot among them: moved by the game, not by contacts. Which side
+        // of a contact is the still one: still_side.h.)
         const auto keyframed = at<std::uintptr_t>(state + addr::body_motion::keyframed_bits);
         const auto categories = at<std::uintptr_t>(state + rb::shape_categories);
         const auto ring = at<body_contact_read::Ring>(state + rb::position_ring);
@@ -183,16 +184,20 @@ Counts pass_holes(std::uintptr_t batch, const Table& t, Disable off) noexcept {
             const std::uintptr_t j = (i & ~3u) + std::uintptr_t{i};
             const auto body_a = at<std::uint32_t>(bodies + j * 4), body_b = at<std::uint32_t>(bodies + (j + 4) * 4);
             if (body_a >= elements || body_b >= elements) continue;
-            // How much each moves: 2 dynamic, 1 keyframed, 0 fixed. The one that moves more is the mover.
-            const auto motion = [&](std::uint32_t b) {
-                const auto bit = [&](std::uintptr_t bits) { return (at<std::uint8_t>(bits + (b >> 3)) >> (b & 7)) & 1; };
-                return bit(dynamic) ? 2 : bit(keyframed) ? 1 : 0;
+            const auto motion_of = [&](std::uint32_t b) {
+                const auto bit = [&](std::uintptr_t bits) { return ((at<std::uint8_t>(bits + (b >> 3)) >> (b & 7)) & 1) != 0; };
+                return motion(bit(dynamic), bit(keyframed));
             };
-            const int motion_a = motion(body_a), motion_b = motion(body_b);
-            if (motion_a == motion_b) continue;
-            const bool still_second = motion_a > motion_b; // the still one's side
+            const int motion_a = motion_of(body_a), motion_b = motion_of(body_b);
+            // (Two keyframed ones: whether either is guarded is asked only then, and only while any body is.)
+            const bool both_keyframed = motion_a == 1 && motion_b == 1 && guards;
+            const bool guarded_a = both_keyframed && guarded_bodies::guarded(world, state, body_a);
+            const bool guarded_b = both_keyframed && guarded_bodies::guarded(world, state, body_b);
+            const auto still = still_side(motion_a, motion_b, guarded_a, guarded_b);
+            if (still == Still::neither) continue;
+            const bool still_second = still == Still::second; // the still one's side
             const auto body = still_second ? body_b : body_a;
-            const bool is_guarded = guards && guarded_bodies::guarded(world, state, body);
+            const bool is_guarded = guarded_a || guarded_b || (guards && motion_a != motion_b && guarded_bodies::guarded(world, state, body));
             // (No hole held and no guarded body: nothing more of the contact is read.)
             if (!is_guarded && !t.count) continue;
             // (Most moving bodies are near no hole: told before anything else of the contact is read.)

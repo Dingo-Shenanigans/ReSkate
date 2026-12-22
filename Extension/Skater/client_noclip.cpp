@@ -666,6 +666,7 @@ struct PluginWarp {
     std::array<float, 9> motion_rows{};
     // What happened, for the client thread to say.
     std::atomic<std::uint32_t> done{}, refused{}, reason{};
+    std::atomic<std::uint32_t> board_taken{}; // (the warps done, in full or in part, that took the board along)
     std::atomic<std::uint32_t> refusal{}; // the last refusal's reason alone (reason is the last warp's, done or not)
     std::uint64_t sequence{}; // (counts the warps asked, under the mutex: cancel_plugin_warp lets go of its own alone)
     // The steps after a warp: each body is looked at again, and one found back where it was (its
@@ -1664,7 +1665,7 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
     auto& state = source_state();
     if (!state.initialized.load(std::memory_order_acquire) || state.busy.test_and_set(std::memory_order_acquire)) return;
     SourceBusyScope scope{state.busy};
-    bool writing = false;
+    bool writing = false, board_taken = false;
     try {
         const auto bodies = debug_noclip_bodies(state.trial.base, p.client, p.entity);
         if (bodies.core != core) return;
@@ -1993,6 +1994,7 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
         };
         reader.verify();
         writing = true; // (from here the skater is being moved: a failure is a warp made in part, not one refused)
+        board_taken = board_with;
         if (!bodies.offboard) {
             std::uintptr_t state_object{};
             if (!memory::peek(core + wf::core_state, state_object)) state_object = 0;
@@ -2359,6 +2361,7 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
                              rig_in_world);
         }
         w.reason.store(0, std::memory_order_relaxed);
+        if (board_taken) w.board_taken.fetch_add(1, std::memory_order_relaxed);
         w.done.fetch_add(1, std::memory_order_relaxed);
         w.pending.store(false, std::memory_order_release);
     } catch (...) {
@@ -2366,6 +2369,7 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
         // (A write failed part of the way: the skater was moved, in part. Done, warp_in_part, so a camera carried with it
         // turns.)
         w.reason.store(warp_in_part, std::memory_order_relaxed);
+        if (board_taken) w.board_taken.fetch_add(1, std::memory_order_relaxed);
         w.done.fetch_add(1, std::memory_order_relaxed);
         w.pending.store(false, std::memory_order_release);
     }
@@ -3438,14 +3442,16 @@ void trainer_transition(std::uintptr_t core) noexcept {
 }
 // Linked doorways (Extension/World/doorways.h): each physics step of the local skater, whether it went through one, and
 // then the warp that carries it out of the other, carried out by apply_plugin_warp in this step (or the motion call's).
-// The skater's board on its own through the doorways (doorways::step_loose): off the board, while it is away from them,
-// dropped, rolling or falling loose (not in their hands: farther than 1.2 m from the pelvis or 0.75 m below it). Its nine
-// bodies moved and turned as a warp moves the skater's, whole, put out in front of the way out's surface by 5 cm and above
-// the ground found in front of it, their velocities given what the crossing adds; the board object's own kept places and
-// speeds and the forces queued on its bodies go with them, as they do with a board carried off the board by the skater's
-// warp. For 150 ms after, a body the game put back is put out again, as the skater's settle does. (A board carried with
-// the skater, taken by its warp, is not moved twice: once moved here it is far from them; and after such a warp it is not
-// measured from where it was.) `step_number`: the skater's physics steps so far (doorways::Loose).
+// The skater's board on its own through the doorways (doorways::step_loose): off the board, dropped, rolling or falling
+// loose. Its nine bodies moved and turned as a warp moves the skater's, whole, put out in front of the way out's surface by
+// 5 cm and above the ground found in front of it, their velocities given what the crossing adds; the board object's own
+// kept places and speeds and the forces queued on its bodies go with them, as they do with a board carried off the board
+// by the skater's warp. For 150 ms after, a body the game put back is put out again, as the skater's settle does. Near the
+// skater (under them on the board, in their hands, or within 1.2 m of the pelvis and less than 0.75 m below it) it is
+// measured but not taken through: the skater's own warp may take it along. Gone in over an opening then, it goes through
+// once it is away from them, unless their warp took it (doorways::Loose::by_skater and moved; a board carried with the skater
+// is not moved twice). Near an end it is looked at every step, on the board too. `step_number`: the skater's physics
+// steps so far (doorways::Loose).
 constexpr ULONGLONG loose_settle_ms = 150;
 void loose_board_step(std::uintptr_t core, std::uint64_t step_number) noexcept {
     static struct {
@@ -3459,10 +3465,10 @@ void loose_board_step(std::uintptr_t core, std::uint64_t step_number) noexcept {
     static ULONGLONG look_after{}; // (on the board at the last look: not looked at again before this)
     static auto* kept = new PluginWarp; // (the board object's kept places and speeds: this thread's alone)
     static std::uint32_t warps_seen{};
-    static bool warped_since{}; // (a warp of the skater's since the board was last measured)
-    if (const auto warps = plugin_warp().done.load(std::memory_order_acquire); warps != warps_seen) warps_seen = warps, warped_since = true;
+    static bool warped_since{}; // (a warp of the skater's that took the board along, since the board was last measured)
+    if (const auto warps = plugin_warp().board_taken.load(std::memory_order_acquire); warps != warps_seen) warps_seen = warps, warped_since = true;
     const auto now_ms = GetTickCount64();
-    if (now_ms < look_after && !settle.until) return;
+    if (now_ms < look_after && !settle.until && !doorways::wanted()) return;
     auto& p = push_speed();
     SourceLastError error;
     auto& state = source_state();
@@ -3470,10 +3476,12 @@ void loose_board_step(std::uintptr_t core, std::uint64_t step_number) noexcept {
     SourceBusyScope scope{state.busy};
     try {
         const auto bodies = debug_noclip_bodies(state.trial.base, p.client, p.entity);
-        if (bodies.core != core || !bodies.offboard) {
+        const bool on_board = bodies.core == core && !bodies.offboard;
+        if (bodies.core != core || on_board) {
             settle.until = 0;
             look_after = now_ms + 100;
-            return;
+            // (On the board near an end: measured all the same, so it is known where it was when the skater leaves it.)
+            if (!on_board || !doorways::wanted()) return;
         }
         SourceReader reader;
         if (reader.value<std::uint8_t>(p.entity, addr::rigid_bodies::entity_teleport) != 0) return;
@@ -3522,9 +3530,10 @@ void loose_board_step(std::uintptr_t core, std::uint64_t step_number) noexcept {
         }
         const auto hips = reader.value<Vec>(bodies.parts[31], wf::body_place);
         reader.verify();
-        if (!kept_place::finite(hips) || (apart(centre, hips) < 1.2f && hips[1] - centre[1] < 0.75f)) return;
+        if (!on_board && !kept_place::finite(hips)) return;
+        const bool by_skater = on_board || (apart(centre, hips) < 1.2f && hips[1] - centre[1] < 0.75f);
         doorways::LooseCrossing c;
-        if (!doorways::step_loose(doorways::Loose{centre, velocity, physics_step_length(bodies.context), step_number, std::exchange(warped_since, false)}, c))
+        if (!doorways::step_loose(doorways::Loose{centre, velocity, physics_step_length(bodies.context), step_number, std::exchange(warped_since, false), by_skater}, c))
             return;
         // The board object's kept places and speeds, read before anything is written (find_kept, off the board as with a
         // board carried along: the board object's alone).

@@ -4805,8 +4805,9 @@ struct WorldApi {
     // too, an object the park editor placed or a plugin's own entities; else the level's own collision alone), floor_angle (30: within this many degrees, 0 to 60, of facing up an end is a floor's),
     // reenter_ms (150, 0 to 5000: an end is not gone into again this soon after something came out of it), exit_solid_ms
     // (600, 0 to 5000: put out in front of the way out, not exact, its surface is solid this long, so nothing is pulled
-    // back into it), room_check
-    // (true: an end whose way out has no room for the skater stays solid), level_out (0: a half-life in
+    // back into it), room_check (true: an end whose way out has no room for the skater stays solid, and a skater on foot
+    // come out of a wall's onto the ground found in front of it has its speed held level for a few steps; without it,
+    // gravity takes that speed as it does out in the air), level_out (0: a half-life in
     // seconds, 0 to 1; a skater on its board come out leaning is brought upright, every physics step by what is left of
     // the lean times 1 - 2^(-dt / level_out), at least 10 degrees a second; 0.125 is quick), exact (false: true, the skater comes out exactly
     // where going through carries it, the level opened at the way out before it gets there, and on its board or as a
@@ -4825,9 +4826,12 @@ struct WorldApi {
     // there to come out into; two places of the game's sixteen), carry (true: false, a crossing is told by doorway_state
     // but the skater is not moved, turned or carried with the camera, for the plugin to move it its own way; the openings
     // stay open as ever, so it goes into the surface first; nor is the board). The skater's centre is its pelvis and its
-    // speed its bodies' own. On its board or in a ragdoll the skater is turned whole; on its feet, about the upright. With
+    // speed its bodies' own. On its board or in a ragdoll the skater is turned whole; on its feet, about the upright
+    // (rolling_turn, an option before, is not read now: turned whole, a skater on its board comes out as it went in). With
     // carry, the skater's board goes through on its own too while the skater is off it and away from it (dropped,
-    // rolling or falling loose), its speed held to the way out's least_out and most_out as the skater's. Refused in a session whose host turned teleporting or boosts off (as skater.set_velocity is), in a
+    // rolling or falling loose; gone in by the skater, it goes through once away from them, unless the skater's own
+    // crossing took it along), its speed held to the way out's least_out and most_out as the skater's. Refused in a
+    // session whose host turned teleporting or boosts off (as skater.set_velocity is), in a
     // competition, and while a throwdown runs. An end may also have `behind`: a guarded collision copy of this plugin's
     // (world.physics.copy_collision), what is beyond the other end put behind this one, solid while the skater goes
     // into this end. At most four calls a tick (nil, letting the pair go, always). True, or false and why.
