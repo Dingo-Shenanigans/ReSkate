@@ -9179,8 +9179,10 @@ void plugins_type_and_use_the_room() {
     auto& game = environment.fake;
     Host host(environment, Side::client);
     const std::string main = R"(
-        reskate.ui.screen("Editor", function() end, {panel = false})
+        reskate.ui.screen("Editor", function() end, {panel = false, covers = true})
         assert(not pcall(reskate.ui.screen, "Docked", function() end, {panel = false, dock = "left"}), "no panel, no dock")
+        assert(not pcall(reskate.ui.screen, "Side", function() end, {dock = "left", covers = true}), "a docked screen does not cover")
+        assert(not pcall(reskate.ui.screen, "Odd", function() end, {covers = 1}), "covers is true or false")
         assert(reskate.input.text(true) == "", "nothing without its screen open")
         reskate.ui.open("Editor")
         local typed = reskate.input.text(true)
@@ -9212,6 +9214,10 @@ void plugins_type_and_use_the_room() {
     check(game.called("room quiet editor"), "The room is opened with the game's interface hidden\n" + environment.all());
     check(game.called("room show editor true true") && game.called("room show editor true false") && game.called("room show editor false true"),
           "The room's set is shown without the menu, with the skater or not, and taken away\n" + environment.all());
+    ticks(host, environment, 10);
+    const auto editor = std::find_if(environment.panels.begin(), environment.panels.end(), [](const auto& p) { return p.screen; });
+    check(editor != environment.panels.end() && editor->title == "Editor" && editor->dock == 3 && editor->covers,
+          "A screen without a panel that covers the window is built saying so\n" + environment.all());
     host.apply({package("sneaky", {{manifest_file, manifest(R"("input")")}, {"plugin/main.lua", R"(
         reskate.log(tostring(pcall(reskate.room.open)) .. " " .. tostring(pcall(reskate.room.state)) .. " " ..
                     tostring(pcall(reskate.room.show, true)) .. " " .. tostring(pcall(reskate.room.place)))
@@ -11066,7 +11072,8 @@ void the_wider_set_reaches_the_game() {
     check(game.called("skydive"), "The game's skydive is asked for\n" + environment.all());
     ticks(host, environment, 10);
     const auto screen = std::find_if(environment.panels.begin(), environment.panels.end(), [](const auto& p) { return p.screen; });
-    check(screen != environment.panels.end() && screen->title == "Big" && screen->widgets.size() == 2, "Its open screen is built, without the menu");
+    check(screen != environment.panels.end() && screen->title == "Big" && screen->widgets.size() == 2 && !screen->covers,
+          "Its open screen is built, without the menu, not covering the window unless asked");
     environment.actions = {plugin_ui::Action{"wide", "Big", "ok"}};
     ticks(host, environment, 10);
     check(environment.logged("[wide] screen ok"), "and answers its widgets");

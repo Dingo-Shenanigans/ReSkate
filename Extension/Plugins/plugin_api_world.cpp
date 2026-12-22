@@ -4956,9 +4956,12 @@ struct WorldApi {
         if (plugin.screens_.size() >= 4) luaL_error(L, "at most 4 screens");
         for (const auto& entry : plugin.screens_)
             if (entry.title == title) luaL_error(L, "the screen \"%s\" is there already", title.c_str());
-        // {dock = "left" | "right", width = 0.2 to 0.6}: beside the game instead of over it.
+        // {dock = "left" | "right", width = 0.2 to 0.6}: beside the game instead of over it. {covers = true}: it covers the
+        // whole window, so ReSkate's nametags, chat bubbles and S.K.A.T.E. board are not drawn while it is open, as in the
+        // game's menus (not with a dock).
         int dock = 0;
         float width = 0.3f;
+        bool covers = false;
         if (!lua_isnoneornil(L, 3)) {
             luaL_checktype(L, 3, LUA_TTABLE);
             lua_getfield(L, 3, "dock");
@@ -4982,9 +4985,14 @@ struct WorldApi {
                 width = static_cast<float>(w);
             }
             lua_pop(L, 1);
+            lua_getfield(L, 3, "covers");
+            if (!lua_isnil(L, -1) && lua_type(L, -1) != LUA_TBOOLEAN) luaL_error(L, "a screen's covers is true or false");
+            covers = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
+            if (covers && (dock == 1 || dock == 2)) luaL_error(L, "a docked screen does not cover the window");
         }
         lua_pushvalue(L, 2);
-        plugin.screens_.push_back({title, lua_ref(L, -1), dock, width});
+        plugin.screens_.push_back({title, lua_ref(L, -1), dock, width, covers});
         lua_pop(L, 1);
         return 0;
     }

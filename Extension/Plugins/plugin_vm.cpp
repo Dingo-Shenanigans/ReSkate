@@ -978,6 +978,7 @@ std::optional<plugin_ui::Panel> Plugin::build_screen(const std::vector<plugin_ui
     plugin_ui::Panel panel{id_, entry.title, {}, true};
     panel.dock = entry.dock;
     panel.width = entry.width;
+    panel.covers = entry.covers;
     pending_ = actions;
     building_ = &panel;
     lua_getref(L_, entry.function);
