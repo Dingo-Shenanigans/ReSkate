@@ -1,5 +1,7 @@
 #include "Extension/Skater/flight_record.h"
 
+#include <Windows.h>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -76,17 +78,31 @@ int main() {
         expect(other.record().trajectory == theirs.at && skater.record().trajectory == second.at, "each skater its own");
     }
 
+    // No pointers, though what is there would read as a record: none.
+    put(skater.known + 4 + fields::state_trajectory, second.at);
+    put(skater.core + fields::core_known_air, skater.known + 4);
+    expect(!skater.record().trajectory, "a state off its alignment: none");
+    put(skater.core + fields::core_known_air, skater.known);
+    skater.follows(second.at);
+    expect(skater.record().trajectory == second.at, "and the skater's own again");
+
     // One that is another's, or in memory given back: none, and nothing thrown.
     Skater other;
-    skater.follows(second.at);
     put(second.at + fields::trajectory_context, other.context);
     expect(!skater.record().trajectory, "another skater's is not taken");
+    put(second.at + fields::trajectory_context, std::uintptr_t{0});
+    expect(!fr::of(skater.core, 0).trajectory, "no context: none, though the record has none either");
+    put(second.at + 4 + fields::trajectory_context, skater.context);
+    put(second.at + 4 + fields::trajectory_gravity, std::array<float, 3>{0, -9.8f, 0});
+    skater.follows(second.at + 4);
+    expect(!skater.record().trajectory, "a trajectory off its alignment: none");
+    skater.follows(second.at);
     second.free();
     expect(!skater.record().trajectory, "memory given back: none");
     skater.follows(3);
     expect(!skater.record().trajectory, "no pointer: none");
     put(skater.core + fields::core_known_air, std::uintptr_t{0});
-    expect(!skater.record().trajectory && !fr::of(0, skater.context).trajectory && !fr::of(skater.core, 0).trajectory, "no skater: none");
+    expect(!skater.record().trajectory && !fr::of(0, skater.context).trajectory, "no skater: none");
 
     if (!failures) std::puts("flight record tests passed");
     return failures != 0;

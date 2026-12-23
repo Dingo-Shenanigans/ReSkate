@@ -2919,9 +2919,11 @@ void trainer_pump_power(std::uintptr_t core) noexcept {
 // with a scripted ollie (2026-10-12): the game's tuning, the gravity its jump planner reads and the bodies' own speeds
 // all leave the fall at 9.8 m/s2; that record's gravity held at -4.9 gives a fall of 5.5 m/s2, an ollie of 0.70 m and
 // 1.05 s (the game's: 0.36 m, 0.58 s), at -19.6 a fall of 20.4 m/s2. The game writes the record again at every launch,
-// so the trainer writes its gravity after each physics step, and lets go by writing nothing. Which record is the skater's:
+// so the trainer writes its gravity after each physics step. Letting go, it writes the game's for let_go_ms more: a
+// landing search under way then ends by writing the gravity it began with to the record. Which record is the skater's:
 // flight_record.h.
 constexpr float game_gravity = -9.8f;
+constexpr std::uint64_t let_go_ms = 500;
 struct AirGravity {
     std::atomic<float> factor{1};
     std::atomic<std::uint64_t> expires{};
@@ -2929,6 +2931,7 @@ struct AirGravity {
     std::atomic<std::uint32_t> steps{};
     std::uintptr_t held{}; // physics thread: the record whose gravity is the trainer's now
     std::uintptr_t searches{}; // physics thread: the landing searches' gravity (below) the trainer wrote, 0 when stock
+    std::uint64_t let_go{};    // physics thread: until when the game's own gravity is still written
     // The landing searches' gravity (0: factor), and how far the air animations keep the game's timing (0 .. 1).
     std::atomic<float> landing{}, timing{};
     // The rate that does it now, and the countdown seen last (physics thread).
@@ -3008,9 +3011,11 @@ void trainer_air_gravity(std::uintptr_t core) noexcept {
     float factor = g.factor.load(std::memory_order_relaxed);
     float landing = g.landing.load(std::memory_order_relaxed);
     const float timing = g.timing.load(std::memory_order_relaxed);
-    if (GetTickCount64() >= g.expires.load(std::memory_order_acquire)) factor = 1, landing = 1;
+    const auto now = GetTickCount64();
+    if (now >= g.expires.load(std::memory_order_acquire)) factor = 1, landing = 1;
     if (!(landing > 0)) landing = factor;
-    if (factor == 1 && landing == 1 && !g.held && !g.searches) {
+    if (factor != 1 || landing != 1 || g.held || g.searches) g.let_go = now + let_go_ms;
+    if (factor == 1 && landing == 1 && !g.held && !g.searches && now >= g.let_go) {
         g.animation_rate.store(1.0f, std::memory_order_relaxed);
         return;
     }
@@ -4139,11 +4144,11 @@ void set_push_speed(std::uintptr_t client, std::uintptr_t entity, float factor, 
 }
 void set_air_gravity(std::uintptr_t client, std::uintptr_t entity, float factor, float landing, float timing) noexcept {
     auto& g = air_gravity();
-    g.landing.store(std::isfinite(landing) && landing >= 0.02f && landing <= 20.0f ? landing : 0.0f, std::memory_order_relaxed);
+    g.landing.store(std::isfinite(landing) && landing >= air_gravity_least && landing <= air_gravity_most ? landing : 0.0f, std::memory_order_relaxed);
     g.timing.store(std::isfinite(timing) ? std::clamp(timing, 0.0f, 1.0f) : 0.0f, std::memory_order_relaxed);
     g.client.store(client, std::memory_order_relaxed);
     g.entity.store(entity, std::memory_order_relaxed);
-    g.factor.store(std::isfinite(factor) && factor >= 0.02f && factor <= 20.0f ? factor : 1.0f, std::memory_order_relaxed);
+    g.factor.store(std::isfinite(factor) && factor >= air_gravity_least && factor <= air_gravity_most ? factor : 1.0f, std::memory_order_relaxed);
     g.expires.store(GetTickCount64() + 500, std::memory_order_release);
 }
 float air_animation_rate() noexcept {

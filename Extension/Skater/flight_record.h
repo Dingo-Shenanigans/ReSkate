@@ -12,11 +12,10 @@ struct Record {
     std::uintptr_t trajectory{}; // 0: none to write
     float gravity{};             // down, as it is now
 };
-// The skater's own: the one trajectory Known Air holds, whatever state the skater is in, read again at every step. It is
-// taken only while it points back at the skater's context and reads as a gravity: straight down, the game's or one of the
-// trainer's. (Until 2026-12-22 it was looked for among eight trajectories the game had launched, anyone's. One of a skater
-// since gone stayed there, and once its memory was given back the read of it failed and ended the look: the gravity
-// stayed the game's until new ones had taken its place, which skating on alone never brought about.)
+// The skater's own: the trajectory Known Air holds (it keeps it in every state), read again at every step. Taken only while
+// it points back at the skater's context and reads as a gravity: straight down, the game's or one of the trainer's.
+// (Not looked for among the trajectories the game launches, as until 2026-12-22: one of a skater since gone could no
+// longer be read, and that ended the look before the skater's own.)
 inline Record of(std::uintptr_t core, std::uintptr_t context) noexcept {
     std::uintptr_t known{}, trajectory{}, owner{};
     std::array<float, 3> gravity{};

@@ -431,7 +431,7 @@ std::optional<Vec3> read_position(const Json &value) {
 Json write_position(const Vec3 &p) { return Json::array({Json(p[0]), Json(p[1]), Json(p[2])}); }
 
 // Gravity as a multiple of the game's own.
-constexpr float gravity_low = 0.001f, gravity_high = 1000.0f; // a typed number may go far past the slider
+constexpr float gravity_low = air_gravity_least, gravity_high = air_gravity_most; // a typed number may go past the slider, as far as it acts
 struct RevertField {
     std::string_view name;
     float RevertTuning::*member;

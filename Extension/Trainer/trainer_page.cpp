@@ -1,6 +1,7 @@
 #include "trainer_page.h"
 #include "trainer.h"
 #include "trainer_classes.h"
+#include "Extension/Skater/client_source_spawn.h"
 #include "Extension/UI/Overlay/skate_menu_internal.h"
 #include "Extension/UI/skate_theme.h"
 #include "Engine/Core/Text/ascii.h"
@@ -1065,8 +1066,9 @@ void trick_heights(SkateMenu &menu, const CallbacksV3 &callbacks, Page &p, const
     const bool can = view.editable && callbacks.queue_console_command != nullptr;
     if (card(menu, p, part == 2 ? "trick-foot" : part == 1 ? "trick-heights" : "trick-found", part == 2 ? "JUMP" : "TRICKS", "1.0 is the game's own")) {
         // A multiplier sent once it is let go. `limited`: the game itself stops at the slider's end, so a typed number is
-        // held to it too.
-        const auto slider = [&](const char *label, const char *option, float value, float &edit, bool &editing, const char *help, float high = 50.0f, bool limited = false, bool always = false) {
+        // held to it too. `least` and `most`: what the trainer takes a typed number to, so the row shows the one that acts.
+        const auto slider = [&](const char *label, const char *option, float value, float &edit, bool &editing, const char *help, float high = 50.0f, bool limited = false, bool always = false,
+                                float least = 0.0f, float most = std::numeric_limits<float>::max()) {
             if (!always && !wanted(label)) return false;
             // A value that is not the game's own (1) is marked, like a moved dial.
             const auto shown_label = std::abs(value - 1.0f) > 1e-4f ? std::string(label) + "  *" : std::string(label);
@@ -1079,8 +1081,10 @@ void trick_heights(SkateMenu &menu, const CallbacksV3 &callbacks, Page &p, const
             }
             if (ImGui::IsItemDeactivatedAfterEdit()) {
                 // A typed 0 or less is no multiplier.
-                if (edit > 0) trainer_command(menu, callbacks, std::format("option {} {:.2f}", option, edit));
-                else editing = false;
+                if (edit > 0) {
+                    edit = std::clamp(edit, least, most);
+                    trainer_command(menu, callbacks, std::format("option {} {:.2f}", option, edit));
+                } else editing = false;
             }
             if (!ImGui::IsItemActive() && editing && std::abs(value - edit) < 0.005f * std::max(1.0f, std::abs(edit))) editing = false;
             ImGui::PopID();
@@ -1091,7 +1095,7 @@ void trick_heights(SkateMenu &menu, const CallbacksV3 &callbacks, Page &p, const
                                           "as long; at 2 you drop twice as fast. It acts in the air only: rolling down a hill, grinds and a bailed skater are the game's "
                                           "own. The game aims an air off a ramp back at the ramp with its own gravity, so with another gravity a vert air can come down "
                                           "somewhere else. It takes hold at once; ADVANCED GRAVITY times the tricks and landings for it.",
-                                          3.0f);
+                                          3.0f, false, false, air_gravity_least, air_gravity_most);
         if (gravity_shown && view.gravity != 1.0f && !view.gravity_live) note("On foot this game build keeps its own gravity: the setting acts on the board only.");
         if (gravity_shown) {
             if (fold_card(menu, "advanced-gravity", "ADVANCED GRAVITY", "Trick timing and landing plans", view.gravity_landing_own || view.gravity_timing != 1.0f)) {
@@ -1119,7 +1123,7 @@ void trick_heights(SkateMenu &menu, const CallbacksV3 &callbacks, Page &p, const
                     trainer_command(menu, callbacks, std::format("option gravity_landing_own {}", own ? 1 : 0));
                 if (own)
                     slider("Landing gravity", "gravity_landing", view.gravity_landing, p.gravity_landing_edit, p.gravity_landing_editing,
-                           "The gravity the game plans landings with, as a multiple of its own. Set it to Gravity for landings that match the flight.", 3.0f, false, true);
+                           "The gravity the game plans landings with, as a multiple of its own. Set it to Gravity for landings that match the flight.", 3.0f, false, true, air_gravity_least, air_gravity_most);
             }
             end_card();
         }

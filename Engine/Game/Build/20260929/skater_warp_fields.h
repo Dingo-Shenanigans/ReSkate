@@ -193,7 +193,7 @@ inline constexpr std::uintptr_t known_air_context = 0x8, known_air_offset = 0x39
 inline constexpr int known_air_match_most = 100;
 inline constexpr std::uintptr_t core_state_now = launches::core_state_now, state_trajectory = launches::state_trajectory, trajectory_start = 0x1880, trajectory_velocity = 0x1890,
                                 trajectory_gravity = 0x18a0, trajectory_step = 0x18b4, known_air_count = 0x4dc;
-// (The trajectory's own pointer to the context of the skater it is of.)
+// In a trajectory: the pointer to the context of the skater it belongs to.
 inline constexpr std::uintptr_t trajectory_context = 0xb808;
 // And the launch's parameters the trajectory keeps (0x144753b40 copies them to +0x1210, the parameters' +0 on; launches.h
 // has their layout), which its walks through the world start from again every few steps in the air: their places

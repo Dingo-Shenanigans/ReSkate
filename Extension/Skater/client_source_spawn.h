@@ -124,6 +124,8 @@ bool client_debug_motion_clear() noexcept;
 // landing: the gravity the game plans landings with, as a multiple of its own (0: the same as factor). timing: 0 the game's
 // own animation timing in the air, 1 the timing the flight would have at the game's gravity (air_animation_rate is the
 // rate that gives it, 1 on the ground).
+// Outside air_gravity_least to air_gravity_most, factor counts as 1 and landing as 0.
+inline constexpr float air_gravity_least = 0.02f, air_gravity_most = 20.0f;
 void set_air_gravity(std::uintptr_t client, std::uintptr_t entity, float factor, float landing = 0, float timing = 0) noexcept;
 float air_animation_rate() noexcept;
 std::uint32_t air_gravity_steps() noexcept;
