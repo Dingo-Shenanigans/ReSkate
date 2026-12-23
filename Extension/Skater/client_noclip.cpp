@@ -1,4 +1,5 @@
 #include "kept_place.h"
+#include "air_timing.h"
 #include "flight_record.h"
 #include "warp_speed.h"
 #include "client_source_spawn.h"
@@ -2922,22 +2923,22 @@ void trainer_pump_power(std::uintptr_t core) noexcept {
 // so the trainer writes its gravity after each physics step. Letting go, it writes the game's for let_go_steps
 // more, because a landing search already under way ends by writing the gravity it began with to the record. Which record
 // is the skater's: flight_record.h.
-constexpr float game_gravity = -9.8f;
+using flight_record::game_gravity, flight_record::plausible_gravity;
+static_assert(plausible_gravity(game_gravity * air_gravity_least) && plausible_gravity(game_gravity * air_gravity_most)); // read back as what they are
 constexpr unsigned let_go_steps = 30; // (the game begins a landing search every 7)
 struct AirGravity {
     std::atomic<float> factor{1};
     std::atomic<std::uint64_t> expires{};
     std::atomic<std::uintptr_t> client{}, entity{};
-    std::atomic<std::uint32_t> steps{};
-    std::uintptr_t held{}; // physics thread: the record whose gravity is the trainer's now
+    std::uintptr_t held{};     // physics thread: the record whose gravity is the trainer's now
     std::uintptr_t searches{}; // physics thread: the landing searches' gravity (below) the trainer wrote, 0 when stock
     unsigned let_go{};         // physics thread: the skater's steps the game's own gravity is still written for
     // The landing searches' gravity (0: factor), and how far the air animations keep the game's timing (0 .. 1).
     std::atomic<float> landing{}, timing{};
-    // The rate that does it now, and the countdown seen last (physics thread).
+    // The rate that does it now, and what it was worked out from (physics thread).
     std::atomic<float> animation_rate{1};
-    float countdown{-1};
-    LONGLONG countdown_moved{};
+    air_timing::Plan plan;
+    std::uintptr_t planned{}; // the skater (core) it is of
 };
 AirGravity& air_gravity() {
     static auto* value = new AirGravity;
@@ -2963,7 +2964,7 @@ void air_gravity_searches(AirGravity& g, std::uintptr_t base, float wanted) {
     if (!manager) return;
     const auto now = reader.value<std::array<float, 3>>(manager, query_manager_gravity);
     reader.verify();
-    if (now[0] != 0 || now[2] != 0 || !(now[1] < -0.1f) || !(now[1] > -250.0f)) return;
+    if (now[0] != 0 || now[2] != 0 || !plausible_gravity(now[1])) return;
     if (now[1] != wanted) body_write(manager + query_manager_gravity + 4, wanted);
     g.searches = wanted == game_gravity ? 0 : manager;
 }
@@ -2975,49 +2976,54 @@ void air_gravity_searches(AirGravity& g, std::uintptr_t base, float wanted) {
 // takes, so the game sees the flight it planned for and its animations come out as they would at x1; between 0 and 1
 // part of the way. The countdown is planned with the landing gravity, the flight falls with the trainer's.
 constexpr std::uintptr_t core_animation_offset = 0x3b8, animation_output_offset = 0x10, output_landing_countdown = 0xd8;
-void air_gravity_animation(AirGravity& g, std::uintptr_t core, std::uintptr_t record, float factor, float landing, float timing) {
+void air_gravity_animation(AirGravity& g, std::uintptr_t core, float seconds, float factor, float landing, float timing) {
     SourceReader reader;
     const auto animation = reader.pointer(core, core_animation_offset);
     reader.verify();
     const auto output = animation ? reader.pointer(animation, animation_output_offset) : 0;
     reader.verify();
     float countdown = output ? reader.value<float>(output, output_landing_countdown) : -1.0f;
-    const float up = reader.value<float>(record, wf::trajectory_velocity + 4);
-    reader.verify();
     if (!std::isfinite(countdown) || countdown > 10.0f) countdown = -1.0f;
-    LARGE_INTEGER clock{}, rate{};
-    QueryPerformanceCounter(&clock);
-    QueryPerformanceFrequency(&rate);
-    if (countdown != g.countdown) g.countdown_moved = clock.QuadPart;
-    // A new plan (the countdown set again, higher): the rate for this flight, from the drop it plans for.
-    if (countdown > 0.02f && std::isfinite(up) && (g.countdown <= 0 || countdown > g.countdown + 0.05f)) {
-        const float drop = up * countdown + 0.5f * game_gravity * landing * countdown * countdown;
-        // The time to come down that far with a gravity of g x the game's.
-        const auto flight = [&](float g) {
-            const float root = up * up + 2.0f * game_gravity * g * drop;
-            return root >= 0 ? (up + std::sqrt(root)) / (-game_gravity * g) : -1.0f;
-        };
-        const float stock = flight(1.0f), real = flight(factor);
-        const float full = stock > 0 && real > 0 ? std::clamp(stock / real, 0.25f, 4.0f) : 1.0f;
-        g.animation_rate.store(1.0f + (full - 1.0f) * timing, std::memory_order_relaxed);
+    // (In Known Air alone is a landing planned.)
+    const auto flight = read_flight(core);
+    air_timing::step(g.plan, seconds, flight.ok && flight.t > 0 ? countdown : -1.0f, flight.speed_now()[1], factor, landing);
+    // (Paused: what still moves then is not this skater in the air.)
+    g.animation_rate.store(seconds > 0 ? 1.0f + (g.plan.rate - 1.0f) * timing : 1.0f, std::memory_order_relaxed);
+}
+// Another gravity for the skater's record. In Known Air, which reads the skater's place off it, the flight goes on from
+// where it is, as fast (flight_record::carry).
+void air_gravity_write(std::uintptr_t core, const flight_record::Record& record, float wanted) {
+    const auto flight = read_flight(core);
+    if (flight.ok && flight.trajectory == record.trajectory && flight.t > 0) {
+        float start = flight.start[1], speed = flight.velocity[1];
+        flight_record::carry(start, speed, record.gravity, wanted, flight.t);
+        body_write(record.trajectory + wf::trajectory_start + 4, start);
+        body_write(record.trajectory + wf::trajectory_velocity + 4, speed);
     }
-    g.countdown = countdown;
-    // Landed, or the countdown has stood still (a bail, another state): the game's own rate.
-    const bool still = clock.QuadPart - g.countdown_moved > rate.QuadPart / 10;
-    if (!(countdown > 0) || still) g.animation_rate.store(1.0f, std::memory_order_relaxed);
+    body_write(record.trajectory + wf::trajectory_gravity + 4, wanted);
+}
+// Whether this physics step is the local skater's: other skaters' may run at the same time.
+bool local_core(const AirGravity& g, std::uintptr_t core) noexcept {
+    std::uintptr_t component{}, own{};
+    const auto entity = g.entity.load(std::memory_order_relaxed);
+    return entity && memory::peek(entity + addr::rigid_bodies::entity_component, component) && component &&
+           memory::peek(component + addr::rigid_bodies::component_core, own) && own == core;
 }
 void trainer_air_gravity(std::uintptr_t core) noexcept {
     auto& g = air_gravity();
+    if (!local_core(g, core)) return;
     float factor = g.factor.load(std::memory_order_relaxed);
     float landing = g.landing.load(std::memory_order_relaxed);
     const float timing = g.timing.load(std::memory_order_relaxed);
     if (GetTickCount64() >= g.expires.load(std::memory_order_acquire)) factor = 1, landing = 1;
     if (!(landing > 0)) landing = factor;
     const bool holding = factor != 1 || landing != 1 || g.held || g.searches;
-    if (!holding && !g.let_go) {
+    if (g.planned != core) g.plan = {}, g.planned = core;
+    const auto game_timing = [&] {
+        g.plan = {};
         g.animation_rate.store(1.0f, std::memory_order_relaxed);
-        return;
-    }
+    };
+    if (!holding && !g.let_go) return game_timing();
     SourceLastError error;
     auto& state = source_state();
     if (!state.initialized.load(std::memory_order_acquire) || state.busy.test_and_set(std::memory_order_acquire)) return;
@@ -3025,16 +3031,19 @@ void trainer_air_gravity(std::uintptr_t core) noexcept {
     try {
         const auto bodies = debug_noclip_bodies(state.trial.base, g.client.load(std::memory_order_relaxed), g.entity.load(std::memory_order_relaxed));
         if (bodies.core != core || !bodies.context) return;
-        g.let_go = holding ? let_go_steps : g.let_go - 1;
+        if (holding) g.let_go = let_go_steps;
+        else if (bodies.seconds > 0) --g.let_go; // (no step while the game is paused)
         if (const auto record = flight_record::of(core, bodies.context); record.trajectory) {
             const float wanted = game_gravity * factor;
-            if (record.gravity != wanted) body_write(record.trajectory + wf::trajectory_gravity + 4, wanted);
+            if (record.gravity != wanted) air_gravity_write(core, record, wanted);
             g.held = factor == 1 ? 0 : record.trajectory;
-            if (factor != 1) g.steps.fetch_add(1, std::memory_order_relaxed);
-            if (factor != 1 && timing > 0) air_gravity_animation(g, core, record.trajectory, factor, landing, timing);
-            else g.animation_rate.store(1.0f, std::memory_order_relaxed);
+            if (factor != 1 && timing > 0) air_gravity_animation(g, core, bodies.seconds, factor, landing, timing);
+            else game_timing();
         } else {
             g.held = 0;
+            // (None launched yet: the first launch is a plan made with this gravity.)
+            g.plan.factor = factor;
+            g.plan.rate = 1;
             g.animation_rate.store(1.0f, std::memory_order_relaxed);
         }
         // The searches plan with the landing gravity while one is set, in the air or not (a search starts at the launch).
@@ -4147,7 +4156,8 @@ void set_air_gravity(std::uintptr_t client, std::uintptr_t entity, float factor,
     g.landing.store(std::isfinite(landing) && landing >= air_gravity_least && landing <= air_gravity_most ? landing : 0.0f, std::memory_order_relaxed);
     g.timing.store(std::isfinite(timing) ? std::clamp(timing, 0.0f, 1.0f) : 0.0f, std::memory_order_relaxed);
     g.client.store(client, std::memory_order_relaxed);
-    g.entity.store(entity, std::memory_order_relaxed);
+    // (The skater gone, or another: no step of the old one's puts its rate back.)
+    if (g.entity.exchange(entity, std::memory_order_relaxed) != entity) g.animation_rate.store(1.0f, std::memory_order_relaxed);
     g.factor.store(std::isfinite(factor) && factor >= air_gravity_least && factor <= air_gravity_most ? factor : 1.0f, std::memory_order_relaxed);
     g.expires.store(GetTickCount64() + 500, std::memory_order_release);
 }
@@ -4156,7 +4166,6 @@ float air_animation_rate() noexcept {
     if (!(g.timing.load(std::memory_order_relaxed) > 0) || GetTickCount64() >= g.expires.load(std::memory_order_acquire)) return 1.0f;
     return g.animation_rate.load(std::memory_order_relaxed);
 }
-std::uint32_t air_gravity_steps() noexcept { return air_gravity().steps.load(std::memory_order_relaxed); }
 void set_pump_power(std::uintptr_t client, std::uintptr_t entity, float factor, bool pumping) noexcept {
     auto& p = pump_power();
     p.client = client;

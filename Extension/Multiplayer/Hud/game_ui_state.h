@@ -24,7 +24,7 @@ GameUiState sample_game_ui_state(std::uintptr_t base) noexcept;
 // (Extension/Rendering/plugin_effects.cpp). Any thread; reads a few pointers, no lock.
 bool replay_editor_open(std::uintptr_t base) noexcept;
 
-// Whether a number read from there is the playhead's time. The clock it is on runs for as long as the game is open and is not
+// Whether a number read as the replay's playhead is a time. The clock it is on runs for as long as the game is open and is not
 // set back for a clip, so hours are a time as well as minutes are; a month is more than one game is kept open.
 constexpr bool replay_time_plausible(double seconds) noexcept { return seconds >= 0.0 && seconds <= 31.0 * 24 * 60 * 60; }
 

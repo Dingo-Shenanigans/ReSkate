@@ -1068,7 +1068,7 @@ void trick_heights(SkateMenu &menu, const CallbacksV3 &callbacks, Page &p, const
         // A multiplier sent once it is let go. `limited`: the game itself stops at the slider's end, so a typed number is
         // held to it too. `least` and `most`: what the trainer takes a typed number to, so the row shows the one that acts.
         const auto slider = [&](const char *label, const char *option, float value, float &edit, bool &editing, const char *help, float high = 50.0f, bool limited = false, bool always = false,
-                                float least = 0.0f, float most = std::numeric_limits<float>::max()) {
+                                float least = 0.0f, float most = std::numeric_limits<float>::infinity()) {
             if (!always && !wanted(label)) return false;
             // A value that is not the game's own (1) is marked, like a moved dial.
             const auto shown_label = std::abs(value - 1.0f) > 1e-4f ? std::string(label) + "  *" : std::string(label);
@@ -1086,7 +1086,7 @@ void trick_heights(SkateMenu &menu, const CallbacksV3 &callbacks, Page &p, const
                     trainer_command(menu, callbacks, std::format("option {} {:.2f}", option, edit));
                 } else editing = false;
             }
-            if (!ImGui::IsItemActive() && editing && std::abs(value - edit) < 0.005f * std::max(1.0f, std::abs(edit))) editing = false;
+            if (!ImGui::IsItemActive() && editing && std::abs(value - edit) < 0.0051f * std::max(1.0f, std::abs(edit))) editing = false;
             ImGui::PopID();
             return true;
         };

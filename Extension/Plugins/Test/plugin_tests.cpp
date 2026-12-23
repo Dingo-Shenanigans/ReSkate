@@ -11192,6 +11192,9 @@ void a_plugin_reads_the_replay_time() {
     game.replay_time_now = 12.5;
     ticks(host, environment, 2);
     check(environment.logged("replay time now 12.5"), "The playhead is read\n" + environment.all());
+    game.replay_time_now = 34200.123;
+    ticks(host, environment, 2);
+    check(environment.logged("replay time now 34200.123"), "And hours on, to the millisecond\n" + environment.all());
     // Its clock runs from when the game was opened: a playhead hours on is one still. What is no time is none.
     using dingosdk::multiplayer::replay_time_plausible;
     for (const double time : {0.0, 35.055, 7200.0, 7201.0, 9.5 * 3600, 3.0 * 86400}) check(replay_time_plausible(time), "A time of the replay's");

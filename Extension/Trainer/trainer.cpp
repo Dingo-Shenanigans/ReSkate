@@ -1271,6 +1271,7 @@ const std::vector<Setup> &setups() {
         toggle("trick.underflip_split", topic_pop, &s.underflip_split);
         toggle("trick.gravity_landing_own", topic_pop, &s.gravity_landing_own);
         real("trick.gravity_landing", topic_pop, &s.gravity_landing, 1.0f, gravity_low, gravity_high);
+        all->back().in_force = [&s] { return s.gravity_landing_own; };
         real("trick.gravity_timing", topic_pop, &s.gravity_timing, 1.0f, 0.0f, 1.0f);
         for (std::size_t i = 0; i < flip_tricks.size(); ++i) {
             real("trick." + std::string(flip_tricks[i].key), topic_pop, &s.flip_trick[i], 1.0f, flip_low, flip_high);
@@ -3055,7 +3056,7 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool playing, const std::s
             set_pump_power(client, s.entity, extras_blocked() ? 1.0f : s.pump_power, pump.found && pump.pumping);
         }
         {
-            // Gravity: the game's own under a host's physics or with boosts off. Both levers let go by themselves.
+            // Gravity: the game's own under a host's physics or with boosts off. On the board it lets go by itself.
             const bool stock_gravity = s.enforced || (multiplayer_session_active() && !session_boosts_allowed());
             float board = stock_gravity ? 1.0f : s.gravity, foot = board;
             // Under a host's physics or with boosts off the advanced levers let go with the gravity.
@@ -3654,11 +3655,15 @@ std::string run(std::string_view verb, const std::vector<std::string> &a) {
             if (!value) return "error: gravity needs a multiplier, 1 = the game's own (0.5 floats, 2 drops fast).";
             if (!editable(&why)) return "error: " + why;
             s.gravity = std::clamp(static_cast<float>(*value), gravity_low, gravity_high);
+            changed();
+            return std::format("{} = {:.6g}", name, s.gravity); // the one that acts
         } else if (name == "gravity_landing") {
             const auto value = number(arg(1));
             if (!value) return "error: gravity_landing needs a multiplier: the gravity the game plans landings with (gravity_landing_own 1 uses it).";
             if (!editable(&why)) return "error: " + why;
             s.gravity_landing = std::clamp(static_cast<float>(*value), gravity_low, gravity_high);
+            changed();
+            return std::format("{} = {:.6g}", name, s.gravity_landing);
         } else if (name == "gravity_timing") {
             const auto value = number(arg(1));
             if (!value) return "error: gravity_timing needs 0 (the game's animation timing) to 1 (the timing at the game's own gravity).";

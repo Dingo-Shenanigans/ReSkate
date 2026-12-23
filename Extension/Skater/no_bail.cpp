@@ -901,7 +901,7 @@ bool dark_pop_reaim_curve(const Owner& owner, unsigned tick) noexcept {
     if (!read(owner.context + context_position_offset, pos) || !read(owner.context + context_velocity_offset, cvel) || !read(block + jump_block_curve_gravity_offset, gravity))
         return skip("the position, velocity or gravity was not readable");
     for (std::size_t i = 0; i < 3; ++i)
-        if (!std::isfinite(pos[i]) || !std::isfinite(cvel[i]) || !std::isfinite(gravity[i]) || std::abs(pos[i]) > 100000.0f || std::abs(cvel[i]) > 1000.0f || std::abs(gravity[i]) > 100.0f)
+        if (!std::isfinite(pos[i]) || !std::isfinite(cvel[i]) || !std::isfinite(gravity[i]) || std::abs(pos[i]) > 100000.0f || std::abs(cvel[i]) > 1000.0f || std::abs(gravity[i]) > 250.0f)
             return skip("the position, velocity or gravity read wrong");
     // Vertical: the board body's, when it reads as rising (the lift wrote the bodies; the context's own estimate spikes
     // for a few ticks after the lift); else the context's.
@@ -914,13 +914,15 @@ bool dark_pop_reaim_curve(const Owner& owner, unsigned tick) noexcept {
     const float vy = body_vy < 8.5f && body_vy > reaim_min_vy ? body_vy : cvel[1];
     if (!(vy > reaim_min_vy)) return skip("the body was not rising");
     const std::array<float, 4> vel{cvel[0], vy, cvel[2], 0.0f};
-    // Frames left: the pop's own ballistic time (full flight's launch) minus the time since the pop, else from vy.
+    // Frames left: the pop's own ballistic time (full flight's launch) minus the time since the pop, else from vy; with the
+    // curve's gravity, which may be the trainer's.
+    const float fall = gravity[1] < -0.1f ? -gravity[1] : dark_pop_gravity;
     LARGE_INTEGER clock{};
     QueryPerformanceCounter(&clock);
     const float elapsed = dark_pop_seconds(clock.QuadPart - d.pop_start.load(std::memory_order_relaxed));
     const float v0 = d.flight_launch.load(std::memory_order_relaxed);
-    float left = v0 >= dark_pop_full_flight_min_v ? 2.0f * v0 / dark_pop_gravity - elapsed : 2.0f * vy / dark_pop_gravity;
-    if (!std::isfinite(left) || left < 2.0f * vy / dark_pop_gravity) left = 2.0f * vy / dark_pop_gravity;
+    float left = v0 >= dark_pop_full_flight_min_v ? 2.0f * v0 / fall - elapsed : 2.0f * vy / fall;
+    if (!std::isfinite(left) || left < 2.0f * vy / fall) left = 2.0f * vy / fall;
     const unsigned frames = std::clamp(static_cast<unsigned>(std::lround(left / dt)), reaim_min_frames, reaim_max_frames);
     // The curve: start where the context is, at the body's velocity.
     for (std::size_t i = 0; i < 4; ++i)
