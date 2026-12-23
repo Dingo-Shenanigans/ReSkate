@@ -353,7 +353,6 @@ void set_trajectory_hook(std::uintptr_t trajectory, float *parameters) {
         h.raise_to.store(0, std::memory_order_relaxed);
         h.flight_kept = keep_floats(parameters, h.flight_parameters.data(), h.flight_parameters.size());
     }
-    if (trajectory) note_flight_record(trajectory);
     if (const auto original = h.original.load(std::memory_order_acquire)) original(trajectory, parameters);
 }
 bool known_bytes(std::uintptr_t at, const unsigned char *bytes, std::size_t size) {

@@ -1,4 +1,5 @@
 #include "kept_place.h"
+#include "flight_record.h"
 #include "warp_speed.h"
 #include "client_source_spawn.h"
 #include "skater_push.h"
@@ -2918,17 +2919,14 @@ void trainer_pump_power(std::uintptr_t core) noexcept {
 // with a scripted ollie (2026-10-12): the game's tuning, the gravity its jump planner reads and the bodies' own speeds
 // all leave the fall at 9.8 m/s2; that record's gravity held at -4.9 gives a fall of 5.5 m/s2, an ollie of 0.70 m and
 // 1.05 s (the game's: 0.36 m, 0.58 s), at -19.6 a fall of 20.4 m/s2. The game writes the record again at every launch,
-// so the trainer writes its gravity after each physics step, and lets go by writing nothing.
-constexpr std::uintptr_t flight_record_gravity = 0x18a0, trajectory_context = 0xb808;
+// so the trainer writes its gravity after each physics step, and lets go by writing nothing. Which record is the skater's:
+// flight_record.h.
 constexpr float game_gravity = -9.8f;
 struct AirGravity {
     std::atomic<float> factor{1};
     std::atomic<std::uint64_t> expires{};
     std::atomic<std::uintptr_t> client{}, entity{};
     std::atomic<std::uint32_t> steps{};
-    // The trajectory objects the game has launched lately (the local skater's is the one that points at its context).
-    std::array<std::atomic<std::uintptr_t>, 8> records{};
-    std::atomic<std::uint32_t> noted{};
     std::uintptr_t held{}; // physics thread: the record whose gravity is the trainer's now
     std::uintptr_t searches{}; // physics thread: the landing searches' gravity (below) the trainer wrote, 0 when stock
     // The landing searches' gravity (0: factor), and how far the air animations keep the game's timing (0 .. 1).
@@ -2974,7 +2972,6 @@ void air_gravity_searches(AirGravity& g, std::uintptr_t base, float wanted) {
 // takes, so the game sees the flight it planned for and its animations come out as they would at x1; between 0 and 1
 // part of the way. The countdown is planned with the landing gravity, the flight falls with the trainer's.
 constexpr std::uintptr_t core_animation_offset = 0x3b8, animation_output_offset = 0x10, output_landing_countdown = 0xd8;
-constexpr std::uintptr_t flight_record_velocity = 0x1890;
 void air_gravity_animation(AirGravity& g, std::uintptr_t core, std::uintptr_t record, float factor, float landing, float timing) {
     SourceReader reader;
     const auto animation = reader.pointer(core, core_animation_offset);
@@ -2982,7 +2979,7 @@ void air_gravity_animation(AirGravity& g, std::uintptr_t core, std::uintptr_t re
     const auto output = animation ? reader.pointer(animation, animation_output_offset) : 0;
     reader.verify();
     float countdown = output ? reader.value<float>(output, output_landing_countdown) : -1.0f;
-    const float up = reader.value<float>(record, flight_record_velocity + 4);
+    const float up = reader.value<float>(record, wf::trajectory_velocity + 4);
     reader.verify();
     if (!std::isfinite(countdown) || countdown > 10.0f) countdown = -1.0f;
     LARGE_INTEGER clock{}, rate{};
@@ -3024,26 +3021,14 @@ void trainer_air_gravity(std::uintptr_t core) noexcept {
     try {
         const auto bodies = debug_noclip_bodies(state.trial.base, g.client.load(std::memory_order_relaxed), g.entity.load(std::memory_order_relaxed));
         if (bodies.core != core || !bodies.context) return;
-        bool found = false;
-        for (const auto& slot : g.records) {
-            const auto record = slot.load(std::memory_order_relaxed);
-            if (!record) continue;
-            SourceReader reader;
-            const auto context = reader.pointer(record, trajectory_context);
-            const auto now = reader.value<std::array<float, 3>>(record, flight_record_gravity);
-            reader.verify();
-            // Only a record that reads as a gravity is written: straight down, and the game's or one of the trainer's.
-            if (context != bodies.context || now[0] != 0 || now[2] != 0 || !(now[1] < -0.1f) || !(now[1] > -250.0f)) continue;
+        if (const auto record = flight_record::of(core, bodies.context); record.trajectory) {
             const float wanted = game_gravity * factor;
-            if (now[1] != wanted) body_write(record + flight_record_gravity + 4, wanted);
-            g.held = factor == 1 ? 0 : record;
+            if (record.gravity != wanted) body_write(record.trajectory + wf::trajectory_gravity + 4, wanted);
+            g.held = factor == 1 ? 0 : record.trajectory;
             if (factor != 1) g.steps.fetch_add(1, std::memory_order_relaxed);
-            if (factor != 1 && timing > 0) air_gravity_animation(g, core, record, factor, landing, timing);
+            if (factor != 1 && timing > 0) air_gravity_animation(g, core, record.trajectory, factor, landing, timing);
             else g.animation_rate.store(1.0f, std::memory_order_relaxed);
-            found = true;
-            break;
-        }
-        if (!found) {
+        } else {
             g.held = 0;
             g.animation_rate.store(1.0f, std::memory_order_relaxed);
         }
@@ -4167,12 +4152,6 @@ float air_animation_rate() noexcept {
     return g.animation_rate.load(std::memory_order_relaxed);
 }
 std::uint32_t air_gravity_steps() noexcept { return air_gravity().steps.load(std::memory_order_relaxed); }
-void note_flight_record(std::uintptr_t trajectory) noexcept {
-    auto& g = air_gravity();
-    for (const auto& slot : g.records)
-        if (slot.load(std::memory_order_relaxed) == trajectory) return;
-    g.records[g.noted.fetch_add(1, std::memory_order_relaxed) % g.records.size()].store(trajectory, std::memory_order_relaxed);
-}
 void set_pump_power(std::uintptr_t client, std::uintptr_t entity, float factor, bool pumping) noexcept {
     auto& p = pump_power();
     p.client = client;

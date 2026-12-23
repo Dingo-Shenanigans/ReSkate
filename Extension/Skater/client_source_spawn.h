@@ -127,8 +127,6 @@ bool client_debug_motion_clear() noexcept;
 void set_air_gravity(std::uintptr_t client, std::uintptr_t entity, float factor, float landing = 0, float timing = 0) noexcept;
 float air_animation_rate() noexcept;
 std::uint32_t air_gravity_steps() noexcept;
-// Trainer: the game has just launched a flight with this trajectory object (any skater's; any thread).
-void note_flight_record(std::uintptr_t trajectory) noexcept;
 // The trainer's pump power: speed added for as long as the skater pumps a transition, sized so
 // that `factor` 2 is about one more of the game's own pumps (1 leaves the game alone, under 1
 // takes speed away). `pumping` is the game's own word on whether the skater is pumping this tick.

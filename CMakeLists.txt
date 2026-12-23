@@ -405,6 +405,10 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS AND WIN32)
     add_executable(dingosdk_kept_place_tests Extension/Skater/Test/kept_place_tests.cpp)
     target_include_directories(dingosdk_kept_place_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME skater_kept_place COMMAND dingosdk_kept_place_tests)
+    # The record a skater on the board follows in the air, which the trainer's gravity is written to (flight_record.h).
+    add_executable(dingosdk_flight_record_tests Extension/Skater/Test/flight_record_tests.cpp)
+    target_include_directories(dingosdk_flight_record_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME skater_flight_record COMMAND dingosdk_flight_record_tests)
     # The camera a world shader's picture is found with (picture_camera.h): the renderer's own view while it is this picture's.
     add_executable(dingosdk_picture_camera_tests Extension/UI/Overlay/Test/picture_camera_tests.cpp)
     target_include_directories(dingosdk_picture_camera_tests PRIVATE "${PROJECT_SOURCE_DIR}")
