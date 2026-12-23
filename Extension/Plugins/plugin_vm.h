@@ -1,6 +1,7 @@
 #pragma once
 #include "plugin_manifest.h"
 #include "plugin_ui.h"
+#include "plugin_usage.h"
 #include "plugin_game.h"
 #include "Engine/Core/Json/json.h"
 #include <array>
@@ -336,6 +337,9 @@ public:
     double tick_ms() const noexcept { return last_window_ms_; }
     // Its limits from now on (the player's own choice of how strict: Host::set_limits).
     void set_limits(const Limits& limits) noexcept { limits_ = limits; }
+    double load_ms() const noexcept { return load_ms_; } // its entry and load handlers, kept out of its ticks
+    // Each of its last windows (a second each), oldest first: the profiler's graphs.
+    const std::vector<plugin_usage::Second>& seconds() const noexcept { return seconds_; }
     // Its console commands, and the subcommands each declared ("prop random", run by "prop"'s
     // function): the name, its arguments as help shows them, and its help.
     std::vector<CommandInfo> commands() const;
@@ -438,9 +442,10 @@ private:
 
     bool window_started_{};
     double window_start_{};
-    double window_spent_{};
+    double window_spent_{}, window_longest_{};
     int window_ticks_{}, over_windows_{};
-    double last_window_ms_{};
+    double last_window_ms_{}, load_ms_{};
+    std::vector<plugin_usage::Second> seconds_;
     std::vector<double> errors_;
     double log_second_{};
     int log_lines_{};

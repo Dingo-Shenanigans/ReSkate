@@ -87,11 +87,11 @@ void performance_page(SkateMenu& menu, const Model&, const CallbacksV3& callback
     begin_card(menu, "performance", "PERFORMANCE");
     // The profiler is thread-safe: its state is read here directly, not through the model.
     bool hud = dingosdk::profiler::hud();
-    if (toggle_row(menu, "Performance HUD", "Client update and frame timing, ReSkate's cost and CPU per thread.",
+    if (toggle_row(menu, "Performance HUD", "Client update and frame timing, ReSkate's and plugins' cost, CPU per thread.",
             hud, callbacks.queue_console_command != nullptr))
         send_console(menu, callbacks, hud ? "perf hud on" : "perf hud off");
     bool window = dingosdk::profiler::window();
-    if (toggle_row(menu, "Profiler window", "Zones, threads and a stack sampler. Shows while this menu or the console is open.",
+    if (toggle_row(menu, "Profiler window", "Zones, plugins, threads and a stack sampler. Shows while this menu or the console is open.",
             window))
         dingosdk::profiler::set_window(window);
     note("Console: perf, perf sample [seconds] [client|present|thread id], perf report, perf status.");

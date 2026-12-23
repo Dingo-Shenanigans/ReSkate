@@ -86,8 +86,9 @@ struct Status {
     std::string state;  // "running", "stopped", "switched off", "not loaded"
     std::string reason; // why it is not running
     std::size_t memory{};
-    double tick_ms{};
+    double tick_ms{}, load_ms{};
     std::vector<CommandInfo> commands; // with the subcommands they declared
+    std::vector<plugin_usage::Second> seconds; // its last two minutes, oldest first
 };
 
 class Host final : private Services {
@@ -104,6 +105,7 @@ public:
     void apply(const std::vector<Candidate>& found);
     // The limits of every plugin here, those running now and those loaded after.
     void set_limits(const Limits& limits);
+    const Limits& limits() const noexcept { return limits_; }
     void tick(double dt_ms);
     void set_level(std::string level);
     // A trick of the local skater, to every plugin with events.tricks.

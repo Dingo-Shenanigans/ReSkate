@@ -46,6 +46,7 @@
 
 using namespace dingosdk::plugins;
 namespace plugin_ui = dingosdk::plugin_ui;
+namespace plugin_usage = dingosdk::plugin_usage;
 namespace board_material = dingosdk::board_material;
 namespace mods = dingosdk::mods;
 namespace owned_body = dingosdk::owned_body;
@@ -5376,6 +5377,55 @@ void a_plugin_over_its_time_budget_is_stopped() {
     stopped(host, "busy", "ms a tick for 5 s, over its 16 ms");
     running(host, "steady", environment);
     running(host, "light", environment);
+}
+
+// The profiler's Plugins tab: a plugin's time a tick, longest tick and heap, a second at a time for two minutes.
+void a_plugin_keeps_two_minutes_of_its_cost() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("spiky", R"(local n = 0
+reskate.on("tick", function() n += 1 if n % 60 == 0 then local s = os.clock() while os.clock() - s < 0.003 do end end end))")});
+    ticks(host, environment, 60 * 5);
+    const auto seconds = status_of(host, "spiky").seconds;
+    check(seconds.size() == 4, "A second at a time: " + std::to_string(seconds.size()));
+    const auto& last = seconds.back();
+    check(last.longest_ms >= 3 && last.ms < last.longest_ms / 10 && last.memory_mb > 0,
+          std::format("The longest tick stands out from the average: {:.3f} ms, longest {:.3f}, {:.2f} MB", last.ms, last.longest_ms,
+                      last.memory_mb));
+    ticks(host, environment, 60 * 130);
+    check(status_of(host, "spiky").seconds.size() == plugin_usage::kept_seconds, "Two minutes are kept, no more");
+}
+
+// The profiler's figures are each plugin's own: a library's work is not its caller's too, and a load is not a tick.
+void a_plugin_is_charged_its_own_time() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    const std::string wait = "local function wait(ms) local s = os.clock() while os.clock() - s < ms / 1000 do end end\n";
+    host.apply({package("library", {{manifest_file, manifest()}, {"manifest.json", R"({"name": "Lib"})"},
+                    {"plugin/main.lua", wait + "reskate.expose({work = function() wait(2) end})"}}),
+                script("caller", wait + R"(wait(20)
+reskate.on("tick", function() local lib = reskate.require_plugin("lib") if lib then lib.work() end end))")});
+    running(host, "library", environment);
+    running(host, "caller", environment);
+    ticks(host, environment, 60 * 3);
+    const auto library = status_of(host, "library").seconds, caller = status_of(host, "caller").seconds;
+    check(!library.empty() && !caller.empty(), "Both have figures");
+    check(library.back().ms >= 2 && caller.back().ms < library.back().ms / 4,
+          std::format("The library's 2 ms a tick is its own: library {:.3f} ms, caller {:.3f} ms", library.back().ms, caller.back().ms));
+    check(status_of(host, "caller").load_ms >= 20 && caller.front().longest_ms < 20,
+          std::format("Its load is its own figure: {:.1f} ms, its first second's longest tick {:.2f} ms", status_of(host, "caller").load_ms,
+                      caller.front().longest_ms));
+}
+
+// The profiler's totals.
+void plugin_costs_add_up() {
+    const std::vector<plugin_usage::Plugin> plugins{
+        {.id = "a", .state = "running", .seconds = {{1, 2, 3, 0}, {0.5f, 1, 4, 0.25f}}},
+        {.id = "b \"x\", y", .state = "running", .seconds = {{2, 9, 1, 0}}},
+        {.id = "c", .state = "stopped", .reason = "slow"}};
+    const auto sum = plugin_usage::totals(plugins);
+    check(sum.ms == 2.5f && sum.memory_mb == 5 && sum.stopped == 1 && sum.busiest == &plugins[1], "The last second of each is added up");
+    check(!plugin_usage::totals({}).busiest, "No plugins, no busiest");
 }
 
 void a_plugin_reloads_when_its_files_change() {
@@ -11872,6 +11922,9 @@ int main() {
         run(reskates_own_reading_is_not_a_plugins_time);
         run(a_plugin_over_its_time_budget_is_stopped);
         run(the_player_sets_how_strict_the_limits_are);
+        run(a_plugin_keeps_two_minutes_of_its_cost);
+        run(a_plugin_is_charged_its_own_time);
+        run(plugin_costs_add_up);
         run(a_plugin_reloads_when_its_files_change);
         run(the_skater_can_be_read_moved_and_the_world_probed);
         run(teleport_equipment_choices_keep_permissions_and_host_limits);

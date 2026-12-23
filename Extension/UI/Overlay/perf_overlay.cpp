@@ -1,7 +1,9 @@
 #include "overlay_internal.h"
+#include "perf_overlay.h"
 #include "skate_style.h"
 #include "Engine/Core/Profiling/profiler.h"
 #include "Engine/Core/Platform/path_text.h"
+#include "Extension/Plugins/plugin_usage.h"
 #include <cstdio>
 #include <format>
 
@@ -17,12 +19,13 @@ float scale() {
     return std::clamp(state().model.menu_scale, dingosdk::min_menu_scale, dingosdk::max_menu_scale);
 }
 
-// Frame-time bars against a budget line: blue within it, amber up to twice it, red beyond.
-void bars(ImDrawList* draw, ImVec2 at, ImVec2 size, std::span<const float> values, float budget) {
+// Frame-time bars against a budget line: blue within it, amber up to twice it, red beyond. `fit`
+// scales them to the largest value, the line left out when it is above that; else the budget fits.
+void bars(ImDrawList* draw, ImVec2 at, ImVec2 size, std::span<const float> values, float budget, bool fit = false) {
     draw->AddRectFilled(at, ImVec2(at.x + size.x, at.y + size.y), IM_COL32(0, 0, 0, 110));
     if (values.empty()) return;
-    float top = budget * 2.5f;
-    for (const auto v : values) top = std::max(top, std::min(v, budget * 8));
+    float top = fit ? std::max(std::ranges::max(values) * 1.15f, 0.01f) : budget * 2.5f; // headroom, and a scale for an idle plugin
+    if (!fit) for (const auto v : values) top = std::max(top, std::min(v, budget * 8));
     const float width = size.x / static_cast<float>(values.size());
     for (std::size_t i = 0; i < values.size(); ++i) {
         const float v = std::min(values[i], top);
@@ -31,6 +34,7 @@ void bars(ImDrawList* draw, ImVec2 at, ImVec2 size, std::span<const float> value
         const float x = at.x + width * static_cast<float>(i);
         draw->AddRectFilled(ImVec2(x, at.y + size.y - h), ImVec2(x + std::max(1.0f, width - 0.5f), at.y + size.y), colour);
     }
+    if (budget > top) return;
     const float line = at.y + size.y - size.y * budget / top;
     draw->AddLine(ImVec2(at.x, line), ImVec2(at.x + size.x, line), IM_COL32(255, 255, 255, 120), 1.0f);
 }
@@ -46,6 +50,27 @@ float client_budget(const profiler::Summary& s) {
     return rate > 45 ? 1000.0f / 60 : rate > 0 ? 1000.0f / 30 : 1000.0f / 60;
 }
 } // namespace
+
+std::optional<std::size_t> perf_graph(const char* label, std::span<const float> values, float budget, float height, bool fit) {
+    const auto at = ImGui::GetCursorScreenPos();
+    const ImVec2 size(ImGui::GetContentRegionAvail().x, height);
+    ImGui::Dummy(size);
+    const bool hovered = ImGui::IsItemHovered() && !values.empty();
+    bars(ImGui::GetWindowDrawList(), at, size, values, budget, fit);
+    ImGui::TextDisabled("%s", label);
+    if (!hovered) return std::nullopt;
+    const float along = std::max(0.0f, ImGui::GetMousePos().x - at.x) / size.x;
+    return std::min(values.size() - 1, static_cast<std::size_t>(along * static_cast<float>(values.size())));
+}
+
+void perf_file(const char* label, const std::filesystem::path& path) {
+    const auto text = path_utf8(path);
+    ImGui::TextDisabled("%s: %s", label, text.c_str());
+    ImGui::SameLine();
+    ImGui::PushID(label);
+    if (ImGui::SmallButton("Copy")) ImGui::SetClipboardText(text.c_str());
+    ImGui::PopID();
+}
 
 bool perf_hud_pending() { return profiler::hud(); }
 
@@ -63,8 +88,9 @@ void draw_perf_hud() {
     const ImVec2 origin(P(12), P(12));
     ImVec2 at(origin.x + P(10), origin.y + P(8));
     const auto text = [&](ImFont* f, const std::string& value, ImU32 colour) {
-        draw->AddText(f, size, at, colour, value.c_str());
-        at.y += line;
+        const float wrap = width - P(20); // a line too long for the panel goes on below, inside it
+        draw->AddText(f, size, at, colour, value.c_str(), nullptr, wrap);
+        at.y += line + f->CalcTextSizeA(size, FLT_MAX, wrap, value.c_str()).y - size;
     };
     // Background first, sized after the fact: draw into a channel behind the text.
     draw->ChannelsSplit(2);
@@ -101,6 +127,15 @@ void draw_perf_hud() {
         const auto& top = m.zones.front();
         text(font, std::format("busiest: {} {:.2f} ms/s", top.name, top.milliseconds_per_second), skate::grey_text);
     }
+    const auto plugins = plugin_usage::latest();
+    const auto sum = plugin_usage::totals(*plugins);
+    if (sum.busiest) {
+        const float ms = sum.busiest->seconds.back().ms;
+        text(bold, std::format("PLUGINS  {:.2f} ms a tick", sum.ms), skate::white);
+        text(font, std::format("busiest: {} {:.2f} ms", sum.busiest->id, ms),
+             ms > sum.busiest->budget_ms * 0.75f ? skate::warning : skate::grey_text);
+    }
+    if (sum.stopped) text(bold, std::format("{} plugin{} stopped: `plugin list` says why", sum.stopped, sum.stopped == 1 ? "" : "s"), skate::danger);
     if (const auto report = profiler::sample_report(); report && report->running)
         text(bold, std::format("SAMPLING {}  {:.0f}%", report->target, report->progress * 100), skate::blue);
     draw->ChannelsSetCurrent(0);
@@ -140,14 +175,9 @@ void draw_perf_window() {
                     m.client_own_longest_ms, m.hooks_milliseconds_per_update);
                 ImGui::TextDisabled("The client frame includes ReSkate's tick and hooks. Over budget, the game runs in slow motion.");
                 const auto graph = [&](const char* label, profiler::Series series, float height) {
-                    const auto values = recent(series, buffer);
-                    const auto at = ImGui::GetCursorScreenPos();
-                    const ImVec2 size(ImGui::GetContentRegionAvail().x, height);
-                    ImGui::Dummy(size);
-                    bars(ImGui::GetWindowDrawList(), at, size, values,
+                    perf_graph(label, recent(series, buffer),
                         series == profiler::Series::present_interval && m.present_interval_average_ms > 0 ?
-                            static_cast<float>(m.present_interval_average_ms) * 1.5f : budget);
-                    ImGui::TextDisabled("%s", label);
+                            static_cast<float>(m.present_interval_average_ms) * 1.5f : budget, height);
                 };
                 graph("Client update interval (ms)", profiler::Series::client_interval, P(70));
                 graph("Client frame time (ms)", profiler::Series::client_frame, P(50));
@@ -182,6 +212,10 @@ void draw_perf_window() {
                     }
                     ImGui::EndTable();
                 }
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Plugins")) {
+                draw_perf_plugins(k);
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("Threads")) {
@@ -252,13 +286,8 @@ void draw_perf_window() {
                     for (const auto& thread : report->threads)
                         ImGui::TextDisabled("  %5.1f%%  thread %u  %s", thread.cpu_percent, thread.id, thread.label.c_str());
                     if (!report->error.empty()) ImGui::TextColored(ImColor(skate::danger), "%s", report->error.c_str());
-                    const auto report_path = path_utf8(report->report), folded_path = path_utf8(report->folded);
-                    ImGui::TextDisabled("Report: %s", report_path.c_str());
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("Copy##report")) ImGui::SetClipboardText(report_path.c_str());
-                    ImGui::TextDisabled("Flame graph (speedscope.app): %s", folded_path.c_str());
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("Copy##folded")) ImGui::SetClipboardText(folded_path.c_str());
+                    perf_file("Report", report->report);
+                    perf_file("Flame graph (speedscope.app)", report->folded);
                     ImGui::SetNextItemWidth(P(260));
                     ImGui::InputTextWithHint("##filter", "filter functions", filter, sizeof(filter));
                     ImGui::SameLine();
