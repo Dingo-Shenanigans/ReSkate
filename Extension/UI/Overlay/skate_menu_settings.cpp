@@ -91,7 +91,7 @@ void performance_page(SkateMenu& menu, const Model&, const CallbacksV3& callback
             hud, callbacks.queue_console_command != nullptr))
         send_console(menu, callbacks, hud ? "perf hud on" : "perf hud off");
     bool window = dingosdk::profiler::window();
-    if (toggle_row(menu, "Profiler window", "Zones, plugins, threads and a stack sampler. Shows while this menu or the console is open.",
+    if (toggle_row(menu, "Profiler window", "Zones, plugins, threads and a stack sampler. Stays up; usable while this menu or the console is open.",
             window))
         dingosdk::profiler::set_window(window);
     note("Console: perf, perf sample [seconds] [client|present|thread id], perf report, perf status.");

@@ -270,13 +270,13 @@ void register_perf_commands(Commands& registry) {
     };
     registry.add(std::move(hud));
 
-    auto window = variable("perf window", "The profiler window (shown while the menu or console is open)",
+    auto window = variable("perf window", "The profiler window (stays up; usable while the menu or console is open)",
         Group::console, argument("on|off", Type::boolean));
     window.execution = Execution::local;
     window.inspect = [](const Model&) { return boolean_state(true, profiler::window()); };
     window.run = [](const Model&, const Values& args, const Output& out) {
         profiler::set_window(std::get<bool>(args[0]));
-        out(profiler::window() ? "Profiler window on: it shows while the menu or console is open." : "Profiler window off.");
+        out(profiler::window() ? "Profiler window on: it stays up, and takes the mouse while the menu or console is open." : "Profiler window off.");
     };
     registry.add(std::move(window));
 

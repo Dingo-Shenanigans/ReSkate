@@ -9,7 +9,7 @@
 
 // The profiler's HUD and window (Engine/Core/Profiling/profiler.h; `perf` console commands).
 // The HUD draws under everything and takes no input, so it can stay up while playing. The window
-// is interactive and shows only while the menu or console already holds the pointer.
+// stays up too, and takes input only while the menu or console already holds the pointer.
 
 namespace dingosdk::overlay::detail {
 namespace {
@@ -71,8 +71,6 @@ void perf_file(const char* label, const std::filesystem::path& path) {
     if (ImGui::SmallButton("Copy")) ImGui::SetClipboardText(text.c_str());
     ImGui::PopID();
 }
-
-bool perf_hud_pending() { return profiler::hud(); }
 
 void draw_perf_hud() {
     if (!profiler::hud()) return;
@@ -146,6 +144,7 @@ void draw_perf_hud() {
 void draw_perf_window() {
     if (!profiler::window()) return;
     auto& s = state();
+    if (!interactive_visible(s) && s.hub_pointer.load()) return; // the pause page hands ImGui the real pointer, and NoInputs misses child windows
     const float k = scale();
     const auto P = [k](float value) { return value * k; };
     auto& io = ImGui::GetIO();
@@ -160,7 +159,8 @@ void draw_perf_window() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 0.0f);
     bool open = true;
-    if (ImGui::Begin("ReSkate profiler###ReSkateProfiler", &open, ImGuiWindowFlags_NoCollapse)) {
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoCollapse | (interactive_visible(s) ? 0 : ImGuiWindowFlags_NoInputs);
+    if (ImGui::Begin("ReSkate profiler###ReSkateProfiler", &open, flags)) {
         const auto summary = profiler::summary();
         const auto& m = *summary;
         std::array<float, 240> buffer{};
