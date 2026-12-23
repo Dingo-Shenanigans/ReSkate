@@ -122,6 +122,8 @@
 #include "Engine/Game/World/body_hit_identity.h"
 #include <shellapi.h>
 #include "Engine/Core/Platform/launcher_support.h"
+#include "Extension/UI/Overlay/game_faces.h"
+#include "Extension/UI/Overlay/game_images.h"
 #include "Extension/Plugins/plugin_manifest.h"
 #include <algorithm>
 #include <array>
@@ -1456,6 +1458,18 @@ public:
     }
     std::optional<std::pair<std::uint32_t, std::uint32_t>> picture_size(std::string_view plugin, const picture::File& file) override {
         return picture::size_of(file.data.empty() ? file.file : data_picture(plugin, file.data));
+    }
+    std::optional<picture::Pixels> picture_pixels(std::string_view plugin, const picture::File& file) override {
+        const auto path = file.data.empty() ? file.file : data_picture(plugin, file.data);
+        std::error_code error;
+        const auto size = std::filesystem::file_size(path, error);
+        if (error || size == 0 || size > picture::most_picture_bytes) return std::nullopt;
+        std::ifstream in(path, std::ios::binary);
+        std::string bytes(static_cast<std::size_t>(size), '\0');
+        if (!in.read(bytes.data(), static_cast<std::streamsize>(bytes.size()))) return std::nullopt;
+        picture::Pixels pixels;
+        if (!picture::decode(bytes, pixels)) return std::nullopt;
+        return pixels;
     }
     // A plugin's own font: DirectWrite reads it (plugin_font.h), once a file, and the overlay sets its
     // texts by the same metrics (Extension/UI/Overlay/plugin_fonts.cpp).
@@ -2851,6 +2865,12 @@ public:
         camera_releasing_ = true;
         camera_status_.clear();
     }
+    std::string game_face_key(std::size_t face) override {
+        overlay::game_faces::prepare();
+        return overlay::game_faces::key(face);
+    }
+    std::uint64_t game_face_held(std::size_t face) override { return font::memory_font_generation(overlay::game_faces::key(face)); }
+    std::optional<std::array<int, 2>> game_image_size(std::string_view name) override { return overlay::game_image_size(name); }
     std::string camera_status(std::string_view plugin) override {
         if (follower_ == plugin) return multiplayer::party_spectating() ? std::string{} : "Spectate is starting";
         if (camera_holder_ != plugin) return "it does not hold the camera";
