@@ -410,6 +410,10 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS AND WIN32)
     add_executable(dingosdk_flight_record_tests Extension/Skater/Test/flight_record_tests.cpp)
     target_include_directories(dingosdk_flight_record_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME skater_flight_record COMMAND dingosdk_flight_record_tests)
+    # The skater's board on its own, dropped or flung, under the trainer's gravity (loose_board.h).
+    add_executable(dingosdk_loose_board_tests Extension/Skater/Test/loose_board_tests.cpp)
+    target_include_directories(dingosdk_loose_board_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME skater_loose_board COMMAND dingosdk_loose_board_tests)
     # The camera a world shader's picture is found with (picture_camera.h): the renderer's own view while it is this picture's.
     add_executable(dingosdk_picture_camera_tests Extension/UI/Overlay/Test/picture_camera_tests.cpp)
     target_include_directories(dingosdk_picture_camera_tests PRIVATE "${PROJECT_SOURCE_DIR}")

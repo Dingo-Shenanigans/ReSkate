@@ -119,8 +119,8 @@ bool client_motion_hook_active() noexcept;
 bool client_motion_writers_idle() noexcept;
 // Client thread: noclip and the park editor are off and no off-board boost holds the skater.
 bool client_debug_motion_clear() noexcept;
-// Trainer: gravity in the air on the board as a multiple of the game's own (1 leaves the skater alone). Publish every
-// client tick: it expires after 500 ms.
+// Trainer: gravity in the air on the board, and of the board on its own (dropped, or flung in a bail), as a multiple of the
+// game's own (1 leaves both alone). Publish every client tick: it expires after 500 ms.
 // landing: the gravity the game plans landings with, as a multiple of its own (0: the same as factor). timing: 0 the game's
 // own animation timing in the air, 1 the timing the flight would have at the game's gravity (air_animation_rate is the
 // rate that gives it, 1 on the ground).

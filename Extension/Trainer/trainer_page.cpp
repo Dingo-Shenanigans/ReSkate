@@ -1091,7 +1091,7 @@ void trick_heights(SkateMenu &menu, const CallbacksV3 &callbacks, Page &p, const
             return true;
         };
         const bool gravity_shown = slider("Gravity", "gravity", view.gravity, p.gravity_edit, p.gravity_editing,
-                                          "Gravity in the air, on the board and on foot. 1 is the game's own. At 0.5 the same pop goes twice as high and hangs twice "
+                                          "Gravity in the air, on the board and on foot, and for a dropped board. 1 is the game's own. At 0.5 the same pop goes twice as high and hangs twice "
                                           "as long; at 2 you drop twice as fast. It acts in the air only: rolling down a hill, grinds and a bailed skater are the game's "
                                           "own. The game aims an air off a ramp back at the ramp with its own gravity, so with another gravity a vert air can come down "
                                           "somewhere else. It takes hold at once; ADVANCED GRAVITY times the tricks and landings for it.",

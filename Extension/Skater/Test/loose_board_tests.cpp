@@ -1,0 +1,73 @@
+#include "Extension/Skater/loose_board.h"
+#include <cstdio>
+
+// The skater's board on its own under the trainer's gravity (loose_board.h), stepped as the engine does: the game's gravity
+// on it every step, and what the rule adds after.
+namespace {
+using namespace dingosdk;
+using loose_board::Vec;
+int failures = 0;
+void expect(bool ok, const char* what) {
+    if (!ok) std::printf("FAILED: %s\n", what), ++failures;
+}
+constexpr float g = flight_record::game_gravity;
+
+void dropped() {
+    for (const float seconds : {1.0f / 30, 1.0f / 60}) {
+        for (const float factor : {0.02f, 0.165f, 0.8f, 2.0f, 20.0f}) {
+            loose_board::Fall fall;
+            for (int i = 0; i < 10; ++i) expect(loose_board::gravity(fall, {}, seconds, factor) == 0, "in the hand: left alone");
+            float up = 0, high = 1;
+            const auto step = [&] {
+                up += g * seconds, high += up * seconds;
+                const bool down = high < 0;
+                if (down) high = 0, up = up < -1 ? -0.4f * up : 0;
+                const float added = loose_board::gravity(fall, {0, up, 0}, seconds, factor);
+                expect(!down || added == 0, "nothing in the step it lands");
+                up += added;
+                return down;
+            };
+            for (int i = 1; !step(); ++i)
+                expect(std::abs(up - g * factor * seconds * static_cast<float>(i)) < 0.001f * (1 + std::abs(up)), "dropped: as fast as the trainer's gravity makes it");
+            if (factor > 2) continue; // (a step of twenty times the gravity is longer than the bounces)
+            for (int i = 0; i < 20000 && (up != 0 || high > 0); ++i) step();
+            expect(up == 0 && high == 0, "it bounces and comes to rest");
+            for (int i = 0; i < 60; ++i) step();
+            expect(up == 0 && high == 0, "lying: left alone");
+        }
+    }
+}
+// Thrown spinning, its bodies' mean 3 cm off the middle of its mass, which goes round it: falls the same.
+void spinning() {
+    for (const float seconds : {1.0f / 30, 1.0f / 60}) {
+        loose_board::Fall fall;
+        constexpr float spin = 10, off = 0.03f, factor = 0.165f;
+        float up = 3, t = 0;
+        for (; t < 2; t += seconds) {
+            up += g * seconds;
+            up += loose_board::gravity(fall, {4 - spin * off * std::sin(spin * t), up + spin * off * std::cos(spin * t), 0}, seconds, factor);
+        }
+        expect(std::abs(up - (3 + g * factor * t)) < 0.05f * -g * t, "spinning: as fast");
+    }
+}
+void not_falling() {
+    const auto over = [](auto&& speed) { // (what a second of it adds)
+        constexpr float seconds = 1.0f / 30;
+        loose_board::Fall fall;
+        float all = 0;
+        for (int i = 0; i < 30; ++i) all += std::abs(loose_board::gravity(fall, speed(static_cast<float>(i) * seconds), seconds, 0.165f));
+        return all;
+    };
+    expect(over([](float) { return Vec{5, 0, 0}; }) == 0, "rolling on the flat");
+    expect(over([](float t) { return Vec{-g * 0.43f * t, g * 0.25f * t, 0}; }) == 0, "rolling down a hill of thirty degrees");
+    expect(over([](float) { return Vec{0, NAN, 0}; }) == 0, "no number: nothing");
+}
+}
+
+int main() {
+    dropped();
+    spinning();
+    not_falling();
+    if (!failures) std::puts("loose board tests passed");
+    return failures != 0;
+}

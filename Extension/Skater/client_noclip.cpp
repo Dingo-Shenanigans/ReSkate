@@ -1,6 +1,7 @@
 #include "kept_place.h"
 #include "air_timing.h"
 #include "flight_record.h"
+#include "loose_board.h"
 #include "warp_speed.h"
 #include "client_source_spawn.h"
 #include "skater_push.h"
@@ -2938,7 +2939,8 @@ struct AirGravity {
     // The rate that does it now, and what it was worked out from (physics thread).
     std::atomic<float> animation_rate{1};
     air_timing::Plan plan;
-    std::uintptr_t planned{}; // the skater (core) it is of
+    loose_board::Fall board;  // physics thread: the skater's board, off it
+    std::uintptr_t planned{}; // the skater (core) the two are of
 };
 AirGravity& air_gravity() {
     static auto* value = new AirGravity;
@@ -3002,6 +3004,30 @@ void air_gravity_write(std::uintptr_t core, const flight_record::Record& record,
     }
     body_write(record.trajectory + wf::trajectory_gravity + 4, wanted);
 }
+// The skater's board on its own, dropped or flung (loose_board.h): what the engine's gravity gave it too much or too little in
+// this step is given back.
+void loose_board_gravity(AirGravity& g, const NoclipBodies& bodies, float factor) {
+    if (factor == 1 || (!bodies.offboard && !bodies.wipeout)) {
+        g.board = {};
+        return;
+    }
+    if (!(bodies.seconds > 0)) return; // (paused)
+    SourceReader reader;
+    std::array<Vec, 9> speeds{};
+    Vec mean{};
+    for (std::size_t i = 0; i < speeds.size(); ++i) {
+        speeds[i] = reader.value<Vec>(bodies.parts[i], wf::body_velocity);
+        for (std::size_t a = 0; a < 3; ++a) mean[a] += speeds[i][a] / 9.0f;
+    }
+    reader.verify();
+    const float added = loose_board::gravity(g.board, mean, bodies.seconds, factor);
+    if (added == 0) return;
+    for (std::size_t i = 0; i < speeds.size(); ++i) {
+        speeds[i][1] += added;
+        body_write(bodies.parts[i] + wf::body_velocity, speeds[i]);
+        body_write(bodies.parts[i] + wf::body_flags, reader.value<std::uint32_t>(bodies.parts[i], wf::body_flags) | wf::body_flag_velocity);
+    }
+}
 // Whether this physics step is the local skater's: other skaters' may run at the same time.
 bool local_core(const AirGravity& g, std::uintptr_t core) noexcept {
     std::uintptr_t component{}, own{};
@@ -3018,12 +3044,15 @@ void trainer_air_gravity(std::uintptr_t core) noexcept {
     if (GetTickCount64() >= g.expires.load(std::memory_order_acquire)) factor = 1, landing = 1;
     if (!(landing > 0)) landing = factor;
     const bool holding = factor != 1 || landing != 1 || g.held || g.searches;
-    if (g.planned != core) g.plan = {}, g.planned = core;
+    if (g.planned != core) g.plan = {}, g.board = {}, g.planned = core;
     const auto game_timing = [&] {
         g.plan = {};
         g.animation_rate.store(1.0f, std::memory_order_relaxed);
     };
-    if (!holding && !g.let_go) return game_timing();
+    if (!holding && !g.let_go) {
+        g.board = {};
+        return game_timing();
+    }
     SourceLastError error;
     auto& state = source_state();
     if (!state.initialized.load(std::memory_order_acquire) || state.busy.test_and_set(std::memory_order_acquire)) return;
@@ -3048,6 +3077,7 @@ void trainer_air_gravity(std::uintptr_t core) noexcept {
         }
         // The searches plan with the landing gravity while one is set, in the air or not (a search starts at the launch).
         if (landing != 1 || g.searches) air_gravity_searches(g, state.trial.base, game_gravity * landing);
+        loose_board_gravity(g, bodies, factor);
     } catch (...) {}
 }
 // ---- revert boost ------------------------------------------------------------------------------
