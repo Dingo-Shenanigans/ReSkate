@@ -6,6 +6,7 @@
 #include "Extension/Plugins/plugin_host.h"
 #include "Extension/Plugins/plugin_joystick_policy.h"
 #include "Extension/Plugins/plugin_listing.h"
+#include "Extension/Multiplayer/Hud/game_ui_state.h"
 #include "Extension/Objects/placement_geometry.h"
 #include "Extension/Plugins/plugin_manifest.h"
 #include "Extension/Plugins/plugin_server_scope.h"
@@ -11191,6 +11192,11 @@ void a_plugin_reads_the_replay_time() {
     game.replay_time_now = 12.5;
     ticks(host, environment, 2);
     check(environment.logged("replay time now 12.5"), "The playhead is read\n" + environment.all());
+    // Its clock runs from when the game was opened: a playhead hours on is one still. What is no time is none.
+    using dingosdk::multiplayer::replay_time_plausible;
+    for (const double time : {0.0, 35.055, 7200.0, 7201.0, 9.5 * 3600, 3.0 * 86400}) check(replay_time_plausible(time), "A time of the replay's");
+    for (const double no : {-0.5, 1e12, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()})
+        check(!replay_time_plausible(no), "Not a time of the replay's");
 }
 
 void timers_run_when_due() {
