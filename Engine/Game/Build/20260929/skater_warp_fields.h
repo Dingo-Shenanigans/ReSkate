@@ -230,8 +230,9 @@ inline constexpr float place_most = 3.0f, direction_most = 200.0f;
 inline constexpr std::size_t body_size = 0x130;
 inline constexpr std::uintptr_t body_owner = 0x10;
 // A rigid body's own fields: its rotation's three rows (0x10 apart), its place, its flags (bit 0 a new pose to take, bit 3
-// a new velocity, bit 5 a new spin), its velocity and its spin.
-inline constexpr std::uintptr_t body_rows = 0x20, body_place = 0x50, body_flags = 0x60, body_velocity = 0x70, body_spin = 0x90;
+// a new velocity, bit 5 a new spin), its velocity, its spin, and one over its mass (so read, 2026-12-23: of the board's nine,
+// 0 to 5 have 10000, 6 and 7 0.36 and 8 0.167, and weighted so the board's speed gains just gravity's as it falls turning).
+inline constexpr std::uintptr_t body_rows = 0x20, body_place = 0x50, body_flags = 0x60, body_velocity = 0x70, body_spin = 0x90, body_inverse_mass = 0xb0;
 inline constexpr std::uint32_t body_flag_pose = 1u, body_flag_velocity = 8u, body_flag_spin = 0x20u;
 inline constexpr std::uintptr_t rig_anchors = 0x2f18, anchors_bodies = 0x240;
 // The skeleton's bodies in the physics world. The core's animation part (core + 0x4a0, its table 0x146176e90 as the

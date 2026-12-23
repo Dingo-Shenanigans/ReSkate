@@ -236,7 +236,7 @@ struct State {
     // The no comply and the boneless are launched by the trick scripts too (trainer_jump.cpp).
     float nocomply_height{1}, boneless_height{1};
     float manual_height{1}; // the pop out of a manual
-    float gravity{1};       // x the game's own gravity, in the air on the board
+    float gravity{1};       // x the game's own gravity, in the air
     bool gravity_live{true}; // this build's gravity constants are the known ones
     // Advanced gravity: the gravity the game plans landings with (own off: the same as gravity), and how far the air
     // animations keep the timing they have at the game's gravity (0 the game's, 1 all the way).

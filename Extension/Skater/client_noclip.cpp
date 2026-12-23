@@ -3011,16 +3011,20 @@ void loose_board_gravity(AirGravity& g, const NoclipBodies& bodies, float factor
         g.board = {};
         return;
     }
-    if (!(bodies.seconds > 0)) return; // (paused)
+    if (!(bodies.seconds > 0)) { // (paused)
+        --g.board.missed;
+        return;
+    }
     SourceReader reader;
     std::array<Vec, 9> speeds{};
-    Vec mean{};
+    std::array<float, 9> inverse_masses{};
     for (std::size_t i = 0; i < speeds.size(); ++i) {
         speeds[i] = reader.value<Vec>(bodies.parts[i], wf::body_velocity);
-        for (std::size_t a = 0; a < 3; ++a) mean[a] += speeds[i][a] / 9.0f;
+        inverse_masses[i] = reader.value<float>(bodies.parts[i], wf::body_inverse_mass);
     }
     reader.verify();
-    const float added = loose_board::gravity(g.board, mean, bodies.seconds, factor);
+    --g.board.missed;
+    const float added = loose_board::gravity(g.board, loose_board::middle(speeds, inverse_masses), bodies.seconds, factor);
     if (added == 0) return;
     for (std::size_t i = 0; i < speeds.size(); ++i) {
         speeds[i][1] += added;
@@ -3045,6 +3049,7 @@ void trainer_air_gravity(std::uintptr_t core) noexcept {
     if (!(landing > 0)) landing = factor;
     const bool holding = factor != 1 || landing != 1 || g.held || g.searches;
     if (g.planned != core) g.plan = {}, g.board = {}, g.planned = core;
+    ++g.board.missed; // (until loose_board_gravity has looked at this step)
     const auto game_timing = [&] {
         g.plan = {};
         g.animation_rate.store(1.0f, std::memory_order_relaxed);
@@ -3532,7 +3537,7 @@ void loose_board_step(std::uintptr_t core, std::uint64_t step_number) noexcept {
                 const auto at = reader.value<Vec>(bodies.parts[i], wf::body_place);
                 if (!kept_place::finite(at)) continue;
                 const auto& sv = settle.speed[i];
-                const float speed = std::sqrt(sv[0] * sv[0] + sv[1] * sv[1] + sv[2] * sv[2]) + 9.81f * elapsed;
+                const float speed = std::sqrt(sv[0] * sv[0] + sv[1] * sv[1] + sv[2] * sv[2]) + 9.81f * std::max(1.0f, air_gravity().factor.load(std::memory_order_relaxed)) * elapsed;
                 const auto taken = settle.last_step[i];
                 const auto steps = step_number > taken && taken ? std::min<std::uint64_t>(step_number - taken, 30) : 1;
                 if (!doorways::loose::put_back(settle.last[i], at, settle.was[i], settle.now[i], speed, step_length * static_cast<float>(steps))) {
