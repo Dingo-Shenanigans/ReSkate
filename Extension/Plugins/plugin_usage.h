@@ -1,6 +1,8 @@
-// What each plugin costs, a second at a time: measured by its VM and shown by the profiler.
+// What each plugin costs, a second at a time: measured by its VM, shown by the profiler, exported as CSV.
 #pragma once
 #include <cstddef>
+#include <filesystem>
+#include <format>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -56,4 +58,18 @@ inline Totals totals(const Plugins& plugins) {
     }
     return sum;
 }
+
+inline std::string csv(const Plugins& plugins) { // a row a second of each plugin
+    std::string text = "plugin,seconds ago,ms a tick,longest ms,memory MB,clips and sounds MB\n";
+    for (const auto& plugin : plugins) {
+        std::string id;
+        for (const char c : plugin.id) id.append(c == '"' ? 2 : 1, c);
+        auto ago = plugin.seconds.size();
+        for (const auto& second : plugin.seconds)
+            text += std::format("\"{}\",{},{:.3f},{:.3f},{:.2f},{:.2f}\n", id, --ago, second.ms, second.longest_ms, second.memory_mb,
+                                second.assets_mb);
+    }
+    return text;
+}
+std::filesystem::path write_csv(); // the latest, beside ReSkate.log; empty when it could not be written
 }

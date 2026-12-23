@@ -1,6 +1,7 @@
 #include "Extension/Console/commands.h"
 #include "Engine/Core/Profiling/profiler.h"
 #include "Extension/Console/memory_ledger.h"
+#include "Extension/Plugins/plugin_usage.h"
 #include "Extension/Settings/engine_tweaks.h"
 #include "Extension/Settings/job_spin.h"
 #include "Extension/UI/Overlay/overlay.h"
@@ -27,9 +28,10 @@
 // the saved HUD switch runs on the overlay's thread: the profiler is thread-safe.
 namespace dingosdk::console {
 namespace {
+constexpr const char* profiler_off = "The profiler is off: `perf hud on` or `perf window on` starts it (figures follow a second later).";
 void print_summary(const Output& out) {
     if (!profiler::active()) {
-        out("The profiler is off: `perf hud on` or `perf window on` starts it (figures follow a second later).");
+        out(profiler_off);
         return;
     }
     const auto s = profiler::summary();
@@ -277,6 +279,15 @@ void register_perf_commands(Commands& registry) {
         out(profiler::window() ? "Profiler window on: it shows while the menu or console is open." : "Profiler window off.");
     };
     registry.add(std::move(window));
+
+    auto exported = action("perf export", "Write what each plugin cost over its last two minutes to a CSV file beside ReSkate.log", Group::console);
+    exported.execution = Execution::local;
+    exported.run = [](const Model&, const Values&, const Output& out) {
+        if (!profiler::shown()) return out(profiler_off);
+        const auto path = plugin_usage::write_csv();
+        out(path.empty() ? std::string("error: the file could not be written") : "Plugin costs: " + path_utf8(path));
+    };
+    registry.add(std::move(exported));
 
     auto seconds = argument("seconds", Type::number, true);
     seconds.minimum = 0.5;

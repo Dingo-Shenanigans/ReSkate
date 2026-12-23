@@ -20,6 +20,7 @@ add_library(dingosdk_overlay STATIC
     Extension/UI/Overlay/game_text_overlay.cpp
     Extension/UI/Overlay/perf_overlay.cpp
     Extension/UI/Overlay/perf_plugins.cpp
+    Extension/Plugins/plugin_usage.cpp
     Extension/UI/Overlay/skate_hud_overlay.cpp
     Extension/UI/Overlay/nametag_overlay.cpp
     Extension/UI/Overlay/chat_emotes.cpp

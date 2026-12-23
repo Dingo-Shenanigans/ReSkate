@@ -5417,8 +5417,8 @@ reskate.on("tick", function() local lib = reskate.require_plugin("lib") if lib t
                       caller.front().longest_ms));
 }
 
-// The profiler's totals.
-void plugin_costs_add_up() {
+// The profiler's totals and its CSV export.
+void plugin_costs_add_up_and_export() {
     const std::vector<plugin_usage::Plugin> plugins{
         {.id = "a", .state = "running", .seconds = {{1, 2, 3, 0}, {0.5f, 1, 4, 0.25f}}},
         {.id = "b \"x\", y", .state = "running", .seconds = {{2, 9, 1, 0}}},
@@ -5426,6 +5426,10 @@ void plugin_costs_add_up() {
     const auto sum = plugin_usage::totals(plugins);
     check(sum.ms == 2.5f && sum.memory_mb == 5 && sum.stopped == 1 && sum.busiest == &plugins[1], "The last second of each is added up");
     check(!plugin_usage::totals({}).busiest, "No plugins, no busiest");
+    check(plugin_usage::csv(plugins) == "plugin,seconds ago,ms a tick,longest ms,memory MB,clips and sounds MB\n"
+                                        "\"a\",1,1.000,2.000,3.00,0.00\n\"a\",0,0.500,1.000,4.00,0.25\n"
+                                        "\"b \"\"x\"\", y\",0,2.000,9.000,1.00,0.00\n",
+          "A row a second, oldest first: " + plugin_usage::csv(plugins));
 }
 
 void a_plugin_reloads_when_its_files_change() {
@@ -11924,7 +11928,7 @@ int main() {
         run(the_player_sets_how_strict_the_limits_are);
         run(a_plugin_keeps_two_minutes_of_its_cost);
         run(a_plugin_is_charged_its_own_time);
-        run(plugin_costs_add_up);
+        run(plugin_costs_add_up_and_export);
         run(a_plugin_reloads_when_its_files_change);
         run(the_skater_can_be_read_moved_and_the_world_probed);
         run(teleport_equipment_choices_keep_permissions_and_host_limits);

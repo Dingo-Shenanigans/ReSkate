@@ -1,4 +1,4 @@
-// The profiler window's Plugins tab: what each plugin costs and its last two minutes.
+// The profiler window's Plugins tab: what each plugin costs, its last two minutes, and the CSV export.
 #include "overlay_internal.h"
 #include "perf_overlay.h"
 #include "skate_style.h"
@@ -58,10 +58,15 @@ void details(const Plugin& plugin, float scale) {
 
 void draw_perf_plugins(float scale) {
     static std::string selected;
+    static std::optional<std::filesystem::path> exported; // empty: it could not be written
     const auto plugins = plugin_usage::latest();
     if (plugins->empty()) { ImGui::TextDisabled("No plugins. A plugin is a mod in Mods with a reskate-plugin.json."); return; }
     const auto sum = plugin_usage::totals(*plugins);
     ImGui::Text("All plugins: %.3f ms a tick, %.1f MB", sum.ms, sum.memory_mb);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Export CSV")) exported = plugin_usage::write_csv();
+    if (exported && exported->empty()) ImGui::TextColored(ImColor(skate::danger), "The file could not be written.");
+    else if (exported) perf_file("Saved", *exported);
     const auto& limits = plugins->front();
     ImGui::TextDisabled("Click a plugin for its last two minutes. One that %sgoes over %.0f MB is stopped.",
         std::isinf(limits.budget_ms) ? "" : std::format("stays over {:.0f} ms a tick or ", limits.budget_ms).c_str(), limits.memory_limit_mb);
