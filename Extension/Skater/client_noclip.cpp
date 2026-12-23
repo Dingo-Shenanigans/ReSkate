@@ -2919,11 +2919,11 @@ void trainer_pump_power(std::uintptr_t core) noexcept {
 // with a scripted ollie (2026-10-12): the game's tuning, the gravity its jump planner reads and the bodies' own speeds
 // all leave the fall at 9.8 m/s2; that record's gravity held at -4.9 gives a fall of 5.5 m/s2, an ollie of 0.70 m and
 // 1.05 s (the game's: 0.36 m, 0.58 s), at -19.6 a fall of 20.4 m/s2. The game writes the record again at every launch,
-// so the trainer writes its gravity after each physics step. Letting go, it writes the game's for let_go_ms more: a
-// landing search under way then ends by writing the gravity it began with to the record. Which record is the skater's:
-// flight_record.h.
+// so the trainer writes its gravity after each physics step. Letting go, it writes the game's for let_go_steps
+// more, because a landing search already under way ends by writing the gravity it began with to the record. Which record
+// is the skater's: flight_record.h.
 constexpr float game_gravity = -9.8f;
-constexpr std::uint64_t let_go_ms = 500;
+constexpr unsigned let_go_steps = 30; // (the game begins a landing search every 7)
 struct AirGravity {
     std::atomic<float> factor{1};
     std::atomic<std::uint64_t> expires{};
@@ -2931,7 +2931,7 @@ struct AirGravity {
     std::atomic<std::uint32_t> steps{};
     std::uintptr_t held{}; // physics thread: the record whose gravity is the trainer's now
     std::uintptr_t searches{}; // physics thread: the landing searches' gravity (below) the trainer wrote, 0 when stock
-    std::uint64_t let_go{};    // physics thread: until when the game's own gravity is still written
+    unsigned let_go{};         // physics thread: the skater's steps the game's own gravity is still written for
     // The landing searches' gravity (0: factor), and how far the air animations keep the game's timing (0 .. 1).
     std::atomic<float> landing{}, timing{};
     // The rate that does it now, and the countdown seen last (physics thread).
@@ -3011,11 +3011,10 @@ void trainer_air_gravity(std::uintptr_t core) noexcept {
     float factor = g.factor.load(std::memory_order_relaxed);
     float landing = g.landing.load(std::memory_order_relaxed);
     const float timing = g.timing.load(std::memory_order_relaxed);
-    const auto now = GetTickCount64();
-    if (now >= g.expires.load(std::memory_order_acquire)) factor = 1, landing = 1;
+    if (GetTickCount64() >= g.expires.load(std::memory_order_acquire)) factor = 1, landing = 1;
     if (!(landing > 0)) landing = factor;
-    if (factor != 1 || landing != 1 || g.held || g.searches) g.let_go = now + let_go_ms;
-    if (factor == 1 && landing == 1 && !g.held && !g.searches && now >= g.let_go) {
+    const bool holding = factor != 1 || landing != 1 || g.held || g.searches;
+    if (!holding && !g.let_go) {
         g.animation_rate.store(1.0f, std::memory_order_relaxed);
         return;
     }
@@ -3026,6 +3025,7 @@ void trainer_air_gravity(std::uintptr_t core) noexcept {
     try {
         const auto bodies = debug_noclip_bodies(state.trial.base, g.client.load(std::memory_order_relaxed), g.entity.load(std::memory_order_relaxed));
         if (bodies.core != core || !bodies.context) return;
+        g.let_go = holding ? let_go_steps : g.let_go - 1;
         if (const auto record = flight_record::of(core, bodies.context); record.trajectory) {
             const float wanted = game_gravity * factor;
             if (record.gravity != wanted) body_write(record.trajectory + wf::trajectory_gravity + 4, wanted);
