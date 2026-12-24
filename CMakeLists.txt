@@ -410,6 +410,10 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS AND WIN32)
     add_executable(dingosdk_flight_record_tests Extension/Skater/Test/flight_record_tests.cpp)
     target_include_directories(dingosdk_flight_record_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME skater_flight_record COMMAND dingosdk_flight_record_tests)
+    # How long a Dark Pop has left in the air, whatever gravity its curve falls with (pop_flight.h).
+    add_executable(dingosdk_pop_flight_tests Extension/Skater/Test/pop_flight_tests.cpp)
+    target_include_directories(dingosdk_pop_flight_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME skater_pop_flight COMMAND dingosdk_pop_flight_tests)
     # The skater's board on its own, dropped or flung, under the trainer's gravity (loose_board.h).
     add_executable(dingosdk_loose_board_tests Extension/Skater/Test/loose_board_tests.cpp)
     target_include_directories(dingosdk_loose_board_tests PRIVATE "${PROJECT_SOURCE_DIR}")

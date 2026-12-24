@@ -127,6 +127,10 @@ bool client_debug_motion_clear() noexcept;
 // Outside air_gravity_least to air_gravity_most, factor counts as 1 and landing as 0.
 inline constexpr float air_gravity_least = 0.02f, air_gravity_most = 20.0f;
 void set_air_gravity(std::uintptr_t client, std::uintptr_t entity, float factor, float landing = 0, float timing = 0) noexcept;
+// Physics thread. The gravity (down) the local skater's flight in Known Air falls with, `written` the one in its record: what
+// the trainer last wrote there while it sees to the flights, for the game may have made the record anew in this step with
+// another (its own, the landing's or the one before).
+float known_air_gravity(float written) noexcept;
 float air_animation_rate() noexcept;
 // The trainer's pump power: speed added for as long as the skater pumps a transition, sized so
 // that `factor` 2 is about one more of the game's own pumps (1 leaves the game alone, under 1

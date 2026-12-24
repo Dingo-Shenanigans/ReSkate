@@ -787,6 +787,7 @@ constexpr std::uint32_t settle_steps = 30;
 // place whether the game put it back.
 constexpr float settle_apart = 0.5f;
 constexpr ULONGLONG settle_most_ms = 2000;
+float air_pull() noexcept; // (gravity, below)
 namespace {
 Vec turned(const std::array<float, 9>& r, const Vec& v) noexcept {
     return {r[0] * v[0] + r[1] * v[1] + r[2] * v[2], r[3] * v[0] + r[4] * v[1] + r[5] * v[2], r[6] * v[0] + r[7] * v[1] + r[8] * v[2]};
@@ -853,6 +854,7 @@ float length(const Vec& v) noexcept { return std::sqrt(v[0] * v[0] + v[1] * v[1]
 // record's step; the start in the physics air state).
 struct Flight {
     bool ok{};
+    bool known{}; // in Known Air, whose count `t` is from: 0 at the start of a record too
     std::uintptr_t trajectory{};
     Vec start{}, velocity{}, gravity{};
     float t{};
@@ -873,6 +875,7 @@ Flight read_flight(std::uintptr_t core) noexcept {
     std::int32_t count = 0;
     if (known == state && (!memory::peek(known + wf::known_air_count, count) || count < 0 || count > 100000)) count = 0;
     f.t = std::isfinite(step) && step > 0 && step < 1 ? static_cast<float>(count) * step : 0.0f;
+    f.known = known == state;
     f.ok = true;
     return f;
 }
@@ -887,8 +890,8 @@ bool reanchor_flight(PluginWarp& w, std::uintptr_t core) noexcept {
     const auto f = read_flight(core);
     if (!f.ok) return false;
     const float elapsed = static_cast<float>(GetTickCount64() - w.warped_at) / 1000.0f;
-    const float own = length(w.settle_speed[0]) + w.settle_given + 10.0f * std::clamp(elapsed, 0.0f, 3.0f);
-    const auto runaway = [&](float speed) { return speed > 2.0f * own && speed > own + 15.0f; };
+    const float own = length(w.settle_speed[0]) + w.settle_given + warp_speed::fall_most(elapsed, air_pull());
+    const auto runaway = [&](float speed) { return warp_speed::runaway(speed, own); };
     if (!runaway(length(f.speed_now()))) return false;
     Vec place{}, speed{};
     if (!memory::peek(w.settle_at[0] + wf::body_place, place) || !memory::peek(w.settle_at[0] + wf::body_velocity, speed)) return false;
@@ -2562,11 +2565,11 @@ void settle_plugin_warp(std::uintptr_t core) noexcept {
         // to a doorway across the map was seen at 200 to 720 m/s (2026-12-15).
         Vec board_kept{};
         bool board_ran = false;
-        // On the board the board's own are watched the whole settle, a fall's gain allowed (10 m/s a second): the game set the
-        // board's speed itself at 107 m/s in the third step after a warp of 170 m in the air, a write of its own waiting
-        // that this passed over, and the board was driven back across the gap (2026-12-16). A write waiting is looked at
-        // after the warp's own step (the warp's are taken in it).
-        const float fall_allowed = 10.0f * static_cast<float>(step) * step_length;
+        // On the board the board's own are watched the whole settle, a fall's gain allowed (warp_speed::fall_most): the game
+        // set the board's speed itself at 107 m/s in the third step after a warp of 170 m in the air, a write of its own
+        // waiting that this passed over, and the board was driven back across the gap (2026-12-16). A write waiting is
+        // looked at after the warp's own step (the warp's are taken in it).
+        const float fall_allowed = warp_speed::fall_most(static_cast<float>(step) * step_length, air_pull());
         if (step < 6 || (!w.settle_offboard && may_slow)) {
             for (std::size_t i = 0; i < (w.settle_offboard ? w.settle_count : std::min<std::size_t>(w.settle_count, 9)); ++i) {
                 if (i >= w.anchor_first && i < w.anchor_first + w.anchor_count) continue;
@@ -2580,7 +2583,7 @@ void settle_plugin_warp(std::uintptr_t core) noexcept {
                 // own, not both added.)
                 const float kept = std::sqrt(after[0] * after[0] + after[1] * after[1] + after[2] * after[2]);
                 const float own = (w.settle_offboard ? std::max(kept, w.settle_given) : kept + w.settle_given) + fall_allowed;
-                if (!(speed > 2.0f * own && speed > own + 15.0f)) continue;
+                if (!warp_speed::runaway(speed, own)) continue;
                 body_write(w.settle_at[i] + wf::body_velocity, after);
                 body_write(w.settle_at[i] + wf::body_flags, flags | wf::body_flag_velocity);
                 ++w.settle_did[1];
@@ -2934,6 +2937,7 @@ struct AirGravity {
     std::uintptr_t held{};     // physics thread: the record whose gravity is the trainer's now
     std::uintptr_t searches{}; // physics thread: the landing searches' gravity (below) the trainer wrote, 0 when stock
     unsigned let_go{};         // physics thread: the skater's steps the game's own gravity is still written for
+    float flight{};            // physics thread: the gravity (down) the flight in the air falls with, as last seen to; 0: none
     // The landing searches' gravity (0: factor), and how far the air animations keep the game's timing (0 .. 1).
     std::atomic<float> landing{}, timing{};
     // The rate that does it now, and what it was worked out from (physics thread).
@@ -2946,6 +2950,8 @@ AirGravity& air_gravity() {
     static auto* value = new AirGravity;
     return *value;
 }
+// How many times the game's gravity a fall may be under now, at least 1: what the limits on a fall's speed allow for.
+float air_pull() noexcept { return std::max(1.0f, air_gravity().factor.load(std::memory_order_relaxed)); }
 // The landing searches. Where a flight lands, and when, the game finds by walking trajectories through the world
 // (reckoning__set_launch 0x4752aa0 every 7 steps in the air, the grind searches 0x47fb08f, 0x4803148); the gravity of each
 // walk is copied from the trajectory query manager (the object at rva 0x7785da8, +0x30, (0, -9.8, 0)) into the query
@@ -2986,9 +2992,9 @@ void air_gravity_animation(AirGravity& g, std::uintptr_t core, float seconds, fl
     reader.verify();
     float countdown = output ? reader.value<float>(output, output_landing_countdown) : -1.0f;
     if (!std::isfinite(countdown) || countdown > 10.0f) countdown = -1.0f;
-    // (In Known Air alone is a landing planned.)
+    // (In Known Air alone is a landing planned; at the start of a record of it too, which the game makes anew every few steps.)
     const auto flight = read_flight(core);
-    air_timing::step(g.plan, seconds, flight.ok && flight.t > 0 ? countdown : -1.0f, flight.speed_now()[1], factor, landing);
+    air_timing::step(g.plan, seconds, flight.known ? countdown : -1.0f, flight.speed_now()[1], factor, landing);
     // (Paused: what still moves then is not this skater in the air.)
     g.animation_rate.store(seconds > 0 ? 1.0f + (g.plan.rate - 1.0f) * timing : 1.0f, std::memory_order_relaxed);
 }
@@ -3056,6 +3062,7 @@ void trainer_air_gravity(std::uintptr_t core) noexcept {
     };
     if (!holding && !g.let_go) {
         g.board = {};
+        g.flight = 0;
         return game_timing();
     }
     SourceLastError error;
@@ -3070,11 +3077,13 @@ void trainer_air_gravity(std::uintptr_t core) noexcept {
         if (const auto record = flight_record::of(core, bodies.context); record.trajectory) {
             const float wanted = game_gravity * factor;
             if (record.gravity != wanted) air_gravity_write(core, record, wanted);
+            g.flight = wanted;
             g.held = factor == 1 ? 0 : record.trajectory;
             if (factor != 1 && timing > 0) air_gravity_animation(g, core, bodies.seconds, factor, landing, timing);
             else game_timing();
         } else {
             g.held = 0;
+            g.flight = 0;
             // (None launched yet: the first launch is a plan made with this gravity.)
             g.plan.factor = factor;
             g.plan.rate = 1;
@@ -3537,7 +3546,7 @@ void loose_board_step(std::uintptr_t core, std::uint64_t step_number) noexcept {
                 const auto at = reader.value<Vec>(bodies.parts[i], wf::body_place);
                 if (!kept_place::finite(at)) continue;
                 const auto& sv = settle.speed[i];
-                const float speed = std::sqrt(sv[0] * sv[0] + sv[1] * sv[1] + sv[2] * sv[2]) + 9.81f * std::max(1.0f, air_gravity().factor.load(std::memory_order_relaxed)) * elapsed;
+                const float speed = std::sqrt(sv[0] * sv[0] + sv[1] * sv[1] + sv[2] * sv[2]) + 9.81f * air_pull() * elapsed;
                 const auto taken = settle.last_step[i];
                 const auto steps = step_number > taken && taken ? std::min<std::uint64_t>(step_number - taken, 30) : 1;
                 if (!doorways::loose::put_back(settle.last[i], at, settle.was[i], settle.now[i], speed, step_length * static_cast<float>(steps))) {
@@ -4185,6 +4194,11 @@ void set_push_speed(std::uintptr_t client, std::uintptr_t entity, float factor, 
     p.stock.store(stock > 1 && stock < 100 ? stock : 9.25f, std::memory_order_relaxed);
     p.factor.store(factor > 0.02f && factor <= 1.0e6f ? factor : 1.0f, std::memory_order_relaxed);
     p.expires.store(GetTickCount64() + 500, std::memory_order_release);
+}
+// (trainer_air_gravity, later in the step, writes it to a record made anew.)
+float known_air_gravity(float written) noexcept {
+    const float seen_to = air_gravity().flight;
+    return seen_to < 0 ? seen_to : written;
 }
 void set_air_gravity(std::uintptr_t client, std::uintptr_t entity, float factor, float landing, float timing) noexcept {
     auto& g = air_gravity();

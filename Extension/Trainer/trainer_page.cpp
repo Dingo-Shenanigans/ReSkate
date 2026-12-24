@@ -1086,12 +1086,13 @@ void trick_heights(SkateMenu &menu, const CallbacksV3 &callbacks, Page &p, const
                     trainer_command(menu, callbacks, std::format("option {} {:.2f}", option, edit));
                 } else editing = false;
             }
+            // (Over 0.005: the number is sent with two decimals, so what comes back may be 0.005 from what was typed.)
             if (!ImGui::IsItemActive() && editing && std::abs(value - edit) < 0.0051f * std::max(1.0f, std::abs(edit))) editing = false;
             ImGui::PopID();
             return true;
         };
         const bool gravity_shown = slider("Gravity", "gravity", view.gravity, p.gravity_edit, p.gravity_editing,
-                                          "Gravity in the air, on the board and on foot, and for a dropped board. 1 is the game's own. At 0.5 the same pop goes twice as high and hangs twice "
+                                          "Gravity in the air, on the board and on foot, and for a dropped board, from 0.02 to 20. 1 is the game's own. At 0.5 the same pop goes twice as high and hangs twice "
                                           "as long; at 2 you drop twice as fast. It acts in the air only: rolling down a hill, grinds and a bailed skater are the game's "
                                           "own. The game aims an air off a ramp back at the ramp with its own gravity, so with another gravity a vert air can come down "
                                           "somewhere else. It takes hold at once; ADVANCED GRAVITY times the tricks and landings for it.",

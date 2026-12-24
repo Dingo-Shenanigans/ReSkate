@@ -58,10 +58,11 @@ The game has switches of its own that it ships turned off. The trainer can turn 
 
 ## Gravity
 
-**Gravity** (TUNE > POP AND TRICKS) is gravity in the air, on the board and on foot, and for a dropped board, as a multiple of the game's own. Measured
-with a scripted ollie: x 0.5 falls at 5.5 m/s2 and the same pop goes 0.70 m for 1.05 s (the game's: 0.36 m, 0.58 s); x 1.5 falls
-at 15.8 m/s2. It acts in the air only: rolling downhill, grinds and a bailed skater keep the game's own. The game aims an air off
-a ramp back at the ramp with its own gravity, so with another gravity a vert air can come down somewhere else.
+**Gravity** (TUNE > POP AND TRICKS) is gravity in the air, on the board and on foot, and for a dropped board, as a multiple of the
+game's own, from 0.02 to 20. Measured with a scripted ollie: x 0.5 falls at 5.5 m/s2 and the same pop goes 0.70 m for 1.05 s (the
+game's: 0.36 m, 0.58 s); x 1.5 falls at 15.8 m/s2. It acts in the air only: rolling downhill, grinds and a bailed skater keep the
+game's own. The game aims an air off a ramp back at the ramp with its own gravity, so with another gravity a vert air can come
+down somewhere else.
 
 ## Stock, presets and your game's own settings
 
