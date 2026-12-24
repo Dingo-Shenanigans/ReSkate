@@ -2,6 +2,8 @@
 #include "air_timing.h"
 #include "flight_record.h"
 #include "loose_board.h"
+#include "plant_record.h"
+#include "plant_search.h"
 #include "warp_speed.h"
 #include "client_source_spawn.h"
 #include "skater_push.h"
@@ -618,6 +620,15 @@ void apply_plugin_velocity(std::uintptr_t core) noexcept {
             if (v.add) (void)add_offboard_velocity(state.trial.base, core, bodies.context, bodies.rig_wrapper, v.velocity);
             else (void)set_offboard_velocity(state.trial.base, core, bodies.context, bodies.rig_wrapper, v.velocity);
         }
+        // (A footplant or a boneless too flies the skater by a velocity of its own: it was at the old one again the next step.)
+        if (const auto plant = plant_record::of(core, bodies.context); plant.block) {
+            const auto at = plant.block + wf::plant_velocity;
+            std::array<float, 3> own{};
+            if (memory::peek(at, own) && std::isfinite(own[0]) && std::isfinite(own[1]) && std::isfinite(own[2]) && source_writable(at, sizeof(own))) {
+                for (std::size_t a = 0; a < 3; ++a) own[a] = v.add ? own[a] + v.velocity[a] : v.velocity[a];
+                (void)copy_to(at, own.data(), sizeof(own));
+            }
+        }
         if (!v.add) level_velocity_set(core, bodies.parts.data() + first, count - first, spin);
         // (Held: set again next step, as it would be by then under gravity alone.)
         if (bodies.offboard && !v.add && v.hold > 0) {
@@ -738,11 +749,13 @@ struct PluginWarp {
     std::array<float, 3> speed_was{};
     float speed_height{};
     float settle_given{}; // (the speed of a plugin's velocity waiting at the warp: given in the step after, not a runaway)
-    // (On the board.) Leveling out after the warp (level_half_life), the skater's up brought back to the world's: every physics step the skater is turned toward upright by what is left of its lean times (1 - 2^(-dt / half
-    // life)), at least 10 degrees a second, as a spin about the level axis added to every body's own (each body's
-    // velocity the turning's at its place about their middle); the spin given changes as the lean does. It ends upright
-    // (within a degree), landed or bailed (out of the air states 200 and 201), or after 1.5 s; the spin it added is then
-    // taken off. The skater's up: the direction in the pelvis's frame that was the world's up before the warp.
+    // (On the board.) Leveling out after the warp (level_half_life), the skater's up brought back to the world's: every
+    // physics step the skater is turned toward upright by what is left of its lean times (1 - 2^(-dt / half life)), at
+    // least 10 degrees a second, as a spin about the level axis added to every body's own (each body's velocity the
+    // turning's at its place about their middle); the spin given changes as the lean does. It ends upright (within a
+    // degree), landed or bailed (out of the air states, 200 to 299, and of the footplant or boneless it was warped in
+    // while its foot is off the ground), or after 1.5 s; the spin it added is then taken off. The skater's up: the direction in
+    // the pelvis's frame that was the world's up before the warp.
     std::atomic<std::uintptr_t> level_core{}; // (read before the lock is taken)
     std::uintptr_t level_body{}, level_owner{};
     std::uint64_t level_until{};
@@ -751,6 +764,12 @@ struct PluginWarp {
     std::array<Vec, 43> level_applied{}; // the spin added to each body so far (one with a write waiting is skipped a step)
     std::size_t level_steps{};
     std::uint32_t level_off_steps{}; // (ended: steps spent taking the spin off bodies that had a write waiting)
+    // The block (plant_record.h) of the footplant or boneless the skater was warped in, 0 once that is over: one begun since
+    // has its up and normal from the ground there, and they are left alone. And the last step's turn: about what, by how much
+    // (0: none), and the lean before it.
+    std::uintptr_t level_plant{};
+    Vec level_axis{};
+    float level_turn{}, level_lean{};
 };
 PluginWarp& plugin_warp() { static auto* value = new PluginWarp; return *value; }
 // The rigs whose motion call ran lately, and when (any thread: the physics jobs call it). On the board the game calls it
@@ -1940,6 +1959,7 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
         };
         std::array<Named, 128> named{};
         std::size_t named_count = 0;
+        const auto plant = plant_record::of(core, bodies.context);
         {
             std::uintptr_t contact{}, air{}, known_air{}, frames_object{}, hub{}, hub2{};
             if (!memory::peek(core + wf::core_contact, contact)) contact = 0;
@@ -1960,6 +1980,8 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
                 case wf::Object::frames: object = frames_object; break;
                 case wf::Object::context: object = bodies.context; break;
                 case wf::Object::hub2: object = hub2; break;
+                case wf::Object::plant: object = plant.block; break;
+                case wf::Object::plant_up: object = plant.up; break;
                 }
                 if (object & 7) object = 0;
                 for (std::size_t i = 0; i < f.count; ++i) {
@@ -2018,6 +2040,14 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
             const Vec out = n.kind == wf::Kind::place ? warped(w.turn, w.from, w.to, v) : turned(w.turn, v);
             (void)copy_to(n.at, out.data(), sizeof(out));
         }
+        // The ground a footplant was going for stays behind. Its foot not down yet, it pushes off along that ground's normal at
+        // the end all the same, and turned with the skater that is back into the surface it came out of: upward instead. Not
+        // begun yet, it does not begin on that ground.
+        if (const auto at = plant.block + wf::plant_normal; plant.up && plant.falls() && source_writable(at, sizeof(Vec))) {
+            const Vec upward{0, 1, 0};
+            (void)copy_to(at, upward.data(), sizeof(upward));
+        }
+        if (!bodies.offboard && !plant.block) plant_search::forget(core);
         // The kept speeds turned (those of the fields above left to them).
         if (!bodies.offboard || board_with)
             for (std::size_t i = 0; i < w.kept_speed_count; ++i) {
@@ -2338,6 +2368,8 @@ void apply_plugin_warp(std::uintptr_t core, bool in_motion = false) noexcept {
         w.level_steps = 0;
         w.level_off_steps = 0;
         w.level_applied = {};
+        w.level_plant = plant.block;
+        w.level_turn = 0;
         if (!bodies.offboard && w.level_half_life > 0 && turned(w.turn, Vec{0, 1, 0})[1] < 0.985f)
             for (std::size_t i = 0; i < count; ++i)
                 if (list[i].at == bodies.parts[31]) {
@@ -2726,27 +2758,44 @@ void level_plugin_warp(std::uintptr_t core) noexcept {
         for (std::size_t i = 0; i < w.settle_count; ++i)
             if (!memory::peek(w.settle_at[i] + wf::body_owner, owner) || owner != w.settle_owner[i]) return finish(false);
         if (GetTickCount64() >= w.level_until) return finish(true);
-        // In the air (the 2xx states) only. Not yet in it (a skater come out of a floor's opening may still be on the ground a
-        // step or two), it waits; landed after it, or bailed, it ends.
         std::uint32_t physics{};
         if (!memory::peek(w.settle_context + addr::skater_state::physics_state_offset, physics)) return finish(false);
-        if (physics < 200 || physics >= 300) {
-            if (physics >= 300 || w.level_steps > 0) return finish(true);
-            return;
-        }
         std::array<Vec, 3> rows{};
         std::uint32_t flags{};
-        if (!memory::peek(w.level_body + wf::body_flags, flags) || (flags & wf::body_flag_pose)) return; // (the warp's own pose not taken yet)
-        for (std::size_t r = 0; r < 3; ++r)
-            if (!memory::peek(w.level_body + wf::body_rows + r * 0x10, rows[r]) || !unit_row(rows[r])) return finish(true);
+        const bool posed = memory::peek(w.level_body + wf::body_flags, flags) && !(flags & wf::body_flag_pose); // (else the warp's own is not taken yet)
+        bool upright_known = posed;
+        for (std::size_t r = 0; r < 3 && upright_known; ++r) upright_known = memory::peek(w.level_body + wf::body_rows + r * 0x10, rows[r]) && unit_row(rows[r]);
         Vec up{};
         for (std::size_t r = 0; r < 3; ++r)
             for (std::size_t a = 0; a < 3; ++a) up[a] += w.level_local[r] * rows[r][a];
         const float up_length = std::sqrt(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
-        if (!(up_length > 0.5f)) return finish(true);
-        for (auto& u : up) u /= up_length;
-        const float angle = std::acos(std::clamp(up[1], -1.0f, 1.0f));
-        if (angle < 0.0174533f) return finish(true);
+        upright_known = upright_known && up_length > 0.5f;
+        if (upright_known) for (auto& u : up) u /= up_length;
+        const float angle = upright_known ? std::acos(std::clamp(up[1], -1.0f, 1.0f)) : 0.0f;
+        const auto plant = plant_record::of(core, w.settle_context);
+        if (plant.block != w.level_plant) w.level_plant = 0;
+        // What the footplant or boneless warped with the skater turns its board to, the one's up or the other's normal, is
+        // turned as far as the skater was since the last step: the board stays as it is to them. (The normal not with the foot
+        // down: it is the ground's there.)
+        if (w.level_plant && upright_known) {
+            const float by = std::clamp(w.level_lean - angle, 0.0f, std::exchange(w.level_turn, 0.0f));
+            const auto at = plant.up ? plant.up : plant.planted ? 0 : plant.block + wf::plant_normal;
+            Vec kept{};
+            if (by > 0 && at && memory::peek(at, kept) && std::isfinite(kept[0]) && std::isfinite(kept[1]) && std::isfinite(kept[2]) &&
+                source_writable(at, sizeof(kept))) {
+                kept = plant_record::turned_about(kept, w.level_axis, by);
+                (void)copy_to(at, kept.data(), sizeof(kept));
+            }
+        }
+        // In the air (the 2xx states, or the plant warped with the skater while its foot is off the ground) only. Not yet in
+        // it (a skater come out of a floor's opening may still be on the ground a step or two), it waits; landed after it, or
+        // bailed, it ends.
+        if ((physics < 200 || physics >= 300) && !(w.level_plant && plant.falls())) {
+            if ((physics >= 300 && !w.level_plant) || w.level_steps > 0) return finish(true);
+            return;
+        }
+        if (!posed) return;
+        if (!upright_known || angle < 0.0174533f) return finish(true);
         // (Every 6 steps the lean has to have shrunk by a tenth at least, the leveling's own rate taking off 40 percent and more:
         // a skater whose up does not follow the spin is not spun on.)
         if (w.level_steps == 0) w.level_checked = angle;
@@ -2768,6 +2817,9 @@ void level_plugin_warp(std::uintptr_t core) noexcept {
         const float rate = std::min(turn_by / dt, level_spin_most);
         const Vec spin{axis[0] / across * rate, 0.0f, axis[2] / across * rate};
         add_spin(spin);
+        w.level_axis = {axis[0] / across, 0.0f, axis[2] / across};
+        w.level_turn = rate * dt;
+        w.level_lean = angle;
         ++w.level_steps;
     } catch (...) { finish(false); }
 }
@@ -3744,7 +3796,19 @@ void doorway_step(std::uintptr_t core) noexcept {
                 std::uint8_t ragdoll{}, in_the_air{1};
                 const bool state_known = memory::peek(bodies.context + st::physics_state_offset, physics_state);
                 if (!bodies.offboard) {
-                    skater.grounded = state_known && std::find(st::board_air_states.begin(), st::board_air_states.end(), physics_state) == st::board_air_states.end();
+                    // (A footplant or a boneless falls while its foot is off the ground.)
+                    const auto plant = plant_record::of(core, bodies.context);
+                    skater.grounded = plant.block ? plant.planted
+                                                  : state_known && std::find(st::board_air_states.begin(), st::board_air_states.end(), physics_state) == st::board_air_states.end();
+                    // (What its flight falls with, which may be the trainer's: in Known Air, and in the physics air state
+                    // through a trick. Else not known: the world's.)
+                    std::uintptr_t flying{}, air{};
+                    std::uint8_t flies{};
+                    float down{};
+                    if (const auto flight = read_flight(core); flight.known) down = known_air_gravity(flight.gravity[1]);
+                    else if (memory::peek(core + wf::core_state_now, flying) && memory::peek(core + wf::core_air, air) && air && flying == air &&
+                             memory::peek(air + wf::air_flies, flies) && flies && !memory::peek(air + wf::air_gravity + 4, down)) down = 0;
+                    if (plausible_gravity(down)) skater.gravity = -down;
                 } else if (memory::peek(core + st::trick_state_offset, trick_state) && memory::peek(trick_state + st::offboard_state_offset, offboard) &&
                            memory::peek(offboard + st::ragdoll_offset, ragdoll) && memory::peek(offboard + st::in_the_air_offset, in_the_air)) {
                     skater.ragdoll = ragdoll != 0;

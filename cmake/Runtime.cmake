@@ -209,6 +209,7 @@ add_library(dingosdk_runtime SHARED
     Extension/Skater/client_source_spawn.cpp
     Extension/Skater/source_spawn_camera.cpp
     Extension/Skater/client_noclip.cpp
+    Extension/Skater/plant_search.cpp
     Extension/Skater/skater_push.cpp
     Extension/Skater/client_first_person.cpp
     Extension/Skater/client_debug.cpp

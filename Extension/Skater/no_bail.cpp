@@ -1,5 +1,6 @@
 #include "no_bail.h"
 #include "client_source_spawn.h"
+#include "plant_search.h"
 #include "pop_flight.h"
 #include "Extension/Skater/skater_events.h"
 #include "Engine/Game/Input/controller_bindings.h"
@@ -1210,7 +1211,10 @@ std::uint64_t __fastcall placement_update(std::uintptr_t self, std::uintptr_t ar
             active_before = dark_pop_read_byte(self + placement_active_offset, active) && active;
         }
     }
+    // (The game's search for the ground ahead of a footplant is this update: none in a doorway's opening, with Dark Pop or not.)
+    const auto look = plant_search::look_begins(self);
     const auto result = original ? original(self, arg, r8, r9) : 0;
+    plant_search::look_ends(self, look);
     if (!mine) return result;
     unsigned char active{}, applied{}, latched{};
     unsigned flags{};
@@ -1268,7 +1272,7 @@ bool start_dark_pop_hold(std::uintptr_t base) noexcept {
         std::array<unsigned char, 32> actual{};
         if (!read(base + check.contract.rva, actual) || actual != check.contract.bytes) {
             logging::log(logging::Level::warning, logging::Channel::skater,
-                "Dark Pop hold is unavailable: the {} did not match its fingerprint.", check.name);
+                "Dark Pop hold is unavailable: the {} did not match its fingerprint. A footplant held into a doorway plants on its opening.", check.name);
             return false;
         }
     }
@@ -1290,7 +1294,7 @@ bool start_dark_pop_hold(std::uintptr_t base) noexcept {
     }
     (void)hook_remove(target);
     logging::log(logging::Level::warning, logging::Channel::skater,
-        "Dark Pop hold hook setup failed (status {}); the hold is unavailable.", static_cast<LONG>(status));
+        "Dark Pop hold hook setup failed (status {}); the hold is unavailable, and a footplant held into a doorway plants on its opening.", static_cast<LONG>(status));
     return false;
 }
 // Before the original selector: arming, the 601 route and its stay, the pop guard, and the placement window.

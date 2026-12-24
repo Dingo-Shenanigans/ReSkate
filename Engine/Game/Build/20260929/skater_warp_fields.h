@@ -28,6 +28,8 @@ enum class Object : std::uint8_t {
     frames,  // the board's frames, [rig + 0x59b0] (launches.h)
     context, // the physics context, [core + 0x3c0]
     hub2,    // the third of the core's hub of state objects, [[core + 0x3b8] + 0x10] (core_hub)
+    plant,   // the block a footplant or a boneless flies the skater by, while the skater is in one (plant_place on)
+    plant_up, // the up a footplant turns its board to (footplant_up), while the skater is in one
 };
 struct Field {
     Object object;
@@ -42,7 +44,22 @@ struct Field {
 inline constexpr std::uintptr_t core_rig = rigid_bodies::core_rig, core_contact = 0x430, core_air = 0x2f8, core_known_air = 0x308, rig_frames = 0x59b0;
 // The sizes the core makes those two state objects with (0x1447be5d0: 0x990 for the air state, 0x4e0 for Known Air).
 inline constexpr std::size_t air_size = 0x990, known_air_size = 0x4e0;
-inline constexpr std::array<Field, 31> fields{{
+// The physics air state's own flight through a trick (below, its place and velocity): a byte, 1 while it flies, and its gravity.
+// The number is the one the trainer writes for on foot (launches.h: foot_gravity) when the trick starts in the state, the
+// game's own when the state was entered flying (0x14482be90).
+inline constexpr std::uintptr_t air_flies = 0x96d, air_gravity = 0x930;
+// The footplant (601, table 0x1465dadb0) and the boneless (602, 0x1465dac80), read 2026-12-23. Both step the skater with
+// 0x14481f630 from a block of their own: a place, the offset from it to the context's place, a velocity, the ground's normal
+// and a byte for the foot on the ground. Foot up, the next place is the centre of mass now moved on by that velocity and
+// gravity; foot down, the place of the step before counts too. The foot is looked for at every step with a ray along the
+// skater's own up. Left at the way in, a skater that went down through one floor's opening and came up out of another's went
+// on down, back into the opening and out of the world. The boneless keeps the block in its state object, the footplant in an
+// object of its own (the core's +0x3f8 too) with the up its board's frames are turned to, taken from the landing it went for
+// (0x1447fc910; zero once it is over, 0x1447fbeb0). A state makes its block anew when it starts.
+inline constexpr std::uintptr_t core_footplant = 0x378, core_boneless = 0x380;
+inline constexpr std::uintptr_t footplant_object = 0x48, footplant_block = 0x240, footplant_up = 0x150, boneless_block = 0x50;
+inline constexpr std::uint32_t plant_place = 0x0, plant_offset = 0x10, plant_velocity = 0x20, plant_normal = 0x30, plant_planted = 0x40;
+inline constexpr std::array<Field, 34> fields{{
     // The rig's record of its bodies (constructed in 0x4764d20 at rig + 0x2f20; filled from the bodies by 0x4776bb0 at the
     // start of each physics step): each body's place the step before, its velocity worked out from it, and the change in
     // that velocity. 0x47695e0 reads the velocities of the hips, the spine and the feet.
@@ -116,6 +133,10 @@ inline constexpr std::array<Field, 31> fields{{
     // tilt read the whole tilt as the input's jump.
     {Object::frames, 0x800, 4, 0x10, Kind::direction, true},
     {Object::frames, 0x860, 4, 0x10, Kind::direction, true},
+    // The plant's block: its place, then its offset, its velocity and the normal; and the footplant's up.
+    {Object::plant, plant_place, 1, 0x10, Kind::place, true},
+    {Object::plant, plant_offset, 3, 0x10, Kind::direction, true},
+    {Object::plant_up, 0x0, 1, 0x10, Kind::direction, true},
 }};
 // The skater's smoothed place (read 2026-12-16): a spring the animation side moves each step toward the place the hub
 // keeps (0x140ff6780 calls 0x141005030 on core + 0x4090), its place at +0, its velocity at +0x10 and an error it filters
