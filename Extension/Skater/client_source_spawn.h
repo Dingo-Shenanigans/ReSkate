@@ -119,16 +119,19 @@ bool client_motion_hook_active() noexcept;
 bool client_motion_writers_idle() noexcept;
 // Client thread: noclip and the park editor are off and no off-board boost holds the skater.
 bool client_debug_motion_clear() noexcept;
-// Trainer: gravity in the air on the board as a multiple of the game's own (1 leaves the skater alone). Publish every
-// client tick: it expires after 500 ms. `air_gravity_steps` counts the physics steps it acted on.
+// Trainer: gravity in the air on the board, and of the board on its own (dropped, or flung in a bail), as a multiple of the
+// game's own (1 leaves both alone). Publish every client tick: it expires after 500 ms.
 // landing: the gravity the game plans landings with, as a multiple of its own (0: the same as factor). timing: 0 the game's
 // own animation timing in the air, 1 the timing the flight would have at the game's gravity (air_animation_rate is the
 // rate that gives it, 1 on the ground).
+// Outside air_gravity_least to air_gravity_most, factor counts as 1 and landing as 0.
+inline constexpr float air_gravity_least = 0.02f, air_gravity_most = 20.0f;
 void set_air_gravity(std::uintptr_t client, std::uintptr_t entity, float factor, float landing = 0, float timing = 0) noexcept;
+// Physics thread. The gravity (down) the local skater's flight in Known Air falls with, `written` the one in its record: what
+// the trainer last wrote there while it sees to the flights, for the game may have made the record anew in this step with
+// another (its own, the landing's or the one before).
+float known_air_gravity(float written) noexcept;
 float air_animation_rate() noexcept;
-std::uint32_t air_gravity_steps() noexcept;
-// Trainer: the game has just launched a flight with this trajectory object (any skater's; any thread).
-void note_flight_record(std::uintptr_t trajectory) noexcept;
 // The trainer's pump power: speed added for as long as the skater pumps a transition, sized so
 // that `factor` 2 is about one more of the game's own pumps (1 leaves the game alone, under 1
 // takes speed away). `pumping` is the game's own word on whether the skater is pumping this tick.

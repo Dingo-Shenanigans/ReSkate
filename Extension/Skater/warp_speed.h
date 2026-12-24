@@ -21,4 +21,9 @@ inline float held(const Vec& before, const Vec& now, float drop) noexcept {
     const float could = std::sqrt(had + 2 * gravity * std::clamp(drop, 0.0f, 5.0f));
     return level > could + gain_most ? could / level : 1.0f;
 }
+// The most a fall may have added to a speed `seconds` after a warp (3 at most), at `pull` x the game's gravity (1 at least).
+inline float fall_most(float seconds, float pull) noexcept { return 10.0f * std::max(1.0f, pull) * std::clamp(seconds, 0.0f, 3.0f); }
+// Whether a body goes at a speed it cannot have come to by itself from `own`, what it had and what a fall may have added: over
+// twice that, and 15 m/s more.
+inline bool runaway(float speed, float own) noexcept { return speed > 2.0f * own && speed > own + 15.0f; }
 } // namespace dingosdk::warp_speed

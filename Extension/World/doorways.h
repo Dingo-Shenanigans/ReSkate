@@ -48,7 +48,9 @@ struct End {
 // What the plugin chooses. The defaults make a doorway that works as one (the level opened in it, the skater carried
 // through, kept from going back in at once); every other change to the game's own physics is off unless chosen.
 struct Options {
-    bool holes{true};              // open the level's collision in the openings near the skater, so it reaches the surface
+    // Open the level's collision in the openings near the skater, so it reaches the surface; and no footplant comes down on
+    // one, nor on an object left solid in it (plant_search.h).
+    bool holes{true};
     // (with holes) The ground under a skater off its board is open in the openings too: on foot the game stands a skater
     // on what a ray straight down meets, which is the floor across the opening otherwise, and it stood on a floor's
     // opening without going through it.
@@ -114,6 +116,12 @@ struct State {
 };
 State state(std::string_view owner);
 
+// Any thread: whether `place`, met on a surface facing `normal` by what a skater's rig casts (`ray_query`:
+// offboard_flight.h's rig_ray_query), is on the face of an end the local skater can go in by, over its opening: nothing is
+// there for it to come down on. From near or far, and whether or not its centre is to pass there too. False for another
+// skater's, for the far side of what the end is on, and where the end is solid (holes off, shut, no room at the way out).
+bool in_opening(std::uintptr_t ray_query, const Vec& place, const Vec& normal) noexcept;
+
 // Physics thread, each step of the local skater, before a waiting warp is carried out. True with the warp to ask for (a
 // point p of the skater to turn * (p - from) + to; turn row-major) and the velocity to give it after when it went
 // through an end.
@@ -150,8 +158,11 @@ struct Skater {
     std::uintptr_t ray_query{};
     // Off its board, its body a ragdoll (turned whole, as on the board).
     bool ragdoll{};
-    // On the ground in this step (on the board not in an air state; off it, not in the air): no gravity is taken out.
+    // On the ground in this step (on the board not in an air state, nor in a footplant or a boneless with its foot up; off it,
+    // not in the air): no gravity is taken out.
     bool grounded{};
+    // The gravity it falls with, m/s^2 down (0, not known: the world's).
+    float gravity{};
     // The game's physics step: its length (s; 0, not known: the time between looks is taken) and a count of the
     // skater's steps (+1 every step, looked at or not), by which steps not looked at between two looks are told.
     float step_seconds{};

@@ -8,7 +8,6 @@
 #include "Engine/Core/Platform/memory.h"
 #include "Extension/UI/NativeMenu/native_menu_data.h"
 #include <chrono>
-#include <cmath>
 #include <mutex>
 
 namespace dingosdk::multiplayer {
@@ -115,9 +114,8 @@ std::optional<double> replay_playhead(std::uintptr_t base) noexcept {
     if (!base || !replay_editor_open(base)) return std::nullopt;
     double seconds = 0;
     if (!memory::peek(base + r::playhead, seconds)) return std::nullopt;
-    // A double in seconds (read in the game, 2026-11-28: 35.055 while the editor showed a clip of that length, then
-    // counting down and up by a second a second as it was scrubbed and played). Anything else is not a time.
-    if (!std::isfinite(seconds) || seconds < 0.0 || seconds > 7200.0) return std::nullopt;
+    // A double in seconds, counting down and up by a second a second as the clip is scrubbed and played (read in the game).
+    if (!replay_time_plausible(seconds)) return std::nullopt;
     return seconds;
 }
 } // namespace dingosdk::multiplayer

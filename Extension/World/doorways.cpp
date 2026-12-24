@@ -71,7 +71,7 @@ constexpr std::uint64_t measure_every_ms = 500, measure_moved_ms = 100;
 // An end is opened behind its surface for this long after the skater was last seen in front of it coming to its opening.
 constexpr std::uint64_t came_in_ms = 1000;
 constexpr std::uint64_t skip_most_ms = 100; // a skater far from both ends is not looked at for up to this long
-constexpr float gravity = 9.81f;      // the world's, m/s^2 down (the game's on the board and off it)
+constexpr float gravity = 9.81f;      // the world's, m/s^2 down (Skater::gravity where the skater's is another)
 constexpr float side_out = 0.5f;      // (unstick) what is round a way out is measured this far in front of it, m
 constexpr float side_more = 1.5f;     // and this far past its rectangle's larger half size, m
 constexpr float body_round = 0.1f;    // (unstick, exit_centring) a body's own half size, m
@@ -313,6 +313,7 @@ LoosePhysics loose_physics;
 std::atomic<std::uint32_t> loose_crossings{0}; // (said by the client thread)
 std::atomic<std::uintptr_t> skater_rays{0}; // the skater's ray query object, as the last step was given it
 std::atomic<std::uint64_t> active_until{0};
+std::array<std::atomic<std::uint64_t>, 2> solid_until{}; // Owner's closed_until, for the other threads
 
 struct Owner {
     std::mutex mutex;
@@ -374,6 +375,7 @@ std::string set(std::string_view owner, const End& a, const End& b, const Option
         o.crossings_said = crossings.load(std::memory_order_acquire);
         o.refusals_said = refusals.load(std::memory_order_acquire);
         o.closed_until = {};
+        for (auto& s : solid_until) s.store(0, std::memory_order_relaxed);
         o.told_until = {}, o.in_front_at = {}, o.blocked_said = {-1, -1}, o.near_said_at = 0;
         o.loose_front_at = {}, o.loose_said = loose_crossings.load(std::memory_order_relaxed);
         o.why.clear();
@@ -663,7 +665,8 @@ bool step_loose(const Loose& thing, LooseCrossing& out) noexcept {
         out.out_point = b.point, out.out_normal = b.normal;
         // Its speed as the skater's (step): what gravity gave it after its centre passed a floor's surface, falling into
         // it, taken out before the turn and given back after times loop_gain, then the way out's least and most and the
-        // safety limit. Turned whole, a board falling between two floors' openings came out faster every pass.
+        // safety limit. Turned whole, a board falling between two floors' openings came out faster every pass. (The world's
+        // gravity, also under the trainer's: what the engine's gave it too much in this step is still on it, loose_board.h.)
         float after = 0.0f;
         if (had_last && d0 > 0 && d1 < 0 && a.normal[1] > t.floor_cos) after = since * (-d1 / (d0 - d1));
         const Vec fallen{0.0f, -gravity * std::clamp(after, 0.0f, 0.1f), 0.0f};
@@ -696,6 +699,26 @@ bool step_loose(const Loose& thing, LooseCrossing& out) noexcept {
 }
 void loose_placed(const Vec& centre) noexcept {
     if (std::isfinite(centre[0]) && std::isfinite(centre[1]) && std::isfinite(centre[2])) loose_physics.last = centre;
+}
+bool in_opening(std::uintptr_t ray_query, const Vec& place, const Vec& normal) noexcept {
+    if (!ray_query || ray_query != skater_rays.load(std::memory_order_relaxed)) return false;
+    const float nl = length(normal);
+    if (!std::isfinite(nl) || nl <= 0.0f) return false;
+    Table t;
+    const auto now = GetTickCount64();
+    if (!newest_table(t) || now >= t.until || !t.holes_on) return false;
+    for (std::size_t i = 0; i < 2; ++i) {
+        if (now < solid_until[i].load(std::memory_order_relaxed) || way_out_blocked(t, static_cast<int>(1 - i))) continue;
+        // (As far as the level is opened there, tick, and facing the way the end does: the top of a deck with an end under it
+        // faces the other way, and the ground by a wall's across it.)
+        const auto& e = t.ends[i];
+        const Vec rel = sub(place, e.point);
+        const float d = dot(rel, e.normal);
+        if (d <= hole_front && d >= -unseen_most && std::abs(dot(rel, e.right)) < e.half_width + hole_more &&
+            std::abs(dot(rel, e.up)) < e.half_height + hole_more && dot(normal, e.normal) >= hole_facing(e, t.floor_cos) * nl)
+            return true;
+    }
+    return false;
 }
 bool step(const Skater& skater, Crossing& out) noexcept {
     skater_rays.store(skater.ray_query, std::memory_order_relaxed);
@@ -882,7 +905,7 @@ bool step(const Skater& skater, Crossing& out) noexcept {
         // openings came out of the lower faster every pass. On the ground the ground held it up: nothing to take out.
         float after = 0.0f;
         if (rule == 0 && !skater.grounded) after = swept ? step_elapsed * (1.0f - d0 / (d0 - d1)) : -d1 / std::max(approach, 0.5f);
-        const Vec fallen{0.0f, -gravity * std::clamp(after, 0.0f, 0.1f), 0.0f};
+        const Vec fallen{0.0f, -(skater.gravity > 0 ? skater.gravity : gravity) * std::clamp(after, 0.0f, 0.1f), 0.0f};
         Vec speed = add(carried(a, b, sub(velocity, fallen)), mul(fallen, t.options.loop_gain));
         const float least = t.least_out[1 - i], most = t.most_out[1 - i];
         const float out_speed = dot(speed, b.normal);
@@ -1293,6 +1316,7 @@ void tick(std::uintptr_t base) noexcept {
         Moving m{};
         const bool measured = moving.read(m);
         const bool unread = !measured && moving.newest.load(std::memory_order_relaxed) != 0;
+        for (std::size_t i = 0; i < 2; ++i) solid_until[i].store(o.closed_until[i], std::memory_order_relaxed);
         if (held && o.table.holes_on && measured && m.at + 500 > now) {
             const Vec middle = m.middle;
             const Vec speed = m.speed;

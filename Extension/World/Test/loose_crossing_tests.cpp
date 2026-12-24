@@ -1,5 +1,5 @@
-// A loose thing (the skater's board) through a pair of doorways, as doorways::step_loose sees it: the real code, with what
-// it would ask of the game answered here. Timed by the real clock, every step taken at once: an end shut after something
+// A loose thing (the skater's board) through a pair of doorways, as doorways::step_loose sees it, the skater's own fall between
+// two floors' (step) and what is in an opening (in_opening): the real code, with what it would ask of the game answered here. Timed by the real clock, every step taken at once: an end shut after something
 // came out of it stays shut for all of a run.
 #include "Extension/World/doorways.h"
 #include "Extension/World/loose_rules.h"
@@ -16,9 +16,15 @@
 #include <string>
 
 namespace dingosdk {
-PluginWarpReport plugin_warp_report() noexcept { return {}; }
-bool local_surface_ready() { return false; }
-std::optional<std::array<float, 3>> local_surface_hit(const std::array<float, 3>&, const std::array<float, 3>&) { return std::nullopt; }
+namespace {
+std::uint32_t warps_done = 0;
+bool walled_in = false; // everything met a third of the way along a ray; else no ray cast
+}
+PluginWarpReport plugin_warp_report() noexcept { return {.done = warps_done}; }
+bool local_surface_ready() { return walled_in; }
+std::optional<std::array<float, 3>> local_surface_hit(const std::array<float, 3>& from, const std::array<float, 3>& to) {
+    return std::array<float, 3>{from[0] + (to[0] - from[0]) / 3, from[1] + (to[1] - from[1]) / 3, from[2] + (to[2] - from[2]) / 3};
+}
 namespace world_holes {
 bool available() noexcept { return true; }
 std::string set_holes(std::string_view, std::span<const Hole>) { return {}; }
@@ -255,6 +261,80 @@ void a_slow_board_by_a_lying_skater() {
             end("test");
         }
 }
+// The skater falling into one floor's opening and thrown up out of another: as fast up at the surface as it came down to it,
+// whatever gravity it falls with. (The game's taken off a flight under the trainer's, a fall between the two was a little
+// slower or faster every pass.)
+void a_skater_between_floors_at_any_gravity() {
+    float x = 0; // (each fall at a place of its own: the last one's is over)
+    for (const float seconds : {1.0f / 30, 1.0f / 60})
+        for (const float given : {0.0f, 9.8f * 0.165f, 9.8f, 9.8f * 3})
+            for (const float high : {0.02f, 0.08f, 0.14f}) {
+                x += 10;
+                hold({{x, 0, 0}, {0, 1, 0}, {1, 0, 0}, 1.0f, 1.0f}, {{x, 0, 40}, {0, 1, 0}, {1, 0, 0}, 1.0f, 1.0f}, 150);
+                const float pull = given > 0 ? given : 9.81f; // (0: not known, the world's)
+                std::array<Vec, 1> speed{{{0, -10, 0}}};
+                Skater s;
+                s.on_board = s.centre_known = true, s.centre = {x, high, 0}, s.root = {x, high - 0.9f, 0};
+                s.velocities = speed, s.gravity = given, s.step_seconds = seconds, s.step_number = 1;
+                Crossing c;
+                check(!step(s, c), "over it: not through yet");
+                speed[0][1] -= pull * seconds;
+                const float down = -speed[0][1] * seconds, after = seconds * (down - high) / down;
+                s.centre[1] -= down, s.root[1] -= down, ++s.step_number;
+                check(step(s, c) && c.set_velocity, "through the floor's opening");
+                check(!c.add_velocity, "its whole speed is given");
+                const float up = c.velocity[1];
+                check(std::abs(up - (-speed[0][1] - 2 * pull * after)) < 0.01f, "as fast up as down, gravity " + std::to_string(pull) + ": " + std::to_string(up));
+                end("test");
+            }
+}
+void nothing_to_plant_on_in_an_opening() {
+    const End floor{{200, 0, 0}, {0, 1, 0}, {1, 0, 0}, 1.0f, 1.0f}, wall{{200, 5, 40}, {0, 0, 1}, {1, 0, 0}, 1.0f, 1.0f};
+    constexpr Vec up{0, 1, 0};
+    const auto rays = std::uintptr_t{0x1000};
+    hold(floor, wall, 150);
+    tick(0);
+    check(!in_opening(rays, {200, 0, 0}, up), "no skater known yet: not told");
+    std::array<Vec, 1> speed{{{0, -10, 0}}};
+    Skater s;
+    s.on_board = s.centre_known = true, s.centre = {200, 4, 0}, s.root = {200, 3.1f, 0};
+    s.velocities = speed, s.step_seconds = dt, s.step_number = 1, s.ray_query = rays;
+    Crossing c;
+    check(!step(s, c), "above it");
+    check(in_opening(rays, {200, 0, 0}, up) && in_opening(rays, {200.9f, 0.01f, -0.9f}, up), "in the floor's opening, from afar");
+    check(!in_opening(rays, {201.3f, 0, 0}, up), "the floor beside it is there");
+    check(!in_opening(rays, {200, 0.5f, 0}, up), "and what stands on it");
+    check(!in_opening(rays, {200, 0, 0}, {1, 0, 0}), "and what faces another way");
+    check(!in_opening(rays, {200, 0, 0}, {0, 0, 0}), "and a zero normal");
+    check(!in_opening(rays, {200, -0.3f, 0}, {0, -1, 0}), "and the far side of what the opening is in");
+    check(in_opening(rays, {200, 5, 40}, {0, 0, 1}), "in the wall's");
+    check(!in_opening(rays, {200, 4.1f, 40.2f}, up), "the ground in front of the wall is there");
+    check(!in_opening(rays + 8, {200, 0, 0}, up) && !in_opening(0, {200, 0, 0}, up), "another skater's: it is not opened to that one");
+    // Through the floor's: put out in front of the wall's, which is solid for a while.
+    s.centre[1] = 0.1f, s.root[1] = -0.8f, ++s.step_number;
+    check(!step(s, c), "just over it");
+    s.centre[1] = -0.1f, s.root[1] = -1.0f, ++s.step_number;
+    check(step(s, c), "through the floor's opening");
+    ++dingosdk::warps_done;
+    tick(0);
+    check(!in_opening(rays, {200, 5, 40}, {0, 0, 1}) && in_opening(rays, {200, 0, 0}, up), "the way out shut, the way in not");
+    end("test");
+    check(!in_opening(rays, {200, 0, 0}, up), "no doorways: no opening");
+    Options options;
+    options.holes = false;
+    check(set("test", floor, wall, options).empty(), "held without holes");
+    check(!in_opening(rays, {200, 0, 0}, up), "not opened: the surface is there");
+    // No room at either way out: nothing goes in, and both surfaces are solid.
+    options.holes = true;
+    dingosdk::walled_in = true;
+    check(set("test", floor, wall, options).empty(), "held with holes");
+    check(in_opening(rays, {200, 0, 0}, up) && in_opening(rays, {200, 5, 40}, {0, 0, 1}), "the room not measured yet: both open at once");
+    tick(0);
+    check(set("test", floor, wall, options).empty(), "held on");
+    check(!in_opening(rays, {200, 0, 0}, up), "no room at the way out: the surface is there");
+    dingosdk::walled_in = false;
+    end("test");
+}
 }
 
 int main() {
@@ -269,6 +349,8 @@ int main() {
         a_board_rolls_round_between_close_walls();
         a_body_the_game_put_back();
         a_slow_board_by_a_lying_skater();
+        a_skater_between_floors_at_any_gravity();
+        nothing_to_plant_on_in_an_opening();
     } catch (const std::exception& e) {
         std::cerr << "FAILED: " << e.what() << '\n';
         return 1;

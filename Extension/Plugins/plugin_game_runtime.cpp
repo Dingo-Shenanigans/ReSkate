@@ -87,6 +87,7 @@
 #include "Extension/Console/commands.h"
 #include "Extension/Settings/local_gameplay_settings.h"
 #include "Extension/Skater/physics_tuning.h"
+#include "Extension/Skater/plant_search.h"
 #include "Engine/Game/Multiplayer/session_competition.h"
 #include "Extension/UI/NativeMenu/throwdown_menu.h"
 #include <filesystem>
@@ -256,6 +257,7 @@ static void tick_skater_warp() noexcept {
 }
 void tick_body_follow() noexcept {
     tick_skater_warp();
+    if (doorways::active()) plant_search::say();
     if (doorways::active() || doorways::unsaid()) doorways::tick(reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)));
     if (owned_bodies::following()) owned_bodies::follow_check(follow_facts());
     // One line per tick that saw an end: how many of the skater's steps the follow that ended last

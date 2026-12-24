@@ -405,6 +405,27 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS AND WIN32)
     add_executable(dingosdk_kept_place_tests Extension/Skater/Test/kept_place_tests.cpp)
     target_include_directories(dingosdk_kept_place_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME skater_kept_place COMMAND dingosdk_kept_place_tests)
+    # The record a skater on the board follows in the air, which the trainer's gravity is written to (flight_record.h), and
+    # how fast its animations run then (air_timing.h).
+    add_executable(dingosdk_flight_record_tests Extension/Skater/Test/flight_record_tests.cpp)
+    target_include_directories(dingosdk_flight_record_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME skater_flight_record COMMAND dingosdk_flight_record_tests)
+    # The footplant or the boneless a warp takes the skater out of, and what the warp carries of it (plant_record.h).
+    add_executable(dingosdk_plant_record_tests Extension/Skater/Test/plant_record_tests.cpp)
+    target_include_directories(dingosdk_plant_record_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME skater_plant_record COMMAND dingosdk_plant_record_tests)
+    # The ground the game finds ahead for a footplant, and how it is made none in a doorway's opening (plant_search.h).
+    add_executable(dingosdk_plant_search_tests Extension/Skater/Test/plant_search_tests.cpp)
+    target_include_directories(dingosdk_plant_search_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME skater_plant_search COMMAND dingosdk_plant_search_tests)
+    # How long a Dark Pop has left in the air, whatever gravity its curve falls with (pop_flight.h).
+    add_executable(dingosdk_pop_flight_tests Extension/Skater/Test/pop_flight_tests.cpp)
+    target_include_directories(dingosdk_pop_flight_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME skater_pop_flight COMMAND dingosdk_pop_flight_tests)
+    # The skater's board on its own, dropped or flung, under the trainer's gravity (loose_board.h).
+    add_executable(dingosdk_loose_board_tests Extension/Skater/Test/loose_board_tests.cpp)
+    target_include_directories(dingosdk_loose_board_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME skater_loose_board COMMAND dingosdk_loose_board_tests)
     # The camera a world shader's picture is found with (picture_camera.h): the renderer's own view while it is this picture's.
     add_executable(dingosdk_picture_camera_tests Extension/UI/Overlay/Test/picture_camera_tests.cpp)
     target_include_directories(dingosdk_picture_camera_tests PRIVATE "${PROJECT_SOURCE_DIR}")
@@ -668,8 +689,8 @@ if(DINGOSDK_BUILD_PLUGIN_TESTS)
     endforeach()
 endif()
 if(DINGOSDK_BUILD_PLUGIN_TESTS AND WIN32)
-    # A loose thing through a pair of doorways (Extension/World/doorways.cpp's step_loose), what it asks of the game
-    # answered by the test.
+    # A loose thing and the skater through a pair of doorways (Extension/World/doorways.cpp's step_loose and step) and what
+    # is in an opening (in_opening), what they ask of the game answered by the test.
     add_executable(dingosdk_loose_crossing_tests Extension/World/Test/loose_crossing_tests.cpp Extension/World/doorways.cpp)
     target_include_directories(dingosdk_loose_crossing_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(dingosdk_loose_crossing_tests PRIVATE dingosdk_logging)

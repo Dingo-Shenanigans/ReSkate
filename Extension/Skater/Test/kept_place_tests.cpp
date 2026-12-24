@@ -79,6 +79,13 @@ int main() {
     constexpr float nan = std::numeric_limits<float>::quiet_NaN();
     expect(held({nan, 0, 5.0f}, {0, 0, 9.0f}, 0) == 1.0f && held({0, 0, 5.0f}, {0, 0, nan}, 0) == 1.0f, "a speed not known is left");
 
+    // A fall after a warp, from slow, is no runaway whatever the gravity; what the game made of a speed across the gap is.
+    using dingosdk::warp_speed::fall_most, dingosdk::warp_speed::runaway;
+    for (const float pull : {0.02f, 0.165f, 1.0f, 3.0f, 20.0f})
+        for (float t = 0; t < 3; t += 1.0f / 60) expect(!runaway(0.5f + 9.8f * pull * t, 0.5f + fall_most(t, pull)), "a fall is let go on");
+    expect(runaway(107, 8 + fall_most(0.1f, 1)) && runaway(107, 8 + fall_most(0.1f, 3)), "a speed out of nowhere is not");
+    expect(runaway(0.5f + 9.8f * 3 * 0.9f, 0.5f + fall_most(0.9f, 1)), "three times the gravity is more than the game's gives");
+
     if (!failures) std::printf("kept place tests passed\n");
     return failures ? 1 : 0;
 }

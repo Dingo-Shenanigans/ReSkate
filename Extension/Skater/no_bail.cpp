@@ -1,4 +1,7 @@
 #include "no_bail.h"
+#include "client_source_spawn.h"
+#include "plant_search.h"
+#include "pop_flight.h"
 #include "Extension/Skater/skater_events.h"
 #include "Engine/Game/Input/controller_bindings.h"
 #include "Engine/Core/Hooks/hooks.h"
@@ -456,11 +459,12 @@ constexpr std::uintptr_t context_gate_a_offset = 0x18c0, context_gate_b_offset =
 // (0x47d8f22: [[core+0x3b8]+0x10]+0xd8), set at the known-air (201) entry (2.0 test: 0.32-0.41 s on flat-ground pops that
 // physics would have carried 1.0-1.6 s; the game put the skater in a ground state at 0.5 s with the board still rising
 // at +1..+4 m/s) and decremented by dt. On a pop's flight the countdown is floored at the ballistic time left from the
-// launch velocity (2 v / g - elapsed, flat ground), never lowered, until the board's vertical velocity reads well above
-// free fall (contact) or the flight ends.
-constexpr float dark_pop_gravity = 9.81f;
+// launch velocity (pop_flight.h, flat ground), never lowered, until the flight ends.
+constexpr float dark_pop_gravity = pop_flight::engine_gravity;
+// How fast a flight along a launch block's curve falls, m/s^2 down: at the curve's own gravity, which may be the trainer's.
+constexpr float dark_pop_fall(float curve_gravity) noexcept { return curve_gravity < -0.1f ? -curve_gravity : dark_pop_gravity; }
 constexpr float dark_pop_full_flight_min_v = 1.0f;        // m/s: no floor below this launch velocity
-constexpr float dark_pop_full_flight_cap = 3.0f;          // s: never floor past this
+constexpr float dark_pop_full_flight_cap = 3.0f;          // s: never floor past this (nor past dark_pop_pop_ms)
                // 1.9: resting this many chooser calls in a row before a timed-out landing is caught
 // 1.8 board freeze: the board body's transform (three axis rows +0x20/+0x30/+0x40 and the position row +0x50; the up
 // axis is +0x34) is taken on the first sink tick and written back, with the velocity zeroed, on every later one.
@@ -473,7 +477,7 @@ struct DarkPopFlag { std::uintptr_t offset; unsigned mask; };
 // +0x13d4 bit 0x100 (the dismount request). The landing stage is +0x13c8 bit 0x4000000.
 constexpr DarkPopFlag dark_pop_bail_flags[] = {{0x13c4, 0x8000}, {0x13c8, 0x2c000}, {0x13cc, 0x400}, {0x13d4, 0x100}};
 constexpr unsigned dark_pop_landing_stage = 0x4000000;
-constexpr std::uint64_t dark_pop_pop_ms = 2500;      // the longest a pop's flight is protected if its landing is missed
+constexpr std::uint64_t dark_pop_pop_ms = 3000;      // the longest a pop's flight is protected if its landing is missed: as long as dark_pop_full_flight_cap
 constexpr std::uintptr_t context_signals_offset = 0x13d0; // context word holding the animation signals A (bit 29) and B (bit 30)
 // Unpatch (0.10.0). By field identity, 0.32.0 removed a third graph output ("X", old 0x13d0 bit 29) and
 // renumbered the other two: old bit 30 = new bit 29 ("A"), old bit 31 = new bit 30 ("B"). The old
@@ -630,6 +634,7 @@ struct DarkPop {
     // countdown the game had at the 201 entry, calls floored, why it stopped; the same at the last pop landing.
     std::atomic<bool> full_flight{true}, flight_live{};
     std::atomic<float> flight_v0{}, flight_total{}, flight_found{9.0f}, last_flight_v0{}, last_flight_total{}, last_flight_found{9.0f};
+    std::atomic<float> flight_up{}, flight_high{}, flight_at{}, flight_fall{}; // what its total was worked out from: the pop `flight_at` s on, and the gravity since
     std::atomic<float> flight_launch{}; // 2.1.1: the pop's vertical velocity, the largest seen on its 200 ticks (the second air tick carries it)
     std::atomic<unsigned> flight_floors{}, flight_stop{}, last_flight_floors{}, last_flight_stop{}; // stop: 0 running, 1 time, 3 left 201, 4 cap (2 contact: dropped in 2.1.1)
     std::atomic<unsigned> hold_landing_ticks{}, last_hold_landing_ticks{};
@@ -901,7 +906,7 @@ bool dark_pop_reaim_curve(const Owner& owner, unsigned tick) noexcept {
     if (!read(owner.context + context_position_offset, pos) || !read(owner.context + context_velocity_offset, cvel) || !read(block + jump_block_curve_gravity_offset, gravity))
         return skip("the position, velocity or gravity was not readable");
     for (std::size_t i = 0; i < 3; ++i)
-        if (!std::isfinite(pos[i]) || !std::isfinite(cvel[i]) || !std::isfinite(gravity[i]) || std::abs(pos[i]) > 100000.0f || std::abs(cvel[i]) > 1000.0f || std::abs(gravity[i]) > 100.0f)
+        if (!std::isfinite(pos[i]) || !std::isfinite(cvel[i]) || !std::isfinite(gravity[i]) || std::abs(pos[i]) > 100000.0f || std::abs(cvel[i]) > 1000.0f || std::abs(gravity[i]) > 250.0f)
             return skip("the position, velocity or gravity read wrong");
     // Vertical: the board body's, when it reads as rising (the lift wrote the bodies; the context's own estimate spikes
     // for a few ticks after the lift); else the context's.
@@ -914,13 +919,15 @@ bool dark_pop_reaim_curve(const Owner& owner, unsigned tick) noexcept {
     const float vy = body_vy < 8.5f && body_vy > reaim_min_vy ? body_vy : cvel[1];
     if (!(vy > reaim_min_vy)) return skip("the body was not rising");
     const std::array<float, 4> vel{cvel[0], vy, cvel[2], 0.0f};
-    // Frames left: the pop's own ballistic time (full flight's launch) minus the time since the pop, else from vy.
+    // Frames left: what the pop's own ballistic flight (full flight's launch) has left, else from vy; with the gravity
+    // it flies on with (the curve may have been made anew in this step, with the landing's).
+    const float fall = dark_pop_fall(known_air_gravity(gravity[1]));
     LARGE_INTEGER clock{};
     QueryPerformanceCounter(&clock);
     const float elapsed = dark_pop_seconds(clock.QuadPart - d.pop_start.load(std::memory_order_relaxed));
     const float v0 = d.flight_launch.load(std::memory_order_relaxed);
-    float left = v0 >= dark_pop_full_flight_min_v ? 2.0f * v0 / dark_pop_gravity - elapsed : 2.0f * vy / dark_pop_gravity;
-    if (!std::isfinite(left) || left < 2.0f * vy / dark_pop_gravity) left = 2.0f * vy / dark_pop_gravity;
+    float left = v0 >= dark_pop_full_flight_min_v ? pop_flight::air_left(v0, elapsed, fall) : 2.0f * vy / fall;
+    if (!std::isfinite(left) || left < 2.0f * vy / fall) left = 2.0f * vy / fall;
     const unsigned frames = std::clamp(static_cast<unsigned>(std::lround(left / dt)), reaim_min_frames, reaim_max_frames);
     // The curve: start where the context is, at the body's velocity.
     for (std::size_t i = 0; i < 4; ++i)
@@ -1204,7 +1211,10 @@ std::uint64_t __fastcall placement_update(std::uintptr_t self, std::uintptr_t ar
             active_before = dark_pop_read_byte(self + placement_active_offset, active) && active;
         }
     }
+    // (The game's search for the ground ahead of a footplant is this update: none in a doorway's opening, with Dark Pop or not.)
+    const auto look = plant_search::look_begins(self);
     const auto result = original ? original(self, arg, r8, r9) : 0;
+    plant_search::look_ends(self, look);
     if (!mine) return result;
     unsigned char active{}, applied{}, latched{};
     unsigned flags{};
@@ -1262,7 +1272,7 @@ bool start_dark_pop_hold(std::uintptr_t base) noexcept {
         std::array<unsigned char, 32> actual{};
         if (!read(base + check.contract.rva, actual) || actual != check.contract.bytes) {
             logging::log(logging::Level::warning, logging::Channel::skater,
-                "Dark Pop hold is unavailable: the {} did not match its fingerprint.", check.name);
+                "Dark Pop hold is unavailable: the {} did not match its fingerprint. A footplant held into a doorway plants on its opening.", check.name);
             return false;
         }
     }
@@ -1284,7 +1294,7 @@ bool start_dark_pop_hold(std::uintptr_t base) noexcept {
     }
     (void)hook_remove(target);
     logging::log(logging::Level::warning, logging::Channel::skater,
-        "Dark Pop hold hook setup failed (status {}); the hold is unavailable.", static_cast<LONG>(status));
+        "Dark Pop hold hook setup failed (status {}); the hold is unavailable, and a footplant held into a doorway plants on its opening.", static_cast<LONG>(status));
     return false;
 }
 // Before the original selector: arming, the 601 route and its stay, the pop guard, and the placement window.
@@ -1468,12 +1478,32 @@ void dark_pop_before(std::uintptr_t selector, std::uint32_t current) noexcept {
                 LARGE_INTEGER clock{};
                 QueryPerformanceCounter(&clock);
                 const float elapsed = dark_pop_seconds(clock.QuadPart - d.pop_start.load(std::memory_order_relaxed));
-                if (!d.flight_live.load(std::memory_order_relaxed)) {
+                // (Contacts are hidden while the countdown runs: with the game's gravity in it under a stronger one of the
+                // trainer's, the skater was on the ground and could not land. The trainer's may change on the way.)
+                const bool live = d.flight_live.load(std::memory_order_relaxed);
+                std::uintptr_t block{};
+                float down{};
+                const bool curve = read(flying.core + core_jump_block_offset, block) && block &&
+                                   dark_pop_read_float(block + jump_block_curve_gravity_offset + 4, down) && std::isfinite(down) && down > -250.0f;
+                const float fell = d.flight_fall.load(std::memory_order_relaxed);
+                const float fall = curve ? dark_pop_fall(known_air_gravity(down)) : live ? fell : dark_pop_gravity;
+                const auto plan = [&](const pop_flight::Rise& now) {
+                    d.flight_up.store(now.up, std::memory_order_relaxed);
+                    d.flight_high.store(now.high, std::memory_order_relaxed);
+                    d.flight_at.store(elapsed, std::memory_order_relaxed);
+                    d.flight_fall.store(fall, std::memory_order_relaxed);
+                    d.flight_total.store(std::min(dark_pop_full_flight_cap, elapsed + pop_flight::left(now, fall)), std::memory_order_relaxed);
+                };
+                if (live) {
+                    if (std::abs(fall - fell) > 0.05f)
+                        plan(pop_flight::after({d.flight_up.load(std::memory_order_relaxed), d.flight_high.load(std::memory_order_relaxed)},
+                                               elapsed - d.flight_at.load(std::memory_order_relaxed), fell));
+                } else {
                     const float v0 = d.flight_launch.load(std::memory_order_relaxed);
                     float found{};
                     d.flight_found.store(dark_pop_read_float(flying.context + context_gate_a_offset, found) ? found : 9.0f, std::memory_order_relaxed);
                     d.flight_v0.store(v0, std::memory_order_relaxed);
-                    d.flight_total.store(std::min(dark_pop_full_flight_cap, 2.0f * v0 / dark_pop_gravity), std::memory_order_relaxed);
+                    plan(pop_flight::after({v0, 0.0f}, elapsed, pop_flight::engine_gravity));
                     d.flight_live.store(true, std::memory_order_relaxed);
                     if (v0 < dark_pop_full_flight_min_v) d.flight_stop.store(4, std::memory_order_relaxed);
                 }
@@ -1890,6 +1920,7 @@ std::uint32_t dark_pop_after(std::uintptr_t selector, std::uint32_t current, std
             QueryPerformanceCounter(&clock);
             d.pop_start.store(clock.QuadPart, std::memory_order_relaxed);
             d.pop_until.store(now + dark_pop_pop_ms, std::memory_order_relaxed);
+            d.flight_stop.store(3, std::memory_order_relaxed); // (full flight is armed at 601's exit alone: nothing left from the last)
         } else {
             d.pop_until.store(0, std::memory_order_relaxed);
         }

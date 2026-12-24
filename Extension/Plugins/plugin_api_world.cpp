@@ -4799,8 +4799,8 @@ struct WorldApi {
     // none), most_out (m/s, 0 to 60: else at most this fast; 0 default, no limit)}. The two are at least 0.5 m apart.
     // options (each, unless given, as in brackets below: holes, room_check and carry on, the numbers as given, every
     // other off): holes (true: the level's collision opened in the
-    // openings near the skater, so it reaches the surface), floor_fall (false: true, the ground under a skater on foot
-    // is open in the openings too, so it falls into a floor's as anything else does; else the game stands it on the
+    // openings near the skater, so it reaches the surface, and no footplant comes down on one, nor on an object left solid in it),
+    // floor_fall (false: true, the ground under a skater on foot is open in the openings too, so it falls into a floor's as anything else does; else the game stands it on the
     // floor across the opening), objects (false: true, with holes objects placed in the level are opened in the openings
     // too, an object the park editor placed or a plugin's own entities; else the level's own collision alone), floor_angle (30: within this many degrees, 0 to 60, of facing up an end is a floor's),
     // reenter_ms (150, 0 to 5000: an end is not gone into again this soon after something came out of it), exit_solid_ms
