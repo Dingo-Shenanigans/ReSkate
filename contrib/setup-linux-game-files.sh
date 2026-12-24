@@ -33,9 +33,10 @@ FORCE=0
 CHECK=0
 EXTRA=()
 
-# DepotDownloader-linux-x64.zip, sha256 by DepotDownloader version. A version missing here is
-# downloaded without a hash check; the depot files themselves are still checked against the
-# manifest Steam serves.
+# DepotDownloader-linux-x64.zip, sha256 by DepotDownloader version. A version that is missing
+# here is refused, not downloaded: the script only runs a downloader it can check against a
+# hash pinned in this file. A launcher.json that pins a newer DepotDownloader needs its line
+# added here first (the error message says which version).
 KNOWN_TOOLS="
 3.4.0 a999dec66b4850fc961bd50366696d23c2d0fad7b18790e6a5647b2f19097a53
 "
@@ -104,6 +105,7 @@ esac
 
 TOOL_DIR="$TOOLS_DIR/DepotDownloader-$TOOL_VERSION"
 TOOL="$TOOL_DIR/DepotDownloader"
+TOOL_SHA256="$(printf '%s\n' "$KNOWN_TOOLS" | awk -v v="$TOOL_VERSION" '$1 == v {print $2}')"
 
 DOWNLOAD_ARGS=(-app "$APP_ID" -depot "$DEPOT_ID" -manifest "$MANIFEST_ID" -dir "$GAME_DIR"
     -max-downloads 8 -validate)
@@ -121,8 +123,21 @@ if [ "$CHECK" -eq 1 ]; then
     echo "app / depot:    $APP_ID / $DEPOT_ID"
     echo "manifest:       $MANIFEST_ID (build $BUILD_ID)"
     echo "DepotDownloader $TOOL_VERSION, from $TOOL_URL"
+    echo "sha256:         ${TOOL_SHA256:-none pinned for $TOOL_VERSION, the script will refuse to run}"
     echo "command:        $TOOL ${DOWNLOAD_ARGS[*]}"
     exit 0
+fi
+
+if [ -z "$TOOL_SHA256" ]; then
+    echo "error: no pinned SHA-256 for DepotDownloader $TOOL_VERSION in $0" >&2
+    echo "       launcher.json asks for DepotDownloader $TOOL_VERSION, which this script does not" >&2
+    echo "       know, so it will not download or run it. Add the version's line to KNOWN_TOOLS:" >&2
+    echo >&2
+    echo "         $TOOL_VERSION <sha256 of DepotDownloader-linux-x64.zip>" >&2
+    echo >&2
+    echo "       the hash is the sha256 of the linux-x64 zip in the SteamRE/DepotDownloader release" >&2
+    echo "       for $TOOL_VERSION ($TOOL_URL)." >&2
+    exit 2
 fi
 
 command -v curl >/dev/null || { echo "error: curl is required" >&2; exit 2; }
@@ -138,28 +153,33 @@ if [ "${free_kb:-0}" -lt 16000000 ]; then
 fi
 
 # 1. DepotDownloader for Linux -------------------------------------------------
-if [ ! -x "$TOOL" ]; then
+# Only a binary unpacked from a zip matching the hash in KNOWN_TOOLS is run, and the unpacked
+# binary is checked again on every later run against the hash recorded at unpack time.
+TOOL_STAMP="$TOOL_DIR/.sha256"
+tool_ok() {
+    [ -x "$TOOL" ] && [ -f "$TOOL_STAMP" ] &&
+        [ "$(sha256sum "$TOOL" | cut -d' ' -f1)" = "$(cat "$TOOL_STAMP")" ]
+}
+if ! tool_ok; then
     echo "Downloading DepotDownloader $TOOL_VERSION ..."
     mkdir -p "$TOOL_DIR"
     tmp="$(mktemp)"
     trap 'rm -f "$tmp"' EXIT
     curl -fSL --retry 3 -o "$tmp" "$TOOL_URL"
-    want="$(printf '%s\n' "$KNOWN_TOOLS" | awk -v v="$TOOL_VERSION" '$1 == v {print $2}')"
-    if [ -n "$want" ]; then
-        got="$(sha256sum "$tmp" | cut -d' ' -f1)"
-        if [ "$got" != "$want" ]; then
-            echo "error: DepotDownloader $TOOL_VERSION does not match its expected hash" >&2
-            echo "  expected $want" >&2
-            echo "  got      $got" >&2
-            exit 2
-        fi
-        echo "Verified DepotDownloader against its expected hash."
-    else
-        echo "warning: no known hash for DepotDownloader $TOOL_VERSION, taking it from the GitHub" >&2
-        echo "         release over HTTPS. Add its sha256 to KNOWN_TOOLS to pin it." >&2
+    got="$(sha256sum "$tmp" | cut -d' ' -f1)"
+    if [ "$got" != "$TOOL_SHA256" ]; then
+        echo "error: DepotDownloader $TOOL_VERSION does not match its expected hash" >&2
+        echo "  expected $TOOL_SHA256" >&2
+        echo "  got      $got" >&2
+        echo "  Refusing to unpack it. Check $TOOL_URL before changing KNOWN_TOOLS." >&2
+        exit 2
     fi
+    echo "Verified DepotDownloader against its expected hash."
+    rm -rf "$TOOL_DIR"
     unzip -oq "$tmp" -d "$TOOL_DIR"
+    [ -x "$TOOL" ] || { echo "error: $TOOL_URL did not contain DepotDownloader" >&2; exit 2; }
     chmod +x "$TOOL"
+    sha256sum "$TOOL" | cut -d' ' -f1 > "$TOOL_STAMP"
     rm -f "$tmp"
     trap - EXIT
 fi
