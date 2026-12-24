@@ -687,7 +687,9 @@ std::vector<Status> Host::status() const {
             status.state = "running";
             status.memory = entry.plugin->memory();
             status.tick_ms = entry.plugin->tick_ms();
+            status.load_ms = entry.plugin->load_ms();
             status.commands = entry.plugin->commands();
+            status.seconds = entry.plugin->seconds();
         } else if (entry.held) {
             status.state = "switched off";
             status.reason = "plugin on " + id + suffix_ + " starts it again";

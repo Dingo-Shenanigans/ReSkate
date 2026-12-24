@@ -15,6 +15,7 @@
 #include "Engine/Vfs/initfs.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/user_data_paths.h"
+#include "Engine/Core/Profiling/profiler.h"
 #include "Engine/Game/Multiplayer/session_tools.h"
 #include "Extension/Multiplayer/Session/session.h"
 #include "Extension/UI/NativeMenu/ui_sound.h"
@@ -427,6 +428,36 @@ void look_up_listings() {
     }
 }
 
+// A plugin's state as `plugin list` and the profiler say it: one nobody has answered for is held too,
+// but it is waiting, not switched off. `plugin.id` ends "@server" for a server copy.
+std::string shown_state(const Status& plugin, const std::vector<Installed>& answers) {
+    const bool waiting = plugin.state == "switched off" && std::any_of(answers.begin(), answers.end(), [&](const Installed& row) {
+        return row.approval == Approval::asking && (plugin.id == row.id || plugin.id == row.id + "@server");
+    });
+    return waiting ? "waiting for approval" : plugin.state;
+}
+
+// Every plugin's cost to the profiler, once a second while it shows.
+std::chrono::steady_clock::time_point usage_published{};
+void publish_usage(std::chrono::steady_clock::time_point now) {
+    if (!profiler::shown() || now - usage_published < std::chrono::seconds(1)) return;
+    usage_published = now;
+    const auto answers = installed();
+    plugin_usage::Plugins usage;
+    const auto add = [&](const Host& from, std::string_view suffix) {
+        const auto& limits = from.limits(); // the player's, or the server's defaults
+        for (auto& status : from.status()) {
+            status.id += suffix;
+            auto state = shown_state(status, answers);
+            usage.push_back({std::move(status.id), std::move(state), std::move(status.reason), std::move(status.seconds),
+                static_cast<float>(limits.tick_ms), static_cast<float>(limits.memory >> 20), static_cast<float>(status.load_ms)});
+        }
+    };
+    add(*host, "");
+    if (serving) add(*server_host, "@server");
+    plugin_usage::publish(std::move(usage));
+}
+
 void watch() {
     FileChecks checks;
     for (;;) {
@@ -701,6 +732,7 @@ void on_client_tick() noexcept {
         placement_physics::client_tick();
         host->tick(dt);
         if (serving) server_host->tick(dt);
+        publish_usage(now);
     } catch (const std::exception& error) {
         logging::log(logging::Level::error, logging::Channel::plugins, "Plugin tick failed: {}", error.what());
     }
@@ -782,11 +814,7 @@ std::string describe() {
     std::string text = developer_mode() ? "Plugin developer mode is on: plugins you approved keep their approval when their files change." : "";
     for (const auto& plugin : plugins) {
         if (!text.empty()) text += '\n';
-        // A plugin nobody has answered for is held too, but it is waiting, not switched off.
-        const bool waiting = plugin.state == "switched off" && std::any_of(answers.begin(), answers.end(), [&](const Installed& row) {
-            return row.approval == Approval::asking && (plugin.id == row.id || plugin.id == row.id + "@server");
-        });
-        text += std::format("{}: {}", plugin.id, waiting ? "waiting for approval" : plugin.state);
+        text += std::format("{}: {}", plugin.id, shown_state(plugin, answers));
         if (plugin.state == "running")
             text += std::format(", {:.1f} MB, {:.3f} ms a tick, {} command{}", plugin.memory / 1048576.0, plugin.tick_ms,
                 plugin.commands.size(), plugin.commands.size() == 1 ? "" : "s");

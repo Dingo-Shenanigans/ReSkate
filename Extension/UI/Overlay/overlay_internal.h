@@ -458,9 +458,8 @@ void draw_skate_hud();
 // ReSkate's nametags (nametag_overlay.cpp): polled every presented frame.
 bool nametags_pending();
 void draw_nametags();
-// The profiler's HUD (drawn whenever it is on) and window (only in an interactive frame),
-// perf_overlay.cpp.
-bool perf_hud_pending();
+// The profiler's HUD and window, each drawn whenever it is on; the window takes input only in an
+// interactive frame (perf_overlay.cpp).
 void draw_perf_hud();
 void draw_perf_window();
 // The skater item grids' search bar and prompts (item_browser_overlay.cpp): polled every presented frame.
