@@ -49,7 +49,7 @@ struct End {
 // through, kept from going back in at once); every other change to the game's own physics is off unless chosen.
 struct Options {
     // Open the level's collision in the openings near the skater, so it reaches the surface; and no footplant comes down on
-    // one (plant_search.h).
+    // one, nor on an object left solid in it (plant_search.h).
     bool holes{true};
     // (with holes) The ground under a skater off its board is open in the openings too: on foot the game stands a skater
     // on what a ray straight down meets, which is the floor across the opening otherwise, and it stood on a floor's

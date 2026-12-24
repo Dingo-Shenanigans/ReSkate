@@ -919,9 +919,9 @@ bool dark_pop_reaim_curve(const Owner& owner, unsigned tick) noexcept {
     const float vy = body_vy < 8.5f && body_vy > reaim_min_vy ? body_vy : cvel[1];
     if (!(vy > reaim_min_vy)) return skip("the body was not rising");
     const std::array<float, 4> vel{cvel[0], vy, cvel[2], 0.0f};
-    // Frames left: what the pop's own ballistic flight (full flight's launch) has left, else from vy; with the curve's
-    // gravity.
-    const float fall = dark_pop_fall(gravity[1]);
+    // Frames left: what the pop's own ballistic flight (full flight's launch) has left, else from vy; with the gravity
+    // it flies on with (the curve may have been made anew in this step, with the landing's).
+    const float fall = dark_pop_fall(known_air_gravity(gravity[1]));
     LARGE_INTEGER clock{};
     QueryPerformanceCounter(&clock);
     const float elapsed = dark_pop_seconds(clock.QuadPart - d.pop_start.load(std::memory_order_relaxed));
