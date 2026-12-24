@@ -32,6 +32,10 @@ Vec middle(const std::array<Vec, N>& speeds, const std::array<float, N>& inverse
 // little) is given back after each step in which the board fell freely: gravity changed its speed and little else did. One
 // that lies, rolls or is hit is left alone, and so is one in the skater's hand, whose bodies stand at no speed at all.
 inline float gravity(Fall& fall, const Vec& now, float seconds, float factor) noexcept {
+    if (!std::isfinite(now[0]) || !std::isfinite(now[1]) || !std::isfinite(now[2])) {
+        fall = {};
+        return 0.0f;
+    }
     const float one = flight_record::game_gravity * seconds, given = one * static_cast<float>(1 + fall.missed);
     const bool freely = fall.seen && std::hypot(now[0] - fall.last[0], now[1] - fall.last[1] - given, now[2] - fall.last[2]) < -0.5f * one;
     const float added = freely ? given * (factor - 1) : 0.0f;

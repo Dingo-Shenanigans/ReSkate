@@ -305,6 +305,7 @@ void nothing_to_plant_on_in_an_opening() {
     check(!in_opening(rays, {201.3f, 0, 0}, up), "the floor beside it is there");
     check(!in_opening(rays, {200, 0.5f, 0}, up), "and what stands on it");
     check(!in_opening(rays, {200, 0, 0}, {1, 0, 0}), "and what faces another way");
+    check(!in_opening(rays, {200, 0, 0}, {0, 0, 0}), "and a zero normal");
     check(!in_opening(rays, {200, -0.3f, 0}, {0, -1, 0}), "and the far side of what the opening is in");
     check(in_opening(rays, {200, 5, 40}, {0, 0, 1}), "in the wall's");
     check(!in_opening(rays, {200, 4.1f, 40.2f}, up), "the ground in front of the wall is there");
@@ -327,7 +328,7 @@ void nothing_to_plant_on_in_an_opening() {
     options.holes = true;
     dingosdk::walled_in = true;
     check(set("test", floor, wall, options).empty(), "held with holes");
-    check(in_opening(rays, {200, 0, 0}, up), "the room not measured yet: open");
+    check(in_opening(rays, {200, 0, 0}, up) && in_opening(rays, {200, 5, 40}, {0, 0, 1}), "the room not measured yet: both open at once");
     tick(0);
     check(set("test", floor, wall, options).empty(), "held on");
     check(!in_opening(rays, {200, 0, 0}, up), "no room at the way out: the surface is there");

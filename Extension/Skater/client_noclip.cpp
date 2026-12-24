@@ -2989,7 +2989,7 @@ struct AirGravity {
     std::uintptr_t held{};     // physics thread: the record whose gravity is the trainer's now
     std::uintptr_t searches{}; // physics thread: the landing searches' gravity (below) the trainer wrote, 0 when stock
     unsigned let_go{};         // physics thread: the skater's steps the game's own gravity is still written for
-    float flight{};            // physics thread: the gravity (down) the flight in the air falls with, as last seen to; 0: none
+    std::atomic<float> flight{}; // the gravity (down) the flight in the air falls with, as last seen to; 0: none
     // The landing searches' gravity (0: factor), and how far the air animations keep the game's timing (0 .. 1).
     std::atomic<float> landing{}, timing{};
     // The rate that does it now, and what it was worked out from (physics thread).
@@ -3076,9 +3076,11 @@ void loose_board_gravity(AirGravity& g, const NoclipBodies& bodies, float factor
     SourceReader reader;
     std::array<Vec, 9> speeds{};
     std::array<float, 9> inverse_masses{};
+    std::array<std::uint32_t, 9> flags{};
     for (std::size_t i = 0; i < speeds.size(); ++i) {
         speeds[i] = reader.value<Vec>(bodies.parts[i], wf::body_velocity);
         inverse_masses[i] = reader.value<float>(bodies.parts[i], wf::body_inverse_mass);
+        flags[i] = reader.value<std::uint32_t>(bodies.parts[i], wf::body_flags);
     }
     reader.verify();
     --g.board.missed;
@@ -3087,7 +3089,7 @@ void loose_board_gravity(AirGravity& g, const NoclipBodies& bodies, float factor
     for (std::size_t i = 0; i < speeds.size(); ++i) {
         speeds[i][1] += added;
         body_write(bodies.parts[i] + wf::body_velocity, speeds[i]);
-        body_write(bodies.parts[i] + wf::body_flags, reader.value<std::uint32_t>(bodies.parts[i], wf::body_flags) | wf::body_flag_velocity);
+        body_write(bodies.parts[i] + wf::body_flags, flags[i] | wf::body_flag_velocity);
     }
 }
 // Whether this physics step is the local skater's: other skaters' may run at the same time.
@@ -3106,7 +3108,7 @@ void trainer_air_gravity(std::uintptr_t core) noexcept {
     if (GetTickCount64() >= g.expires.load(std::memory_order_acquire)) factor = 1, landing = 1;
     if (!(landing > 0)) landing = factor;
     const bool holding = factor != 1 || landing != 1 || g.held || g.searches;
-    if (g.planned != core) g.plan = {}, g.board = {}, g.planned = core;
+    if (g.planned != core) g.plan = {}, g.board = {}, g.flight.store(0.0f, std::memory_order_relaxed), g.planned = core;
     ++g.board.missed; // (until loose_board_gravity has looked at this step)
     const auto game_timing = [&] {
         g.plan = {};
@@ -3114,7 +3116,7 @@ void trainer_air_gravity(std::uintptr_t core) noexcept {
     };
     if (!holding && !g.let_go) {
         g.board = {};
-        g.flight = 0;
+        g.flight.store(0.0f, std::memory_order_relaxed);
         return game_timing();
     }
     SourceLastError error;
@@ -3129,13 +3131,13 @@ void trainer_air_gravity(std::uintptr_t core) noexcept {
         if (const auto record = flight_record::of(core, bodies.context); record.trajectory) {
             const float wanted = game_gravity * factor;
             if (record.gravity != wanted) air_gravity_write(core, record, wanted);
-            g.flight = wanted;
+            g.flight.store(wanted, std::memory_order_relaxed);
             g.held = factor == 1 ? 0 : record.trajectory;
             if (factor != 1 && timing > 0) air_gravity_animation(g, core, bodies.seconds, factor, landing, timing);
             else game_timing();
         } else {
             g.held = 0;
-            g.flight = 0;
+            g.flight.store(0.0f, std::memory_order_relaxed);
             // (None launched yet: the first launch is a plan made with this gravity.)
             g.plan.factor = factor;
             g.plan.rate = 1;
@@ -4261,7 +4263,9 @@ void set_push_speed(std::uintptr_t client, std::uintptr_t entity, float factor, 
 }
 // (trainer_air_gravity, later in the step, writes it to a record made anew.)
 float known_air_gravity(float written) noexcept {
-    const float seen_to = air_gravity().flight;
+    const auto& g = air_gravity();
+    if (GetTickCount64() >= g.expires.load(std::memory_order_acquire)) return written;
+    const float seen_to = g.flight.load(std::memory_order_relaxed);
     return seen_to < 0 ? seen_to : written;
 }
 void set_air_gravity(std::uintptr_t client, std::uintptr_t entity, float factor, float landing, float timing) noexcept {
@@ -4269,8 +4273,11 @@ void set_air_gravity(std::uintptr_t client, std::uintptr_t entity, float factor,
     g.landing.store(std::isfinite(landing) && landing >= air_gravity_least && landing <= air_gravity_most ? landing : 0.0f, std::memory_order_relaxed);
     g.timing.store(std::isfinite(timing) ? std::clamp(timing, 0.0f, 1.0f) : 0.0f, std::memory_order_relaxed);
     g.client.store(client, std::memory_order_relaxed);
-    // (The skater gone, or another: no step of the old one's puts its rate back.)
-    if (g.entity.exchange(entity, std::memory_order_relaxed) != entity) g.animation_rate.store(1.0f, std::memory_order_relaxed);
+    // (The skater gone, or another: no step of the old one's puts its rate or flight back.)
+    if (g.entity.exchange(entity, std::memory_order_relaxed) != entity) {
+        g.animation_rate.store(1.0f, std::memory_order_relaxed);
+        g.flight.store(0.0f, std::memory_order_relaxed);
+    }
     g.factor.store(std::isfinite(factor) && factor >= air_gravity_least && factor <= air_gravity_most ? factor : 1.0f, std::memory_order_relaxed);
     g.expires.store(GetTickCount64() + 500, std::memory_order_release);
 }

@@ -375,6 +375,7 @@ std::string set(std::string_view owner, const End& a, const End& b, const Option
         o.crossings_said = crossings.load(std::memory_order_acquire);
         o.refusals_said = refusals.load(std::memory_order_acquire);
         o.closed_until = {};
+        for (auto& s : solid_until) s.store(0, std::memory_order_relaxed);
         o.told_until = {}, o.in_front_at = {}, o.blocked_said = {-1, -1}, o.near_said_at = 0;
         o.loose_front_at = {}, o.loose_said = loose_crossings.load(std::memory_order_relaxed);
         o.why.clear();
@@ -701,6 +702,8 @@ void loose_placed(const Vec& centre) noexcept {
 }
 bool in_opening(std::uintptr_t ray_query, const Vec& place, const Vec& normal) noexcept {
     if (!ray_query || ray_query != skater_rays.load(std::memory_order_relaxed)) return false;
+    const float nl = length(normal);
+    if (!std::isfinite(nl) || nl <= 0.0f) return false;
     Table t;
     const auto now = GetTickCount64();
     if (!newest_table(t) || now >= t.until || !t.holes_on) return false;
@@ -712,7 +715,7 @@ bool in_opening(std::uintptr_t ray_query, const Vec& place, const Vec& normal) n
         const Vec rel = sub(place, e.point);
         const float d = dot(rel, e.normal);
         if (d <= hole_front && d >= -unseen_most && std::abs(dot(rel, e.right)) < e.half_width + hole_more &&
-            std::abs(dot(rel, e.up)) < e.half_height + hole_more && dot(normal, e.normal) >= hole_facing(e, t.floor_cos) * length(normal))
+            std::abs(dot(rel, e.up)) < e.half_height + hole_more && dot(normal, e.normal) >= hole_facing(e, t.floor_cos) * nl)
             return true;
     }
     return false;

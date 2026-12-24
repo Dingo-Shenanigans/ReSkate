@@ -64,7 +64,7 @@ void spinning() {
     }
     const auto none = loose_board::middle(std::array<Vec, 9>{}, std::array<float, 9>{});
     loose_board::Fall fall{{}, true};
-    expect(loose_board::gravity(fall, none, 1.0f / 30, 0.165f) == 0, "no masses: nothing");
+    expect(loose_board::gravity(fall, none, 1.0f / 30, 0.165f) == 0 && !fall.seen, "no masses: nothing, and not kept as seen");
 }
 // Steps not looked at while it falls: made up for with the next. Lying meanwhile, it is owed nothing.
 void missed() {

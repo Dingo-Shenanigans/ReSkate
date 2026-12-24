@@ -21,10 +21,12 @@ Look look_begins(std::uintptr_t object) noexcept {
         if (!memory::peek(rig + game::build::v20260929::offboard_flight::rig_ray_query, look.rays)) look.rays = 0;
     // (The first look since the skater was moved: the sweep asked for by the last one before is the one answered now, or none.)
     const bool moved = moved_object.compare_exchange_strong(expected, 0, std::memory_order_relaxed);
+    if (!look.rays && !moved) return look;
     look.dropped = before_look(object, moved, openings(look.rays));
     return look;
 }
 void look_ends(std::uintptr_t object, const Look& look) noexcept {
+    if (!look.rays) return;
     if (after_look(object, openings(look.rays)) || look.dropped) dropped.fetch_add(1, std::memory_order_relaxed);
 }
 void say() noexcept {
