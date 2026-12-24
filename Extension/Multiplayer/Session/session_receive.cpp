@@ -492,7 +492,7 @@ void networking(Session &s, const NativeFrame &local, std::uint64_t now) {
             continue;
         }
         auto *p = find_peer(s, link.id);
-        if (!p && s.mode == Mode::host && s.join_backoff.waiting(link.id, now)) {
+        if (!p && s.mode == Mode::host && !s.transport.is_local_loopback() && s.join_backoff.waiting(link.id, now)) {
             s.transport.disconnect(link.id, "Too many failed attempts to join. Wait a little and try again.");
             continue;
         }

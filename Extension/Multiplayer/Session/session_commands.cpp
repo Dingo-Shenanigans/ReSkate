@@ -680,7 +680,8 @@ bool own_mark_command(std::string_view action) {
 }
 } // namespace
 bool queue_command(std::string_view action, std::string_view argument, std::string_view password) {
-    if (launcher::offline_mode() && !own_mark_command(action)) return false;
+    const bool stop_loopback = (action == "stop" && session().transport.is_local_loopback());
+    if (launcher::offline_mode() && !own_mark_command(action) && !stop_loopback) return false;
     if ((action != "host" && action != "host-config" && action != "join" && action != "rejoin" && action != "join-lobby" && action != "join-friend-lobby" && action != "stop" && action != "stop-map-fetch" &&
          action != "distances" && action != "object-placement" && action != "object-limit" && action != "kick" && action != "clear-objects" &&
          action != "nametags" && action != "chat-visible" && action != "chat-filter" &&
@@ -723,7 +724,8 @@ std::vector<std::string> required_plugins() {
 }
 unsigned required_plugins_serial() noexcept { return session_detail::required_plugins_serial_value.load(std::memory_order_relaxed); }
 std::string command(std::string_view action, std::string_view argument, std::string_view password) {
-    if (launcher::offline_mode() && !own_mark_command(action))
+    const bool stop_loopback = (action == "stop" && session().transport.is_local_loopback());
+    if (launcher::offline_mode() && !own_mark_command(action) && !stop_loopback)
         return "Multiplayer is unavailable in offline mode. Start Steam and relaunch ReSkate.";
     const bool configured_host = action == "host-config";
     if (configured_host) action = "host";
@@ -1243,5 +1245,85 @@ std::string host_teleport(std::uint64_t player, const std::array<float, 3> &at) 
     auto p = packet(s, PacketKind::teleport, now_us());
     p.teleport = at;
     return send_packet(s, player, p, true, false) ? std::string{} : "it could not be sent";
+}
+std::optional<LocalLoopbackHostInfo> host_local_loopback(
+    std::uint64_t local_id, std::uint16_t port, unsigned capacity, std::string& status_out) {
+    auto &s = session();
+    if (!local_id || capacity < 2 || capacity > multiplayer_lobby_player_limit) {
+        status_out = "Invalid local loopback host parameters.";
+        return std::nullopt;
+    }
+    try {
+        stop(s, "Starting local loopback session...");
+        s.chat.clear();
+        s.capacity = capacity;
+        s.epoch = nonce();
+        s.secret = nonce();
+        s.password.reset();
+        std::array<std::uint8_t, 16> token{};
+        std::uint16_t bound_port = 0;
+        if (!s.transport.host_local_loopback(local_id, port, capacity, token, bound_port)) {
+            status_out = s.transport.status().detail;
+            publish(s);
+            return std::nullopt;
+        }
+        s.mode = Mode::host;
+        s.host_id = local_id;
+        s.public_host = false;
+        s.lobby_name = "Local co-op";
+        s.invite = format_invite({s.host_id, s.secret});
+        s.roster_dirty = true;
+        s.status = "Hosting local loopback session on port " + std::to_string(bound_port) + ".";
+        set_lobby_park_mode(true, false);
+        set_lobby_object_guest(false);
+        publish(s);
+        status_out = s.status;
+        return LocalLoopbackHostInfo{local_id, s.secret, bound_port, token};
+    } catch (const std::exception &e) {
+        stop(s, e.what());
+        publish(s);
+        status_out = s.status;
+        return std::nullopt;
+    }
+}
+std::string join_local_loopback(
+    std::uint64_t local_id, std::uint64_t host_id, std::uint64_t secret,
+    std::uint16_t port, const std::array<std::uint8_t, 16>& token) {
+    auto &s = session();
+    if (!local_id || !host_id || local_id == host_id || !port) {
+        return "Invalid local loopback join parameters.";
+    }
+    try {
+        stop(s, "Joining local loopback session...");
+        s.chat.clear();
+        s.epoch = nonce();
+        s.secret = secret;
+        s.password.reset();
+        if (!s.transport.join_local_loopback(local_id, host_id, port, token)) {
+            s.status = s.transport.status().detail;
+            publish(s);
+            return s.status;
+        }
+        s.mode = Mode::join;
+        apply_object_placement(s, ObjectPlacement::nobody);
+        s.world = 0;
+        s.host_id = host_id;
+        s.awaiting_map = true;
+        s.join_started = now_us();
+        s.map_fetch_deadline = 0;
+        map_fetch_deadline_flag.store(0);
+        s.status = "Connecting to local loopback host...";
+        set_lobby_park_mode(true, true);
+        set_lobby_object_guest(true);
+        publish(s);
+        return s.status;
+    } catch (const std::exception &e) {
+        stop(s, e.what());
+        publish(s);
+        return s.status;
+    }
+}
+bool is_local_loopback_session() noexcept {
+    return session().transport.is_local_loopback();
 }
 } // namespace dingosdk::multiplayer
