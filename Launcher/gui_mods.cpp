@@ -776,6 +776,11 @@ void installed_row(const Fonts& fonts, ModsPanel& panel, const thunderstore::Ins
         if (ImGui::IsWindowHovered() &&
             ImGui::IsMouseHoveringRect(ImVec2(start.x + r.figure, start.y), ImVec2(start.x + r.figure + c.figure, start.y + tall)))
             ImGui::SetTooltip("Video memory (an estimate)\n%s", mod_vram_detail(panel, mod).c_str());
+    } else if (const auto on_demand = mod_vram_on_demand_text(panel, mod); !on_demand.empty()) {
+        right_text(r.figure, c.figure, on_demand);
+        if (ImGui::IsWindowHovered() &&
+            ImGui::IsMouseHoveringRect(ImVec2(start.x + r.figure, start.y), ImVec2(start.x + r.figure + c.figure, start.y + tall)))
+            ImGui::SetTooltip("Video memory (an estimate)\n%s", mod_vram_detail(panel, mod).c_str());
     }
 
     // How it stands: pills, only when there is something to say, and on hover why.
@@ -984,10 +989,11 @@ std::vector<ConflictGroup> conflict_groups(const ModsPanel& panel) {
 // What the player leaves as it is counts as chosen (Done), so the list asks again only about a
 // conflict that is new or has come out the other way since.
 void resolve_popup(const Fonts& fonts, ModsPanel& panel, Request& request) {
-    if (panel.resolving) {
+    if (panel.resolving || panel.conflicts.show_report) {
         panel.resolve_order = panel.conflicts.order;
         ImGui::OpenPopup("##resolve_conflicts");
         panel.resolving = false;
+        panel.conflicts.show_report = false;
     }
     const auto* viewport = ImGui::GetMainViewport();
     const ImVec2 extent(std::min(S(860), viewport->Size.x - S(80)), std::min(S(680), viewport->Size.y - S(60)));
@@ -1020,15 +1026,42 @@ void resolve_popup(const Fonts& fonts, ModsPanel& panel, Request& request) {
 
     const float footer = ImGui::GetFrameHeight() + S(24);
     ImGui::BeginChild("##resolve_list", ImVec2(0, ImGui::GetContentRegionAvail().y - footer), ImGuiChildFlags_NavFlattened);
-    if (groups.empty())
-        ImGui::TextDisabled("%s", checking ? "Checking again..." : "No conflicts between your enabled mods.");
+    if (groups.empty()) {
+        if (checking) {
+            ImGui::TextDisabled("Checking your enabled mods for conflicts...");
+        } else {
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(color::good), "%s",
+                std::format("No conflicts found across {} enabled {}.",
+                    panel.conflicts.order.size(), panel.conflicts.order.size() == 1 ? "mod" : "mods").c_str());
+        }
+    }
     auto* draw = ImGui::GetWindowDrawList();
     const float pad = S(14), row = S(40), head = S(30);
     for (const auto& group : groups) {
         ImGui::PushID(group.mods.front().c_str());
+        const auto in_group = [&](const std::string& m) {
+            return std::ranges::find(group.mods, m) != group.mods.end();
+        };
+        std::string why_line;
+        std::vector<std::string> examples;
+        std::size_t total_assets{};
+        for (const auto& r : panel.conflicts.rows) {
+            if (!in_group(r.kept) || !in_group(r.lost)) continue;
+            total_assets += r.assets;
+            if (!r.why.empty()) {
+                if (why_line.empty()) why_line = r.why;
+                else if (why_line != r.why) why_line = "both modify the same Lua scripts and game data (EBX)";
+            }
+            for (const auto& ex : r.examples)
+                if (examples.size() < 6 && std::ranges::find(examples, ex) == examples.end())
+                    examples.push_back(ex);
+        }
+        const float line_h = fonts.caption->FontSize + S(4);
+        const float detail_h = (why_line.empty() ? 0.0f : line_h) +
+                               (examples.empty() ? 0.0f : line_h * static_cast<float>(examples.size() + (total_assets > examples.size() ? 1 : 0)) + S(4));
         const ImVec2 start = ImGui::GetCursorScreenPos();
         const float width = ImGui::GetContentRegionAvail().x;
-        const float tall = pad * 2 + head + row * static_cast<float>(group.mods.size());
+        const float tall = pad * 2 + head + detail_h + row * static_cast<float>(group.mods.size());
         card(draw, start, ImVec2(width, tall));
         float x = start.x + pad;
         if (group.fresh) {
@@ -1041,10 +1074,29 @@ void resolve_popup(const Fonts& fonts, ModsPanel& panel, Request& request) {
         const auto heading = "They clash over " + (areas.empty() ? std::string("the same game files") : areas) +
                              (group.mods.size() == 2 ? ": only one can load." : ": only mods whose changes agree can load together.");
         draw->AddText(fonts.body, fonts.body->FontSize, ImVec2(x, start.y + pad + S(1)), color::muted, heading.c_str());
+        float detail_y = start.y + pad + head;
+        if (!why_line.empty()) {
+            const ImVec4 clip(start.x + pad, detail_y, start.x + width - pad, detail_y + line_h);
+            draw->AddText(fonts.caption, fonts.caption->FontSize, ImVec2(start.x + pad, detail_y), color::warning,
+                          ("Why: " + why_line).c_str(), nullptr, 0, &clip);
+            detail_y += line_h;
+        }
+        if (!examples.empty()) {
+            for (const auto& ex : examples) {
+                const ImVec4 clip(start.x + pad, detail_y, start.x + width - pad, detail_y + line_h);
+                draw->AddText(fonts.caption, fonts.caption->FontSize, ImVec2(start.x + pad, detail_y), color::muted,
+                              ("  \xe2\x80\xa2 " + ex).c_str(), nullptr, 0, &clip);
+                detail_y += line_h;
+            }
+            if (total_assets > examples.size()) {
+                draw->AddText(fonts.caption, fonts.caption->FontSize, ImVec2(start.x + pad, detail_y), color::muted,
+                              std::format("  ... and {} more", total_assets - examples.size()).c_str());
+            }
+        }
         for (std::size_t at = 0; at < group.mods.size(); ++at) {
             const auto& name = group.mods[at];
             ImGui::PushID(name.c_str());
-            const float y = start.y + pad + head + row * static_cast<float>(at);
+            const float y = start.y + pad + head + detail_h + row * static_cast<float>(at);
             const float middle = y + row * 0.5f;
             const bool loads = !panel.conflicts.losses.contains(name);
             if (at > 0)
@@ -1240,8 +1292,10 @@ void mod_side_panel(const Fonts& fonts, ModsPanel& panel, const thunderstore::In
                 if (!note.empty()) caption(note.c_str());
             };
             const auto vram = mod_vram_text(panel, mod);
-            fact("VIDEO MEMORY", vram.empty() ? (panel.vram.waiting ? std::string("Reading...") : std::string("None counted")) : vram);
-            if (const auto detail = mod_vram_detail(panel, mod); !detail.empty() && ImGui::IsItemHovered())
+            const auto on_demand = vram.empty() ? mod_vram_on_demand_text(panel, mod) : std::string();
+            const auto detail = mod_vram_detail(panel, mod);
+            fact("VIDEO MEMORY", !vram.empty() ? vram : (!on_demand.empty() ? on_demand : (panel.vram.waiting ? std::string("Reading...") : std::string("None counted"))));
+            if (!detail.empty() && ImGui::IsItemHovered())
                 ImGui::SetTooltip("An estimate\n%s", detail.c_str());
             const auto found = panel.sizes.find(mod.name);
             fact("ON DISK", found != panel.sizes.end() && found->second ? size_text(found->second) : std::string("-"));
@@ -1390,7 +1444,10 @@ void installed_page(Launcher& launcher, const Fonts& fonts, ModsPanel& panel, HW
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Check conflicts, refresh");
     if (ImGui::BeginPopup("##list_menu")) {
         const bool checking = panel.conflicts.running || panel.conflicts.asked != panel.conflicts.checked;
-        if (ImGui::MenuItem(checking ? "Checking for conflicts..." : "Check conflicts", nullptr, false, !checking)) want_conflict_check(panel, 0);
+        if (ImGui::MenuItem(checking ? "Checking for conflicts..." : "Check conflicts", nullptr, false, !checking)) {
+            panel.conflicts.show_report = true;
+            want_conflict_check(panel, 0);
+        }
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
             ImGui::SetTooltip("Checks your enabled mods, in this order, for mods that change the same parts of the game. "
                               "The list checks itself after every change too.");

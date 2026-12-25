@@ -8,10 +8,13 @@
 #include "Engine/Vfs/game_bundles.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <set>
+#include <thread>
 #include <tuple>
 
 namespace dingosdk::mods::detail {
@@ -190,36 +193,46 @@ std::vector<std::string> check_chunk_metadata(std::span<const std::byte> metadat
 }
 
 PatchCheck check_patch(const std::filesystem::path& gameRoot, const std::filesystem::path& patchRoot,
-                       std::span<const std::string> tocs, const std::function<std::string(const fb::BundleFileInfo&)>& owner) {
+                       std::span<const std::string> tocs, const std::function<std::string(const fb::BundleFileInfo&)>& owner,
+                       std::size_t threads) {
     const auto started = std::chrono::steady_clock::now();
     PatchCheck check;
-    std::optional<vfs::GameData> data;
     try {
-        data.emplace(gameRoot, patchRoot);
+        vfs::GameData probe(gameRoot, patchRoot);
     } catch (const std::exception& error) {
         check.findings.push_back({"the merge", "", "layout.toc", std::string("the patch does not read: ") + error.what()});
         return check;
     }
-    const auto add = [&](const std::string& who, const std::string& bundle, const std::string& asset, std::vector<std::string> problems) {
-        for (auto& problem : problems) check.findings.push_back({who, bundle, asset, std::move(problem)});
-    };
+    if (tocs.empty()) {
+        check.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        return check;
+    }
     // The patch's superbundles list the same payload in bundle after bundle (each map's TOC
     // carries the shared bundles again): each stored payload is read once.
     using Stored = std::tuple<bool, std::uint32_t, std::uint16_t, std::uint32_t, std::uint32_t>;
     const auto stored = [](const fb::BundleFileInfo& payload) {
         return Stored{payload.location.patch, payload.location.installChunk, payload.location.archive, payload.offset, payload.size};
     };
+    std::mutex sharedMutex;
     std::set<Stored> seen;
     std::set<fb::Sha1> lists;
     // Whose an asset is that the merge wrote into its own archive: the mod that ships it.
     std::map<std::string, std::string, std::less<>> shippedBy;
-    for (const auto& relative : tocs) {
+
+    std::vector<PatchCheck> perToc(tocs.size());
+    std::atomic<std::size_t> nextToc{0};
+    const auto check_one = [&](std::size_t tocIndex, const vfs::GameData& data) {
+        auto& local = perToc[tocIndex];
+        const auto add = [&](const std::string& who, const std::string& bundle, const std::string& asset, std::vector<std::string> problems) {
+            for (auto& problem : problems) local.findings.push_back({who, bundle, asset, std::move(problem)});
+        };
+        const auto& relative = tocs[tocIndex];
         fb::TocDocument toc;
         try {
-            toc = data->read_toc(relative);
+            toc = data.read_toc(relative);
         } catch (const std::exception& error) {
             add("the merge", relative, "", {std::string("the superbundle does not read: ") + error.what()});
-            continue;
+            return;
         }
         std::map<fb::Guid, const fb::TocChunk*> tocChunks;
         for (const auto& chunk : toc.chunks)
@@ -227,7 +240,7 @@ PatchCheck check_patch(const std::filesystem::path& gameRoot, const std::filesys
         for (const auto& listed : toc.bundles) {
             std::optional<vfs::GameBundle> bundle;
             try {
-                bundle = data->read_bundle(toc, ascii_lower(listed.name));
+                bundle = data.read_bundle(toc, ascii_lower(listed.name));
             } catch (const std::exception& error) {
                 add("the merge", listed.name, "", {std::string("the bundle does not read: ") + error.what()});
                 continue;
@@ -247,7 +260,7 @@ PatchCheck check_patch(const std::filesystem::path& gameRoot, const std::filesys
                 const auto payload = where(guid);
                 if (!payload) return std::nullopt;
                 try {
-                    return data->read(*payload);
+                    return data.read(*payload);
                 } catch (const std::exception&) {
                     return std::nullopt;
                 }
@@ -257,20 +270,24 @@ PatchCheck check_patch(const std::filesystem::path& gameRoot, const std::filesys
                 const auto* payload = bundle->payload(fb::AssetKind::ebx, index);
                 if (!payload || !payload->location.patch) continue;
                 fromPatch = true;
-                if (!seen.insert(stored(*payload)).second) continue;
+                {
+                    std::lock_guard lock(sharedMutex);
+                    if (!seen.insert(stored(*payload)).second) continue;
+                }
                 // What a mod's own archive holds is as that mod ships it: what the merge wrote is
                 // what is read back.
                 const auto who = owner(*payload);
                 if (who != "the merge") {
+                    std::lock_guard lock(sharedMutex);
                     shippedBy.try_emplace(manifest.ebx[index].name, who);
                     continue;
                 }
-                ++check.documents;
+                ++local.documents;
                 try {
-                    const auto document = fb::ebx::read_document(data->read(*payload));
+                    const auto document = fb::ebx::read_document(data.read(*payload));
                     add(who, listed.name, manifest.ebx[index].name, check_document_format(document));
                     if (ascii_lower(document.rootType).find("soundwave") != std::string::npos) {
-                        ++check.sounds;
+                        ++local.sounds;
                         add(who, listed.name, manifest.ebx[index].name, check_sound_format(document, [&](const fb::Guid& guid) {
                             const auto bytes = chunkBytes(guid);
                             return bytes ? std::optional<std::size_t>(bytes->size()) : std::nullopt;
@@ -286,23 +303,27 @@ PatchCheck check_patch(const std::filesystem::path& gameRoot, const std::filesys
                 if (!payload || !payload->location.patch) continue;
                 fromPatch = true;
                 if (asset.resourceType != fb::texture_resource_type && asset.resourceType != mesh_set_type) continue;
-                if (!seen.insert(stored(*payload)).second) continue;
+                {
+                    std::lock_guard lock(sharedMutex);
+                    if (!seen.insert(stored(*payload)).second) continue;
+                }
                 const auto who = owner(*payload);
                 if (who != "the merge") {
+                    std::lock_guard lock(sharedMutex);
                     shippedBy.try_emplace(asset.name, who);
                     continue;
                 }
                 try {
-                    const auto bytes = data->read(*payload);
+                    const auto bytes = data.read(*payload);
                     if (asset.resourceType == fb::texture_resource_type) {
-                        ++check.textures;
+                        ++local.textures;
                         const fb::BundleAsset* chunk{};
                         try {
                             chunk = bundle->find_chunk(fb::read_texture_header(bytes, asset.resourceMeta).chunk);
                         } catch (const std::exception&) {}
                         add(who, listed.name, asset.name, check_texture_format(bytes, asset.resourceMeta, chunk));
                     } else {
-                        ++check.meshes;
+                        ++local.meshes;
                         add(who, listed.name, asset.name, check_mesh_format(bytes, chunkBytes));
                     }
                 } catch (const std::exception& error) {
@@ -313,8 +334,12 @@ PatchCheck check_patch(const std::filesystem::path& gameRoot, const std::filesys
                 if (const auto* payload = bundle->payload(fb::AssetKind::chunk, index)) fromPatch = payload->location.patch;
             // The game's own bundle, as it ships it, is the game's to answer for; a list met
             // before is not read again.
-            if (!fromPatch || manifest.chunkMetadata.empty() || !lists.insert(sha1_of(manifest.chunkMetadata)).second) continue;
-            ++check.chunkLists;
+            if (!fromPatch || manifest.chunkMetadata.empty()) continue;
+            {
+                std::lock_guard lock(sharedMutex);
+                if (!lists.insert(sha1_of(manifest.chunkMetadata)).second) continue;
+            }
+            ++local.chunkLists;
             try {
                 const auto blank = blank_records(read_chunk_list(manifest.chunkMetadata));
                 if (blank.empty()) continue;
@@ -336,6 +361,46 @@ PatchCheck check_patch(const std::filesystem::path& gameRoot, const std::filesys
                 add("the merge", listed.name, "chunk metadata", {std::string("the chunk metadata does not read: ") + error.what()});
             }
         }
+    };
+
+    const std::size_t workerCount = std::min<std::size_t>(tocs.size() - 1, threads);
+    std::vector<std::jthread> workers;
+    workers.reserve(workerCount);
+    const auto workerFn = [&] {
+        try {
+            vfs::GameData data(gameRoot, patchRoot);
+            for (;;) {
+                const auto index = nextToc.fetch_add(1, std::memory_order_relaxed);
+                if (index >= tocs.size()) break;
+                check_one(index, data);
+            }
+        } catch (const std::exception& error) {
+            std::lock_guard lock(sharedMutex);
+            check.findings.push_back({"the merge", "", "worker", std::string("patch verification failed: ") + error.what()});
+        } catch (...) {
+            std::lock_guard lock(sharedMutex);
+            check.findings.push_back({"the merge", "", "worker", "patch verification failed"});
+        }
+    };
+    for (std::size_t i = 0; i < workerCount; ++i) {
+        try {
+            workers.emplace_back(workerFn);
+        } catch (const std::system_error&) {
+            break;
+        }
+    }
+    workerFn();
+    workers.clear();
+
+    for (auto& local : perToc) {
+        check.documents += local.documents;
+        check.textures += local.textures;
+        check.meshes += local.meshes;
+        check.sounds += local.sounds;
+        check.chunkLists += local.chunkLists;
+        check.findings.insert(check.findings.end(),
+                              std::make_move_iterator(local.findings.begin()),
+                              std::make_move_iterator(local.findings.end()));
     }
     // A mod's asset the merge wrote into its own archive (into another bundle, or combined with
     // another mod's copy) is still that mod's to answer for.

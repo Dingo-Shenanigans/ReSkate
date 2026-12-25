@@ -36,6 +36,7 @@ void add(mods::ModVram& to, const mods::ModVram& more) {
     to.on_demand += more.on_demand;
     to.on_demand_largest = std::max(to.on_demand_largest, more.on_demand_largest);
     to.on_demand_bundles += more.on_demand_bundles;
+    to.when_asked += more.when_asked;
     to.textures += more.textures;
     to.meshes += more.meshes;
     to.unread += more.unread;
@@ -182,6 +183,13 @@ std::string mod_vram_text(const ModsPanel& panel, const mods::Mod& mod) {
     return vram && standing(*vram) ? size_text(standing(*vram)) : std::string();
 }
 
+std::string mod_vram_on_demand_text(const ModsPanel& panel, const mods::Mod& mod) {
+    const auto* vram = mod_vram(panel, mod.name);
+    if (!vram) return {};
+    const auto dynamic = vram->on_demand + vram->when_asked;
+    return dynamic ? size_text(dynamic) + " on demand" : std::string();
+}
+
 std::string mod_vram_detail(const ModsPanel& panel, const mods::Mod& mod) {
     const auto* vram = mod_vram(panel, mod.name);
     if (!vram || !vram->most()) return {};
@@ -191,6 +199,8 @@ std::string mod_vram_detail(const ModsPanel& panel, const mods::Mod& mod) {
     if (vram->always) line(size_text(vram->always) + " always loaded");
     if (vram->on_demand)
         line("Not counted: its items' looks, loaded while worn (" + size_text(vram->on_demand) + " for all of them)");
+    if (vram->when_asked)
+        line("Not counted: images loaded when shown (" + size_text(vram->when_asked) + ")");
     return text;
 }
 

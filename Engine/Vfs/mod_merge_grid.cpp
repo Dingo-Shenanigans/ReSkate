@@ -97,9 +97,10 @@ std::string slot_range(std::size_t first, std::size_t count) {
 // What combining gives is decided by the game's grid and the mods' own grids in their order,
 // each as its mod stores it, and by the ReSkate that combines them: `key` is a hash of those.
 // The file holds the key, what the combining said, each mod's renumbering and the grid itself.
-constexpr std::string_view grid_cache_header = "ReSkate grid 1";
+constexpr std::string_view grid_cache_header = "ReSkate grid 2";
 
 struct KeptGrid {
+    std::string superbundle;
     std::vector<std::string> notes;
     std::map<std::string, std::vector<GridPlan::Remap>> remaps;
     std::vector<std::byte> payload;
@@ -156,6 +157,7 @@ std::optional<KeptGrid> read_kept_grid(const fs::path& file, std::string_view ke
         Reader reader(bytes);
         if (reader.text() != grid_cache_header || reader.text() != key) return std::nullopt;
         KeptGrid kept;
+        kept.superbundle = reader.text();
         for (auto notes = reader.count(8); notes--;) kept.notes.emplace_back(reader.text());
         for (auto mods = reader.count(8); mods--;) {
             auto& list = kept.remaps[std::string(reader.text())];
@@ -182,6 +184,7 @@ void write_kept_grid(const fs::path& file, std::string_view key, const KeptGrid&
         Writer writer;
         writer.text(grid_cache_header);
         writer.text(key);
+        writer.text(kept.superbundle);
         writer.number(kept.notes.size());
         for (const auto& note : kept.notes) writer.text(note);
         writer.number(kept.remaps.size());
@@ -235,6 +238,27 @@ GridPlan plan_material_grid(const std::vector<const Mod*>& mods,
     GridPlan plan;
     plan.bundle = std::string(gridBundle);
     plan.asset = std::string(liveGrid);
+
+    std::string fastKey;
+    if (!kept.empty()) {
+        std::string inputs = "sdk " + sdk_stamp() + "\n";
+        std::error_code error;
+        const auto rootToc = baseRoot / L"Win32" / L"levels" / L"game" / L"dingolevel_root" / L"dingolevel_root.toc";
+        const auto size = fs::file_size(long_path(rootToc), error);
+        const auto mtime = fs::last_write_time(long_path(rootToc), error);
+        if (!error)
+            inputs += "root " + std::to_string(size) + '|' + std::to_string(mtime.time_since_epoch().count()) + '\n';
+        for (const auto* mod : mods)
+            inputs += mod->name + '|' + mod_fingerprint(mod->directory) + '\n';
+        fastKey = hex_bytes(sha1_of(std::as_bytes(std::span(inputs))).bytes);
+        if (auto found = read_kept_grid(kept, fastKey)) {
+            plan.superbundle = std::move(found->superbundle);
+            for (auto& note : found->notes) report.notes.push_back(std::move(note));
+            plan.remaps = std::move(found->remaps);
+            plan.payload = std::move(found->payload);
+            return plan;
+        }
+    }
 
     // A grid one of a mod's bundles holds, as stored: found by going through the asset list of
     // the mod's root bundle and of each of its levels' own, which is the reading that takes time
@@ -313,29 +337,14 @@ GridPlan plan_material_grid(const std::vector<const Mod*>& mods,
 
     // The grid these copies combine into, when it was kept: only when every one of them was
     // read, and the game's own with them, so that what is kept is what combining them says.
-    std::string key;
-    if (!kept.empty() && base && !baseFailure &&
-        std::ranges::all_of(reads, [](const Read& read) { return read.failures.empty(); })) {
-        std::string inputs = "sdk " + sdk_stamp() + "\nbase " + hex_bytes(baseSha.bytes) + '\n';
-        for (std::size_t at = mods.size(); at-- > 0;)
-            for (const auto& copy : reads[at].copies) {
-                if (copy.map.empty() && copy.sha1 == baseSha) continue;
-                inputs += mods[at]->name + '|' + copy.map + '|' + copy.asset + '|' +
-                          hex_bytes(copy.sha1.bytes) + '|' + hex_bytes(sha1_of(copy.encoded).bytes) + '\n';
-            }
-        key = hex_bytes(sha1_of(std::as_bytes(std::span(inputs))).bytes);
-        if (auto found = read_kept_grid(kept, key)) {
-            for (auto& note : found->notes) report.notes.push_back(std::move(note));
-            plan.remaps = std::move(found->remaps);
-            plan.payload = std::move(found->payload);
-            return plan;
-        }
-    }
+    const bool cacheable = !kept.empty() && !fastKey.empty() && base && !baseFailure &&
+                           std::ranges::all_of(reads, [](const Read& read) { return read.failures.empty(); });
     const auto firstNote = report.notes.size();
     const auto keep = [&]() -> GridPlan& {
-        if (!key.empty())
-            write_kept_grid(kept, key, {{report.notes.begin() + static_cast<std::ptrdiff_t>(firstNote), report.notes.end()},
-                                        plan.remaps, plan.payload});
+        if (cacheable)
+            write_kept_grid(kept, fastKey, {plan.superbundle,
+                                            {report.notes.begin() + static_cast<std::ptrdiff_t>(firstNote), report.notes.end()},
+                                            plan.remaps, plan.payload});
         return plan;
     };
 

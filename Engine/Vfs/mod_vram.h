@@ -28,12 +28,15 @@ struct ModVram {
     // heaviest one, and how many there are.
     std::uint64_t on_demand{}, on_demand_largest{};
     std::uint32_t on_demand_bundles{};
+    // Textures marked with flag 0x8 (loaded only when shown, such as item thumbnails and menu map
+    // pictures): not counted in `level` or `always`.
+    std::uint64_t when_asked{};
     std::uint32_t textures{}, meshes{};   // counted, each once
     std::uint32_t unread{};               // that could not be read, and count for nothing
     std::string problem;                  // why the mod could not be read, when it could not
 
     // What it can take at most while one of its maps is loaded and all it adds is in use.
-    [[nodiscard]] std::uint64_t most() const noexcept { return level + always + on_demand; }
+    [[nodiscard]] std::uint64_t most() const noexcept { return level + always + on_demand + when_asked; }
     bool operator==(const ModVram&) const = default;
 };
 

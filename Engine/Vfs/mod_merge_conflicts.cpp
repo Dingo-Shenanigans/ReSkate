@@ -37,13 +37,27 @@ bool can_conflict(const fb::BundleAsset& asset) {
            (asset.kind == fb::AssetKind::resource && asset.resourceType == luaScriptResourceType);
 }
 
+constexpr std::string_view reason_script = "both modify the same Lua script";
+constexpr std::string_view reason_ebx = "both edit the same game data (EBX) in ways that can't be merged";
+constexpr std::string_view reason_both = "both modify the same Lua scripts and game data (EBX)";
+
+std::string combine_why(std::string_view current, std::string_view incoming) {
+    if (current.empty()) return std::string(incoming);
+    if (incoming.empty() || current == incoming) return std::string(current);
+    return std::string(reason_both);
+}
+
 using Rows = std::vector<MergeReport::Conflict>;
-void conflict(Rows& rows, const std::string& kept, const std::string& lost, const std::string& asset) {
+void conflict(Rows& rows, const std::string& kept, const std::string& lost, const std::string& asset,
+              std::string_view why) {
     if (kept.empty() || lost.empty() || kept == lost) return;
     auto row = std::ranges::find_if(rows, [&](const MergeReport::Conflict& held) { return held.kept == kept && held.lost == lost; });
     if (row == rows.end()) row = rows.insert(rows.end(), {kept, lost, asset, 0});
     ++row->assets;
     if (auto area = asset_area(asset); std::ranges::find(row->areas, area) == row->areas.end()) row->areas.push_back(std::move(area));
+    if (row->examples.size() < 10 && std::ranges::find(row->examples, asset) == row->examples.end())
+        row->examples.push_back(asset);
+    row->why = combine_why(row->why, why);
 }
 
 // One mod's version of an asset in a bundle that is not the game's.
@@ -159,7 +173,7 @@ Rows decide(const Shared& shared, const std::vector<const Mod*>& mods, ConflictC
             for (const auto& seen : changes) {
                 for (const auto* lower : earlier)
                     if (lower->change->asset->sha1 != seen.change->asset->sha1)
-                        conflict(rows, mod_of(seen), mod_of(*lower), seen.change->asset->name);
+                        conflict(rows, mod_of(seen), mod_of(*lower), seen.change->asset->name, reason_script);
                 earlier.push_back(&seen);
             }
             continue;
@@ -207,7 +221,7 @@ Rows decide(const Shared& shared, const std::vector<const Mod*>& mods, ConflictC
         if (*uncombinable)
             for (const auto& seen : changes)
                 if (seen.change->asset->sha1 != kept.change->asset->sha1)
-                    conflict(rows, mod_of(kept), mod_of(seen), kept.change->asset->name);
+                    conflict(rows, mod_of(kept), mod_of(seen), kept.change->asset->name, reason_ebx);
     }
     return rows;
 }
@@ -350,6 +364,10 @@ std::vector<MergeReport::Conflict> ConflictChecker::check(const std::vector<cons
                 same->assets += row.assets;
                 for (const auto& area : row.areas)
                     if (std::ranges::find(same->areas, area) == same->areas.end()) same->areas.push_back(area);
+                for (const auto& example : row.examples)
+                    if (same->examples.size() < 10 && std::ranges::find(same->examples, example) == same->examples.end())
+                        same->examples.push_back(example);
+                same->why = combine_why(same->why, row.why);
             }
         return rows;
     } catch (...) {
