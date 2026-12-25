@@ -105,10 +105,10 @@ void reset_world_layer_session() {
 bool seasonal_state(const SeasonalNode& node, SeasonalState& state) {
     std::uintptr_t vt{}, data{}, owner{}, context{}, handle{};
     std::uint8_t flags{};
-    if (!read(node.entity, vt) || vt != local_runtime().base + addr::world_layers::subworld_reference_vtable ||
-        !read(node.entity + 0x38, data) || data != node.data ||
-        !read(node.entity + 0x30, owner) || !read(owner + 0x20, context) || context != node.context ||
-        !read(node.entity + 0x80, handle) || !read(node.entity + 0x148, flags)) return false;
+    if (!memory::peek(node.entity, vt) || vt != local_runtime().base + addr::world_layers::subworld_reference_vtable ||
+        !memory::peek(node.entity + 0x38, data) || data != node.data ||
+        !memory::peek(node.entity + 0x30, owner) || !memory::peek(owner + 0x20, context) || context != node.context ||
+        !memory::peek(node.entity + 0x80, handle) || !memory::peek(node.entity + 0x148, flags)) return false;
     state = {handle != 0, (flags & 1) != 0};
     return true;
 }

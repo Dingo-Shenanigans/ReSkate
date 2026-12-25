@@ -40,11 +40,26 @@ std::optional<std::uint32_t> block_at(std::span<const std::byte> encoded, std::u
     }
     return std::nullopt;
 }
+
+bool walks_as_blocks(std::span<const std::byte> encoded, std::uint64_t expected_decoded) {
+    std::uint64_t decoded{};
+    std::size_t at{};
+    const auto byte = [&](std::size_t i) { return std::to_integer<std::uint32_t>(encoded[at + i]); };
+    while (at + 8 <= encoded.size()) {
+        const auto decodedSize = (byte(1) << 16) | (byte(2) << 8) | byte(3);
+        const auto encodedSize = ((byte(5) & 15) << 16) | (byte(6) << 8) | byte(7);
+        if (!decodedSize || encodedSize > encoded.size() - at - 8) return false;
+        at += 8 + encodedSize;
+        decoded += decodedSize;
+    }
+    return at == encoded.size() && decoded == expected_decoded;
+}
 } // namespace
 
 StreamedTextures stream_resident_textures(const CasStore& store, const fs::path& root, fb::BinaryBundle& manifest, std::vector<fb::BundleFileInfo>& files, std::size_t first,
                                           const std::set<fb::Guid>& tocChunks, const fs::path& gameRoot,
-                                          const std::vector<std::uint32_t>* only) {
+                                          const std::vector<std::uint32_t>* only,
+                                          const std::set<fb::Guid>* takenChunks) {
     StreamedTextures result;
     if (manifest.chunks.empty() || manifest.chunkMetadata.empty() || (only && only->empty())) return result;
     // The bundle's chunk records, read when the first texture that would stream needs its own: a
@@ -91,6 +106,25 @@ StreamedTextures stream_resident_textures(const CasStore& store, const fs::path&
         const auto found = chunkAt->find(guid);
         return found == chunkAt->end() ? manifest.chunks.end() : manifest.chunks.begin() + static_cast<std::ptrdiff_t>(found->second);
     };
+    std::optional<std::map<fb::Guid, std::size_t>> chunkRefs;
+    const auto shared_chunk = [&](const fb::Guid& guid) {
+        if (!chunkRefs) {
+            chunkRefs.emplace();
+            const auto resAt = first + manifest.ebx.size();
+            for (std::size_t i = 0; i < manifest.resources.size() && resAt + i < files.size(); ++i) {
+                const auto& r = manifest.resources[i];
+                if (r.resourceType != fb::texture_resource_type || !files[resAt + i].location.patch) continue;
+                try {
+                    const auto raw = fb::decode_cas(store.read(root, files[resAt + i].location, files[resAt + i].offset, files[resAt + i].size), {gameRoot});
+                    const auto tex = fb::read_texture_header(raw, r.resourceMeta);
+                    ++(*chunkRefs)[tex.chunk];
+                } catch (const std::exception&) {}
+            }
+        }
+        const auto found = chunkRefs->find(guid);
+        return found != chunkRefs->end() && found->second > 1;
+    };
+    std::set<fb::Guid> renamedTargets;
     const std::unordered_set<std::uint32_t> wanted = only ? std::unordered_set<std::uint32_t>(only->begin(), only->end())
                                                           : std::unordered_set<std::uint32_t>{};
     const auto resourcesAt = first + manifest.ebx.size();
@@ -117,7 +151,8 @@ StreamedTextures stream_resident_textures(const CasStore& store, const fs::path&
             // bit of its last byte), and as raw pixels otherwise. Kept whole, nothing ever streams
             // it; streamed, a compressed chunk under a guid without the bit was copied as pixels
             // past what was read (a crash in memcpy, 70 of PQS Cordoba's, 2026-10-17).
-            if ((std::to_integer<unsigned>(texture.chunk.bytes[15]) & 1u) == 0) continue;
+            const bool bitUnset = (std::to_integer<unsigned>(texture.chunk.bytes[15]) & 1u) == 0;
+            if (bitUnset && texture.first_mip != 0) continue;
             // The mips the game would stream, as Studio's map compiler picks them: up to three,
             // while what stays is over 64 KB, and only where the tail starts on a 64 KB block.
             std::uint64_t total{};
@@ -150,12 +185,21 @@ StreamedTextures stream_resident_textures(const CasStore& store, const fs::path&
             // Its pixels: a chunk of this bundle that holds the whole chain, which the TOC lists
             // in full for the mips that stream.
             const auto chunk = chunk_of(texture.chunk);
-            if (chunk == manifest.chunks.end() || !tocChunks.contains(texture.chunk)) continue;
+            if (chunk == manifest.chunks.end() || !tocChunks.contains(texture.chunk) || chunk->guid != texture.chunk) continue;
+            fb::Guid targetGuid = texture.chunk;
+            if (bitUnset) {
+                targetGuid.bytes[15] |= std::byte{1};
+                if (tocChunks.contains(targetGuid) || (takenChunks && takenChunks->contains(targetGuid)) ||
+                    chunk_of(targetGuid) != manifest.chunks.end() ||
+                    renamedTargets.contains(targetGuid) || shared_chunk(texture.chunk))
+                    continue;
+            }
             const auto chunkIndex = chunksAt + static_cast<std::size_t>(chunk - manifest.chunks.begin());
             if (chunkIndex >= files.size()) continue;
             auto& chunkFile = files[chunkIndex];
             if (!chunkFile.location.patch || chunk->logicalOffset != 0 || chunk->logicalSize != total) continue;
             const auto encoded = store.read(root, chunkFile.location, chunkFile.offset, chunkFile.size);
+            if (bitUnset && !walks_as_blocks(encoded, total)) continue;
             const auto range = block_at(encoded, start);
             if (!range) continue;
             // Its record, by its name's hash, says the same first mip.
@@ -168,21 +212,29 @@ StreamedTextures stream_resident_textures(const CasStore& store, const fs::path&
             // textures (and Studio's) have both the same: with 0x20 left at 0 the game took the
             // bundle's tail for the whole chain and read past it (a crash in memcpy as Cordoba
             // finished loading, 2026-10-17).
-            constexpr std::size_t firstMipAt = 0x1f, residentMipAt = 0x20;
+            constexpr std::size_t firstMipAt = 0x1f, residentMipAt = 0x20, chunkGuidLastByteAt = 0x37;
             if (header[firstMipAt] != std::byte{0} || header[residentMipAt] != std::byte{0}) continue;
             header[firstMipAt] = static_cast<std::byte>(firstMip);
             header[residentMipAt] = static_cast<std::byte>(firstMip);
-            if (fb::read_texture_header(header, asset.resourceMeta).first_mip != firstMip)
-                throw std::runtime_error("the first mip did not read back");
+            if (bitUnset) header[chunkGuidLastByteAt] |= std::byte{1};
+            const auto checkedHeader = fb::read_texture_header(header, asset.resourceMeta);
+            if (checkedHeader.first_mip != firstMip || checkedHeader.chunk != targetGuid)
+                throw std::runtime_error("the texture header did not read back");
+            auto encodedHeader = fb::encode_cas(header, {gameRoot});
             mip->owned.assign(4, 0);
             mip->owned[0] = static_cast<unsigned char>(firstMip);
+            if (bitUnset) {
+                chunk->guid = targetGuid;
+                renamedTargets.insert(targetGuid);
+                result.renamed.emplace(texture.chunk, targetGuid);
+            }
             chunk->logicalOffset = static_cast<std::uint32_t>(start);
             chunk->logicalSize = static_cast<std::uint32_t>(total - start);
             chunkFile.offset += *range;
             chunkFile.size -= *range;
             asset.sha1 = sha1_of(header);
             asset.originalSize = header.size();
-            result.headers.emplace(resourcesAt + index, fb::encode_cas(header, {gameRoot}));
+            result.headers.emplace(resourcesAt + index, std::move(encodedHeader));
             result.bytes += start;
             if (result.example.empty()) result.example = asset.name;
         } catch (const std::exception&) {

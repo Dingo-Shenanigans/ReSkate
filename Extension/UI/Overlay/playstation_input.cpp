@@ -38,11 +38,23 @@ struct Pad {
 };
 struct Pads {
     std::mutex mutex;
-    std::vector<std::unique_ptr<Pad>> open;
+    std::vector<std::wstring> known_paths;
+    std::vector<std::unique_ptr<Pad>> pending_open;
     ULONGLONG next_scan{};
     unsigned generation{};
-    // Readers set this when a scan is due; the scanner thread waits on it (null until it runs).
+    // Readers set `wake` when a scan is due and `reader_wake` when new pads arrive.
     HANDLE wake{};
+    HANDLE reader_wake{};
+    bool reader_started{};
+
+    struct SnapshotEntry {
+        PlayStationPad kind{PlayStationPad::none};
+        std::optional<PlayStationGamepad> latest;
+        ULONGLONG latest_time{};
+    };
+    std::mutex snapshot_mutex;
+    std::vector<SnapshotEntry> snapshot;
+    unsigned snapshot_generation{};
 };
 Pads& pads() { static auto* value = new Pads; return *value; } // process lifetime; never torn down under the loader lock
 
@@ -127,7 +139,7 @@ void scan(Pads& p) {
     std::vector<std::wstring> known;
     {
         std::lock_guard lock(p.mutex);
-        for (const auto& pad : p.open) known.push_back(pad->path);
+        known = p.known_paths;
     }
     std::vector<std::unique_ptr<Pad>> found;
     for (const auto& path : sony_hid_paths()) {
@@ -135,12 +147,18 @@ void scan(Pads& p) {
         if (auto pad = open_pad(path)) found.push_back(std::move(pad));
     }
     if (found.empty()) return;
-    std::lock_guard lock(p.mutex);
-    for (auto& pad : found) {
-        if (std::any_of(p.open.begin(), p.open.end(), [&](const auto& existing) { return existing->path == pad->path; })) continue;
-        p.open.push_back(std::move(pad));
-        ++p.generation;
+    HANDLE reader_wake{};
+    {
+        std::lock_guard lock(p.mutex);
+        for (auto& pad : found) {
+            if (std::find(p.known_paths.begin(), p.known_paths.end(), pad->path) != p.known_paths.end()) continue;
+            p.known_paths.push_back(pad->path);
+            p.pending_open.push_back(std::move(pad));
+            ++p.generation;
+        }
+        reader_wake = p.reader_wake;
     }
+    if (reader_wake) SetEvent(reader_wake);
 }
 
 DWORD WINAPI scanner(void* parameter) noexcept {
@@ -150,46 +168,104 @@ DWORD WINAPI scanner(void* parameter) noexcept {
         try { scan(p); } catch (...) {}
     }
 }
+
+void publish_snapshot(Pads& p, const std::vector<std::unique_ptr<Pad>>& open, unsigned generation) {
+    std::vector<Pads::SnapshotEntry> entries;
+    entries.reserve(open.size());
+    for (const auto& opened : open) entries.push_back({opened->kind, opened->latest, opened->latest_time});
+    std::lock_guard lock(p.snapshot_mutex);
+    p.snapshot = std::move(entries);
+    p.snapshot_generation = generation;
+}
+
+DWORD WINAPI reader(void* parameter) noexcept {
+    auto& p = *static_cast<Pads*>(parameter);
+    std::vector<std::unique_ptr<Pad>> open;
+    for (;;) {
+        unsigned generation{};
+        try {
+            {
+                std::lock_guard lock(p.mutex);
+                for (auto& pad : p.pending_open) open.push_back(std::move(pad));
+                p.pending_open.clear();
+                generation = p.generation;
+            }
+            std::vector<std::wstring> disconnected;
+            for (auto it = open.begin(); it != open.end();) {
+                if (!drain(**it)) {
+                    logging::write(logging::Level::info, logging::Channel::input, "PlayStation controller disconnected.");
+                    disconnected.push_back((*it)->path);
+                    it = open.erase(it);
+                    continue;
+                }
+                ++it;
+            }
+            if (!disconnected.empty()) {
+                std::lock_guard lock(p.mutex);
+                for (const auto& path : disconnected)
+                    std::erase(p.known_paths, path);
+                generation = ++p.generation;
+            }
+            publish_snapshot(p, open, generation);
+        } catch (...) {}
+        if (open.empty()) {
+            WaitForSingleObject(p.reader_wake, INFINITE);
+            continue;
+        }
+        std::vector<HANDLE> handles;
+        handles.reserve(std::min<std::size_t>(open.size() + 1, MAXIMUM_WAIT_OBJECTS));
+        handles.push_back(p.reader_wake);
+        for (const auto& pad : open) {
+            if (handles.size() >= MAXIMUM_WAIT_OBJECTS) break;
+            if (pad->event) handles.push_back(pad->event);
+        }
+        WaitForMultipleObjects(static_cast<DWORD>(handles.size()), handles.data(), FALSE, 50);
+    }
+}
 }
 
 PlayStationSample read_playstation_pads() {
     auto& p = pads();
-    std::lock_guard lock(p.mutex);
-    const auto scan_now = GetTickCount64();
-    if (scan_now >= p.next_scan) {
-        // Hot-plug: look for new pads every few seconds while someone reads them.
-        // Enumeration is one configuration-manager call; opening happens only for
-        // Sony paths. Both run on the scanner thread, started by the first read.
-        p.next_scan = scan_now + 3000;
-        if (!p.wake) {
-            p.wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            const auto thread = p.wake ? CreateThread(nullptr, 0, scanner, &p, 0, nullptr) : nullptr;
-            if (thread) CloseHandle(thread);
-            else if (p.wake) {
-                CloseHandle(p.wake); // tried again at the next scan
-                p.wake = nullptr;
+    {
+        std::lock_guard lock(p.mutex);
+        const auto scan_now = GetTickCount64();
+        if (!p.reader_started) {
+            if (!p.reader_wake) p.reader_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (p.reader_wake) {
+                const auto thread = CreateThread(nullptr, 0, reader, &p, 0, nullptr);
+                if (thread) {
+                    CloseHandle(thread);
+                    p.reader_started = true;
+                }
             }
         }
-        if (p.wake) SetEvent(p.wake);
-    }
-    for (auto it = p.open.begin(); it != p.open.end();) {
-        if (!drain(**it)) {
-            logging::write(logging::Level::info, logging::Channel::input, "PlayStation controller disconnected.");
-            it = p.open.erase(it); ++p.generation; continue;
+        if (scan_now >= p.next_scan) {
+            // Hot-plug: look for new pads every few seconds while someone reads them.
+            // Enumeration is one configuration-manager call; opening happens only for
+            // Sony paths. Both run on the scanner thread, started by the first read.
+            p.next_scan = scan_now + 3000;
+            if (!p.wake) {
+                p.wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                const auto thread = p.wake ? CreateThread(nullptr, 0, scanner, &p, 0, nullptr) : nullptr;
+                if (thread) CloseHandle(thread);
+                else if (p.wake) {
+                    CloseHandle(p.wake); // tried again at the next scan
+                    p.wake = nullptr;
+                }
+            }
+            if (p.wake) SetEvent(p.wake);
         }
-        ++it;
     }
-    // drain() timestamps newly parsed reports. Sample freshness only after
-    // every pad has drained, so elapsed work cannot underflow an unsigned age.
-    const auto now = GetTickCount64();
     PlayStationSample sample;
-    for (const auto& opened : p.open) {
-        const auto& pad = *opened;
+    std::lock_guard lock(p.snapshot_mutex);
+    const auto now = GetTickCount64();
+    for (const auto& pad : p.snapshot) {
         sample.present = true;
         if (sample.style == ControllerStyle::xbox)
             sample.style = pad.kind == PlayStationPad::dualsense ? ControllerStyle::dualsense : ControllerStyle::dualshock4;
         // Pads stream continuously; silence means asleep or out of range.
-        if (pad.latest && now >= pad.latest_time && now - pad.latest_time < 1000) {
+        const auto age = now >= pad.latest_time ? now - pad.latest_time : 0;
+        if (pad.latest && age < 1000) {
             sample.available = true;
             sample.pad.buttons |= pad.latest->buttons;
             sample.pad.left_trigger = std::max(sample.pad.left_trigger, pad.latest->left_trigger);
@@ -199,7 +275,7 @@ PlayStationSample read_playstation_pads() {
             if (!sample.pad.right_x && !sample.pad.right_y) { sample.pad.right_x = pad.latest->right_x; sample.pad.right_y = pad.latest->right_y; }
         }
     }
-    sample.generation = p.generation;
+    sample.generation = p.snapshot_generation;
     return sample;
 }
 }

@@ -325,4 +325,16 @@ bool latest_picture(Picture& picture) noexcept {
     picture.near_plane = s.near_plane, picture.far_plane = s.far_plane;
     return true;
 }
+bool latest_skin(std::vector<game::LinearTransform>& skin) noexcept {
+    auto& s = state();
+    const auto now = GetTickCount64();
+    std::lock_guard guard(s.lock);
+    if (!s.skin_at || !s.camera_at || now - s.skin_at > fresh_ms || now - s.camera_at > fresh_ms) return false;
+    try {
+        skin.assign(s.skin.begin(), s.skin.end());
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
 }

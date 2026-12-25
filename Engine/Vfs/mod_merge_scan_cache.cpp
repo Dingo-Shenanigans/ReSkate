@@ -13,7 +13,8 @@ namespace {
 // 2: an EBX to repair is also one whose asset list entry gives another size than its payload.
 // 3: the TOCs read whole are listed ("t"), and a bundle's meshes are all of its own, also those
 //    another bundle of its superbundle lists.
-constexpr std::string_view scan_header = "ReSkate scan 3";
+// 4: texture chunk GUIDs with the low bit unset are repaired when block-encoded.
+constexpr std::string_view scan_header = "ReSkate scan 4";
 
 std::vector<std::uint32_t> numbers(const std::string& text) {
     std::vector<std::uint32_t> list;

@@ -15,7 +15,9 @@ using namespace detail;
 
 // A MeshSet resource: a mesh and its levels of detail.
 constexpr std::uint32_t mesh_set_type = 0x49b156d4;
-constexpr std::string_view line_version = "v1";
+// Textures carrying this flag are loaded on demand (thumbnails, menu map pictures).
+constexpr std::uint16_t texture_when_asked = 0x8;
+constexpr std::string_view line_version = "v2";
 
 // Every level of detail of a mesh, vertices and indices.
 std::uint64_t mesh_bytes(std::span<const std::byte> resource) {
@@ -128,6 +130,7 @@ ModVram read_mod_vram(const std::filesystem::path& data_root, const std::filesys
                         }
                     };
                     Sum sum;
+                    const bool on_demand = !level && on_demand_bundle(name);
                     const auto resourcesAt = listing->first + manifest.ebx.size();
                     for (std::size_t index = 0; index < manifest.resources.size(); ++index) {
                         const auto& asset = manifest.resources[index];
@@ -138,12 +141,14 @@ ModVram read_mod_vram(const std::filesystem::path& data_root, const std::filesys
                         if (!file.location.patch) continue;   // the game's own
                         try {
                             Sum cost;
+                            bool asked{};
                             if (texture) {
                                 const auto bytes = read_asset(store, directory, baseRoot, *listing, manifest.ebx.size() + index, gameRoot);
                                 const auto header = fb::read_texture_header(bytes, asset.resourceMeta);
                                 if (!seen.textures.insert(header.chunk).second) continue;
                                 const auto size = texture_bytes(header);
                                 cost = {size.whole, size.resident};
+                                asked = !on_demand && (header.flags & texture_when_asked) != 0;
                                 ++result.textures;
                             } else {
                                 if (!seen.meshes.emplace(file.location.installChunk, file.location.archive, file.offset).second) continue;
@@ -156,8 +161,12 @@ ModVram read_mod_vram(const std::filesystem::path& data_root, const std::filesys
                                 cost.whole -= less;
                                 cost.resident -= std::min(cost.resident, less);
                             }
-                            sum.whole += cost.whole;
-                            sum.resident += cost.resident;
+                            if (asked) {
+                                result.when_asked += cost.whole;
+                            } else {
+                                sum.whole += cost.whole;
+                                sum.resident += cost.resident;
+                            }
                         } catch (const std::exception&) {
                             ++result.unread;
                         }
@@ -165,7 +174,7 @@ ModVram read_mod_vram(const std::filesystem::path& data_root, const std::filesys
                     if (level) {
                         map.whole += sum.whole;
                         map.resident += sum.resident;
-                    } else if (on_demand_bundle(name)) {
+                    } else if (on_demand) {
                         if (!sum.whole) continue;
                         result.on_demand += sum.whole;
                         result.on_demand_largest = std::max(result.on_demand_largest, sum.whole);
@@ -193,8 +202,8 @@ ModVram read_mod_vram(const std::filesystem::path& data_root, const std::filesys
 std::string vram_line(const ModVram& vram) {
     std::string line(line_version);
     for (const std::uint64_t value : {vram.level, vram.level_resident, vram.always, vram.on_demand, vram.on_demand_largest,
-                                      std::uint64_t{vram.on_demand_bundles}, std::uint64_t{vram.textures}, std::uint64_t{vram.meshes},
-                                      std::uint64_t{vram.unread}})
+                                      std::uint64_t{vram.on_demand_bundles}, vram.when_asked, std::uint64_t{vram.textures},
+                                      std::uint64_t{vram.meshes}, std::uint64_t{vram.unread}})
         line += ' ' + std::to_string(value);
     return line;
 }
@@ -202,7 +211,7 @@ std::string vram_line(const ModVram& vram) {
 bool parse_vram_line(std::string_view line, ModVram& vram) noexcept {
     if (!line.starts_with(line_version)) return false;
     line.remove_prefix(line_version.size());
-    std::array<std::uint64_t, 9> values{};
+    std::array<std::uint64_t, 10> values{};
     for (auto& value : values) {
         if (line.empty() || line.front() != ' ') return false;
         line.remove_prefix(1);
@@ -212,7 +221,7 @@ bool parse_vram_line(std::string_view line, ModVram& vram) noexcept {
     }
     if (!line.empty()) return false;
     const auto small = [](std::uint64_t value) { return value <= 0xffffffffu; };
-    if (!small(values[5]) || !small(values[6]) || !small(values[7]) || !small(values[8])) return false;
+    if (!small(values[5]) || !small(values[7]) || !small(values[8]) || !small(values[9])) return false;
     ModVram read;
     read.level = values[0];
     read.level_resident = values[1];
@@ -220,9 +229,10 @@ bool parse_vram_line(std::string_view line, ModVram& vram) noexcept {
     read.on_demand = values[3];
     read.on_demand_largest = values[4];
     read.on_demand_bundles = static_cast<std::uint32_t>(values[5]);
-    read.textures = static_cast<std::uint32_t>(values[6]);
-    read.meshes = static_cast<std::uint32_t>(values[7]);
-    read.unread = static_cast<std::uint32_t>(values[8]);
+    read.when_asked = values[6];
+    read.textures = static_cast<std::uint32_t>(values[7]);
+    read.meshes = static_cast<std::uint32_t>(values[8]);
+    read.unread = static_cast<std::uint32_t>(values[9]);
     vram = read;
     return true;
 }
