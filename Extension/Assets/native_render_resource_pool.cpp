@@ -460,7 +460,6 @@ void run_prio_worker(std::byte* p1, std::byte* p2, int worker_idx,
         dst_mesh = load_field<void*>(p1, 0x258);
         dst_grp = load_field<void*>(p1, 0x250);
     } else if (worker_idx >= static_cast<int>(prio_worker_count)) {
-        fallback(p1, p2, worker_idx);
         return;
     } else {
         const auto w = static_cast<std::size_t>(worker_idx);
