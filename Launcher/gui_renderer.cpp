@@ -14,70 +14,65 @@
 
 namespace dingosdk::launcher_gui::detail {
 
-bool Renderer::init(HWND window, bool software_only) {
-    UINT factory_flags = 0;
-    ComPtr<IDXGIFactory4> factory;
-    if (FAILED(CreateDXGIFactory2(factory_flags, IID_PPV_ARGS(&factory)))) {
-        logging::write(logging::Level::error, logging::Channel::launcher, "Launcher renderer: no DXGI factory.");
-        return false;
+void Renderer::reset_device_objects() {
+    if (ImGui::GetCurrentContext() && ImGui::GetIO().BackendRendererUserData)
+        ImGui_ImplDX12_Shutdown();
+    if (waitable_) {
+        CloseHandle(waitable_);
+        waitable_ = nullptr;
     }
-    bool software = false;
-    // Ask for the best card rather than whichever DXGI lists first. Where
-    // onboard graphics sit beside a real card, the default adapter is usually
-    // the onboard one, and its Direct3D 12 driver can be too old to draw the
-    // window at all while the card that would have worked goes unused.
-    if (ComPtr<IDXGIFactory6> ranked; !software_only && SUCCEEDED(factory.As(&ranked))) {
-        for (UINT index = 0; !device_; ++index) {
-            ComPtr<IDXGIAdapter1> candidate;
-            if (FAILED(ranked->EnumAdapterByGpuPreference(index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                    IID_PPV_ARGS(&candidate)))) break;
-            DXGI_ADAPTER_DESC1 description{};
-            // WARP is the last resort below, not a candidate here.
-            if (FAILED(candidate->GetDesc1(&description)) || (description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
-                continue;
-            D3D12CreateDevice(candidate.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device_));
-        }
+    if (fence_event_) {
+        CloseHandle(fence_event_);
+        fence_event_ = nullptr;
     }
-    if (!device_ && (software_only || FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device_))))) {
-        ComPtr<IDXGIAdapter> warp;
-        if (FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) ||
-            FAILED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device_)))) {
-            logging::write(logging::Level::error, logging::Channel::launcher,
-                "Launcher renderer: no Direct3D 12 device, not even the software one.");
-            return false;
-        }
-        software = true;
-    }
-    {
-        // Which card drew the window, so a blank one can be told apart from a
-        // driver problem, a software fallback or a remote session.
-        DXGI_ADAPTER_DESC1 description{};
-        ComPtr<IDXGIAdapter1> adapter;
-        if (SUCCEEDED(factory->EnumAdapterByLuid(device_->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) &&
-            SUCCEEDED(adapter->GetDesc1(&description)))
-            logging::write(logging::Level::info, logging::Channel::launcher,
-                std::wstring(L"Launcher renderer: ") + description.Description +
-                (software ? L" (software fallback)" : L"") + L", " +
-                std::to_wstring(description.DedicatedVideoMemory / (1024 * 1024)) + L" MB dedicated");
-        else
-            logging::write(logging::Level::warning, logging::Channel::launcher,
-                software ? "Launcher renderer: software fallback, adapter unidentified."
-                         : "Launcher renderer: adapter unidentified.");
-    }
+    for (auto& target : targets_) target = {};
+    for (auto& frame : frames_) frame = {};
+    for (auto& texture : textures_) texture = {};
+    uploads_.clear();
+    for (auto& upload : free_uploads_) upload = {};
+    free_upload_count_ = 0;
+    swap_.Reset();
+    fence_.Reset();
+    list_.Reset();
+    queue_.Reset();
+    srv_heap_.Reset();
+    rtv_heap_.Reset();
+    device_.Reset();
+    fence_value_ = 0;
+    frame_index_ = 0;
+    failed_ = false;
+}
+
+bool Renderer::init_with_device(IDXGIFactory4& factory, HWND window, ComPtr<ID3D12Device> device, bool software) {
+    reset_device_objects();
+    device_ = std::move(device);
+
     D3D12_DESCRIPTOR_HEAP_DESC rtv_desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, frame_count, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 1};
     D3D12_DESCRIPTOR_HEAP_DESC srv_desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1 + max_textures,
         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     D3D12_COMMAND_QUEUE_DESC queue_desc{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 1};
     if (FAILED(device_->CreateDescriptorHeap(&rtv_desc, IID_PPV_ARGS(&rtv_heap_))) ||
         FAILED(device_->CreateDescriptorHeap(&srv_desc, IID_PPV_ARGS(&srv_heap_))) ||
-        FAILED(device_->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue_)))) return false;
+        FAILED(device_->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue_)))) {
+        reset_device_objects();
+        return false;
+    }
     for (auto& frame : frames_)
-        if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&frame.allocator)))) return false;
+        if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&frame.allocator)))) {
+            reset_device_objects();
+            return false;
+        }
     if (FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frames_[0].allocator.Get(), nullptr,
             IID_PPV_ARGS(&list_))) || FAILED(list_->Close()) ||
-        FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))) return false;
+        FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))) {
+        reset_device_objects();
+        return false;
+    }
     fence_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!fence_event_) return false;
+    if (!fence_event_) {
+        reset_device_objects();
+        return false;
+    }
 
     DXGI_SWAP_CHAIN_DESC1 swap_desc{};
     swap_desc.BufferCount = frame_count;
@@ -88,9 +83,12 @@ bool Renderer::init(HWND window, bool software_only) {
     swap_desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
     swap_desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     ComPtr<IDXGISwapChain1> swap;
-    if (FAILED(factory->CreateSwapChainForHwnd(queue_.Get(), window, &swap_desc, nullptr, nullptr, &swap)) ||
-        FAILED(swap.As(&swap_))) return false;
-    factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
+    if (FAILED(factory.CreateSwapChainForHwnd(queue_.Get(), window, &swap_desc, nullptr, nullptr, &swap)) ||
+        FAILED(swap.As(&swap_))) {
+        reset_device_objects();
+        return false;
+    }
+    factory.MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
     swap_->SetMaximumFrameLatency(frame_count);
     waitable_ = swap_->GetFrameLatencyWaitableObject();
 
@@ -98,7 +96,10 @@ bool Renderer::init(HWND window, bool software_only) {
     auto rtv = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
     for (UINT index = 0; index < frame_count; ++index) {
         targets_[index].handle = rtv;
-        if (FAILED(swap_->GetBuffer(index, IID_PPV_ARGS(&targets_[index].resource)))) return false;
+        if (FAILED(swap_->GetBuffer(index, IID_PPV_ARGS(&targets_[index].resource)))) {
+            reset_device_objects();
+            return false;
+        }
         device_->CreateRenderTargetView(targets_[index].resource.Get(), nullptr, rtv);
         rtv.ptr += rtv_size;
     }
@@ -113,24 +114,86 @@ bool Renderer::init(HWND window, bool software_only) {
     info.LegacySingleSrvCpuDescriptor = srv_heap_->GetCPUDescriptorHandleForHeapStart();
     info.LegacySingleSrvGpuDescriptor = srv_heap_->GetGPUDescriptorHandleForHeapStart();
     if (!ImGui_ImplDX12_Init(&info)) {
-        logging::write(logging::Level::error, logging::Channel::launcher,
-            "Launcher renderer: the Direct3D 12 backend did not start.");
+        reset_device_objects();
         return false;
     }
-    // The backend builds its pipeline and font texture on the first frame and
-    // ignores whether that worked, so a driver that cannot make one draws
-    // nothing at all and the window shows only its clear colour -- a black
-    // window, with a log that says everything succeeded. Build it here, where
-    // the answer can be acted on.
+    // Verify pipeline and font texture creation on this adapter before accepting it, so an old
+    // onboard GPU whose driver cannot build the pipeline falls through to the next card.
     if (!ImGui_ImplDX12_CreateDeviceObjects()) {
-        logging::write(logging::Level::error, logging::Channel::launcher,
-            "Launcher renderer: this driver cannot create the Direct3D 12 pipeline the window draws with.");
+        reset_device_objects();
         return false;
+    }
+    {
+        DXGI_ADAPTER_DESC1 description{};
+        ComPtr<IDXGIAdapter1> adapter;
+        if (SUCCEEDED(factory.EnumAdapterByLuid(device_->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) &&
+            SUCCEEDED(adapter->GetDesc1(&description)))
+            logging::write(logging::Level::info, logging::Channel::launcher,
+                std::wstring(L"Launcher renderer: ") + description.Description +
+                (software ? L" (software fallback)" : L"") + L", " +
+                std::to_wstring(description.DedicatedVideoMemory / (1024 * 1024)) + L" MB dedicated");
+        else
+            logging::write(logging::Level::warning, logging::Channel::launcher,
+                software ? "Launcher renderer: software fallback, adapter unidentified."
+                         : "Launcher renderer: adapter unidentified.");
     }
     if (!ImGui_ImplDX12_HasOutputTransfer())
         logging::write(logging::Level::info, logging::Channel::launcher,
             "Launcher renderer: drawing with ImGui's stock shader; this system could not build the HDR-aware one.");
     return true;
+}
+
+bool Renderer::init(HWND window, bool software_only) {
+    UINT factory_flags = 0;
+    ComPtr<IDXGIFactory4> factory;
+    if (FAILED(CreateDXGIFactory2(factory_flags, IID_PPV_ARGS(&factory)))) {
+        logging::write(logging::Level::error, logging::Channel::launcher, "Launcher renderer: no DXGI factory.");
+        return false;
+    }
+    std::vector<LUID> tried;
+    const auto seen = [&](LUID luid) {
+        return std::ranges::any_of(tried, [luid](LUID other) {
+            return other.LowPart == luid.LowPart && other.HighPart == luid.HighPart;
+        });
+    };
+    // Prefer a low-power GPU first so dual-GPU laptops do not wake their discrete card just for
+    // the launcher. Every candidate is validated all the way through pipeline creation, so an
+    // older onboard driver that cannot draw falls through cleanly to the high-performance card.
+    if (ComPtr<IDXGIFactory6> ranked; !software_only && SUCCEEDED(factory.As(&ranked))) {
+        for (const auto preference : {DXGI_GPU_PREFERENCE_MINIMUM_POWER, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE}) {
+            for (UINT index = 0;; ++index) {
+                ComPtr<IDXGIAdapter1> candidate;
+                if (FAILED(ranked->EnumAdapterByGpuPreference(index, preference, IID_PPV_ARGS(&candidate)))) break;
+                DXGI_ADAPTER_DESC1 description{};
+                if (FAILED(candidate->GetDesc1(&description)) || (description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+                    continue;
+                if (seen(description.AdapterLuid)) continue;
+                tried.push_back(description.AdapterLuid);
+                ComPtr<ID3D12Device> device;
+                if (SUCCEEDED(D3D12CreateDevice(candidate.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))) &&
+                    init_with_device(*factory.Get(), window, std::move(device), false))
+                    return true;
+            }
+        }
+    }
+    if (!software_only) {
+        ComPtr<ID3D12Device> device;
+        if (SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
+            const LUID luid = device->GetAdapterLuid();
+            if (!seen(luid) && init_with_device(*factory.Get(), window, std::move(device), false))
+                return true;
+        }
+    }
+    ComPtr<IDXGIAdapter> warp;
+    ComPtr<ID3D12Device> software_device;
+    if (SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) &&
+        SUCCEEDED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&software_device))) &&
+        init_with_device(*factory.Get(), window, std::move(software_device), true))
+        return true;
+
+    logging::write(logging::Level::error, logging::Channel::launcher,
+        "Launcher renderer: no Direct3D 12 device could build the launcher pipeline, not even the software one.");
+    return false;
 }
 
 bool Renderer::render() {

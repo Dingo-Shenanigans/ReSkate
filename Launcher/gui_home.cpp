@@ -46,13 +46,33 @@ void draw_background(ImDrawList* draw, ImVec2 size, float time) {
         return ImGui::ColorConvertFloat4ToU32(out);
     };
     constexpr int columns = 32, rows = 18;
+    // The backdrop gradient and glows depend only on window size and scale; cache the corner
+    // colours instead of evaluating std::hypot across 576 quads every frame.
+    struct BackdropGrid {
+        float width{}, height{}, scale{};
+        std::array<ImU32, (columns + 1) * (rows + 1)> corners{};
+    };
+    static BackdropGrid grid;
+    if (grid.width != size.x || grid.height != size.y || grid.scale != g_scale) {
+        grid.width = size.x;
+        grid.height = size.y;
+        grid.scale = g_scale;
+        const float cell_x = size.x / columns, cell_y = size.y / rows;
+        for (int row = 0; row <= rows; ++row)
+            for (int column = 0; column <= columns; ++column)
+                grid.corners[static_cast<std::size_t>(row * (columns + 1) + column)] =
+                    field(cell_x * static_cast<float>(column), cell_y * static_cast<float>(row));
+    }
     const float cell_x = size.x / columns, cell_y = size.y / rows;
     for (int row = 0; row < rows; ++row)
         for (int column = 0; column < columns; ++column) {
             const float x0 = cell_x * static_cast<float>(column), y0 = cell_y * static_cast<float>(row);
             const float x1 = x0 + cell_x, y1 = y0 + cell_y;
+            const auto top_left = static_cast<std::size_t>(row * (columns + 1) + column);
+            const auto bottom_left = static_cast<std::size_t>((row + 1) * (columns + 1) + column);
             draw->AddRectFilledMultiColor(ImVec2(x0, y0), ImVec2(x1, y1),
-                field(x0, y0), field(x1, y0), field(x1, y1), field(x0, y1));
+                grid.corners[top_left], grid.corners[top_left + 1],
+                grid.corners[bottom_left + 1], grid.corners[bottom_left]);
         }
 
     // Skatepark floor: a perspective grid converging on the wordmark.
@@ -766,9 +786,29 @@ void frame(Launcher& launcher, const Fonts& fonts, HWND window, Ui& ui, ModsPane
     if (!modal) default_focus();
     if (account_plate(draw, fonts, plate, plate_size, greet ? "Welcome, " + ui.steam_name : std::string("ReSkate"), version,
             launcher.settings().offline ? ImTextureID{} : ui.steam_avatar, !modal)) ui.settings = true;
-    if (time - ui.mods_checked > 5 && !ui.mods) {
+    const auto mods_root = launcher_mods::mods_root(launcher.session().paths.directory);
+    ui.mods_watch.configure(mods_root);
+    const bool mods_busy = mods_panel.installing || mods_panel.removal.busy;
+    if ((ui.mods_was_open && !ui.mods) || (ui.mods_was_busy && !mods_busy) ||
+        ui.mods_summary_store_loaded != mods_panel.store.loaded ||
+        ui.mods_summary_store_count != mods_panel.store.packages.size() ||
+        ui.mods_summary_store_fetched != mods_panel.store.fetched) {
+        ui.mods_summary_dirty = true;
+        ui.mods_dirty_at = -100;
+    }
+    ui.mods_was_open = ui.mods;
+    ui.mods_was_busy = mods_busy;
+    if (ui.mods_watch.poll()) {
+        ui.mods_summary_dirty = true;
+        ui.mods_dirty_at = time;
+    }
+    // If watching failed for any reason, fall back to a low-frequency 30 s check instead of 5 s.
+    const bool watch_fallback = !ui.mods_watch.active() && time - ui.mods_checked > 30;
+    const bool due = !ui.mods_summary_ready || watch_fallback ||
+        (ui.mods_summary_dirty && (ui.mods_dirty_at < 0 || time - ui.mods_dirty_at >= 0.35));
+    if (due && !ui.mods) {
         std::size_t enabled_mods = 0, installed = 0;
-        const auto list = mods::scan_mods(launcher_mods::mods_root(launcher.session().paths.directory).parent_path());
+        const auto list = mods::scan_mods(mods_root.parent_path());
         for (const auto& entry : list.entries) {
             ++installed;
             if (entry.enabled) ++enabled_mods;
@@ -797,6 +837,11 @@ void frame(Launcher& launcher, const Fonts& fonts, HWND window, Ui& ui, ModsPane
                        : installed ? std::format("{} of {} enabled", enabled_mods, installed)
                        : std::string("Browse and install from Thunderstore");
         ui.mods_checked = time;
+        ui.mods_summary_ready = true;
+        ui.mods_summary_dirty = false;
+        ui.mods_summary_store_loaded = mods_panel.store.loaded;
+        ui.mods_summary_store_count = mods_panel.store.packages.size();
+        ui.mods_summary_store_fetched = mods_panel.store.fetched;
     }
     if (mods_tile(draw, fonts, mods_position, mods_size, !modal, ui.mods_detail, ui.mods_mark, ui.mods_mark_bad)) {
         ui.mods = true;

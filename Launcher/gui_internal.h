@@ -7,6 +7,7 @@
 #include "text_encoding.h"
 #include "mod_manager.h"
 #include "mod_profiles.h"
+#include "mods_watch.h"
 #include "start_maps.h"
 #include "thunderstore.h"
 
@@ -524,6 +525,17 @@ struct Ui {
     // "Update them and play" said play: launch once the install finishes.
     // Cleared by leaving the page or by an install that failed.
     bool play_after_install{};
+    // Home-screen mod summary invalidation: refreshed on startup, on store/install/panel changes,
+    // and when ModsWatch sees filesystem activity rather than polling Mods every few seconds.
+    ModsWatch mods_watch;
+    bool mods_summary_ready{};
+    bool mods_summary_dirty{true};
+    bool mods_was_open{};
+    bool mods_was_busy{};
+    bool mods_summary_store_loaded{};
+    std::size_t mods_summary_store_count{};
+    double mods_summary_store_fetched{-1e9};
+    double mods_dirty_at{-100};
     double mods_checked{-100};
     // Steam display name for the name plate, re-read every few seconds.
     std::string steam_name;
@@ -847,9 +859,8 @@ struct ModsPanel {
 void scan(ModsPanel& panel, const launcher_app::Session& session);
 // Re-reads the Mods folder and the Thunderstore listing.
 void refresh_mods(Launcher& launcher, ModsPanel& panel);
-// Every frame, from the launcher's start: checks the enabled mods for conflicts in the background
-// before the Mod Manager is first opened, so its list has the answer ready, and takes in checks as
-// they finish. (Opening it reads the folder again; the check then reads only what changed.)
+// Every frame, from the launcher's start: initializes the Mods root, pumps any conflict check
+// already running from a previous visit to Mod Manager, and takes in installs as they finish.
 void prepare_mods(ModsPanel& panel, const launcher_app::Session& session);
 // Waits (at most ten seconds) for a conflict check under way to finish: it may be reading the mod
 // files an install or uninstall is about to replace. Off the UI thread where it can be.
