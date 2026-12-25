@@ -402,7 +402,7 @@ SlotManagerSnapshot read_slot_manager(const SlotOverrideState& state) {
     return snapshot;
 }
 
-void maintain_slot_count(SlotOverrideState& state) {
+void maintain_slot_count(SlotOverrideState& state, bool outfits_loadable) {
     auto manager = read_slot_manager(state);
     state.observation.manager_available = manager.available;
     state.observation.slot_count = manager.count;
@@ -423,6 +423,20 @@ void maintain_slot_count(SlotOverrideState& state) {
     if (manager.count == slot_target_count) {
         state.observation.status = "Ten process-local skater preset slots are available.";
         return;
+    }
+    // When manager.count != 0, native_resize immediately calls native_select(manager, count - 1),
+    // which materializes slots 0..9. Wait for saved outfits to become loadable first so slots 1..9
+    // are not populated by copying slot 0.
+    if (manager.count != 0 && !outfits_loadable) {
+        const auto now = GetTickCount64();
+        if (state.waiting_manager != manager.manager) {
+            state.waiting_manager = manager.manager;
+            state.waiting_since = now;
+        }
+        if (now - state.waiting_since < selection_wait_limit_ms) {
+            state.observation.status = "Waiting for the cosmetics catalog before restoring ten preset slots.";
+            return;
+        }
     }
     reinterpret_cast<SlotNativeResize>(state.base + slot_addr::native_resize)(manager.manager, slot_target_count);
     ++state.observation.native_resizes;
@@ -591,7 +605,7 @@ SkaterSlotOverrideObservation update_skater_slot_override(
                 "Restored customization settings; session slots were retained.";
         } else if (state.requested) {
             apply_slot_settings(state);
-            maintain_slot_count(state);
+            maintain_slot_count(state, outfits_loadable);
             maintain_initial_selection(state, initial_preset, outfits_loadable);
         }
     } catch (const SlotFailure& failure) {

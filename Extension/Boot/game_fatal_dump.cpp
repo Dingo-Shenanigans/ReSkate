@@ -19,6 +19,7 @@ namespace contract = addr::game_fatal_dump;
 using WriteDump = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE, PMINIDUMP_EXCEPTION_INFORMATION,
     PMINIDUMP_USER_STREAM_INFORMATION, PMINIDUMP_CALLBACK_INFORMATION);
 std::atomic<WriteDump> original_write{};
+std::atomic<bool> shutting_down{};
 std::uintptr_t installed_base{};
 std::mutex install_mutex;
 
@@ -27,6 +28,7 @@ std::mutex install_mutex;
 BOOL WINAPI write_dump(HANDLE process, DWORD process_id, HANDLE file, MINIDUMP_TYPE type,
     PMINIDUMP_EXCEPTION_INFORMATION exception, PMINIDUMP_USER_STREAM_INFORMATION streams,
     PMINIDUMP_CALLBACK_INFORMATION callback) {
+    if (shutting_down.load(std::memory_order_acquire)) return FALSE;
     if (exception && exception->ExceptionPointers && process_id == GetCurrentProcessId()) {
         // (A GPU that stopped: the next launches record what it was doing.)
         if (const auto* record = exception->ExceptionPointers->ExceptionRecord)
@@ -76,5 +78,9 @@ bool start_game_fatal_dump(std::uintptr_t base, std::string& error) {
     }
     installed_base = base;
     return true;
+}
+
+void set_game_shutting_down(bool value) noexcept {
+    shutting_down.store(value, std::memory_order_release);
 }
 } // namespace dingosdk

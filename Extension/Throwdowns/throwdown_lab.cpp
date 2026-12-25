@@ -1939,6 +1939,10 @@ bool lab_graph(Address vm) noexcept {
 
 void execute_throwdown_preview_expression(Address vm,std::uint32_t pc,Address profiler,
     void (*runner)(Address,std::uint32_t,Address)) {
+    if (!native_flag::placement_active() || native_flag::registration_retiring()) {
+        execute_native_party_expression(vm, pc, profiler, runner);
+        return;
+    }
     FlagPreviewPage private_page;
     try {
         profile_runtime::PreserveError preserve;
