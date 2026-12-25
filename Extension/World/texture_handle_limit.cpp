@@ -123,8 +123,32 @@ void* made(void* manager, void* arena) {
 // outgrow (texture_streaming.h). Each is hooked and left exactly as it is up to that many.
 using Filter = void (*)(void* manager, std::uintptr_t* list);
 using Sort = void (*)(std::uint32_t* begin, std::uint32_t* end, std::uint32_t* scratch);
+using PriorityMerge = void (*)(std::uintptr_t param_1, std::uint32_t* param_2, std::uintptr_t param_3);
 Filter original_filters[2]{};
 Sort original_sort{};
+PriorityMerge original_priority_merge{};
+
+void priority_merge_simd(std::uintptr_t param_1, std::uint32_t* param_2, std::uintptr_t param_3) {
+    if (!param_1 || !param_2 || !param_3) return original_priority_merge(param_1, param_2, param_3);
+    const std::uint32_t chunk = *reinterpret_cast<const std::uint32_t*>(param_3 + 0x40020);
+    const std::uint32_t layers = *reinterpret_cast<const std::uint32_t*>(param_3 + 0x4001c);
+    const std::uint32_t count = *param_2;
+    if (!chunk || count > 0x10000u) return original_priority_merge(param_1, param_2, param_3);
+    const std::size_t stride = raised.load(std::memory_order_relaxed) ? ts::raised_count : ts::stock_count;
+    auto* const cursor = reinterpret_cast<volatile LONG*>(param_2 + 1);
+    auto* const done = reinterpret_cast<volatile LONG*>(param_2 + 2);
+    const float* const base_src = reinterpret_cast<const float*>(param_2 + 0x10);
+    std::uint32_t start = static_cast<std::uint32_t>(InterlockedExchangeAdd(cursor, static_cast<LONG>(chunk)));
+    while (start < count) {
+        const std::uint32_t end = (count - start < chunk) ? count : start + chunk;
+        if (layers != 0 && start < end) {
+            float* const dst = *reinterpret_cast<float* const*>(param_1 + 0x2a8);
+            priority_merge_chunk(dst, base_src, stride, layers, start, end);
+        }
+        InterlockedExchangeAdd(done, static_cast<LONG>(end - start));
+        start = static_cast<std::uint32_t>(InterlockedExchangeAdd(cursor, static_cast<LONG>(chunk)));
+    }
+}
 
 // A longer list goes through the game's function a stretch at a time, each stretch presented as
 // a list of its own ({begin, end, capacity end}), and what each keeps is closed up behind the
@@ -580,6 +604,14 @@ bool install(std::uintptr_t base) noexcept {
                          hook(base, ts::sort_wanted, reinterpret_cast<void*>(&sorted), reinterpret_cast<void**>(&original_sort));
     if (!guarded)
         say(logging::Level::error, "the limit was raised but a function with room for 20480 on its stack could not be hooked; past 20480 the game may crash.");
+    const bool simd_merge = hook(base, ts::priority_merge, reinterpret_cast<void*>(&priority_merge_simd),
+        reinterpret_cast<void**>(&original_priority_merge));
+    const bool fast_fill = patch_code("texture streaming: rep stosd priority fill", base + ts::priority_fill_rva,
+        ts::priority_fill_stock, ts::priority_fill_fast) == HookOk;
+    if (simd_merge || fast_fill)
+        logging::log(logging::Level::info, logging::Channel::runtime,
+            "Texture streaming: priority loops optimized (SIMD merge {}, fast fill {}).",
+            simd_merge ? "on" : "skipped", fast_fill ? "on" : "skipped");
     find_disconnect(base);
     find_startup_timer(base);
     find_startup_reload(base);

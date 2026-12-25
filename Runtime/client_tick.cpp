@@ -73,6 +73,7 @@
 #include <cctype>
 #include <chrono>
 #include <iomanip>
+#include <thread>
 #include <optional>
 #include <sstream>
 #include <format>
@@ -230,6 +231,54 @@ void apply_local_connection_timeouts() {
         }
     } catch (...) {}
 }
+void apply_streaming_settings() {
+    static int attempts = 0;
+    static ULONGLONG next_attempt = 0;
+    if (attempts >= 120) return;
+    const auto now = GetTickCount64();
+    if (now < next_attempt) return;
+    next_attempt = now + 500;
+    try {
+        const unsigned threads = std::thread::hardware_concurrency();
+        const bool macos_wine = under_macos_wine();
+        std::array<std::pair<const char*, const char*>, 3> settings;
+        if (macos_wine || (threads > 0 && threads <= 4)) {
+            settings = {{
+                {"MeshStreaming.MaxPendingLoadCount", "8"},
+                {"TextureStreaming.MaxFrameTextureCreateCount", "16"},
+                {"TextureStreaming.MaxFrameTextureCreateSize", "12"},
+            }};
+        } else if (threads > 0 && threads <= 8) {
+            settings = {{
+                {"MeshStreaming.MaxPendingLoadCount", "12"},
+                {"TextureStreaming.MaxFrameTextureCreateCount", "32"},
+                {"TextureStreaming.MaxFrameTextureCreateSize", "20"},
+            }};
+        } else {
+            settings = {{
+                {"MeshStreaming.MaxPendingLoadCount", "16"},
+                {"TextureStreaming.MaxFrameTextureCreateCount", "64"},
+                {"TextureStreaming.MaxFrameTextureCreateSize", "32"},
+            }};
+        }
+        bool any_ok = false;
+        std::string results;
+        for (const auto& [name, value] : settings) {
+            const auto result = dingosdk::change_named_setting(name, value, false);
+            if (!result.starts_with("error: ")) {
+                any_ok = true;
+                results += (results.empty() ? "" : " | ") + result;
+            }
+        }
+        if (any_ok || ++attempts == 120) {
+            attempts = 120;
+            if (!results.empty())
+                dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
+                    "Streaming catch-up settings ({} threads{}): {}",
+                    threads, macos_wine ? ", macOS Wine" : "", results);
+        }
+    } catch (...) {}
+}
 // The mesh streaming pool holds every render mesh the world has loaded, in video memory.
 // GraphicsPC.lua fixes it at 532960 KB (520 MB) on every PC quality level, sized for San Van's
 // streamed cells; a big custom map's meshes do not fit, so its level either never finishes
@@ -374,10 +423,17 @@ const mesh_pool::Card& mesh_pool_card() {
     static bool reported = false;
     if (!reported) {
         reported = true;
-        dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
-            "Mesh streaming pool: the game's own 520 MB for San Van; for a custom map, what its meshes need, "
-            "at most half the video memory free as it loads, on {} ({:.1f} GB).",
-            card.name.empty() ? std::string("an unknown card") : card.name, static_cast<double>(card.memory) / (1ull << 30));
+        if (const auto chosen = mesh_pool::player_kb()) {
+            dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
+                "Mesh streaming pool: {} MB (set in the launcher) for all maps, on {} ({:.1f} GB).",
+                chosen / 1024,
+                card.name.empty() ? std::string("an unknown card") : card.name, static_cast<double>(card.memory) / (1ull << 30));
+        } else {
+            dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
+                "Mesh streaming pool: the game's own 520 MB for San Van; for a custom map, what its meshes need, "
+                "at most half the video memory free as it loads, on {} ({:.1f} GB).",
+                card.name.empty() ? std::string("an unknown card") : card.name, static_cast<double>(card.memory) / (1ull << 30));
+        }
     }
     return card;
 }
@@ -511,10 +567,15 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
     }
     lod_scale::lower(short_of_room, "its meshes need more than the card has room for");
     if (!kb) {
-        // San Van and the game's other maps: its own, once a custom map has raised it.
-        if (!mesh_pool_wanted_kb) return;
-        kb = mesh_pool::stock_kb;
-        how = "not a custom map";
+        if (const auto chosen = mesh_pool::player_kb()) {
+            kb = chosen;
+            how = "the size set in the launcher";
+        } else {
+            // San Van and the game's other maps: its own, once a custom map has raised it.
+            if (!mesh_pool_wanted_kb) return;
+            kb = mesh_pool::stock_kb;
+            how = "not a custom map";
+        }
     }
     mesh_pool_wanted_kb = kb;
     mesh_pool_measure_again = custom && how.ends_with("budget");
@@ -627,6 +688,7 @@ void update_model(std::uintptr_t client, TickState& frame) {
     dingosdk::time_of_day_lighting::tick(settings_now, state == 13 || state == 21); // (13, 21: a level played)
     dingosdk::world_shader::measure_heights(&dingosdk::local_ground_height); // a world shader's ground heights
     apply_local_connection_timeouts();
+    apply_streaming_settings();
     dingosdk::job_spin::apply_default();
     apply_mesh_streaming_pool(state);
     dingosdk::multiplayer::apply_throwdown_strings(r.base);
