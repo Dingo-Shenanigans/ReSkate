@@ -1845,6 +1845,23 @@ struct FakeGame final : Game {
         binds[std::string(plugin) + "/" + std::string(action)] = combo;
         return {};
     }
+    std::map<std::string, std::string> tier_settings;
+    int tier_rebuilds{};
+    std::vector<std::string> available_presets{"Low", "Medium", "High", "Ultra"};
+    std::vector<bool> monitor_hdr{true, false};
+    bool graphics_apply_tier_setting(std::string_view key, std::string_view value) override {
+        tier_settings[std::string(key)] = std::string(value);
+        return true;
+    }
+    std::string graphics_read_tier_setting(std::string_view key) override {
+        const auto found = tier_settings.find(std::string(key));
+        return found != tier_settings.end() ? found->second : std::string{};
+    }
+    void graphics_request_tier_rebuild() override { ++tier_rebuilds; }
+    std::vector<std::string> graphics_presets() override { return available_presets; }
+    bool graphics_monitor_windows_hdr(std::size_t monitor) override {
+        return monitor < monitor_hdr.size() ? monitor_hdr[monitor] : false;
+    }
     std::vector<std::pair<std::string, std::string>> take_presses() override { return std::exchange(presses, {}); }
     void release(std::string_view plugin) override {
         released.emplace_back(plugin);
@@ -9442,6 +9459,41 @@ void plugins_have_menu_panels() {
 
 // A plugin's own page in the menu's PLUGINS section: named in the section, built only while the menu
 // shows it, page first and its panels after, with cards, tabs, info lines and help.
+void plugins_use_graphics_api_only_with_permission() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({
+        script("gfx-ok", R"(
+            assert(reskate.graphics.apply_tier_setting("Texture Quality", "texture_quality_low") == true)
+            assert(reskate.graphics.read_tier_setting("Texture Quality") == "texture_quality_low")
+            reskate.graphics.request_tier_rebuild()
+            local presets = reskate.graphics.get_graphics_presets()
+            assert(#presets == 4 and presets[1] == "Low" and presets[4] == "Ultra")
+            assert(reskate.graphics.is_monitor_windows_hdr_enabled(0) == true)
+            assert(reskate.graphics.is_monitor_windows_hdr_enabled(1) == false)
+            assert(not pcall(reskate.graphics.is_monitor_windows_hdr_enabled, -1))
+            assert(not pcall(reskate.graphics.apply_tier_setting, "Bad;Key", "texture_quality_low"))
+            assert(not pcall(reskate.graphics.apply_tier_setting, "Texture Quality", "bad|value"))
+            assert(not pcall(reskate.graphics.apply_tier_setting, string.rep("x", 65), "low"))
+            reskate.log("gfx ok")
+        )", R"("graphics")"),
+        script("gfx-denied", R"(
+            assert(not pcall(reskate.graphics.apply_tier_setting, "Texture Quality", "texture_quality_high"))
+            assert(not pcall(reskate.graphics.read_tier_setting, "Texture Quality"))
+            assert(not pcall(reskate.graphics.request_tier_rebuild))
+            assert(not pcall(reskate.graphics.get_graphics_presets))
+            assert(not pcall(reskate.graphics.is_monitor_windows_hdr_enabled, 0))
+            reskate.log("gfx denied")
+        )", R"("chat.local")")
+    });
+    running(host, "gfx-ok", environment);
+    running(host, "gfx-denied", environment);
+    check(environment.logged("gfx ok") && environment.logged("gfx denied") &&
+              environment.fake.tier_rebuilds == 1 &&
+              environment.fake.tier_settings["Texture Quality"] == "texture_quality_low",
+          "reskate.graphics requires graphics permission and validates inputs\n" + environment.all());
+}
+
 void plugins_have_pages() {
     TestEnvironment environment;
     Host host(environment, Side::client);
@@ -11952,6 +12004,7 @@ int main() {
         run(plugins_stream_packaged_music);
         run(plugins_have_menu_panels);
         run(plugins_have_pages);
+        run(plugins_use_graphics_api_only_with_permission);
         run(plugins_spatialize_the_station);
         run(plugins_read_where_the_song_is);
         run(plugins_play_sounds_and_read_the_mods);

@@ -33,6 +33,20 @@ inline bool peek_bytes(std::uintptr_t address, void* destination, std::size_t si
 template<class T> requires std::is_trivially_copyable_v<T>
 bool peek(std::uintptr_t address, T& value) noexcept { return peek_bytes(address, &value, sizeof(value)); }
 
+// SEH-guarded in-place write matching peek_bytes/peek: stops cleanly on an access violation.
+inline bool poke_bytes(std::uintptr_t address, const void* source, std::size_t size) noexcept {
+    if (!source || !size || size > highest_user_address || address < 0x10000 ||
+        address > highest_user_address - size) return false;
+    __try {
+        std::memcpy(reinterpret_cast<void*>(address), source, size);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+template<class T> requires std::is_trivially_copyable_v<T>
+bool poke(std::uintptr_t address, const T& value) noexcept { return poke_bytes(address, &value, sizeof(value)); }
+
 // Fresh read/write memory within reach of a rel32 jump from an image at base: the first free
 // spot past its end, for a code stub that a patched instruction jumps to. Null when nothing is
 // free within 1.75 GB of the image.
