@@ -26,6 +26,8 @@ struct Picture {
 };
 // Render thread: the latest picture's, while the renderer draws the local skater.
 bool latest_picture(Picture& picture) noexcept;
+// Render thread: only the latest skinning matrices (reusing caller capacity, zero per-frame allocs).
+bool latest_skin(std::vector<game::LinearTransform>& skin) noexcept;
 // A main view the renderer set up: its camera, field of view and planes.
 struct MainView {
     std::array<float, 16> camera{}; // world matrix: right, up, back, position rows

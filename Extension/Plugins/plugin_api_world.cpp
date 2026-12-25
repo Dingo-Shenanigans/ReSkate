@@ -4531,6 +4531,12 @@ struct WorldApi {
             shader.body = lua_toboolean(L, -1) != 0;
             lua_pop(L, 1);
             if (shader.body) need(L, plugin, "skater.read", "reskate.world.shader's body");
+            // `view`: the game's own camera planes and jitter (reskate_view, reskate_jitter) without drawing the skater
+            // body pass (t5/t6). Implied by `body`.
+            lua_getfield(L, 2, "view");
+            if (!lua_isnil(L, -1) && lua_type(L, -1) != LUA_TBOOLEAN) luaL_error(L, "a world shader's view is true or false");
+            shader.view = lua_toboolean(L, -1) != 0 || shader.body;
+            lua_pop(L, 1);
             lua_getfield(L, 2, "data_most");
             if (!lua_isnil(L, -1)) {
                 const double most = lua_type(L, -1) == LUA_TNUMBER ? lua_tonumber(L, -1) : -1;

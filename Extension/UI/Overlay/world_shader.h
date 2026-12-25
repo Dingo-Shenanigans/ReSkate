@@ -208,7 +208,7 @@ inline constexpr std::size_t value_count = screen_shader::value_count;
 std::string set(std::string_view owner, std::string_view name, std::shared_ptr<const std::string> bytes, Kind kind,
                 const std::array<float, value_count>& values, bool heights, bool body = false,
                 std::size_t data_most = most_data_bytes, int layer = 0, bool memory = false,
-                bool sun_shadow = false, bool menus = false) noexcept;
+                bool sun_shadow = false, bool menus = false, bool view = false) noexcept;
 void clear(std::string_view owner = {}) noexcept;
 // The world shaders on, in the order they are drawn.
 struct Layer {
