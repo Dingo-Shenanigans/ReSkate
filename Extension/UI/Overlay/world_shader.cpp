@@ -771,6 +771,7 @@ void release_world_targets(Shared& s) {
     s.picture_desc = {};
     s.stencil_copy_age = {};
     s.last_drawn_frame = ~std::uint64_t{0};
+    s.depth_copied_frame = ~std::uint64_t{0};
     release_body_resources(s);
 }
 // The file of the layer with budget `tag`, for what is said when it is refused.

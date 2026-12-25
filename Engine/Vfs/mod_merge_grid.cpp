@@ -241,22 +241,23 @@ GridPlan plan_material_grid(const std::vector<const Mod*>& mods,
 
     std::string fastKey;
     if (!kept.empty()) {
-        std::string inputs = "sdk " + sdk_stamp() + "\n";
         std::error_code error;
         const auto rootToc = baseRoot / L"Win32" / L"levels" / L"game" / L"dingolevel_root" / L"dingolevel_root.toc";
         const auto size = fs::file_size(long_path(rootToc), error);
-        const auto mtime = fs::last_write_time(long_path(rootToc), error);
-        if (!error)
+        const auto mtime = !error ? fs::last_write_time(long_path(rootToc), error) : fs::file_time_type{};
+        if (!error) {
+            std::string inputs = "sdk " + sdk_stamp() + "\n";
             inputs += "root " + std::to_string(size) + '|' + std::to_string(mtime.time_since_epoch().count()) + '\n';
-        for (const auto* mod : mods)
-            inputs += mod->name + '|' + mod_fingerprint(mod->directory) + '\n';
-        fastKey = hex_bytes(sha1_of(std::as_bytes(std::span(inputs))).bytes);
-        if (auto found = read_kept_grid(kept, fastKey)) {
-            plan.superbundle = std::move(found->superbundle);
-            for (auto& note : found->notes) report.notes.push_back(std::move(note));
-            plan.remaps = std::move(found->remaps);
-            plan.payload = std::move(found->payload);
-            return plan;
+            for (const auto* mod : mods)
+                inputs += mod->name + '|' + mod_fingerprint(mod->directory) + '\n';
+            fastKey = hex_bytes(sha1_of(std::as_bytes(std::span(inputs))).bytes);
+            if (auto found = read_kept_grid(kept, fastKey)) {
+                plan.superbundle = std::move(found->superbundle);
+                for (auto& note : found->notes) report.notes.push_back(std::move(note));
+                plan.remaps = std::move(found->remaps);
+                plan.payload = std::move(found->payload);
+                return plan;
+            }
         }
     }
 

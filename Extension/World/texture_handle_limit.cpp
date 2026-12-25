@@ -133,8 +133,8 @@ void priority_merge_simd(std::uintptr_t param_1, std::uint32_t* param_2, std::ui
     const std::uint32_t chunk = *reinterpret_cast<const std::uint32_t*>(param_3 + 0x40020);
     const std::uint32_t layers = *reinterpret_cast<const std::uint32_t*>(param_3 + 0x4001c);
     const std::uint32_t count = *param_2;
-    if (!chunk || count > 0x10000u) return original_priority_merge(param_1, param_2, param_3);
     const std::size_t stride = raised.load(std::memory_order_relaxed) ? ts::raised_count : ts::stock_count;
+    if (!chunk || chunk > 0x10000u || count > stride) return original_priority_merge(param_1, param_2, param_3);
     auto* const cursor = reinterpret_cast<volatile LONG*>(param_2 + 1);
     auto* const done = reinterpret_cast<volatile LONG*>(param_2 + 2);
     const float* const base_src = reinterpret_cast<const float*>(param_2 + 0x10);
@@ -142,8 +142,8 @@ void priority_merge_simd(std::uintptr_t param_1, std::uint32_t* param_2, std::ui
     while (start < count) {
         const std::uint32_t end = (count - start < chunk) ? count : start + chunk;
         if (layers != 0 && start < end) {
-            float* const dst = *reinterpret_cast<float* const*>(param_1 + 0x2a8);
-            priority_merge_chunk(dst, base_src, stride, layers, start, end);
+            if (float* const dst = *reinterpret_cast<float* const*>(param_1 + 0x2a8))
+                priority_merge_chunk(dst, base_src, stride, layers, start, end);
         }
         InterlockedExchangeAdd(done, static_cast<LONG>(end - start));
         start = static_cast<std::uint32_t>(InterlockedExchangeAdd(cursor, static_cast<LONG>(chunk)));
