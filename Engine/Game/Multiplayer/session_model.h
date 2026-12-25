@@ -178,7 +178,7 @@ struct MultiplayerBan {
     std::string name;          // as they were known when banned; may be empty
     std::int64_t added{};      // Unix time
 };
-inline constexpr float player_distance_least = 50.f, player_distance_unlimited = 1000.f;
+inline constexpr float player_distance_least = 15.f, player_distance_unlimited = 1000.f;
 struct MultiplayerModel {
     VoiceModel voice;
     std::vector<MultiplayerBan> bans;

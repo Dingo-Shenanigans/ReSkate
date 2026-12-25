@@ -14,6 +14,7 @@ namespace {
 constexpr std::uintptr_t highest = memory::highest_user_address;
 template<class T> bool read(HANDLE process, std::uintptr_t address, T& value) noexcept {
     if (address < 0x10000 || address > highest - sizeof(value)) return false;
+    if (process == GetCurrentProcess()) return memory::peek(address, value);
     SIZE_T count{};
     return ReadProcessMemory(process, reinterpret_cast<const void*>(address), &value,
                              sizeof(value), &count) && count == sizeof(value);

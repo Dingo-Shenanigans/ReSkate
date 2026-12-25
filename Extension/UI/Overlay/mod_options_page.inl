@@ -847,7 +847,7 @@ void online_rows(Opts &o, OptionsContext &c) {
     const auto onoff = [&c](const char *action) { return [&c, action](bool on) { c.online(action, on ? "on" : "off"); }; };
     opt_heading(o, "OTHER SKATERS");
     {
-        constexpr std::array<float, 8> shown{50.f, 75.f, 100.f, 150.f, 200.f, 300.f, 500.f, 1000.f};
+        constexpr std::array<float, 11> shown{15.f, 25.f, 35.f, 50.f, 75.f, 100.f, 150.f, 200.f, 300.f, 500.f, 1000.f};
         auto &distance = opt_number(o, "Player distance", mp.player_distance >= player_distance_unlimited ? std::string("EVERYONE") : whole(mp.player_distance, " M"),
                                     fraction_of(mp.player_distance, shown), true,
                                     "How far away other players are still shown as skaters. Past it they keep their nametag or dot. "

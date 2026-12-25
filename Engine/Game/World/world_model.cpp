@@ -1,4 +1,5 @@
 #include "world_model.h"
+#include "Engine/Core/Platform/memory.h"
 #include "Engine/Game/Build/supported_build.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/world_model.h"
@@ -13,6 +14,7 @@ namespace {
 constexpr std::uintptr_t highest = 0x00007fffffffffffULL;
 template<class T> bool read(HANDLE process, std::uintptr_t address, T& value) {
     if (address < 0x10000 || address > highest - sizeof(value)) return false;
+    if (process == GetCurrentProcess()) return memory::peek(address, value);
     SIZE_T count{};
     return ReadProcessMemory(process, reinterpret_cast<const void*>(address), &value,
                              sizeof(value), &count) && count == sizeof(value);
@@ -33,9 +35,13 @@ bool name(HANDLE process, std::uintptr_t address, std::string& value, bool asset
         // directly, and reject incomplete reads before examining the buffer.
         const auto current = address + offset;
         const auto size = std::min(buffer.size() - offset, page_size - current % page_size);
-        SIZE_T copied{};
-        if (!ReadProcessMemory(process, reinterpret_cast<const void*>(current), buffer.data(), size, &copied) ||
-            copied != size) return false;
+        if (process == GetCurrentProcess()) {
+            if (!memory::peek_bytes(current, buffer.data(), size)) return false;
+        } else {
+            SIZE_T copied{};
+            if (!ReadProcessMemory(process, reinterpret_cast<const void*>(current), buffer.data(), size, &copied) ||
+                copied != size) return false;
+        }
         for (std::size_t i = 0; i < size; ++i) {
             const char c = buffer[i];
             if (!c) return !asset || value.empty() ||

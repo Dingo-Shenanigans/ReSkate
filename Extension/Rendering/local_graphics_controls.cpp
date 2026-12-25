@@ -37,11 +37,11 @@ void graphics_video_setup(const std::uintptr_t* params, std::uintptr_t context, 
         std::uintptr_t pass{}, vt{}, module{}, module_vt{};
         std::uint32_t cached_mask{};
         if (r.active.load(std::memory_order_acquire) && output >= 0x860 &&
-            read(context + 0x18, pass) && pass == output - 0x860 &&
-            read(pass, vt) && vt == local_runtime().base + video_filter_pass_vtable &&
-            read(pass + 0x898, module) && read(module, module_vt) && module_vt == local_runtime().base + video_filter_module_vtable &&
-            read(reinterpret_cast<std::uintptr_t>(params), copy) && read(copy[5], mask) &&
-            read(pass + 0x890, cached_mask) && mask == cached_mask && (mask & ~0x117u) == 0) {
+            memory::peek(context + 0x18, pass) && pass == output - 0x860 &&
+            memory::peek(pass, vt) && vt == local_runtime().base + video_filter_pass_vtable &&
+            memory::peek(pass + 0x898, module) && memory::peek(module, module_vt) && module_vt == local_runtime().base + video_filter_module_vtable &&
+            memory::peek(reinterpret_cast<std::uintptr_t>(params), copy) && memory::peek(copy[5], mask) &&
+            memory::peek(pass + 0x890, cached_mask) && mask == cached_mask && (mask & ~0x117u) == 0) {
             r.video_observed_at.store(GetTickCount64(), std::memory_order_release);
             const auto filtered = mask & ~r.disabled_video_effects.load(std::memory_order_acquire);
             if (filtered != mask) {
