@@ -144,7 +144,7 @@ commands and a `Test/` folder.
 | `Profile/` | offline profile storage: skater, progress, missions, objects, preferences |
 | `Progression/` | challenges, entitlements, neighborhood unlocks, fast travel unlock, rip score, board wear |
 | `Rendering/` | graphics controls and labels, display startup, replay export, plugin particles and surface decals, plugins' world views (`world_views`: other views of the world drawn beside the game's own; `view_clip`: how one is kept to what is in front of its clip plane) and the detailed world kept loaded round them (`world_detail`), plugins' zoom and shift of the game's own view (`game_view_change`), the game's picture of the sun's shadows for plugins' world shaders (`sun_shadow`) |
-| `ReplayKeyframes/` | replay keyframe curves and settings |
+| `ReplayKeyframes/` | replay keyframe curves and settings, and the replay editor's clock, timeline and camera keyframes as plugins read them (`replay_editor`, `replay_clock`) and put a copy of them back (`replay_restore`) |
 | `Scripting/` | Lua startup, native blocking |
 | `Settings/` | gameplay/native/user settings, input bindings, engine tweaks, replay drafts |
 | `Skater/` | first person, noclip, free flight, physics tuning, no-bail, AI skaters, x-ray, breakable deck, launches and pad hiding for plugins, trick watch, pose offsets on the drawn pose, rail target choice and movement reads for plugins |

@@ -8807,9 +8807,6 @@ void plugins_reach_cruise_and_read_the_mouse() {
           "skater.animation, skater.read, skater.control, input and overlay are needed\n" + environment.all());
 }
 
-// What the Filmer's port needs besides: something carried (seen by the others only), a pose only you
-// see, a step in the camera height cycle and its event, the nametags held off, the board hidden from
-// everyone, and a camcorder in the hand wear slot.
 // reskate.replay: the replay editor's time, timeline and chunks, its camera keys (read, copied by number and put back), and
 // the replay's skater; nil and empty outside the editor; refused without "replay"; put_keys refused without "replay.write"
 // as well, and a copy that went back in part says so, and that calling again finishes it.
@@ -8876,6 +8873,9 @@ void plugins_read_the_replay_editor() {
     check(environment.logged("[later] outside"), "Outside the replay editor there is nothing to read\n" + environment.all());
 }
 
+// What the Filmer's port needs besides: something carried (seen by the others only), a pose only you
+// see, a step in the camera height cycle and its event, the nametags held off, the board hidden from
+// everyone, and a camcorder in the hand wear slot.
 void plugins_carry_and_take_a_step_in_the_camera_cycle() {
     TestEnvironment environment;
     auto& game = environment.fake;
