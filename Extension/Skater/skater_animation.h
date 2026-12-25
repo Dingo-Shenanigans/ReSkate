@@ -132,6 +132,19 @@ void board_mount(std::optional<BoardMount> mount);
 // `animation_interface` that has just run on this thread (board_pose.cpp reads the board for plugins after
 // it): false when no mount went on. Taken once.
 bool take_board_before_mount(std::uintptr_t animation_interface, std::array<anim_studio::Joint, 16>& out) noexcept;
+// The body drawn turned by `yaw` radians to the left about the world's up through its hips (first person's look turning
+// the body after the head, first_person_look.h): the Hips joint turned where it stands, so all of the body goes round with
+// it, on the pose handed to the renderer after every pose, carry and reach here, and taken off again once the renderer has
+// copied it. The board goes round with it while it is in the hands (board_turn.h). Only this screen draws it: the game's
+// own poses (the body's and board's physics, the next animation update) and what other players are sent do not have it, and
+// nor does the character room. It holds for 0.3 s: set it every tick; 0 ends it. With a skater `component` (and `base`), it
+// listens to his animation as tick() does, for when nothing else has asked. Client thread.
+void turn_drawn_body(float yaw, std::uintptr_t base = 0, std::uintptr_t component = 0);
+// Told as the local skater's pose is handed to the renderer: with `posed` false before anything here goes on it, then, when a
+// clip, pose, carry or reach did go on, with `posed` true after it (and before turn_drawn_body's turn). First person reads the
+// head drawn there. On the thread that draws.
+using DrawnPoseListener = void (*)(std::uintptr_t animation_interface, bool posed) noexcept;
+void set_drawn_pose_listener(DrawnPoseListener listener) noexcept;
 // The hand joint's (joint()).
 std::optional<arm_reach::Placed> hand(arm_reach::Hand side);
 // The game menu's character room (Extension/World/character_room.h). While the walk looks for it,

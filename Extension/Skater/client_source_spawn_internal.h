@@ -3,6 +3,8 @@
 #include "Engine/Game/Build/supported_build.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/client_source_spawn.h"
+#include "Engine/Game/Skater/first_person_look.h"
+#include "Engine/Game/Skater/first_person_posed.h"
 #include "Engine/Game/Skater/first_person_spring.h"
 #include "Extension/UI/Overlay/overlay.h"
 #include <Windows.h>
@@ -237,13 +239,27 @@ struct FirstPersonArm {
     float fov{};
     first_person::Settings settings;
     first_person::FrameSpring spring;
+    // Where the right stick has turned the head off the board, and the body drawn after it (first_person_look.h): stepped
+    // by the tick, put on the view by the tick and the render handoff alike; both on the engine thread.
+    first_person::Look look;
+    // Setting off after a look round (hold_view): whether the skater moves or is sent off, from the tick.
+    first_person::Hold hold;
+    bool moving{};
+    // The skater's place (joint 1) in the last capture the tick looked at, and when, for whether he is walking.
+    first_person::Vec3 last_origin{};
+    double last_origin_time{-1};
+    bool walking{};
     // Head poses captured right after each animation update of `watched`, on
     // whichever thread ran it. Captures only read memory; the camera is always
     // written by the engine thread.
-    struct Snapshot { std::array<float, 16> head{}; first_person::Vec3 origin{}; double time{}; };
+    struct Snapshot : first_person::Eyes { double time{-1}; };
     std::mutex snapshot_mutex;
     Snapshot latest;
     std::uint64_t captures{};
+    // The head with a plugin's pose or a clip on it (first_person_posed.h), as last handed to the renderer; its time is that
+    // of the capture it was drawn from. `unposed`: the same head before that pose went on. Engine thread.
+    Snapshot posed, unposed;
+    float posed_share{};
     std::atomic<std::uintptr_t> watched{}, watched_base{};
 };
 
@@ -269,9 +285,11 @@ void free_camera_restore_fov(InteractiveDebug& debug) noexcept;
 std::uintptr_t first_person_component(std::uintptr_t base, std::uintptr_t client);
 // Whether the local skater is walking (physics state Offboard); empty if unreadable.
 std::optional<bool> first_person_on_foot(std::uintptr_t base, std::uintptr_t client) noexcept;
-first_person::Vec3 first_person_head_matrix(std::uintptr_t base, std::uintptr_t component, std::array<float, 16>& matrix);
+first_person::Vec3 first_person_head_matrix(std::uintptr_t base, std::uintptr_t component, std::array<float, 16>& matrix,
+                                            first_person::Vec3* hips = nullptr);
 void first_person_on_render(std::uintptr_t animation_interface) noexcept;
 void first_person_on_animation(std::uintptr_t component) noexcept;
+void first_person_on_drawn_pose(std::uintptr_t animation_interface, bool posed) noexcept;
 
 template<class T> void debug_write(std::uintptr_t address, T value) {
     SIZE_T written{};

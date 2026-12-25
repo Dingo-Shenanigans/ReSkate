@@ -128,6 +128,7 @@ enum class DebugAction {
     set_first_person_bob,
     set_first_person_board_only,
     set_first_person_camera_cycle,
+    set_first_person_look_on_foot,
     reset_first_person_arm,
     set_free_camera_fov,  // 0 = the game's own FOV
     set_revert_boost_enabled,

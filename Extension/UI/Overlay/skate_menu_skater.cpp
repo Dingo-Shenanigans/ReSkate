@@ -90,6 +90,10 @@ void first_person_controls(SkateMenu& menu, const Model& model, const CallbacksV
             "Use the game's camera while walking; first person comes back when you get on the board.",
             settings.board_only, can_edit))
         debug_request(menu, callbacks, {DebugAction::set_first_person_board_only, settings.board_only});
+    if (toggle_row(menu, "Look round on foot",
+            "Off the board, the right stick turns your head, and past a point your body turns after it; on the board both ease back.",
+            settings.look_on_foot, can_edit))
+        debug_request(menu, callbacks, {DebugAction::set_first_person_look_on_foot, settings.look_on_foot});
     if (toggle_row(menu, "First person in the camera cycle",
             "R3 on the board goes high camera, low camera, first person, then high again.",
             settings.camera_cycle, can_edit))

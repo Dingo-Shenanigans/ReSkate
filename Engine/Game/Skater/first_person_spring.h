@@ -20,6 +20,8 @@ struct Settings {
     bool board_only = false;
     // Put first person into the game's camera height cycle (first_person_cycle.h, opt-in).
     bool camera_cycle = false;
+    // The right stick turns the head off the board (first_person_look.h; on unless turned off).
+    bool look_on_foot = true;
     float smoothing = 60, head_pitch = 86, head_roll = 0, bob = 25;
 };
 // Adaptive low-pass ("One Euro") state for one channel: heavy smoothing while the
