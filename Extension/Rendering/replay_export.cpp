@@ -45,7 +45,7 @@ std::atomic<std::uint64_t> setup_ms{};
 void count_frame() noexcept {
     const auto now = GetTickCount64();
     const auto last = last_frame_ms.load(std::memory_order_relaxed);
-    if (now - last > new_export_ms) {
+    if (!last || now - last > new_export_ms) {
         previous_export_ended_ms.store(last, std::memory_order_relaxed);
         export_began_ms.store(now, std::memory_order_relaxed);
         export_frames.store(0, std::memory_order_relaxed);

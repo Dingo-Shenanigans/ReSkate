@@ -479,7 +479,7 @@ std::vector<Key> keys(Address base) noexcept {
             std::memcpy(&key.fov, value.data() + kf::value_fov, sizeof(key.fov));
             std::memcpy(&key.speed, value.data() + kf::value_speed, sizeof(key.speed));
             out.push_back(key);
-            return out.size() < 4096;
+            return out.size() <= 4096;
         });
         if (!ok) out.clear();
         std::sort(out.begin(), out.end(), [](const Key& a, const Key& b) { return a.session != b.session ? a.session < b.session : a.time < b.time; });
@@ -505,7 +505,7 @@ std::uint64_t copy_keys(Address base, std::string_view owner) noexcept {
                 !memory::peek_bytes(at + kf::framing_key_value, kept.value.data(), kept.value.size()))
                 return false;
             copy.keys.push_back(kept);
-            return copy.keys.size() < 4096;
+            return copy.keys.size() <= 4096;
         });
         if (!ok || copy.keys.empty()) return 0;
         auto& r = reader();
@@ -584,7 +584,7 @@ PutResult put_keys(Address base, std::string_view owner, std::uint64_t id) noexc
         game.placeable = [&](double time) {
             double lands{};
             return time >= from - 1e-3 && time <= to + 1e-3 && call_key_time(at_time, manager, time, lands) &&
-                   std::abs(lands - time) <= replay_keyframes::same_key_time;
+                   std::abs(lands - time) < replay_keyframes::same_key_time;
         };
         game.trimmed_away = [&](double time) {
             return time >= footage_from - 1e-3 && time <= footage_to + 1e-3 && (time < from - 1e-3 || time > to + 1e-3);
