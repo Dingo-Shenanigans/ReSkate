@@ -46,6 +46,7 @@
 #include "Extension/Multiplayer/Hud/custom_nametags.h"
 #include "Extension/Skater/xray.h"
 #include "Extension/UI/hud_corner.h"
+#include "Extension/ReplayKeyframes/replay_editor.h"
 #include "Extension/UI/score_line_hud.h"
 #include "Extension/Progression/challenge_attempts.h"
 #include "Extension/Throwdowns/custom_modes.h"
@@ -2853,6 +2854,37 @@ public:
         camera_releasing_ = true;
         camera_status_.clear();
     }
+    std::optional<ReplayState> replay_state() override {
+        const auto s = replay_editor::state(base_);
+        if (!s) return std::nullopt;
+        ReplayState out;
+        out.time = s->time, out.playhead = s->playhead, out.from = s->from, out.to = s->to;
+        out.timeline = s->timeline.known;
+        out.start = s->timeline.start, out.length = s->timeline.length, out.at = s->at;
+        out.trim_from = s->timeline.trim_from, out.trim_to = s->timeline.trim_to;
+        out.shown_from = s->timeline.shown_from, out.shown_to = s->timeline.shown_to;
+        for (const auto& c : s->timeline.chunks) out.chunks.push_back({c.clock_from, c.clock_to, c.from, c.to});
+        out.keys_playing = s->keys_playing, out.exporting = s->exporting, out.ui_hidden = s->ui_hidden;
+        out.frame = s->frame, out.fps = s->fps;
+        return out;
+    }
+    std::vector<ReplayKey> replay_keys() override {
+        std::vector<ReplayKey> out;
+        for (const auto& k : replay_editor::keys(base_)) out.push_back({k.session, k.time, k.camera, k.fov, k.speed});
+        return out;
+    }
+    std::uint64_t replay_copy_keys(std::string_view plugin) override { return replay_editor::copy_keys(base_, plugin); }
+    std::string replay_put_keys(std::string_view plugin, std::uint64_t copy, std::size_t& put, bool& unfinished) override {
+        const auto done = replay_editor::put_keys(base_, plugin, copy);
+        put = done.put;
+        unfinished = done.unfinished;
+        return done.why;
+    }
+    std::optional<ReplaySkater> replay_skater() override {
+        const auto s = replay_editor::skater(base_);
+        if (!s) return std::nullopt;
+        return ReplaySkater{s->body, s->upper, s->board};
+    }
     std::string camera_status(std::string_view plugin) override {
         if (follower_ == plugin) return multiplayer::party_spectating() ? std::string{} : "Spectate is starting";
         if (camera_holder_ != plugin) return "it does not hold the camera";
@@ -2879,6 +2911,7 @@ public:
             if (!camera_hooks_.has_value()) camera_hooks_ = world_views::prepare_changes(base);
             return *camera_hooks_;
         });
+        replay_editor::watch(replay); // (each time the editor opens is a new editor session: put_keys's retries)
         if (multiplayer::party_spectating()) {
             // Spectate has the lease now, and gives the game's camera back itself.
             camera_shown_ = camera_releasing_ = false;
@@ -3096,6 +3129,7 @@ public:
         // (Its own alone: one asked since by another plugin, or by doorways, is left.)
         if (warp_asker_ == plugin) cancel_plugin_warp(warp_sequence_), warp_asker_.clear();
         if (velocity_asker_ == plugin) cancel_plugin_velocity(velocity_sequence_), velocity_asker_.clear();
+        replay_editor::forget(plugin);
         if (viewmodeler_ == plugin) {
             stop_rumble();
             input_scene_until_ = 0;
