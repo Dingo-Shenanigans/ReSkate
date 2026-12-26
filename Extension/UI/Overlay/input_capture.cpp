@@ -160,6 +160,9 @@ struct InputCaptureHooks {
     Hook hid_attributes, read_file, overlapped, overlapped_ex, completion, completion_ex, close_handle;
     struct HidRead { HANDLE file; void* buffer; DWORD capacity; PlayStationPad kind; unsigned slot{}; };
     std::mutex hid_mutex;
+    std::atomic<std::size_t> hid_device_count{0};
+    std::atomic<std::size_t> hid_sony_count{0};
+    std::atomic<std::size_t> hid_read_count{0};
     std::map<HANDLE, PlayStationPad> hid_devices;
     // Each PlayStation pad's slot for the gamepad filter (overlay.h gamepad_hid_slot on), so two are followed apart.
     std::map<HANDLE, unsigned> hid_slots;
@@ -184,14 +187,48 @@ struct InputCaptureHooks {
 };
 InputCaptureHooks& input_hooks() { static auto* hooks = new InputCaptureHooks; return *hooks; }
 
+void sync_hid_counts_locked(InputCaptureHooks& h) noexcept {
+    h.hid_device_count.store(h.hid_devices.size(), std::memory_order_release);
+    std::size_t sony{};
+    for (const auto& [handle, kind] : h.hid_devices)
+        if (kind != PlayStationPad::none) ++sony;
+    h.hid_sony_count.store(sony, std::memory_order_release);
+    h.hid_read_count.store(h.hid_reads.size(), std::memory_order_release);
+}
+
+void track_hid_read_locked(InputCaptureHooks& h, HANDLE file, PlayStationPad kind, LPOVERLAPPED request,
+                           InputCaptureHooks::HidRead& read) {
+    read.kind = kind;
+    auto slot = h.hid_slots.find(file);
+    if (slot == h.hid_slots.end()) {
+        // (The first of the four no other open handle has; past four, in turn.)
+        unsigned free = dingosdk::overlay::gamepad_hid_slot + (h.hid_slots_given++ & 3u);
+        for (unsigned s = 0; s < 4; ++s) {
+            const auto candidate = dingosdk::overlay::gamepad_hid_slot + s;
+            if (std::none_of(h.hid_slots.begin(), h.hid_slots.end(), [&](const auto& e) { return e.second == candidate; })) {
+                free = candidate;
+                break;
+            }
+        }
+        slot = h.hid_slots.emplace(file, free).first;
+    }
+    read.slot = slot->second;
+    if (request) {
+        h.hid_reads[request] = read;
+        h.hid_read_count.store(h.hid_reads.size(), std::memory_order_release);
+    }
+}
+
 BOOLEAN __stdcall captured_hid_attributes(HANDLE file, PHIDD_ATTRIBUTES attributes) {
     const auto result = original<decltype(&HidD_GetAttributes)>(input_hooks().hid_attributes)(file, attributes);
     const auto error = GetLastError();
     if (result && attributes) {
         const auto kind = playstation_pad(attributes->VendorID, attributes->ProductID);
         if (kind != PlayStationPad::none) {
-            std::lock_guard lock(input_hooks().hid_mutex);
-            input_hooks().hid_devices[file] = kind;
+            auto& h = input_hooks();
+            std::lock_guard lock(h.hid_mutex);
+            h.hid_devices[file] = kind;
+            sync_hid_counts_locked(h);
         }
     }
     SetLastError(error);
@@ -361,13 +398,17 @@ void handle_hid(const InputCaptureHooks::HidRead& read, DWORD size) noexcept {
 }
 void complete_hid(OVERLAPPED* request, DWORD bytes, bool success, bool finished) {
     auto& h = input_hooks();
+    if (h.hid_read_count.load(std::memory_order_acquire) == 0) return;
     InputCaptureHooks::HidRead read{};
     {
         std::lock_guard lock(h.hid_mutex);
         const auto found = h.hid_reads.find(request);
         if (found == h.hid_reads.end()) return;
         read = found->second;
-        if (finished) h.hid_reads.erase(found);
+        if (finished) {
+            h.hid_reads.erase(found);
+            h.hid_read_count.store(h.hid_reads.size(), std::memory_order_release);
+        }
     }
     if (success) handle_hid(read, bytes);
     if (success) hide_hid_dpad(read, bytes);
@@ -381,41 +422,28 @@ BOOL WINAPI captured_read_file(HANDLE file, LPVOID buffer, DWORD size, LPDWORD b
         // second handle for reports. Identify that handle as well, by a read
         // the size of a Sony pad's reports: up to a DualShock 4's over
         // Bluetooth, which Windows pads to 547 bytes.
-        bool known{};
-        {
-            std::lock_guard lock(h.hid_mutex);
-            known = h.hid_devices.contains(file);
-        }
-        if (!known && size >= 10 && size <= dualshock4_bluetooth_read_length) {
-            const auto error = GetLastError();
-            HIDD_ATTRIBUTES attributes{sizeof(attributes)};
-            const auto okay = original<decltype(&HidD_GetAttributes)>(h.hid_attributes)(file, &attributes);
-            const auto kind = okay ? playstation_pad(attributes.VendorID, attributes.ProductID) : PlayStationPad::none;
+        const bool maybe_hid = size >= 10 && size <= dualshock4_bluetooth_read_length;
+        if (maybe_hid || h.hid_sony_count.load(std::memory_order_acquire) != 0) {
+            bool need_probe{};
             {
                 std::lock_guard lock(h.hid_mutex);
-                h.hid_devices[file] = kind;
+                const auto found = h.hid_devices.find(file);
+                if (found == h.hid_devices.end()) need_probe = maybe_hid;
+                else if (found->second != PlayStationPad::none) track_hid_read_locked(h, file, found->second, request, read);
             }
-            SetLastError(error);
-        }
-        std::lock_guard lock(h.hid_mutex);
-        const auto found = h.hid_devices.find(file);
-        if (found != h.hid_devices.end() && found->second != PlayStationPad::none) {
-            read.kind = found->second;
-            auto slot = h.hid_slots.find(file);
-            if (slot == h.hid_slots.end()) {
-                // (The first of the four no other open handle has; past four, in turn.)
-                unsigned free = dingosdk::overlay::gamepad_hid_slot + (h.hid_slots_given++ & 3u);
-                for (unsigned s = 0; s < 4; ++s) {
-                    const auto candidate = dingosdk::overlay::gamepad_hid_slot + s;
-                    if (std::none_of(h.hid_slots.begin(), h.hid_slots.end(), [&](const auto& e) { return e.second == candidate; })) {
-                        free = candidate;
-                        break;
-                    }
+            if (need_probe) {
+                const auto error = GetLastError();
+                HIDD_ATTRIBUTES attributes{sizeof(attributes)};
+                const auto okay = original<decltype(&HidD_GetAttributes)>(h.hid_attributes)(file, &attributes);
+                const auto kind = okay ? playstation_pad(attributes.VendorID, attributes.ProductID) : PlayStationPad::none;
+                {
+                    std::lock_guard lock(h.hid_mutex);
+                    h.hid_devices[file] = kind;
+                    if (kind != PlayStationPad::none) track_hid_read_locked(h, file, kind, request, read);
+                    sync_hid_counts_locked(h);
                 }
-                slot = h.hid_slots.emplace(file, free).first;
+                SetLastError(error);
             }
-            read.slot = slot->second;
-            if (request) h.hid_reads[request] = read;
         }
     }
     const auto result = original<decltype(&ReadFile)>(h.read_file)(file, buffer, size, bytes, request);
@@ -430,6 +458,7 @@ BOOL WINAPI captured_read_file(HANDLE file, LPVOID buffer, DWORD size, LPDWORD b
             {
                 std::lock_guard lock(h.hid_mutex);
                 here = h.hid_reads.erase(request) == 1;
+                if (here) h.hid_read_count.store(h.hid_reads.size(), std::memory_order_release);
             }
             if (here) {
                 handle_hid(read, size_read);
@@ -476,11 +505,13 @@ BOOL WINAPI captured_completion_ex(HANDLE port, LPOVERLAPPED_ENTRY entries, ULON
 }
 BOOL WINAPI captured_close_handle(HANDLE file) {
     auto& h = input_hooks();
-    {
+    if (h.hid_device_count.load(std::memory_order_acquire) != 0) {
         std::lock_guard lock(h.hid_mutex);
-        if (h.hid_devices.erase(file))
+        const bool erased_device = h.hid_devices.erase(file) > 0;
+        if (erased_device)
             std::erase_if(h.hid_reads, [&](const auto& entry) { return entry.second.file == file; });
-        h.hid_slots.erase(file);
+        const bool erased_slot = h.hid_slots.erase(file) > 0;
+        if (erased_device || erased_slot) sync_hid_counts_locked(h);
     }
     return original<decltype(&CloseHandle)>(h.close_handle)(file);
 }

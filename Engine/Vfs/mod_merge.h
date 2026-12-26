@@ -37,6 +37,8 @@ struct MergeReport {
         std::string asset;
         std::size_t assets{};
         std::vector<std::string> areas;   // what those assets are, in a player's words (asset_area)
+        std::vector<std::string> examples; // up to 10 distinct conflicting asset paths
+        std::string why;                  // plain reason why they conflict
     };
     std::vector<Conflict> conflicts;
     // Nothing was built: the check before the merge found `conflicts` (MergeOptions::conflicts_first).

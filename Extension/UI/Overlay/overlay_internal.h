@@ -245,6 +245,10 @@ struct State {
     int console_clicked_cursor = 0;
     std::vector<std::string> console_suggestions;
     std::vector<dingosdk::console::Suggestion> console_suggestion_rows;
+    std::string console_suggestions_input;
+    int console_suggestions_cursor = -1;
+    std::size_t console_suggestions_plugin_count = 0;
+    std::chrono::steady_clock::time_point console_suggestions_updated{};
     float console_suggestions_fraction = 0.65f;
     bool console_resizing_suggestions = false;
     bool console_layout_valid = false;

@@ -475,7 +475,7 @@ std::string edit_player_distance(Session &s, std::string_view argument) {
     const auto parsed = std::from_chars(argument.data(), argument.data() + argument.size(), value);
     if (parsed.ec != std::errc{} || parsed.ptr != argument.data() + argument.size() || !std::isfinite(value) ||
         value < player_distance_least || value > player_distance_unlimited)
-        return "Player distance is a number of metres from 50 to 1000 (1000: every player).";
+        return "Player distance is a number of metres from 15 to 1000 (1000: every player).";
     s.player_distance = value;
     s.next_shown_rank = 0;
     profile_runtime::set_local_values({{"PlayerDistance", static_cast<double>(value)}});

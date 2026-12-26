@@ -1,5 +1,7 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
+#include <emmintrin.h>
 
 // The game can stream 20480 textures at once and hangs when a map and its mods need more
 // (Engine/Game/Build/<build>/texture_streaming.h). This raises the limit to 65532, the most a
@@ -29,6 +31,49 @@ void tick(std::uintptr_t client) noexcept;
 // True from a load being given up until the menu it goes back to is up: a request for that load is
 // over (the client passes Lost connection within one update, so it may never be seen there).
 bool giving_up_load() noexcept;
+
+// SSE2 min-reduction matching FUN_143f319c0's `dst[i] = (dst[i] <= src[i]) ? dst[i] : src[i]`
+// semantics (including NaNs) across `layers` priority arrays of `stride` floats.
+inline void priority_merge_chunk(float* dst, const float* base_src, std::size_t stride, std::uint32_t layers,
+    std::uint32_t start, std::uint32_t end) noexcept {
+    if (!layers || start >= end) return;
+    if (layers == 4) {
+        const float* const s0 = base_src;
+        const float* const s1 = base_src + stride;
+        const float* const s2 = base_src + stride * 2;
+        const float* const s3 = base_src + stride * 3;
+        std::uint32_t i = start;
+        for (; i + 4 <= end; i += 4) {
+            __m128 d = _mm_loadu_ps(dst + i);
+            d = _mm_min_ps(d, _mm_loadu_ps(s0 + i));
+            d = _mm_min_ps(d, _mm_loadu_ps(s1 + i));
+            d = _mm_min_ps(d, _mm_loadu_ps(s2 + i));
+            d = _mm_min_ps(d, _mm_loadu_ps(s3 + i));
+            _mm_storeu_ps(dst + i, d);
+        }
+        for (; i < end; ++i) {
+            float d = dst[i];
+            if (!(d <= s0[i])) d = s0[i];
+            if (!(d <= s1[i])) d = s1[i];
+            if (!(d <= s2[i])) d = s2[i];
+            if (!(d <= s3[i])) d = s3[i];
+            dst[i] = d;
+        }
+        return;
+    }
+    for (std::uint32_t layer = 0; layer < layers; ++layer) {
+        const float* const src = base_src + std::size_t{layer} * stride;
+        std::uint32_t i = start;
+        for (; i + 4 <= end; i += 4) {
+            __m128 d = _mm_loadu_ps(dst + i);
+            d = _mm_min_ps(d, _mm_loadu_ps(src + i));
+            _mm_storeu_ps(dst + i, d);
+        }
+        for (; i < end; ++i) {
+            if (!(dst[i] <= src[i])) dst[i] = src[i];
+        }
+    }
+}
 
 // When to give a load up. A texture that goes without a slot never gets a GPU texture: a load that
 // loses one either never finishes or crashes the game as its level is first drawn

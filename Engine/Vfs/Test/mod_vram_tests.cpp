@@ -53,16 +53,17 @@ void lines() {
     vram.on_demand = 6'000'000'000ull;
     vram.on_demand_largest = 90'000'000;
     vram.on_demand_bundles = 14;
+    vram.when_asked = 81'000'000;
     vram.textures = 4321;
     vram.meshes = 987;
     vram.unread = 2;
     ModVram back;
     check(parse_vram_line(vram_line(vram), back) && back == vram, "a mod's figures come back from the line kept for them");
-    check(vram.most() == vram.level + vram.always + vram.on_demand, "the most a mod takes is its level and all its game data");
+    check(vram.most() == vram.level + vram.always + vram.on_demand + vram.when_asked, "the most a mod takes is its level and all its game data");
     ModVram untouched;
     untouched.always = 7;
-    for (const auto* bad : {"", "v1", "v1 1 2 3", "v0 1 2 3 4 5 6 7 8 9", "v1 1 2 3 4 5 6 7 8 9 10", "v1 1 2 3 4 5 6 7 8 x",
-                            "v1 1 2 3 4 5 99999999999 7 8 9", "v1  1 2 3 4 5 6 7 8 9"})
+    for (const auto* bad : {"", "v2", "v1 1 2 3 4 5 6 7 8 9", "v2 1 2 3", "v0 1 2 3 4 5 6 7 8 9 10", "v2 1 2 3 4 5 6 7 8 9 10 11",
+                            "v2 1 2 3 4 5 6 7 8 9 x", "v2 1 2 3 4 5 99999999999 7 8 9 10", "v2  1 2 3 4 5 6 7 8 9 10"})
         check(!parse_vram_line(bad, untouched) && untouched.always == 7, std::string("a line that is not one is refused: \"") + bad + "\"");
 }
 

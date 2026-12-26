@@ -1430,6 +1430,105 @@ void streamed_world_texture_chunk_gets_its_logical_offset() {
     }
 }
 
+void resident_world_texture_with_unset_chunk_bit_is_repaired(bool clash) {
+    Fixture fixture(clash ? "unset-bit-clash" : "unset-bit-repair");
+    const auto old_guid = guid(0x10); // low bit of byte 15 is 0
+    auto new_guid = old_guid;
+    new_guid.bytes[15] |= std::byte{1};
+    constexpr char tex_name[] = "content/worlds_test/worlds_test_0_0_static_sky_c";
+    std::uint64_t name_hash = 5381;
+    for (const char c : std::string_view(tex_name)) name_hash = name_hash * 33U ^ static_cast<unsigned char>(c);
+
+    Bytes header(180, std::byte{0});
+    const auto set_u32 = [&](std::size_t at, std::uint32_t v) { std::memcpy(header.data() + at, &v, 4); };
+    set_u32(8, 0);                      // type = 0 (2D)
+    set_u32(12, 54);                    // format = BC1
+    header[20] = std::byte{1};          // flags = texture_streams (0x1)
+    header[22] = std::byte{0}; header[23] = std::byte{8}; // width = 2048
+    header[24] = std::byte{0}; header[25] = std::byte{8}; // height = 2048
+    header[26] = std::byte{1};          // depth = 1
+    header[28] = std::byte{1};          // slices = 1
+    header[30] = std::byte{3};          // mip_count = 3
+    header[31] = std::byte{0};          // first_mip = 0 (resident)
+    header[32] = std::byte{0};
+    std::memcpy(header.data() + 40, old_guid.bytes.data(), 16);
+    set_u32(56, 0x200000);              // mip 0: 2,097,152 bytes
+    set_u32(60, 0x80000);               // mip 1: 524,288 bytes
+    set_u32(64, 0x20000);               // mip 2: 131,072 bytes (total = 0x2a0000)
+    set_u32(116, 0x2a0000);
+    constexpr std::string_view group = "Worlds_Test";
+    std::memcpy(header.data() + 0x80, group.data(), group.size());
+
+    // Build valid raw CAS blocks: 42 blocks of 64 KiB each = 0x2a0000 decoded bytes.
+    Bytes block_payload;
+    for (int i = 0; i < 42; ++i) {
+        Bytes block(0x10000, static_cast<std::byte>(0x20 + i));
+        const auto enc = encoded(block);
+        block_payload.insert(block_payload.end(), enc.begin(), enc.end());
+    }
+
+    constexpr char level_toc[] = "levels/game/dingolevel_reskate_park/dingolevel_reskate_park.toc";
+    constexpr char level_sb[] = "Win32/levels/game/dingolevel_reskate_park/dingolevel_reskate_park";
+    fixture.add("park", true, level_toc, {level_sb}, game_copy(),
+                {{tex_name, header}}, level_sb,
+                {{old_guid, block_payload, {name_hash, 0}}});
+
+    {
+        const auto mod_dir = fixture.catalog.root / "park";
+        const auto toc_path = mod_dir / "Win32" / fs::path(level_toc);
+        const auto cas_path = mod_dir / "Win32" / "pkg" / "cas_01.cas";
+        auto toc = fb::read_toc(read(toc_path));
+        auto region = fb::read_bundle_region(toc.bundles.front().region);
+        auto archive = read(cas_path);
+        auto manifest = fb::read_binary_bundle(
+            std::span<const std::byte>(archive.data() + region.files[0].offset, region.files[0].size));
+        manifest.resources[0].resourceType = fb::texture_resource_type;
+        manifest.resources[0].resourceMeta.assign(16, std::byte{0});
+        manifest.resources[0].resourceMeta[0] = std::byte{12};
+        manifest.chunks[0].logicalOffset = 0;
+        manifest.chunks[0].logicalSize = 0x2a0000;
+        manifest.chunkMetadata = chunk_list({{old_guid, {}, {name_hash, 0}}});
+        // Replace the chunk file in the bundle region with raw block_payload (already CAS-encoded blocks).
+        const auto chunk_off = static_cast<std::uint32_t>(archive.size());
+        archive.insert(archive.end(), block_payload.begin(), block_payload.end());
+        region.files.back().offset = chunk_off;
+        region.files.back().size = static_cast<std::uint32_t>(block_payload.size());
+        const auto rewritten = fb::write_binary_bundle(manifest);
+        region.files[0].offset = static_cast<std::uint32_t>(archive.size());
+        region.files[0].size = static_cast<std::uint32_t>(rewritten.size());
+        archive.insert(archive.end(), rewritten.begin(), rewritten.end());
+        toc.bundles.front().region = fb::write_bundle_region(region.files);
+        toc.chunks.push_back({old_guid, {true, package, 1}, chunk_off, static_cast<std::uint32_t>(block_payload.size())});
+        if (clash) toc.chunks.push_back({new_guid, {true, package, 1}, chunk_off, 16});
+        write(cas_path, archive);
+        write(toc_path, fb::write_patch_toc(toc.bundles, toc.chunks, toc.flags));
+    }
+
+    const auto report = mods::merge_mods(fixture.catalog);
+    expect(report.issue.empty() && report.built, "unset-bit texture: merge builds\n" + describe(report));
+    Patch patch(fixture);
+    const auto merged_toc = fb::read_toc(read(patch.root / "Win32" / fs::path(level_toc)));
+    const auto listing = mods::detail::list_bundle(patch.store, patch.root, patch.base, merged_toc.bundles.front(), patch.game);
+    expect(listing && listing->manifest.chunks.size() == 1, "unset-bit texture: merged bundle has its chunk");
+    if (listing && !listing->manifest.chunks.empty()) {
+        const auto tex_bytes = mods::detail::read_asset(patch.store, patch.root, patch.base, *listing,
+                                                        listing->manifest.ebx.size(), patch.game);
+        const auto tex = fb::read_texture_header(tex_bytes, listing->manifest.resources[0].resourceMeta);
+        const bool has_old = std::ranges::any_of(merged_toc.chunks, [&](const auto& c) { return c.guid == old_guid; });
+        const bool has_new = std::ranges::any_of(merged_toc.chunks, [&](const auto& c) { return c.guid == new_guid; });
+        if (clash) {
+            expect(tex.chunk == old_guid && tex.first_mip == 0, "unset-bit clash: texture header left untouched");
+            expect(listing->manifest.chunks[0].guid == old_guid && listing->manifest.chunks[0].logicalOffset == 0,
+                   "unset-bit clash: bundle chunk left untouched");
+        } else {
+            expect(tex.chunk == new_guid && tex.first_mip == 2, "unset-bit repair: texture header gets new GUID and first_mip 2");
+            expect(listing->manifest.chunks[0].guid == new_guid && listing->manifest.chunks[0].logicalOffset == 0x280000,
+                   "unset-bit repair: bundle chunk gets new GUID and logicalOffset");
+            expect(has_old && has_new, "unset-bit repair: merged TOC keeps old GUID and adds new GUID");
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -1443,6 +1542,8 @@ int main(int argc, char** argv) try {
         shader_selection_checks_the_winner(true, true, false);
         shader_selection_checks_the_winner(true, false, true, true);
         shader_selection_checks_the_winner(true, false, true, false, true, true);
+        resident_world_texture_with_unset_chunk_bit_is_repaired(false);
+        resident_world_texture_with_unset_chunk_bit_is_repaired(true);
     } else {
         shader_selection_checks_the_winner(true, false, true, false, false);
         std::cout << "Successful shader archive selection checks require a local game root; skipped\n";

@@ -1930,11 +1930,12 @@ public:
         std::vector<world_entities::Follow> follows;
         for (const auto& [id, at] : shader->follow) follows.push_back({id, at});
         auto why = world_shader::set(plugin, shader->file, shader->bytes, shader->kind, shader->values, shader->heights, shader->body, shader->data_most,
-                                     shader->layer, shader->memory, shader->sun_shadow, shader->menus);
+                                     shader->layer, shader->memory, shader->sun_shadow, shader->menus, shader->view);
         // (Refused, the shader running stays as it was, and so do its follows and the sun's shadows.)
         if (why.empty()) {
             world_entities::follow(plugin, std::move(follows));
             sun_shadow::want(plugin, shader->sun_shadow);
+            if (shader->view) xray::watch_views();
         }
         return why;
     }

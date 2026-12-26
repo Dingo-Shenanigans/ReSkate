@@ -37,6 +37,8 @@ struct Pose {
 };
 // Render thread, as a plugin draws it: false while there is no picture of the skater.
 bool latest(Pose& pose);
+// Render thread: the latest bone skinning matrices and static skeleton mesh for GPU skinning.
+bool latest_skin(std::vector<game::LinearTransform>& skin, std::shared_ptr<const SkeletonMesh>& mesh);
 // The renderer's main views by frame number, with or without the skater in the picture.
 struct View {
     std::array<float, 16> camera{}; // world matrix: right, up, back, position rows

@@ -1468,6 +1468,7 @@ public:
         std::array<float, screen_shader::value_count> values{};
         bool heights{};
         bool body{};
+        bool view{};       // camera view planes & jitter (reskate_view, reskate_jitter) without the body GPU pass
         std::size_t data_most{screen_shader::world_data_most_bytes};
         int layer{};
         bool memory{}; // what it writes through SV_Target1 kept for it, read back next frame (t7)

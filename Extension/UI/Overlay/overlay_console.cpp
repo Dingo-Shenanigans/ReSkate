@@ -36,6 +36,12 @@ std::vector<ConsoleToken> console_tokens(std::string_view input, int cursor) {
     return dingosdk::console::completion_tokens(input, cursor);
 }
 
+namespace {
+char ascii_lower_char(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+} // namespace
+
 std::vector<std::string> console_completion_candidates(const std::vector<ConsoleToken>& tokens) {
     auto& s = state();
     std::vector<std::string> words, result;
@@ -46,7 +52,7 @@ std::vector<std::string> console_completion_candidates(const std::vector<Console
     if (!words.empty()) {
         const auto same = [](std::string_view a, std::string_view b) {
             return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
-                       return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+                       return ascii_lower_char(x) == ascii_lower_char(y);
                    });
         };
         const auto& prefix = words.back();
@@ -99,9 +105,7 @@ std::string common_console_prefix(const std::vector<std::string>& candidates) {
         length = std::min(length, candidates[i].size());
         std::size_t shared = 0;
         while (shared < length) {
-            const auto left = static_cast<unsigned char>(candidates.front()[shared]);
-            const auto right = static_cast<unsigned char>(candidates[i][shared]);
-            if (std::tolower(left) != std::tolower(right)) break;
+            if (ascii_lower_char(candidates.front()[shared]) != ascii_lower_char(candidates[i][shared])) break;
             ++shared;
         }
         length = shared;
@@ -541,9 +545,28 @@ void draw_console() {
         draw_console_options(options_corner, k);
 
         ImGui::PushFont(s.menu.mono);
-        s.console_suggestions = s.console_input[0]
-            ? console_completion_candidates(console_tokens(s.console_input.data(), s.console_cursor))
-            : std::vector<std::string>{};
+        if (!s.console_input[0]) {
+            if (!s.console_suggestions.empty() || !s.console_suggestion_rows.empty() || !s.console_suggestions_input.empty()) {
+                s.console_suggestions.clear();
+                s.console_suggestion_rows.clear();
+                s.console_suggestions_input.clear();
+                s.console_suggestions_cursor = -1;
+            }
+        } else {
+            const std::string_view current_input(s.console_input.data());
+            const auto now = std::chrono::steady_clock::now();
+            const bool input_changed = current_input != s.console_suggestions_input ||
+                s.console_cursor != s.console_suggestions_cursor ||
+                s.model.plugin_commands.size() != s.console_suggestions_plugin_count;
+            if (input_changed || now - s.console_suggestions_updated >= std::chrono::milliseconds(250)) {
+                s.console_suggestions = console_completion_candidates(
+                    console_tokens(s.console_input.data(), s.console_cursor));
+                s.console_suggestions_input.assign(current_input);
+                s.console_suggestions_cursor = s.console_cursor;
+                s.console_suggestions_plugin_count = s.model.plugin_commands.size();
+                s.console_suggestions_updated = now;
+            }
+        }
         // Keep rows visible while they take focus on mouse-down; Selectable
         // accepts the click on mouse-up in a later frame.
         const bool suggestions_open = !s.console_suggestions.empty();

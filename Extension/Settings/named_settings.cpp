@@ -20,6 +20,7 @@
 #include <set>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 
@@ -61,7 +62,7 @@ struct Runtime {
     // Registry sizes at the last listing; the list is rebuilt when they change.
     std::uint64_t listed{};
     std::uint64_t revision{1};
-    std::set<std::string> known; // lower case
+    std::unordered_map<std::string, std::size_t> index_by_lower; // lower case name -> index in models
     std::string failure;
     std::vector<NamedSettingModel> models;
     std::vector<std::optional<Lease>> leases;
@@ -553,7 +554,7 @@ void list_settings(Runtime &r, ULONGLONG now) {
     std::sort(keyed.begin(), keyed.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
     std::vector<std::string> added;
     for (auto &[key, name] : keyed)
-        if (r.known.insert(std::move(key)).second) added.push_back(std::move(name));
+        if (r.index_by_lower.emplace(std::move(key), r.models.size() + added.size()).second) added.push_back(std::move(name));
     if (added.empty()) return;
     for (const auto &name : added) {
         NamedSettingModel model;
@@ -611,7 +612,7 @@ bool initialize_named_settings(std::uintptr_t base) {
     {
         std::ifstream input(names_file());
         for (std::string line; std::getline(input, line);) {
-            if (line.empty() || line.size() > 256 || !r.known.insert(console::lower(line)).second) continue;
+            if (line.empty() || line.size() > 256 || !r.index_by_lower.emplace(console::lower(line), r.models.size()).second) continue;
             NamedSettingModel model;
             model.name = line;
             model.reason = "Waiting for the game update thread.";
@@ -699,26 +700,28 @@ void refresh_named_settings(bool wanted) {
 }
 const std::vector<NamedSettingModel> &named_settings_model() { return runtime().models; }
 std::uint64_t named_settings_revision() { return runtime().revision; }
+namespace {
+std::optional<std::size_t> find_setting_index(const Runtime &r, std::string_view name) {
+    const auto found = r.index_by_lower.find(console::lower(name));
+    if (found == r.index_by_lower.end() || found->second >= r.models.size()) return std::nullopt;
+    return found->second;
+}
+} // namespace
 std::string change_named_setting(std::string_view name, std::string_view value, bool restore) {
     auto &r = runtime();
     if (!r.thread || r.thread != GetCurrentThreadId())
         return "error: Native settings require the game update thread.";
-    for (std::size_t i = 0; i < r.models.size(); ++i)
-        if (console::equal(r.models[i].name, name))
-            return change(i, value, restore);
+    if (const auto index = find_setting_index(r, name)) return change(*index, value, restore);
     return "error: Unknown native setting; only catalog entries can execute.";
 }
 std::optional<std::string> named_setting_value(std::string_view name) {
     auto &r = runtime();
     if (!r.thread || r.thread != GetCurrentThreadId())
         return {};
-    for (std::size_t i = 0; i < r.models.size(); ++i)
-        if (console::equal(r.models[i].name, name)) {
-            const auto current = observe(i);
-            if (current)
-                return text(current->value);
-            return {};
-        }
+    if (const auto index = find_setting_index(r, name)) {
+        const auto current = observe(*index);
+        if (current) return text(current->value);
+    }
     return {};
 }
 std::string player_change_named_setting(std::string_view name, std::string_view value, bool restore) {
@@ -726,13 +729,13 @@ std::string player_change_named_setting(std::string_view name, std::string_view 
     auto &r = runtime();
     if (!r.thread || r.thread != GetCurrentThreadId())
         return "error: Native settings require the game update thread.";
-    for (std::size_t i = 0; i < r.models.size(); ++i)
-        if (console::equal(r.models[i].name, name)) {
-            if (!restore && multiplayer_settings_locked() && locked_in_multiplayer(r.models[i].name))
-                return "error: " + r.models[i].name +
-                       " changes how the game plays, so it cannot be changed during a multiplayer session.";
-            return change(i, value, restore, true);
-        }
+    if (const auto index = find_setting_index(r, name)) {
+        const auto i = *index;
+        if (!restore && multiplayer_settings_locked() && locked_in_multiplayer(r.models[i].name))
+            return "error: " + r.models[i].name +
+                   " changes how the game plays, so it cannot be changed during a multiplayer session.";
+        return change(i, value, restore, true);
+    }
     return "error: Unknown native setting; only catalog entries can execute.";
 }
 std::string restore_named_settings() {

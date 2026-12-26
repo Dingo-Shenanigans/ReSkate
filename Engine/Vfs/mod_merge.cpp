@@ -659,6 +659,12 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
                 same->assets += row.assets;
                 for (auto& area : row.areas)
                     if (std::ranges::find(same->areas, area) == same->areas.end()) same->areas.push_back(std::move(area));
+                for (auto& example : row.examples)
+                    if (same->examples.size() < 10 && std::ranges::find(same->examples, example) == same->examples.end())
+                        same->examples.push_back(std::move(example));
+                if (same->why.empty()) same->why = std::move(row.why);
+                else if (!row.why.empty() && same->why != row.why)
+                    same->why = "both modify the same Lua scripts and game data (EBX)";
             }
             ++report.superbundles;
             placed.push_back(&job);
@@ -726,7 +732,7 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
                         if (unshift(placement, *directory, archive, offset)) return mod->name;
                     }
                 return "the merge";
-            });
+            }, readers - 1);
             // One line for each mod and kind of problem (its words without their numbers), with
             // how many assets have it and the first of them.
             struct Seen {

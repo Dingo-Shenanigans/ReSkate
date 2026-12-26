@@ -92,9 +92,10 @@ constexpr DXGI_FORMAT memory_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
 // for clearing a new memory.
 constexpr UINT memory_targets_ours = 7, memory_targets_inside = memory_targets_ours + static_cast<UINT>(most_layers),
                memory_target_cleared = memory_targets_inside + static_cast<UINT>(most_layers), target_count = memory_target_cleared + 1;
-// A vertex: where on the screen (clip space), where in the rest pose (and 1 + its body), and the camera's ray to it in the rest
-// pose (for each metre along the view) with how far along the view it is.
-constexpr UINT body_vertex_bytes = 48;
+// A static skeleton vertex for GPU skinning in vs_body: rest position + part (float4), rest normal (float4),
+// 4 bone indices (uint4), and 4 bone weights (float4).
+constexpr UINT body_vertex_bytes = 64;
+constexpr UINT64 body_camera_bytes = 256; // CBV alignment before the per-frame bone palette in each slice
 // The world is found with the camera of 1.15 frames before this one (between the two before, blended): the
 // camera is read as the shader is drawn, and the game is about that far ahead of its picture by then. With this
 // frame's, world-fixed things swam as the camera moved. Tried in the game (2026-11-13): two frames before was better
@@ -208,6 +209,7 @@ struct Shader {
     std::array<float, value_count> values{};
     bool heights{};
     bool body{};
+    bool view{};   // camera planes & jitter (reskate_view, reskate_jitter) without the body GPU pass
     bool memory{}; // what it writes through SV_Target1 kept for it, read back next frame as t7
     bool sun_shadow{}; // the game's picture of the sun's shadows given to it (t12)
     bool menus{};      // drawn in a game menu over the level in play too (allow), where the others rest
@@ -275,6 +277,7 @@ void refuse_heavy(screen_shader::detail::Budget& budget, std::string_view name, 
 }
 detail::DepthTracker depth_tracker;
 std::atomic<bool> body_wanted{}; // one asked for the body's coordinates (t5), and is not refused
+std::atomic<bool> view_wanted{}; // one asked for the camera's planes/jitter (`view` or `body`), and is not refused
 std::atomic<bool> menus_wanted{}; // a layer with a place is drawn in menus too (place)
 // The plugins with such a layer (place; drawn_in_menus).
 std::mutex menus_owners_mutex;
@@ -315,7 +318,7 @@ void place(Asked& a) {
     const auto places = screen_shader::detail::take_places(
         a.shaders, most_layers, data_pool_bytes, [&](const Shader& sh) { return live(a, sh); }, [](const Shader& sh) { return sh.placed; },
         [](const Shader& sh) { return data_room(sh.data_most); });
-    bool body = false, any = false, menus = false;
+    bool body = false, view = false, any = false, menus = false;
     std::vector<std::string> owners;
     for (std::size_t i = 0; i < a.shaders.size(); ++i) {
         auto& sh = a.shaders[i];
@@ -323,6 +326,7 @@ void place(Asked& a) {
         if (!sh.placed) continue;
         any = true;
         body = body || sh.body;
+        view = view || sh.view || sh.body;
         menus = menus || sh.menus;
         if (sh.menus && std::find(owners.begin(), owners.end(), sh.owner) == owners.end()) owners.push_back(sh.owner);
     }
@@ -334,6 +338,7 @@ void place(Asked& a) {
     // Follow the x-ray pose while the body is asked for.
     if (body != body_wanted.load()) xray::prepare("world shader", body);
     body_wanted.store(body);
+    view_wanted.store(view);
     depth_tracker.set_wanted(any);
 }
 // After the layers changed (set, cleared, the player's order or choices): their order, then their places. Under asked()'s
@@ -347,6 +352,7 @@ void settle(Asked& a) {
 // past it, or until the game resets that list without submitting it and that Reset succeeds (hooked_reset): inside_slots.h.
 // A timeout (16 frames, at first) could let a slot go that a later submission still needed (the review, 2026-12-03).
 std::atomic<unsigned> inside_unsubmitted{}; // slots recorded and not yet submitted: the Reset hook looks only while any are
+std::atomic<bool> has_notes{}; // whether Shared::notes is non-empty: avoids taking s.mutex on Reset when empty
 std::atomic<bool> allowed{};     // the world has been in play for a moment (allow)
 std::atomic<bool> allowed_menus{}; // the same, with a game menu open or not (allow): for the layers drawn in menus too
 // Whether any layer may be drawn now: all of them in play, those drawn in menus too in a menu as well.
@@ -440,6 +446,7 @@ void reset_depth(ID3D12GraphicsCommandList* list, bool succeeded) noexcept {
 struct Notes {
     bool world{};          // drew with the world's depth and an HDR colour target
     ID3D12Resource* colour{};
+    ComPtr<ID3D12Resource> colour_hold;
     bool colour_state_known{};
     D3D12_RESOURCE_STATES colour_state{};
     bool unsafe{};         // a split or aliasing barrier on the colour or depth: no shader this frame
@@ -449,11 +456,13 @@ struct Notes {
     // being written to being read: that picture, its format, and its state before this list.
     bool composite{};
     ID3D12Resource* final_picture{};
+    ComPtr<ID3D12Resource> final_picture_hold;
     D3D12_RESOURCE_STATES final_before{}, final_after{};
     DXGI_FORMAT final_format{};
     // On a list that is not the screen's (yet): the last full-size float picture of the kind locked onto moved from being
     // written to being read, and how many were (one, in play and in the replay editor, 2026-11-16).
     ID3D12Resource* last_picture{};
+    ComPtr<ID3D12Resource> last_picture_hold;
     D3D12_RESOURCE_STATES last_after{};
     DXGI_FORMAT last_format{};
     unsigned finished_count{};
@@ -499,6 +508,7 @@ struct Shared {
     std::uint64_t made_up_frame{};        // the frame the world was last made up to the screen's size from a smaller depth
     ID3D12Resource* scene_let_go{};       // the scene's own, let go of as the world's went missing: it takes its place sooner
     ID3D12Resource* colour{};
+    ComPtr<ID3D12Resource> colour_hold;   // keeps the HDR colour target alive until retired past the GPU fence
     DXGI_FORMAT colour_format{};
     bool colour_state_known{};
     D3D12_RESOURCE_STATES colour_state{};
@@ -554,9 +564,9 @@ struct Shared {
     ComPtr<ID3D12PipelineState> stencil_pipeline;
     bool said_stencil{};
     // The body's coordinates (draw_body): the target, its depth and the views of both, the pipeline and its own root
-    // signature (vertices in, nothing else), the skeleton's triangles (made again only for another mesh), and each
-    // allocator's part of a buffer of its vertices.
-    ComPtr<ID3D12Resource> body_target, body_ray, body_depth, body_indices, body_vertices;
+    // signature (b1 camera CBV + t13 bone palette SRV), the skeleton's static vertices and triangles (uploaded once
+    // per mesh), and each copy allocator's slice of the per-frame camera + bone palette upload buffer.
+    ComPtr<ID3D12Resource> body_target, body_ray, body_depth, body_indices, body_vertices, body_bones;
     std::array<float, 4> view{}; // reskate_view: the game's near and far planes, its vertical field of view, 1 once known
     // The renderer's view our depth copy was drawn with, taken as it was copied (picture_camera.h): both draws find the
     // picture with it, and reskate_view is its planes. Not known: the guess, and reskate_view not known.
@@ -566,8 +576,9 @@ struct Shared {
     ComPtr<ID3D12PipelineState> body_pipeline;
     const void* body_mesh{};
     UINT body_index_count{};
+    UINT body_vertex_count{};
     UINT64 body_slice{};
-    std::uint8_t* body_vertices_cpu{};
+    std::uint8_t* body_bones_cpu{};
     bool body_cleared{}; // the target holds nothing (cleared, and not drawn since)
     bool body_failed{};  // the pass could not be made: t5 stays empty (logged)
     std::uint64_t depth_copied_frame{~std::uint64_t{0}}; // the frame our depth copy was taken in
@@ -694,6 +705,7 @@ struct Shared {
     std::vector<std::uint64_t> skipped_at; // the stretch's frames without it, as active_frames counted them (the first 12)
     unsigned depth_copies{}; // copies of the depth taken this frame (more than one: it became readable more than once)
     ID3D12Resource* finished_picture{};
+    ComPtr<ID3D12Resource> finished_picture_hold;
     D3D12_RESOURCE_STATES finished_state{};
     DXGI_FORMAT finished_format{};
     unsigned finished_count{};          // how many of the locked kind that list finished
@@ -716,6 +728,51 @@ Shared& shared() { static auto* value = new Shared; return *value; }
 void count_unsubmitted(const Shared& s) { inside_unsubmitted.store(s.inside.unsubmitted(), std::memory_order_relaxed); }
 void retire(Shared& s, ComPtr<ID3D12Pageable> pageable) {
     s.retiring.add(std::move(pageable), s.fence_value, s.inside.pending());
+}
+void set_colour(Shared& s, ID3D12Resource* resource) {
+    if (s.colour == resource && (!resource || s.colour_hold.Get() == resource)) return;
+    if (s.colour_hold) retire(s, std::move(s.colour_hold));
+    s.colour_hold = resource;
+    s.colour = resource;
+}
+void set_finished_picture(Shared& s, ID3D12Resource* resource) {
+    if (s.finished_picture == resource && (!resource || s.finished_picture_hold.Get() == resource)) return;
+    if (s.finished_picture_hold) retire(s, std::move(s.finished_picture_hold));
+    s.finished_picture_hold = resource;
+    s.finished_picture = resource;
+}
+void retire_note(Shared& s, Notes& n) {
+    if (n.colour_hold) retire(s, std::move(n.colour_hold));
+    if (n.final_picture_hold) retire(s, std::move(n.final_picture_hold));
+    if (n.last_picture_hold) retire(s, std::move(n.last_picture_hold));
+}
+void clear_notes(Shared& s) {
+    for (auto& [_, n] : s.notes) retire_note(s, n);
+    s.notes.clear();
+    has_notes.store(false, std::memory_order_release);
+}
+void release_body_resources(Shared& s) {
+    if (!s.body_target && !s.body_ray && !s.body_depth && !s.body_indices && !s.body_vertices && !s.body_bones) return;
+    if (s.body_target) retire(s, std::move(s.body_target));
+    if (s.body_ray) retire(s, std::move(s.body_ray));
+    if (s.body_depth) retire(s, std::move(s.body_depth));
+    if (s.body_indices) retire(s, std::move(s.body_indices));
+    if (s.body_vertices) retire(s, std::move(s.body_vertices));
+    if (s.body_bones) retire(s, std::move(s.body_bones));
+    s.body_mesh = nullptr;
+    s.body_vertex_count = 0;
+    s.body_bones_cpu = nullptr;
+    s.body_cleared = false;
+}
+void release_world_targets(Shared& s) {
+    if (s.picture) retire(s, std::move(s.picture));
+    if (s.depth_copy) retire(s, std::move(s.depth_copy));
+    if (s.stencil_copy) retire(s, std::move(s.stencil_copy));
+    s.picture_desc = {};
+    s.stencil_copy_age = {};
+    s.last_drawn_frame = ~std::uint64_t{0};
+    s.depth_copied_frame = ~std::uint64_t{0};
+    release_body_resources(s);
 }
 // The file of the layer with budget `tag`, for what is said when it is refused.
 std::string name_of(const Asked& a, std::uint64_t tag) {
@@ -1039,7 +1096,7 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             s.tried = true;
             ID3D12Resource* const last_written = s.colour; // the picture of the kind locked onto drawn into last (for the log)
             if (!locked_written) {
-                s.colour = composite ? composite->final_picture : s.finished_picture;
+                set_colour(s, composite ? composite->final_picture : s.finished_picture);
                 s.colour_state = composite ? composite->final_before : s.finished_state;
                 s.colour_state_known = true;
             }
@@ -1101,7 +1158,7 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             // The last of the kind locked onto it finished, else the first of any (before one is locked).
             if (n.final_picture && !n.composite) {
                 s.finished_frame = s.frame;
-                s.finished_picture = n.last_picture ? n.last_picture : n.final_picture;
+                set_finished_picture(s, n.last_picture ? n.last_picture : n.final_picture);
                 s.finished_state = n.last_picture ? n.last_after : n.final_after;
                 s.finished_format = n.last_picture ? n.last_format : n.final_format;
                 s.finished_count = n.finished_count;
@@ -1114,7 +1171,7 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
             if (n.last_written && s.depth_done) s.frame_last = n.last_written;
             if (s.locked && n.last_written == s.locked) s.locked_seen = true;
             if (n.world) {
-                s.colour = n.colour;
+                set_colour(s, n.colour);
                 s.pending = !s.drawn;
                 if (s.locked) s.written_frame = s.frame;
             }
@@ -1122,7 +1179,9 @@ void STDMETHODCALLTYPE hooked_execute(ID3D12CommandQueue* queue, UINT count, ID3
                 s.colour_state_known = true;
                 s.colour_state = n.colour_state;
             }
+            retire_note(s, found->second);
             s.notes.erase(found);
+            has_notes.store(!s.notes.empty(), std::memory_order_release);
         }
         if (scene.unsafe) s.scene_unsafe = true;
         if (world.unsafe) s.unsafe = true;
@@ -1208,11 +1267,22 @@ uint ps_stencil(Interpolated input) : SV_Target {
     const int2 at = min(int2(input.uv * float2(w, h)), int2(w, h) - 1);
     return stencil.Load(int3(at, 0)).g;
 }
-// The body's coordinates: the skeleton's vertices placed on the screen by the CPU (clip space), each with where it is in
-// the rest pose.
-// the rest pose and its body (w: 1 + skater_body.h's, the same for a whole triangle), and the camera's ray to it in the rest
-// pose for each metre along the view, with how far along the view it is (t6).
-struct BodyVertex { float4 clip : POSITION; float4 rest : TEXCOORD0; float4 ray : TEXCOORD1; };
+// The body's coordinates: the static skeleton skinned and projected on the GPU from the per-frame
+// bone palette (t13) and camera (b1), outputting the grown rest position + body part (t5) and the
+// camera ray in rest pose per metre along the view + view distance (t6).
+cbuffer BodyCamera : register(b1) {
+    float4 body_right_sx;
+    float4 body_up_sy;
+    float4 body_back_reach;
+    float4 body_origin_bones;
+};
+StructuredBuffer<float4> body_bones : register(t13);
+struct BodyVertex {
+    float4 position : POSITION;
+    float4 normal : NORMAL;
+    uint4 bones : BLENDINDICES;
+    float4 weights : BLENDWEIGHT;
+};
 struct BodyPixel {
     float4 position : SV_Position;
     float3 rest : TEXCOORD0;
@@ -1220,11 +1290,38 @@ struct BodyPixel {
     float4 ray : TEXCOORD2;
 };
 BodyPixel vs_body(BodyVertex input) {
+    float3 row0 = 0, row1 = 0, row2 = 0, row3 = 0;
+    const uint bone_limit = (uint)body_origin_bones.w;
+    [unroll]
+    for (uint slot = 0; slot < 4; ++slot) {
+        const float w = input.weights[slot];
+        const uint b = input.bones[slot];
+        if (w > 0 && b < bone_limit) {
+            const uint base = b * 4u;
+            row0 += body_bones[base + 0u].xyz * w;
+            row1 += body_bones[base + 1u].xyz * w;
+            row2 += body_bones[base + 2u].xyz * w;
+            row3 += body_bones[base + 3u].xyz * w;
+        }
+    }
+    const float3 p = input.position.x * row0 + input.position.y * row1 + input.position.z * row2 + row3;
+    float3 n = input.normal.x * row0 + input.normal.y * row1 + input.normal.z * row2;
+    const float nlen = length(n);
+    n = nlen > 1e-8 ? n / nlen : float3(0, 1, 0);
+    const float reach = body_back_reach.w;
+    const float3 grown = p + n * reach - body_origin_bones.xyz;
+    const float along = -dot(grown, body_back_reach.xyz);
+    const float per_metre = along > 1e-3 ? 1.0 / along : 0.0;
+    const float sq0 = dot(row0, row0), sq1 = dot(row1, row1), sq2 = dot(row2, row2);
     BodyPixel o;
-    o.position = input.clip;
-    o.rest = input.rest.xyz;
-    o.part = input.rest.w;
-    o.ray = input.ray;
+    o.position = float4(dot(grown, body_right_sx.xyz) * body_right_sx.w,
+                        dot(grown, body_up_sy.xyz) * body_up_sy.w, 0.05, along);
+    o.rest = input.position.xyz + input.normal.xyz * reach;
+    o.part = input.position.w;
+    o.ray = float4(sq0 > 1e-8 ? dot(grown, row0) * per_metre / sq0 : 0.0,
+                   sq1 > 1e-8 ? dot(grown, row1) * per_metre / sq1 : 0.0,
+                   sq2 > 1e-8 ? dot(grown, row2) * per_metre / sq2 : 0.0,
+                   along);
     return o;
 }
 struct BodyOut { float4 rest : SV_Target0; float4 ray : SV_Target1; };
@@ -1700,8 +1797,10 @@ Shared::Memory* prepare_memory(Shared& s, std::uint64_t id, UINT64 width, UINT h
     desc.Format = memory_format;
     desc.SampleDesc.Count = 1;
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    D3D12_CLEAR_VALUE clear_zero{};
+    clear_zero.Format = memory_format;
     for (auto& one : m.memory)
-        if (FAILED(s.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+        if (FAILED(s.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &clear_zero,
                                                      IID_PPV_ARGS(&one)))) {
             m.memory[0].Reset(), m.memory[1].Reset();
             m.width = width, m.height = height;
@@ -1776,8 +1875,21 @@ bool build_body(Shared& s, UINT64 width, UINT height) {
         return false;
     };
     if (!s.body_root) {
+        std::array<D3D12_ROOT_PARAMETER, 2> parameters{};
+        parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; // b1: camera + reach + bone count
+        parameters[0].Descriptor.ShaderRegister = 1;
+        parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+        parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; // t13: bone skinning palette
+        parameters[1].Descriptor.ShaderRegister = 13;
+        parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
         D3D12_ROOT_SIGNATURE_DESC description{};
-        description.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        description.NumParameters = static_cast<UINT>(parameters.size());
+        description.pParameters = parameters.data();
+        description.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT |
+                            D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS |
+                            D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS |
+                            D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS |
+                            D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS;
         ComPtr<ID3DBlob> blob, error;
         if (FAILED(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)) || !blob ||
             FAILED(s.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&s.body_root))))
@@ -1788,13 +1900,14 @@ bool build_body(Shared& s, UINT64 width, UINT height) {
         if (!vertex || !pixel) return false; // (still compiling, or said)
         const D3D12_INPUT_ELEMENT_DESC inputs[] = {
             {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
-            {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
-            {"TEXCOORD", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 32, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
+            {"NORMAL", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"BLENDINDICES", 0, DXGI_FORMAT_R32G32B32A32_UINT, 0, 32, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"BLENDWEIGHT", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 48, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
         D3D12_GRAPHICS_PIPELINE_STATE_DESC description{};
         description.pRootSignature = s.body_root.Get();
         description.VS = {vertex->GetBufferPointer(), vertex->GetBufferSize()};
         description.PS = {pixel->GetBufferPointer(), pixel->GetBufferSize()};
-        description.InputLayout = {inputs, 3};
+        description.InputLayout = {inputs, 4};
         description.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
         description.BlendState.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
         description.SampleMask = UINT_MAX;
@@ -1905,77 +2018,84 @@ void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT6
         if (body_wanted.load() && !alive && body_wanted.exchange(false)) xray::prepare("world shader", false);
     }
     if (!ready || !body_wanted.load()) s.body_ms = 0;
-    if ((!ready || !body_wanted.load()) && (s.body_cleared || !s.body_target)) return;
+    if (!body_wanted.load()) {
+        release_body_resources(s);
+        return;
+    }
+    if (!ready && (s.body_cleared || !s.body_target)) return;
     if (!build_body(s, width, height)) return;
-    static xray::Pose pose; // (under the lock: one at a time; reused frame to frame)
-    bool drawing = ready && body_wanted.load() && xray::latest(pose);
-    const auto* mesh = drawing ? pose.mesh.get() : nullptr;
+    static std::vector<game::LinearTransform> skin; // (under the lock: one at a time; reuses capacity)
+    std::shared_ptr<const xray::SkeletonMesh> mesh_ref;
+    bool drawing = ready && body_wanted.load() && xray::latest_skin(skin, mesh_ref);
+    const auto* mesh = drawing ? mesh_ref.get() : nullptr;
     const std::size_t count = mesh ? mesh->vertices.size() : 0;
     // Drawn with the view this depth copy was drawn with (`seen`), as the shader finds the world with it: the pose's own
     // camera can be up to 250 ms old (the x-ray's freshness), older than this depth. None known: not drawn.
-    drawing = drawing && seen.camera_known && count > 0 && pose.positions.size() == count && pose.normals.size() == count &&
-              mesh->triangles.size() >= 3 && pose.skin.size() >= mesh->bone_count;
+    drawing = drawing && seen.camera_known && count > 0 && mesh->triangles.size() >= 3 && mesh->bone_count > 0 &&
+              skin.size() >= mesh->bone_count;
     if (drawing && s.body_mesh != mesh) {
-        // The skeleton's triangles (once a mesh), and room for its vertices in each allocator's part.
+        // The skeleton's static rest-pose vertices and triangles (once per mesh), and each copy allocator's
+        // tiny slice for the per-frame camera + bone skinning palette.
         retire(s, s.body_indices);
         retire(s, s.body_vertices);
-        s.body_indices.Reset(), s.body_vertices.Reset();
-        s.body_vertices_cpu = nullptr;
+        retire(s, s.body_bones);
+        s.body_indices.Reset(), s.body_vertices.Reset(), s.body_bones.Reset();
+        s.body_bones_cpu = nullptr;
         s.body_mesh = nullptr;
+        s.body_vertex_count = 0;
         std::uint8_t* indices{};
+        std::uint8_t* vertices{};
         const UINT64 index_bytes = mesh->triangles.size() * sizeof(std::uint32_t);
-        s.body_slice = (count * body_vertex_bytes + 255) / 256 * 256;
+        const UINT64 vertex_bytes = count * body_vertex_bytes;
+        s.body_slice = (body_camera_bytes + mesh->bone_count * sizeof(game::LinearTransform) + 255) / 256 * 256;
         if (!upload_buffer(s, index_bytes, s.body_indices, &indices) ||
-            !upload_buffer(s, s.body_slice * s.copy_allocators.size(), s.body_vertices, &s.body_vertices_cpu)) {
+            !upload_buffer(s, vertex_bytes, s.body_vertices, &vertices) ||
+            !upload_buffer(s, s.body_slice * s.copy_allocators.size(), s.body_bones, &s.body_bones_cpu)) {
             s.body_failed = true;
             logging::printf(logging::Level::warning, logging::Channel::graphics, "World shader: no body coordinates (t5): no buffers for the skeleton");
             return;
         }
         std::memcpy(indices, mesh->triangles.data(), index_bytes);
+        struct StaticBodyVertex {
+            float position[4];
+            float normal[4];
+            std::uint32_t bones[4];
+            float weights[4];
+        };
+        static_assert(sizeof(StaticBodyVertex) == body_vertex_bytes);
+        auto* out = reinterpret_cast<StaticBodyVertex*>(vertices);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& rest = mesh->vertices[i];
+            out[i].position[0] = rest.position[0];
+            out[i].position[1] = rest.position[1];
+            out[i].position[2] = rest.position[2];
+            out[i].position[3] = 1.0f + (i < mesh->parts.size() ? static_cast<float>(mesh->parts[i]) : 0.0f);
+            out[i].normal[0] = rest.normal[0];
+            out[i].normal[1] = rest.normal[1];
+            out[i].normal[2] = rest.normal[2];
+            out[i].normal[3] = 0.0f;
+            for (std::size_t slot = 0; slot < xray::max_influences; ++slot) {
+                out[i].bones[slot] = rest.bones[slot];
+                out[i].weights[slot] = rest.weights[slot];
+            }
+        }
         s.body_index_count = static_cast<UINT>(mesh->triangles.size() / 3 * 3);
+        s.body_vertex_count = static_cast<UINT>(count);
         s.body_mesh = mesh;
     }
     if (drawing) {
         const auto& m = seen.picture.camera; // right, up, back, eye: three a row
-        const std::array<float, 3> right{m[0], m[1], m[2]}, up{m[3], m[4], m[5]}, back{m[6], m[7], m[8]}, origin{m[9], m[10], m[11]};
         const float focal = seen.picture.focal;
         const float half_w = static_cast<float>(width) * 0.5f, half_h = static_cast<float>(height) * 0.5f;
-        auto* out = reinterpret_cast<float*>(s.body_vertices_cpu + s.body_slice * at);
-        for (std::size_t i = 0; i < count; ++i) {
-            const auto& p = pose.positions[i];
-            const auto& n = pose.normals[i];
-            const auto& rest = mesh->vertices[i];
-            const std::array<float, 3> grown{p[0] + n[0] * body_reach - origin[0], p[1] + n[1] * body_reach - origin[1], p[2] + n[2] * body_reach - origin[2]};
-            const float along = -(grown[0] * back[0] + grown[1] * back[1] + grown[2] * back[2]);
-            // Clip space: x and y as the screen (the x-ray's projection), w how far along the view, and z a fixed near
-            // distance, so z / w is the reversed depth (nearer, bigger) the target's depth keeps the front-most by.
-            out[0] = (grown[0] * right[0] + grown[1] * right[1] + grown[2] * right[2]) * focal / half_w;
-            out[1] = (grown[0] * up[0] + grown[1] * up[1] + grown[2] * up[2]) * focal / half_h;
-            out[2] = 0.05f;
-            out[3] = along;
-            out[4] = rest.position[0] + rest.normal[0] * body_reach;
-            out[5] = rest.position[1] + rest.normal[1] * body_reach;
-            out[6] = rest.position[2] + rest.normal[2] * body_reach;
-            out[7] = 1.0f + (i < mesh->parts.size() ? static_cast<float>(mesh->parts[i]) : 0.0f);
-            // The camera's ray to it, in the rest pose, for each metre along the view: back through the vertex's skinning
-            // (its bones' matrices by their weights; turned back by each row over its length squared, as a turn and a
-            // scale), so a shader can follow the ray from this surface to the cloth's own depth and find where that is at
-            // rest. And how far along the view the vertex is.
-            std::array<std::array<float, 3>, 3> rows{};
-            for (std::size_t slot = 0; slot < xray::max_influences && rest.weights[slot] > 0; ++slot) {
-                if (rest.bones[slot] >= pose.skin.size()) continue;
-                const auto& skin = pose.skin[rest.bones[slot]];
-                for (std::size_t r = 0; r < 3; ++r)
-                    for (std::size_t c = 0; c < 3; ++c) rows[r][c] += skin[r][c] * rest.weights[slot];
-            }
-            const float per_metre = along > 1e-3f ? 1.0f / along : 0.0f;
-            for (std::size_t r = 0; r < 3; ++r) {
-                const float squared = rows[r][0] * rows[r][0] + rows[r][1] * rows[r][1] + rows[r][2] * rows[r][2];
-                out[8 + r] = squared > 1e-8f ? (grown[0] * rows[r][0] + grown[1] * rows[r][1] + grown[2] * rows[r][2]) * per_metre / squared : 0.0f;
-            }
-            out[11] = along;
-            out += 12;
-        }
+        std::uint8_t* const slice = s.body_bones_cpu + s.body_slice * at;
+        const float camera_cb[16]{
+            m[0], m[1], m[2], focal / half_w,
+            m[3], m[4], m[5], focal / half_h,
+            m[6], m[7], m[8], body_reach,
+            m[9], m[10], m[11], static_cast<float>(mesh->bone_count),
+        };
+        std::memcpy(slice, camera_cb, sizeof(camera_cb));
+        std::memcpy(slice + body_camera_bytes, skin.data(), mesh->bone_count * sizeof(game::LinearTransform));
     }
     transition(list, s.body_target.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     transition(list, s.body_ray.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -1997,6 +2117,9 @@ void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT6
     if (drawing) {
         list->SetGraphicsRootSignature(s.body_root.Get());
         list->SetPipelineState(s.body_pipeline.Get());
+        const auto slice_gpu = s.body_bones->GetGPUVirtualAddress() + s.body_slice * at;
+        list->SetGraphicsRootConstantBufferView(0, slice_gpu);
+        list->SetGraphicsRootShaderResourceView(1, slice_gpu + body_camera_bytes);
         const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(width), static_cast<float>(height), 0, 1};
         const D3D12_RECT scissor{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
         list->RSSetViewports(1, &viewport);
@@ -2004,8 +2127,8 @@ void draw_body(Shared& s, ID3D12GraphicsCommandList* list, std::size_t at, UINT6
         list->OMSetRenderTargets(2, targets.data(), FALSE, &depth);
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         D3D12_VERTEX_BUFFER_VIEW vertices{};
-        vertices.BufferLocation = s.body_vertices->GetGPUVirtualAddress() + s.body_slice * at;
-        vertices.SizeInBytes = static_cast<UINT>(count * body_vertex_bytes);
+        vertices.BufferLocation = s.body_vertices->GetGPUVirtualAddress();
+        vertices.SizeInBytes = s.body_vertex_count * body_vertex_bytes;
         vertices.StrideInBytes = body_vertex_bytes;
         D3D12_INDEX_BUFFER_VIEW indices{};
         indices.BufferLocation = s.body_indices->GetGPUVirtualAddress();
@@ -2076,7 +2199,9 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, st
             return false;
         }
         desc.Format = stencil_copy_format;
-        if (FAILED(s.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+        D3D12_CLEAR_VALUE stencil_clear{};
+        stencil_clear.Format = stencil_copy_format;
+        if (FAILED(s.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &stencil_clear,
                                                      IID_PPV_ARGS(&s.stencil_copy)))) {
             s.depth_copy.Reset();
             say_failed("no copy of the stencil could be made.");
@@ -2206,7 +2331,7 @@ bool snapshot_depth(Shared& s, ID3D12CommandQueue* queue, ExecuteFn original, st
     // The renderer's view of this depth's own frame (the frame number its list recorded with the barrier), kept with the
     // copy once it is made (picture_camera.h). None kept for that frame: the guess, and reskate_view not known.
     detail::DepthView seen;
-    if (body_wanted.load()) {
+    if (view_wanted.load()) {
         xray::View own;
         if (xray::view_of_frame(depth_frame, own))
             seen = detail::view_for_depth(detail::RenderedView{own.camera, own.vertical_fov, own.near_plane, own.far_plane, own.jitter},
@@ -2484,7 +2609,7 @@ detail::PictureCamera picture_camera(Shared& s, const plugin_camera::Projector& 
     // tried at, and world-fixed things then swam as the camera turned. Trails, which must lie within a few centimetres of the
     // ground found, faded out while the camera panned and came back once it stopped (2026-12-03). Not the view at the draw,
     // nor the latest one as the depth is copied: either can be another frame's than the depth's (the review, 2026-12-04).
-    return body_wanted.load() ? detail::camera_for_picture(s.depth_view, guessed) : guessed;
+    return view_wanted.load() ? detail::camera_for_picture(s.depth_view, guessed) : guessed;
 }
 
 // The anchored layer the near distance is measured with: the first drawn whose anchor is set (set_anchor), else none
@@ -2615,8 +2740,9 @@ void fill_slice(Shared& s, Asked& a, const Drawn& drawn, std::uint8_t* slice, Da
         constants[89] = s.light_known ? s.light_raw : 0.0f;
         constants[90] = s.light_known ? 1.0f : 0.0f;
         constants[91] = s.far_known ? s.far_light : 0.0f;
-        // reskate_view: the game's own view as the body was drawn (its near and far planes, its vertical field of view), 1 then.
-        for (std::size_t i = 0; i < 4; ++i) constants[92 + i] = sh.body && body_wanted.load() ? s.view[i] : 0.0f;
+        // reskate_view: the game's own view as the frame was drawn (its near and far planes, its vertical field of view), 1 then.
+        const bool give_view = (sh.view || sh.body) && view_wanted.load();
+        for (std::size_t i = 0; i < 4; ++i) constants[92 + i] = give_view ? s.view[i] : 0.0f;
         constants[96] = scene_width;
         constants[97] = scene_height;
         constants[98] = width > 0 ? scene_width / width : 1.0f;
@@ -2628,8 +2754,8 @@ void fill_slice(Shared& s, Asked& a, const Drawn& drawn, std::uint8_t* slice, Da
             constants[sun_shadow_floats_first + 1] = scene_height;
             constants[sun_shadow_floats_first + 3] = 1.0f;
         }
-        // reskate_jitter: as reskate_view, the scene's shift that the body's frame was drawn with, 1 in w then.
-        for (std::size_t i = 0; i < 4; ++i) constants[jitter_floats_first + i] = sh.body && body_wanted.load() ? s.depth_view.jitter[i] : 0.0f;
+        // reskate_jitter: as reskate_view, the scene's shift that the frame was drawn with, 1 in w then.
+        for (std::size_t i = 0; i < 4; ++i) constants[jitter_floats_first + i] = give_view ? s.depth_view.jitter[i] : 0.0f;
         std::memcpy(slice + layer * cbuffer_bytes, constants.data(), sizeof(constants));
     }
     s.last_camera = camera;
@@ -3045,8 +3171,11 @@ void inside_list_reset(ID3D12GraphicsCommandList* list, const detail::InsideSlot
     // one of a newer recording, or with the Reset failed, stays.
     if (const auto note = s.notes.find(list);
         note != s.notes.end() && note->second.drawn_inside &&
-        detail::InsideSlots<inside_ring>::thrown(reset, freed, note->second.inside_slot, note->second.inside_recording))
+        detail::InsideSlots<inside_ring>::thrown(reset, freed, note->second.inside_slot, note->second.inside_recording)) {
+        retire_note(s, note->second);
         s.notes.erase(note);
+        has_notes.store(!s.notes.empty(), std::memory_order_release);
+    }
     bool any = false;
     for (std::size_t k = 0; k < inside_ring; ++k) {
         if (!freed[k]) continue;
@@ -3069,12 +3198,16 @@ HRESULT STDMETHODCALLTYPE hooked_reset(ID3D12GraphicsCommandList* list, ID3D12Co
     if (direct) reset_depth(list, SUCCEEDED(result));
     if (thrown.any) {
         inside_list_reset(list, thrown, SUCCEEDED(result));
-    } else if (direct && SUCCEEDED(result) && active.load(std::memory_order_relaxed)) {
+    } else if (direct && SUCCEEDED(result) && active.load(std::memory_order_relaxed) && has_notes.load(std::memory_order_acquire)) {
         // No draw inside is waiting. None of the discarded recording's barriers
         // or pictures belong to the list that replaces it.
         auto& s = shared();
         std::lock_guard lock(s.mutex);
-        s.notes.erase(list);
+        if (const auto note = s.notes.find(list); note != s.notes.end()) {
+            retire_note(s, note->second);
+            s.notes.erase(note);
+            has_notes.store(!s.notes.empty(), std::memory_order_release);
+        }
     }
     if (following()) {
         check_copies(list);
@@ -3136,8 +3269,17 @@ void STDMETHODCALLTYPE hooked_heaps(ID3D12GraphicsCommandList* list, UINT count,
     original_heaps.load()(list, count, heaps);
     if (following()) {
         auto& st = state_of(list);
-        st.heap_count = std::min<UINT>(count, 2);
-        for (UINT i = 0; i < st.heap_count; ++i) st.heaps[i] = heaps ? heaps[i] : nullptr;
+        const UINT next_count = std::min<UINT>(count, 2);
+        std::array<ID3D12DescriptorHeap*, 2> next_heaps{};
+        for (UINT i = 0; i < next_count; ++i) next_heaps[i] = heaps ? heaps[i] : nullptr;
+        if (next_count != st.heap_count || next_heaps != st.heaps) {
+            // D3D12 invalidates previously bound root descriptor tables whenever the descriptor heaps change.
+            for (auto& group : st.args)
+                for (auto& arg : group)
+                    if (arg.kind == 1) arg.kind = 0;
+        }
+        st.heap_count = next_count;
+        st.heaps = next_heaps;
     }
 }
 template <std::atomic<RootSignatureFn>& original, bool compute>
@@ -3535,7 +3677,7 @@ static void compile(std::shared_ptr<Program> program, std::string name, std::sha
 
 std::string set(std::string_view owner, std::string_view name, std::shared_ptr<const std::string> bytes, Kind kind,
                 const std::array<float, value_count>& values, bool heights, bool body, std::size_t data_most, int layer, bool memory,
-                bool sun_shadow, bool menus) noexcept {
+                bool sun_shadow, bool menus, bool view) noexcept {
     try {
         shader_choices::load(); // the player's say, before the lock (it is given through set_choices)
         if (!bytes) return "it has no content";
@@ -3589,6 +3731,7 @@ std::string set(std::string_view owner, std::string_view name, std::shared_ptr<c
             sh->layer = layer;
             sh->heights = heights;
             sh->body = body;
+            sh->view = view || body;
             sh->memory = memory;
             sh->sun_shadow = sun_shadow;
             sh->menus = menus;
@@ -3935,7 +4078,9 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
         tracking.store(active.load() && lists_followed.load());
         if (!active.load()) {
             s.active_frames = 0;
-            s.notes.clear();
+            clear_notes(s);
+            set_colour(s, nullptr);
+            set_finished_picture(s, nullptr);
             // The world's depth is found again when the shader is back: a level loaded meanwhile has a
             // new one, and the old one is the game's to free.
             if (s.main_depth) {
@@ -3954,13 +4099,19 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
                 s.scene_let_go = nullptr;
                 s.main_missed = 0;
                 s.scene_only = 0;
-                s.colour = nullptr;
                 s.depth_copied_frame = ~std::uint64_t{0};
                 s.depth_view = {};
                 s.view = {};
             }
             // Only the numeric identity survives a pause for fast reconfirmation.
-            if (!ready || !depth_tracker.wanted()) s.scene_choice = {}, s.scene_size = {};
+            // When no world shader is wanted at all, also release our full-screen GPU copies and body targets
+            // so turning off shaders immediately reclaims VRAM on 8 GB cards.
+            if (!ready || !depth_tracker.wanted()) {
+                s.scene_choice = {}, s.scene_size = {};
+                release_world_targets(s);
+            } else if (!body_wanted.load()) {
+                release_body_resources(s);
+            }
             // The layers' memories let go of, once the GPU is done with them: resting, nothing is drawn, so ready_layers (which
             // lets go of a layer's as it goes) never runs. The last world shader turned off kept its two textures (about
             // 127 MiB at 4K) until the next one came (the review, 2026-12-08).
@@ -3968,6 +4119,8 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
             collect_retired(s);
             return;
         }
+        if (!body_wanted.load()) release_body_resources(s);
+        collect_retired(s);
         if (s.pending && !s.drawn && !s.said_late) {
             s.said_late = true;
             logging::write(logging::Level::info, logging::Channel::graphics,
@@ -3990,7 +4143,7 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
                             s.depth_height, s.source_width, s.source_height);
             s.depth_width = s.source_width, s.depth_height = s.source_height;
             s.finals = {};
-            s.colour = nullptr;
+            set_colour(s, nullptr);
         }
         // How this frame went, counted; every 600 frames (the first eight times) said in the log.
         if (s.main_depth) {
@@ -4083,7 +4236,7 @@ void present(std::uint32_t width, std::uint32_t height) noexcept {
         s.colour_state_known = false;
         ++s.frame;
         // Notes left from lists recorded but never submitted would otherwise grow without end.
-        if (s.notes.size() > 4096) s.notes.clear();
+        if (s.notes.size() > 4096) clear_notes(s);
         // Wanted for ten seconds or so and never drawn: say what of the frame was found.
         if (!s.said_drawn && !s.said_waiting && ++s.presents_wanted == 600) {
             s.said_waiting = true;
@@ -4123,12 +4276,13 @@ void release() noexcept {
         s.depth_pipeline.Reset();
         s.stencil_copy.Reset();
         s.stencil_pipeline.Reset();
-        s.body_target.Reset(), s.body_ray.Reset(), s.body_depth.Reset(), s.body_indices.Reset(), s.body_vertices.Reset();
+        s.body_target.Reset(), s.body_ray.Reset(), s.body_depth.Reset(), s.body_indices.Reset(), s.body_vertices.Reset(), s.body_bones.Reset();
         s.body_depth_view.Reset();
         s.body_root.Reset();
         s.body_pipeline.Reset();
         s.body_mesh = nullptr;
-        s.body_vertices_cpu = nullptr;
+        s.body_vertex_count = 0;
+        s.body_bones_cpu = nullptr;
         s.body_cleared = false;
         s.measure.Reset();
         s.measure_readback.Reset();
@@ -4168,6 +4322,7 @@ void release() noexcept {
         s.pipelines.clear();
         s.root.Reset();
         s.notes.clear();
+        has_notes.store(false, std::memory_order_release);
         s.heights_uploaded = {}; // the next upload buffer is new: the heights and data go into each of its parts again
         s.data_uploaded = {};
         s.inside_heights_uploaded = {};
@@ -4177,6 +4332,9 @@ void release() noexcept {
         s.device = nullptr;
         s.queue = nullptr;
         s.colour = nullptr;
+        s.colour_hold.Reset();
+        s.finished_picture = nullptr;
+        s.finished_picture_hold.Reset();
         s.main_depth = nullptr;
         s.main_id = 0;
         s.candidates.clear();
@@ -4297,7 +4455,10 @@ void on_barrier(BarrierBatch& batch, const D3D12_RESOURCE_BARRIER& b, BarrierFn 
             std::lock_guard lock(s.mutex);
             // An unnamed barrier can reach the colour too. Count it for diagnostics without
             // suppressing every draw in games that issue one each frame.
-            if (colour && (before == colour || after == colour)) s.notes[list].unsafe = true;
+            if (colour && (before == colour || after == colour)) {
+                s.notes[list].unsafe = true;
+                has_notes.store(true, std::memory_order_release);
+            }
             if (colour && unnamed) s.unnamed_aliasing = true;
             return;
         }
@@ -4327,6 +4488,7 @@ void on_barrier(BarrierBatch& batch, const D3D12_RESOURCE_BARRIER& b, BarrierFn 
                 std::lock_guard lock(s.mutex);
                 if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.SampleDesc.Count == 1) {
                     auto& n = s.notes[list];
+                    has_notes.store(true, std::memory_order_release);
                     if (to_screen && d.Width == s.width && d.Height == s.height) n.composite = true;
                     const DXGI_FORMAT f = hdr_view_format(d.Format);
                     // (One the screen's size: the scene upscaled to it, whatever its depth's size. Shared::depth_width)
@@ -4335,6 +4497,7 @@ void on_barrier(BarrierBatch& batch, const D3D12_RESOURCE_BARRIER& b, BarrierFn 
                     if (finished && !n.final_picture && f != DXGI_FORMAT_UNKNOWN && d.Width == s.depth_width && d.Height == s.depth_height &&
                         d.MipLevels == 1 && d.DepthOrArraySize == 1) {
                         n.final_picture = resource;
+                        n.final_picture_hold = resource;
                         n.final_before = b.Transition.StateBefore;
                         n.final_after = b.Transition.StateAfter;
                         n.final_format = f;
@@ -4343,7 +4506,11 @@ void on_barrier(BarrierBatch& batch, const D3D12_RESOURCE_BARRIER& b, BarrierFn 
                         d.MipLevels == 1 && d.DepthOrArraySize == 1) {
                         const std::uint64_t kind = picture_kind_of(d, b.Transition.StateBefore); // (as the views' pictures are told: world_views)
                         if (!s.locked || kind == s.locked) {
-                            n.last_picture = resource;
+                            if (n.last_picture != resource) {
+                                if (n.last_picture_hold) retire(s, std::move(n.last_picture_hold));
+                                n.last_picture = resource;
+                                n.last_picture_hold = resource;
+                            }
                             n.last_after = b.Transition.StateAfter;
                             n.last_format = f;
                             ++n.finished_count;
@@ -4398,7 +4565,11 @@ void on_barrier(BarrierBatch& batch, const D3D12_RESOURCE_BARRIER& b, BarrierFn 
                 return;
             }
             auto& n = s.notes[list];
-            if (!n.colour) n.colour = resource;
+            has_notes.store(true, std::memory_order_release);
+            if (!n.colour) {
+                n.colour = resource;
+                n.colour_hold = resource;
+            }
             // Half-way through a split barrier the picture is in no state at all.
             if (split) n.unsafe = true;
             if (written) {
@@ -4423,12 +4594,17 @@ void on_barrier(BarrierBatch& batch, const D3D12_RESOURCE_BARRIER& b, BarrierFn 
             std::lock_guard lock(s.mutex);
             if (!s.depth_width || desc.Width != s.depth_width || desc.Height != s.depth_height) return;
             auto& n = s.notes[list];
+            has_notes.store(true, std::memory_order_release);
             n.last_written = kind;
             if (s.votes.size() < 16 || s.votes.contains(kind)) s.votes[kind].format = format;
             // One of the kind the shader goes into, just written: this frame's picture.
             if (s.locked && kind == s.locked) {
                 n.world = true;
-                n.colour = resource;
+                if (n.colour != resource) {
+                    if (n.colour_hold) retire(s, std::move(n.colour_hold));
+                    n.colour = resource;
+                    n.colour_hold = resource;
+                }
                 n.colour_state_known = true;
                 n.colour_state = b.Transition.StateAfter;
                 colour_now.store(resource);
@@ -4486,7 +4662,10 @@ void on_barrier(BarrierBatch& batch, const D3D12_RESOURCE_BARRIER& b, BarrierFn 
                 s.depth_elsewhere = true; // another queue moves it: not this frame
                 return;
             }
-            if (split) s.notes[list].unsafe = true;
+            if (split) {
+                s.notes[list].unsafe = true;
+                has_notes.store(true, std::memory_order_release);
+            }
             return;
         }
         // Which depth buffer is the world's: the first screen-shaped one each frame that goes from being

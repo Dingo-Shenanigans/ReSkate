@@ -85,6 +85,7 @@ struct PatchCheck {
 // cannot be read is itself a finding.
 [[nodiscard]] PatchCheck check_patch(const std::filesystem::path& gameRoot, const std::filesystem::path& patchRoot,
                                      std::span<const std::string> tocs,
-                                     const std::function<std::string(const fb::BundleFileInfo&)>& owner);
+                                     const std::function<std::string(const fb::BundleFileInfo&)>& owner,
+                                     std::size_t threads = 0);
 
 } // namespace dingosdk::mods::detail

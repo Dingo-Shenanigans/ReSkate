@@ -1,5 +1,6 @@
 #include "outfit_overlay.h"
 #include "Extension/Skater/skater_items.h"
+#include "Extension/Customization/local_customization.h"
 #include "Extension/Customization/local_customization_runtime.h"
 #include "Extension/Multiplayer/Hud/game_ui_state.h"
 #include "Extension/Skater/no_bail.h"
@@ -155,7 +156,8 @@ std::uintptr_t catalog_asset(const SkaterItems& m, const std::string& name) {
             "Cosmetic catalog is not ready.");
     const auto buckets = m.ptr(manager, 0x30);
     const auto size = m.get<std::uint32_t>(manager, 0x38), total = m.get<std::uint32_t>(manager, 0x3c);
-    m.check(size && size <= 16384 && total && total <= 8192, "Cosmetic catalog exceeds bounds.");
+    m.check(size && size <= 4 * profile::installed_item_limit && total && total <= profile::installed_item_limit,
+            "Cosmetic catalog exceeds bounds.");
     const auto hash = multiplayer::cosmetic_asset_hash(name);
     auto node = m.ptr(buckets, (hash % size) * 8ULL);
     for (std::uint32_t visited = 0; node && visited < total; ++visited, node = m.ptr(node, 0x10))

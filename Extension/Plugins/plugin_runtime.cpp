@@ -81,6 +81,10 @@ struct Mailbox {
     std::vector<std::vector<std::uint8_t>> outbox;
 };
 Mailbox client_mail, server_mail; // under messages_mutex
+std::atomic<HANDLE> watch_wake_event{};
+void wake_watch() noexcept {
+    if (const HANDLE event = watch_wake_event.load(std::memory_order_acquire)) SetEvent(event);
+}
 
 // The game for the plugins: a player's copies (client), or the server copies a lobby's host runs,
 // which draw nothing and keep their storage apart.
@@ -108,6 +112,7 @@ public:
     void approve(const Candidate& candidate, bool on) override {
         approvals->set(candidate.id, candidate.plugin_fingerprint, on);
         if (!on) forget_verified(candidate.id, candidate.plugin_fingerprint);
+        wake_watch();
     }
     bool builtin_command(std::string_view word) override {
         const auto& commands = console::game_commands();
@@ -392,6 +397,7 @@ void ask_next() {
         approvals->set(row.id, row.fingerprint, on);
         if (!on) forget_verified(row.id, row.fingerprint);
         reapply = true;
+        wake_watch();
     });
 }
 
@@ -429,13 +435,26 @@ void look_up_listings() {
 
 void watch() {
     FileChecks checks;
+    HANDLE dir_notify = INVALID_HANDLE_VALUE;
+    const auto open_dir_notify = [&] {
+        if (dir_notify != INVALID_HANDLE_VALUE) return;
+        const auto root = mods_root();
+        if (root.empty()) return;
+        dir_notify = FindFirstChangeNotificationW(
+            root.c_str(), TRUE,
+            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+                FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE);
+    };
+    open_dir_notify();
     for (;;) {
+        bool needs_short_poll = dir_notify == INVALID_HANDLE_VALUE;
         try {
             std::vector<ReloadRequest> rechecks;
             {
                 std::lock_guard lock(reload_mutex);
                 for (const auto& [key, request] : reload_requests) rechecks.push_back(request);
             }
+            if (!rechecks.empty()) needs_short_poll = true;
             for (const auto& request : rechecks) checks.forget_plugin(request.id, request.mod_fingerprint);
             std::vector<ModInfo> mods;
             auto plugins = discover(data_root, checks, &mods);
@@ -445,7 +464,9 @@ void watch() {
                 const auto listed = listings->verdict(candidate.id, unix_now());
                 if (listed.runs) continue;
                 candidate.refusal = listed.why;
-                if (!listed.why.starts_with("waiting") && told_listing.insert(candidate.id).second) {
+                if (listed.why.starts_with("waiting")) {
+                    needs_short_poll = true;
+                } else if (told_listing.insert(candidate.id).second) {
                     logging::log(logging::Level::warning, logging::Channel::plugins, "Plugins: {}: {}", candidate.id, listed.why);
                     overlay::notify(overlay::NoticeLevel::warning, "Plugin not run", candidate.id + ": " + listed.why);
                 }
@@ -542,7 +563,29 @@ void watch() {
             logging::log(logging::Level::warning, logging::Channel::plugins, "Looking for plugins failed: {}", error.what());
         }
         try { ask_next(); } catch (const std::exception&) {}
-        std::this_thread::sleep_for(std::chrono::seconds(2));
+        open_dir_notify();
+        const DWORD wait_ms = needs_short_poll ? 2000u : 30000u;
+        std::array<HANDLE, 2> handles{};
+        DWORD handle_count{};
+        bool has_dir = false;
+        if (dir_notify != INVALID_HANDLE_VALUE) {
+            handles[handle_count++] = dir_notify;
+            has_dir = true;
+        }
+        if (const HANDLE wake = watch_wake_event.load(std::memory_order_acquire))
+            handles[handle_count++] = wake;
+        if (handle_count) {
+            const DWORD waited = WaitForMultipleObjects(handle_count, handles.data(), FALSE, wait_ms);
+            if (has_dir && waited == WAIT_OBJECT_0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                if (!FindNextChangeNotification(dir_notify)) {
+                    FindCloseChangeNotification(dir_notify);
+                    dir_notify = INVALID_HANDLE_VALUE;
+                }
+            }
+        } else {
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+        }
     }
 }
 
@@ -579,9 +622,11 @@ bool start(std::uintptr_t image_base) noexcept {
         } catch (const std::exception&) {}
         host = new Host(*environment, Side::client, limits_of(limit_choices()));
         server_host = new Host(*server_environment, Side::server, {}, "@server");
+        if (!watch_wake_event.load(std::memory_order_acquire))
+            watch_wake_event.store(CreateEventW(nullptr, FALSE, FALSE, nullptr), std::memory_order_release);
         std::thread(watch).detach();
         std::thread(look_up_listings).detach();
-        logging::write(logging::Level::info, logging::Channel::plugins, "Plugins: looking in Mods for reskate-plugin.json every 2 s.");
+        logging::write(logging::Level::info, logging::Channel::plugins, "Plugins: watching Mods for reskate-plugin.json.");
         return true;
     } catch (const std::exception& error) {
         logging::log(logging::Level::error, logging::Channel::plugins, "Plugins could not start: {}", error.what());
@@ -878,6 +923,7 @@ std::string reload(std::string_view id) {
             return std::format("Plugin {} is already being checked before reload.", plugin_id);
         reload_requests.emplace(key, ReloadRequest{candidate.id, candidate.fingerprint, candidate.plugin_fingerprint, server});
     }
+    wake_watch();
     return std::format("Plugin {} will reload after its source files are checked.", plugin_id);
 }
 std::string switch_off(std::string_view id) {
@@ -929,6 +975,7 @@ bool set_developer_mode(bool on) noexcept {
     if (!approvals) return false;
     try { initfs::set_plugin_developer_mode(data_root, on); } catch (const std::exception&) { return false; }
     approvals->set_developer(on);
+    wake_watch();
     return true;
 }
 
@@ -981,6 +1028,7 @@ void set_enabled(std::string_view id, bool on) {
             approvals->set(row.id, row.fingerprint, on);
             if (!on) forget_verified(row.id, row.fingerprint);
             reapply = true;
+            wake_watch();
         }
 }
 

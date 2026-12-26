@@ -526,7 +526,9 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
 
     // `tocChunks`: the chunks the copy's own TOC lists, which a texture streams its mips from.
     const auto absorb = [&](const fb::TocBundle& bundle, const ArchivePlacement* placement,
-                            bool isBase, const fs::path& root, const std::set<fb::Guid>* tocChunks, const Mod* contributor) {
+                            bool isBase, const fs::path& root, const std::set<fb::Guid>* tocChunks,
+                            std::set<fb::Guid>* takenChunks, std::map<fb::Guid, fb::Guid>* renamedChunks,
+                            const Mod* contributor) {
         const auto key = ascii_lower(bundle.name);
         auto region = fb::read_bundle_region(bundle.region);
         const auto provider = providers.find(key);
@@ -817,9 +819,14 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
             // A map's own level bundles only (Studio names them after the level).
             if (tocChunks && key.starts_with("win32/levels/game/dingolevel_reskate_")) {
                 auto streamed = stream_resident_textures(store, root, manifest, region.files, casBacked ? 1 : 0, *tocChunks, gameRoot,
-                                                         &known->textures);
+                                                         &known->textures, takenChunks);
                 for (auto& [at, encoded] : streamed.headers)
                     repaired[at] = store.write(region.files[at].location.installChunk, manifestArchive, encoded);
+                if (renamedChunks)
+                    for (const auto& [oldGuid, newGuid] : streamed.renamed) {
+                        renamedChunks->emplace(oldGuid, newGuid);
+                        if (takenChunks) takenChunks->insert(newGuid);
+                    }
                 offsetsRepaired = !streamed.offsets.empty();
                 if (!streamed.headers.empty())
                     report.notes.push_back(modName + ": " + bundle.name + ": " + std::to_string(streamed.headers.size()) +
@@ -1183,15 +1190,22 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                 "; the merged bundle keeps " + modName + "'s");
     };
 
-    if (base) for (const auto& bundle : base->bundles) absorb(bundle, nullptr, true, baseRoot, nullptr, nullptr);
+    if (base) for (const auto& bundle : base->bundles) absorb(bundle, nullptr, true, baseRoot, nullptr, nullptr, nullptr, nullptr);
     const auto baseBundles = order.size();
+    std::set<fb::Guid> allTocChunks;
+    if (base) for (const auto& chunk : base->chunks)
+        if (!chunk.removed) allTocChunks.insert(chunk.guid);
+    for (const auto& source : sources)
+        for (const auto& chunk : source.toc.chunks)
+            if (!chunk.removed) allTocChunks.insert(chunk.guid);
+    std::map<fb::Guid, fb::Guid> renamedChunks;
     // Lowest priority first, so the highest-priority mod overwrites the rest.
     for (auto source = sources.rbegin(); source != sources.rend(); ++source) {
         std::set<fb::Guid> tocChunks;
         for (const auto& chunk : source->toc.chunks)
             if (!chunk.removed) tocChunks.insert(chunk.guid);
         for (const auto& bundle : source->toc.bundles)
-            absorb(bundle, source->placement, false, source->root, &tocChunks, source->mod);
+            absorb(bundle, source->placement, false, source->root, &tocChunks, &allTocChunks, &renamedChunks, source->mod);
     }
 
     for (const auto& name : order) {
@@ -1745,6 +1759,17 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
             ++listed;
         }
         if (listed) report.notes.push_back(relative + ": " + std::to_string(listed) + " chunk(s) from " + name);
+    }
+    for (const auto& [oldGuid, newGuid] : renamedChunks) {
+        if (chunkAt.contains(newGuid)) continue;
+        const auto found = chunkAt.find(oldGuid);
+        if (found == chunkAt.end()) continue;
+        auto chunk = merged.chunks[found->second];
+        if (chunk.removed) continue;
+        chunk.guid = newGuid;
+        chunkAt.emplace(newGuid, merged.chunks.size());
+        merged.chunks.push_back(chunk);
+        if (chunk.location.patch) used.emplace(chunk.location.installChunk, chunk.location.archive);
     }
 
     if (sources.size() > 1) {

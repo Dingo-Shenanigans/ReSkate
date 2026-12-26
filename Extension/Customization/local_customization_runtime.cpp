@@ -54,7 +54,7 @@ bool cosmetic_text(std::uintptr_t p, std::string& value) {
 }
 
 bool cosmetic_array(std::uintptr_t p, std::size_t stride, std::size_t limit, std::uint32_t& count) {
-    if (!p || !read(p - 4, count)) return false;
+    if (!p || !memory::peek(p - 4, count)) return false;
     count &= 0x7fffffff;
     return count <= limit && p <= memory::highest_user_address - count * stride;
 }
@@ -63,7 +63,7 @@ bool cosmetic_words(std::uintptr_t p, std::size_t limit, std::vector<std::uint32
     std::uint32_t count{};
     if (!cosmetic_array(p, 4, limit, count)) return false;
     result.resize(count);
-    return !count || read_bytes(p, result.data(), count * 4);
+    return !count || memory::peek_bytes(p, result.data(), count * 4);
 }
 
 namespace {
@@ -208,20 +208,20 @@ bool read_cosmetic_recipes(const void* vector, profile::CosmeticLoadout& result,
     std::vector<CosmeticNativeRecipe>& native) {
     std::uintptr_t begin{}, end{}, capacity{};
     const auto address = reinterpret_cast<std::uintptr_t>(vector);
-    if (!read(address, begin) || !read(address + 8, end) || !read(address + 16, capacity) ||
+    if (!memory::peek(address, begin) || !memory::peek(address + 8, end) || !memory::peek(address + 16, capacity) ||
         begin < 0x10000 || begin > end || end > capacity || (end - begin) % 0x28 ||
         !(end - begin) || (end - begin) / 0x28 > 16 || (capacity - begin) / 0x28 > 16) return false;
     for (auto p = begin; p < end; p += 0x28) {
         CosmeticNativeRecipe row{}; profile::CosmeticRecipe recipe;
-        if (!read(p, row) || !row.resource ||
-            !read(row.resource + 0x38, recipe.template_key) || !read(row.resource + 0x3c, recipe.template_version) ||
+        if (!memory::peek(p, row) || !row.resource ||
+            !memory::peek(row.resource + 0x38, recipe.template_key) || !memory::peek(row.resource + 0x3c, recipe.template_version) ||
             !cosmetic_words(reinterpret_cast<std::uintptr_t>(row.scalars), 512, recipe.scalar_bits)) return false;
         std::uint32_t count{}, masks{};
         if (!cosmetic_array(reinterpret_cast<std::uintptr_t>(row.items), 0x18, 256, count) ||
             !cosmetic_array(reinterpret_cast<std::uintptr_t>(row.transient_mask), 4, 512, masks)) return false;
         for (std::uint32_t i = 0; i < count; ++i) {
             CosmeticNativeItem item{}; profile::CosmeticSlot slot;
-            if (!read(reinterpret_cast<std::uintptr_t>(row.items) + i * 0x18ULL, item) ||
+            if (!memory::peek(reinterpret_cast<std::uintptr_t>(row.items) + i * 0x18ULL, item) ||
                 !cosmetic_text(reinterpret_cast<std::uintptr_t>(item.asset), slot.asset) ||
                 !cosmetic_words(reinterpret_cast<std::uintptr_t>(item.parameters), 128, slot.parameter_bits)) return false;
             if (slot.asset.empty() && item.hash) {
@@ -508,15 +508,16 @@ void save_cosmetic_hook(std::uintptr_t manager, void* record, const char* raw_id
             if (held->second.empty()) cosmetic_runtime().held_slots.erase(held);
         }
         const auto previous = s.store->cosmetic_loadout(id);
-        s.store->save_cosmetic_loadout(id, value);
+        const bool changed = !previous || *previous != value;
+        if (changed) s.store->save_cosmetic_loadout(id, value);
         // The native success callback copies this same vector to the baseline.
         // Only acknowledge after the JSON transaction has completed.
         std::uintptr_t first{}, last{};
-        if (!read(p, first) || !read(p + 8, last)) {
+        if (!memory::peek(p, first) || !memory::peek(p + 8, last)) {
             cosmetic_diagnostic("save", "saved_but_baseline_unavailable", id); return;
         }
         s.copy_cosmetic(reinterpret_cast<void*>(p + 0x20), reinterpret_cast<const void*>(first), reinterpret_cast<const void*>(last));
-        if (!previous || *previous != value) dingosdk::logging::event(dingosdk::logging::Channel::customization, "{\"event\":\"local_cosmetic_loadout_saved\"}");
+        if (changed) dingosdk::logging::event(dingosdk::logging::Channel::customization, "{\"event\":\"local_cosmetic_loadout_saved\"}");
         else cosmetic_diagnostic("save", "unchanged", id);
     } catch (...) { dingosdk::logging::event(dingosdk::logging::Channel::customization, "{\"event\":\"local_cosmetic_loadout_save_failed\"}"); }
 }
