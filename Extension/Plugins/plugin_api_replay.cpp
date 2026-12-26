@@ -83,7 +83,8 @@ int replay_keys(lua_State* L) {
     return 1;
 }
 // replay.copy_keys(): every camera keyframe as the game keeps it, copied and kept by ReSkate for this plugin (the game
-// wipes them when the editor closes): the copy's number, or nil and why there is none. A plugin keeps at most 8.
+// wipes them when the editor closes): the copy's number, or nil and why there is none. A plugin keeps at most 8, until the
+// level changes.
 int replay_copy_keys(lua_State* L) {
     auto& plugin = permitted(L, "replay", "reskate.replay.copy_keys");
     const auto copy = game_of(plugin).replay_copy_keys(plugin.id());

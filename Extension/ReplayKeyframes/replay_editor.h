@@ -51,7 +51,7 @@ std::vector<Key> keys(std::uintptr_t base) noexcept;
 // A copy of every camera keyframe as the game keeps it, kept here for `owner` (a plugin holds only its number, never the
 // game's bytes), with the replay it was taken from (its footage and chunks: replay_restore.h ReplayIdentity): its number
 // (from 1), or 0 when there are none to copy (or no editor, or the replay cannot be told). At most 8 kept for an owner;
-// the oldest goes.
+// the oldest goes, and all of them when the level changes (level_changed).
 std::uint64_t copy_keys(std::uintptr_t base, std::string_view owner) noexcept;
 // That copy put back (replay_restore.h): only into the replay it was taken from (the same start and chunks, with more
 // footage recorded since or not; of another replay it is refused: replay_keyframes::another_replay), each key made by
@@ -70,6 +70,9 @@ struct PutResult {
 PutResult put_keys(std::uintptr_t base, std::string_view owner, std::uint64_t copy) noexcept;
 // The owner's going (its plugin stopped): its copies go.
 void forget(std::string_view owner) noexcept;
+// Another level is loaded, or none: every copy goes. A key's value holds places in the level it was made in, and same_replay
+// (replay_restore.h) tells replays apart by their times alone.
+void level_changed() noexcept;
 
 // Where the replay has the skater now (world): its body, its upper body and its board; nothing outside the editor.
 struct Skater {

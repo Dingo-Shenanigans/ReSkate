@@ -652,6 +652,14 @@ void forget(std::string_view owner) noexcept {
     } catch (...) {}
 }
 
+void level_changed() noexcept {
+    try {
+        auto& r = reader();
+        std::lock_guard lock(r.mutex);
+        r.copies.clear();
+    } catch (...) {}
+}
+
 std::optional<Skater> skater(Address base) noexcept {
     try {
         if (!open_now(base)) return std::nullopt;
