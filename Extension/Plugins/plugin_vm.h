@@ -369,6 +369,7 @@ private:
     friend struct InputLeaseApi;
     friend struct FilesApi;
     friend struct PictureApi;
+    friend struct ReplayApi;
     friend Game& game_of(Plugin& plugin); // plugin_api.h
     std::uint64_t instance_{};
     struct Subcommand { std::string name, args, help; };

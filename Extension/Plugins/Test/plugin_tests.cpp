@@ -8809,7 +8809,7 @@ void plugins_reach_cruise_and_read_the_mouse() {
 
 // reskate.replay: the replay editor's time, timeline and chunks, its camera keys (read, copied by number and put back), and
 // the replay's skater; nil and empty outside the editor; refused without "replay"; put_keys refused without "replay.write"
-// as well, and a copy that went back in part says so, and that calling again finishes it.
+// as well, and a copy that went back in part says so, and that calling again finishes it; at most 20 put_keys a second.
 void plugins_read_the_replay_editor() {
     TestEnvironment environment;
     auto& game = environment.fake;
@@ -8851,6 +8851,11 @@ void plugins_read_the_replay_editor() {
     )"}}), package("nosy", {{manifest_file, manifest()}, {"plugin/main.lua", R"(
         reskate.log("replay " .. tostring(pcall(reskate.replay.state)) .. " " .. tostring(pcall(reskate.replay.keys)) .. " " ..
             tostring(pcall(reskate.replay.copy_keys)) .. " " .. tostring(pcall(reskate.replay.put_keys, 7)) .. " " .. tostring(pcall(reskate.replay.skater)))
+    )"}}), package("eager", {{manifest_file, manifest(R"("replay", "replay.write")")}, {"plugin/main.lua", R"(
+        for _ = 1, 20 do assert(reskate.replay.put_keys(7) == 2) end
+        local none, why = reskate.replay.put_keys(7)
+        assert(none == nil and why == "asked more than 20 times in a second", why)
+        reskate.log("held back")
     )"}})});
     ticks(host, environment, 1);
     check(environment.logged("[cam] replayed"), "reskate.replay reads the editor\n" + environment.all());
@@ -8859,6 +8864,8 @@ void plugins_read_the_replay_editor() {
           "reskate.replay needs the replay permission\n" + environment.all());
     check(environment.logged("[reader] put false") && game.called("replay copy reader") && !game.called("replay put reader"),
           "Putting keys back needs replay.write: replay alone reads and copies\n" + environment.all());
+    check(environment.logged("[eager] held back") && std::ranges::count(game.calls, "replay put eager 7") == 20,
+          "The game is asked at most 20 times a second\n" + environment.all());
     check(game.called("replay put cam 9"), "The call with a copy that went back in part reached the game");
     check(game.called("replay put cam 11"), "and the one with a copy of another replay, which the game refused with why");
     // Outside the editor: nil and empty.
