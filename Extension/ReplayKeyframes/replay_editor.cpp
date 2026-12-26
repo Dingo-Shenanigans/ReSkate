@@ -126,7 +126,10 @@ Reader& reader() {
 }
 // The editor seen open or closed now; the editor session it is in (0 while it has not been seen open). Under r's lock.
 std::uint64_t note_editor(Reader& r, bool open) {
-    if (open && !r.editor_open) ++r.editor_session;
+    if (open && !r.editor_open) {
+        ++r.editor_session;
+        r.shown = {}; // (the last session's, maybe of another replay: an export is not to be timed by it)
+    }
     r.editor_open = open;
     return r.editor_session;
 }
@@ -272,7 +275,7 @@ Address map_next(Address node) {
     return node;
 }
 // Every framing key of every session, as the manager has them now: visit(session, node of the key). False when it has no
-// session (the editor is not up, or closing) or the walk went wrong.
+// session (the editor is not up, or closing) or the walk went wrong (a read that fails is not a session with no keys).
 template <class Visit>
 bool walk_keys(Address manager, Visit visit) {
     const auto anchor = manager + kf::manager_sessions;
@@ -283,20 +286,23 @@ bool walk_keys(Address manager, Visit visit) {
         std::int32_t session{};
         if (!memory::peek(node + kf::session_id, session)) return false;
         const auto keys = node + kf::session_framing_keys;
-        int k = 0;
+        std::uint64_t count{}, k{};
+        if (!memory::peek(keys + kf::map_size_after_anchor, count)) return false;
         for (auto at = peek_pointer(keys + kf::map_left); at && at != keys && k < 512; at = map_next(at), ++k)
             if (!visit(session, at)) return false;
-        if (k >= 512) return false;
+        if (k != count) return false;
     }
-    return n < 64;
+    return n == static_cast<int>(sessions);
 }
-// The node of a session's framing key nearest a time (within a frame or so), or 0.
-Address key_node(Address manager, std::int32_t session, double time) {
+// The node of the copy's key i in its session (replay_restore.h is_copy_key), or 0.
+Address key_node(Address manager, const std::vector<replay_keyframes::RestoreKey>& keys, std::size_t i) {
+    const auto [session, time] = keys[i];
     Address best{};
-    double gap = 1.0 / 40.0;
+    double gap = replay_keyframes::same_key_time;
     (void)walk_keys(manager, [&](std::int32_t s, Address at) {
         double at_time{};
-        if (s == session && memory::peek(at + kf::framing_key_time, at_time) && std::abs(at_time - time) < gap) {
+        if (s == session && memory::peek(at + kf::framing_key_time, at_time) && std::abs(at_time - time) < gap &&
+            replay_keyframes::is_copy_key(keys, i, at_time)) {
             gap = std::abs(at_time - time);
             best = at;
         }
@@ -542,6 +548,7 @@ PutResult put_keys(Address base, std::string_view owner, std::uint64_t id) noexc
             !call_key_time(at_time, manager, -1.0e7, first) || !call_key_time(at_time, manager, 1.0e7, last) || !std::isfinite(first) ||
             !std::isfinite(last) || last - first < 0.25)
             return {0, "the editor's range is not up yet"};
+        const double footage_from = from, footage_to = to;
         from = std::max(from, first);
         to = std::min(to, last);
         const auto add = base + kf::add_framing_key.rva, rebuild = base + kf::session_rebuild.rva;
@@ -553,6 +560,9 @@ PutResult put_keys(Address base, std::string_view owner, std::uint64_t id) noexc
             double lands{};
             return time >= from - 1e-3 && time <= to + 1e-3 && call_key_time(at_time, manager, time, lands) &&
                    std::abs(lands - time) <= replay_keyframes::same_key_time;
+        };
+        game.trimmed_away = [&](double time) {
+            return time >= footage_from - 1e-3 && time <= footage_to + 1e-3 && (time < from - 1e-3 || time > to + 1e-3);
         };
         game.put = [&](std::size_t i) {
             const auto& key = kept[i];
@@ -566,8 +576,8 @@ PutResult put_keys(Address base, std::string_view owner, std::uint64_t id) noexc
             if (!std::isfinite(speed) || speed <= 0 || speed > 100) speed = 1;
             // The session's key at its time if an earlier call made it (the add makes none where there is one), else the
             // game's own add makes it; then its kept value, read back the same.
-            auto node = key_node(manager, key.session, key.time);
-            if (!node && call_add(add, manager, key.session, key.time, camera, fov, speed)) node = key_node(manager, key.session, key.time);
+            auto node = key_node(manager, keys, i);
+            if (!node && call_add(add, manager, key.session, key.time, camera, fov, speed)) node = key_node(manager, keys, i);
             double node_time{};
             if (!node || !memory::peek(node + kf::framing_key_time, node_time)) return false;
             auto value = key.value;
@@ -581,8 +591,7 @@ PutResult put_keys(Address base, std::string_view owner, std::uint64_t id) noexc
         // changed between two calls (a new camera, its FOV, its speed...) is told from one left as it was. Not what the
         // game writes into a key itself as others are made round it (kf::value_kept_by_game_from): that is no edit.
         game.stamp = [&](std::size_t i) -> std::optional<std::uint64_t> {
-            const auto& key = kept[i];
-            const auto node = key_node(manager, key.session, key.time);
+            const auto node = key_node(manager, keys, i);
             if (!node) return std::nullopt;
             std::array<std::uint8_t, sizeof(double)> time{};
             std::array<std::uint8_t, kf::value_bytes> value{};

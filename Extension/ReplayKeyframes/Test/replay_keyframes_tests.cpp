@@ -266,6 +266,7 @@ struct FakeKeys {
     std::set<std::size_t> failing;             // the copy's keys whose write fails (the add has made the key by then)
     std::set<std::size_t> unmade;              // and those the add makes no key for
     std::set<int> unbuilt;                     // the sessions whose rebuild fails
+    double trim_to = 100;                      // the end of the editor's trim (the footage ends at 100)
     std::vector<int> rebuilt;
     unsigned made{}, written{}; // keys made by the add; values written
     RestoreHistory history;     // kept with the copy
@@ -281,7 +282,8 @@ struct FakeKeys {
     }
     RestoreGame game() {
         RestoreGame g;
-        g.placeable = [](double time) { return time >= 0 && time <= 100; };
+        g.placeable = [this](double time) { return time >= 0 && time <= trim_to; };
+        g.trimmed_away = [this](double time) { return time > trim_to && time <= 100; };
         g.put = [this](std::size_t i) {
             // As the game's add: a key made where its session has none at its time; then the copy's value written.
             const auto& key = restore_copy[i];
@@ -502,6 +504,32 @@ void a_retry_looks_before_it_writes() {
     check(fake.value(1, 1.0) == 100 && fake.value(1, 2.0) == 101 && fake.value(1, 3.0) == 102, "(each as the copy has it)");
 }
 
+// Two keys on neighbouring frames are told apart, though they are closer together than same_key_time.
+void neighbouring_keys_are_two() {
+    const std::vector<RestoreKey> keys{{0, 10.0}, {0, 10.0 + 1.0 / 60.0}, {1, 10.0 + 1.0 / 60.0}};
+    check(is_copy_key(keys, 0, 10.0) && !is_copy_key(keys, 1, 10.0), "The first key's node is not taken for the second's");
+    check(is_copy_key(keys, 1, 10.0 + 1.0 / 60.0) && !is_copy_key(keys, 0, 10.0 + 1.0 / 60.0), "nor the second's for the first's");
+    check(is_copy_key(keys, 2, 10.0), "A key of another session does not count");
+    check(is_copy_key(keys, 0, 9.98) && !is_copy_key(keys, 0, 9.97), "and a key a little off its time is still it");
+}
+
+// Keys outside the editor's trim are said, and go back when it is widened; ones off the footage are not waited for.
+void keys_outside_the_trim_go_back_later() {
+    FakeKeys fake;
+    fake.trim_to = 0.5;
+    auto r = fake.put_back();
+    check(r.put == 0 && !r.unfinished && r.why == "its keys are outside the replay editor's trim" && fake.began({}), "Nothing in the trim: nothing written");
+    fake.trim_to = 2.5;
+    r = fake.put_back();
+    check(r.put == 2 && r.unfinished && fake.began({1}) &&
+              r.why == "2 key(s) are outside the replay editor's trim (2 went back; calling put_keys again with this copy finishes it)",
+          "Part of it in the trim goes back, and the rest is said");
+    fake.trim_to = 100;
+    r = fake.put_back();
+    check(r.put == 4 && !r.unfinished && r.why.empty() && fake.began({}) && fake.made == 4 && fake.written == 4 && !fake.keys.contains(3),
+          "With the trim widened, calling again finishes it");
+}
+
 // A copy of the keys goes back only into the replay it came from (replay_restore.h same_replay): the same start and the
 // copy's chunks, each within half a frame, with more footage recorded since or not; another start, footage cut short or
 // other chunks is another replay, and a copy of no footage fits none.
@@ -533,6 +561,8 @@ int main() {
         an_edit_between_calls_stays();
         a_retry_looks_before_it_writes();
         a_deleted_key_stays_deleted();
+        neighbouring_keys_are_two();
+        keys_outside_the_trim_go_back_later();
         a_copy_is_of_one_replay();
         std::cout << "replay keyframes tests passed\n";
         return 0;

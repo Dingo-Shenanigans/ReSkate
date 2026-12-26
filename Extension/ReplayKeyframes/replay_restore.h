@@ -32,8 +32,9 @@ struct LeftKey {
     } was{Was::open};
     std::optional<std::uint64_t> stamp; // open: the session's key at its time as the call left it (none: no key there)
 };
-// A session calls with a copy have written into: whether it is done (every key of the copy's that could go back did, and it
-// was rebuilt: nothing more goes into it), and what was left of each of the copy's keys there, by its place in the copy.
+// A session calls with a copy have written into: whether it is done (every key of the copy's that could go back did, none
+// waits outside the trim, and it was rebuilt: nothing more goes into it), and what was left of each of the copy's keys
+// there, by its place in the copy.
 struct BegunSession {
     bool done{};
     std::map<std::size_t, LeftKey> keys;
@@ -56,6 +57,8 @@ struct RestoreGame {
     // Whether a key can go back at this time now: on the footage the replay still has, within what the editor shows, and
     // kept there by the game's add.
     std::function<bool(double time)> placeable;
+    // Whether a time that is not placeable is only outside the editor's trim: its key can go back once the trim is widened.
+    std::function<bool(double time)> trimmed_away;
     // The copy's key i made in its session (by the game's add, unless the session has a key at its time already) and given
     // its kept value, read back the same. False when any of that failed.
     std::function<bool(std::size_t i)> put;
@@ -74,6 +77,9 @@ struct RestoreResult {
 };
 // Two keys of a session this close are at the same time (the replay's frames are 1/60 s or more apart).
 inline constexpr double same_key_time = 1.0 / 40.0;
+// Whether a key at the time `at` in the session of the copy's key i is that key: that close to it, and no nearer to another
+// of the copy's keys there (two on neighbouring frames are closer together than same_key_time).
+bool is_copy_key(const std::vector<RestoreKey>& keys, std::size_t i, double at) noexcept;
 // The copy's `keys` put back, in the editor session `editor`, into each session with no keys of its own (`present`: the
 // times of the keys each session has now; one with none need not be there), and into each one an earlier call with this
 // copy began in this same editor session and is not done with (`history`, kept with the copy) while every key it has is at

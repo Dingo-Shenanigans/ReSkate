@@ -4,6 +4,13 @@
 #include <format>
 
 namespace dingosdk::replay_keyframes {
+bool is_copy_key(const std::vector<RestoreKey>& keys, std::size_t i, double at) noexcept {
+    const double gap = std::abs(keys[i].time - at);
+    return gap < same_key_time && std::none_of(keys.begin(), keys.end(), [&](const RestoreKey& other) {
+        return other.session == keys[i].session && std::abs(other.time - at) < gap;
+    });
+}
+
 RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, std::vector<double>>& present, std::uint64_t editor,
                       RestoreHistory& history, const RestoreGame& game) {
     RestoreResult result;
@@ -18,7 +25,7 @@ RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, s
     std::map<int, std::vector<std::size_t>> sessions;
     for (std::size_t i = 0; i < keys.size(); ++i) sessions[keys[i].session].push_back(i);
     static const std::vector<double> none;
-    std::size_t tried = 0, failed = 0, rebuilds_failed = 0, left = 0, finished = 0, already = 0;
+    std::size_t tried = 0, failed = 0, rebuilds_failed = 0, left = 0, finished = 0, already = 0, trimmed = 0;
     for (const auto& [session, own] : sessions) {
         const auto found = present.find(session);
         const auto& now = found != present.end() ? found->second : none;
@@ -54,7 +61,7 @@ RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, s
                     ++result.changed;
                 }
             }
-        bool wrote = false, session_failed = false;
+        bool wrote = false, session_failed = false, session_trimmed = false;
         std::size_t back = 0;
         for (const auto i : own) {
             auto& key = was[i];
@@ -63,7 +70,13 @@ RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, s
                 continue;
             }
             if (key.was == LeftKey::Was::changed) continue;
-            if (!game.placeable(keys[i].time)) continue;
+            if (!game.placeable(keys[i].time)) {
+                if (game.trimmed_away(keys[i].time)) {
+                    ++trimmed;
+                    session_trimmed = true;
+                }
+                continue;
+            }
             // In the history before its first key is written: a write that fails may still have made the key.
             if (!wrote) {
                 begun[session] = {false, was};
@@ -86,7 +99,7 @@ RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, s
             session_failed = true;
         }
         result.put += back;
-        if (!session_failed) {
+        if (!session_failed && !session_trimmed) {
             begun[session] = {true, std::move(was)}; // done: kept, so that nothing goes into it again this editor session
             ++finished;
             continue;
@@ -97,14 +110,16 @@ RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, s
         begun[session] = {false, std::move(was)};
     }
     const std::string changed = result.changed ? std::format(", {} changed in the editor since and left as they are", result.changed) : std::string();
-    if (failed || rebuilds_failed) {
+    if (failed || rebuilds_failed || (trimmed && (result.put || already))) {
         result.unfinished = true;
         std::string what;
         if (failed) what = std::format("{} of its {} key(s) could not be written", failed, tried);
         if (rebuilds_failed) what += std::format("{}{} session(s) could not be rebuilt", what.empty() ? "" : " and ", rebuilds_failed);
+        if (trimmed) what += std::format("{}{} key(s) are outside the replay editor's trim", what.empty() ? "" : " and ", trimmed);
         result.why = std::format("{} ({} went back{}; calling put_keys again with this copy finishes it)", what, result.put, changed);
     } else if (!result.put && !finished) {
         result.why = left      ? "the sessions it began putting back have keys of their own now"
+                     : trimmed ? "its keys are outside the replay editor's trim"
                      : already ? "it went back in this editor session already"
                                : "none of its keys are on footage the replay still has, in sessions with no keys";
     }
