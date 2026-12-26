@@ -21,6 +21,7 @@
 #include "Extension/UI/Overlay/overlay.h"
 #include "Extension/Console/commands.h"
 #include "Extension/Profile/local_profile_runtime.h"
+#include "Extension/ReplayKeyframes/replay_editor.h"
 #include "Extension/Skater/launches.h"
 #include "Extension/Skater/no_bail.h"
 #include "Extension/Skater/score_hud.h"
@@ -757,6 +758,7 @@ void set_level(std::string_view level) noexcept {
         // A new level starts a new line: a trick going on before it scores nothing.
         if (level != watched_level) {
             placement_physics::reset();
+            replay_editor::level_changed();
             watched_level = std::string(level);
             trick_watch = tricks::TrickWatch{};
         }
