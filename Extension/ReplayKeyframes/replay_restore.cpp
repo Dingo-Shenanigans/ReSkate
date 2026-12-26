@@ -24,11 +24,14 @@ RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, s
     // The copy's keys by session, each session's in the copy's order.
     std::map<int, std::vector<std::size_t>> sessions;
     for (std::size_t i = 0; i < keys.size(); ++i) sessions[keys[i].session].push_back(i);
-    static const std::vector<double> none;
-    std::size_t tried = 0, failed = 0, rebuilds_failed = 0, left = 0, finished = 0, already = 0, trimmed = 0;
+    std::size_t tried = 0, failed = 0, rebuilds_failed = 0, left = 0, finished = 0, already = 0, trimmed = 0, gone = 0;
     for (const auto& [session, own] : sessions) {
         const auto found = present.find(session);
-        const auto& now = found != present.end() ? found->second : none;
+        if (found == present.end()) {
+            ++gone; // the editor does not have it: the game is asked for nothing in it
+            continue;
+        }
+        const auto& now = found->second;
         const auto entry = begun.find(session);
         const bool began = entry != begun.end();
         if (began && entry->second.done) {
@@ -61,7 +64,7 @@ RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, s
                     ++result.changed;
                 }
             }
-        bool wrote = false, session_failed = false, session_trimmed = false;
+        bool wrote = false, session_failed = false, session_trimmed = false, needs_rebuild = began && entry->second.needs_rebuild;
         std::size_t back = 0;
         for (const auto i : own) {
             auto& key = was[i];
@@ -79,8 +82,8 @@ RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, s
             }
             // In the history before its first key is written: a write that fails may still have made the key.
             if (!wrote) {
-                begun[session] = {false, was};
-                wrote = true;
+                wrote = needs_rebuild = true;
+                begun[session] = {false, needs_rebuild, was};
             }
             ++tried;
             if (game.put(i)) {
@@ -94,20 +97,24 @@ RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, s
             begun[session].keys[i] = key;
         }
         if (!wrote && !began) continue; // nothing of it can go back now: nothing written, nothing to build
-        if (!game.rebuild(session)) {
-            ++rebuilds_failed;
-            session_failed = true;
+        // Not again when nothing was written since it was last rebuilt (a call made while the trim still leaves keys out).
+        if (needs_rebuild) {
+            needs_rebuild = !game.rebuild(session);
+            if (needs_rebuild) {
+                ++rebuilds_failed;
+                session_failed = true;
+            }
         }
         result.put += back;
         if (!session_failed && !session_trimmed) {
-            begun[session] = {true, std::move(was)}; // done: kept, so that nothing goes into it again this editor session
+            begun[session] = {true, false, std::move(was)}; // done: kept, so that nothing goes into it again this editor session
             ++finished;
             continue;
         }
         // Not done: what it leaves open as it leaves it (after its rebuild), for the next call to tell the player's changes by.
         for (auto& [i, key] : was)
             if (key.was == LeftKey::Was::open) key.stamp = game.stamp(i);
-        begun[session] = {false, std::move(was)};
+        begun[session] = {false, needs_rebuild, std::move(was)};
     }
     const std::string changed = result.changed ? std::format(", {} changed in the editor since and left as they are", result.changed) : std::string();
     if (failed || rebuilds_failed || (trimmed && (result.put || already))) {
@@ -121,6 +128,7 @@ RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, s
         result.why = left      ? "the sessions it began putting back have keys of their own now"
                      : trimmed ? "its keys are outside the replay editor's trim"
                      : already ? "it went back in this editor session already"
+                     : gone    ? "the replay editor does not have its keys' sessions now"
                                : "none of its keys are on footage the replay still has, in sessions with no keys";
     }
     return result;

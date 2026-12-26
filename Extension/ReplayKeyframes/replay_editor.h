@@ -54,14 +54,14 @@ std::vector<Key> keys(std::uintptr_t base) noexcept;
 // the oldest goes.
 std::uint64_t copy_keys(std::uintptr_t base, std::string_view owner) noexcept;
 // That copy put back (replay_restore.h): only into the replay it was taken from (the same start and chunks, with more
-// footage recorded since or not; of another replay it is refused: replay_keyframes::another_replay), each key made by the
-// game's own add (its node, its place in
-// the map), then given its kept value byte for byte and read back; only into sessions with no keys of their own (or ones an earlier call with
-// this copy began, while all their keys are at the copy's times), only those on footage the replay still has and within
-// what the editor shows; each session written into rebuilt by the game. How many went back, or why not, and whether part
-// of it went back that calling again with the same copy finishes: nothing is taken back, and a call that finishes writes
-// only the keys the last one left unwritten, each only while it is still as that call left it (one the player has
-// changed or deleted since is left as it is), until the editor is opened anew.
+// footage recorded since or not; of another replay it is refused: replay_keyframes::another_replay), each key made by
+// the game's own add (its node, its place in the map), then given its kept value byte for byte and read back; only into
+// sessions the editor has, with no keys of their own (or ones an earlier call with this copy began, while all their keys
+// are at the copy's times), only those on footage the replay still has and within what the editor shows; each session
+// written into rebuilt by the game. How many went back, or why not, and whether part of it went back that calling again
+// with the same copy finishes: nothing is taken back, and a call that finishes writes only the keys the last one left
+// unwritten, each only while it is still as that call left it (one the player has changed or deleted since is left as it
+// is), until the editor is opened anew.
 struct PutResult {
     std::size_t put{};
     std::string why; // empty: done

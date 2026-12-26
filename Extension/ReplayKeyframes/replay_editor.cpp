@@ -289,10 +289,11 @@ Address map_next(Address node) {
     if (peek_pointer(node + kf::map_right) != parent) node = parent;
     return node;
 }
-// Every framing key of every session, as the manager has them now: visit(session, node of the key). False when it has no
-// session (the editor is not up, or closing) or the walk went wrong (a read that fails is not a session with no keys).
-template <class Visit>
-bool walk_keys(Address manager, Visit visit) {
+// Every session, as the manager has them now: enter(session), then visit(session, node of the key) for each of its framing
+// keys. False when it has no session (the editor is not up, or closing) or the walk went wrong (a read that fails is not a
+// session with no keys).
+template <class Enter, class Visit>
+bool walk_sessions(Address manager, Enter enter, Visit visit) {
     const auto anchor = manager + kf::manager_sessions;
     std::uint64_t sessions{};
     if (!memory::peek(anchor + kf::map_size_after_anchor, sessions) || !sessions || sessions > 64) return false;
@@ -303,11 +304,16 @@ bool walk_keys(Address manager, Visit visit) {
         const auto keys = node + kf::session_framing_keys;
         std::uint64_t count{}, k{};
         if (!memory::peek(keys + kf::map_size_after_anchor, count)) return false;
+        enter(session);
         for (auto at = peek_pointer(keys + kf::map_left); at && at != keys && k < 512; at = map_next(at), ++k)
             if (!visit(session, at)) return false;
         if (k != count) return false;
     }
     return n == static_cast<int>(sessions);
+}
+template <class Visit>
+bool walk_keys(Address manager, Visit visit) {
+    return walk_sessions(manager, [](std::int32_t) {}, visit);
 }
 // The node of the copy's key i in its session (replay_restore.h is_copy_key), or 0.
 Address key_node(Address manager, const std::vector<replay_keyframes::RestoreKey>& keys, std::size_t i) {
@@ -549,14 +555,15 @@ PutResult put_keys(Address base, std::string_view owner, std::uint64_t id) noexc
         // Only into the replay it was taken from (replay_restore.h ReplayIdentity).
         const auto now_replay = replay_identity(base);
         if (!now_replay || !replay_keyframes::same_replay(copied, *now_replay)) return {0, std::string(replay_keyframes::another_replay)};
-        // The times of the keys each session has now (a session with none is not among them).
+        // The sessions the editor has now, each with the times of its keys.
         std::map<int, std::vector<double>> present;
-        if (!walk_keys(manager, [&](std::int32_t session, Address at) {
-                double time{};
-                if (!memory::peek(at + kf::framing_key_time, time) || !std::isfinite(time)) return false;
-                present[session].push_back(time);
-                return true;
-            }))
+        if (!walk_sessions(manager, [&](std::int32_t session) { present[session]; },
+                           [&](std::int32_t session, Address at) {
+                               double time{};
+                               if (!memory::peek(at + kf::framing_key_time, time) || !std::isfinite(time)) return false;
+                               present[session].push_back(time);
+                               return true;
+                           }))
             return {0, "the editor's keyframes are not up yet"};
         // What the editor shows: the replay's footage, within what a key can be put at now (its trim).
         double from{}, to{}, first{}, last{};

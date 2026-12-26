@@ -33,10 +33,11 @@ struct LeftKey {
     std::optional<std::uint64_t> stamp; // open: the session's key at its time as the call left it (none: no key there)
 };
 // A session calls with a copy have written into: whether it is done (every key of the copy's that could go back did, none
-// waits outside the trim, and it was rebuilt: nothing more goes into it), and what was left of each of the copy's keys
-// there, by its place in the copy.
+// waits outside the trim, and it was rebuilt: nothing more goes into it), whether it was written into and not rebuilt since,
+// and what was left of each of the copy's keys there, by its place in the copy.
 struct BegunSession {
     bool done{};
+    bool needs_rebuild{};
     std::map<std::size_t, LeftKey> keys;
 };
 using Begun = std::map<int, BegunSession>;
@@ -80,16 +81,17 @@ inline constexpr double same_key_time = 1.0 / 40.0;
 // Whether a key at the time `at` in the session of the copy's key i is that key: that close to it, and no nearer to another
 // of the copy's keys there (two on neighbouring frames are closer together than same_key_time).
 bool is_copy_key(const std::vector<RestoreKey>& keys, std::size_t i, double at) noexcept;
-// The copy's `keys` put back, in the editor session `editor`, into each session with no keys of its own (`present`: the
-// times of the keys each session has now; one with none need not be there), and into each one an earlier call with this
-// copy began in this same editor session and is not done with (`history`, kept with the copy) while every key it has is at
-// the time of one of the copy's. A session is in the history from just before this copy's first key is written into it
-// until the editor session ends: done once a call ends with nothing in it failed, and not written into again. In a session
-// it began, a call writes only the keys an earlier call left open, each only while the key at its time is still as that
-// call left it (the same stamp; a key put there, changed or deleted by the player since is theirs, and left as it is, even
-// with the session emptied), and rebuilds it. One the copy began that has a key of the player's own at another time now is
-// left alone, as is any other session with keys. The history is of one editor session: in another, it is forgotten (the
-// editor makes its sessions anew each time it opens).
+// The copy's `keys` put back, in the editor session `editor`, into each session with no keys of its own (`present`:
+// every session the editor has now, with the times of its keys; one not there is passed over), and into each one an
+// earlier call with this copy began in this same editor session and is not done with (`history`, kept with the copy)
+// while every key it has is at the time of one of the copy's. A session is in the history from just before this copy's
+// first key is written into it until the editor session ends: done once a call ends with nothing in it failed, and not
+// written into again. In a session it began, a call writes only the keys an earlier call left open, each only while the
+// key at its time is still as that call left it (the same stamp; a key put there, changed or deleted by the player since
+// is theirs, and left as it is, even with the session emptied), and rebuilds it if it was written into since it last
+// was. One the copy began that has a key of the player's own at another time now is left alone, as is any other session
+// with keys. The history is of one editor session: in another, it is forgotten (the editor makes its sessions anew each
+// time it opens).
 RestoreResult restore(const std::vector<RestoreKey>& keys, const std::map<int, std::vector<double>>& present, std::uint64_t editor,
                       RestoreHistory& history, const RestoreGame& game);
 

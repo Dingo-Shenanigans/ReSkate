@@ -262,6 +262,7 @@ void the_clock_follows_the_replays_chunks() {
 // key i writes 100 + i; the game's add fills a new key with the camera as it is (-1); the player's edits are their own.
 const std::vector<RestoreKey> restore_copy{{1, 1.0}, {1, 2.0}, {1, 3.0}, {2, 5.0}, {3, 200.0}};
 struct FakeKeys {
+    std::set<int> live{1, 2, 3, 4};            // the sessions the editor has, with keys or not
     std::map<int, std::map<double, int>> keys; // each session's keys: time, value
     std::set<std::size_t> failing;             // the copy's keys whose write fails (the add has made the key by then)
     std::set<std::size_t> unmade;              // and those the add makes no key for
@@ -315,8 +316,10 @@ struct FakeKeys {
     }
     RestoreResult put_back() {
         std::map<int, std::vector<double>> present;
-        for (const auto& [session, session_keys] : keys)
-            for (const auto& key : session_keys) present[session].push_back(key.first);
+        for (const int session : live) {
+            auto& there = present[session];
+            for (const auto& key : keys[session]) there.push_back(key.first);
+        }
         return restore(restore_copy, present, editor, history, game());
     }
     // The sessions begun and not done (left for a retry to finish).
@@ -346,7 +349,7 @@ void a_restore_is_finished_by_calling_again() {
     auto r = fake.put_back();
     check(r.put == 3 && r.unfinished && r.why.find("1 of its 4 key(s) could not be written") != std::string::npos, "A key not written is said");
     check(fake.began({1}) && fake.rebuilt == std::vector<int>{1, 2}, "its session is left begun, and each one written into is rebuilt");
-    check(!fake.keys.contains(3) && fake.keys[4] == std::map<double, int>{{9.0, 7}}, "Nothing off the footage, nothing into the player's session");
+    check(fake.keys[3].empty() && fake.keys[4] == std::map<double, int>{{9.0, 7}}, "Nothing off the footage, nothing into the player's session");
     // Called again: the begun session (each of its keys at the copy's times) is finished; the finished one is not touched.
     fake.failing.clear();
     fake.rebuilt.clear();
@@ -526,8 +529,50 @@ void keys_outside_the_trim_go_back_later() {
           "Part of it in the trim goes back, and the rest is said");
     fake.trim_to = 100;
     r = fake.put_back();
-    check(r.put == 4 && !r.unfinished && r.why.empty() && fake.began({}) && fake.made == 4 && fake.written == 4 && !fake.keys.contains(3),
+    check(r.put == 4 && !r.unfinished && r.why.empty() && fake.began({}) && fake.made == 4 && fake.written == 4 && fake.keys[3].empty(),
           "With the trim widened, calling again finishes it");
+}
+
+// A session is rebuilt when something was written into it, or when its last rebuild failed, and not by a call that finds
+// nothing to write (a plugin that asks again and again while the trim leaves keys out).
+void a_retry_rebuilds_only_what_changed() {
+    FakeKeys fake;
+    fake.trim_to = 2.5;
+    fake.unbuilt = {1};
+    auto r = fake.put_back();
+    check(r.unfinished && fake.began({1}) && fake.rebuilt == std::vector<int>{1}, "(written into, and its rebuild failed)");
+    fake.unbuilt.clear();
+    r = fake.put_back();
+    check(r.unfinished && fake.rebuilt == std::vector<int>{1, 1} && fake.written == 2, "A rebuild that failed is tried again, with nothing written");
+    r = fake.put_back();
+    check(r.put == 2 && r.unfinished && fake.began({1}) && fake.rebuilt == std::vector<int>{1, 1}, "Once it is rebuilt, a call with nothing to write leaves it");
+    fake.trim_to = 100;
+    r = fake.put_back();
+    check(r.put == 4 && !r.unfinished && fake.began({}) && fake.rebuilt == std::vector<int>{1, 1, 1, 2}, "and one that writes the rest rebuilds it");
+}
+
+// A session of the copy's that the editor does not have is passed over: the game is asked for no key and no rebuild in it.
+void a_session_the_editor_does_not_have_is_passed_over() {
+    FakeKeys fake;
+    fake.live = {2};
+    auto r = fake.put_back();
+    check(r.put == 1 && !r.unfinished && r.why.empty() && fake.value(2, 5.0) == 103, "The session it has gets its key");
+    check(fake.keys[1].empty() && fake.made == 1 && fake.rebuilt == std::vector<int>{2}, "and nothing is made or rebuilt in the one it has not");
+    FakeKeys none;
+    none.live = {7};
+    r = none.put_back();
+    check(r.put == 0 && !r.unfinished && r.why == "the replay editor does not have its keys' sessions now" && !none.made && none.rebuilt.empty(),
+          "With none of them there, that is said");
+    // One begun, gone before the retry: no more is asked of it.
+    FakeKeys left;
+    left.failing = {1};
+    r = left.put_back();
+    check(r.unfinished && left.began({1}), "(session 1 begun)");
+    left.live = {2};
+    left.rebuilt.clear();
+    const auto made = left.made, written = left.written;
+    (void)left.put_back();
+    check(left.made == made && left.written == written && left.rebuilt.empty(), "A session begun and gone since is left alone");
 }
 
 // A copy of the keys goes back only into the replay it came from (replay_restore.h same_replay): the same start and the
@@ -563,6 +608,8 @@ int main() {
         a_deleted_key_stays_deleted();
         neighbouring_keys_are_two();
         keys_outside_the_trim_go_back_later();
+        a_retry_rebuilds_only_what_changed();
+        a_session_the_editor_does_not_have_is_passed_over();
         a_copy_is_of_one_replay();
         std::cout << "replay keyframes tests passed\n";
         return 0;
