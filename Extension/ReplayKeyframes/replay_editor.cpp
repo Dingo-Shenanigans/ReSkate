@@ -45,16 +45,19 @@ bool matches(Address base, const game::build::Fingerprint& f) noexcept {
 using SegmentEval = bool (*)(Address camera, double time, Address segment, Address out);
 std::atomic<SegmentEval> segment_original{};
 std::atomic<int> played_hook{}; // 0 not tried, 1 hooked, 2 unavailable
-std::atomic<double> played_time{};
-std::atomic<std::uint64_t> played_at{};
-std::atomic<int> played_streak{};
+// The last play: its time, when it was, and the run of plays it is in. Under a lock, so that the three read are one play's.
+struct Play {
+    double time{};
+    std::uint64_t at{};
+    int streak{};
+};
+std::mutex play_mutex;
+Play last_play;
 bool segment_eval(Address camera, double time, Address segment, Address out) {
     if (std::isfinite(time)) {
         // (One play a frame, each frame's on one job thread or another, one after the other.)
-        played_streak.store(replay_keyframes::next_streak(played_streak.load(std::memory_order_relaxed), played_time.load(std::memory_order_relaxed), time),
-                            std::memory_order_relaxed);
-        played_time.store(time, std::memory_order_relaxed);
-        played_at.store(GetTickCount64(), std::memory_order_release);
+        std::lock_guard lock(play_mutex);
+        last_play = {time, GetTickCount64(), replay_keyframes::next_streak(last_play.streak, last_play.time, time)};
     }
     return segment_original.load(std::memory_order_acquire)(camera, time, segment, out);
 }
@@ -68,12 +71,20 @@ void hook_player(Address base) noexcept {
     }
     auto* const target = reinterpret_cast<void*>(base + kf::segment_eval.rva);
     void* relay{};
-    if (hook_prepare(target, reinterpret_cast<void*>(&segment_eval), &relay) != HookOk || !relay) return;
-    segment_original.store(reinterpret_cast<SegmentEval>(relay), std::memory_order_release);
-    HookBatch batch;
-    if (const auto status = hook_enable(target); status != HookOk) {
+    const auto failed = [](HookStatus status) {
         logging::log(logging::Level::warning, logging::Channel::graphics, "Replay editor: the keyframe player's hook did not go in ({}).",
                      hook_status_string(status));
+    };
+    if (const auto status = hook_prepare(target, reinterpret_cast<void*>(&segment_eval), &relay); status != HookOk) return failed(status);
+    segment_original.store(reinterpret_cast<SegmentEval>(relay), std::memory_order_release);
+    {
+        HookBatch batch;
+        (void)hook_enable(target);
+    }
+    // The batch only queues it, and answers HookOk whatever comes of it: asked again after the batch, hook_enable says
+    // whether it is in, and tries once more when it is not.
+    if (const auto status = hook_enable(target); status != HookOk) {
+        failed(status);
         (void)hook_remove(target);
         return;
     }
@@ -128,7 +139,11 @@ Reader& reader() {
 std::uint64_t note_editor(Reader& r, bool open) {
     if (open && !r.editor_open) {
         ++r.editor_session;
-        r.shown = {}; // (the last session's, maybe of another replay: an export is not to be timed by it)
+        // The last session's timeline, maybe of another replay: neither shown now nor an export timed by it.
+        r.shown = {};
+        r.timeline_read = false;
+        r.timeline_handle = 0;
+        r.next_read = r.next_search = 0;
     }
     r.editor_open = open;
     return r.editor_session;
@@ -401,9 +416,12 @@ std::optional<State> state(Address base) noexcept {
             }
         }
         s.ui_hidden = multiplayer::sample_game_ui_state(base).ui_hidden;
-        const auto now = GetTickCount64();
-        const auto played = played_at.load(std::memory_order_acquire);
-        s.keys_playing = played_hook.load(std::memory_order_acquire) == 1 && played && now - played < 250;
+        const auto play = [] {
+            std::lock_guard play_lock(play_mutex);
+            return last_play;
+        }();
+        // (The time now read after the play: a play is never later than it.)
+        s.keys_playing = played_hook.load(std::memory_order_acquire) == 1 && play.at && GetTickCount64() - play.at < 250;
         // The export, from the frames its encoder takes.
         const auto running = replay_export::running();
         s.time = s.playhead;
@@ -423,9 +441,9 @@ std::optional<State> state(Address base) noexcept {
             }
             // As the game plays the camera's keyframes in this export, once its plays run on (not the export's odd first one),
             // whatever the clock says; held through a stall once taken. Without keyframes, by its frames from the trim's start.
-            if (s.keys_playing && played >= r.export_began && played_streak.load(std::memory_order_relaxed) >= 2) {
+            if (s.keys_playing && play.at >= r.export_began && play.streak >= 2) {
                 r.export_played = true;
-                r.export_held = played_time.load(std::memory_order_relaxed);
+                r.export_held = play.time;
             }
             s.time = r.export_played ? r.export_held
                                      : replay_keyframes::time_by_frames(r.exported, r.export_clock, static_cast<double>(running.frames) / s.fps);

@@ -13,7 +13,7 @@
 // closes), and where the replay has the skater. Read from the game on the client thread (the game's UI model under its
 // lock, the replay's chunks, the keyframe manager), with one hook of the game's: its keyframe player, whose time goes as
 // the keys' playback speed has it (slow motion and all), installed the first time the state is asked for and kept for the
-// rest of the run (it is never unhooked: what it costs is a store a call, and taking a hook out of a function the game may
+// rest of the run (it is never unhooked: what it costs is a short lock a call, and taking a hook out of a function the game may
 // be in is the greater risk). Exports are followed by the frames their encoder takes (Extension/Rendering/replay_export.h).
 namespace dingosdk::replay_editor {
 using Chunk = replay_keyframes::Chunk;
