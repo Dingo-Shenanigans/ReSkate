@@ -29,8 +29,8 @@ std::string game_data_build(const launcher::SiblingPaths& paths);
 // of another size, or kept online only by a cloud folder (game_data_damage). False when the
 // data's build cannot be told and every file is there.
 bool game_data_mismatched(const launcher::SiblingPaths& paths);
-// Advice for a PC whose RAM and page file are too small for the game with mods; empty when they
-// are enough.
+// Advice for a PC whose RAM and page file are too small for the game with mods, or too full now; empty
+// when they will do (memory_advice.h).
 std::string memory_advice();
 // What is wrong with the game's data files against the supported build's list, for the log; empty
 // when every file is there, of its size, and on this PC.

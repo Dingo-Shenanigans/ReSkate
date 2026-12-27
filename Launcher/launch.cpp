@@ -7,6 +7,7 @@
 #include "Engine/Vfs/content_cache_install.h"
 #include "Engine/Vfs/world_layer_scan.h"
 #include "launch.h"
+#include "memory_advice.h"
 #include "mod_manager.h"
 #include "text_encoding.h"
 #include "Engine/Game/Build/addresses.h"
@@ -555,15 +556,8 @@ std::string game_data_build(const launcher::SiblingPaths& paths) {
 std::string memory_advice() {
     MEMORYSTATUSEX status{sizeof(status)};
     if (!GlobalMemoryStatusEx(&status)) return {};
-    // skate. commits about 9 GB with no mods and 11 to 12 GB with many. 2.1.1's out-of-memory exits
-    // (3,300 reports) were nearly all PCs of 16 GB of RAM or less whose RAM and page file together
-    // were within a few GB of full (2026-10-21).
-    // (The game's 12 GB and Windows' own few.)
-    constexpr std::uint64_t gigabyte = 1ull << 30, enough_ram = 12 * gigabyte, enough_commit = 18 * gigabyte;
-    if (status.ullTotalPhys >= enough_ram && status.ullTotalPageFile >= enough_commit) return {};
-    return std::format("This PC has {} GB of RAM and room for {} GB with its page file; skate. needs about 12 GB with mods "
-                       "and may close when it runs out. Close other apps, let Windows manage the page file size, and use fewer mods.",
-                       (status.ullTotalPhys + gigabyte / 2) / gigabyte, (status.ullTotalPageFile + gigabyte / 2) / gigabyte);
+    // (Wine counts only pages nothing uses as free, 1 to 1.8 GB on a Mac that has far more to give.)
+    return memory_advice(PcMemory{status.ullTotalPhys, status.ullTotalPageFile, under_wine() ? 0 : status.ullAvailPageFile});
 }
 std::string game_data_damage(const launcher::SiblingPaths& paths) {
     // A file OneDrive (or another cloud folder) keeps only online: the game's read of it fails or

@@ -1,4 +1,5 @@
 #include "Launcher/background.h"
+#include "Launcher/memory_advice.h"
 #include "Launcher/texture_retirement.h"
 
 #include <limits>
@@ -22,6 +23,19 @@ void texture_waits_for_current_frame() {
     slot.submitted(22);
     expect(slot.complete(21), "later unrelated frames do not extend the retirement");
     expect(!slot.complete(std::numeric_limits<std::uint64_t>::max()), "device removal is not fence completion");
+}
+
+void memory_advice_for_the_game() {
+    using launcher_app::PcMemory;
+    using launcher_app::memory_advice;
+    constexpr auto gb = [](double value) { return static_cast<std::uint64_t>(value * (1ull << 30)); };
+    const auto says = [](const PcMemory& pc, std::string_view words) { return memory_advice(pc).find(words) != std::string::npos; };
+    expect(memory_advice({gb(31.8), gb(36), gb(27)}).empty(), "a PC with room for the game hears nothing");
+    expect(says({gb(7.8), gb(24), gb(18)}, "8 GB of RAM and room for 24 GB"), "too little RAM");
+    expect(says({gb(15.5), gb(16.5), gb(12)}, "room for 17 GB"), "too small a page file");
+    expect(says({gb(15.5), gb(24), gb(12.9)}, "has 13 GB of its memory and page file free"), "large enough, but other apps have too much of it");
+    expect(memory_advice({gb(15.5), gb(24), gb(14)}).empty(), "with 14 GB free there is enough");
+    expect(memory_advice({gb(15.5), gb(24), 0}).empty(), "how much is free is not known");
 }
 
 void launcher_background_preference() {
@@ -53,6 +67,7 @@ void launcher_background_preference() {
 
 int main() {
     try {
+        memory_advice_for_the_game();
         launcher_background_preference();
         texture_waits_for_current_frame();
         std::cout << "Launcher options tests passed\n";
