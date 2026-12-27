@@ -119,6 +119,28 @@ void attach_failures_keep_their_advice() {
           "a timeout keeps its own advice");
 }
 
+void a_download_proton_stops_can_be_finished_on_linux() {
+    using launcher_problem::explain;
+    using launcher_problem::finish_download_on_linux;
+    // (The last line the player of pull request 489 had, and a file whose name another rule goes by.)
+    for (const auto last : {"at DepotDownloader.ContentDownloader.DownloadSteam3AsyncDepotFiles(...)",
+                            "Invalid handle. : 'Z:\\home\\you\\Games\\ReSkate\\steam_api64.dll'"}) {
+        const auto proton = explain(std::string(launcher_problem::download_under_proton) + " (exit code 3762504530). " + last);
+        check(proton.headline == "The Steam download did not finish", "it still says what did not finish");
+        check(contains(proton.advice, "Copy details") && contains(proton.advice, "DepotDownloader for Linux"), "and where the way out is");
+    }
+    const auto refused = explain("The Steam download did not finish (exit code 1). Depot 3354751 is not available from this account.");
+    check(contains(refused.advice, "owns skate.") && !contains(refused.advice, "Linux"), "a download that failed for a reason of its own");
+
+    const auto steps = finish_download_on_linux(3354750, 3354751, "4621099302092747785", "/home/deck/Games/ReSkate");
+    check(contains(steps, "\nchmod +x DepotDownloader && ./DepotDownloader -app 3354750 -depot 3354751 -manifest 4621099302092747785 "
+                          "-dir '/home/deck/Games/ReSkate' -validate -qr\n"), "the command, on a line of its own");
+    check(contains(steps, "https://github.com/SteamRE/DepotDownloader/releases") && contains(steps, "RETRY"), "what goes before it and after");
+    check(contains(finish_download_on_linux(1, 2, "3", "/run/media/SD card/it's $HOME"), "-dir '/run/media/SD card/it'\\''s $HOME' -validate"),
+          "a folder is one word to the shell, whatever its name");
+    check(contains(finish_download_on_linux(1, 2, "3", {}), "-dir '/the/folder/ReSkateLauncher.exe/is/in' -validate"), "a folder that is not known");
+}
+
 } // namespace
 
 int main() {
@@ -127,6 +149,7 @@ int main() {
     logged_errors_reads_one_process();
     the_reason_leads_the_status_tile();
     attach_failures_keep_their_advice();
+    a_download_proton_stops_can_be_finished_on_linux();
     if (failures) {
         std::cerr << failures << " startup failure check(s) failed\n";
         return 1;

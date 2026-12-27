@@ -433,8 +433,9 @@ void state_tile(ImDrawList* draw, const Fonts& fonts, const State& state, ImVec2
         over_buttons |= ImGui::IsItemHovered();
         ImGui::SetCursorScreenPos(ImVec2(buttons_x, top + button_tall + S(8)));
         if (ImGui::Button("Copy details", ImVec2(button_width, button_tall))) {
-            // The raw message, not the friendly one: this is for the Discord.
-            ImGui::SetClipboardText(("ReSkate launcher\n" + state.status + "\n" + builds + "\n").c_str());
+            // The raw message, not the friendly one: this is for the Discord. And the steps, when there are some (Launcher::fail).
+            const std::string steps = state.detail.empty() ? std::string() : "\n" + state.detail + "\n";
+            ImGui::SetClipboardText(("ReSkate launcher\n" + state.status + "\n" + builds + "\n" + steps).c_str());
         }
         over_buttons |= ImGui::IsItemHovered();
         ImGui::EndDisabled();

@@ -1,4 +1,5 @@
 #include "gui_internal.h"
+#include "problem.h"
 #include "Engine/Core/Platform/user_data_paths.h"
 #include "Engine/Core/Platform/path_text.h"
 
@@ -374,12 +375,12 @@ void Launcher::set_progress(std::string detail, float progress) {
     state_.progress = progress;
 }
 
-void Launcher::fail(const std::string& message) {
+void Launcher::fail(const std::string& message, std::string steps) {
     logging::write(logging::Level::error, logging::Channel::launcher, message);
     std::lock_guard lock(mutex_);
     state_.phase = Phase::failed;
     state_.status = message;   // raw: the STATUS tile explains it and can copy it
-    state_.detail.clear();
+    state_.detail = std::move(steps);
     state_.progress = -1;
     state_.qr.clear();
 }
@@ -493,6 +494,7 @@ void Launcher::run_download(bool validate) {
     // account does not own the game, Steam refused the sign-in, the disk is full), and are
     // otherwise only written at the debug level.
     std::deque<std::string> last_lines;
+    bool invalid_handle = false; // what it stops with under Proton (launcher_problem::download_under_proton)
     update::SteamLogin login;
     login.username = settings_.steam_username;
     login.remember = settings_.steam_remember;
@@ -511,6 +513,7 @@ void Launcher::run_download(bool validate) {
                 for (auto at = logged.find(login.username); at != std::string::npos; at = logged.find(login.username, at + 8))
                     logged.replace(at, login.username.size(), "<hidden>");
             logging::write(logging::Level::debug, logging::Channel::launcher, logged);
+            if (line.find("Invalid handle") != std::string_view::npos) invalid_handle = true;
             // (Not the rows of a QR code, nor each step of the progress.)
             if (!logged.empty() && logged.find('%') == std::string::npos && std::ranges::none_of(logged, [](unsigned char c) { return c >= 0x80; })) {
                 if (last_lines.size() >= 40) last_lines.pop_front();
@@ -555,6 +558,11 @@ void Launcher::run_download(bool validate) {
     timing.fail();
     logging::log(logging::Level::warning, logging::Channel::launcher, "The Steam download did not finish (exit code {}). DepotDownloader's last lines:", code);
     for (const auto& line : last_lines) logging::write(logging::Level::warning, logging::Channel::launcher, "  " + line);
+    // (The steps name the player's folder: they are for Copy details, and not for the log, which crash reports carry.)
+    if (invalid_handle && launcher_app::host_system() == launcher_app::HostSystem::wine_linux)
+        return fail(std::format("{} (exit code {}). {}", launcher_problem::download_under_proton, code, output.message),
+            launcher_problem::finish_download_on_linux(config->game.app_id, config->game.depot_id, config->game.manifest_id,
+                launcher_app::unix_path(session_.paths.directory)));
     fail(std::format("The Steam download did not finish (exit code {}). {}", code, output.message));
 }
 
