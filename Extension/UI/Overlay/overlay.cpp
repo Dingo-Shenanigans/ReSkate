@@ -394,10 +394,9 @@ bool start_overlay(const dingosdk::overlay::CallbacksV3* callbacks) {
     if (status != dingosdk::HookOk && status != dingosdk::HookAlreadyInitialized) return false;
     dingosdk::overlay::watch_gpu_memory();
     const auto user32 = GetModuleHandleW(L"user32.dll");
-    if (!user32 || !install(s.clip_cursor, reinterpret_cast<void*>(GetProcAddress(user32, "ClipCursor")),
-            reinterpret_cast<void*>(clip_cursor)) ||
-        !install(s.set_cursor_pos, reinterpret_cast<void*>(GetProcAddress(user32, "SetCursorPos")),
-            reinterpret_cast<void*>(set_cursor_pos)) || !install_input_capture()) return false;
+    (void)install_input(s.clip_cursor, user32, "ClipCursor", reinterpret_cast<void*>(clip_cursor));
+    (void)install_input(s.set_cursor_pos, user32, "SetCursorPos", reinterpret_cast<void*>(set_cursor_pos));
+    install_input_capture();
     if (!s.stop_event) s.stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!s.stop_event) return false;
     if (callbacks) s.callbacks = *callbacks;

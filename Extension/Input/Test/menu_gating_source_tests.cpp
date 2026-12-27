@@ -17,6 +17,9 @@ bool fixture_countdown{};
 WORD fixture_pad_key = VK_PAD_START;
 WORD fixture_pad_flags = XINPUT_KEYSTROKE_KEYDOWN;
 USHORT fixture_raw_key = VK_ESCAPE;
+// Whether install works at all, and the one function it refuses then.
+bool fixture_hooks{};
+void* fixture_refused{};
 }
 #define GetTickCount64 fixture_tick_count
 #define DINGOSDK_INPUT_SOURCE_TEST
@@ -42,7 +45,12 @@ thread_local unsigned overlay_input_access{};
 State& state() { static auto* value = new State; return *value; }
 bool owns_menu_cursor(const State&) { return overlay_owns; }
 bool interactive_visible(const State&) { return false; }
-bool install(Hook&, void*, void*) { return false; }
+// (Nothing is patched: a hook that is in place calls the function itself.)
+bool install(Hook& hook, void* target, void*) {
+    if (!fixture_hooks || !target || target == fixture_refused) return false;
+    hook = {target, target};
+    return true;
+}
 }
 namespace dingosdk::throwdowns::kit {
 Match match() noexcept { Match value; value.input_lock = fixture_countdown; return value; }
@@ -356,6 +364,88 @@ void hid_options() {
     assert(stale_pad && (stale_pad->buttons & XINPUT_GAMEPAD_A) == 0 && (stale_pad->buttons & input::menu_button));
     overlay::hide_game_buttons(0);
 }
+
+BOOLEAN __stdcall fake_attributes(HANDLE, PHIDD_ATTRIBUTES attributes) {
+    attributes->VendorID = 0x054c; // a DualShock 4
+    attributes->ProductID = 0x09cc;
+    return TRUE;
+}
+BOOL WINAPI fake_read_file(HANDLE, LPVOID buffer, DWORD size, LPDWORD bytes, LPOVERLAPPED) {
+    const std::array<std::uint8_t, 64> report{1, 128, 128, 128, 128, 0x28}; // Cross
+    assert(size == report.size());
+    std::memcpy(buffer, report.data(), report.size());
+    *bytes = size;
+    return TRUE;
+}
+// A function that is missing from this Windows or Wine, or that cannot be hooked there, does not stop the start, and takes
+// none of the others with it but those a PlayStation pad's reads are followed through: these go together.
+void functions_that_cannot_be_hooked() {
+    auto& h = capture::input_hooks();
+    struct Function { capture::Hook* hook; const wchar_t* module; const char* name; bool pad; };
+    const std::array functions{
+        Function{&h.hid_attributes, L"hid.dll", "HidD_GetAttributes", true}, Function{&h.read_file, L"kernel32.dll", "ReadFile", true},
+        Function{&h.overlapped, L"kernel32.dll", "GetOverlappedResult", true},
+        Function{&h.overlapped_ex, L"kernel32.dll", "GetOverlappedResultEx", true},
+        Function{&h.completion, L"kernel32.dll", "GetQueuedCompletionStatus", true},
+        Function{&h.completion_ex, L"kernel32.dll", "GetQueuedCompletionStatusEx", true},
+        Function{&h.close_handle, L"kernel32.dll", "CloseHandle", true},
+        Function{&h.register_raw, L"user32.dll", "RegisterRawInputDevices", false},
+        Function{&h.async_key, L"user32.dll", "GetAsyncKeyState", false}, Function{&h.key, L"user32.dll", "GetKeyState", false},
+        Function{&h.keyboard, L"user32.dll", "GetKeyboardState", false}, Function{&h.raw_data, L"user32.dll", "GetRawInputData", false},
+        Function{&h.raw_buffer, L"user32.dll", "GetRawInputBuffer", false}, Function{&h.capture, L"user32.dll", "SetCapture", false},
+        Function{&h.release_capture, L"user32.dll", "ReleaseCapture", false}, Function{&h.cursor, L"user32.dll", "SetCursor", false},
+        Function{&h.cursor_position, L"user32.dll", "GetCursorPos", false}, Function{&h.show_cursor, L"user32.dll", "ShowCursor", false},
+        Function{&h.direct_create, L"dinput8.dll", "DirectInput8Create", false}};
+    const auto address = [](const Function& function) {
+        return reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(function.module), function.name));
+    };
+    const auto start = [&](void* refused) {
+        for (const auto& function : functions) *function.hook = {};
+        for (auto* family : {&h.xinput_state, &h.xinput_extended, &h.xinput_keystroke, &h.xinput_capabilities}) family->fill({});
+        fixture_refused = refused;
+        capture::install_input_capture();
+    };
+    fixture_hooks = true;
+    start(nullptr);
+    for (const auto& function : functions) assert(address(function) && function.hook->target == address(function));
+    assert(!h.hid_off.load());
+    for (const auto& refused : functions) {
+        start(address(refused));
+        assert(!refused.hook->target && refused.hook->original == address(refused)); // still called, directly
+        for (const auto& function : functions)
+            if (&function != &refused && !(refused.pad && function.pad)) assert(function.hook->target == address(function));
+        assert(h.hid_off.load() == refused.pad);
+    }
+    if (const auto xinput = GetModuleHandleW(L"xinput1_4.dll")) {
+        const auto refused = reinterpret_cast<void*>(GetProcAddress(xinput, "XInputGetState"));
+        start(refused);
+        assert(refused && !h.xinput_state[0].target && h.xinput_keystroke[0].target && h.direct_create.target && !h.hid_off.load());
+    }
+    // One that is not there at all.
+    capture::Hook none;
+    assert(!capture::install_input(none, GetModuleHandleW(L"user32.dll"), "NoSuchFunction", nullptr) && !none.target && !none.original);
+    assert(!capture::install_input(none, nullptr, "ReadFile", nullptr) && !none.original);
+    // While a menu holds the input, the game reads a pad at rest; with the end of a read or of a handle out of sight, the
+    // pad as it is, and nothing is noted of it.
+    observe(menu::State::closed);
+    overlay::pause_game_input(true);
+    const auto pad = reinterpret_cast<HANDLE>(std::uintptr_t{0x4321});
+    for (const bool followed : {false, true}) {
+        start(followed ? nullptr : address(functions[6]));
+        h.hid_attributes.original = reinterpret_cast<void*>(&fake_attributes);
+        h.read_file.original = reinterpret_cast<void*>(&fake_read_file);
+        HIDD_ATTRIBUTES attributes{sizeof(attributes)};
+        assert(capture::captured_hid_attributes(pad, &attributes));
+        std::array<std::uint8_t, 64> report{};
+        DWORD bytes{};
+        assert(capture::captured_read_file(pad, report.data(), static_cast<DWORD>(report.size()), &bytes, nullptr) && bytes == report.size());
+        const auto read = parse_playstation_report(PlayStationPad::dualshock4, false, report.data(), report.size());
+        assert(read && ((read->buttons & XINPUT_GAMEPAD_A) != 0) == !followed);
+        assert(h.hid_devices.empty() == !followed && h.hid_reads.empty());
+    }
+    overlay::pause_game_input(false);
+    fixture_hooks = false;
+}
 }
 int main() {
     auto* device = reinterpret_cast<void*>(std::uintptr_t{0x1234});
@@ -378,4 +468,5 @@ int main() {
     raw_lane();
     capture::input_hooks().formats.erase(device);
     hid_options();
+    functions_that_cannot_be_hooked();
 }

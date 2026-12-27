@@ -168,6 +168,8 @@ struct InputCaptureHooks {
     std::map<HANDLE, unsigned> hid_slots;
     unsigned hid_slots_given{};
     std::map<OVERLAPPED*, HidRead> hid_reads;
+    // One of the seven could not be hooked, so none of a pad's reads are followed (install_input_capture).
+    std::atomic<bool> hid_off{false};
     Hook register_raw;
     Hook async_key, key, keyboard, raw_data, raw_buffer, capture, release_capture, cursor, show_cursor, physical_cursor, cursor_position;
     std::array<Hook, 5> xinput_state, xinput_extended, xinput_keystroke, xinput_capabilities;
@@ -222,10 +224,10 @@ void track_hid_read_locked(InputCaptureHooks& h, HANDLE file, PlayStationPad kin
 BOOLEAN __stdcall captured_hid_attributes(HANDLE file, PHIDD_ATTRIBUTES attributes) {
     const auto result = original<decltype(&HidD_GetAttributes)>(input_hooks().hid_attributes)(file, attributes);
     const auto error = GetLastError();
-    if (result && attributes) {
+    auto& h = input_hooks();
+    if (result && attributes && !h.hid_off.load(std::memory_order_acquire)) {
         const auto kind = playstation_pad(attributes->VendorID, attributes->ProductID);
         if (kind != PlayStationPad::none) {
-            auto& h = input_hooks();
             std::lock_guard lock(h.hid_mutex);
             h.hid_devices[file] = kind;
             sync_hid_counts_locked(h);
@@ -417,7 +419,7 @@ void complete_hid(OVERLAPPED* request, DWORD bytes, bool success, bool finished)
 BOOL WINAPI captured_read_file(HANDLE file, LPVOID buffer, DWORD size, LPDWORD bytes, LPOVERLAPPED request) {
     auto& h = input_hooks();
     InputCaptureHooks::HidRead read{file, buffer, size, PlayStationPad::none};
-    if (!overlay_input_access) {
+    if (!overlay_input_access && !h.hid_off.load(std::memory_order_acquire)) {
         // Some readers inspect a temporary enumeration handle, then open a
         // second handle for reports. Identify that handle as well, by a read
         // the size of a Sony pad's reports: up to a DualShock 4's over
@@ -1569,43 +1571,55 @@ void sync_raw_mouse_registration(bool overlay_owns_pointer) {
     } catch (...) {}
 }
 
-bool install_input_capture() {
+bool install_input(Hook& hook, HMODULE module, const char* name, void* detour) {
+    void* const target = module ? reinterpret_cast<void*>(GetProcAddress(module, name)) : nullptr;
+    if (target && install(hook, target, detour)) return true;
+    if (!hook.target) hook.original = target;
+    logging::printf(logging::Level::warning, logging::Channel::input, "Menu input capture: %s %s, and is left as it is.", name,
+        target ? "cannot be hooked" : "is not in this system");
+    return false;
+}
+
+void install_input_capture() {
     auto& h = input_hooks();
+    bool whole = true; // nothing was passed over
+    // A PlayStation pad's own reports: all seven or none. A read is followed from where it is asked for to wherever it ends,
+    // on a handle that is followed until it is closed; with one of those out of sight, what is noted of a read would outlive
+    // it, and the next to use its buffer or its handle would be taken for the pad.
     const auto hid = LoadLibraryExW(L"hid.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     const auto kernel = GetModuleHandleW(L"kernel32.dll");
-    if (!hid || !install(h.hid_attributes, reinterpret_cast<void*>(GetProcAddress(hid, "HidD_GetAttributes")),
-            reinterpret_cast<void*>(captured_hid_attributes))) return false;
-    const auto kernel_hook = [&](Hook& hook, const char* name, void* detour) {
-        return install(hook, reinterpret_cast<void*>(GetProcAddress(kernel, name)), detour);
-    };
-    if (!kernel_hook(h.read_file, "ReadFile", reinterpret_cast<void*>(captured_read_file)) ||
-        !kernel_hook(h.overlapped, "GetOverlappedResult", reinterpret_cast<void*>(captured_overlapped)) ||
-        !kernel_hook(h.overlapped_ex, "GetOverlappedResultEx", reinterpret_cast<void*>(captured_overlapped_ex)) ||
-        !kernel_hook(h.completion, "GetQueuedCompletionStatus", reinterpret_cast<void*>(captured_completion)) ||
-        !kernel_hook(h.completion_ex, "GetQueuedCompletionStatusEx", reinterpret_cast<void*>(captured_completion_ex)) ||
-        !kernel_hook(h.close_handle, "CloseHandle", reinterpret_cast<void*>(captured_close_handle))) return false;
+    const bool followed =
+        install_input(h.hid_attributes, hid, "HidD_GetAttributes", reinterpret_cast<void*>(captured_hid_attributes)) &&
+        install_input(h.read_file, kernel, "ReadFile", reinterpret_cast<void*>(captured_read_file)) &&
+        install_input(h.overlapped, kernel, "GetOverlappedResult", reinterpret_cast<void*>(captured_overlapped)) &&
+        install_input(h.overlapped_ex, kernel, "GetOverlappedResultEx", reinterpret_cast<void*>(captured_overlapped_ex)) &&
+        install_input(h.completion, kernel, "GetQueuedCompletionStatus", reinterpret_cast<void*>(captured_completion)) &&
+        install_input(h.completion_ex, kernel, "GetQueuedCompletionStatusEx", reinterpret_cast<void*>(captured_completion_ex)) &&
+        install_input(h.close_handle, kernel, "CloseHandle", reinterpret_cast<void*>(captured_close_handle));
+    h.hid_off.store(!followed, std::memory_order_release);
+    if (!followed) {
+        whole = false;
+        logging::write(logging::Level::warning, logging::Channel::input,
+            "Menu input capture: a PlayStation controller the game reads itself (not through Steam Input) also moves the game behind a menu.");
+    }
     const auto user32 = GetModuleHandleW(L"user32.dll");
-    const auto add = [&](Hook& hook, const char* name, void* detour) {
-        const bool okay = install(hook, reinterpret_cast<void*>(GetProcAddress(user32, name)), detour);
-        if (!okay) dingosdk::logging::write(dingosdk::logging::Level::warning, dingosdk::logging::Channel::input, name);
-        return okay;
-    };
+    const auto add = [&](Hook& hook, const char* name, void* detour) { whole &= install_input(hook, user32, name, detour); };
     add(h.register_raw, "RegisterRawInputDevices", reinterpret_cast<void*>(captured_register_raw));
-    if (!add(h.async_key, "GetAsyncKeyState", reinterpret_cast<void*>(captured_async_key)) ||
-        !add(h.key, "GetKeyState", reinterpret_cast<void*>(captured_key)) ||
-        !add(h.keyboard, "GetKeyboardState", reinterpret_cast<void*>(captured_keyboard)) ||
-        !add(h.raw_data, "GetRawInputData", reinterpret_cast<void*>(captured_raw_data)) ||
-        !add(h.raw_buffer, "GetRawInputBuffer", reinterpret_cast<void*>(captured_raw_buffer)) ||
-        !add(h.capture, "SetCapture", reinterpret_cast<void*>(captured_capture)) ||
-        !add(h.release_capture, "ReleaseCapture", reinterpret_cast<void*>(captured_release_capture)) ||
-        !add(h.cursor, "SetCursor", reinterpret_cast<void*>(captured_cursor)) ||
-        !add(h.cursor_position, "GetCursorPos", reinterpret_cast<void*>(captured_cursor_position)) ||
-        !add(h.show_cursor, "ShowCursor", reinterpret_cast<void*>(captured_show_cursor))) return false;
+    add(h.async_key, "GetAsyncKeyState", reinterpret_cast<void*>(captured_async_key));
+    add(h.key, "GetKeyState", reinterpret_cast<void*>(captured_key));
+    add(h.keyboard, "GetKeyboardState", reinterpret_cast<void*>(captured_keyboard));
+    add(h.raw_data, "GetRawInputData", reinterpret_cast<void*>(captured_raw_data));
+    add(h.raw_buffer, "GetRawInputBuffer", reinterpret_cast<void*>(captured_raw_buffer));
+    add(h.capture, "SetCapture", reinterpret_cast<void*>(captured_capture));
+    add(h.release_capture, "ReleaseCapture", reinterpret_cast<void*>(captured_release_capture));
+    add(h.cursor, "SetCursor", reinterpret_cast<void*>(captured_cursor));
+    add(h.cursor_position, "GetCursorPos", reinterpret_cast<void*>(captured_cursor_position));
+    add(h.show_cursor, "ShowCursor", reinterpret_cast<void*>(captured_show_cursor));
     // Some Windows builds alias both cursor-position exports to one function,
     // which is already intercepted by the overlay's SetCursorPos hook.
     const auto physical = GetProcAddress(user32, "SetPhysicalCursorPos");
-    if (physical && physical != GetProcAddress(user32, "SetCursorPos") &&
-        !add(h.physical_cursor, "SetPhysicalCursorPos", reinterpret_cast<void*>(captured_physical_cursor))) return false;
+    if (physical && physical != GetProcAddress(user32, "SetCursorPos"))
+        add(h.physical_cursor, "SetPhysicalCursorPos", reinterpret_cast<void*>(captured_physical_cursor));
     const std::array<void*, 5> states{reinterpret_cast<void*>(captured_xinput<0>), reinterpret_cast<void*>(captured_xinput<1>),
         reinterpret_cast<void*>(captured_xinput<2>), reinterpret_cast<void*>(captured_xinput<3>), reinterpret_cast<void*>(captured_xinput<4>)};
     const std::array<void*, 5> extended{reinterpret_cast<void*>(captured_xinput<0, true>), reinterpret_cast<void*>(captured_xinput<1, true>),
@@ -1622,12 +1636,13 @@ bool install_input_capture() {
         const auto hook_export = [&](Hook& hook, const char* name, void* detour) {
             const auto target = reinterpret_cast<void*>(GetProcAddress(module, name));
             if (!target || std::find(seen.begin(), seen.end(), target) != seen.end()) return true;
-            if (!install(hook, target, detour)) { dingosdk::logging::printf(dingosdk::logging::Level::error, dingosdk::logging::Channel::input, "XInput input hook failed: module=%zu target=%p", i, target); return false; }
+            if (!install(hook, target, detour)) { dingosdk::logging::printf(dingosdk::logging::Level::warning, dingosdk::logging::Channel::input, "XInput input hook failed: module=%zu target=%p", i, target); return false; }
             seen.push_back(target); return true;
         };
-        if (!hook_export(h.xinput_state[i], "XInputGetState", states[i]) ||
-            !hook_export(h.xinput_extended[i], MAKEINTRESOURCEA(100), extended[i]) ||
-            !hook_export(h.xinput_keystroke[i], "XInputGetKeystroke", strokes[i])) return false;
+        // (One that cannot be hooked is said by hook_export: a controller read through it moves the game behind a menu too.)
+        whole &= hook_export(h.xinput_state[i], "XInputGetState", states[i]);
+        whole &= hook_export(h.xinput_extended[i], MAKEINTRESOURCEA(100), extended[i]);
+        whole &= hook_export(h.xinput_keystroke[i], "XInputGetKeystroke", strokes[i]);
         // Answers as XInput does, except for the stand-in pad while a script plays (captured_capabilities). Not needed for
         // the rest of the capture, so one that cannot be hooked is said and passed over.
         if (!hook_export(h.xinput_capabilities[i], "XInputGetCapabilities", capabilities[i]))
@@ -1640,11 +1655,11 @@ bool install_input_capture() {
             logging::write(logging::Level::info, logging::Channel::input, "DirectInput mouse/keyboard capture prepared before game startup.");
         else logging::write(logging::Level::warning, logging::Channel::input,
             "DirectInput startup preparation incomplete; device creation will retry the missing hooks.");
-        if (!install(h.direct_create, reinterpret_cast<void*>(GetProcAddress(direct, "DirectInput8Create")),
-            reinterpret_cast<void*>(captured_direct_create))) return false;
+        whole &= install_input(h.direct_create, direct, "DirectInput8Create", reinterpret_cast<void*>(captured_direct_create));
     }
-    dingosdk::logging::write(dingosdk::logging::Level::info, dingosdk::logging::Channel::input, "Menu input capture installed: keyboard, raw input, XInput, DirectInput, PlayStation HID and cursor ownership.");
-    return true;
+    logging::write(logging::Level::info, logging::Channel::input,
+        whole ? "Menu input capture installed: keyboard, raw input, XInput, DirectInput, PlayStation HID and cursor ownership."
+              : "Menu input capture installed, without what is named above.");
 }
 
 }

@@ -297,6 +297,9 @@ template<typename Function> Function original(const Hook& hook) {
 }
 
 bool install(Hook& hook, void* target, void* detour);
+// The same for an input function by its name, which the overlay can do without: one that is not there or cannot be hooked is
+// named in the log and left as it is, and `original` calls it directly (null when it is not there).
+bool install_input(Hook& hook, HMODULE module, const char* name, void* detour);
 
 bool is_input(UINT message);
 
