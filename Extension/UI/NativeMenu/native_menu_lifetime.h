@@ -45,11 +45,6 @@ struct ActivityDetailsOwnership {
     bool owns(std::uint64_t live_page, std::uint64_t live_layer, int live_item) const noexcept {
         return requested && page && layer && live_page == page && live_layer == layer && live_item == item;
     }
-    // Back can deactivate the item before teardown runs. Cached presenters
-    // still retain this page and must be restored before a second entry.
-    bool retains(std::uint64_t live_page) const noexcept {
-        return requested && page && live_page == page;
-    }
     void clear_mount() noexcept { page = layer = 0; item = 0; }
     void retire() noexcept { clear_mount(); requested = false; }
 };

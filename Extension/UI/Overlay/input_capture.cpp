@@ -1556,10 +1556,6 @@ void note_raw_mouse_packet(const RAWMOUSE& mouse, bool overlay_owns_pointer) {
     note_packet(mouse, [overlay_owns_pointer] { return overlay_owns_pointer; });
 }
 
-void sync_raw_mouse_registration() {
-    sync_raw_mouse_registration(owns_menu_cursor(state()));
-}
-
 void sync_raw_mouse_registration(bool overlay_owns_pointer) {
     try {
         auto& mouse = raw_mouse();

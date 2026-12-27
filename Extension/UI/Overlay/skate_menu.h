@@ -119,7 +119,6 @@ struct SkateMenu {
     std::array<char, 128> mission_search{};
     int mission_group = 0;
     ParkChoices park_edit, park_seen;
-    std::array<char,128> atmosphere_search{};
     std::array<AtmosphereEdit, dingosdk::atmosphere_controls.size()> atmosphere_edit{};
     double feedback_until = 0;
     ImFont* body = nullptr;

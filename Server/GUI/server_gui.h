@@ -55,8 +55,6 @@ struct GuiState {
 
     // Moderation form
     char mod_steam_id[64]{};
-    int mod_type_index{0}; // 0 = Voice, 1 = Text, 2 = Both, 3 = Ban
-    int mod_duration{60};  // minutes
     char mod_reason[128]{"Violating server guidelines"};
 
     // World & Map

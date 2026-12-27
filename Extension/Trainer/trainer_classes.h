@@ -65,15 +65,14 @@ void want_flip_speed(float factor) noexcept;
 void flip_speed_in_use(bool used) noexcept;
 // The game hurries a flip trick so that it is round 1/6 s before the landing it predicts, however
 // slow the flip speed is set. `kept` false holds that rule off: the board turns as slowly as set
-// and lands however far round it got. The search finds the rule's number; flip_gates says whether
-// it did (0: nothing to switch yet).
+// and lands however far round it got. The search finds the rule's number: until it has, there is
+// nothing to switch.
 // `seconds`: how long before the landing it predicts the game has a flip round. The game's own is
 // flip_gate_stock; flip_gate_off never hurries a flip; anything else moves the catch.
 inline constexpr float flip_gate_stock = 1.0f / 6.0f, flip_gate_off = -1000.0f;
 void want_flip_gate(float seconds) noexcept;
 // Something else needs the game states the search finds (the pump power): a reason to search.
 void states_in_use(bool used) noexcept;
-std::size_t flip_gates() noexcept;
 // Where field `field` (an index into class_fields) lives: each copy's address and kind ('c' the
 // class's own layout, 's' the eight-byte slots, 'n' native code's copy). Returns how many.
 struct FieldCopy {

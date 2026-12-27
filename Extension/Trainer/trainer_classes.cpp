@@ -783,11 +783,6 @@ void want_flip_gate(float seconds) noexcept {
     f.gate_wanted = seconds;
     (void)write_gates(f);
 }
-std::size_t flip_gates() noexcept {
-    auto &f = found();
-    std::lock_guard lock(f.mutex);
-    return f.gates.size();
-}
 std::size_t class_field_copies(std::size_t field, FieldCopy *out, std::size_t capacity) noexcept {
     auto &f = found();
     std::lock_guard lock(f.mutex);

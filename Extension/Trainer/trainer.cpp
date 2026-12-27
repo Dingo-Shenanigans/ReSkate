@@ -307,7 +307,6 @@ struct State {
         bool air_grinds_off{};             // the air grind reach is held at 0 now
         float lean{};                      // the lean in force, eased
         std::uint64_t reports{};           // physics-step reports told so far
-        std::uint64_t log_at{};
     } tr;
     float revert_boost{};            // 0: off
     float pump_power{1};             // x what pumping a transition gains
@@ -2320,11 +2319,6 @@ constexpr float skate3_tr_lean = 0.6f, skate3_tr_carry = 1.0f, skate3_tr_drop = 
 // The sign of each stick axis the lean is sent on (`trainer transition leanframe <x> <y>`): the camera's axes as the
 // game reads the stick against them. Not measured yet.
 float lean_frame_x = 1.0f, lean_frame_y = 1.0f;
-bool transition_stock() {
-    auto &s = state();
-    return s.tr_lean == 0.0f && s.tr_carry == 0.0f && s.tr_unstick == 0.0f && s.tr_lockout == 0.0f && !s.tr_spine && s.tr_plant == 0.0f &&
-           std::ranges::all_of(s.tr_setting, [](std::int8_t mode) { return mode < 0; });
-}
 void reset_transition() {
     auto &s = state();
     s.tr_lean = s.tr_carry = s.tr_unstick = s.tr_lockout = s.tr_plant = 0.0f;

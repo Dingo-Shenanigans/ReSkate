@@ -45,7 +45,6 @@ public:
             out[i] = static_cast<std::int16_t>(std::clamp(v, -1.0f, 1.0f) * 32000.0f);
         }
     }
-    float rpm() const { return rpm_; }
 private:
     int rate_;
     float wind_k_;

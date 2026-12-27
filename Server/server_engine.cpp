@@ -618,12 +618,6 @@ void ServerEngine::worker_loop() {
     log("Server stopped successfully.", LogLevel::info);
 }
 
-void ServerEngine::tick_once() {
-    if (!host_ || !steam_) return;
-    steam_->run_callbacks();
-    host_->tick(multiplayer::now_us());
-}
-
 void ServerEngine::stop() {
     auto current = state_.load();
     if (current == ServerState::Stopped) return;

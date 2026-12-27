@@ -6,7 +6,6 @@
 #include "Engine/Vfs/game_textures.h"
 #include "Engine/Vfs/item_thumbnails.h"
 #include "Extension/UI/Overlay/overlay_internal.h"
-#include "Extension/UI/skate_theme.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -16,7 +15,6 @@
 namespace dingosdk::overlay {
 namespace {
 namespace ui = addr::ui_textures;
-namespace theme = dingosdk::skate_theme;
 
 // The pictures, by the names plugins give them.
 enum Picture : std::size_t { loading_board = 13, first_icon = 14, picture_count = 31 };

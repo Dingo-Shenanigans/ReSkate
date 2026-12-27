@@ -116,14 +116,6 @@ inline std::optional<float> native_hud_compass_offset(const std::array<float,3>&
     constexpr float reach=(1184.f-native_hud_compass_icon)*.5f;
     return std::clamp(std::atan2(right,forward)/(3.14159265f*.5f),-1.f,1.f)*reach;
 }
-// A toast's opacity: in over 180 ms, held, out over 300 ms.
-inline float native_hud_toast_alpha(std::uint64_t now,std::uint64_t shown,std::uint64_t duration) noexcept {
-    if(!shown || now<shown)return 0.f;
-    const auto age=now-shown,hold=std::max<std::uint64_t>(duration,480);
-    if(age<180)return static_cast<float>(age)/180.f;
-    if(age<hold-300)return 1.f;
-    return age<hold?static_cast<float>(hold-age)/300.f:0.f;
-}
 inline unsigned native_hud_value_width(std::string_view text) {
     unsigned advance=40;
     for(const unsigned char ch:text) {

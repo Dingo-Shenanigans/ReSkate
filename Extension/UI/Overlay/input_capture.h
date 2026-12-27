@@ -45,10 +45,8 @@ bool install_input_capture();
 // Skate's controller mode registers the mouse with RIDEV_NOLEGACY, which stops
 // the Windows cursor from moving. While the overlay owns the pointer the mouse
 // is registered without it; the game's own registration returns on close.
-// Call on the game window's thread; does nothing when nothing changed.
-void sync_raw_mouse_registration();
-// The same, when the caller already knows whether the overlay owns the pointer
-// (owns_menu_cursor), as the window procedure does once per mouse message.
+// Call on the game window's thread, with whether the overlay owns the pointer
+// (owns_menu_cursor); does nothing when nothing changed.
 void sync_raw_mouse_registration(bool overlay_owns_pointer);
 // One raw mouse packet, from whichever path the game read it (WM_INPUT,
 // GetRawInputData or GetRawInputBuffer).
