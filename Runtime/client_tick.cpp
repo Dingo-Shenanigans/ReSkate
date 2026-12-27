@@ -229,11 +229,12 @@ void apply_local_connection_timeouts() {
         }
     } catch (...) {}
 }
+// How many meshes the game may be waiting for at once while it streams, by how many threads there are to load
+// them. (TextureStreaming's MaxFrameTextureCreateCount and MaxFrameTextureCreateSize were set here too: they
+// have names in the game, but nothing in it reads them.)
 void apply_streaming_settings() {
     static int attempts = 0;
     static ULONGLONG next_attempt = 0;
-    static std::array<bool, 3> applied{};
-    static std::string results;
     if (attempts >= 120) return;
     const auto now = GetTickCount64();
     if (now < next_attempt) return;
@@ -241,45 +242,14 @@ void apply_streaming_settings() {
     try {
         const unsigned threads = std::thread::hardware_concurrency();
         const bool macos_wine = under_macos_wine();
-        std::array<std::pair<const char*, const char*>, 3> settings;
-        if (macos_wine || (threads > 0 && threads <= 4)) {
-            settings = {{
-                {"MeshStreaming.MaxPendingLoadCount", "8"},
-                {"TextureStreaming.MaxFrameTextureCreateCount", "16"},
-                {"TextureStreaming.MaxFrameTextureCreateSize", "12"},
-            }};
-        } else if (threads == 0 || threads <= 8) {
-            settings = {{
-                {"MeshStreaming.MaxPendingLoadCount", "12"},
-                {"TextureStreaming.MaxFrameTextureCreateCount", "32"},
-                {"TextureStreaming.MaxFrameTextureCreateSize", "20"},
-            }};
-        } else {
-            settings = {{
-                {"MeshStreaming.MaxPendingLoadCount", "16"},
-                {"TextureStreaming.MaxFrameTextureCreateCount", "64"},
-                {"TextureStreaming.MaxFrameTextureCreateSize", "32"},
-            }};
-        }
-        bool pending = false;
-        for (std::size_t i = 0; i < settings.size(); ++i) {
-            if (applied[i]) continue;
-            const auto result = dingosdk::change_named_setting(settings[i].first, settings[i].second, false);
-            if (result.starts_with("error: ")) {
-                pending = true;
-            } else {
-                applied[i] = true;
-                results += (results.empty() ? "" : " | ") + result;
-            }
-        }
-        if (!pending || ++attempts == 120) {
-            attempts = 120;
-            if (!results.empty())
-                dingosdk::logging::log(pending ? dingosdk::logging::Level::warning : dingosdk::logging::Level::info,
-                    dingosdk::logging::Channel::runtime,
-                    "Streaming catch-up settings ({} threads{}): {}",
-                    threads, macos_wine ? ", macOS Wine" : "", results);
-        }
+        const char* waiting = macos_wine || (threads > 0 && threads <= 4) ? "8" : threads <= 8 ? "12" : "16";
+        const auto result = dingosdk::change_named_setting("MeshStreaming.MaxPendingLoadCount", waiting, false);
+        const bool failed = result.starts_with("error: ");
+        if (failed && ++attempts < 120) return;
+        attempts = 120;
+        dingosdk::logging::log(failed ? dingosdk::logging::Level::warning : dingosdk::logging::Level::info,
+            dingosdk::logging::Channel::runtime, "Streaming catch-up setting ({} threads{}): {}",
+            threads, macos_wine ? ", macOS Wine" : "", result);
     } catch (...) {}
 }
 // The mesh streaming pool holds every render mesh the world has loaded, in video memory.
@@ -299,7 +269,7 @@ void apply_streaming_settings() {
 // with a big map and texture mods on top the game ran out of video memory (E_OUTOFMEMORY from
 // CreateCommittedResource on an RTX 4070 SUPER, 2026-10-04).
 // Since 2026-10-17 it is raised only for a custom map's load (mesh_pool_for_load): San Van fits
-// the game's own pool. And it is sized from the video memory free as the load starts, not from
+// the game's own pool, unless the player chose a size (player_kb). And it is sized from the video memory free as the load starts, not from
 // the card: raised on every map by the card's size, 8 GB cards ran out of video memory creating
 // the 2 GB pool itself (E_OUTOFMEMORY from CreateHeap, the game's DirectX error box, on an RTX 4060
 // and an RX 7600). The card's size (size_kb) is only the fallback for a driver that reports no
@@ -344,11 +314,11 @@ std::uint32_t size_from(const wchar_t* variable) {
 // RESKATE_MESH_POOL_MB: the pool's size for this session in MB, whatever the card and the map;
 // for finding what size a map that fails needs.
 std::uint32_t override_kb() { return size_from(L"RESKATE_MESH_POOL_MB"); }
-// RESKATE_MAP_MESH_POOL_MB: the player's size for custom maps, from the launcher (Settings, GAME).
+// RESKATE_MAP_MESH_POOL_MB: the player's size, from the launcher (Settings, GAME), for every map.
 // The automatic size is at most half the video memory free, which starves a big map on a small
 // card: on a 6 GB RTX 2060 a map with 6.6 GB of meshes got 1438 MB and took 77 s to show the
 // skater, and 15 s with 1600 MB (reported by its maker, 2026-11-16). Nothing checks that the card
-// has room for it. San Van keeps the game's own pool.
+// has room for it.
 std::uint32_t player_kb() { return size_from(L"RESKATE_MAP_MESH_POOL_MB"); }
 // What Windows lets this process use of the card's own memory now, and what it uses: the budget
 // (DXGI 1.4) and the current usage, in bytes. Nothing when the driver does not say.
@@ -1699,7 +1669,7 @@ void update_model(std::uintptr_t client, TickState& frame) {
            "\",\"selection\":" + dingosdk::world_description_json(selected) + "}");
     dingosdk::multiplayer::host_map_change(request->asset + "|" + request->lm_level);
     {
-        // A custom map gets the raised mesh streaming pool; San Van the game's own.
+        // A custom map gets the raised mesh streaming pool; San Van the game's own, or the player's size.
         bool custom = selected_level->custom;
         for (const auto& level : catalog.levels)
             if (!request->lm_level.empty() && equals(level.asset, request->lm_level)) custom = custom || level.custom;
