@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Engine/Core/Platform/launcher_support.h"
+#include "memory_advice.h"
 #include "updater.h"
 
 #include <filesystem>
@@ -47,6 +48,11 @@ bool relaunch_without_mangohud(const std::filesystem::path& self, const std::vec
 bool steam_signed_in();
 // Running under Wine (Proton, or a Wine-based tool on macOS).
 bool under_wine();
+// Windows, or the system Wine runs on.
+HostSystem host_system();
+// A folder's name outside Wine, UTF-8 (/home/you/Games/ReSkate for Z:\home\you\Games\ReSkate); empty on Windows, or when
+// Wine does not say.
+std::string unix_path(const std::filesystem::path& path);
 // Why steam_signed_in() is false, for ReSkate.log; empty when it is true.
 std::wstring steam_offline_reason();
 // Display name of the signed-in Steam account (UTF-8), or empty when Steam is

@@ -556,8 +556,11 @@ std::string game_data_build(const launcher::SiblingPaths& paths) {
 std::string memory_advice() {
     MEMORYSTATUSEX status{sizeof(status)};
     if (!GlobalMemoryStatusEx(&status)) return {};
-    // (Wine counts only pages nothing uses as free, 1 to 1.8 GB on a Mac that has far more to give.)
-    return memory_advice(PcMemory{status.ullTotalPhys, status.ullTotalPageFile, under_wine() ? 0 : status.ullAvailPageFile});
+    // (On a Mac, Wine counts only pages nothing uses as free, 1 to 1.8 GB where there is far more to give. On Linux it
+    // gives what Linux itself says is available.)
+    const auto system = host_system();
+    return memory_advice(PcMemory{status.ullTotalPhys, status.ullTotalPageFile,
+                                  system == HostSystem::wine_macos ? 0 : status.ullAvailPageFile, system});
 }
 std::string game_data_damage(const launcher::SiblingPaths& paths) {
     // A file OneDrive (or another cloud folder) keeps only online: the game's read of it fails or
@@ -642,6 +645,27 @@ bool under_wine() {
     const auto kernel32 = GetModuleHandleW(L"kernel32.dll");
     return (ntdll && GetProcAddress(ntdll, "wine_get_version")) ||
            (kernel32 && GetProcAddress(kernel32, "wine_get_dos_file_name"));
+}
+
+HostSystem host_system() {
+    if (!under_wine()) return HostSystem::windows;
+    using HostVersion = void(__cdecl*)(const char**, const char**);
+    const auto ntdll = GetModuleHandleW(L"ntdll.dll");
+    const auto host = ntdll ? reinterpret_cast<HostVersion>(GetProcAddress(ntdll, "wine_get_host_version")) : nullptr;
+    const char* name{};
+    if (host) host(&name, nullptr);
+    return name && std::string_view(name) == "Darwin" ? HostSystem::wine_macos : HostSystem::wine_linux;
+}
+
+std::string unix_path(const fs::path& path) {
+    using UnixName = char*(__cdecl*)(const wchar_t*);
+    const auto kernel32 = GetModuleHandleW(L"kernel32.dll");
+    const auto convert = kernel32 ? reinterpret_cast<UnixName>(GetProcAddress(kernel32, "wine_get_unix_file_name")) : nullptr;
+    char* const name = convert ? convert(path.c_str()) : nullptr;
+    if (!name) return {};
+    std::string text(name);
+    HeapFree(GetProcessHeap(), 0, name);
+    return text;
 }
 
 // MangoHud's Vulkan layer draws into every swapchain of a process it is on for,
