@@ -28,7 +28,7 @@ std::atomic<std::uint64_t> clock{1000000};
 constexpr auto use_download_deadline = static_cast<std::uint64_t>(-1);
 std::atomic<std::uint64_t> active_deadline{use_download_deadline};
 std::atomic<bool> downloading{}, installing{}, release_download{}, release_install{}, merging{};
-std::atomic<bool> fetching{true}, held{}, observed_cancel{}, installed_cancel{};
+std::atomic<bool> fetching{true}, loading{}, held{}, observed_cancel{}, installed_cancel{};
 std::atomic<unsigned> downloads{}, installs{}, applies{}, stops{}, rejoins{}, removals{};
 std::atomic<std::uint64_t> queued_stop_deadline{};
 bool block_download{}, block_install{}, slow{}, transfer_error{}, fallback{};
@@ -179,6 +179,7 @@ std::string status() { return "applied"; }
 namespace dingosdk::multiplayer {
 MultiplayerModel model() { return fixture::session; }
 bool fetching_map() noexcept { return fixture::fetching.load(); }
+bool map_load_submitted() noexcept { return fixture::loading.load(); }
 std::uint64_t map_fetch_deadline() noexcept {
     const auto active = fixture::active_deadline.load();
     return active == fixture::use_download_deadline ? map_download::deadline.load() : active;
@@ -238,6 +239,7 @@ void reset() {
     release_install.store(false);
     merging.store(false);
     fetching.store(true);
+    loading.store(false);
     held.store(false);
     observed_cancel.store(false);
     installed_cancel.store(false);
@@ -636,6 +638,24 @@ void tests() {
     download::tick();
     idle("installed map load timeout");
     require(noticed("still cannot load"), "installed map reports load failure at 30 seconds");
+
+    reset();
+    offer();
+    applying();
+    merging.store(false);
+    download::tick();
+    loading.store(true);
+    clock.store(download::join_at.load() + 2 * policy::installed_load_us);
+    download::tick();
+    require(download::view().stage == Stage::joining && stops.load() == 0,
+        "a slow PC still loading the map after 30 seconds stays in the session");
+    fetching.store(false); // loaded: the host has yet to answer
+    clock.store(download::join_at.load() + policy::map_load_us - 1);
+    download::tick();
+    require(download::view().stage == Stage::joining, "a map load keeps all the time one has");
+    clock.fetch_add(1);
+    download::tick();
+    idle("map load that never ended");
 
     reset();
     offer();

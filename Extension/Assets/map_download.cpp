@@ -878,7 +878,8 @@ void tick() {
         // Still waiting on it: the game has the mods and the session still cannot go on.
         const auto session = multiplayer::model();
         if (multiplayer::fetching_map() || (session.active && !session.connected)) {
-            if (waited >= policy::installed_load_us)
+            // (Once the game loads it, that takes what it takes: more than half a minute on a slow PC.)
+            if (waited >= (multiplayer::map_load_submitted() ? policy::map_load_us : policy::installed_load_us))
                 fail(need_package().empty() ? "They are installed, but the session still does not see them. Restart the game and join again."
                                             : "It is installed, but the game still cannot load the map. Restart the game and join again.");
             return;

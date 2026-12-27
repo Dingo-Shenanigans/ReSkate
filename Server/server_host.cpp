@@ -2066,9 +2066,9 @@ void Host::tick(std::uint64_t now) {
             drop(g.member.id, "The server stopped waiting for the map download.");
             continue;
         }
-        const std::uint64_t handshake_timeout = g.map_authorized ? 180000000 : 8000000;
+        const std::uint64_t handshake_timeout = g.map_authorized ? map_fetch_policy::map_load_us : 8000000;
         if (g.handshaken && g.travel_since) {
-            if (now_ - g.travel_since > 180000000) drop(g.member.id, "Could not finish loading the new map.");
+            if (now_ - g.travel_since > map_fetch_policy::map_load_us) drop(g.member.id, "Could not finish loading the new map.");
             continue;
         }
         // The connection is still open but nothing came over it: what Steam measures of it says

@@ -174,6 +174,7 @@ void stop(Session &s, std::string reason) {
     s.map_fetch_deadline = 0;
     map_fetch_deadline_flag.store(0);
     fetching_map_flag.store(false, std::memory_order_relaxed);
+    map_load_submitted_flag.store(false, std::memory_order_relaxed);
     s.world = 1;
     s.travelling = false;
     s.local_reload = s.local_reload_started = s.reload_ready_due = false;
@@ -999,6 +1000,7 @@ void set_plugin_check(PluginCheck plugins, LevelCheck levels) noexcept {
     level_check.store(levels, std::memory_order_relaxed);
 }
 bool fetching_map() noexcept { return fetching_map_flag.load(std::memory_order_relaxed); }
+bool map_load_submitted() noexcept { return map_load_submitted_flag.load(std::memory_order_relaxed); }
 std::uint64_t map_fetch_deadline() noexcept { return map_fetch_deadline_flag.load(); }
 void hold_map_load(bool hold, std::string_view package) noexcept {
     map_load_held.store(hold && !package.empty() ? map_hash(package) : 0);
@@ -1095,7 +1097,7 @@ bool observe_local_world(Session &s, const NativeFrame &local, std::string_view 
                 return true;
         }
         if (!local.ready) {
-            if (now - s.travel_started > 180000000) {
+            if (now - s.travel_started > map_fetch_policy::map_load_us) {
                 stop(s, "The map took too long to reload.");
                 return false;
             }
@@ -1141,7 +1143,7 @@ bool observe_local_world(Session &s, const NativeFrame &local, std::string_view 
         stop(s, "Session ended because your local map changed. Join again to return to the host.");
         return false;
     }
-    if (s.travelling && now - s.travel_started > 180000000) {
+    if (s.travelling && now - s.travel_started > map_fetch_policy::map_load_us) {
         stop(s, "Map change timed out while waiting for loading to finish.");
         return false;
     }
@@ -1164,7 +1166,7 @@ bool prepare_join_map(Session &s, bool ready, std::string_view current, MapLoade
     if (!s.awaiting_map)
         return true;
     // (While the map is being fetched the clock is held: see below.)
-    if (!s.fetching_since && now - s.join_started > 180000000) {
+    if (!s.fetching_since && now - s.join_started > map_fetch_policy::map_load_us) {
         stop(s, "Joining timed out while waiting for the host's map to load.");
         return false;
     }
@@ -1270,6 +1272,7 @@ bool prepare_join_map(Session &s, bool ready, std::string_view current, MapLoade
             return false;
         }
         s.map_load_submitted |= result == MapLoadResult::queued;
+        if (s.map_load_submitted) map_load_submitted_flag.store(true, std::memory_order_relaxed);
         s.status = detail.empty() ? "Loading the host's map..." : std::move(detail);
     }
     return false;

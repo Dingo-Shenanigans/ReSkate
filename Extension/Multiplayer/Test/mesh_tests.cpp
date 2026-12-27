@@ -490,10 +490,10 @@ void join_tick_checks() {
     check(queue_command("join", code, {}), "Timeout join was not queued");
     tick(0, 0, true, map, nullptr);
     check(guest.mode == Mode::join, "Fresh timeout-check join failed");
-    guest.join_started = now_us() - 180000001;
+    guest.join_started = now_us() - map_fetch_policy::map_load_us - 1;
     tick(0, 0, true, map, nullptr);
     check(guest.mode == Mode::off && guest.status.find("timed out") != std::string::npos,
-          "Real three-minute join timeout was disabled");
+          "The real join timeout was disabled");
     check(queue_command("join", code, {}), "Stale join was not queued");
     guest.requests.back()->queued = now_us() - 10000001;
     tick(0, 0, true, map, nullptr);
@@ -1467,6 +1467,7 @@ void map_checks() {
         pair.run(65);
         check(pair.guest.join_map_authorized && pair.guest.map_load_submitted && MapPair::loads == 1,
               "Authorized cross-map join did not queue exactly one load");
+        check(map_load_submitted(), "The map downloader was not told that the load began");
         check(!find_peer(pair.host, pair.guest.transport.status().local_id)->handshaken,
               "Guest admitted before host map loaded");
         pair.ready = false;
@@ -1518,11 +1519,12 @@ void map_checks() {
         pair.run(20);
         check(pair.guest.mode == Mode::off && !pair.guest.awaiting_map && pair.guest.join_destination.empty(),
               "Cancelled map load rejoined the server");
+        check(!map_load_submitted(), "A load of a session that ended was still told of");
     }
     {
         MapPair pair;
         pair.run(20);
-        pair.now += 180000001;
+        pair.now += map_fetch_policy::map_load_us + 1;
         pair.run(1);
         check(pair.guest.mode == Mode::off, "Loading join did not have a bounded deadline");
     }
@@ -1541,7 +1543,7 @@ void map_checks() {
         const auto deadline = pair.guest.map_fetch_deadline;
         check(deadline && pair.guest.map_need && pair.guest.map_need->deadline_us == deadline,
               "Downloader did not receive the session's authoritative deadline");
-        pair.now += 180000001;
+        pair.now += map_fetch_policy::map_load_us + 1;
         auto request = packet(pair.guest, PacketKind::map_request, pair.now);
         request.map = pair.host.map;
         request.map_fetching = true;

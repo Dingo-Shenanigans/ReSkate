@@ -19,7 +19,9 @@ int main() {
         require(dingosdk::multiplayer::map_fetch_limit_us == policy::session_us,
             "host protocol and local downloader share the session budget");
         require(policy::confirmation_us == 120 * policy::second_us, "2 minute confirmation");
-        require(policy::installed_load_us == 30 * policy::second_us, "30 second installed-map load");
+        require(policy::installed_load_us == 30 * policy::second_us, "30 seconds to begin loading an installed map");
+        require(policy::map_load_us > policy::installed_load_us && policy::map_load_us < policy::session_us,
+            "a load has more than that, and ends within the session's budget");
         require(!policy::expired(0, 0) && !policy::expired(0, std::numeric_limits<std::uint64_t>::max()),
             "zero means no deadline");
         require(!policy::host_expired(0, policy::session_us), "host zero means no fetch");
