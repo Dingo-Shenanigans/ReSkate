@@ -216,7 +216,15 @@ struct KnownTable {
 struct KnownPackages {
     KnownTable table;
     std::uint64_t read_at{};
+    // Raised each time the table is forgotten: a reading of the folder that was under way then may have
+    // passed the new mod's place already, so it is not kept.
+    std::uint64_t forgotten{};
     bool valid{}, reading{};
+    void keep(KnownTable&& read, std::uint64_t now) {
+        table = std::move(read);
+        read_at = now;
+        valid = true;
+    }
 };
 std::mutex known_mutex;
 KnownPackages known_packages;
@@ -242,16 +250,12 @@ void refresh_known_packages(std::uint64_t now) {
     if (known_packages.reading || (known_packages.valid && now - known_packages.read_at < 120000)) return;
     known_packages.reading = true;
     try {
-        std::thread([] {
+        std::thread([forgotten = known_packages.forgotten] {
             KnownTable table;
             bool ok{};
             try { table = read_known_packages(); ok = true; } catch (...) {}
             std::lock_guard lock(known_mutex);
-            if (ok) {
-                known_packages.table = std::move(table);
-                known_packages.read_at = GetTickCount64();
-                known_packages.valid = true;
-            }
+            if (ok && known_packages.forgotten == forgotten) known_packages.keep(std::move(table), GetTickCount64());
             known_packages.reading = false;
         }).detach();
     } catch (...) { known_packages.reading = false; }
@@ -262,15 +266,12 @@ template<class Use>
 auto with_known(Use use) {
     const auto now = GetTickCount64();
     std::unique_lock lock(known_mutex);
-    if (!known_packages.valid) {
+    while (!known_packages.valid) {
+        const auto forgotten = known_packages.forgotten;
         lock.unlock();
         auto table = read_known_packages();
         lock.lock();
-        if (!known_packages.valid) {
-            known_packages.table = std::move(table);
-            known_packages.read_at = now;
-            known_packages.valid = true;
-        }
+        if (!known_packages.valid && known_packages.forgotten == forgotten) known_packages.keep(std::move(table), now);
     }
     refresh_known_packages(now);
     return use(known_packages.table);
@@ -278,6 +279,7 @@ auto with_known(Use use) {
 void forget_known() {
     std::lock_guard known(known_mutex);
     known_packages.valid = false;
+    ++known_packages.forgotten;
 }
 // Whether a plugin here is the package: in the package's folder, or with its name and author.
 bool is_package(const package::Name& name, std::string_view folder, std::string_view title, std::string_view author) {

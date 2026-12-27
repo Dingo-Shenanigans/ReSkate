@@ -31,6 +31,8 @@ std::atomic<bool> downloading{}, installing{}, release_download{}, release_insta
 std::atomic<bool> fetching{true}, loading{}, held{}, observed_cancel{}, installed_cancel{};
 std::atomic<unsigned> downloads{}, installs{}, applies{}, stops{}, rejoins{}, removals{};
 std::atomic<std::uint64_t> queued_stop_deadline{};
+// The Mods folder: whether a map is in it, and a reading of it held after it has looked.
+std::atomic<bool> map_here{}, hold_scan{}, scanned{};
 bool block_download{}, block_install{}, slow{}, transfer_error{}, fallback{};
 dingosdk::MultiplayerModel session;
 std::mutex messages_mutex, gate_mutex;
@@ -130,7 +132,21 @@ Download get(std::wstring_view, const std::filesystem::path& destination,
 
 namespace dingosdk::mods {
 std::filesystem::path engine_data_root() noexcept { return fixture::root; }
-ModList scan_mods(const std::filesystem::path&) noexcept { return {}; }
+ModList scan_mods(const std::filesystem::path&) noexcept {
+    ModList list;
+    if (fixture::map_here.load()) {
+        ModEntry entry;
+        entry.enabled = true;
+        entry.mod.name = "Team-Map";
+        entry.mod.version = "1.0.0";
+        entry.mod.provides_levels = true;
+        entry.mod.levels = {"Levels/Test/Test"};
+        list.entries.push_back(std::move(entry));
+    }
+    fixture::scanned.store(true);
+    while (fixture::hold_scan.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return list;
+}
 Mod describe_mod(const std::filesystem::path& directory, std::string name, std::vector<std::string>&) {
     Mod mod;
     mod.name = std::move(name);
@@ -649,13 +665,27 @@ void tests() {
     download::tick();
     require(download::view().stage == Stage::joining && stops.load() == 0,
         "a slow PC still loading the map after 30 seconds stays in the session");
-    fetching.store(false); // loaded: the host has yet to answer
     clock.store(download::join_at.load() + policy::map_load_us - 1);
     download::tick();
     require(download::view().stage == Stage::joining, "a map load keeps all the time one has");
     clock.fetch_add(1);
     download::tick();
     idle("map load that never ended");
+
+    reset();
+    offer();
+    applying();
+    merging.store(false);
+    download::tick();
+    loading.store(true);
+    clock.store(download::join_at.load() + 2 * policy::installed_load_us);
+    fetching.store(false); // loaded, after a minute: the host has yet to answer
+    download::tick();
+    require(download::view().stage == Stage::joining, "the host still has time to answer");
+    session.connected = true;
+    download::tick();
+    require(download::view().stage == Stage::idle && stops.load() == 0 && !noticed("cannot load"),
+        "a map that took a minute to load is a join like any other");
 
     reset();
     offer();
@@ -745,6 +775,28 @@ void tests() {
     download::tick();
     require(!held.load() && downloads.load() == 0 && stops.load() == 0 && rejoins.load() == 0,
         "ordinary join without download is untouched");
+
+    // A map installed while the list of what is here is being read, in the background and for an answer.
+    for (const bool background : {true, false}) {
+        map_here.store(false);
+        download::forget_known();
+        scanned.store(false);
+        hold_scan.store(true);
+        std::atomic<bool> known{};
+        std::thread asked;
+        if (background) download::warm_packages();
+        else asked = std::thread([&] { known.store(download::has_level("Levels/Test/Test")); });
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!scanned.load() && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        map_here.store(true);
+        download::forget_known();
+        hold_scan.store(false);
+        if (asked.joinable()) asked.join();
+        wait([] { std::lock_guard lock(download::known_mutex); return !download::known_packages.reading; }, "the reading did not end");
+        require(scanned.load() && (background || known.load()) && download::has_level("Levels/Test/Test") &&
+                download::package_of("levels/test/test") == "Team-Map-1.0.0",
+            "a map installed during a reading of the folder is known at once");
+    }
 }
 }
 
