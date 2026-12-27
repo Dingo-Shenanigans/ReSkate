@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <format>
 #include <string>
+#include <string_view>
 
 namespace dingosdk::level_logging {
 using logging::Level;
@@ -12,6 +13,27 @@ using Emit = void (*)(Level, std::string_view);
 // Extra words for a destination that is taking too long or never arrived:
 // which mod a custom level came from, and what was known to be wrong with it.
 using Hint = std::string (*)(std::string_view destination);
+// Extra words for a stage that is taking too long: what it still waits for, "" when that is not known.
+using Waits = std::string (*)(unsigned state);
+// What is left of the last level while the client is in "Starting server", which waits until it is gone
+// (Engine/Game/Build/20260929/level_loading.h: what is asked, and in which order).
+struct LastLevel {
+    bool bundles{};          // bundles streamed in for it, and told to go
+    std::uint32_t step{};    // the level registry's
+    bool meshes{}, textures{}; // the renderer's streaming pools of them
+};
+inline std::string_view still_there(const LastLevel& left) noexcept {
+    if (left.bundles) return "bundles that were streamed in for it";
+    switch (left.step) {
+    case 0: case 1: return "its own server";
+    case 2: return left.meshes && left.textures ? "streamed meshes and textures, some of them still being read"
+        : left.meshes ? "streamed meshes, some of them still being read"
+        : left.textures ? "streamed textures, some of them still being read"
+        : "something a part of the game other than mesh and texture streaming holds";
+    case 3: return "its memory";
+    default: return {};
+    }
+}
 inline bool busy(unsigned state) noexcept {
     return state < 24 && state != 2 && state != 13 && state != 21;
 }
@@ -32,15 +54,18 @@ struct Progress {
     bool running{}, seen{}, warned{};
     std::string destination;
     Hint hint{};
+    Waits waits{};
 
     void observe(const Sample& s, bool exact_transition, Emit emit) {
         if (s.state > 26 || s.previous > 26) return;
         if (client != s.client) {
             const auto last_sequence = sequence;
             const auto last_hint = hint;
+            const auto last_waits = waits;
             *this = {};
             sequence = last_sequence;
             hint = last_hint;
+            waits = last_waits;
             client = s.client;
         }
         if (busy(s.state) && !running) {
@@ -106,9 +131,9 @@ struct Progress {
         if (running && !warned && s.at >= entered && s.at - entered >= 30000) {
             warned = true;
             if (wait_warnings++ < 3)
-                emit(Level::warning, std::format("Level load {} still waiting: {} for {:.1f}s ({:.1f}s total); {}{}.",
+                emit(Level::warning, std::format("Level load {} still waiting: {} for {:.1f}s ({:.1f}s total); {}{}{}.",
                     sequence, client_state_name(state), static_cast<double>(s.at - entered) / 1000.0,
-                    static_cast<double>(elapsed) / 1000.0, queues,
+                    static_cast<double>(elapsed) / 1000.0, queues, waits ? waits(state) : std::string{},
                     destination.empty() ? std::string{}
                         : "; " + destination + (hint ? hint(destination) : std::string{})));
         }
