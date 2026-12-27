@@ -91,8 +91,9 @@ Steam for Mac with a Wine-based compatibility tool works much the same way; see
 Missing multiplayer custom maps can be downloaded from Thunderstore after confirmation.
 The confirmation expires after two minutes. A session waits 30 minutes in all for the map to be
 checked, downloaded, installed, applied and joined; dedicated servers and player-hosted lobbies
-enforce the same limit on their own monotonic clocks. Ordinary map loading still gets 180
-seconds; loading after a live installation still gets 30 seconds.
+enforce the same limit on their own monotonic clocks. Loading a map gets six minutes, one that was
+just downloaded included; once that one is installed and applied, the game has 30 seconds to begin
+loading it.
 
 A download that has begun is not cut short when the session stops waiting: a large map on a slow
 connection goes on downloading (up to four hours), installs and is applied, and you are told to
