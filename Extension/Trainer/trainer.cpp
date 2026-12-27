@@ -4,6 +4,7 @@
 #include "trainer_gamestate.h"
 #include "trainer_jump.h"
 #include "trainer_presets.h"
+#include "trainer_search_wait.h"
 #include "trainer_session.h"
 #include "trainer_landing.h"
 #include "trainer_motion.h"
@@ -132,8 +133,6 @@ struct Motion {
 struct Boosts {
     float flip{1}, hippy{1}, nocomply{1}, boneless{1}, offboard{1}, cruise{};
 };
-// How long a new skater alone waits for a memory search: doubled while searches find nothing new.
-constexpr std::uint64_t class_skater_wait_low = 20000, class_skater_wait_high = 600000;
 struct State {
     bool loaded{}; // the store was read
     std::shared_ptr<const tuning::Model> model;
@@ -327,14 +326,9 @@ struct State {
     float flip_applied{1};                  // the flip speed the catch times were last set for
     float late_flip_applied{1};             // the factor the late flip's speed ends were last set for
     std::uint64_t class_entity{};           // the skater the last search was for
-    std::uint64_t class_research_after{};   // no new search before this, however many skaters come and go
     std::uint64_t class_creations{};        // the skaters the game had built at the last look
-    bool class_research_due{};              // a new skater came while a search could not start: look when it can
-    bool class_skater_due{};                // the same, for a new skater alone (nothing looked lost)
-    bool class_skater_judged{true};         // the search a new skater asked for has been compared with what was known
-    std::uint64_t class_skater_after{};     // no search for a new skater alone before this
-    std::uint64_t class_skater_wait{class_skater_wait_low};
-    std::uint64_t class_found{};            // class_search_found() before that search
+    bool class_research_due{};              // a new skater came, or something looked lost: look when a search may start
+    SearchWait class_wait;                  // when that is, on this level
     std::vector<std::size_t> class_entries; // the entries that are fields of those classes
     // A session whose host sets everyone's physics (session_physics.h): what the host shares
     // beyond its tuning, and what each class field holds for it. The player's own stand down.
@@ -1597,13 +1591,15 @@ void enter_map(const std::string &level) {
     s.return_at = 0;
     s.profile_due = false;
     // A level brings fresh copies of the game's tuning classes: look for them once it has settled.
+    // One still going reads the memory of the level being left: while that is given back it could only slow the
+    // next level's load down.
+    stop_finding_classes();
     s.class_search_at = level.empty() ? 0 : GetTickCount64() + 10000;
     s.class_search_tries = 0;
     s.class_search_seen = class_searches();
-    s.class_skater_wait = class_skater_wait_low;
-    s.class_skater_after = 0;
-    s.class_skater_due = false;
-    s.class_skater_judged = true;
+    s.class_research_due = false;
+    s.class_wait = {};
+    s.class_wait.asked(class_search_found());
     s.class_list_wanted = false;
     if (!level.empty()) {
         const auto found = s.maps.find(level);
@@ -2900,11 +2896,12 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool playing, const std::s
             for (const auto &e : s.entries)
                 if (e.class_field >= 0 && late_flip_speed(e.key)) want_class(e);
         }
-        (void)apply_classes();
+        // (Only in a level: the copies go with the one being left, and the next brings its own.)
+        if (playing) (void)apply_classes();
         // The game builds its tuning objects again with a new skater (a respawn, a teleport, a
         // session change) and they start at its own numbers: look again, but not in a flurry.
         {
-            const bool lost = refresh_classes(now);
+            const bool lost = playing && refresh_classes(now);
             const auto entity = static_cast<std::uint64_t>(s.entity);
             bool new_skater = entity && s.class_entity && entity != s.class_entity;
             if (entity) s.class_entity = entity;
@@ -2915,29 +2912,19 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool playing, const std::s
                 new_skater = new_skater || s.class_creations != 0;
                 s.class_creations = creations;
             }
-            // A bail builds a new skater too, and most of those bring nothing new: a search that a
-            // new skater asked for and that found only what was known doubles the wait before the
-            // next one (a search reads all of the game's writable memory, for seconds).
-            if (!s.class_skater_judged && !s.class_search_at && !finding_classes()) {
-                s.class_skater_judged = true;
-                s.class_skater_wait = class_search_found() == s.class_found ? std::min(s.class_skater_wait * 2, class_skater_wait_high) : class_skater_wait_low;
-                s.class_skater_after = now + s.class_skater_wait;
-            }
-            s.class_research_due = s.class_research_due || lost;
-            s.class_skater_due = s.class_skater_due || new_skater;
-            if (!classes_wanted()) s.class_research_due = s.class_skater_due = false;
-            const bool for_lost = s.class_research_due && now >= s.class_research_after;
-            const bool for_skater = s.class_skater_due && now >= s.class_skater_after && now >= s.class_research_after;
-            if ((for_lost || for_skater) && !s.class_search_at && !finding_classes()) {
-                s.class_research_due = s.class_skater_due = false;
-                s.class_search_seen = class_searches();
-                s.class_search_tries = 0;
-                s.class_search_at = now + 3000;
-                s.class_research_after = now + 20000;
-                if (!for_lost) {
-                    s.class_skater_judged = false;
-                    s.class_found = class_search_found();
-                    s.class_skater_after = now + s.class_skater_wait;
+            // A bail builds a new skater too, and most of those bring nothing new; and something the game no
+            // longer has, or never had, stays lost however often it is looked for (SearchWait).
+            s.class_research_due = s.class_research_due || lost || new_skater;
+            if (!classes_wanted()) s.class_research_due = false;
+            if (playing && (s.class_wait.running || s.class_research_due) && !s.class_search_at && !finding_classes()) {
+                const auto known = class_search_found();
+                s.class_wait.ended(now, known);
+                if (s.class_research_due && s.class_wait.over(now, known)) {
+                    s.class_research_due = false;
+                    s.class_search_seen = class_searches();
+                    s.class_search_tries = 0;
+                    s.class_search_at = now + 3000;
+                    s.class_wait.asked(known);
                 }
             }
         }

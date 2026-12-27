@@ -1,13 +1,16 @@
 // The search for the game's tuning classes (trainer_classes.cpp), over this process's own memory: a copy
 // it finds is written, and memory that was a copy when the search passed it, but is something else by
 // the time it writes, is left alone. That is a level unloaded during the search, which takes seconds in
-// the game. The search hands each region it has looked through to find_state_objects, so the test's own
-// one is where the level goes.
+// the game. The search hands each part it has looked through to find_state_objects, so the test's own
+// one is where the level goes, and where a search is told to stop. And how long the trainer waits before
+// it searches again (trainer_search_wait.h).
 #include "Extension/Trainer/trainer_classes.h"
 #include "Extension/Trainer/trainer_gamestate.h"
+#include "Extension/Trainer/trainer_search_wait.h"
 #include "Engine/Core/Log/logging.h"
 #include <windows.h>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -23,7 +26,8 @@ constexpr std::size_t page = 0x1000, copy_at = 0x100;
 // What a freed copy's memory holds next: pointers and flags, no number of the class's.
 constexpr std::uint8_t reused = 0x11;
 std::uint8_t *staying{}, *leaving{};
-bool level_goes{};
+bool level_goes{}, stop_here{};
+std::atomic<int> parts{}; // handed over since the last search began
 
 std::size_t spec_index(std::string_view key) {
     for (std::size_t c = 0; c < class_count; ++c)
@@ -61,16 +65,47 @@ bool untouched(const std::uint8_t *memory) {
 }
 void search() {
     const auto before = class_searches();
+    parts = 0;
     find_classes();
-    for (int i = 0; i < 6000 && (class_searches() == before || finding_classes()); ++i) Sleep(10);
+    for (int i = 0; i < 6000 && finding_classes(); ++i) Sleep(10);
     check(class_searches() == before + 1, "a search finishes");
+}
+void waits() {
+    constexpr auto shortest = SearchWait::shortest_ms, longest = SearchWait::longest_ms;
+    SearchWait w;
+    std::uint64_t now = 1000000;
+    w.asked(1);
+    check(!w.over(now + 10 * longest, 1), "none while one is asked for or running");
+    w.ended(now, 7);
+    check(!w.over(now + shortest - 1, 7) && w.over(now + shortest, 7), "it brought something new: the shortest wait");
+    // Something the game does not have: never found, and lost each time it is looked at.
+    std::uint64_t waited = shortest;
+    for (int i = 0; i < 12; ++i) {
+        now += waited;
+        check(w.over(now, 7), "the wait is over");
+        w.asked(7);
+        w.ended(now, 7);
+        waited = std::min(waited * 2, longest);
+        check(!w.over(now + waited - 1, 7) && w.over(now + waited, 7), "nothing new: twice the wait, up to the longest");
+    }
+    check(waited == longest, "the longest is reached");
+    // A respawn: something the last search still saw is gone.
+    check(!w.over(now + shortest - 1, 5) && w.over(now + shortest, 5), "something more is gone: the shortest wait");
+    now += shortest;
+    w.asked(5);
+    w.ended(now, 9);
+    check(w.over(now + shortest, 9), "and what came for it puts the wait back");
+    w.ended(now + 1, 9);
+    check(w.ended_at == now, "a search ends once");
 }
 }
 
 namespace dingosdk::trainer {
 void find_state_objects(std::uintptr_t start, std::size_t size) noexcept {
     const auto at = reinterpret_cast<std::uintptr_t>(leaving);
+    ++parts;
     if (level_goes && at >= start && at < start + size) std::memset(leaving, reused, page);
+    if (stop_here) stop_finding_classes();
 }
 bool flip_states_found() noexcept { return false; }
 }
@@ -121,6 +156,35 @@ int main() {
     check(number(leaving, carve) == carve_before, "memory that only shares the one number looked at is not written");
     (void)refresh_classes(200000);
     check(number(staying, carve) == wanted_later && number(leaving, carve) == carve_before, "nor later");
+
+    // Told to stop: at once, not counted, and what it had found is not written.
+    fill(staying, spec);
+    fill(leaving, spec);
+    const auto finished = class_searches();
+    stop_here = true;
+    parts = 0;
+    find_classes();
+    for (int i = 0; i < 6000 && finding_classes(); ++i) Sleep(10);
+    stop_here = false;
+    check(!finding_classes() && class_searches() == finished, "a search that is stopped ends, and is not counted");
+    check(parts == 1, "it reads no further");
+    check(number(staying, carve) == class_fields[carve].stock && number(leaving, carve) == class_fields[carve].stock, "and writes nothing");
+    stop_finding_classes(); // (none is running)
+    search();
+    check(number(staying, carve) == wanted_later && number(leaving, carve) == wanted_later, "the next one goes to the end");
+
+    // A copy that begins in one part of a region and ends in the next.
+    constexpr std::size_t part = 1u << 20;
+    auto *region = static_cast<std::uint8_t *>(VirtualAlloc(nullptr, 3 * part, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    check(region != nullptr, "memory for the test");
+    if (region) {
+        auto *across = region + part - copy_at - class_fields[carve].offset; // (its carve number is the next part's first)
+        for (std::size_t i = spec.first; i < static_cast<std::size_t>(spec.first) + spec.count; ++i) set_number(across, i, class_fields[i].stock);
+        search();
+        check(number(across, carve) == wanted_later, "a copy that lies across two parts is found");
+        VirtualFree(region, 0, MEM_RELEASE);
+    }
+    waits();
 
     if (failures) return 1;
     std::cout << "trainer classes tests passed\n";

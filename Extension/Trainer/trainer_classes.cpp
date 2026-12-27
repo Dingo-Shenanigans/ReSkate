@@ -93,6 +93,7 @@ struct Found {
     std::array<float, class_field_count> written{};              // what the copies hold (the defaults until written)
     bool ready{};
     std::atomic<bool> searching{};
+    std::atomic<bool> stop{}; // the running search is to end, and what it found is not wanted
     std::atomic<std::uint64_t> searches{};
     std::atomic<std::uint64_t> search_started{}; // GetTickCount64 when the running search began
     std::uintptr_t curve_type{};                 // the first eight bytes of any FloatCurve, once known
@@ -108,6 +109,8 @@ Found &found() {
     }();
     return *value;
 }
+// The running search has been told to end.
+bool stopping() noexcept { return found().stop.load(std::memory_order_acquire); }
 std::uint32_t bits(float value) {
     std::uint32_t result;
     std::memcpy(&result, &value, 4);
@@ -153,12 +156,21 @@ struct Anchor {
     std::uint32_t pattern;
     std::uint16_t spec; // a class, or class_count + a mirror
 };
-void search_region(std::uintptr_t start, std::size_t size, const std::vector<Anchor> &anchors, std::uint64_t filter,
-                   Copies &copies, MirrorCopies &mirror_copies, const std::array<std::array<int, 15>, mirror_count> &mirror_fields,
-                   const float *expected) noexcept {
+// A part of a region of memory: what begins in [from, to) is looked for, and may go on to the region's end.
+struct Part {
+    std::uintptr_t low, high; // the region
+    std::uintptr_t from, to;
+};
+// How much of a region everything looks through before the next part. Small, so that a page the game has
+// had to put in the page file comes back once for all of them and not once for each, and so that a search
+// told to stop does.
+constexpr std::size_t part_size = 1u << 20;
+void search_part(const Part &part, const std::vector<Anchor> &anchors, std::uint64_t filter, Copies &copies, MirrorCopies &mirror_copies,
+                 const std::array<std::array<int, 15>, mirror_count> &mirror_fields, const float *expected) noexcept {
     __try {
+        const auto start = part.from, low = part.low, high = part.high;
         const auto *words = reinterpret_cast<const std::uint32_t *>(start);
-        const std::size_t total = size / 4;
+        const std::size_t total = (part.to - start) / 4;
         for (std::size_t i = 0; i < total; ++i) {
             const auto word = words[i];
             if (!((filter >> (word % 61)) & 1)) continue;
@@ -167,14 +179,14 @@ void search_region(std::uintptr_t start, std::size_t size, const std::vector<Anc
                 if (anchor.spec >= class_count) {
                     const std::size_t m = anchor.spec - class_count;
                     const auto base = start + i * 4 - mirrors[m].anchor * 4;
-                    if (mirror_matches(m, mirror_fields[m], base, start, start + size, expected) && mirror_copies[m].size() <= max_copies)
+                    if (mirror_matches(m, mirror_fields[m], base, low, high, expected) && mirror_copies[m].size() <= max_copies)
                         mirror_copies[m].push_back(base);
                     continue;
                 }
                 const auto &spec = class_specs[anchor.spec];
                 for (const bool slots : {false, true}) {
                     const Copy copy{start + i * 4 - field_offset(spec, spec.anchor, slots), slots};
-                    if (copy.base < start || !matches(spec, copy, start, start + size, expected)) continue;
+                    if (copy.base < low || !matches(spec, copy, low, high, expected)) continue;
                     auto &list = copies[anchor.spec];
                     if (list.size() <= max_copies) list.push_back(copy);
                 }
@@ -286,7 +298,7 @@ std::vector<FlipCurve> find_flip_curves(std::vector<std::uintptr_t> objects) {
     std::vector<std::uintptr_t> runs;
     std::ranges::sort(objects);
     if (objects.size() < 8) return result;
-    each_region([&](std::uintptr_t start, std::size_t size) { collect_eights(start, size, objects, runs); });
+    each_region([&](std::uintptr_t start, std::size_t size) { if (!stopping()) collect_eights(start, size, objects, runs); });
     for (const auto run : runs) {
         std::array<std::uintptr_t, 8> curves{};
         if (!peek(run, curves)) continue;
@@ -330,11 +342,11 @@ bool is_gate(std::uintptr_t address, std::uintptr_t low, std::uintptr_t high) no
     const auto word = *reinterpret_cast<const std::uint32_t *>(address);
     return word == bits(gate_stock) || word == bits(gate_off);
 }
-void collect_gates(std::uintptr_t start, std::size_t size, std::vector<std::uintptr_t> &gates) noexcept {
+void collect_gates(const Part &part, std::vector<std::uintptr_t> &gates) noexcept {
     __try {
-        const auto *words = reinterpret_cast<const std::uint32_t *>(start);
-        for (std::size_t i = 2; i < size / 4; ++i)
-            if (words[i] == 0x2419u && is_gate(start + (i - 2) * 4, start, start + size) && gates.size() < 16) gates.push_back(start + (i - 2) * 4);
+        const auto *words = reinterpret_cast<const std::uint32_t *>(part.from);
+        for (std::size_t i = part.from == part.low ? 2 : 0; i < (part.to - part.from) / 4; ++i)
+            if (words[i] == 0x2419u && is_gate(part.from + i * 4 - 8, part.low, part.high) && gates.size() < 16) gates.push_back(part.from + i * 4 - 8);
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 bool gate_still_there(std::uintptr_t address) noexcept {
@@ -350,6 +362,14 @@ bool gate_still_there(std::uintptr_t address) noexcept {
 }
 DWORD WINAPI search(void *) noexcept {
     auto &f = found();
+    // However it ends. One that was stopped is not counted: what it looked through was the level before.
+    struct End {
+        Found &f;
+        ~End() {
+            if (!stopping()) f.searches.fetch_add(1, std::memory_order_release);
+            f.searching.store(false, std::memory_order_release);
+        }
+    } end{f};
     try {
         // The defaults are what a fresh copy holds.
         const auto *stock = stock_values();
@@ -373,18 +393,24 @@ DWORD WINAPI search(void *) noexcept {
         // pages the whole game back in, and there were five.
         std::vector<std::uintptr_t> gates, curve_objects;
         const auto curve_type_known = f.curve_type; // only this thread writes it
-        MEMORY_BASIC_INFORMATION info{};
-        for (std::uintptr_t at = 0x10000; at < 0x7fffffff0000ull && VirtualQuery(reinterpret_cast<void *>(at), &info, sizeof(info)) == sizeof(info);
-             at = reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize) {
-            if (info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE || info.Type == MEM_IMAGE) continue;
-            const auto start = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
-            search_region(start, info.RegionSize, anchors, filter, fresh, fresh_mirrors, f.mirror_fields, stock);
-            find_state_objects(start, info.RegionSize); // the flip states' objects (trainer_gamestate.cpp)
-            collect_gates(start, info.RegionSize, gates);
-            if (curve_type_known) collect_typed(start, info.RegionSize, curve_type_known, curve_objects);
-            bytes += info.RegionSize;
-        }
+        each_region([&](std::uintptr_t start, std::size_t size) {
+            const auto end = start + size;
+            for (auto at = start; at < end && !stopping(); at += part_size) {
+                const Part part{start, end, at, std::min(at + part_size, end)};
+                search_part(part, anchors, filter, fresh, fresh_mirrors, f.mirror_fields, stock);
+                // The flip states' objects (trainer_gamestate.cpp): one begins within its bytes, less the last few.
+                find_state_objects(at, std::min(part.to + state_object_reach, end) - at);
+                collect_gates(part, gates);
+                if (curve_type_known) collect_typed(at, part.to - at, curve_type_known, curve_objects);
+                bytes += part.to - at;
+            }
+        });
         const auto scanned = GetTickCount64();
+        if (stopping()) {
+            logging::write(logging::Level::info, logging::Channel::skater,
+                           std::format("Trainer: the search for the game's tuning classes stopped after {} MB, {} ms: the level is being left.", bytes >> 20, scanned - started));
+            return 0;
+        }
         std::size_t classes{}, copies{}, native{};
         {
             std::lock_guard lock(f.mutex);
@@ -455,20 +481,15 @@ DWORD WINAPI search(void *) noexcept {
         }
         if (curve_type && curve_type != curve_type_known) {
             curve_objects.clear(); // first search, or the type moved: one more walk for the curves
-            each_region([&](std::uintptr_t start, std::size_t size) { collect_typed(start, size, curve_type, curve_objects); });
+            each_region([&](std::uintptr_t start, std::size_t size) { if (!stopping()) collect_typed(start, size, curve_type, curve_objects); });
         }
         if (curve_type) f.curve_type = curve_type;
         if (curve_type) {
-            bool have;
-            {
-                std::lock_guard lock(f.mutex);
-                have = !f.flip.empty();
-            }
             // Curves already scaled no longer look like the shipped ones: those are kept while they
             // still hold what was written. Fresh ones (the game builds new ones with a new skater)
             // hold the game's own outputs and are brought level.
-            (void)have;
             auto curves = find_flip_curves(std::move(curve_objects));
+            if (stopping()) return 0;
             std::lock_guard lock(f.mutex);
             std::erase_if(f.flip, [&](const FlipCurve &curve) {
                 float y{};
@@ -499,8 +520,6 @@ DWORD WINAPI search(void *) noexcept {
                                    classes, class_count, copies, native, flip_found, gates_found, flip_states_found() ? "" : " (not found)", bytes >> 20, GetTickCount64() - started,
                                    scanned - started));
     } catch (...) {}
-    f.searches.fetch_add(1, std::memory_order_release);
-    f.searching.store(false, std::memory_order_release);
     return 0;
 }
 // The game puts its own numbers back whenever it builds these objects again (a respawn, a
@@ -530,6 +549,7 @@ void write_flip_curve(const FlipCurve &curve, float factor) noexcept {
 bool refresh_classes(std::uint64_t now) noexcept {
     auto &f = found();
     static std::uint64_t next{}, next_log{};
+    static bool said_lost{};
     if (now < next) return false;
     next = now + 1000;
     std::unique_lock lock(f.mutex, std::try_to_lock);
@@ -596,8 +616,11 @@ bool refresh_classes(std::uint64_t now) noexcept {
         });
         lost = lost || f.mirror_copies[m].empty();
     }
-    if ((repaired || lost) && now >= next_log) {
+    // (What is gone is said once: it can stay so, and a search for it waits: trainer_search_wait.h.)
+    if (!lost) said_lost = false;
+    if ((repaired || (lost && !said_lost)) && now >= next_log) {
         next_log = now + 10000;
+        said_lost = lost;
         logging::write(logging::Level::info, logging::Channel::skater,
                        std::format("Trainer: the game put its own numbers back in {} tuning objects: written again{}.", repaired,
                                    lost ? "; some are gone, looking for the new ones" : ""));
@@ -605,12 +628,10 @@ bool refresh_classes(std::uint64_t now) noexcept {
     return lost;
 }
 
-namespace {
-} // namespace
-
 void find_classes() noexcept {
     auto &f = found();
     if (f.searching.exchange(true, std::memory_order_acq_rel)) return;
+    f.stop.store(false, std::memory_order_release);
     f.search_started.store(GetTickCount64(), std::memory_order_release);
     const auto thread = CreateThread(nullptr, 0, search, nullptr, 0, nullptr);
     if (thread) {
@@ -620,6 +641,7 @@ void find_classes() noexcept {
         f.searching.store(false, std::memory_order_release);
     }
 }
+void stop_finding_classes() noexcept { found().stop.store(true, std::memory_order_release); }
 bool finding_classes() noexcept { return found().searching.load(std::memory_order_acquire); }
 std::uint64_t class_search_ms() noexcept {
     auto &f = found();

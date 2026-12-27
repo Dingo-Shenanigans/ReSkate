@@ -31,6 +31,9 @@ inline constexpr std::size_t class_field_count = sizeof(class_fields) / sizeof(c
 // Starts a search for every class's live copies unless one is running. Copies found earlier
 // that still hold what the trainer last wrote are kept.
 void find_classes() noexcept;
+// Ends the running search, which has nothing left to find: the level whose memory it reads is being left.
+// What it found is dropped, and class_searches does not count it.
+void stop_finding_classes() noexcept;
 bool finding_classes() noexcept;
 // How long the running search has taken, in ms (0: none is running).
 std::uint64_t class_search_ms() noexcept;
