@@ -73,8 +73,6 @@
 #include <cctype>
 #include <chrono>
 #include <iomanip>
-#include <thread>
-#include <optional>
 #include <sstream>
 #include <format>
 #include <thread>
@@ -1585,7 +1583,7 @@ void update_model(std::uintptr_t client, TickState& frame) {
             const bool content_confirmed = playable_destination || (manifest_sublevel ? manifest_description_active :
                 (sublevel_active && client_sublevel_present));
             const bool settled = r.transition_seen && (state == 13 || state == 21) && content_confirmed;
-            const bool timed_out = now - r.request_started >= 90000 && (state == 13 || state == 21) && local;
+            const bool timed_out = r.arrival.over(now, state) && local;
             const bool cancelled = state == 2 || state == 24 || state == 25 || dingosdk::texture_handle_limit::giving_up_load();
             if (settled || timed_out || cancelled) {
                 const bool destination_matched = settled && equals(description.level, r.last_request) &&
@@ -1679,7 +1677,7 @@ void update_model(std::uintptr_t client, TickState& frame) {
         r.requests.submitted_load();
         r.transition_seen = false;
         r.requested_from = state;
-        r.request_started = now;
+        r.arrival = {};
         r.last_request = request->asset;
         r.last_start = request->start;
         r.last_lm_level = request->lm_level;
@@ -1708,6 +1706,31 @@ void update_model(std::uintptr_t client, TickState& frame) {
         mesh_pool_for_load(custom, request->lm_level);
     }
     submit_local(r.base, client, *request, selected_level->level_flag68);
+}
+// An error ended this update (UpdateFaults). Called on the way back to the game's own code, so nothing may get
+// out of here, though memory may be what ran out.
+void update_failed(Runtime& r, const char* what) noexcept {
+    const bool stopped = r.observer_failed.load();
+    const bool stop = stopped || r.update_faults.add(GetTickCount64());
+    if (!stopped) try {
+        dingosdk::logging::log(stop ? dingosdk::logging::Level::error : dingosdk::logging::Level::warning,
+            dingosdk::logging::Channel::runtime, "The client's update met an error, {}: {}.",
+            stop ? "the last of several, and stops: maps cannot be loaded until the game is started again" : "and goes on with the next one", what);
+    } catch (...) {}
+    if (!stop) {
+        std::lock_guard lock(r.mutex);
+        r.requests.interrupted();
+        return;
+    }
+    if (!r.observer_failed.exchange(true)) try {
+        activity_line(dingosdk::ConsoleSource::runtime,
+            "Debug controller stopped after an observation error. See the runtime log.", dingosdk::ConsoleSeverity::error);
+    } catch (...) {}
+    std::lock_guard lock(r.mutex);
+    r.model.can_queue_load = false;
+    try { r.model.load_block_reason = "Debug controller stopped after a local observation error."; } catch (...) {}
+    ++r.model_revision;
+    r.requests.fault();
 }
 }
 void tick(std::uintptr_t client, std::uintptr_t update) {
@@ -1962,16 +1985,10 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
             dingosdk::multiplayer::tick_native_menu(r.base, loading);
         }
     }
-    catch (const std::exception&) {
+    catch (const std::exception& error) {
         if (r.engine_thread.load() == GetCurrentThreadId())
             dingosdk::native_input_source::tick(r.base, client, false);
-        if (!r.observer_failed.exchange(true)) activity_line(dingosdk::ConsoleSource::runtime,
-            "Debug controller stopped after an observation error. See the runtime log.", dingosdk::ConsoleSeverity::error);
-        std::lock_guard lock(r.mutex);
-        r.model.can_queue_load = false;
-        r.model.load_block_reason = "Debug controller stopped after a local observation error.";
-        ++r.model_revision;
-        r.requests.fault();
+        update_failed(r, error.what());
     }
 }
 }

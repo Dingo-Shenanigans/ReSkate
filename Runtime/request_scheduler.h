@@ -106,6 +106,12 @@ public:
     }
     void submitted_load() noexcept { load_phase_ = LoadPhase::inflight; }
     void finish_load() noexcept { load_.reset(); load_phase_ = LoadPhase::idle; }
+    // An error ended an update, and the next one goes on: what was being done is over, a load the game has been
+    // asked for is still on its way, and what waits is still to do.
+    void interrupted() noexcept {
+        finish_work();
+        if (load_phase_ == LoadPhase::preparing) finish_load();
+    }
     void fault() noexcept { work_.clear(); finish_work(); finish_load(); }
 };
 }
