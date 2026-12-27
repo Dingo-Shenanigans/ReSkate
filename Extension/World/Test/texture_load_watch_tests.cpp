@@ -122,28 +122,40 @@ int main() {
             // The map's batches stay in flight: the menu never loads over them, not even when the
             // title screen's own wait (30 s) or the old cut-off (10 s) has gone by.
             MenuWait m;
+            constexpr std::uint64_t there = 2000;
             m.leave(0, 10, 0);
-            for (std::uint64_t t = 100; t < settle_max; t += 100)
-                check(m.step(t, 10, 0, 3, t < 2000 ? elsewhere : title, not_up) == Wait::wait, "textures still in flight: no menu");
+            for (std::uint64_t t = 100; t < there + settle_max; t += 100)
+                check(m.step(t, 10, 0, 3, t < there ? elsewhere : title, not_up) == Wait::wait, "textures still in flight: no menu");
             check(m.holding(), "the timer is still held");
-            check(m.step(settle_max, 10, 0, 3, title, not_up) == Wait::stuck, "never quiet: the player is told to close the game");
+            check(m.step(there + settle_max, 10, 0, 3, title, not_up) == Wait::stuck, "never quiet: the player is told to close the game");
             check(m.holding(), "the menu is never loaded over the map");
-            check(m.step(settle_max + 100, 10, 0, 0, title, not_up) == Wait::wait, "said once");
-            check(m.step(settle_max + 10 * settle, 10, 0, 0, title, not_up) == Wait::wait, "and the menu is not asked for later");
+            check(m.step(there + settle_max + 100, 10, 0, 0, title, not_up) == Wait::wait, "said once");
+            check(m.step(there + settle_max + 10 * settle, 10, 0, 0, title, not_up) == Wait::wait, "and the menu is not asked for later");
             check(m.holding(), "held for good");
+        }
+        {
+            // A slow PC: the client is longer at unloading the map than the map is given to go quiet. That
+            // time starts at the title screen, so the menu still comes.
+            MenuWait m;
+            m.leave(0, 10, 0);
+            for (std::uint64_t t = 100; t < 3 * settle_max; t += 100)
+                check(m.step(t, 10, 0, 3, elsewhere, not_up) == Wait::wait, "not at the title screen yet: nothing is given up");
+            check(m.holding(), "the timer is held meanwhile");
+            check(m.step(3 * settle_max, 12, 0, 1, title, not_up) == Wait::wait, "at the title screen, and the map still loads");
+            check(m.step(3 * settle_max + settle, 12, 0, 0, title, not_up) == Wait::menu, "quiet: the menu loads");
         }
         {
             // No batch in flight, but textures go on losing and final answers go on coming.
             MenuWait m;
             m.leave(0, 0, 0);
-            for (std::uint64_t t = 100; t < settle_max; t += 100)
+            for (std::uint64_t t = 0; t < settle_max; t += 100)
                 check(m.step(t, t / 100, 0, 0, title, not_up) == Wait::wait, "a texture lost each look: no menu");
             check(m.step(settle_max, settle_max / 100, 0, 0, title, not_up) == Wait::stuck, "never quiet");
         }
         {
             MenuWait m;
             m.leave(0, 0, 0);
-            for (std::uint64_t t = 100; t < settle_max; t += 100)
+            for (std::uint64_t t = 0; t < settle_max; t += 100)
                 check(m.step(t, 0, static_cast<std::uint32_t>(t), 0, title, not_up) == Wait::wait, "answers given each look: no menu");
             check(m.step(settle_max, 0, static_cast<std::uint32_t>(settle_max), 0, title, not_up) == Wait::stuck, "never quiet");
         }
@@ -152,7 +164,7 @@ int main() {
             MenuWait m;
             m.leave(0, 0, 0);
             check(m.step(5 * settle, 0, 0, ~0u, title, not_up) == Wait::wait, "batches unknown: no menu");
-            check(m.step(settle_max, 0, 0, ~0u, title, not_up) == Wait::stuck, "never known to be quiet");
+            check(m.step(5 * settle + settle_max, 0, 0, ~0u, title, not_up) == Wait::stuck, "never known to be quiet");
         }
         {
             // Quiet just before the cut-off.
@@ -163,14 +175,16 @@ int main() {
             check(m.step(settle_max + 1, 0, 0, 0, elsewhere, not_up) == Wait::wait, "the cut-off is for asking, not for the menu's load");
         }
         {
-            // The menu asked for but never up.
+            // The menu asked for but long not up.
             MenuWait m;
             m.leave(0, 0, 0);
             check(m.step(settle, 0, 0, 0, title, not_up) == Wait::menu, "the menu loads");
             check(m.step(settle + menu_up_max - 1, 0, 0, 0, elsewhere, not_up) == Wait::wait, "still loading");
-            check(m.step(settle + menu_up_max, 0, 0, 0, elsewhere, not_up) == Wait::stuck, "never up: the player is told");
+            check(m.step(settle + menu_up_max, 0, 0, 0, elsewhere, not_up) == Wait::slow, "long after: the player is told");
             check(!m.holding(), "the menu was asked for: nothing held");
             check(m.step(settle + 2 * menu_up_max, 0, 0, 0, elsewhere, not_up) == Wait::wait, "said once");
+            check(!m.over, "and not given up on");
+            check(m.step(settle + 5 * menu_up_max, 0, 0, 0, elsewhere, up) == Wait::wait && m.over, "a slow PC gets there in the end");
         }
         {
             // A second give-up starts over.
