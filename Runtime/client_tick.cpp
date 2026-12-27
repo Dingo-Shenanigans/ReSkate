@@ -3,6 +3,7 @@
 #include "Extension/UI/Overlay/input_capture.h"
 #include "Extension/Rendering/plugin_effects.h"
 #include "runtime_internal.h"
+#include "mesh_pool_policy.h"
 #include "Extension/Customization/developer_hoodie.h"
 #include "Extension/Customization/developer_board.h"
 #include "Extension/Assets/live_mods.h"
@@ -138,19 +139,21 @@ void refresh_interactive_model(std::uintptr_t client, DWORD state, DWORD game_ty
 // - the in-game advertising (billboards served by EA's ad service, with a render pass that
 //   measures how long each was on screen) has nothing to show offline and still costs frame
 //   time: its three switches, the renderer's, the service's and the game's own;
-// Running under Wine on macOS (CrossOver), where hardware_concurrency() includes Efficiency
-// cores under Rosetta 2.
-bool under_macos_wine() noexcept {
-    static const bool macos = []() noexcept {
+// The system Wine runs on: "Linux" (Proton) or "Darwin" (macOS); empty on Windows.
+std::string_view wine_host() noexcept {
+    static const std::string_view name = []() noexcept {
         using HostVersion = void(__cdecl*)(const char**, const char**);
         const auto ntdll = GetModuleHandleW(L"ntdll.dll");
         const auto host = ntdll ? reinterpret_cast<HostVersion>(GetProcAddress(ntdll, "wine_get_host_version")) : nullptr;
         const char* sysname{};
         if (host) host(&sysname, nullptr);
-        return sysname && std::string_view(sysname) == "Darwin";
+        return sysname ? std::string_view(sysname) : std::string_view{};
     }();
-    return macos;
+    return name;
 }
+// Running under Wine on macOS (CrossOver), where hardware_concurrency() includes Efficiency
+// cores under Rosetta 2.
+bool under_macos_wine() noexcept { return wine_host() == "Darwin"; }
 // - the world-transform update, which grows with every remote player's entities, is split
 //   over more jobs than Game.cfg's 2 (left at 2 under Wine on macOS, where splitting the
 //   synchronous per-frame barrier across half the logical cores schedules barrier jobs onto
@@ -275,14 +278,18 @@ void apply_streaming_settings() {
 // and an RX 7600). The card's size (size_kb) is only the fallback for a driver that reports no
 // budget.
 namespace mesh_pool {
-constexpr std::uint32_t stock_kb = 532960, most_kb = 3584u * 1024u, most_to_12gb_kb = 2048u * 1024u,
-                        most_macos_wine_kb = 1280u * 1024u;
+namespace policy = dingosdk::mesh_pool_policy;
+using policy::stock_kb, policy::most_kb, policy::most_shared_kb;
+constexpr std::uint32_t most_to_12gb_kb = 2048u * 1024u;
 static_assert((std::uint64_t{most_kb} + 24576u) * 1024u <= 0xffffffffull);
-struct Card { std::uint64_t memory{}; std::string name; LUID luid{}; };
+// `limited`: the card reports gigabytes of its own, but they are the PC's RAM, and there is little of that: a Mac's under
+// Wine, a Steam Deck's (mesh_pool_policy.h). A custom map gets less there.
+struct Card { std::uint64_t memory{}; std::string name; LUID luid{}; policy::CardFacts facts; bool limited{}; };
 // The hardware adapter with the most dedicated memory: the one the game renders on (a laptop's
 // integrated GPU has little or none). The game's own dxgi.dll, so nothing new is loaded.
 Card largest_card() {
     Card card;
+    card.limited = under_macos_wine();
     const auto module = GetModuleHandleW(L"dxgi.dll");
     using Create = HRESULT(WINAPI*)(REFIID, void**);
     const auto create = module ? reinterpret_cast<Create>(GetProcAddress(module, "CreateDXGIFactory1")) : nullptr;
@@ -295,12 +302,15 @@ Card largest_card() {
             desc.DedicatedVideoMemory > card.memory) {
             card.memory = desc.DedicatedVideoMemory;
             card.luid = desc.AdapterLuid;
+            card.facts = {desc.VendorId, desc.DeviceId, desc.DedicatedVideoMemory, desc.SharedSystemMemory};
             card.name.clear();
             for (const auto* c = desc.Description; *c; ++c) card.name.push_back(*c < 128 ? static_cast<char>(*c) : '?');
         }
         adapter->Release();
     }
     factory->Release();
+    if (MEMORYSTATUSEX status{sizeof(status)}; wine_host() == "Linux" && GlobalMemoryStatusEx(&status))
+        card.limited = policy::linux_shares_ram(card.facts) && policy::little_ram(status.ullTotalPhys);
     return card;
 }
 // A pool size in MB from the environment, in KiB (520 to 3584 MB); 0 when not set.
@@ -404,8 +414,10 @@ const mesh_pool::Card& mesh_pool_card() {
         } else {
             dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
                 "Mesh streaming pool: the game's own 520 MB for San Van; for a custom map, what its meshes need, "
-                "at most half the video memory free as it loads, on {} ({:.1f} GB).",
-                card.name.empty() ? std::string("an unknown card") : card.name, static_cast<double>(card.memory) / (1ull << 30));
+                "at most half the video memory free as it loads{}, on {} ({:.1f} GB, {:.1f} GB shared, {:04x}:{:04x}).",
+                card.limited ? std::format(" and {} MB, its memory being the PC's RAM", mesh_pool::most_shared_kb / 1024) : std::string(),
+                card.name.empty() ? std::string("an unknown card") : card.name, static_cast<double>(card.memory) / (1ull << 30),
+                static_cast<double>(card.facts.shared) / (1ull << 30), card.facts.vendor, card.facts.device);
         }
     }
     return card;
@@ -487,7 +499,9 @@ void keep() {
 // For a custom map with a budget: what it needs, at most half of what is free; and whether that
 // leaves it short, which brings the coarser levels of detail in sooner.
 std::uint32_t custom_pool_kb(const mesh_pool::Budget& budget, std::uint32_t current_kb, bool& short_of_room) {
-    const auto free = mesh_pool::free_kb(budget, current_kb);
+    // (A limited card's limit is also that of a map whose meshes are not known.)
+    const auto free = (std::min)(mesh_pool::free_kb(budget, current_kb),
+                                 mesh_pool_card().limited ? mesh_pool::most_shared_kb : mesh_pool::most_kb);
     short_of_room = mesh_pool_map_kb && free < mesh_pool_map_kb;
     return mesh_pool_map_kb ? (std::min)(free, mesh_pool_map_kb) : free;
 }
@@ -515,14 +529,9 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
         // (11.8 GB on a 16 GB Mac) is carved out of unified system RAM alongside macOS, Wine and
         // the game's own 11 to 12 GB commit; sizing a custom map's pool at 520 MB + 0.5x its
         // all-LOD mesh bytes (up to 1,280 MB instead of 3,584 MB) gives heavy custom maps more
-        // than double the 520 MB base pool while saving 1.1 to 2.3 GB of unified RAM.
-        const bool macos_wine = under_macos_wine();
-        const auto map_most_kb = macos_wine ? mesh_pool::most_macos_wine_kb : mesh_pool::most_kb;
-        if (bytes) {
-            const auto extra_kb = macos_wine ? (bytes / 2 / 1024) : (bytes * 3 / 2 / 1024);
-            mesh_pool_map_kb = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
-                mesh_pool::stock_kb + extra_kb, mesh_pool::stock_kb, map_most_kb));
-        }
+        // than double the 520 MB base pool while saving 1.1 to 2.3 GB of unified RAM. A Steam Deck
+        // is such a PC too, and gets the same.
+        if (bytes) mesh_pool_map_kb = mesh_pool::policy::map_kb(bytes, card.limited);
         const auto current = mesh_pool_wanted_kb ? mesh_pool_wanted_kb : mesh_pool::stock_kb;
         const auto needs = bytes ? std::format("its meshes {} MB, ", bytes >> 20) : std::string();
         if (const auto chosen = mesh_pool::player_kb()) {
