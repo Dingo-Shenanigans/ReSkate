@@ -129,6 +129,9 @@ void save(ModsPanel& panel, const mods::Mod& mod) {
         return;
     }
     view.error.clear();
+    // Do not cancel Phase 2 folder sizes; only if a Phase 1 refresh is still outstanding, bump the
+    // epoch so the refresh re-reads the updated item choices instead of overwriting them.
+    if (mods_list_refreshing(panel)) panel.scan_state.note_disk_change(false);
     const auto name = folded_text(mod.name);
     if (view.off.empty()) panel.items_off.erase(name);
     else panel.items_off[name] = view.off.size();
@@ -178,11 +181,6 @@ void close_mod_items(ModsPanel& panel) {
     view.list.clear();
     view.categories.clear();
     view.wanted.clear();
-}
-
-void read_items_left_out(ModsPanel& panel) {
-    panel.items_off.clear();
-    for (const auto& [mod, keys] : mods::items_left_out()) panel.items_off[mod] = keys.size();
 }
 
 namespace {

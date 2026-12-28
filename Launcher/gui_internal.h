@@ -9,6 +9,8 @@
 #include "mod_profiles.h"
 #include "start_maps.h"
 #include "thunderstore.h"
+#include "mods_scan.h"
+#include "updater.h"
 
 #include "Engine/Vfs/mod_conflicts.h"
 #include "Engine/Vfs/mod_items.h"
@@ -583,8 +585,10 @@ struct Icons {
     std::vector<Decoded> done;
     std::deque<Decoded> pending; // decoded icons waiting for a GPU slot, UI thread
     bool stop{};
+    launcher_update::HttpCancel http_cancel;
 
     ~Icons() {
+        http_cancel.cancel();
         { std::lock_guard lock(mutex); stop = true; }
         wake.notify_all();
         if (worker.joinable()) worker.join();
@@ -633,7 +637,7 @@ struct Download {
     std::atomic<std::uint64_t> received{0}, expected{0};   // bytes of the download
     std::atomic<bool> cancel{false};
     bool update{};                       // it was installed before
-    std::string folder, error;           // where it went (exists: the mod in its way); why it failed
+    std::string folder, installed_version, error;   // where it went (exists: the mod in its way); installed version; why it failed
     bool collected{};                    // the UI has taken its outcome in (UI thread)
 };
 // The mods waiting, coming down and done, in the order asked for.
@@ -790,6 +794,8 @@ struct ModsPanel {
     std::string conflict_name;
     ModItemsView items;
     ModVramScan vram;
+    ModsScan mod_scan;
+    ModsScanState scan_state;
     // How many items the player leaves out of each mod, by lower-case folder name; read with the folder.
     std::map<std::string, std::size_t, std::less<>> items_off;
 
@@ -807,6 +813,16 @@ struct ModsPanel {
         std::string failure;
         double waited{}, took{};          // seconds: for the scans to stop, and in the Recycle Bin
     } removal;
+
+    // Skipped-folder Fix / Replace / Remove running off the UI thread while holding a ModsScan::Exclusion.
+    struct SkippedOp {
+        bool busy{};
+        std::thread worker;
+        std::atomic<bool> running{};
+        std::string message;
+        bool error{};
+        bool mutated{};
+    } skipped_op;
 
     // Mods are being installed, or their outcome has not been taken in yet (collect_install).
     std::atomic<bool> installing{};
@@ -828,6 +844,7 @@ struct ModsPanel {
     std::string profile_load;               // the profile awaiting "Load" confirmation
     // Loaded while its missing mods download: put in its order again once they are in.
     std::string profile_settle;
+    std::uint64_t profile_settle_epoch{};
     // Talking to Thunderstore's profile service, off the UI thread.
     struct ProfileResult {
         bool ready{}, error{};
@@ -839,6 +856,7 @@ struct ModsPanel {
     ProfileResult profile_result;           // worker -> UI, under mutex
 
     ~ModsPanel() {
+        if (skipped_op.worker.joinable()) skipped_op.worker.join();
         if (removal.worker.joinable()) removal.worker.join();
         if (profile_worker.joinable()) profile_worker.join();
         if (conflicts.worker.joinable()) conflicts.worker.join();
@@ -855,6 +873,13 @@ void prepare_mods(ModsPanel& panel, const launcher_app::Session& session);
 // Waits (at most ten seconds) for a conflict check under way to finish: it may be reading the mod
 // files an install or uninstall is about to replace. Off the UI thread where it can be.
 void wait_for_conflict_check(const ModsPanel& panel);
+// Schedules an asynchronous Mods folder scan (Phase 1 list + optional Phase 2 folder sizes),
+// pumps completed snapshots on the UI thread, and acquires exclusive scan pause before disk mutations.
+void request_scan(ModsPanel& panel, const launcher_app::Session& session, bool measure_sizes = true);
+void pump_scan(ModsPanel& panel);
+bool mods_list_refreshing(const ModsPanel& panel) noexcept;
+bool mods_mutating(const ModsPanel& panel) noexcept;
+ModsScan::Exclusion acquire_mod_scan_exclusion(ModsPanel& panel);
 // Queues a .zip or a folder to install (gui_mods_downloads.cpp). One already installed asks first,
 // unless `replace`.
 void start_install(ModsPanel& panel, const fs::path& source, bool replace);
@@ -895,6 +920,9 @@ void collect_listing(ModsPanel& panel);
 // `enabled_only`: for what is asked before playing. A disabled mod does not load, so its
 // update is offered on the Mods page and nowhere else.
 thunderstore::Installed installed_versions(const mods::ModList& list, bool enabled_only = false);
+// Installed versions including mods that already finished installing in the current download batch
+// before the post-batch disk scan lands (with case-insensitive Thunderstore folder matching).
+thunderstore::Installed effective_installed_versions(const ModsPanel& panel, bool enabled_only = false);
 // The package an installed mod folder came from, if the listing has it.
 const thunderstore::Package* package_for(const Store& store, std::string_view folder);
 std::vector<const thunderstore::Package*> updates(const Store& store, const thunderstore::Installed& installed);
@@ -948,8 +976,6 @@ bool mod_items_known(const ModsPanel& panel, const mods::Mod& mod);
 std::string mod_items_count(const ModsPanel& panel, const mods::Mod& mod);
 void mod_items_strip(const Fonts& fonts, ModsPanel& panel, const mods::Mod& mod, float width);
 void mod_items_page(const Fonts& fonts, ModsPanel& panel, const thunderstore::Package* package, const mods::Mod& mod, float height);
-// How many items are left out of each mod (ModsPanel::items_off), read again.
-void read_items_left_out(ModsPanel& panel);
 // What the mods can take of the graphics card's memory (gui_mods_vram.cpp). The mods are read on
 // a worker each time the folder is (start), and taken in every frame (pump); a read under way is
 // stopped before mods are installed or removed (it holds their files open), and starts again

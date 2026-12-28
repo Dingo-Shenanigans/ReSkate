@@ -86,8 +86,14 @@ void pump_conflict_check(ModsPanel& panel) {
 }
 
 void save(ModsPanel& panel) {
+    if (mods_list_refreshing(panel)) {
+        panel.message = "Wait for the Mods folder refresh to finish before saving changes.";
+        panel.message_error = true;
+        return;
+    }
     try {
         mods::save_mod_order(panel.root, panel.list.entries);
+        // Phase 2 folder-size measurements stay valid across order/enable edits and must not be cancelled.
         want_conflict_check(panel);
         panel.list.issue.clear();
         panel.message = "Saved. Changes apply the next time Skate starts.";
@@ -102,23 +108,6 @@ void save(ModsPanel& panel) {
 fs::path pick(HWND owner, bool folder) {
     return folder ? pick_path(owner, true, L"Choose a mod folder to install", nullptr, nullptr)
                   : pick_path(owner, false, L"Choose a mod .zip to install", L"Mod archive (*.zip)", L"*.zip");
-}
-
-// Everything in the mod's folder, as Explorer would count it. The game's merged
-// patch hard links a mod's archives rather than copying them, so this is also
-// what removing the mod gives back.
-std::uint64_t folder_size(const fs::path& directory) {
-    std::uint64_t total{};
-    std::error_code error;
-    for (fs::recursive_directory_iterator it(directory, fs::directory_options::skip_permission_denied, error), end;
-         it != end && !error; it.increment(error)) {
-        std::error_code ignored;
-        if (it->is_regular_file(ignored) && !ignored) {
-            const auto size = it->file_size(ignored);
-            if (!ignored) total += size;
-        }
-    }
-    return total;
 }
 
 std::string folded(std::string_view text);
@@ -306,18 +295,26 @@ std::string title_of(const ModsPanel& panel, const std::string& name) {
 // mod moved past the other) or is new is.
 constexpr wchar_t conflict_choices_file[] = L".reskate-conflict-choices.txt";
 
-void read_conflict_choices(ModsPanel& panel) {
-    panel.conflict_choices.clear();
-    std::ifstream in(panel.root / conflict_choices_file, std::ios::binary);
+std::set<std::pair<std::string, std::string>> read_conflict_choices_from(const fs::path& root) {
+    std::set<std::pair<std::string, std::string>> choices;
+    std::ifstream in(root / conflict_choices_file, std::ios::binary);
     for (std::string line; std::getline(in, line);) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         const auto tab = line.find('\t');
         if (tab != std::string::npos && tab > 0 && tab + 1 < line.size())
-            panel.conflict_choices.emplace(line.substr(0, tab), line.substr(tab + 1));
+            choices.emplace(line.substr(0, tab), line.substr(tab + 1));
     }
+    return choices;
 }
 
-void write_conflict_choices(const ModsPanel& panel) {
+void read_conflict_choices(ModsPanel& panel) {
+    panel.conflict_choices = read_conflict_choices_from(panel.root);
+}
+
+void write_conflict_choices(ModsPanel& panel) {
+    // Do not cancel Phase 2 folder sizes; only if Phase 1 is still outstanding, bump the epoch so
+    // the refresh re-reads the updated choices instead of overwriting them.
+    if (mods_list_refreshing(panel)) panel.scan_state.note_disk_change(false);
     std::ofstream out(panel.root / conflict_choices_file, std::ios::binary | std::ios::trunc);
     for (const auto& [loads, left_out] : panel.conflict_choices) out << loads << '\t' << left_out << '\n';
 }
@@ -1111,6 +1108,7 @@ void resolve_popup(const Fonts& fonts, ModsPanel& panel, Request& request) {
                           loads ? color::text : color::muted, title_of(panel, name).c_str(), nullptr, 0, &clip);
             if (!loads) {
                 ImGui::SetCursorScreenPos(ImVec2(start.x + width - pad - button, middle - S(15)));
+                ImGui::BeginDisabled(mods_mutating(panel) || mods_list_refreshing(panel));
                 if (ImGui::Button("Load this one", ImVec2(button, S(30)))) {
                     // Above the highest of the others it clashes with; settled as chosen over each.
                     std::string highest;
@@ -1132,7 +1130,8 @@ void resolve_popup(const Fonts& fonts, ModsPanel& panel, Request& request) {
                     write_conflict_choices(panel);
                     if (!highest.empty()) request = {Request::Kind::move, {name}, highest, true};
                 }
-                if (ImGui::IsItemHovered())
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                     ImGui::SetTooltip("%s", ("Move " + title_of(panel, name) + " above the mods here it clashes with, so it "
                                              "loads and they are left out").c_str());
             }
@@ -1165,30 +1164,66 @@ void resolve_popup(const Fonts& fonts, ModsPanel& panel, Request& request) {
 // The ways out a skipped folder's row offers (launcher_mods::fix_skipped, replace_with_skipped, remove_skipped).
 enum class SkippedWay { fix, replace, remove };
 
-// A skipped folder's Fix, Replace or Remove, and the list read again.
-void settle_skipped(Launcher& launcher, ModsPanel& panel, const launcher_mods::SkippedFolder& skipped, SkippedWay way) {
-    std::string message;
-    bool error = false;
+// Starts a skipped folder's Fix, Replace or Remove off the UI thread, holding a ModsScan::Exclusion
+// across the disk mutation so active scans release their handles first and never stall the UI.
+void settle_skipped(ModsPanel& panel, const launcher_mods::SkippedFolder& skipped, SkippedWay way) {
+    auto& op = panel.skipped_op;
+    if (op.busy || mods_mutating(panel) || mods_list_refreshing(panel)) return;
+    if (op.worker.joinable()) op.worker.join();
+    op.message.clear();
+    op.error = false;
+    op.mutated = false;
+    op.busy = true;
+    op.running = true;
     try {
-        if (way == SkippedWay::remove) {
-            launcher_mods::remove_skipped(panel.root, skipped.folder);
-            message = "Moved " + skipped.folder + " to the Recycle Bin.";
-        } else if (way == SkippedWay::replace) {
-            const auto name = launcher_mods::replace_with_skipped(panel.root, skipped);
-            message = "Moved the other copy of " + name + " to the Recycle Bin and " + skipped.folder + " to " + name +
-                      ". It loads the next time Skate starts.";
-        } else {
-            const auto name = launcher_mods::fix_skipped(panel.root, skipped.folder);
-            message = "Moved " + skipped.folder + " to " + name + ". It loads the next time Skate starts.";
-        }
-        logging::write(logging::Level::info, logging::Channel::launcher, message);
-    } catch (const std::exception& failure) {
-        message = failure.what();
-        error = true;
+        op.worker = std::thread([&panel, root = panel.root, skipped, way] {
+            auto& op = panel.skipped_op;
+            wait_for_conflict_check(panel);
+            wait_for_vram_scan(panel);
+            auto scan_exclusion = acquire_mod_scan_exclusion(panel);
+            if (!scan_exclusion) {
+                op.message = "Could not update the Mods folder while a scan is still busy. Try again.";
+                op.error = true;
+                op.running = false;
+                return;
+            }
+            const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
+            try {
+                op.mutated = true;
+                if (way == SkippedWay::remove) {
+                    launcher_mods::remove_skipped(root, skipped.folder);
+                    op.message = "Moved " + skipped.folder + " to the Recycle Bin.";
+                } else if (way == SkippedWay::replace) {
+                    const auto name = launcher_mods::replace_with_skipped(root, skipped);
+                    op.message = "Moved the other copy of " + name + " to the Recycle Bin and " + skipped.folder + " to " + name +
+                                 ". It loads the next time Skate starts.";
+                } else {
+                    const auto name = launcher_mods::fix_skipped(root, skipped.folder);
+                    op.message = "Moved " + skipped.folder + " to " + name + ". It loads the next time Skate starts.";
+                }
+                logging::write(logging::Level::info, logging::Channel::launcher, op.message);
+            } catch (const std::exception& failure) {
+                op.message = failure.what();
+                op.error = true;
+            }
+            if (com) CoUninitialize();
+            op.running = false;
+        });
+    } catch (const std::system_error&) {
+        op.running = false;
+        op.message = "Could not update the skipped folder. Try again.";
+        op.error = true;
     }
-    scan(panel, launcher.session());
-    panel.message = message;
-    panel.message_error = error;
+}
+
+void collect_skipped_op(ModsPanel& panel, const launcher_app::Session& session) {
+    auto& op = panel.skipped_op;
+    if (!op.busy || op.running) return;
+    if (op.worker.joinable()) op.worker.join();
+    op.busy = false;
+    panel.message = op.message;
+    panel.message_error = op.error;
+    if (op.mutated) request_scan(panel, session, true);
 }
 
 // Beside the list, in the same box: the mod last clicked, with what a row has no room for (what
@@ -1536,9 +1571,10 @@ void installed_page(Launcher& launcher, const Fonts& fonts, ModsPanel& panel, HW
     }
 
     const auto view = visible_mods(panel, installed, {launcher.settings().installed_categories_only, launcher.settings().installed_categories_hidden});
+    const bool edit_locked = installing || mods_mutating(panel) || mods_list_refreshing(panel);
     // Dragging, and typing a place, move a mod among the others in the load order: the order the
     // list must be shown in for where it lands to be what it looks like.
-    const bool reorder = panel.order == 0 && !installing;
+    const bool reorder = panel.order == 0 && !edit_locked;
     const auto shown = [&](int at) -> const std::string& {
         return entries[static_cast<std::size_t>(view[static_cast<std::size_t>(at)])].mod.name;
     };
@@ -1555,7 +1591,7 @@ void installed_page(Launcher& launcher, const Fonts& fonts, ModsPanel& panel, HW
 
     // ------------------------------------------------ the ticked mods, and what to do with them
     // (Nothing is ticked until Ctrl or Shift and a click, or Ctrl+A, ticks: no bar, and no boxes.)
-    ImGui::BeginDisabled(installing);
+    ImGui::BeginDisabled(edit_locked);
     if (!panel.marked.empty()) {
         ImGui::Spacing();
         bool all = !view.empty();
@@ -1645,7 +1681,7 @@ void installed_page(Launcher& launcher, const Fonts& fonts, ModsPanel& panel, HW
     for (const auto& skipped : panel.skipped) {
         ImGui::PushID(skipped.folder.c_str());
         const auto button = [&](const char* label, SkippedWay way, const std::string& tooltip) {
-            ImGui::BeginDisabled(installing);
+            ImGui::BeginDisabled(edit_locked);
             if (ImGui::SmallButton(label)) skipped_action.emplace(skipped, way);
             ImGui::EndDisabled();
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", tooltip.c_str());
@@ -1693,10 +1729,13 @@ void installed_page(Launcher& launcher, const Fonts& fonts, ModsPanel& panel, HW
         if (second) ImGui::TextDisabled("%s", second);
         ImGui::Unindent(S(14));
     };
-    if (entries.empty())
-        note(panel.list.present ? "No mods installed yet." : "No Mods folder yet.",
-             "Use GET MODS to browse Thunderstore, or drop a mod .zip on the window.");
-    else if (view.empty()) note("No mods match.");
+    if (entries.empty()) {
+        if (panel.scan_state.scan_pending && !panel.scanned)
+            note("Reading your Mods folder...");
+        else
+            note(panel.list.present ? "No mods installed yet." : "No Mods folder yet.",
+                 "Use GET MODS to browse Thunderstore, or drop a mod .zip on the window.");
+    } else if (view.empty()) note("No mods match.");
     const float row = S(56);   // no gap between rows: a line under each
     const ImVec2 origin = ImGui::GetCursorPos();
     const ImVec2 origin_screen = ImGui::GetCursorScreenPos();
@@ -1735,7 +1774,7 @@ void installed_page(Launcher& launcher, const Fonts& fonts, ModsPanel& panel, HW
     std::map<int, int> position_of;   // place in the view, for ticking a run of rows
     for (std::size_t at = 0; at < view.size(); ++at) position_of[view[at]] = static_cast<int>(at);
     const float scroll = ImGui::GetScrollY(), seen = ImGui::GetWindowHeight();
-    ImGui::BeginDisabled(installing);
+    ImGui::BeginDisabled(edit_locked);
     for (const auto& [index, target] : places) {
         const float y = eased(entries[static_cast<std::size_t>(index)].mod.name, target, false);
         // Only the rows in sight, and one past each edge (a controller moving off the last one needs the next).
@@ -1787,10 +1826,10 @@ void installed_page(Launcher& launcher, const Fonts& fonts, ModsPanel& panel, HW
     keep_focus_in_list();
     ImGui::EndChild();
     ImGui::SameLine(0, 0);
-    mod_side_panel(fonts, panel, installed, ImVec2(side, body), installing, request);
+    mod_side_panel(fonts, panel, installed, ImVec2(side, body), edit_locked, request);
 
     // Ctrl+A and Delete, as in a file list, while nothing is being typed.
-    if (!installing && !ImGui::GetIO().WantTextInput && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
+    if (!edit_locked && !ImGui::GetIO().WantTextInput && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
         if (ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_A, false))
             for (int at = 0; at < static_cast<int>(view.size()); ++at) panel.marked.insert(shown(at));
         if (!panel.marked.empty() && ImGui::IsKeyPressed(ImGuiKey_Delete, false))
@@ -1798,8 +1837,7 @@ void installed_page(Launcher& launcher, const Fonts& fonts, ModsPanel& panel, HW
     }
     resolve_popup(fonts, panel, request);
     if (request.kind != Request::Kind::none) carry_out(panel, installed, request);
-    // (Last, as the list is read again: the rows above were drawn from the one before.)
-    if (skipped_action) settle_skipped(launcher, panel, skipped_action->first, skipped_action->second);
+    if (skipped_action) settle_skipped(panel, skipped_action->first, skipped_action->second);
 }
 
 // Everything an installed mod says about itself, in a popup over the page: its README, which wants
@@ -1874,7 +1912,8 @@ void mod_overview(const Fonts& fonts, ModsPanel& panel, const thunderstore::Inst
         if (ImGui::Button("Thunderstore page", ImVec2(0, S(34)))) open_url(package->package_url);
     }
     ImGui::SameLine();
-    ImGui::BeginDisabled(installing);
+    const bool edit_locked = installing || mods_mutating(panel) || mods_list_refreshing(panel);
+    ImGui::BeginDisabled(edit_locked);
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(color::danger));
     // The confirmation is its own modal, so this one has to go first.
     if (ImGui::Button("Uninstall", ImVec2(0, S(34)))) {
@@ -1951,10 +1990,12 @@ void mod_overview(const Fonts& fonts, ModsPanel& panel, const thunderstore::Inst
 
     ImGui::SetCursorPosY(extent.y - S(24) - ImGui::GetFrameHeight());
     bool enabled = entry.enabled;
+    ImGui::BeginDisabled(edit_locked);
     if (ImGui::Checkbox("Loads when Skate starts", &enabled)) {
         entry.enabled = enabled;
         save(panel);
     }
+    ImGui::EndDisabled();
     ImGui::SameLine(extent.x - S(28) - S(110));
     // Escape too, and so a controller's B: the modal has no other way out but CLOSE.
     if (ImGui::Button("CLOSE", ImVec2(S(110), 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) close();
@@ -2038,7 +2079,13 @@ void start_removal(ModsPanel& panel, std::vector<std::string> names) {
             const auto began = std::chrono::steady_clock::now();
             wait_for_conflict_check(panel);
             wait_for_vram_scan(panel);
+            auto scan_exclusion = acquire_mod_scan_exclusion(panel);
             removal.waited = seconds(began);
+            if (!scan_exclusion) {
+                removal.failure = "Could not uninstall while the Mods folder scan is still busy. Try again.";
+                removal.running = false;
+                return;
+            }
             const auto recycling = std::chrono::steady_clock::now();
             // (The shell's file operations want COM on their thread.)
             const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
@@ -2075,36 +2122,104 @@ void prepare_mods(ModsPanel& panel, const launcher_app::Session& session) {
     // Mods go on installing with the page closed; their outcome is taken in here, so PLAY, held
     // until they are in, comes back.
     collect_install(panel, session);
+    collect_skipped_op(panel, session);
 }
 
 void refresh_mods(Launcher& launcher, ModsPanel& panel) {
-    scan(panel, launcher.session());
+    request_scan(panel, launcher.session());
     refresh_listing(panel, ImGui::GetTime(), true);
     panel.message.clear();
 }
 
-void scan(ModsPanel& panel, const launcher_app::Session& session) {
-    panel.root = launcher_mods::mods_root(session.paths.directory);
-    // The mod the panel beside the list is about stays that mod, wherever the folder read again puts it.
+namespace {
+
+ModsScan::ListSnapshot read_mods_snapshot(const fs::path& root, const std::function<bool()>& cancelled) {
+    ModsScan::ListSnapshot snap;
+    if (cancelled && cancelled()) return snap;
+    snap.list = mods::scan_mods(root.parent_path(), cancelled);
+    if (cancelled && cancelled()) return snap;
+    snap.skipped = launcher_mods::skipped_folders(snap.list, cancelled);
+    if (cancelled && cancelled()) return snap;
+    snap.conflict_choices = read_conflict_choices_from(root);
+    if (cancelled && cancelled()) return snap;
+    for (const auto& [mod, keys] : mods::items_left_out()) snap.items_off[mod] = keys.size();
+    return snap;
+}
+
+void apply_scan_list(ModsPanel& panel, ModsScan::ListSnapshot&& snap) {
     const std::string picked = panel.selected >= 0 && panel.selected < static_cast<int>(panel.list.entries.size())
         ? panel.list.entries[static_cast<std::size_t>(panel.selected)].mod.name : std::string();
-    panel.list = mods::scan_mods(panel.root.parent_path());
-    panel.skipped = launcher_mods::skipped_folders(panel.list);
+    panel.list = std::move(snap.list);
+    panel.skipped = std::move(snap.skipped);
+    panel.conflict_choices = std::move(snap.conflict_choices);
+    panel.items_off = std::move(snap.items_off);
     panel.selected = -1;
     for (std::size_t at = 0; at < panel.list.entries.size() && !picked.empty(); ++at)
         if (panel.list.entries[at].mod.name == picked) panel.selected = static_cast<int>(at);
     if (panel.selected < 0) panel.details = false;
-    want_conflict_check(panel, 0);
-    read_conflict_choices(panel);
-    panel.sizes.clear();
-    for (const auto& entry : panel.list.entries) panel.sizes[entry.mod.name] = folder_size(entry.mod.directory);
-    read_items_left_out(panel);
-    request_vram_scan(panel.vram);
+    // Keep existing known sizes for mods still present until Phase 2 refreshes them, in O(N) time.
+    prune_for_list(panel.list, panel.sizes, panel.marked);
     panel.scanned = true;
-    std::erase_if(panel.marked, [&](const std::string& name) {
-        return std::none_of(panel.list.entries.begin(), panel.list.entries.end(),
-            [&](const mods::ModEntry& entry) { return entry.mod.name == name; });
-    });
+    // ConflictChecker and ModVramScan fingerprint files to skip unchanged mods while catching in-place rebuilds.
+    want_conflict_check(panel, 0);
+    request_vram_scan(panel.vram);
+}
+
+} // namespace
+
+bool mods_mutating(const ModsPanel& panel) noexcept {
+    return panel.installing || panel.removal.busy || panel.skipped_op.busy;
+}
+
+bool mods_list_refreshing(const ModsPanel& panel) noexcept {
+    return !panel.scanned || panel.scan_state.list_refresh_outstanding();
+}
+
+void request_scan(ModsPanel& panel, const launcher_app::Session& session, bool measure_sizes) {
+    panel.root = launcher_mods::mods_root(session.paths.directory);
+    if (!panel.mod_scan.has_reader()) panel.mod_scan.set_readers(read_mods_snapshot);
+    if (!panel.scanned) panel.scan_state.scanned = false;
+    panel.scan_state.request(panel.mod_scan, panel.root, mods_mutating(panel), measure_sizes);
+}
+
+void pump_scan(ModsPanel& panel) {
+    if (!panel.scanned) panel.scan_state.scanned = false;
+    if (!panel.root.empty() && !panel.mod_scan.has_reader()) panel.mod_scan.set_readers(read_mods_snapshot);
+    panel.scan_state.pump(
+        panel.mod_scan,
+        panel.root,
+        mods_mutating(panel),
+        !panel.drag_name.empty(),
+        [&](ModsScan::ListSnapshot&& list_snap) { apply_scan_list(panel, std::move(list_snap)); },
+        [&](ModsScan::SizesSnapshot&& sizes_snap) { panel.sizes = std::move(sizes_snap.sizes); });
+    panel.scanned = panel.scan_state.scanned;
+}
+
+ModsScan::Exclusion acquire_mod_scan_exclusion(ModsPanel& panel) {
+    return panel.mod_scan.acquire_exclusion();
+}
+
+void scan(ModsPanel& panel, const launcher_app::Session& session) {
+    panel.root = launcher_mods::mods_root(session.paths.directory);
+    panel.mod_scan.cancel();
+    // Synchronous fallback for callers that need `panel.list` immediately on this frame
+    // (drag-and-drop install before Mods opened, or the pre-Play update prompt).
+    // Folder sizes are measured in Phase 2 only (without re-running Phase 1) when no mutation is active.
+    auto snap = read_mods_snapshot(panel.root, {});
+    snap.root = panel.root;
+    ModsScan::FolderList dirs;
+    dirs.reserve(snap.list.entries.size());
+    for (const auto& entry : snap.list.entries) dirs.emplace_back(entry.mod.name, entry.mod.directory);
+    apply_scan_list(panel, std::move(snap));
+    panel.scan_state.mark_sync_applied();
+    panel.scanned = true;
+    if (!mods_mutating(panel) && !dirs.empty()) {
+        const auto gen = panel.mod_scan.request_sizes(panel.root, std::move(dirs));
+        if (gen != 0) {
+            panel.scan_state.applied_gen = gen;
+            panel.scan_state.scan_pending = true;
+        }
+    }
 }
 
 // What PLAY shows instead of launching when the merge left mods out. The game
@@ -2260,11 +2375,18 @@ void mods_outdated_window(Launcher& launcher, const Fonts& fonts, ImVec2 size, U
 
 void mods_window(Launcher& launcher, const Fonts& fonts, ImVec2 size, Ui& ui, ModsPanel& panel, HWND window) {
     const auto& session = launcher.session();
-    // MY MODS opened from another tab: what GET MODS or a profile installed or took away is in the folder.
-    if (panel.scanned && panel.tab == 0 && panel.shown_tab != -1 && panel.shown_tab != 0) scan(panel, session);
+    pump_scan(panel);
+    // MY MODS opened from another tab, or Mod Manager opened fresh: refresh asynchronously so the UI
+    // never freezes waiting on recursive folder walks.
+    if (!panel.scanned) {
+        if (panel.root.empty() || panel.scan_state.disk_epoch == panel.scan_state.applied_disk_epoch)
+            request_scan(panel, session);
+    } else if (panel.tab == 0 && panel.shown_tab != -1 && panel.shown_tab != 0) {
+        request_scan(panel, session);
+    }
     panel.shown_tab = panel.tab;
-    if (!panel.scanned) scan(panel, session);
     collect_install(panel, session);
+    collect_skipped_op(panel, session);
     pump_conflict_check(panel);
     settle_profile(panel);
     refresh_listing(panel, ImGui::GetTime());
@@ -2280,12 +2402,13 @@ void mods_window(Launcher& launcher, const Fonts& fonts, ImVec2 size, Ui& ui, Mo
     const bool queue_open = panel.downloads.open;
     panel.downloads.parallel = launcher.settings().parallel_downloads;
     auto& entries = panel.list.entries;
-    const auto installed = installed_versions(panel.list);
+    const auto installed = effective_installed_versions(panel);
     const auto pending = updates(panel.store, installed);
     const auto close = [&] {
         ui.mods = false;
         panel.message.clear();
         panel.scanned = false;
+        panel.scan_state.scanned = false;
         ui.play_after_install = false;   // leaving the page is a change of mind
     };
 
@@ -2410,7 +2533,7 @@ void mods_window(Launcher& launcher, const Fonts& fonts, ImVec2 size, Ui& ui, Mo
                 const bool error = !failure.empty() || panel.message_error;
                 if (failure.empty() && panel.message_error) message = panel.message;   // mods.json could not be rewritten
                 panel.selected = -1;
-                scan(panel, session);
+                request_scan(panel, session);
                 panel.message = message;
                 panel.message_error = error;
                 panel.confirm_remove.clear();

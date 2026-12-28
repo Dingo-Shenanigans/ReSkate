@@ -69,6 +69,13 @@ struct Applied {
     std::vector<ProfileMod> missing;
 };
 Applied apply(const Profile& profile, const mods::ModList& list, bool keep_others = false);
+struct Match {
+    std::size_t missing{};
+    bool in_use{};
+};
+// Counts missing enabled mods and whether loading `profile` would change nothing,
+// without copying `list.entries`.
+Match match(const Profile& profile, const mods::ModList& list, bool keep_others = false);
 // True when loading `profile` would change nothing: the same mods on, in the same order.
 // With keep_others only the profile's own mods count.
 bool in_use(const Profile& profile, const mods::ModList& list, bool keep_others = false);

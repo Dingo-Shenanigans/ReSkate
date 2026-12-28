@@ -1034,15 +1034,17 @@ constexpr std::size_t skipped_files = 4096;
 
 // A folder's files down to skipped_depth folders, named as install() names a folder's, never
 // read through a link. A level at a time, so the files nearest the top are in before the cap.
-std::vector<std::string> shallow_files(const fs::path& folder) {
+std::vector<std::string> shallow_files(const fs::path& folder, const std::function<bool()>& cancelled = {}) {
     std::vector<std::string> files;
     std::deque<std::pair<fs::path, int>> folders{{folder, 0}};
     while (!folders.empty() && files.size() < skipped_files) {
+        if (cancelled && cancelled()) return {};
         const auto [at, depth] = std::move(folders.front());
         folders.pop_front();
         std::error_code error;
         for (fs::directory_iterator it(at, fs::directory_options::skip_permission_denied, error), end;
              !error && it != end && files.size() < skipped_files; it.increment(error)) {
+            if (cancelled && cancelled()) return {};
             std::error_code entry;
             if (links_elsewhere(it->path())) continue;
             if (it->is_directory(entry)) {
@@ -1101,9 +1103,12 @@ struct Look {
     Root root;
     std::vector<std::string> files;
 };
-std::optional<Look> look_into(const fs::path& mods, const std::string& folder) {
+std::optional<Look> look_into(const fs::path& mods, const std::string& folder,
+                              const std::function<bool()>& cancelled = {}) {
+    if (cancelled && cancelled()) return std::nullopt;
     Look look;
-    look.files = shallow_files(mods / from_utf8(folder));
+    look.files = shallow_files(mods / from_utf8(folder), cancelled);
+    if (cancelled && cancelled()) return std::nullopt;
     const auto root = mod_root(look.files);
     if (!root || !root->content) return std::nullopt;
     look.root = *root;
@@ -1162,8 +1167,13 @@ bool loads(const mods::ModList& list, const std::string& folder) {
 } // namespace
 
 std::vector<SkippedFolder> skipped_folders(const mods::ModList& list) noexcept {
+    return skipped_folders(list, {});
+}
+
+std::vector<SkippedFolder> skipped_folders(const mods::ModList& list, const std::function<bool()>& cancelled) noexcept {
     std::vector<SkippedFolder> result;
     try {
+        if (cancelled && cancelled()) return result;
         // A listed folder is looked into only when the game finds nothing at its top to load: a
         // package unpacked whole, its manifest.json at the top and the mod a folder further in.
         std::set<std::string> loading;
@@ -1171,12 +1181,14 @@ std::vector<SkippedFolder> skipped_folders(const mods::ModList& list) noexcept {
             if (loads_something(entry.mod)) loading.insert(lower(entry.mod.name));
         std::error_code error;
         for (fs::directory_iterator it(list.root, error), end; !error && it != end; it.increment(error)) {
+            if (cancelled && cancelled()) return {};
             std::error_code entry;
             if (!it->is_directory(entry) || links_elsewhere(it->path())) continue;
             const auto folder = utf8(it->path().filename().wstring());
             if (folder.empty() || folder.front() == '.' || loading.contains(lower(folder))) continue;
-            if (auto look = look_into(list.root, folder)) result.push_back(std::move(look->skipped));
+            if (auto look = look_into(list.root, folder, cancelled)) result.push_back(std::move(look->skipped));
         }
+        if (cancelled && cancelled()) return {};
         std::sort(result.begin(), result.end(),
             [](const SkippedFolder& a, const SkippedFolder& b) { return lower(a.folder) < lower(b.folder); });
     } catch (...) {
