@@ -17,6 +17,7 @@ struct LiveScreen {
     std::string level;
     std::string bundle;
     std::array<std::byte, 16> widget{};
+    bool operator==(const LiveScreen&) const = default;
 };
 void set_live_screens(std::vector<LiveScreen> screens);
 }

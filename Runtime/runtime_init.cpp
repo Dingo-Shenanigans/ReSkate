@@ -40,6 +40,7 @@
 #include "Engine/Game/Build/20260929/profiler_labels.h"
 #include "Engine/Game/Build/supported_build.h"
 #include "Engine/Vfs/mod_catalog.h"
+#include "Extension/Assets/live_mods.h"
 #include "Extension/Assets/map_download.h"
 #include "Extension/Boot/game_fatal_dump.h"
 #include "Extension/Boot/offline_boot.h"
@@ -584,6 +585,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI DingoSDKDebugInitialize() {
                 if (next == 24 || next == 25) dingosdk::set_game_shutting_down(true);
                 dingosdk::effects::before_level_transition(next);
                 dingosdk::skater_events::before_level_transition(next);
+                dingosdk::live_mods::before_level_transition(next);
                 dingosdk::local_profile_before_level_transition(next);
                 dingosdk::profile_runtime::challenge_attempts_before_level_transition(next);
                 dingosdk::world_entities::before_level_transition(base, next);

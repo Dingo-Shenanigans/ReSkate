@@ -19,8 +19,9 @@
 // Globals and items are read once at launch; the merged patch always carries
 // its own copy of both, which a live apply hands to the game in memory, so
 // maps, loading screens and cosmetics (the ownables system reloads its bundle
-// at every level load) change too. The UI and language packs still need a
-// restart.
+// at every level load) change too. It does so at the next level load, once
+// nothing of the last level is left (pending_tables.h). The UI and language
+// packs still need a restart.
 namespace dingosdk::live_mods {
 // Re-reads mods.json and starts a merge of the enabled mods on a worker
 // thread. Returns what happened to the request; the outcome is logged.
@@ -31,6 +32,9 @@ std::string apply(bool reload_level = false);
 // True once per apply that asked to reload the level and needed to, after it
 // succeeded. Handed out together with take_level_manifests.
 bool take_reload();
+// The client is about to go to the state `next` (Engine/Game/World/client_state.h). Between two levels the game is
+// given the tables a live merge kept for it. On the client thread.
+void before_level_transition(unsigned next) noexcept;
 // What applying the pending changes in `list` will do to the level being
 // played, for the overlay's apply button.
 enum class ApplyEffect {
