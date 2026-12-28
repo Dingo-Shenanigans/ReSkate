@@ -17,6 +17,7 @@
 #include "Engine/Core/Platform/user_data_paths.h"
 #include "Engine/Game/Multiplayer/session_tools.h"
 #include "Extension/Multiplayer/Session/session.h"
+#include "Extension/UI/NativeMenu/native_menu.h"
 #include "Extension/UI/NativeMenu/ui_sound.h"
 #include "Extension/UI/Overlay/overlay.h"
 #include "Extension/Console/commands.h"
@@ -208,9 +209,13 @@ public:
         if (!server_) plugin_ui::publish_layers(std::move(layers));
     }
     bool panels_shown() override { return !server_ && plugin_ui::panels_shown(); }
+    bool menu_open() override { return !server_ && (plugin_ui::panels_shown() || plugin_ui::menu_open() || multiplayer::native_pause_menu_open()); }
     std::string shown_page() override { return plugin_ui::shown_page(); }
     void publish_pages(std::vector<plugin_ui::PageEntry> pages) override {
         if (!server_) plugin_ui::publish_pages(std::move(pages));
+    }
+    void publish_tabs(std::vector<plugin_ui::TabEntry> tabs) override {
+        if (!server_) plugin_ui::publish_tabs(std::move(tabs));
     }
     void publish_panels(std::vector<plugin_ui::Panel> panels) override {
         if (!server_) plugin_ui::publish_panels(std::move(panels));

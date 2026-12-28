@@ -2,12 +2,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <type_traits>
 #include <utility>
 #include <string>
@@ -134,6 +136,10 @@ struct Panel {
     bool covers{}; // a screen over the whole window (reskate.ui.screen's covers): ReSkate's nametags, chat
                    // bubbles and S.K.A.T.E. board are not drawn while it is open
     bool page{};   // the plugin's page (reskate.menu.page); else a panel, a card on that page
+    int columns{}; // column layout (0: default/auto 2-col, 1: single-column)
+    std::string target; // injected tab target (reskate.menu.tab, e.g. "pause.social", "overlay.multiplayer")
+    int order{};        // placement order hint among injected tabs on target
+    std::string after;  // optional host tab label to insert after
 };
 // A plugin with a page in the menu's PLUGINS section: its id, and the page's name there (its page's
 // title, else the plugin's id when it only has panels).
@@ -141,6 +147,35 @@ struct PageEntry {
     std::string plugin, title;
     bool operator==(const PageEntry&) const = default;
 };
+// Stable identity of a plugin-owned tab across strip re-orderings, insertions, and hides.
+struct PluginTabKey {
+    std::string plugin, title;
+    bool empty() const noexcept { return plugin.empty() && title.empty(); }
+    bool operator==(const PluginTabKey&) const = default;
+};
+
+// A plugin-owned tab injected into a Pause Menu or Insert Overlay strip via reskate.menu.tab.
+struct TabEntry {
+    std::string plugin, target, title;
+    int order{};
+    std::string after;
+    int columns{};
+    bool operator==(const TabEntry&) const = default;
+};
+
+inline std::string normalize_tab_target(std::string_view raw) {
+    static constexpr std::array<std::string_view, 9> canonical{
+        "pause.social", "pause.mod_options", "pause.mod_manager",
+        "overlay.multiplayer", "overlay.skater", "overlay.world",
+        "overlay.build", "overlay.settings", "overlay.hub"
+    };
+    std::string lower(raw);
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    for (const auto target : canonical) {
+        if (lower == target) return std::string(target);
+    }
+    return {};
+}
 // The widget a full-screen screen's Esc sends.
 inline constexpr char close_widget[] = "__close";
 // A plugin's bind (reskate.input.bind) as the Binds page lists it: the plugin's own combo, and the
@@ -163,6 +198,7 @@ struct Action {
     int chosen{};
     std::string text;
     std::array<float, 3> colour{};
+    std::string target; // empty for plugin pages/panels; canonical target for reskate.menu.tab
 };
 
 namespace detail {
@@ -170,11 +206,13 @@ inline std::mutex mutex;
 inline std::shared_ptr<const std::vector<Layer>> layers = std::make_shared<std::vector<Layer>>();
 inline std::shared_ptr<const std::vector<Panel>> panels = std::make_shared<std::vector<Panel>>();
 inline std::shared_ptr<const std::vector<PageEntry>> pages = std::make_shared<std::vector<PageEntry>>();
+inline std::shared_ptr<const std::vector<TabEntry>> tabs = std::make_shared<std::vector<TabEntry>>();
 inline std::string shown_page; // under mutex: the plugin whose page the menu shows
 inline std::vector<Action> actions;
 inline std::shared_ptr<const std::vector<Bind>> binds = std::make_shared<std::vector<Bind>>();
 inline std::vector<Rebind> rebinds;
 inline std::atomic<std::int64_t> panels_seen_ms{};
+inline std::atomic<std::int64_t> menu_seen_ms{};
 inline std::atomic<float> display_width{1920}, display_height{1080};
 // The menus' four fonts as the overlay has them (set_font): each printable character's advance at the
 // font's own size, for d:measure.
@@ -229,6 +267,68 @@ inline std::shared_ptr<const std::vector<PageEntry>> latest_pages() {
     std::lock_guard lock(detail::mutex);
     return detail::pages;
 }
+inline void publish_tabs(std::vector<TabEntry> value) {
+    auto shared = std::make_shared<const std::vector<TabEntry>>(std::move(value));
+    std::lock_guard lock(detail::mutex);
+    detail::tabs = std::move(shared);
+}
+inline std::shared_ptr<const std::vector<TabEntry>> latest_tabs() {
+    std::lock_guard lock(detail::mutex);
+    return detail::tabs;
+}
+
+struct MergedTab {
+    int id{};                 // original host tab id, or -1 for an injected plugin tab (tracked by PluginTabKey)
+    std::string label;        // uppercased label for tab strip rendering
+    const TabEntry* plugin{}; // non-null when this tab is an injected plugin tab
+};
+
+inline bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) return false;
+    }
+    return true;
+}
+
+inline std::string uppercase_ascii(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return out;
+}
+
+inline std::vector<MergedTab> merge_tabs_for_target(
+    std::string_view target,
+    std::span<const std::pair<int, const char*>> host_tabs,
+    const std::vector<TabEntry>* all_tabs) {
+    const auto norm_target = normalize_tab_target(target);
+    std::vector<const TabEntry*> injected;
+    if (all_tabs && !norm_target.empty()) {
+        for (const auto& t : *all_tabs) {
+            if (t.target == norm_target) injected.push_back(&t);
+        }
+    }
+    std::vector<bool> placed(injected.size(), false);
+    std::vector<MergedTab> merged;
+    merged.reserve(host_tabs.size() + injected.size());
+    for (const auto& [id, name] : host_tabs) {
+        if (!name) continue;
+        merged.push_back({id, uppercase_ascii(name), nullptr});
+        for (std::size_t k = 0; k < injected.size(); ++k) {
+            if (!placed[k] && !injected[k]->after.empty() && iequals_ascii(injected[k]->after, name)) {
+                merged.push_back({-1, uppercase_ascii(injected[k]->title), injected[k]});
+                placed[k] = true;
+            }
+        }
+    }
+    for (std::size_t k = 0; k < injected.size(); ++k) {
+        if (!placed[k]) {
+            merged.push_back({-1, uppercase_ascii(injected[k]->title), injected[k]});
+            placed[k] = true;
+        }
+    }
+    return merged;
+}
 // Render thread: a widget changed. At most 64 wait, so a stuck client thread holds no more.
 inline void act(Action action) {
     std::lock_guard lock(detail::mutex);
@@ -265,6 +365,8 @@ inline void note_page_shown(std::string plugin) {
     if (detail::shown_page != plugin) detail::shown_page = std::move(plugin);
 }
 inline bool panels_shown() { return detail::now_ms() - detail::panels_seen_ms.load(std::memory_order_relaxed) < 500; }
+inline void note_menu_open() { detail::menu_seen_ms.store(detail::now_ms(), std::memory_order_relaxed); }
+inline bool menu_open() { return detail::now_ms() - detail::menu_seen_ms.load(std::memory_order_relaxed) < 500; }
 inline std::string shown_page() {
     std::lock_guard lock(detail::mutex);
     return detail::shown_page;

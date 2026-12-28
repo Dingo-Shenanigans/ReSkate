@@ -2113,6 +2113,8 @@ struct TestEnvironment final : Environment {
     std::string shown_page() override { return shown; }
     std::vector<plugin_ui::PageEntry> pages;
     void publish_pages(std::vector<plugin_ui::PageEntry> value) override { pages = std::move(value); }
+    std::vector<plugin_ui::TabEntry> tabs;
+    void publish_tabs(std::vector<plugin_ui::TabEntry> value) override { tabs = std::move(value); }
     void publish_panels(std::vector<plugin_ui::Panel> value) override { panels = std::move(value); }
     std::vector<plugin_ui::Action> take_actions() override { return std::exchange(actions, {}); }
     std::vector<HttpRequest> requests;
@@ -9798,6 +9800,117 @@ void held_tier_settings_restore_across_deferred_rebuilds() {
           "unloading Global Graphics Quality must erase custom preset fallback and restore cascaded settings");
 }
 
+void plugins_have_menu_tabs() {
+    TestEnvironment environment;
+    environment.panels_open = true;
+    Host host(environment, Side::client);
+    host.apply({
+        script("tabs-ok", R"(
+            local vis = true
+            local clicks = 0
+            local target_clicks_a, target_clicks_b, page_clicks = 0, 0, 0
+            local function build(ui)
+                if ui:button("go", "Go", true) then
+                    clicks = clicks + 1
+                end
+                ui:info("Clicks", tostring(clicks))
+            end
+            reskate.menu.page("MyPage", { columns = 1 }, build)
+            reskate.menu.tab("pause.social", "First", { columns = 1, order = 20, after = "FRIENDS" }, build)
+            reskate.menu.tab("overlay.multiplayer", "Second", { columns = 2, order = 10, visible = function() return vis end }, build)
+            reskate.menu.tab("overlay.settings", "StaticHidden", { visible = false }, build)
+            -- Same-title tabs across different targets and matching page title must not collide
+            reskate.menu.tab("pause.social", "Shared", function(ui)
+                if ui:button("hit", "Hit", true) then target_clicks_a = target_clicks_a + 1 end
+            end)
+            reskate.menu.tab("overlay.settings", "Shared", function(ui)
+                if ui:button("hit", "Hit", true) then target_clicks_b = target_clicks_b + 1 end
+            end)
+            reskate.menu.panel("Shared", function(ui)
+                if ui:button("hit", "Hit", true) then page_clicks = page_clicks + 1 end
+            end)
+            -- Reject invalid targets, aliases, whitespace, and bad columns/order
+            assert(not pcall(reskate.menu.tab, "invalid.target", "Bad", build))
+            assert(not pcall(reskate.menu.tab, "social", "Alias", build))
+            assert(not pcall(reskate.menu.tab, "pause. social", "Space", build))
+            assert(not pcall(reskate.menu.tab, "pause.social", "", build))
+            assert(not pcall(reskate.menu.tab, "pause.social", "BadCol", { columns = 3 }, build))
+            assert(not pcall(reskate.menu.tab, "pause.social", "BadOrd", { order = 9999 }, build))
+            assert(not pcall(reskate.menu.tab, "pause.social", "BadColType", { columns = "bad" }, build))
+            assert(not pcall(reskate.menu.tab, "pause.social", "BadColNaN", { columns = 0 / 0 }, build))
+            -- Re-entrant tab registration inside visible/build must fail cleanly
+            reskate.menu.tab("overlay.hub", "ReentrantVis", { visible = function()
+                local ok = pcall(reskate.menu.tab, "overlay.hub", "ReentrantVis", build)
+                assert(not ok)
+                return false
+            end }, build)
+            reskate.menu.tab("overlay.hub", "ReentrantBuild", function()
+                local ok = pcall(reskate.menu.tab, "overlay.hub", "ReentrantBuild", build)
+                assert(not ok)
+                reskate.log("reentrant blocked")
+            end)
+            reskate.console.command("hide_second", "x", function() vis = false end)
+            reskate.console.command("report", "x", function()
+                reskate.log(string.format("clicks=%d a=%d b=%d p=%d", clicks, target_clicks_a, target_clicks_b, page_clicks))
+            end)
+            -- Enforce shared limits.panels cap across panels and tabs
+            for i = 3, 20 do
+                local ok = pcall(reskate.menu.tab, "overlay.world", "T" .. tostring(i), build)
+                if not ok then
+                    reskate.log("cap_hit=" .. tostring(i))
+                    break
+                end
+            end
+        )", R"("menu", "console")"),
+        script("tabs-denied", R"(
+            assert(not pcall(reskate.menu.tab, "pause.social", "Nope", function() end))
+            reskate.log("tabs denied")
+        )", R"("chat.local")")
+    });
+    running(host, "tabs-ok", environment);
+    running(host, "tabs-denied", environment);
+    environment.shown = "tabs-ok";
+    ticks(host, environment, 3);
+    check(environment.logged("tabs denied"), "menu.tab requires menu permission\n" + environment.all());
+    check(environment.logged("reentrant blocked"), "menu.tab blocks re-entrant registration\n" + environment.all());
+    check(environment.logged("cap_hit="), "menu.tab enforces shared limits.panels cap\n" + environment.all());
+    bool saw_first = false, saw_second = false, saw_hidden = false;
+    for (const auto& t : environment.tabs) {
+        if (t.target == "pause.social" && t.title == "First" && t.columns == 1 && t.order == 20 && t.after == "FRIENDS") saw_first = true;
+        if (t.target == "overlay.multiplayer" && t.title == "Second" && t.columns == 2 && t.order == 10) saw_second = true;
+        if (t.title == "StaticHidden") saw_hidden = true;
+    }
+    check(saw_first && saw_second && !saw_hidden, "menu.tab publishes visible tabs with options and skips hidden\n" + environment.all());
+    bool page_single_col = false;
+    for (const auto& p : environment.panels) {
+        if (p.page && p.target.empty() && p.title == "MyPage" && p.columns == 1) page_single_col = true;
+    }
+    check(page_single_col, "menu.page honors columns = 1\n" + environment.all());
+    // Pending actions are isolated by target and consumed exactly once.
+    environment.actions.push_back({"tabs-ok", "First", "go", false, 0.f, 0, {}, {}, "pause.social"});
+    environment.actions.push_back({"tabs-ok", "Shared", "hit", false, 0.f, 0, {}, {}, "overlay.settings"});
+    ticks(host, environment, 8);
+    host.run_console("report");
+    check(environment.logged("clicks=1 a=0 b=1 p=0"), "actions isolated by target and consumed once\n" + environment.all());
+    // merge_tabs_for_target uses stable plugin pointer identity instead of positional 1000+k.
+    const std::vector<std::pair<int, const char*>> host_strip{{0, "HOST"}};
+    const std::vector<plugin_ui::TabEntry> injected{{"p1", "pause.social", "Alpha"}, {"p2", "pause.social", "Beta"}};
+    const auto merged = plugin_ui::merge_tabs_for_target("pause.social", host_strip, &injected);
+    check(merged.size() == 3 && merged[1].id == -1 && merged[1].plugin->plugin == "p1" &&
+              merged[2].id == -1 && merged[2].plugin->plugin == "p2",
+          "merge_tabs_for_target preserves stable plugin tab identity");
+    // Dynamic visibility predicate hides Second.
+    host.run_console("hide_second");
+    ticks(host, environment, 8);
+    const bool still_second = std::any_of(environment.tabs.begin(), environment.tabs.end(),
+                                          [](const auto& t) { return t.title == "Second"; });
+    check(!still_second, "menu.tab visible predicate hides tab dynamically\n" + environment.all());
+    // Stopping/unloading removes all published tabs cleanly.
+    host.apply({});
+    ticks(host, environment, 8);
+    check(environment.tabs.empty(), "unloading plugin removes all its tabs cleanly\n" + environment.all());
+}
+
 void plugins_have_pages() {
     TestEnvironment environment;
     Host host(environment, Side::client);
@@ -12311,6 +12424,7 @@ int main() {
         run(plugins_have_pages);
         run(plugins_use_graphics_api_only_with_permission);
         run(held_tier_settings_restore_across_deferred_rebuilds);
+        run(plugins_have_menu_tabs);
         run(plugins_spatialize_the_station);
         run(plugins_read_where_the_song_is);
         run(plugins_play_sounds_and_read_the_mods);

@@ -12,6 +12,7 @@
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/launcher_support.h"
 #include "Extension/Profile/local_profile_runtime.h"
+#include "Extension/Plugins/plugin_ui.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/engine.h"
 #include "Engine/Game/Build/20260929/native_menu.h"
@@ -171,7 +172,18 @@ unsigned social_index(const Context& context, Value menu) {
     const auto list = context.path(menu, {content, items});
     unsigned count{}, stride{};
     context.array(list, 16, count, stride);
-    return find_tab(context, list, count, social_tab_label).value_or(social_tab_index);
+    const auto found = find_tab(context, list, count, social_tab_label);
+    if (found) return *found;
+    // When Social is absent (offline mode), fall back to any valid resident page.
+    const auto page_type = context.type(page);
+    for (unsigned i = 0; i < count; ++i) {
+        try {
+            const auto item = context.element(list, i);
+            const auto widget = read<Widget>(context.address(context.field(item, content)));
+            if (widget.data.handle && context.type_of(widget.data.handle) == page_type) return i;
+        } catch (...) {}
+    }
+    return count > 1 ? 1 : 0;
 }
 // Each time the pause menu opens the game rebuilds its native tabs (new keys,
 // the Store back in place) without ours and selects its default slot. Remember
@@ -299,6 +311,37 @@ void insert(const Context& context) {
     require(stride == stack_item.size && count >= 5 && count < 16, "Native pause menu stack differs.");
     std::vector<std::uint32_t> keys(count);
     for (unsigned i = 0; i < count; ++i) std::memcpy(&keys[i], values.data() + i * stride + 0x568, 4);
+    const bool has_social_plugin_tabs = [&] {
+        const auto tabs = plugin_ui::latest_tabs();
+        return tabs && std::any_of(tabs->begin(), tabs->end(), [](const plugin_ui::TabEntry& t) {
+            return t.target == "pause.social";
+        });
+    }();
+    const bool offline = launcher::offline_mode() && !has_social_plugin_tabs;
+    // Offline, remove the injected Multiplayer tab again if a pause.social plugin tab hid or unloaded.
+    // Must run before the early-return loop below, which otherwise matches menu_key() == our_key on slot 0.
+    if (s.slot == 0 && offline) {
+        const auto mp_it = std::find(keys.begin(), keys.end(), our_key);
+        if (mp_it != keys.end()) {
+            if (count > 5) {
+                const auto remove_idx = static_cast<unsigned>(mp_it - keys.begin());
+                const auto selected_field = context.path(s.core, {content, 0x18f8355b});
+                const int selected = read<int>(context.address(selected_field));
+                values.erase(values.begin() + static_cast<std::ptrdiff_t>(remove_idx * stride),
+                             values.begin() + static_cast<std::ptrdiff_t>((remove_idx + 1) * stride));
+                --count;
+                int next_sel = selected;
+                if (static_cast<int>(remove_idx) < next_sel && next_sel > 0) --next_sel;
+                if (next_sel >= static_cast<int>(count)) next_sel = static_cast<int>(count - 1);
+                if (next_sel != selected) {
+                    context.set(selected_field, next_sel);
+                    context.set(context.path(s.core, {content, 0x55511280}), next_sel);
+                }
+                context.array(list, values, count);
+            }
+            return;
+        }
+    }
     for (unsigned i = 0; i < count; ++i) {
         std::uint32_t key{}; std::memcpy(&key, values.data() + i * stride + 0x568, 4);
         if (key == menu_key()) {
@@ -312,10 +355,8 @@ void insert(const Context& context) {
     }
     bool has_tools{};
     { std::lock_guard callbacks_lock(callbacks_mutex); has_tools = tools_callbacks.read_model != nullptr; }
-    const bool offline = launcher::offline_mode();
     const auto missing = menu_view::missing_tabs(keys, our_key, has_tools, !offline);
-    // Offline, the Multiplayer tab whose key ends the scan above never exists.
-    if (offline && missing.empty()) return;
+    if (missing.empty()) return;
     // Prepare both pages before exposing either. Their initial insertion is
     // atomic and ordered; never reorder live stack items or their focus bindings.
     for (const auto slot : missing) {
@@ -702,7 +743,7 @@ void tick_page(std::uintptr_t base, bool loading) noexcept {
             update_mod_backdrop(context, ours && shown_slot == menu_view::mods_page, game_in_menu.load(std::memory_order_relaxed));
             page_seen.store(on_screen || hub ? now : 0, std::memory_order_relaxed);
         }
-        if (s.slot == menu_view::mods_page && active.model.handle == s.core.handle && s.page.handle &&
+        if (active.model.handle == s.core.handle && s.page.handle &&
             context.type_of(s.page.handle) == s.page.type && back_wanted.load(std::memory_order_relaxed) != s.back_held)
             hold_back(context, s, !s.back_held);
         bool pending{};
