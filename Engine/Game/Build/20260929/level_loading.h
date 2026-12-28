@@ -90,11 +90,12 @@ inline constexpr std::array<std::uint8_t, 0x1a> startup_reload_check_bytes{
 // The renderer is one of those modules, an object in the image (`renderer_module`, which `renderer_registers`
 // hands to the registry). It is ready once its streaming pools are freed (FUN_14507a7a0, `renderer_ready`),
 // with a bit for each that is not at +`renderer_pools_left`, and neither is freed while something is still
-// being read into it: a read that never ends keeps the client here for good.
+// being read into it: a read that never ends keeps the client here for good. It tests bit 1 and has the texture
+// streaming manager (load_waits.h, texture_streaming) free its pool, then bit 2 and the mesh streaming manager.
 inline constexpr std::uint32_t resource_manager = 0x75b1bf0, streamed_bundles = 0x50, streamed_bundles_first = 0x58,
                                streamed_bundle_uses = 0x40, registry_step = 0x680, renderer_module = 0x71bf2e0,
                                renderer_pools_left = 0xa;
-inline constexpr std::uint8_t renderer_meshes_left = 1, renderer_textures_left = 2;
+inline constexpr std::uint8_t renderer_textures_left = 1, renderer_meshes_left = 2;
 inline constexpr Fingerprint last_level_gone{0x2e6b6e0, {
     0x40,0x53,0x48,0x83,0xec,0x20,0x48,0x8b,0xd9,0xb2,0x01,0x48,0x8b,0x0d,0xfe,0x64,
     0x74,0x04,0xe8,0x09,0x48,0x38,0x01,0x48,0x8b,0x0d,0xf2,0x64,0x74,0x04,0xe8,0xad}};
