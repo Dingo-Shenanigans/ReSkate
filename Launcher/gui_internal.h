@@ -7,6 +7,7 @@
 #include "text_encoding.h"
 #include "mod_manager.h"
 #include "mod_profiles.h"
+#include "home_mods_summary.h"
 #include "mods_watch.h"
 #include "start_maps.h"
 #include "thunderstore.h"
@@ -511,7 +512,9 @@ struct Ui {
     std::array<char, 65> username{};
     std::array<char, 256> password{};
     std::array<char, 16> code{};
-    // The MOD MANAGER tile's "2 of 3 enabled", re-read every few seconds.
+    // The MOD MANAGER tile's "2 of 3 enabled", cached from the home-screen summary scan and
+    // refreshed when ModsWatch sees relevant changes, Mod Manager closes, installs settle, or
+    // a Thunderstore listing replacement is accepted.
     std::string mods_detail;
     // Its badge: updates waiting, or mods that did not load, which wins.
     std::string mods_mark;
@@ -525,21 +528,9 @@ struct Ui {
     // "Update them and play" said play: launch once the install finishes.
     // Cleared by leaving the page or by an install that failed.
     bool play_after_install{};
-    // Home-screen mod summary invalidation: refreshed on startup, on store/install/panel changes,
-    // and when ModsWatch sees filesystem activity rather than polling Mods every few seconds.
-    ModsWatch mods_watch;
-    fs::path mods_root_game_dir;
-    fs::path mods_root_dir;
-    double mods_root_checked{-100};
-    bool mods_summary_ready{};
-    bool mods_summary_dirty{true};
-    bool mods_was_open{};
-    bool mods_was_busy{};
-    bool mods_summary_store_loaded{};
-    bool mods_summary_store_was_loading{};
-    std::size_t mods_summary_store_count{};
-    double mods_dirty_at{-100};
-    double mods_checked{-100};
+    // Home-screen mod summary controller: caches the last clean summary, watches Mods/ and its
+    // parent directory, holds rescans during installs, and recomputes updates when a listing arrives.
+    HomeModsSummary mods_summary;
     // Steam display name for the name plate, re-read every few seconds.
     std::string steam_name;
     double steam_checked{-100};
@@ -569,6 +560,7 @@ struct Store {
     bool loaded{};                                   // a listing arrived (it may be empty)
     std::string error;                               // why the last fetch failed
     std::vector<thunderstore::Package> packages;
+    std::uint64_t listing_generation{};              // incremented on the UI thread when a successful listing is accepted
     double fetched{-1e9};                            // ImGui time the last fetch started
 
     // The GET MODS page.

@@ -649,7 +649,8 @@ void window_buttons(ImDrawList* draw, HWND window, ImVec2 size) {
 void frame(Launcher& launcher, const Fonts& fonts, HWND window, Ui& ui, ModsPanel& mods_panel) {
     const auto& io = ImGui::GetIO();
     const ImVec2 size = io.DisplaySize;
-    const float time = static_cast<float>(ImGui::GetTime());
+    const double now_time = ImGui::GetTime();
+    const float time = static_cast<float>(now_time);
     const auto state = launcher.snapshot();
     const bool qr_open = !state.qr.empty();
     // The Thunderstore listing loads in the background from the start, so the
@@ -686,6 +687,29 @@ void frame(Launcher& launcher, const Fonts& fonts, HWND window, Ui& ui, ModsPane
             ui.steam_offline = !launcher.settings().offline && !launcher_app::steam_signed_in();
         }
     }
+    // Update the home-screen mod summary BEFORE PLAY builds its subtitle, update badge, and click
+    // handler, so an accepted Thunderstore refresh updates ui.mods_pending before PLAY consumes it.
+    ui.mods_summary.step(
+        HomeModsSummaryInput{
+            now_time,
+            launcher.session().paths.directory,
+            ui.mods,
+            mods_panel.installing || mods_panel.removal.busy,
+            mods_panel.store.listing_generation
+        },
+        HomeModsSummary::Clock::now(),
+        [](const std::filesystem::path& game_dir) { return launcher_mods::mods_root(game_dir); },
+        [](const std::filesystem::path& data_root) { return mods::scan_mods(data_root); },
+        [&](const thunderstore::Installed& installed) { return updates(mods_panel.store, installed).size(); });
+    {
+        const auto& summary = ui.mods_summary.view();
+        ui.mods_pending = summary.pending;
+        ui.mods_enabled = summary.enabled;
+        ui.mods_mark_bad = summary.mark_bad;
+        ui.mods_mark = summary.mark;
+        ui.mods_detail = summary.detail;
+    }
+
     const bool modal = ui.settings || ui.changelog || ui.news || ui.legal.open >= 0 || ui.legal.agreement || ui.mods || ui.sign_in || qr_open || state.prompt.has_value() ||
         ui.steam_offline || state.phase == Phase::mods_broken || ui.mods_update_prompt;
 
@@ -786,73 +810,6 @@ void frame(Launcher& launcher, const Fonts& fonts, HWND window, Ui& ui, ModsPane
     if (!modal) default_focus();
     if (account_plate(draw, fonts, plate, plate_size, greet ? "Welcome, " + ui.steam_name : std::string("ReSkate"), version,
             launcher.settings().offline ? ImTextureID{} : ui.steam_avatar, !modal)) ui.settings = true;
-    const auto& game_dir = launcher.session().paths.directory;
-    const bool mods_busy = mods_panel.installing || mods_panel.removal.busy;
-    const bool store_finished = ui.mods_summary_store_was_loading && !mods_panel.store.loading;
-    const bool state_changed = (ui.mods_was_open && !ui.mods) || (ui.mods_was_busy && !mods_busy) ||
-        store_finished ||
-        ui.mods_summary_store_loaded != mods_panel.store.loaded ||
-        ui.mods_summary_store_count != mods_panel.store.packages.size();
-    // Avoid calling mods_root() (which stats ModData/ on disk) every frame while idle.
-    if (ui.mods_root_dir.empty() || ui.mods_root_game_dir != game_dir || state_changed ||
-        time - ui.mods_root_checked >= 5.0) {
-        ui.mods_root_game_dir = game_dir;
-        ui.mods_root_dir = launcher_mods::mods_root(game_dir);
-        ui.mods_root_checked = time;
-    }
-    const bool watch_reconfigured = ui.mods_watch.configure(ui.mods_root_dir);
-    if (state_changed || watch_reconfigured) {
-        ui.mods_summary_dirty = true;
-        ui.mods_dirty_at = -100;
-    }
-    ui.mods_was_open = ui.mods;
-    ui.mods_was_busy = mods_busy;
-    ui.mods_summary_store_was_loading = mods_panel.store.loading;
-    if (ui.mods_watch.poll()) {
-        // Preserve an immediate refresh sentinel (-100) so closing Mod Manager does not flash stale counts.
-        if (!(ui.mods_summary_dirty && ui.mods_dirty_at < 0)) ui.mods_dirty_at = time;
-        ui.mods_summary_dirty = true;
-    }
-    // If watching failed for any reason, fall back to a low-frequency 30 s check instead of 5 s.
-    const bool watch_fallback = !ui.mods_watch.active() && time - ui.mods_checked > 30;
-    const bool due = !ui.mods_summary_ready || watch_fallback ||
-        (ui.mods_summary_dirty && (ui.mods_dirty_at < 0 || time - ui.mods_dirty_at >= 0.35));
-    if (due && !ui.mods) {
-        std::size_t enabled_mods = 0, installed = 0;
-        const auto list = mods::scan_mods(ui.mods_root_dir.parent_path());
-        for (const auto& entry : list.entries) {
-            ++installed;
-            if (entry.enabled) ++enabled_mods;
-        }
-        // A mod the game threw out of the merge is named here, so nobody has
-        // to wonder which one stopped working. (One left out for a conflict is
-        // no fault of its own: the mod manager shows it with the mod it lost to.)
-        std::vector<std::string> dropped;
-        for (const auto& entry : list.entries) {
-            const auto excluded = list.excluded.find(entry.mod.name);
-            const bool conflict = excluded != list.excluded.end() && !excluded->second.empty() &&
-                                  excluded->second.front().starts_with("conflicts with ");
-            if (entry.enabled && ((excluded != list.excluded.end() && !conflict) || !entry.mod.outdated.empty()))
-                dropped.push_back(entry.mod.title);
-        }
-        const auto pending = updates(mods_panel.store, installed_versions(list, true)).size();
-        ui.mods_pending = pending;
-        ui.mods_enabled = enabled_mods;
-        ui.mods_mark_bad = !dropped.empty();
-        ui.mods_mark = !dropped.empty() ? std::string("NOT LOADED")
-                     : pending == 1 ? std::string("1 UPDATE")
-                     : pending ? std::format("{} UPDATES", pending)
-                     : std::string();
-        ui.mods_detail = dropped.size() == 1 ? dropped.front() + " did not load"
-                       : !dropped.empty() ? std::format("{} mods did not load", dropped.size())
-                       : installed ? std::format("{} of {} enabled", enabled_mods, installed)
-                       : std::string("Browse and install from Thunderstore");
-        ui.mods_checked = time;
-        ui.mods_summary_ready = true;
-        ui.mods_summary_dirty = false;
-        ui.mods_summary_store_loaded = mods_panel.store.loaded;
-        ui.mods_summary_store_count = mods_panel.store.packages.size();
-    }
     if (mods_tile(draw, fonts, mods_position, mods_size, !modal, ui.mods_detail, ui.mods_mark, ui.mods_mark_bad)) {
         ui.mods = true;
         mods_panel.scanned = false;
