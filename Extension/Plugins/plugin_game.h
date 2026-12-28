@@ -1739,6 +1739,13 @@ public:
     virtual std::string open_url(std::string_view /*plugin*/, const std::string& /*url*/) { return unavailable; }
     // audio.game_mute: the game's sound muted while any plugin asks. Why not, or empty.
     virtual std::string game_mute(std::string_view /*plugin*/, bool /*muted*/) { return unavailable; }
+    // Live TierManager graphics settings and per-monitor Windows HDR query (reskate.graphics).
+    virtual bool graphics_apply_tier_setting(std::string_view /*plugin*/, std::string_view /*key*/,
+                                             std::string_view /*value*/, std::string& /*error*/) { return false; }
+    virtual std::string graphics_read_tier_setting(std::string_view /*key*/) { return {}; }
+    virtual void graphics_request_tier_rebuild() {}
+    virtual std::vector<std::string> graphics_presets() { return {"Low", "Medium", "High", "Ultra"}; }
+    virtual bool graphics_monitor_windows_hdr(std::size_t /*monitor*/) { return false; }
     // Everything a plugin holds of the game (its HUD hide, nametags, binds), when it stops.
     virtual void release(std::string_view /*plugin*/) {}
 };

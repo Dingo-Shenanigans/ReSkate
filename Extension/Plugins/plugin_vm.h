@@ -378,6 +378,7 @@ private:
     friend struct PictureApi;
     friend struct ReplayApi;
     friend Game& game_of(Plugin& plugin); // plugin_api.h
+    friend bool is_authority(Plugin& plugin); // plugin_api.h
     std::uint64_t instance_{};
     struct Subcommand { std::string name, args, help; };
     struct Command { std::string help; int function{}; std::vector<Subcommand> subcommands; };

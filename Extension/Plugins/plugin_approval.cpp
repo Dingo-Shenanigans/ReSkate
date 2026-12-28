@@ -22,6 +22,7 @@ struct Capability {
 };
 constexpr Capability capabilities[] = {
     {"settings.write", "SETTINGS", Risk::red, "Change your game settings, such as volume and graphics"},
+    {"graphics", "SETTINGS", Risk::red, "Adjust live graphics settings and query display HDR"},
     {"settings.read", "SETTINGS", Risk::grey, "Read your game settings"},
     {"net.http", "WEB", Risk::red, "Send requests over the internet"},
     // Red: a file of its own folders goes wherever one of its sites says.
@@ -290,7 +291,8 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
         };
         std::vector<std::string> actions;
         if (group.category == "SETTINGS") {
-            actions.push_back(has("settings.read") && has("settings.write") ? "Read and change game settings"
+            const bool changes = has("settings.write") || has("graphics");
+            actions.push_back(has("settings.read") && changes ? "Read and change game settings"
                                : has("settings.read") ? "Read game settings" : "Change game settings");
         } else if (group.category == "WEB") {
             if (has("net.http")) actions.push_back("send requests over the internet");

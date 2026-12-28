@@ -56,6 +56,9 @@ void install_replay_api(Plugin& plugin, lua_State* L);
 
 // A web page in the player's browser, the game's sound muted and kept sign-ins (plugin_api_system.cpp).
 void install_system_api(Plugin& plugin, lua_State* L);
+// Live TierManager graphics settings, rebuild requests, and per-monitor Windows HDR queries
+// (reskate.graphics, plugin_api_graphics.cpp).
+void install_graphics_api(Plugin& plugin, lua_State* L);
 // The clips and sounds read since the last tick (reskate.animation.preload, reskate.audio.preload,
 // plugin_api_world.cpp), handed into the plugin's own and called back. Plugin::tick.
 void deliver_preloads(Plugin& plugin);
@@ -120,6 +123,8 @@ void need(lua_State* L, Plugin& plugin, const char* permission, const char* what
 Plugin& permitted(lua_State* L, const char* permission, const char* what);
 // The wider set's game (plugin_game.h) the plugin's host gives it.
 Game& game_of(Plugin& plugin);
+// Whether this VM is running on the session's authority (Side::server).
+bool is_authority(Plugin& plugin);
 // A per-second budget: `second` is when the second began and `count` the calls in it. False once
 // a call is past `most`.
 bool within(double now, double& second, int& count, int most);

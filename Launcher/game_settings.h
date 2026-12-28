@@ -62,6 +62,8 @@ const char* level_value(const Setting& setting, int level);
 // Any change makes the game's preset "Custom".
 inline constexpr char preset_name[] = "Global Graphics Quality";
 inline constexpr char preset_custom[] = "Custom";
+// Applies a graphics preset across all GRAPHICS options in base_options (0: Low .. 3: Ultra).
+std::string preset_options(std::string_view base_options, int level);
 
 // ---------------------------------------------------------------- every other setting
 
