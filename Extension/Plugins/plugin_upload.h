@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -18,6 +19,7 @@ inline constexpr std::size_t piece = 1u << 20;
 std::string each_piece(const std::filesystem::path& file, std::uint64_t offset, std::uint64_t length,
                        const std::function<bool(std::string_view)>& each);
 // The base64 of the part's MD5, as the Content-MD5 header has it, read the same way. Empty where it
-// cannot be made (not Windows, or the file cannot be read).
-std::string content_md5(const std::filesystem::path& file, std::uint64_t offset, std::uint64_t length);
+// cannot be made (not Windows, or the file cannot be read), or when `cancelled` is set meanwhile.
+std::string content_md5(const std::filesystem::path& file, std::uint64_t offset, std::uint64_t length,
+                        const std::atomic<bool>* cancelled = nullptr);
 }

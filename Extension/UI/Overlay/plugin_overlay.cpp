@@ -246,6 +246,7 @@ void draw_plugin_screen() {
             if (w.kind == plugin_ui::Widget::Kind::card) folded = false;
             ImGui::PushID(item++);
             plugin_ui::Action action{screen->plugin, screen->title, w.id};
+            action.kind = w.kind;
             bool acted = false;
             using Kind = plugin_ui::Widget::Kind;
             switch (w.kind) {

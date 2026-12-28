@@ -87,6 +87,7 @@ void draw_widgets(SkateMenu& menu, const plugin_ui::Panel& panel, double now) {
             if (open != w.on && !sent) {
                 plugin_ui::Action action{panel.plugin, panel.title, w.id};
                 action.on = open;
+                action.kind = plugin_ui::Widget::Kind::section;
                 plugin_ui::act(std::move(action));
                 all[id] = Edit{open, 0, 0, now};
             }
@@ -101,6 +102,7 @@ void draw_widgets(SkateMenu& menu, const plugin_ui::Panel& panel, double now) {
             action.plugin = panel.plugin;
             action.panel = panel.title;
             action.widget = w.id;
+            action.kind = w.kind;
             plugin_ui::act(std::move(action));
             remembered.at = now;
             all[key] = remembered;

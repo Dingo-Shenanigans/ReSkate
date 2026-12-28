@@ -170,7 +170,7 @@ struct MoreApi {
         if (issued) {
             need(L, plugin, "net.upload", "a web request's issued_by");
             if (method != "PUT") luaL_error(L, "a request with issued_by is a PUT");
-            for (const char* field : {"body", "headers", "follow", "to_file"}) {
+            for (const char* field : {"body", "headers", "content_type", "follow", "to_file"}) {
                 const bool given = lua_getfield(L, 1, field) != LUA_TNIL;
                 lua_pop(L, 1);
                 if (given) luaL_error(L, "a request with issued_by has no %s", field);
@@ -193,7 +193,7 @@ struct MoreApi {
                 if (lua_type(L, -2) != LUA_TSTRING || (lua_type(L, -1) != LUA_TSTRING && lua_type(L, -1) != LUA_TTABLE))
                     luaL_error(L, "headers are names and their values, both text");
                 std::string name = lua_tostring(L, -2), lower;
-                const std::string value = lua_istable(L, -1) ? secret_header(L, plugin, host) : checked_text(L, -1, 4096, "a header's value");
+                std::string value = lua_istable(L, -1) ? secret_header(L, plugin, host) : checked_text(L, -1, 4096, "a header's value");
                 if (name.empty() || name.size() > 64) luaL_error(L, "a header's name is 1 to 64 characters");
                 for (const char c : name) {
                     const bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
@@ -205,7 +205,7 @@ struct MoreApi {
                 for (const char c : value)
                     if (c < 0x20 || c > 0x7e) luaL_error(L, "a header's value is printable text");
                 if (request.headers.size() >= 16) luaL_error(L, "a web request has at most 16 headers");
-                request.headers.emplace_back(std::move(name), value);
+                request.headers.emplace_back(std::move(name), std::move(value));
                 lua_pop(L, 1);
             }
         }
@@ -242,6 +242,7 @@ struct MoreApi {
             const double offset = number_option(L, 1, "offset", 0, 0, static_cast<double>(size), "offset is within the file");
             const double length = number_option(L, 1, "length", static_cast<double>(size) - offset, 0, static_cast<double>(size) - offset,
                                                 "length ends within the file");
+            if (offset != std::floor(offset) || length != std::floor(length)) luaL_error(L, "offset and length are whole bytes");
             if (length > static_cast<double>(upload::most_part)) luaL_error(L, "at most 1 GB of a file is sent in one request");
             request.body_offset = static_cast<std::uint64_t>(offset);
             request.body_length = static_cast<std::uint64_t>(length);
@@ -256,7 +257,7 @@ struct MoreApi {
             luaL_error(L, "more than %d web requests in a minute", plugin.limits_.http_per_minute);
         if (static_cast<int>(plugin.http_pending_.size()) >= plugin.limits_.http_in_flight)
             luaL_error(L, "more than %d web requests waiting for an answer", plugin.limits_.http_in_flight);
-        const auto id = plugin.next_http_++;
+        const auto id = plugin.services_.next_http_id(plugin.id());
         request.id = id;
         if (!plugin.services_.http(std::move(request))) {
             lua_pushnil(L);

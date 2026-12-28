@@ -11,18 +11,24 @@ namespace dingosdk::plugins::secrets {
 namespace {
 constexpr std::size_t most_file = 256u << 10;
 
-Json read(const std::filesystem::path& file) {
+// The sign-ins kept: none when there is no file yet; nothing at all when there is one that cannot be
+// opened or read (another program has it open, or it was cut short), so that a set or forget never
+// writes over the others.
+std::optional<Json> read(const std::filesystem::path& file) {
     try {
+        std::error_code error;
+        if (!std::filesystem::exists(file, error)) return error ? std::nullopt : std::optional<Json>(Json::object());
         std::ifstream in(file, std::ios::binary);
-        if (!in) return Json::object();
+        if (!in) return std::nullopt;
         std::string text(most_file + 1, '\0');
         in.read(text.data(), static_cast<std::streamsize>(text.size()));
         text.resize(static_cast<std::size_t>(in.gcount()));
-        if (text.size() > most_file) return Json::object();
+        if (text.size() > most_file) return std::nullopt;
         auto json = Json::parse(text, {most_file, 4, 1024});
-        return json.is_object() ? json : Json::object();
+        if (!json.is_object()) return std::nullopt;
+        return json;
     } catch (const std::exception&) {
-        return Json::object();
+        return std::nullopt;
     }
 }
 
@@ -45,7 +51,7 @@ std::string write(const std::filesystem::path& file, const Json& json) {
     return {};
 }
 
-std::string to_hex(const unsigned char* data, std::size_t size) {
+[[maybe_unused]] std::string to_hex(const unsigned char* data, std::size_t size) {
     constexpr char digits[] = "0123456789abcdef";
     std::string out;
     out.reserve(size * 2);
@@ -84,7 +90,7 @@ std::string unprotect(std::string_view hex, std::string_view plugin) {
     if (bytes.empty()) return {};
     DATA_BLOB in = blob(bytes), entropy = blob(plugin), out{};
     if (!CryptUnprotectData(&in, nullptr, &entropy, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) return {};
-    std::string value(reinterpret_cast<const char*>(out.pbData), out.cbData);
+    std::string value(reinterpret_cast<const char*>(out.pbData), out.cbData); // (wiped by Secret)
     SecureZeroMemory(out.pbData, out.cbData);
     LocalFree(out.pbData);
     return value;
@@ -98,7 +104,9 @@ std::string unprotect(std::string_view, std::string_view) { return {}; }
 std::string set(const std::filesystem::path& file, std::string_view plugin, std::string_view name, const Secret& secret) {
     const auto data = protect(secret.value, plugin);
     if (data.empty()) return "a sign-in cannot be kept here";
-    auto json = read(file);
+    auto kept = read(file);
+    if (!kept) return "the sign-ins kept cannot be read now";
+    auto& json = *kept;
     if (!json.contains(std::string(name)) && json.items().size() >= most_secrets) return "a plugin keeps at most 8 sign-ins";
     auto hosts = Json::array();
     for (const auto& host : secret.hosts) hosts.push_back(host);
@@ -110,7 +118,9 @@ std::string set(const std::filesystem::path& file, std::string_view plugin, std:
 }
 
 std::optional<Secret> get(const std::filesystem::path& file, std::string_view plugin, std::string_view name) {
-    const auto json = read(file);
+    const auto kept = read(file);
+    if (!kept) return std::nullopt;
+    const auto& json = *kept;
     const std::string key(name);
     if (!json.contains(key)) return std::nullopt;
     const auto& record = json.at(key);
@@ -127,8 +137,9 @@ std::optional<Secret> get(const std::filesystem::path& file, std::string_view pl
 }
 
 std::string forget(const std::filesystem::path& file, std::string_view name) {
-    auto json = read(file);
-    if (!json.erase(name)) return {};
-    return write(file, json);
+    auto kept = read(file);
+    if (!kept) return "the sign-ins kept cannot be read now";
+    if (!kept->erase(name)) return {};
+    return write(file, *kept);
 }
 }

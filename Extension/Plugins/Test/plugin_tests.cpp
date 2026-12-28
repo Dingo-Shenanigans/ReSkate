@@ -10,6 +10,7 @@
 #include "Extension/Multiplayer/Hud/game_ui_state.h"
 #include "Extension/Objects/placement_geometry.h"
 #include "Extension/Plugins/plugin_manifest.h"
+#include "Extension/Plugins/plugin_secrets.h"
 #include "Extension/Plugins/plugin_upload.h"
 #include "Extension/Music/game_mute.h"
 #include "Extension/Plugins/plugin_server_scope.h"
@@ -35,6 +36,7 @@
 #include "Extension/Localization/text_overrides.h"
 #include "miniz.h" // the tests pack the zips they hand the unpacker
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <thread>
 #include <cmath>
@@ -2494,6 +2496,12 @@ Status status_of(const Host& host, std::string_view id) {
     for (const auto& status : host.status()) if (status.id == id) return status;
     throw std::runtime_error("no plugin " + std::string(id));
 }
+// A player's action on a widget of `kind`, as the menu and screens send it.
+plugin_ui::Action of(plugin_ui::Action action, plugin_ui::Widget::Kind kind) {
+    action.kind = kind;
+    return action;
+}
+
 void ticks(Host& host, TestEnvironment& environment, int count) {
     for (int i = 0; i < count; ++i) {
         environment.now += 16.7;
@@ -9624,8 +9632,10 @@ void plugins_have_menu_panels() {
               environment.panels[0].widgets[7].kind == plugin_ui::Widget::Kind::bar && environment.panels[0].widgets[7].value == 0.25f,
           "Then its panel is built\n" + environment.all());
     using A = plugin_ui::Action;
-    environment.actions = {A{"panels", "Settings", "go"}, A{"panels", "Settings", "on", true}, A{"panels", "Settings", "speed", false, 99},
-                           A{"panels", "Settings", "mode", false, 0, 3}, A{"someone", "Settings", "go"}};
+    using K = plugin_ui::Widget::Kind;
+    environment.actions = {of(A{"panels", "Settings", "go"}, K::button), of(A{"panels", "Settings", "on", true}, K::toggle),
+                           of(A{"panels", "Settings", "speed", false, 99}, K::slider), of(A{"panels", "Settings", "mode", false, 0, 3}, K::dropdown),
+                           of(A{"someone", "Settings", "go"}, K::button)};
     ticks(host, environment, 10);
     host.run_console("state");
     check(environment.logged("state 1 true 10.0 3"), "What the player did reaches it, the slider held in its range\n" + environment.all());
@@ -9887,10 +9897,12 @@ void plugins_have_pages() {
               w[12].help == "Folds away" && w[13].kind == K::list && w[13].choices.size() == 4 && w[13].chosen == 0 && w[13].rows == 6,
           "and a row of buttons with one lit, a text field, a colour, a stepper, a section and a list");
     using A = plugin_ui::Action;
-    environment.actions = {A{"pages", "Tools", "tabs", false, 0, 2}, A{"pages", "Tools", "on", true}, A{"pages", "Tools", "strength", false, 75},
-                           A{"pages", "Tools", "sizes", false, 0, 3}, A{"pages", "Tools", "name", false, 0, 0, "Deck"},
-                           A{"pages", "Tools", "tint", false, 0, 0, "", {0, 0.5f, 1}}, A{"pages", "Tools", "count", false, 7.3f},
-                           A{"pages", "Tools", "more", false}, A{"pages", "Tools", "pick", false, 0, 2}};
+    environment.actions = {of(A{"pages", "Tools", "tabs", false, 0, 2}, K::tabs), of(A{"pages", "Tools", "on", true}, K::toggle),
+                           of(A{"pages", "Tools", "strength", false, 75}, K::slider), of(A{"pages", "Tools", "sizes", false, 0, 3}, K::buttons),
+                           of(A{"pages", "Tools", "name", false, 0, 0, "Deck"}, K::text),
+                           of(A{"pages", "Tools", "tint", false, 0, 0, "", {0, 0.5f, 1}}, K::colour),
+                           of(A{"pages", "Tools", "count", false, 7.3f}, K::stepper), of(A{"pages", "Tools", "more", false}, K::section),
+                           of(A{"pages", "Tools", "pick", false, 0, 2}, K::list)};
     ticks(host, environment, 10);
     host.run_console("state");
     check(environment.logged("state 2 true 75 3 Deck 0.5 7.5 false 2"),
@@ -11455,7 +11467,7 @@ void the_wider_set_reaches_the_game() {
     const auto screen = std::find_if(environment.panels.begin(), environment.panels.end(), [](const auto& p) { return p.screen; });
     check(screen != environment.panels.end() && screen->title == "Big" && screen->widgets.size() == 2 && !screen->covers,
           "Its open screen is built, without the menu, not covering the window unless asked");
-    environment.actions = {plugin_ui::Action{"wide", "Big", "ok"}};
+    environment.actions = {of(plugin_ui::Action{"wide", "Big", "ok"}, plugin_ui::Widget::Kind::button)};
     ticks(host, environment, 10);
     check(environment.logged("[wide] screen ok"), "and answers its widgets");
     environment.actions = {plugin_ui::Action{"wide", "Big", plugin_ui::close_widget}};
@@ -11604,6 +11616,7 @@ void a_plugin_opens_its_own_pages_in_the_browser() {
                 local ok, why = reskate.ui.open_url("https://thunderstore.io/toggle")
                 reskate.log("toggle " .. tostring(ok) .. " " .. tostring(why))
             end
+            if ui:button("sneak", "Sneak") then reskate.log("sneak " .. tostring(reskate.ui.open_url("https://thunderstore.io/sneak"))) end
             if ui:button("open", "Open") then
                 reskate.log("first " .. tostring(reskate.ui.open_url("https://THUNDERSTORE.io/c/reskate/")))
                 local again, why = reskate.ui.open_url("https://thunderstore.io/x")
@@ -11628,11 +11641,19 @@ void a_plugin_opens_its_own_pages_in_the_browser() {
           "Not while its page is built without a press\n" + environment.all());
     plugin_ui::Action flag{"linker", "Links", "flag"};
     flag.on = true;
-    environment.actions.push_back(flag);
+    environment.actions.push_back(of(flag, plugin_ui::Widget::Kind::toggle));
     ticks(host, environment, 7); // (pages are built ten times a second)
     check(game.opened_urls.empty() && environment.logged("toggle false a web page opens only when the player presses one of the plugin's buttons"),
           "Setting a toggle is not a press\n" + environment.all());
-    environment.actions.push_back({"linker", "Links", "open"});
+    // What a section sends when the plugin folds it by itself, and a toggle's, under a button's id: neither
+    // is that button's press.
+    plugin_ui::Action folded{"linker", "Links", "sneak"};
+    folded.on = true;
+    environment.actions.push_back(of(folded, plugin_ui::Widget::Kind::section));
+    environment.actions.push_back(of(folded, plugin_ui::Widget::Kind::toggle));
+    ticks(host, environment, 7);
+    check(game.opened_urls.empty() && !environment.logged("sneak "), "Another widget's action under a button's id is no press\n" + environment.all());
+    environment.actions.push_back(of({"linker", "Links", "open"}, plugin_ui::Widget::Kind::button));
     ticks(host, environment, 7);
     check(game.opened_urls == std::vector<std::string>{"https://THUNDERSTORE.io/c/reskate/"} && environment.logged("first true") &&
               environment.logged("again false a web page was just opened"),
@@ -11699,6 +11720,7 @@ void two_plugins_mute_the_game_and_stop() {
 }
 
 // secrets: kept for its own hosts, sent only there in a header, never read back.
+#ifdef _WIN32
 void a_plugin_keeps_sign_ins_it_cannot_read() {
     TestEnvironment environment;
     Host host(environment, Side::client);
@@ -11768,6 +11790,27 @@ void a_plugin_keeps_sign_ins_it_cannot_read() {
     check(host.run_console("flood") && environment.logged("too many file calls in a second"),
           "Past the file calls a second, has and fingerprint are errors, never taken for no sign-in\n" + environment.all());
 }
+#endif
+
+// A secrets.json that cannot be read now (cut short, or another program's) is never written over by a
+// set or forget, which would lose every other sign-in in it.
+void kept_sign_ins_are_never_written_over_when_unreadable() {
+    namespace secrets = dingosdk::plugins::secrets;
+    const auto file = scratch / "secrets-broken" / "secrets.json";
+    write(file, R"({"token": {"hosts": ["thunderstore.io"], "data": "0102)");
+    secrets::Secret secret;
+    secret.value = "new";
+    secret.hosts = {"thunderstore.io"};
+    check(!secrets::set(file, "keeper", "other", secret).empty() && !secrets::forget(file, "token").empty() &&
+              !secrets::get(file, "keeper", "token"),
+          "A file that cannot be read is no sign-ins, and neither set nor forget goes on");
+    std::ifstream in(file, std::ios::binary);
+    const std::string after((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    check(after == R"({"token": {"hosts": ["thunderstore.io"], "data": "0102)", "and it is left as it was");
+    std::string text = "sign-in";
+    secrets::wipe(text);
+    check(text.empty(), "A sign-in's text is wiped");
+}
 
 // net.upload: a file of its folders sent to an address the answer to one of its requests named.
 void a_plugin_uploads_a_file_where_its_site_says() {
@@ -11785,6 +11828,7 @@ void a_plugin_uploads_a_file_where_its_site_says() {
         local issued = reskate.http.request({url = "https://thunderstore.io/initiate/", method = "POST", body = "{}"}, function(status, body)
             reskate.log("issued " .. status)
         end)
+        local broken = reskate.http.request({url = "https://thunderstore.io/initiate/", method = "POST", body = "{}"}, function() end)
         reskate.console.command("put", "", function()
             local part = "https://storage.example.net/b/part1?sig=abc&n=1"
             assert(not pcall(reskate.http.request, {url = "https://storage.example.net/elsewhere", method = "PUT", issued_by = issued, body_file = "pack.zip"},
@@ -11799,6 +11843,12 @@ void a_plugin_uploads_a_file_where_its_site_says() {
             assert(not pcall(reskate.http.request, {url = part, method = "PUT", issued_by = 1.5, body_file = "pack.zip"}, function() end), "an id")
             assert(not pcall(reskate.http.request, {url = part, method = "PUT", issued_by = issued, body_file = "pack.zip",
                                                     headers = {X = "y"}}, function() end), "nothing of the plugin's beside it")
+            assert(not pcall(reskate.http.request, {url = part, method = "PUT", issued_by = issued, body_file = "pack.zip",
+                                                    content_type = "text/plain"}, function() end), "not even a content type")
+            assert(not pcall(reskate.http.request, {url = part, method = "PUT", issued_by = issued, body_file = "pack.zip", offset = 1.5, length = 10},
+                             function() end), "whole bytes")
+            assert(not pcall(reskate.http.request, {url = part, method = "PUT", issued_by = broken, body_file = "pack.zip"}, function() end),
+                   "never an answer that broke off")
             assert(not pcall(reskate.http.request, {url = part, method = "POST", issued_by = issued, body_file = "pack.zip"}, function() end), "a PUT")
             assert(not pcall(reskate.http.request, {url = part, method = "PUT", issued_by = issued, body = "x"}, function() end), "a file")
             assert(not pcall(reskate.http.request, {url = part, method = "PUT", issued_by = issued + 7, body_file = "pack.zip"}, function() end),
@@ -11823,7 +11873,9 @@ void a_plugin_uploads_a_file_where_its_site_says() {
     )"}})});
     running(host, "uploader", environment);
     check(environment.logged("[noupload] upload refused"), "No upload without net.upload\n" + environment.all());
-    check(environment.requests.size() == 1, "The first request is made");
+    check(environment.requests.size() == 2, "The first requests are made");
+    const std::string named = R"({"upload_urls": [{"url": "https:\/\/storage.example.net\/b\/part1?sig=abc&n=1"}]})";
+    environment.responses.push_back({environment.requests[1].id, "uploader", 200, named, "its answer broke off"});
     environment.responses.push_back({environment.requests[0].id, "uploader", 201,
                                      R"({"user_media": {"uuid": "u"}, "upload_urls": [{"url": "https:\/\/storage.example.net\/b\/part1?sig=abc&n=1", "offset": 0},
                                          {"url": "https:\/\/evil.example.org\/x"}, {"url": "https:\/\/evil.com?.example.net\/x"},
@@ -11833,8 +11885,8 @@ void a_plugin_uploads_a_file_where_its_site_says() {
     const bool ran = host.run_console("put");
     std::filesystem::current_path(before);
     check(ran && environment.logged("put sent"), "The part goes where the answer said\n" + environment.all());
-    check(environment.requests.size() == 2, "One part was sent");
-    const auto& put = environment.requests[1];
+    check(environment.requests.size() == 3, "One part was sent");
+    const auto& put = environment.requests[2];
     check(put.method == "PUT" && put.host == "storage.example.net" && put.path == "/b/part1?sig=abc&n=1" && put.headers.empty() && put.body.empty() &&
               put.body_file == std::filesystem::path("data") / "uploader" / "pack.zip" && put.body_offset == 100 && put.body_length == 500 &&
               put.content_md5 && !put.follow,
@@ -11847,8 +11899,19 @@ void a_plugin_uploads_a_file_where_its_site_says() {
     for (const std::string_view good : {"storage.example.net", "a-b.example.net", "x1.y2.example.net"}) check(host_name(good), "A host name");
     for (const std::string_view bad : {"", "example", "evil.com?.example.net", "evil.com#.example.net", "evil.com\\.example.net", "a..example.net",
                                        ".example.net", "example.net.", "-a.example.net", "a-.example.net", "evil_host.example.net", "Example.net",
-                                       "example.net:443", "user@example.net"})
+                                       "example.net:443", "user@example.net", "127.0.0.1", "192.168.1.1", "10.0.0.1", "1.2.3.4"})
         check(!host_name(bad), "Not a host name: " + std::string(bad));
+    check(host_name("1.example.net") && host_name("example.co1"), "Digits are fine where the last label has a letter");
+    for (const auto* ip : {R"("domains": ["127.0.0.1"])", R"("domains": ["thunderstore.io"], "upload_hosts": ["*.0.1"])",
+                           R"("domains": ["thunderstore.io"], "upload_hosts": ["192.168.1.1"])"}) {
+        bool refused = false;
+        try {
+            (void)parse_manifest(std::string(R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["net.http", "links", "net.upload"], )") + ip + "}");
+        } catch (const std::exception&) {
+            refused = true;
+        }
+        check(refused, std::string("An IP address is no site of a plugin's: ") + ip);
+    }
     const auto uploads = parse_manifest(R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["net.http", "net.upload"],
                                             "domains": ["thunderstore.io"], "upload_hosts": ["*.example.net", "one.example.org"]})");
     check(upload_host_allowed(uploads, "storage.example.net") && upload_host_allowed(uploads, "one.example.org") &&
@@ -11883,13 +11946,77 @@ void an_upload_is_read_from_its_file_a_piece_at_a_time() {
           "A part past the file's end is refused");
     check(!upload::each_piece(scratch / "no-such-file.bin", 0, 1, [](std::string_view) { return true; }).empty(), "A missing file is refused");
     check(!upload::each_piece(file, 0, upload::most_part + 1, [](std::string_view) { return true; }).empty(), "More than a request may send is refused");
+#ifdef _WIN32 // (BCrypt)
     // (Worked out apart, with Python's hashlib.)
     check(upload::content_md5(file, offset, length) == "mDxKOQeFGUhhJjZlZyJvxg==", "The part's MD5, across pieces, in base64");
+    std::atomic<bool> cancelled{true};
+    check(upload::content_md5(file, offset, length, &cancelled).empty(), "A request given up stops its MD5");
     const auto fox = scratch / "upload-fox.txt";
     write(fox, "xxThe quick brown fox jumps over the lazy dogyy");
     check(upload::content_md5(fox, 2, 43) == "nhB9nTcrtoJr2B01QqQZ1g==" && upload::content_md5(fox, 0, 0) == "1B2M2Y8AsgTpgAmY7PhCfg==",
           "The MD5 of a known text, and of nothing");
     check(upload::content_md5(fox, 40, 100).empty(), "No MD5 for a part the file does not hold");
+#endif
+}
+
+// A plugin that stops gives up its web requests still going (an upload stops sending), and the next
+// copy of it numbers its requests on from there: an answer to the old one is never taken for its own.
+void a_stopped_plugins_web_requests_are_given_up() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    const auto asker = package("asker", {{manifest_file, R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["net.http"], "domains": ["thunderstore.io"]})"},
+                                         {"plugin/main.lua", R"(
+        reskate.http.request({url = "https://thunderstore.io/a"}, function(status) reskate.log("answered " .. status) end)
+    )"}});
+    host.apply({asker});
+    running(host, "asker", environment);
+    check(environment.requests.size() == 1 && environment.requests[0].id == 1, "It asks");
+    host.apply({});
+    check(environment.http_cancelled == std::vector<std::uint64_t>{1}, "Stopped, its request still going is given up\n" + environment.all());
+    host.apply({package("asker", {{manifest_file, R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["net.http"], "domains": ["thunderstore.io"]})"},
+                                  {"plugin/main.lua", R"(
+        reskate.http.request({url = "https://thunderstore.io/a"}, function(status) reskate.log("answered " .. status) end)
+    )"}}, "2")});
+    running(host, "asker", environment);
+    check(environment.requests.size() == 2 && environment.requests[1].id == 2, "The next copy's request has a number of its own");
+    environment.responses.push_back({1, "asker", 0, {}, "it was given up", {}});
+    ticks(host, environment, 1);
+    check(!environment.logged("answered"), "and the old one's answer reaches nobody\n" + environment.all());
+}
+
+// The server copy of a plugin (on a game the player hosts, on the same PC) never opens a page, mutes
+// the game or keeps a sign-in: those are the player's own.
+void the_server_copy_never_reaches_the_players_pc() {
+    TestEnvironment environment;
+    Host server(environment, Side::server);
+    server.apply({package("both", {{manifest_file, R"({"api": 1, "entry": "plugin/main.lua", "side": "both",
+                                                      "permissions": ["links", "secrets", "audio.game_mute", "net.http"], "domains": ["thunderstore.io"]})"},
+                                   {"plugin/main.lua", R"(
+        for name, call in {open_url = function() return reskate.ui.open_url("https://thunderstore.io/") end,
+                           game_mute = function() return reskate.audio.game_mute(true) end,
+                           set = function() return reskate.secrets.set("token", "abc", {"thunderstore.io"}) end,
+                           has = function() return reskate.secrets.has("token") end} do
+            local ok, why = pcall(call)
+            assert(not ok and tostring(why):find("server copy"), name .. ": " .. tostring(why))
+        end
+        reskate.log("server refused")
+    )"}})});
+    running(server, "both", environment);
+    check(environment.logged("[both] server refused") && environment.fake.mutes.empty(), "Refused on the server\n" + environment.all());
+}
+
+// The note of what ReSkate muted: written whole, read back, gone when nothing is muted; a mute is
+// refused where it cannot be written.
+void the_mute_note_lists_what_was_muted() {
+    namespace game_mute = dingosdk::game_mute;
+    const auto note = scratch / "mute" / "plugin_muted_sounds.txt";
+    std::filesystem::remove_all(note.parent_path());
+    check(!game_mute::read_note(note), "No note: nothing muted");
+    const std::set<std::wstring> ids{L"{0.0.0.00000000}.{a}|\\Device\\Skate.exe%b{00000000-0000-0000-0000-000000000000}", L"{0.0.0.00000000}.{b}|two"};
+    check(game_mute::write_note(note, ids) && game_mute::read_note(note) == ids, "The sessions muted are written down and read back");
+    check(game_mute::write_note(note, {}) && !std::filesystem::exists(note), "Nothing muted: the note goes");
+    write(scratch / "mute" / "a-file", "x");
+    check(!game_mute::write_note(scratch / "mute" / "a-file" / "note.txt", ids), "Where it cannot be written, it says so");
 }
 
 void timers_run_when_due() {
@@ -12508,9 +12635,15 @@ int main() {
         run(a_plugin_opens_its_own_pages_in_the_browser);
         run(a_plugin_mutes_the_game);
         run(two_plugins_mute_the_game_and_stop);
+#ifdef _WIN32 // (sign-ins are kept with DPAPI)
         run(a_plugin_keeps_sign_ins_it_cannot_read);
+#endif
+        run(kept_sign_ins_are_never_written_over_when_unreadable);
         run(a_plugin_uploads_a_file_where_its_site_says);
         run(an_upload_is_read_from_its_file_a_piece_at_a_time);
+        run(a_stopped_plugins_web_requests_are_given_up);
+        run(the_server_copy_never_reaches_the_players_pc);
+        run(the_mute_note_lists_what_was_muted);
         run(the_skater_surface_sound_is_set_for_some_fields);
         run(the_skater_air_and_foot_sounds_are_kept_quiet_and_given_back);
         run(the_games_background_is_kept_quiet_and_given_back);

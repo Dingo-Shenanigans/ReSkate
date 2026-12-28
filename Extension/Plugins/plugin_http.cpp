@@ -1,4 +1,5 @@
 #include "plugin_http.h"
+#include "plugin_secrets.h"
 #include "plugin_upload.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -83,6 +84,11 @@ struct Handle {
     HINTERNET value{};
     ~Handle() { if (value) WinHttpCloseHandle(value); }
 };
+// The headers as they are sent, a kept sign-in among them: overwritten when done with.
+struct WipedText {
+    std::wstring text;
+    ~WipedText() { SecureZeroMemory(text.data(), text.size() * sizeof(wchar_t)); }
+};
 // One header of the answer as text, or empty.
 std::string header(HINTERNET call, DWORD which) {
     DWORD size = 0;
@@ -156,9 +162,9 @@ HttpResponse run(const HttpRequest& request, Going& state) {
     const bool from_file = !request.body_file.empty();
     std::string digest;
     if (from_file && request.content_md5) {
-        digest = upload::content_md5(request.body_file, request.body_offset, request.body_length);
+        digest = upload::content_md5(request.body_file, request.body_offset, request.body_length, &state.cancelled);
         if (digest.empty()) {
-            response.error = "the file to send cannot be read";
+            response.error = state.cancelled.load() ? "it was given up" : "the file to send cannot be read";
             return response;
         }
     }
@@ -188,7 +194,8 @@ HttpResponse run(const HttpRequest& request, Going& state) {
         WinHttpSetOption(call.value, WINHTTP_OPTION_DISABLE_FEATURE, &off, sizeof(off));
         DWORD logon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
         WinHttpSetOption(call.value, WINHTTP_OPTION_AUTOLOGON_POLICY, &logon, sizeof(logon));
-        std::wstring headers;
+        WipedText sent_headers;
+        auto& headers = sent_headers.text;
         const bool sends_body = method != "GET" && method != "HEAD";
         if (sends_body && !request.content_type.empty()) headers = L"Content-Type: " + wide(request.content_type) + L"\r\n";
         if (own_host)
@@ -219,9 +226,14 @@ HttpResponse run(const HttpRequest& request, Going& state) {
                                        body_size, total, 0);
         if (sent && sends_body && from_file) {
             const auto why = upload::each_piece(request.body_file, request.body_offset, request.body_length, [&](std::string_view bytes) {
-                if (state.cancelled.load()) return false;
-                DWORD written = 0;
-                return WinHttpWriteData(call.value, bytes.data(), static_cast<DWORD>(bytes.size()), &written) && written == bytes.size();
+                // (WinHTTP may take less than it was given: the rest is written after it.)
+                while (!bytes.empty()) {
+                    if (state.cancelled.load()) return false;
+                    DWORD written = 0;
+                    if (!WinHttpWriteData(call.value, bytes.data(), static_cast<DWORD>(bytes.size()), &written) || !written) return false;
+                    bytes.remove_prefix(std::min<std::size_t>(written, bytes.size()));
+                }
+                return true;
             });
             if (!why.empty()) {
                 response.error = state.cancelled.load() ? "it was given up" : why;
@@ -350,13 +362,14 @@ bool start(HttpRequest request) noexcept {
             std::lock_guard lock(mutex);
             live[{request.plugin, request.id}] = state;
         }
-        std::thread([request = std::move(request), state] {
+        std::thread([request = std::move(request), state]() mutable {
             HttpResponse response;
             try {
                 response = run(request, *state);
             } catch (const std::exception& error) {
                 response = {request.id, request.plugin, 0, {}, error.what()};
             }
+            for (auto& header : request.headers) secrets::wipe(header.second); // (a kept sign-in may be one)
             {
                 std::lock_guard lock(mutex);
                 live.erase({request.plugin, request.id});

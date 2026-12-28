@@ -234,11 +234,21 @@ public:
     // answer then says so.
     virtual std::optional<HttpProgress> http_progress(std::string_view /*plugin*/, std::uint64_t /*id*/) { return std::nullopt; }
     virtual void http_cancel(std::string_view /*plugin*/, std::uint64_t /*id*/) {}
+    // The number of the plugin's next web request: new across its reloads, so the answer to a request
+    // an earlier copy of it made never reaches the next copy as one of its own.
+    std::uint64_t next_http_id(std::string_view plugin) {
+        auto found = http_ids_.find(plugin);
+        if (found == http_ids_.end()) found = http_ids_.emplace(std::string(plugin), 0).first;
+        return ++found->second;
+    }
     // The wider set's game (plugin_game.h).
     virtual Game& game() = 0;
     // Whether this is the session's authority: plugins' server copies, on the lobby's host or the
     // dedicated server.
     virtual bool authority() = 0;
+
+private:
+    std::map<std::string, std::uint64_t, std::less<>> http_ids_;
 };
 
 enum class State { loading, running, stopped };
@@ -581,7 +591,7 @@ private:
     std::deque<std::pair<std::uint64_t, std::string>> upload_answers_;
     std::map<std::uint64_t, std::pair<std::string, double>> upload_used_; // its answer, when it was first used
     std::set<std::uint64_t> upload_requests_;
-    double opened_url_ms_{}; // ui.open_url: when it last opened one
+    double opened_url_ms_{-1e9}; // ui.open_url: when it last opened one
     bool pressed_{};          // links: the build going on has a press of one of this plugin's buttons in it
     double muted_ms_{-1e9};   // audio.game_mute: when it last changed
     bool muting_{};           // ...and whether it asks for it now
@@ -601,7 +611,6 @@ private:
     std::vector<PanelEntry> screens_;
     std::string open_screen_;
     std::vector<double> http_sent_;
-    std::uint64_t next_http_{1};
 
     std::map<std::string, std::vector<int>, std::less<>> handlers_;
     std::map<int, Timer> timers_;

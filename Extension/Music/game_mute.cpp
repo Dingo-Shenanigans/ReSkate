@@ -6,11 +6,10 @@
 #include <wrl/client.h>
 #include <chrono>
 #include <condition_variable>
-#include <fstream>
-#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace dingosdk::game_mute {
 namespace {
@@ -23,12 +22,14 @@ struct Sound {
     std::condition_variable wake;
     bool wanted{}; // muted, as asked
     bool worker{}; // the thread that does it is running
-    // The marker from an earlier run (the game ended muted): -1 not looked for yet, 1 found
-    // and not dealt with yet, 0 none. `stale_tries`: how often its sound was looked for (none so early in a start).
-    int stale{-1}, stale_tries{};
-    std::filesystem::path marker;
-    // The sessions muted here, by their instance id, and whether each was muted already (left muted when put back).
-    std::map<std::wstring, bool> muted;
+    std::filesystem::path note;
+    // The sessions ReSkate muted and has not put back yet, this run's and any an earlier run left, as the
+    // note has them. Only the worker changes it (and start, before there is one).
+    std::set<std::wstring> owed;
+    // Looks for owed sessions that were not there (a device unplugged, or a sound the game has not started
+    // yet): after 40 the rest are left in the note, for the next start.
+    int misses{};
+    bool earlier{}; // what is owed was left by an earlier run
 };
 Sound& sound() {
     static auto* s = new Sound;
@@ -48,7 +49,8 @@ bool under_wine() noexcept {
 }
 
 namespace {
-// Every audio session of this process on every playback device, given to `each` with its instance id.
+// Every audio session of this process on every playback device, given to `each` with its session
+// identifier: the name Windows keeps its volume and mute under from one run to the next.
 template <typename Each> void our_sessions(Each&& each) {
     ComPtr<IMMDeviceEnumerator> devices;
     ComPtr<IMMDeviceCollection> outputs;
@@ -75,71 +77,78 @@ template <typename Each> void our_sessions(Each&& each) {
             DWORD owner{};
             LPWSTR id{};
             if (FAILED(sessions->GetSession(i, &control)) || FAILED(control.As(&detail)) || FAILED(detail->GetProcessId(&owner)) || owner != self ||
-                FAILED(control.As(&volume)) || FAILED(detail->GetSessionInstanceIdentifier(&id)) || !id)
+                FAILED(control.As(&volume)) || FAILED(detail->GetSessionIdentifier(&id)) || !id)
                 continue;
-            std::wstring instance(id);
+            std::wstring name(id);
             CoTaskMemFree(id);
-            each(instance, volume.Get());
+            each(name, volume.Get());
         }
     }
+}
+
+// Whether the note's folder takes a file: a mute is only made where it can be written down.
+bool note_writable(const std::filesystem::path& note) {
+    std::error_code error;
+    std::filesystem::create_directories(note.parent_path(), error);
+    auto probe = note;
+    probe += ".tmp";
+    const bool ok = static_cast<bool>(std::ofstream(probe, std::ios::binary | std::ios::trunc));
+    std::filesystem::remove(probe, error);
+    return ok;
 }
 
 void worker() {
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     auto& s = sound();
-    std::error_code error;
     for (;;) {
-        bool wanted{}, stale{};
-        std::filesystem::path marker;
+        bool wanted{};
+        std::filesystem::path note;
+        std::set<std::wstring> owed;
         {
             std::lock_guard lock(s.mutex);
-            marker = s.marker;
-            if (s.stale < 0) s.stale = std::filesystem::exists(marker, error) ? 1 : 0;
             wanted = s.wanted;
-            stale = s.stale == 1;
+            note = s.note;
+            owed = s.owed;
         }
+        const auto before = owed;
         if (wanted) {
-            if (!std::filesystem::exists(marker, error)) std::ofstream(marker) << "The game's sound is muted while a plugin asks.\n";
+            // Each of the game's sessions not muted yet is written down first, then muted; one already muted
+            // and not ReSkate's is the player's own, left alone (and never unmuted by ReSkate).
+            struct Session {
+                std::wstring id;
+                ComPtr<ISimpleAudioVolume> volume;
+            };
+            std::vector<Session> to_mute;
             our_sessions([&](const std::wstring& id, ISimpleAudioVolume* volume) {
                 BOOL already{};
                 if (FAILED(volume->GetMute(&already))) return;
-                {
-                    std::lock_guard lock(s.mutex);
-                    // Muted by ReSkate at the end of the last run is not the player's own: it is unmuted afterwards.
-                    if (!s.muted.contains(id)) s.muted[id] = already != FALSE && !stale;
-                }
-                // Outside the lock: SetMute is a call into the audio service, and set() is waiting on that lock.
-                if (!already) volume->SetMute(TRUE, nullptr);
+                if (!already) to_mute.push_back({id, volume});
             });
-            std::lock_guard lock(s.mutex);
-            if (!s.muted.empty()) s.stale = 0;
-        } else {
-            std::map<std::wstring, bool> before;
-            {
-                std::lock_guard lock(s.mutex);
-                before.swap(s.muted);
+            auto noted = owed;
+            for (const auto& session : to_mute) noted.insert(session.id);
+            const bool written = noted == owed || write_note(note, noted);
+            if (written) {
+                owed = std::move(noted);
+                for (const auto& session : to_mute) session.volume->SetMute(TRUE, nullptr);
+            } else if (!to_mute.empty()) {
+                logging::log(Level::warning, Channel::plugins, "Plugins: the game's sound was not muted; the note that puts it back cannot be written.");
             }
-            if (!before.empty()) {
-                our_sessions([&](const std::wstring& id, ISimpleAudioVolume* volume) {
-                    if (const auto found = before.find(id); found != before.end()) volume->SetMute(found->second ? TRUE : FALSE, nullptr);
-                });
-            }
-            // Nothing of ReSkate's is left muted, even when it found nothing to mute. Left behind then, the
-            // marker made the next start look for a muted sound 40 times. (One from an earlier run is dealt with below.)
-            if (!stale) std::filesystem::remove(marker, error);
-            if (stale) {
-                int found = 0;
-                our_sessions([&](const std::wstring&, ISimpleAudioVolume* volume) { found += SUCCEEDED(volume->SetMute(FALSE, nullptr)); });
-                std::lock_guard lock(s.mutex);
-                if (found || ++s.stale_tries >= 40) {
-                    s.stale = 0;
-                    std::filesystem::remove(marker, error);
-                    if (found) logging::log(Level::info, Channel::plugins, "Plugins: the game's sound, left muted last time, is on again.");
-                }
-            }
+        } else if (!owed.empty()) {
+            our_sessions([&](const std::wstring& id, ISimpleAudioVolume* volume) {
+                if (owed.contains(id) && SUCCEEDED(volume->SetMute(FALSE, nullptr))) owed.erase(id);
+            });
+            if (owed != before) write_note(note, owed);
         }
         std::unique_lock lock(s.mutex);
-        if (!s.wanted && s.muted.empty() && s.stale == 0) {
+        s.owed = owed;
+        if (!wanted && owed.empty() && s.earlier) {
+            s.earlier = false;
+            logging::log(Level::info, Channel::plugins, "Plugins: the game's sound, left muted last time, is on again.");
+        }
+        if (!wanted) s.misses = owed.empty() ? 0 : s.misses + 1;
+        // Done: nothing asked and nothing owed; or what is owed was not found in 40 looks (2 minutes), which
+        // the note keeps for the next start.
+        if (!s.wanted && (s.owed.empty() || s.misses >= 40)) {
             s.worker = false;
             break;
         }
@@ -149,37 +158,59 @@ void worker() {
     }
     if (SUCCEEDED(com)) CoUninitialize();
 }
-} // namespace
 
-void set(bool muted, const std::filesystem::path& marker) noexcept {
-    auto& s = sound();
-    std::lock_guard lock(s.mutex);
-    if (under_wine()) {
-        // Never a look at the sessions (above); a marker an older build left is put away once.
-        if (s.stale < 0) {
-            std::error_code error;
-            std::filesystem::remove(marker, error);
-            s.stale = 0;
-        }
-        return;
-    }
-    s.marker = marker;
-    const bool changed = s.wanted != muted;
-    s.wanted = muted;
+// With the lock held: the worker started when there is something for it to do.
+void wake(Sound& s) {
     if (s.worker) {
-        if (changed) s.wake.notify_all();
+        s.wake.notify_all();
         return;
     }
-    if (s.stale < 0) {
-        std::error_code error;
-        s.stale = std::filesystem::exists(marker, error) ? 1 : 0;
-    }
-    if (!changed && s.stale == 0) return;
+    if (!s.wanted && s.owed.empty()) return;
+    s.misses = 0;
     s.worker = true;
     try {
         std::thread(worker).detach();
     } catch (...) {
         s.worker = false;
+    }
+}
+} // namespace
+
+void start(const std::filesystem::path& note) noexcept {
+    try {
+        auto& s = sound();
+        std::lock_guard lock(s.mutex);
+        if (!s.note.empty()) return;
+        s.note = note;
+        if (under_wine()) {
+            // Never a look at the sessions (above); a note an older run left is put away.
+            std::error_code error;
+            std::filesystem::remove(note, error);
+            return;
+        }
+        if (auto earlier = read_note(note)) {
+            s.owed = std::move(*earlier);
+            s.earlier = !s.owed.empty();
+            if (s.owed.empty()) write_note(note, s.owed);
+        }
+        wake(s);
+    } catch (...) {
+    }
+}
+
+std::string set(bool muted) noexcept {
+    try {
+        auto& s = sound();
+        std::lock_guard lock(s.mutex);
+        if (under_wine()) return muted ? "the game's sound cannot be muted under Wine" : std::string{};
+        if (muted && (s.note.empty() || !note_writable(s.note)))
+            return "the game's sound cannot be muted: ReSkate cannot write down what it mutes";
+        if (s.wanted == muted) return {};
+        s.wanted = muted;
+        wake(s);
+        return {};
+    } catch (...) {
+        return "the game's sound cannot be muted now";
     }
 }
 } // namespace dingosdk::game_mute

@@ -8,6 +8,11 @@
 // sound muted (audio.game_mute) and sign-ins kept for web requests (secrets).
 namespace dingosdk::plugins {
 struct SystemApi {
+    // Each of these is the player's own PC's (its browser, its sound, its Windows account): never a server
+    // copy's, which on a game the player hosts runs on the same PC, and on a dedicated server has no player.
+    static void players_own(lua_State* L, Plugin& plugin, const char* what) {
+        if (plugin.services_.authority()) luaL_error(L, "%s is for a player's game, not a server copy", what);
+    }
     // ---- links -----------------------------------------------------------------------------------
     // ui.open_url(url): an https page of a site in "domains", in the player's browser. Only while the
     // plugin's own screen, page or panel is built with a press of one of its buttons in it (ui:button
@@ -17,6 +22,7 @@ struct SystemApi {
     static int open_url(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "links", "reskate.ui.open_url");
+        players_own(L, plugin, "reskate.ui.open_url");
         const auto url = checked_text(L, 1, plugin.limits_.http_url_bytes, "a web page's url");
         const auto host = https_host(L, url);
         const auto& domains = plugin.manifest().domains;
@@ -24,7 +30,7 @@ struct SystemApi {
             luaL_error(L, "%s is not in reskate-plugin.json's \"domains\"", host.c_str());
         if (!plugin.building_) return result(L, "a web page opens only from the plugin's own screen or menu page");
         const double now = plugin.services_.now_ms();
-        if (plugin.opened_url_ms_ && now - plugin.opened_url_ms_ < 3000) return result(L, "a web page was just opened");
+        if (now - plugin.opened_url_ms_ < 3000) return result(L, "a web page was just opened");
         if (!plugin.pressed_) return result(L, "a web page opens only when the player presses one of the plugin's buttons");
         const auto why = game_of(plugin).open_url(plugin.id(), url);
         if (why.empty()) {
@@ -56,6 +62,7 @@ struct SystemApi {
     static int game_mute(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "audio.game_mute", "reskate.audio.game_mute");
+        players_own(L, plugin, "reskate.audio.game_mute");
         luaL_checktype(L, 1, LUA_TBOOLEAN);
         const bool on = lua_toboolean(L, 1) != 0;
         const double now = plugin.services_.now_ms();
@@ -95,6 +102,7 @@ struct SystemApi {
     static Plugin& keeper(lua_State* L, const char* what) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "secrets", what);
+        players_own(L, plugin, what);
         return plugin;
     }
     // secrets.set(name, value, hosts): keeps `value` to be sent to `hosts` (from "domains") and

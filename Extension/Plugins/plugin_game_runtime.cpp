@@ -137,6 +137,7 @@
 #include <iterator>
 #include <map>
 #include <set>
+#include <thread>
 
 namespace dingosdk::plugins {
 // Game settings plugins hold (reskate.settings.set): what each found and wrote. Client thread (the
@@ -367,21 +368,27 @@ std::filesystem::path game_folder() {
 
 class RealGame final : public Game {
 public:
-    explicit RealGame(std::uintptr_t base) : base_(base) {
-        // Puts back the game's sound where an earlier run ended with a plugin's mute on.
-        game_mute::set(false, mute_marker());
-    }
-    static std::filesystem::path mute_marker() { return game_folder() / "ReSkate.game-muted"; }
+    explicit RealGame(std::uintptr_t base) : base_(base) {}
     std::string open_url(std::string_view, const std::string& url) override {
         // (The API checked it: https, printable, a host of the plugin's "domains".)
-        const std::wstring wide(url.begin(), url.end());
-        const auto done = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
-        return done > 32 ? std::string{} : std::string("the browser could not be opened");
+        // On a thread of its own: a browser that starts cold can take seconds, which the game's tick never waits for.
+        try {
+            std::thread([wide = std::wstring(url.begin(), url.end())] {
+                const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+                const auto done = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+                if (done <= 32) logging::log(logging::Level::warning, logging::Channel::plugins, "Plugins: the browser could not be opened.");
+                if (SUCCEEDED(com)) CoUninitialize();
+            }).detach();
+        } catch (...) {
+            return "the browser could not be opened";
+        }
+        return {};
     }
     std::string game_mute(std::string_view plugin, bool muted) override {
-        if (muted && game_mute::under_wine()) return "the game's sound cannot be muted under Wine";
-        game_mute::set(muters_.ask(plugin, muted), mute_marker());
-        return {};
+        const bool was = muters_.asks(plugin);
+        const auto why = game_mute::set(muters_.ask(plugin, muted));
+        if (!why.empty()) muters_.ask(plugin, was); // (refused: as it was)
+        return why;
     }
     game_mute::Askers muters_;
     bool input_lease_request(std::uint64_t owner, std::uint32_t user, input_lease::Handle& h, input_lease::Reason& why) noexcept override { return native_input_source::lease_request(owner, user, h, why); }

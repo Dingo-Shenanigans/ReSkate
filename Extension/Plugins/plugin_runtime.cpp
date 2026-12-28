@@ -9,6 +9,7 @@
 #include "plugin_camera.h"
 #include "plugin_http.h"
 #include "plugin_game_runtime.h"
+#include "Extension/Music/game_mute.h"
 #include "Extension/Objects/placement_physics.h"
 #include "plugin_wire.h"
 #include "Engine/Vfs/thunderstore_package.h"
@@ -613,6 +614,9 @@ bool start(std::uintptr_t image_base) noexcept {
         if (storage.empty()) storage = data_root / L"ReSkate.Plugins";
         approvals = new Approvals(storage.parent_path() / L"plugin_approvals.json");
         listings = new Listings(storage.parent_path() / L"plugin_listings.json");
+        // (Beside them, in the player's own folder: the game's folder may not be writable.) Puts back the
+        // game's sound where an earlier run ended, or crashed, with a plugin's mute on.
+        game_mute::start(storage.parent_path() / L"plugin_muted_sounds.txt");
         try { approvals->set_developer(initfs::plugin_developer_mode(data_root)); } catch (const std::exception&) {}
         server_environment = new GameEnvironment(storage / L"server", true);
         environment = new GameEnvironment(std::move(storage), false);

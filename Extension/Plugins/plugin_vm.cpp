@@ -381,7 +381,12 @@ void Plugin::close() {
     draw_table_ = ui_table_ = 0;
     exposed_.clear();
     listeners_.clear();
+    // Its web requests still going are given up (an upload stops sending), and their answers reach nobody.
+    for (const auto& going : http_pending_) services_.http_cancel(id_, going.first);
     http_pending_.clear();
+    upload_requests_.clear();
+    upload_answers_.clear();
+    upload_used_.clear();
     preloads_.clear(); // (a read still going hands its result to nobody)
     pictures_.clear(); // (and a picture still being drawn is written all the same)
     // (A zip still being unpacked is told to stop: it removes what it wrote, and calls nobody.)
@@ -738,7 +743,8 @@ void Plugin::http_done(const HttpResponse& response) {
     // An upload's answer goes back as its status and its ETag alone: what a storage host says is not
     // the plugin's to read. Any other answer of its own sites is kept for issued_by.
     const bool upload = upload_requests_.erase(response.id) > 0;
-    if (!upload && has("net.upload") && (response.status == 200 || response.status == 201) && response.body.size() <= (256u << 10)) {
+    if (!upload && has("net.upload") && response.error.empty() && (response.status == 200 || response.status == 201) &&
+        response.body.size() <= (256u << 10)) {
         upload_answers_.emplace_back(response.id, response.body);
         if (upload_answers_.size() > 8) upload_answers_.pop_front();
     }

@@ -139,15 +139,19 @@ bool granted_folder_name(std::string_view name) noexcept {
 bool host_name(std::string_view host) noexcept {
     if (host.empty() || host.size() > 253) return false;
     int labels = 0;
+    bool lettered = false; // the last label (a top-level domain) has a letter: never an IP address
     for (std::size_t start = 0; start <= host.size(); ++labels) {
         const auto dot = std::min(host.find('.', start), host.size());
         const auto label = host.substr(start, dot - start);
         if (label.empty() || label.size() > 63 || label.front() == '-' || label.back() == '-') return false;
-        for (const char c : label)
+        lettered = false;
+        for (const char c : label) {
             if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
+            lettered = lettered || (c >= 'a' && c <= 'z');
+        }
         start = dot + 1;
     }
-    return labels >= 2;
+    return labels >= 2 && lettered;
 }
 
 bool upload_host_allowed(const Manifest& manifest, std::string_view host) noexcept {
@@ -291,10 +295,8 @@ Manifest parse_manifest(std::string_view text) {
             if (!item.is_string()) throw std::runtime_error("\"domains\" must be a list of host names");
             std::string name = item.string();
             for (auto& c : name) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
-            const bool valid = !name.empty() && name.size() <= 253 && name.front() != '.' && name.back() != '.' &&
-                               name.find("..") == std::string::npos && name.find('.') != std::string::npos &&
-                               std::all_of(name.begin(), name.end(), [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-'; });
-            if (!valid) throw std::runtime_error("\"" + item.string() + "\" is not a host name for \"domains\" (such as api.example.com: no scheme, port, path or *)");
+            // (A name, never an IP address: a page or request of the plugin's never reaches the player's own network.)
+            if (!host_name(name)) throw std::runtime_error("\"" + item.string() + "\" is not a host name for \"domains\" (such as api.example.com: no scheme, port, path or *)");
             result.domains.push_back(name);
         }
         if (!result.domains.empty() && !result.permissions.contains("net.http") && !result.permissions.contains("links"))

@@ -1,4 +1,5 @@
 #include "plugin_upload.h"
+#include <algorithm>
 #include <array>
 #include <fstream>
 #ifdef _WIN32
@@ -16,7 +17,7 @@ std::string each_piece(const std::filesystem::path& file, std::uint64_t offset, 
     if (offset > size || length > size - offset) return "the file to send no longer holds that part";
     std::ifstream in(file, std::ios::binary);
     if (!in || !in.seekg(static_cast<std::streamoff>(offset))) return "the file to send cannot be read";
-    std::string buffer(piece, '\0');
+    std::string buffer(static_cast<std::size_t>(std::min<std::uint64_t>(length, piece)), '\0');
     for (std::uint64_t left = length; left > 0;) {
         const auto now = static_cast<std::size_t>(std::min<std::uint64_t>(left, piece));
         if (!in.read(buffer.data(), static_cast<std::streamsize>(now))) return "the file to send cannot be read";
@@ -26,11 +27,12 @@ std::string each_piece(const std::filesystem::path& file, std::uint64_t offset, 
     return {};
 }
 
-std::string content_md5(const std::filesystem::path& file, std::uint64_t offset, std::uint64_t length) {
+std::string content_md5(const std::filesystem::path& file, std::uint64_t offset, std::uint64_t length, const std::atomic<bool>* cancelled) {
 #ifdef _WIN32
     BCRYPT_HASH_HANDLE hash{};
     if (BCryptCreateHash(BCRYPT_MD5_ALG_HANDLE, &hash, nullptr, 0, nullptr, 0, 0) != 0) return {};
     const auto why = each_piece(file, offset, length, [&](std::string_view bytes) {
+        if (cancelled && cancelled->load()) return false;
         return BCryptHashData(hash, reinterpret_cast<PUCHAR>(const_cast<char*>(bytes.data())), static_cast<ULONG>(bytes.size()), 0) == 0;
     });
     std::array<unsigned char, 16> digest{};
@@ -49,7 +51,7 @@ std::string content_md5(const std::filesystem::path& file, std::uint64_t offset,
     }
     return out;
 #else
-    (void)file, (void)offset, (void)length;
+    (void)file, (void)offset, (void)length, (void)cancelled;
     return {};
 #endif
 }
