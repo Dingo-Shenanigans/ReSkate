@@ -15,5 +15,8 @@ External/steam_networking/** whitespace=-blank-at-eol
 
 External/miniz/** -text
 
+External/stb_vorbis/** -text
+External/stb_vorbis/** whitespace=-blank-at-eol
+
 External/luau/** -text
 External/luau/** whitespace=-blank-at-eol

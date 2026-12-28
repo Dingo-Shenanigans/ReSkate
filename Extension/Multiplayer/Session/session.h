@@ -120,4 +120,18 @@ std::vector<PluginChatCall> take_plugin_chat_commands();
 // rejoin it), or moves their skater. "" when done, otherwise why not. Client thread.
 std::string host_kick(std::uint64_t player, std::string_view why);
 std::string host_teleport(std::uint64_t player, const std::array<float, 3>& at);
+// Authenticated local-only loopback session entry points (127.0.0.1) for co-op instances on one PC.
+// Leaves SteamNetworkingSockets authentication and launcher::offline_mode() enforcement untouched.
+struct LocalLoopbackHostInfo {
+    std::uint64_t host_id{};
+    std::uint64_t secret{};
+    std::uint16_t port{};
+    std::array<std::uint8_t, 16> token{};
+};
+std::optional<LocalLoopbackHostInfo> host_local_loopback(
+    std::uint64_t local_id, std::uint16_t port, unsigned capacity, std::string& status_out);
+std::string join_local_loopback(
+    std::uint64_t local_id, std::uint64_t host_id, std::uint64_t secret,
+    std::uint16_t port, const std::array<std::uint8_t, 16>& token);
+bool is_local_loopback_session() noexcept;
 } // namespace dingosdk::multiplayer

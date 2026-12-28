@@ -1,13 +1,7 @@
 #pragma once
-#include "Engine/Core/Platform/memory.h"
-#include "Engine/Game/Build/addresses.h"
-#include "Engine/Game/Build/20260929/client_source_spawn.h"
-#include "Engine/Game/Build/20260929/engine.h"
-#include "Engine/Game/UI/game_view.h"
+#include "Engine/Game/UI/live_game_view.h"
 #include <array>
 #include <atomic>
-#include <cmath>
-#include <numbers>
 #include <optional>
 
 // World positions on screen, through the camera as it is now (as the nametags read it). The plugin host projects with it on the client thread (world_to_screen) and the
@@ -24,21 +18,7 @@ inline std::atomic<std::uintptr_t>& image_base() {
 inline std::optional<GameView> camera_now() {
     auto view = latest_game_view();
     if (!view) return std::nullopt;
-    const auto base = image_base().load(std::memory_order_relaxed);
-    if (!base || !view->camera || (view->camera & 7)) return view;
-    std::uintptr_t vtable{};
-    if (!memory::peek(view->camera, vtable) ||
-        (vtable != base + addr::engine::camera_vtable && vtable != base + addr::client_source_spawn::free_camera_vtable))
-        return view;
-    std::array<float, 16> world{};
-    float fov{};
-    if (!memory::peek(view->camera + 0x50, world) || !memory::peek(view->camera + 0xac, fov)) return view;
-    if (!std::isfinite(fov) || fov <= 1 || fov >= 175) return view;
-    for (const auto value : world)
-        if (!std::isfinite(value) || std::abs(value) > 1e7f) return view;
-    view->world = world;
-    view->vertical_fov = fov;
-    return view;
+    return live_game_view(image_base().load(std::memory_order_relaxed), *view);
 }
 
 struct Projector {
@@ -56,12 +36,12 @@ struct Projector {
 // The camera now, for a screen of this size; empty without a camera.
 inline std::optional<Projector> projector(float width, float height) {
     const auto view = camera_now();
-    if (!view || !(view->vertical_fov > 1 && view->vertical_fov < 175) || width <= 0 || height <= 0) return std::nullopt;
+    if (!view || !valid_view_fov(view->vertical_fov) || width <= 0 || height <= 0) return std::nullopt;
     Projector p;
     p.m = view->world;
     p.width = width;
     p.height = height;
-    p.focal = height / (2.0f * std::tan(view->vertical_fov * std::numbers::pi_v<float> / 360.0f));
+    p.focal = view_focal_length(view->vertical_fov, height);
     return p;
 }
 }

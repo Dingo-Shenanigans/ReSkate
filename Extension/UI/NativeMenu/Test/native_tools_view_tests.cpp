@@ -20,7 +20,26 @@ int main() {
                 catalog.nodes.push_back({std::string("Levels/Game/BAM_LevelRoot/TOD_") + time, WorldMap::bam, 0, false});
                 catalog.layers.push_back({std::string("bam_tod_") + time, time, "", WorldMap::bam, slot, slot, "Lighting"});
             }
+            // Its high lighting tier's seven, one of them with a schematic beside it, and a tier with only some.
+            for (const auto* time : time_of_day_keys) {
+                const auto slot = static_cast<unsigned>(catalog.nodes.size());
+                catalog.nodes.push_back({std::string("Levels/Game/BAM_LevelRoot/High_TOD_") + time, WorldMap::bam, 0, false});
+                catalog.layers.push_back({std::string("bam_high_tod_") + time, time, "", WorldMap::bam, slot, slot, "Lighting"});
+            }
+            for (const auto* key : {"bam_high_tod_5_night_schematic", "bam_low_tod_2_noon", "bam_low_tod_5_night"}) {
+                const auto slot = static_cast<unsigned>(catalog.nodes.size());
+                catalog.nodes.push_back({std::string("Levels/Game/BAM_LevelRoot/") + key, WorldMap::bam, 0, false});
+                catalog.layers.push_back({key, key, "", WorldMap::bam, slot, slot, "Lighting"});
+            }
             install_world_layer_catalog(std::move(catalog));
+            // Forcing a time switches the map's own layer and the complete tier's together; nothing else.
+            const auto groups = time_of_day_layers(WorldMap::bam);
+            for (std::size_t n = 0; n < groups.size(); ++n) {
+                check(groups[n].size() == 2, "the map's own and the high tier's, each time");
+                check(world_layers()[groups[n][0]].key == std::string("bam_tod_") + time_of_day_keys[n], "the map's own first");
+                check(world_layers()[groups[n][1]].key == std::string("bam_high_tod_") + time_of_day_keys[n], "then the high tier's");
+            }
+            check(time_of_day_layers(WorldMap::grom).front().empty(), "a map with no time layers has none");
         }
         State state;
         overlay::Model model;
@@ -215,6 +234,9 @@ int main() {
             world.world.available = world.world.ready = true;
             world.world.map = WorldMap::bam;
             world.world.supported.assign(world_layers().size(), true);
+            // The high tier is the one the game loaded: its noon is on.
+            for (std::size_t i = 0; i < world_layers().size(); ++i)
+                if (world_layers()[i].key == "bam_high_tod_2_noon") world.world.enabled[i] = true;
             State tod;
             Capture log;
             overlay::CallbacksV3 record;
@@ -224,7 +246,8 @@ int main() {
             };
             check(time_of_day_available(world, record) && time_of_day(world) == 0, "Time of day starts at the level's default");
             activate(tod, world, record, "time-of-day", {});
-            check(log.calls == 7 && log.command == "world bam_tod_1_morning on", "Cycling selects Morning last, after the others are off");
+            check(log.calls == 14 && log.command == "world bam_high_tod_1_morning on",
+                "Cycling selects Morning last, after the others are off, the high tier's with the map's own");
             for (unsigned slot = 0; slot < time_of_day_keys.size(); ++slot)
                 world.world.choices[time_of_day_layer(WorldMap::bam, slot)] = slot == 4 ? "on" : "off";
             check(time_of_day(world) == 5, "A single forced layer reads back as that time");
@@ -239,7 +262,57 @@ int main() {
             for (unsigned slot = 0; slot < 6; ++slot) world.world.choices[time_of_day_layer(WorldMap::bam, slot)] = "off";
             log.calls = 0;
             activate(tod, world, record, "time-of-day", {});
-            check(log.calls == 7 && log.command.ends_with(" default"), "Cycling past the last time returns all seven to default");
+            check(log.calls == 7 && log.command == "world bam_tod_7_weathernight default",
+                "Cycling past the last time returns them all to default (the tier's already were default: left out)");
+            // Every tier the level has is given the time picked, in use or not, so one the game takes up later has it too
+            // (where the choices are applied, a tier not in use is left at the level's own: time_of_day_left_out).
+            for (auto& choice : world.world.choices) choice = "default";
+            world.world.enabled.assign(world_layers().size(), std::nullopt);
+            for (std::size_t i = 0; i < world_layers().size(); ++i)
+                if (world_layers()[i].key == "bam_high_tod_1_morning") world.world.choices[i] = "on";
+            {
+                const auto lines = time_of_day_commands(world, 2);
+                check(lines.size() == 14 && lines.back() == "world bam_high_tod_2_noon on" &&
+                          std::find(lines.begin(), lines.end(), "world bam_tod_2_noon on") != lines.end() &&
+                          std::find(lines.begin(), lines.end(), "world bam_high_tod_1_morning off") != lines.end(),
+                      "A tier not loaded now is given the time too");
+            }
+            // Where the choices are applied: a tier none of whose seven the level had is left at its own, the map's own
+            // seven never; one whose noon it had is in use, between two times too, when nothing of it is loaded.
+            {
+                const auto layers = time_of_day_layers(WorldMap::bam);
+                std::vector<bool> had(world_layers().size());
+                const auto was_loaded = [&](std::size_t layer) { return static_cast<bool>(had[layer]); };
+                auto left_out = time_of_day_left_out(layers, was_loaded);
+                check(layers.front().size() >= 2 && left_out[layers[0][1]] && left_out[layers[4][1]] &&
+                          std::none_of(layers.begin(), layers.end(), [&](const auto& time) { return static_cast<bool>(left_out[time[0]]); }),
+                      "A tier the level did not have is left out, the map's own never");
+                for (std::size_t i = 0; i < world_layers().size(); ++i)
+                    if (world_layers()[i].key == "bam_high_tod_2_noon") had[i] = true;
+                left_out = time_of_day_left_out(layers, was_loaded);
+                check(std::none_of(left_out.begin(), left_out.end(), [](bool out) { return out; }), "A tier the level had is in use");
+            }
+            for (auto& choice : world.world.choices) choice = "default";
+            // A dedicated server's admin asks the server, as the console's tod does; failing that, short requests.
+            world.world.controlled_by_host = true;
+            world.multiplayer.dedicated = true;
+            world.multiplayer.server_commands = {"tod", "layers"};
+            check(time_of_day_commands(world, 5) == std::vector<std::string>{"mp server tod night"}, "An admin asks the server for the time");
+            world.multiplayer.server_commands = {"layers"};
+            for (const auto& line : time_of_day_commands(world, 5))
+                check(line.starts_with("mp server layers ") && line.size() - std::string_view("mp server ").size() <= 320,
+                      "Each request to the server fits its limit");
+            world.world.controlled_by_host = false;
+            world.multiplayer = {};
+            for (std::size_t i = 0; i < world_layers().size(); ++i)
+                if (world_layers()[i].key == "bam_high_tod_2_noon") world.world.enabled[i] = true;
+            // A tier this level does not have is left alone.
+            for (std::size_t i = 0; i < world_layers().size(); ++i)
+                if (world_layers()[i].key.starts_with("bam_high_")) world.world.supported[i] = false;
+            for (auto& choice : world.world.choices) choice = "default";
+            log.calls = 0;
+            activate(tod, world, record, "time-of-day", {});
+            check(log.calls == 7 && log.command == "world bam_tod_1_morning on", "Without the tier, the map's own seven alone");
             world.world.controlled_by_host = true;
             log.calls = 0;
             activate(tod, world, record, "time-of-day", {});
@@ -260,6 +333,95 @@ int main() {
             check(!shows(world_page, maps.levels[2].asset) && !shows(custom_page, maps.levels[2].asset), "Splash is never listed");
             activate(split, maps, cb, "select-level", maps.levels[2].asset);
             check(split.destination.empty(), "Splash cannot be selected");
+        }
+        {
+            // Lighting tiers as the levels have them, each tier's seven under a layer of its own (the game loads one by its
+            // quality setting) and the map's own seven under another: where the choices are applied, what each layer had
+            // before ReSkate changed any is read at each look (world_layer_baselines), and a tier's forced time layer is
+            // wanted alone (time_of_day_tier_layers).
+            WorldLayerCatalog catalog;
+            const auto node = [&](const std::string& name, int parent, bool autoload) {
+                const auto slot = static_cast<unsigned>(catalog.nodes.size());
+                catalog.nodes.push_back({"Levels/Game/BAM_LevelRoot/" + name, WorldMap::bam, parent, autoload});
+                std::string key = "bam_" + name;
+                for (auto& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                catalog.layers.push_back({key, name, "", WorldMap::bam, slot, slot, "Lighting"});
+                return static_cast<int>(slot);
+            };
+            const int global = node("Lighting_Global", -1, true), lit = node("Lighting_Static", global, true);
+            std::array<int, 2> tier{}, tier_noon{}, tier_night{};
+            for (int t = 0; t < 2; ++t) {
+                const std::string name = t ? "Low" : "High";
+                tier[t] = node("Lighting_Static_" + name, lit, false);
+                for (const auto* time : time_of_day_keys) {
+                    const int at = node(name + "_TOD_" + time, tier[t], false);
+                    if (std::string_view(time) == "2_noon") tier_noon[t] = at;
+                    if (std::string_view(time) == "5_night") tier_night[t] = at;
+                }
+            }
+            const int start = node("StartPoint_Sublevels", -1, false);
+            std::vector<int> own;
+            for (const auto* time : time_of_day_keys) own.push_back(node(std::string("TOD_") + time, start, false));
+            const int noon = own[1], night = own[4];
+            catalog.anchors = {static_cast<unsigned>(global)};
+            install_world_layer_catalog(std::move(catalog));
+            const auto layers = time_of_day_layers(WorldMap::bam);
+            check(layers.front().size() == 3, "the map's own seven and each tier's");
+            const auto count = world_layer_nodes().size();
+            std::vector<std::optional<bool>> original(count), live(count);
+            std::vector<bool> managed(count);
+            const auto look = [&] { world_layer_baselines(WorldMap::bam, original, managed, [&](std::size_t slot) { return live[slot]; }); };
+            const auto in_use = [&](int t) {
+                // (One row per layer here, in the same order.)
+                const auto left_out = time_of_day_left_out(layers, [&](std::size_t layer) { return original[layer].value_or(false); });
+                return !left_out[static_cast<std::size_t>(tier_noon[t])];
+            };
+            const auto fresh = [&] {
+                original.assign(count, std::nullopt), live.assign(count, std::nullopt), managed.assign(count, false);
+                for (const int at : {global, lit, start}) live[static_cast<std::size_t>(at)] = true;
+                for (const int at : tier) live[static_cast<std::size_t>(at)] = false;
+                for (const int at : own) live[static_cast<std::size_t>(at)] = at == noon;
+            };
+            // Night saved: the first look comes while the level still loads, before the game asks for its tier.
+            fresh();
+            look();
+            check(!in_use(0) && !in_use(1), "no tier in use before the game asks for one");
+            for (const int at : own) managed[static_cast<std::size_t>(at)] = true, live[static_cast<std::size_t>(at)] = at == night;
+            // The game asks for the high tier, and its noon, half a second later.
+            live[static_cast<std::size_t>(tier[0])] = true;
+            for (int at = tier[0] + 1; at < tier[0] + 8; ++at) live[static_cast<std::size_t>(at)] = at == tier_noon[0];
+            look();
+            check(in_use(0) && !in_use(1), "a tier the game asks for after the first look is in use");
+            check(original[static_cast<std::size_t>(noon)] == true && original[static_cast<std::size_t>(night)] == false,
+                  "a layer ReSkate holds keeps what the level had");
+            // Forced, a tier's time layer is wanted alone: not its tier's layer, nor the ones over that.
+            const auto tiers = time_of_day_tier_layers(layers);
+            check(tiers[static_cast<std::size_t>(tier_night[0])] && tiers[static_cast<std::size_t>(tier_noon[1])], "each tier's time layers");
+            check(!tiers[static_cast<std::size_t>(tier[0])] && !tiers[static_cast<std::size_t>(lit)] && !tiers[static_cast<std::size_t>(night)],
+                  "not a tier's own layer, the ones over it, or the map's own times");
+            // The game changes to the low tier during play: in use as soon as it asks for it.
+            for (int at = tier[0] + 1; at < tier[0] + 8; ++at) managed[static_cast<std::size_t>(at)] = true;
+            live[static_cast<std::size_t>(tier[0])] = false, live[static_cast<std::size_t>(tier[1])] = true;
+            for (int at = tier[0] + 1; at < tier[0] + 8; ++at) live[static_cast<std::size_t>(at)] = std::nullopt;
+            for (int at = tier[1] + 1; at < tier[1] + 8; ++at) live[static_cast<std::size_t>(at)] = at == tier_noon[1];
+            look();
+            check(in_use(1), "a tier the game changes to is in use");
+            // Under a layer the level had on, held by ReSkate (a player's choice for it): still the level's to choose.
+            fresh();
+            look();
+            managed[static_cast<std::size_t>(lit)] = true;
+            live[static_cast<std::size_t>(tier[0])] = true;
+            for (int at = tier[0] + 1; at < tier[0] + 8; ++at) live[static_cast<std::size_t>(at)] = at == tier_noon[0];
+            look();
+            check(original[static_cast<std::size_t>(tier[0])] == true && in_use(0), "under a held layer the level had on, a tier asked for later is read");
+            // Under a layer ReSkate turned on that the level had off: what loads under it is ReSkate's doing.
+            managed[static_cast<std::size_t>(tier[1])] = true;
+            live[static_cast<std::size_t>(tier[1])] = true;
+            for (int at = tier[1] + 1; at < tier[1] + 8; ++at) live[static_cast<std::size_t>(at)] = false;
+            look();
+            for (int at = tier[1] + 1; at < tier[1] + 8; ++at) live[static_cast<std::size_t>(at)] = at == tier_noon[1];
+            look();
+            check(original[static_cast<std::size_t>(tier[1])] == false && !in_use(1), "under a layer ReSkate turned on, the first reading stands");
         }
         std::puts("Native ReSkate control checks passed.");
         return 0;

@@ -8,6 +8,7 @@
 namespace dingosdk::multiplayer {
 struct GameUiState {
     bool in_menu{};           // the main menu, the pause menu or another game menu is up
+    bool placing{};           // that menu is Quick Drop's or Build Kit's: the world is still the picture under it
     bool ui_hidden{};         // the game's UI is hidden (captures)
     bool nametags_hidden{};   // the game's nametag setting is off
     bool indicators_hidden{}; // the game's player indicator setting is off
@@ -23,7 +24,11 @@ GameUiState sample_game_ui_state(std::uintptr_t base) noexcept;
 // (Extension/Rendering/plugin_effects.cpp). Any thread; reads a few pointers, no lock.
 bool replay_editor_open(std::uintptr_t base) noexcept;
 
-// Where the replay editor's playhead is, in seconds from the start of the clip, while the editor is open (Engine/Game/Build/
+// Whether a number read as the replay's playhead is a time. The clock it is on runs for as long as the game is open and is not
+// set back for a clip, so hours are a time as well as minutes are; a month is more than one game is kept open.
+constexpr bool replay_time_plausible(double seconds) noexcept { return seconds >= 0.0 && seconds <= 31.0 * 24 * 60 * 60; }
+
+// Where the replay editor's playhead is, in seconds on the replay's own clock, while the editor is open (Engine/Game/Build/
 // <build>/replay_activity.h: a global the game reads the playhead from, a double). Nothing when the editor is not open or the
 // read fails. Any thread; a few reads, no lock.
 std::optional<double> replay_playhead(std::uintptr_t base) noexcept;

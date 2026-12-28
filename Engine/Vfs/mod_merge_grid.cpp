@@ -97,9 +97,11 @@ std::string slot_range(std::size_t first, std::size_t count) {
 // What combining gives is decided by the game's grid and the mods' own grids in their order,
 // each as its mod stores it, and by the ReSkate that combines them: `key` is a hash of those.
 // The file holds the key, what the combining said, each mod's renumbering and the grid itself.
-constexpr std::string_view grid_cache_header = "ReSkate grid 1";
+constexpr std::string_view grid_cache_header = "ReSkate grid 2";
 
 struct KeptGrid {
+    std::string key;
+    std::string superbundle;
     std::vector<std::string> notes;
     std::map<std::string, std::vector<GridPlan::Remap>> remaps;
     std::vector<std::byte> payload;
@@ -147,15 +149,17 @@ private:
     std::size_t at_{};
 };
 
-// Nothing when the file is missing, cannot be read or was kept for other grids.
-std::optional<KeptGrid> read_kept_grid(const fs::path& file, std::string_view key) noexcept {
+// Nothing when the file is missing or cannot be read.
+std::optional<KeptGrid> read_kept_grid(const fs::path& file) noexcept {
     try {
         std::ifstream input(long_path(file), std::ios::binary);
         if (!input) return std::nullopt;
         const std::string bytes{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
         Reader reader(bytes);
-        if (reader.text() != grid_cache_header || reader.text() != key) return std::nullopt;
+        if (reader.text() != grid_cache_header) return std::nullopt;
         KeptGrid kept;
+        kept.key = reader.text();
+        kept.superbundle = reader.text();
         for (auto notes = reader.count(8); notes--;) kept.notes.emplace_back(reader.text());
         for (auto mods = reader.count(8); mods--;) {
             auto& list = kept.remaps[std::string(reader.text())];
@@ -182,6 +186,7 @@ void write_kept_grid(const fs::path& file, std::string_view key, const KeptGrid&
         Writer writer;
         writer.text(grid_cache_header);
         writer.text(key);
+        writer.text(kept.superbundle);
         writer.number(kept.notes.size());
         for (const auto& note : kept.notes) writer.text(note);
         writer.number(kept.remaps.size());
@@ -235,6 +240,49 @@ GridPlan plan_material_grid(const std::vector<const Mod*>& mods,
     GridPlan plan;
     plan.bundle = std::string(gridBundle);
     plan.asset = std::string(liveGrid);
+
+    std::string modInputs = "sdk " + sdk_stamp() + "\n";
+    for (const auto* mod : mods)
+        modInputs += mod->name + '|' + mod_fingerprint(mod->directory) + '\n';
+    const auto grid_cache_key = [&](std::string_view superbundle, const fb::Sha1& baseSha, const fb::Sha1& basePayloadSha) {
+        std::string inputs = modInputs;
+        inputs += "sb " + std::string(superbundle) + '\n';
+        inputs += "base " + hex_bytes(baseSha.bytes) + '|' + hex_bytes(basePayloadSha.bytes) + '\n';
+        return hex_bytes(sha1_of(std::as_bytes(std::span(inputs))).bytes);
+    };
+    const auto read_base_shas = [&](const std::string& superbundle) -> std::optional<std::pair<fb::Sha1, fb::Sha1>> {
+        if (superbundle.empty()) return std::nullopt;
+        try {
+            const auto toc = fb::read_toc(read_file(baseRoot / fs::path(superbundle)));
+            for (const auto& bundle : toc.bundles) {
+                if (ascii_lower(bundle.name) != gridBundle) continue;
+                const auto listing = list_bundle(store, baseRoot, baseRoot, bundle, gameRoot);
+                if (!listing) break;
+                std::optional<std::pair<fb::Sha1, fb::Sha1>> found;
+                for (std::size_t index = 0; index < listing->manifest.ebx.size(); ++index)
+                    if (ascii_lower(listing->manifest.ebx[index].name) == liveGrid) {
+                        const auto& file = listing->files.at(listing->first + index);
+                        found = {listing->manifest.ebx[index].sha1,
+                                 sha1_of(store.read(baseRoot, file.location, file.offset, file.size))};
+                    }
+                return found;
+            }
+        } catch (...) {}
+        return std::nullopt;
+    };
+
+    if (!kept.empty()) {
+        if (auto found = read_kept_grid(kept)) {
+            if (const auto baseShas = read_base_shas(found->superbundle);
+                baseShas && found->key == grid_cache_key(found->superbundle, baseShas->first, baseShas->second)) {
+                plan.superbundle = std::move(found->superbundle);
+                for (auto& note : found->notes) report.notes.push_back(std::move(note));
+                plan.remaps = std::move(found->remaps);
+                plan.payload = std::move(found->payload);
+                return plan;
+            }
+        }
+    }
 
     // A grid one of a mod's bundles holds, as stored: found by going through the asset list of
     // the mod's root bundle and of each of its levels' own, which is the reading that takes time
@@ -290,7 +338,7 @@ GridPlan plan_material_grid(const std::vector<const Mod*>& mods,
 
     // The game's own grid is what every copy was cloned from.
     std::optional<fb::ebx::Document> base;
-    fb::Sha1 baseSha;
+    fb::Sha1 baseSha, basePayloadSha;
     const auto read_base = [&] {
         const auto baseToc = baseRoot / fs::path(plan.superbundle);
         const auto toc = fb::read_toc(read_file(baseToc));
@@ -300,8 +348,11 @@ GridPlan plan_material_grid(const std::vector<const Mod*>& mods,
             if (!listing) break;
             for (std::size_t index = 0; index < listing->manifest.ebx.size(); ++index)
                 if (ascii_lower(listing->manifest.ebx[index].name) == liveGrid) {
-                    base = fb::ebx::read_document(read_asset(store, baseRoot, baseRoot, *listing, index, gameRoot));
+                    const auto& file = listing->files.at(listing->first + index);
+                    const auto encoded = store.read(baseRoot, file.location, file.offset, file.size);
+                    base = fb::ebx::read_document(fb::decode_cas(encoded, {gameRoot}));
                     baseSha = listing->manifest.ebx[index].sha1;
+                    basePayloadSha = sha1_of(encoded);
                 }
             break;
         }
@@ -313,29 +364,16 @@ GridPlan plan_material_grid(const std::vector<const Mod*>& mods,
 
     // The grid these copies combine into, when it was kept: only when every one of them was
     // read, and the game's own with them, so that what is kept is what combining them says.
-    std::string key;
-    if (!kept.empty() && base && !baseFailure &&
-        std::ranges::all_of(reads, [](const Read& read) { return read.failures.empty(); })) {
-        std::string inputs = "sdk " + sdk_stamp() + "\nbase " + hex_bytes(baseSha.bytes) + '\n';
-        for (std::size_t at = mods.size(); at-- > 0;)
-            for (const auto& copy : reads[at].copies) {
-                if (copy.map.empty() && copy.sha1 == baseSha) continue;
-                inputs += mods[at]->name + '|' + copy.map + '|' + copy.asset + '|' +
-                          hex_bytes(copy.sha1.bytes) + '|' + hex_bytes(sha1_of(copy.encoded).bytes) + '\n';
-            }
-        key = hex_bytes(sha1_of(std::as_bytes(std::span(inputs))).bytes);
-        if (auto found = read_kept_grid(kept, key)) {
-            for (auto& note : found->notes) report.notes.push_back(std::move(note));
-            plan.remaps = std::move(found->remaps);
-            plan.payload = std::move(found->payload);
-            return plan;
-        }
-    }
+    const bool cacheable = !kept.empty() && !plan.superbundle.empty() && base && !baseFailure &&
+                           std::ranges::all_of(reads, [](const Read& read) { return read.failures.empty(); });
     const auto firstNote = report.notes.size();
     const auto keep = [&]() -> GridPlan& {
-        if (!key.empty())
-            write_kept_grid(kept, key, {{report.notes.begin() + static_cast<std::ptrdiff_t>(firstNote), report.notes.end()},
+        if (cacheable) {
+            const auto key = grid_cache_key(plan.superbundle, baseSha, basePayloadSha);
+            write_kept_grid(kept, key, {key, plan.superbundle,
+                                        {report.notes.begin() + static_cast<std::ptrdiff_t>(firstNote), report.notes.end()},
                                         plan.remaps, plan.payload});
+        }
         return plan;
     };
 

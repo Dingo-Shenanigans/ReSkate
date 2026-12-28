@@ -14,8 +14,9 @@ constexpr CameraTick camera_tick(std::uint32_t state, bool context_ready, bool h
 struct PlayInput {
     bool playing, menu;
 };
-constexpr PlayInput play_input(bool game, bool level, bool menu, bool replay) {
-    return {game && (level || replay), menu && !replay};
+// `replay`: the replay editor is open. `placing`: the menu is the placement tool's. The world is the picture under both.
+constexpr PlayInput play_input(bool game, bool level, bool menu, bool replay, bool placing) {
+    return {game && (level || replay), menu && !replay && !placing};
 }
 
 struct PlayClock {

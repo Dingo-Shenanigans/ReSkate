@@ -523,6 +523,9 @@ void Plugin::tick(double dt_ms) {
     body_prepares_ = 0;
     input_lease_requests_ = input_lease_calls_ = 0;
     body_reuses_ = 0;
+    body_copies_ = 0;
+    copy_moves_ = 0;
+    doorway_calls_ = view_calls_ = parameter_sets_ = 0;
     effect_calls_ = 0;
     prune_effects();
     deliver_preloads(*this);
@@ -988,6 +991,7 @@ std::optional<plugin_ui::Panel> Plugin::build_screen(const std::vector<plugin_ui
     plugin_ui::Panel panel{id_, entry.title, {}, true};
     panel.dock = entry.dock;
     panel.width = entry.width;
+    panel.covers = entry.covers;
     pending_ = actions;
     building_ = &panel;
     lua_getref(L_, entry.function);

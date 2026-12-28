@@ -1,6 +1,10 @@
 #include "Extension/World/texture_handle_limit.h"
+#include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <limits>
 #include <stdexcept>
+#include <vector>
 using dingosdk::texture_handle_limit::LoadWatch;
 using dingosdk::texture_handle_limit::MenuWait;
 using Step = LoadWatch::Step;
@@ -179,6 +183,47 @@ int main() {
             check(m.step(100000 + settle, 41, 300, 1, title, not_up) == Wait::wait, "the new map still loads");
             check(m.step(100000 + 2 * settle - 1, 41, 300, 0, title, not_up) == Wait::wait, "quiet only from its last lost texture");
             check(m.step(100000 + 2 * settle, 41, 300, 0, title, not_up) == Wait::menu, "the second return");
+        }
+        {
+            // SIMD priority merge matches stock scalar semantics (including NaN propagation,
+            // unaligned slices, and both 4-layer fast path and general layer counts).
+            const auto same_bits = [](float a, float b) {
+                std::uint32_t ua{}, ub{};
+                std::memcpy(&ua, &a, 4);
+                std::memcpy(&ub, &b, 4);
+                return ua == ub;
+            };
+            const float nan = std::numeric_limits<float>::quiet_NaN();
+            constexpr std::size_t stride = 259;
+            for (std::uint32_t layers : {0u, 1u, 2u, 3u, 4u, 5u}) {
+                std::vector<float> dst_ref(stride, 100.0f);
+                std::vector<float> src(stride * std::max(layers, 1u), 1e10f);
+                for (std::size_t i = 0; i < stride; ++i) {
+                    dst_ref[i] = static_cast<float>((i * 37) % 100) * 0.25f;
+                    for (std::uint32_t l = 0; l < layers; ++l)
+                        src[l * stride + i] = static_cast<float>(((i + l * 19) * 53) % 100) * 0.25f;
+                }
+                if (layers >= 2) {
+                    dst_ref[3] = nan;
+                    src[stride + 5] = nan;
+                    dst_ref[17] = 5.0f;
+                    src[17] = 5.0f;
+                }
+                std::vector<float> dst_simd = dst_ref;
+                for (std::uint32_t start : {0u, 1u, 13u, 128u}) {
+                    const std::uint32_t end = std::min<std::uint32_t>(start + 128u, static_cast<std::uint32_t>(stride));
+                    for (std::uint32_t l = 0; l < layers; ++l)
+                        for (std::uint32_t i = start; i < end; ++i) {
+                            const float s = src[l * stride + i];
+                            if (!(dst_ref[i] <= s)) dst_ref[i] = s;
+                        }
+                    dingosdk::texture_handle_limit::priority_merge_chunk(dst_simd.data(), src.data(), stride, layers, start, end);
+                }
+                for (std::size_t i = 0; i < stride; ++i) {
+                    check(same_bits(dst_ref[i], dst_simd[i]) || (std::isnan(dst_ref[i]) && std::isnan(dst_simd[i])),
+                        "SIMD priority merge must match scalar reference");
+                }
+            }
         }
         std::puts("texture load watch tests passed");
         return 0;

@@ -110,21 +110,34 @@ std::optional<float> local_ground_height(float x, float z, float top, float bott
     if (!hit) return {};
     return (*hit)[1];
 }
-std::optional<std::array<float, 3>> local_surface_hit(const std::array<float, 3>& from, const std::array<float, 3>& to) {
-    std::lock_guard lock(local_runtime().native_mutex);
+// The native surface api and the client physics world local_surface_hit casts into; 0 when it cannot cast now. Under
+// native_mutex.
+static std::uintptr_t surface_world(editor::NativeSurfaceApi*& out) {
     auto& r = placements_runtime();
-    if (!local_runtime().active || !r.context) return {};
-    for (const auto v : {from[0], from[1], from[2], to[0], to[1], to[2]})
-        if (!std::isfinite(v) || std::abs(v) > 1e5f) return {};
+    if (!local_runtime().active || !r.context) return 0;
     static std::uintptr_t api_base{};
     static editor::NativeSurfaceApi api;
     if (api_base != local_runtime().base) { api = editor::surface_api(local_runtime().base); api_base = local_runtime().base; }
-    if (!api.ready) return {};
+    if (!api.ready) return 0;
     std::array<std::uintptr_t, 2> context{};
     r.context(context.data());
-    if (!context[0]) return {};
-    const auto world = api.world(context[0]);
+    if (!context[0]) return 0;
+    out = &api;
+    return api.world(context[0]);
+}
+bool local_surface_ready() {
+    std::lock_guard lock(local_runtime().native_mutex);
+    editor::NativeSurfaceApi* api{};
+    return surface_world(api) != 0;
+}
+std::optional<std::array<float, 3>> local_surface_hit(const std::array<float, 3>& from, const std::array<float, 3>& to) {
+    std::lock_guard lock(local_runtime().native_mutex);
+    for (const auto v : {from[0], from[1], from[2], to[0], to[1], to[2]})
+        if (!std::isfinite(v) || std::abs(v) > 1e5f) return {};
+    editor::NativeSurfaceApi* found{};
+    const auto world = surface_world(found);
     if (!world) return {};
+    auto& api = *found;
     const auto hit = editor::cast_surface(api, world, {from[0], from[1], from[2]}, {to[0], to[1], to[2]});
     if (!hit) return {};
     return std::array<float, 3>{(*hit)[0], (*hit)[1], (*hit)[2]};

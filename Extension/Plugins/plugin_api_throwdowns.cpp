@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <format>
 
 // The throwdown kit's side of the reskate API (throwdown_kit.h): a plugin's documents for the
 // native Throwdowns UI and the native flag registration, plus the general services its modes use:
@@ -288,15 +289,85 @@ struct KitApi {
         if (!(speed == 0 || (speed >= 1 && speed <= 30))) luaL_argerror(L, 1, "a cruise speed is 1 to 30 m/s, or 0 for none");
         return result(L, game_of(plugin).cruise(plugin.id(), static_cast<float>(speed), lua_toboolean(L, 2) != 0));
     }
-    // set_velocity(velocity, add): the board's velocity (m/s, in the world) set, or added to, by the
-    // next physics step with the skater on its board, on the ground or in the air.
+    // set_velocity(velocity, add, options): the board's velocity (m/s, in the world) set, or added to, by the
+    // next physics step with the skater on its board, on the ground or in the air; off the board, the velocity the game's
+    // own state keeps (a fall's, a dive's) is set or added to as well. Options: hold_steps (0, 0 to 30: a
+    // set velocity off the board is set again for that many physics steps after the first, gravity taken off each, so
+    // the game's on-foot and ragdoll states take it up; with add it is not held, though hold_steps is still checked),
+    // spin (none: a vector, world axis times rad/s, at most 30 on each axis: the first step turns the skater about its
+    // middle at that rate too). Two added before one physics step add up; otherwise a new one replaces one still waiting.
+    // Asked with a warp (before it or after it, while it waits), it is given after the warp, and not at all if the warp
+    // is refused.
     static int set_velocity(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "skater.control", "reskate.skater.set_velocity");
         const auto v = position_of(L, 1, "a velocity");
         for (const auto a : v)
             if (!(std::abs(a) <= 100)) luaL_argerror(L, 1, "a velocity is at most 100 m/s on each axis");
-        return result(L, game_of(plugin).set_velocity(plugin.id(), v, lua_toboolean(L, 2) != 0));
+        Game::VelocityOptions options;
+        if (!lua_isnoneornil(L, 3)) {
+            luaL_checktype(L, 3, LUA_TTABLE);
+            options.hold_steps = static_cast<std::uint32_t>(number_field(L, 3, "hold_steps", 0, 0, 30));
+            lua_getfield(L, 3, "spin");
+            if (!lua_isnil(L, -1)) {
+                const auto spin = position_of(L, lua_gettop(L), "a spin");
+                for (const auto a : spin)
+                    if (!(std::abs(a) <= 30)) luaL_error(L, "a spin is at most 30 rad/s on each axis");
+                options.spin = spin;
+            }
+            lua_pop(L, 1);
+        }
+        return result(L, game_of(plugin).set_velocity(plugin.id(), v, lua_toboolean(L, 2) != 0, options));
+    }
+    // warp(from, to, rotation): the skater and its board moved as one rigid piece by the next physics step: a
+    // point p of them goes to rotation * (p - from) + to, and their velocities and spins are turned by rotation
+    // ({x, y, z, w}, a quaternion, made a unit; none turns nothing). Unlike teleport, the skater keeps its state and its
+    // speed, and nothing is loaded at `to` first: a far one may not have the world's collision there yet (world.doorways'
+    // keep_loaded loads round its ends). At most ten a second; not in a competition. Options, as world.doorways' of the
+    // same names (all off unless given): bail_grace_ms (0 to 1000; none where the session's host has No Bail off),
+    // level_out (0 to 1 s), airborne (the warp leaves the skater in the air: on its board on the ground it is handed to
+    // the air state at the next pick). True once it waits for that step (which takes it within 250 ms or not at all), or
+    // false and why.
+    static int warp(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "skater.teleport", "reskate.skater.warp");
+        need(L, plugin, "skater.control", "reskate.skater.warp");
+        const auto from = position_of(L, 1, "a warp's from"), to = position_of(L, 2, "a warp's to");
+        double q[4]{0, 0, 0, 1};
+        if (!lua_isnoneornil(L, 3)) {
+            luaL_checktype(L, 3, LUA_TTABLE);
+            if (lua_objlen(L, 3) != 4) luaL_argerror(L, 3, "a rotation has four XYZW values");
+            // (Made a unit, as camera.carry's and world.view's rotations are: one rotation given to all three is taken
+            // by all three.)
+            double norm = 0;
+            for (int i = 0; i < 4; ++i) {
+                lua_rawgeti(L, 3, i + 1);
+                q[i] = luaL_checknumber(L, -1);
+                lua_pop(L, 1);
+                if (!(std::abs(q[i]) <= 1e6)) luaL_argerror(L, 3, "a rotation is 4 finite numbers {x, y, z, w}, each at most 1e6");
+                norm += q[i] * q[i];
+            }
+            norm = std::sqrt(norm);
+            if (!(norm > 1e-4)) luaL_argerror(L, 3, "a rotation {x, y, z, w} has a length");
+            for (auto& v : q) v /= norm;
+        }
+        const double x = q[0], y = q[1], z = q[2], w = q[3];
+        const std::array<float, 9> turn{
+            static_cast<float>(1 - 2 * (y * y + z * z)), static_cast<float>(2 * (x * y - z * w)), static_cast<float>(2 * (x * z + y * w)),
+            static_cast<float>(2 * (x * y + z * w)), static_cast<float>(1 - 2 * (x * x + z * z)), static_cast<float>(2 * (y * z - x * w)),
+            static_cast<float>(2 * (x * z - y * w)), static_cast<float>(2 * (y * z + x * w)), static_cast<float>(1 - 2 * (x * x + y * y))};
+        Game::WarpOptions options;
+        if (!lua_isnoneornil(L, 4)) {
+            luaL_checktype(L, 4, LUA_TTABLE);
+            options.bail_grace_ms = static_cast<std::uint32_t>(number_field(L, 4, "bail_grace_ms", 0, 0, 1000));
+            options.level_out = static_cast<float>(number_option(L, 4, "level_out", 0, 0, 1, "level_out is 0 to 1 second"));
+            lua_getfield(L, 4, "airborne");
+            options.airborne = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
+        }
+        if (!within(plugin.services_.now_ms(), plugin.warp_second_, plugin.warps_, plugin.limits_.warps_per_second))
+            return result(L, std::format("asked more than {} times in a second", plugin.limits_.warps_per_second));
+        return result(L, game_of(plugin).warp(plugin.id(), turn, from, to, options));
     }
     // held(): whether the skater is held now, for this plugin (reskate.skater.freeze). freeze says only
     // that the hold was asked for: the game takes it a tick later, and may not (a teleport on its way,
@@ -350,6 +421,6 @@ void KitApi::install(Plugin&, lua_State* L) {
     lua_pop(L, 1);
     add_functions(L, "files", {{"list", files_list}, {"read", files_read}, {"write", files_write}, {"remove", files_remove}});
     add_functions(L, "ui", {{"dialog", dialog}, {"close_dialog", close_dialog}});
-    add_functions(L, "skater", {{"push", push}, {"push_wait", push_wait}, {"push_reset", push_reset}, {"hold", hold}, {"cruise", cruise}, {"set_velocity", set_velocity}, {"fly", fly}, {"held", held}, {"flip_speed", flip_speed}});
+    add_functions(L, "skater", {{"push", push}, {"push_wait", push_wait}, {"push_reset", push_reset}, {"hold", hold}, {"cruise", cruise}, {"set_velocity", set_velocity}, {"warp", warp}, {"fly", fly}, {"held", held}, {"flip_speed", flip_speed}});
 }
 }

@@ -54,6 +54,11 @@ bool hide(std::string_view owner, bool on) {
     return true;
 }
 
+void watch_views() noexcept {
+    static bool tried{};
+    if (!tried && state().ready.load(std::memory_order_acquire)) tried = true, (void)enable_render_hooks();
+}
+
 void tick() noexcept {
     auto& s = state();
     if (!s.ready.load(std::memory_order_acquire)) return;
@@ -91,6 +96,13 @@ bool latest(Pose& pose) {
     pose.mesh = std::move(mesh);
     return true;
 }
+bool latest_skin(std::vector<game::LinearTransform>& skin, std::shared_ptr<const SkeletonMesh>& mesh) {
+    auto& s = state();
+    if (!s.ready.load(std::memory_order_acquire)) return false;
+    s.drawn_at.store(GetTickCount64(), std::memory_order_release);
+    mesh = skeleton_mesh();
+    return mesh && xray::latest_skin(skin);
+}
 
 std::uint64_t view_frame() noexcept {
     return state().ready.load(std::memory_order_acquire) ? main_view_frame() : 0;
@@ -101,7 +113,7 @@ bool view_of_frame(std::uint64_t frame, View& view) {
     s.drawn_at.store(GetTickCount64(), std::memory_order_release); // (still followed while only the view is asked for)
     MainView kept;
     if (!main_view_of(frame, kept)) return false;
-    view = {kept.camera, kept.vertical_fov, kept.near_plane, kept.far_plane};
+    view = {kept.camera, kept.vertical_fov, kept.near_plane, kept.far_plane, kept.jitter};
     return true;
 }
 }

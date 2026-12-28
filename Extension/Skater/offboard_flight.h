@@ -17,6 +17,11 @@ bool sync_offboard_flight_velocity(std::uintptr_t base, std::uintptr_t core,
 // 2026-11-16: out from under a parachute it fell as fast as it had been falling before it opened).
 bool set_offboard_velocity(std::uintptr_t base, std::uintptr_t core,
     std::uintptr_t context, std::uintptr_t rig, const std::array<float, 3>& velocity) noexcept;
+// `added` added to the velocity the active state keeps, as set_offboard_velocity sets it: for a velocity added to the
+// skater's bodies, which a dive or a fall would pull back to what it kept the next step. True when the active state
+// keeps none (its motion is its own: there is nothing to add to).
+bool add_offboard_velocity(std::uintptr_t base, std::uintptr_t core,
+    std::uintptr_t context, std::uintptr_t rig, const std::array<float, 3>& added) noexcept;
 // Multiplies the upward part of the active off-board state's velocity, once (a jump that has
 // just started). False when the skater is not rising or the active state keeps no velocity
 // of its own (animation, trajectory, ragdoll). `before` receives the upward speed found.

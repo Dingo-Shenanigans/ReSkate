@@ -131,6 +131,8 @@ struct Panel {
     int dock{};    // a screen docked to a side, the game showing beside it: 1 left, 2 right; 0 full screen;
                    // 3 no panel at all (the plugin draws its own with the draw handler)
     float width{}; // a docked screen's share of the window's width
+    bool covers{}; // a screen over the whole window (reskate.ui.screen's covers): ReSkate's nametags, chat
+                   // bubbles and S.K.A.T.E. board are not drawn while it is open
     bool page{};   // the plugin's page (reskate.menu.page); else a panel, a card on that page
 };
 // A plugin with a page in the menu's PLUGINS section: its id, and the page's name there (its page's

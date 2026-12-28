@@ -190,23 +190,20 @@ void register_world_commands(Commands &registry) {
         };
         registry.add(std::move(entry));
     }
-    // Time of day: each map has seven time layers, "<map>_tod_<n>_<name>"; one is forced on
-    // and the rest off, or all seven go back to the level's own choice.
+    // Time of day: each map has seven time layers, "<map>_tod_<n>_<name>", and some levels a lighting tier's seven beside
+    // them; one time is forced on and the rest off, or all go back to the level's own choice (time_of_day_changes).
     static constexpr std::array<std::string_view, 8> times{"default", "morning",   "noon",       "afternoon",
                                                            "evening", "night",     "weatherday", "weathernight"};
     auto time = argument("default|morning|noon|afternoon|evening|night|weatherday|weathernight|next");
     time.choices.assign(times.begin(), times.end());
     time.choices.emplace_back("next"); // the one after the current: for a button that steps through them
     auto tod = variable("tod", "Time of day on the current map", Group::world, time);
-    // The current map's time layers in slot order, or empty when it has none.
+    // The current map's own time layers in slot order, or empty when it has none.
     const auto time_layers = [](const Model &m) {
         std::vector<std::size_t> layers;
-        for (unsigned slot = 1; slot < times.size(); ++slot) {
-            const auto prefix = std::string(world_map_key(m.world.map)) + "_tod_" + std::to_string(slot) + "_";
-            const auto found = std::find_if(world_layers().begin(), world_layers().end(),
-                                            [&](const auto &layer) { return layer.key.starts_with(prefix); });
-            if (m.world.map == WorldMap::none || found == world_layers().end()) return std::vector<std::size_t>{};
-            layers.push_back(static_cast<std::size_t>(found - world_layers().begin()));
+        for (const auto &each : time_of_day_layers(m.world.map)) {
+            if (each.empty()) return std::vector<std::size_t>{};
+            layers.push_back(each.front());
         }
         return layers;
     };
@@ -245,13 +242,12 @@ void register_world_commands(Commands &registry) {
             out(sent ? "Sent to the server." : "error: The request queue is busy; try again.");
             return;
         }
-        const auto layers = time_layers(m);
-        if (layers.empty()) { out(m.world.map == WorldMap::none ? "error: Load a map first." : "error: This map has no time-of-day layers."); return; }
-        // The others switch off before the new one comes on, so two never load together.
+        // (Each time's layers with it: the map's own, and each lighting tier's where this level has it.)
+        const auto changes = time_of_day_changes(
+            m.world.map, slot, [&](std::size_t layer) { return layer < m.world.supported.size() && m.world.supported[layer]; });
+        if (changes.empty()) { out(m.world.map == WorldMap::none ? "error: Load a map first." : "error: This map has no time-of-day layers."); return; }
         bool saved = true;
-        for (std::size_t i = 0; i < layers.size(); ++i)
-            if (i + 1 != slot) saved = saved && set_local_world_layer(world_layers()[layers[i]].key, slot ? "off" : "default");
-        if (slot) saved = saved && set_local_world_layer(world_layers()[layers[slot - 1]].key, "on");
+        for (const auto &change : changes) saved = saved && set_local_world_layer(world_layers()[change.layer].key, change.mode);
         out(saved ? "Time of day: " + wanted + "." : "error: " + local_profile_world_layers().feedback);
     };
     registry.add(std::move(tod));

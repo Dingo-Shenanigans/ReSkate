@@ -3,6 +3,7 @@
 #include "chat_rich.h"
 #include "nametag_gradient.h"
 #include "role_badge.h"
+#include "Engine/Game/UI/game_view.h"
 #include <cmath>
 #include <map>
 #include <string>
@@ -11,7 +12,8 @@
 
 // ReSkate's nametags. The game side hands over each other player's head position,
 // name, colour and distance with the camera the client last used; they are placed here
-// on the background draw list, under ReSkate's own menus and chat, taking no input.
+// on the background draw list, under plugins' drawing and ReSkate's own menus and chat, taking
+// no input; not at all while a plugin's screen covers the window.
 
 namespace dingosdk::overlay {
 namespace {
@@ -232,18 +234,18 @@ bool nametags_pending() {
     if (const auto feed = nametag_feed.load()) {
         try { value = feed(); } catch (...) { value = {}; }
     }
-    return !value.tags.empty() && value.vertical_fov > 1 && value.vertical_fov < 175;
+    return !value.tags.empty() && valid_view_fov(value.vertical_fov);
 }
 
 void draw_nametags() {
     auto &value = nametags();
-    if (value.tags.empty() || !(value.vertical_fov > 1 && value.vertical_fov < 175)) return;
+    if (value.tags.empty() || !valid_view_fov(value.vertical_fov)) return;
     const auto display = ImGui::GetIO().DisplaySize;
     if (display.x <= 0 || display.y <= 0) return;
     const auto &m = value.camera;
     const Vec3 right{m[0], m[1], m[2]}, up{m[4], m[5], m[6]}, back{m[8], m[9], m[10]}, origin{m[12], m[13], m[14]};
     const float k = display.y / 1080.0f;
-    const float focal = display.y / (2.0f * std::tan(value.vertical_fov * 3.14159265f / 360.0f));
+    const float focal = view_focal_length(value.vertical_fov, display.y);
     const ImVec2 centre(display.x * 0.5f, display.y * 0.5f);
     const float margin = edge_margin * k;
     auto &s = state();

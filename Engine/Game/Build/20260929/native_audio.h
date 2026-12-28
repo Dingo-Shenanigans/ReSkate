@@ -22,6 +22,9 @@ inline constexpr std::size_t sound_unflicked_flag = 0x1fd;
 // - One for each foot as the skater walks: each goes 1, 0, 1 every step, in turn, and both are 0 while riding. A step
 //   sounds as one changes: held at either value, that foot's steps are quiet.
 inline constexpr std::array<std::size_t, 2> sound_foot_flags{0x1f6, 0x210};
+// Signed turn in the local sound update. It followed left and right turns in a capture. Holding
+// just this float at zero during turns silenced the bushings without changing how the board steers.
+inline constexpr std::uint16_t sound_bushing_turn = 0xc4;
 // Skater sound component submit (handle, frame). Hooked to capture local sound.
 inline constexpr std::uintptr_t submit = 0x44a370;
 inline constexpr std::array<unsigned char, 17> submit_prefix{

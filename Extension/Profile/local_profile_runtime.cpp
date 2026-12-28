@@ -368,6 +368,8 @@ void local_profile_before_level_transition(unsigned next) noexcept {
         placements.creates_enabled = false;
         placements.creates.clear();
         placements.creation.reset();
+        cosmetic_runtime().blocked_loadouts.clear();
+        cosmetic_runtime().diagnostics.clear();
     } else if (next == 13 || next == 21) placements.creates_enabled = true;
 }
 std::uint32_t local_customization_selected_preset() noexcept {

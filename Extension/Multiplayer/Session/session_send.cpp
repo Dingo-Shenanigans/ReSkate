@@ -130,7 +130,7 @@ void disconnect(Session &s, std::uint64_t id, const std::string &reason) {
             // down, or stopped it): that is no failed attempt.
             if (s.mode == Mode::host && !s.peers[i].handshaken && s.peers[i].map_authorized && s.peers[i].fetching_since) {
                 logging::log(logging::Level::info, logging::Channel::runtime, "Multiplayer: {} left without the map ({}).", id, reason);
-            } else if (s.mode == Mode::host && !s.peers[i].handshaken) {
+            } else if (s.mode == Mode::host && !s.peers[i].handshaken && !s.transport.is_local_loopback()) {
                 const auto failures = s.join_backoff.failed(id, s.network_now);
                 logging::log(logging::Level::info, logging::Channel::runtime,
                              "Multiplayer: {} did not finish joining ({}), attempt {}.", id, reason, failures);

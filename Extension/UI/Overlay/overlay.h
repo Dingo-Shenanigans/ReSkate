@@ -169,14 +169,22 @@ struct FlightInput {
     float look_x = 0, look_y = 0;
 };
 
-// May change what the GAME reads from an XInput pad (never what ReSkate itself reads). `user` is
-// the XInput slot. Called on whatever thread the game polls from, once per poll that returns a
-// pad. Plugins' hidden pad controls (Extension/Skater/pad_hide.h, reskate.input.hide).
+// May change what the GAME reads from a pad (never what ReSkate itself reads). `user` is the XInput
+// slot (0 to 3), or 4 to 7 for a PlayStation pad the game reads itself (gamepad_hid_slot). Called on
+// whatever thread the game polls from: on each poll that returns a pad, and again on a read a menu's
+// capture empties, shown what the pad holds (whether the filter keeps the menu button). With
+// `look_only` (a keystroke's button, with what the pad holds as it comes) it only tells what it would let go of, and
+// follows nothing.
+// Plugins' hidden pad controls (Extension/Skater/pad_hide.h, reskate.input.hide). The menu button
+// (Start) stays the pad's own: a filter may let go of it, never press it.
 struct GamepadValues {
     std::uint16_t buttons = 0;
     std::uint8_t left_trigger = 0, right_trigger = 0;
     std::int16_t left_x = 0, left_y = 0, right_x = 0, right_y = 0;
+    bool look_only = false;
 };
+inline constexpr unsigned gamepad_slots = 8;
+inline constexpr unsigned gamepad_hid_slot = 4; // the first of the PlayStation pads' four
 using GamepadFilter = void (*)(unsigned user, GamepadValues& pad) noexcept;
 
 struct DebugModel {

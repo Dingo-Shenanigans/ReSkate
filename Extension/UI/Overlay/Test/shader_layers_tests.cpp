@@ -104,10 +104,11 @@ int main() {
     {
         namespace world = dingosdk::world_shader::detail;
         world::PlayClock timer;
-        const auto tick = [&](std::uint64_t now, bool skater, bool menu, bool loading = false, bool replay = false) {
+        const auto tick = [&](std::uint64_t now, bool skater, bool menu, bool loading = false, bool replay = false,
+                              bool placing = false) {
             const auto camera = world::camera_tick(13, !loading, skater);
             expect(camera.ready == skater, "camera still needs its skater");
-            const auto input = world::play_input(true, camera.world_playing, menu, replay);
+            const auto input = world::play_input(true, camera.world_playing, menu, replay, placing);
             return timer.update(now, input.playing, input.menu);
         };
         expect(!tick(0, true, false) && !tick(1999, true, false) && tick(2000, true, false), "initial warm-up");
@@ -122,6 +123,12 @@ int main() {
         }
         expect(tick(5200, true, true) && tick(5449, true, true) && !tick(5450, true, true), "menu grace period");
         expect(tick(12500, true, false), "resume after a long menu");
+        {
+            const auto editor = world::play_input(true, false, true, true, false);
+            expect(editor.playing && !editor.menu, "the replay editor is drawn, not a menu (world shaders and world views)");
+            const auto pause = world::play_input(true, true, true, false, false);
+            expect(pause.menu, "a game menu over the level still is one");
+        }
         expect(tick(12600, true, true, false, true) && tick(13000, true, true, false, true), "replay draws over menu");
         expect(tick(13100, true, true) && !tick(13400, true, true) && !tick(14000, false, true, true),
                "loading during a menu cancels the long-menu shortcut");
@@ -139,6 +146,21 @@ int main() {
         expect(!tick(44000, true, false) && tick(46000, true, false), "warm up after that load");
         expect(tick(46100, true, true) && tick(46150, true, true, true) && !tick(53000, true, false) && tick(55000, true, false),
                "a long load still needs warm-up when no tick observed the end of menu grace");
+    }
+    {
+        // Quick Drop and Build Kit: the game counts them menus, over a world that stays the picture.
+        namespace world = dingosdk::world_shader::detail;
+        world::PlayClock timer;
+        const auto tick = [&](std::uint64_t now, bool menu, bool placing, bool level = true) {
+            const auto input = world::play_input(true, level, menu, false, placing);
+            return timer.update(now, input.playing, input.menu);
+        };
+        expect(!tick(0, false, false) && tick(2000, false, false), "in play");
+        expect(tick(2100, true, true) && tick(2500, true, true) && tick(60000, true, true), "the placement tool does not rest the shader");
+        expect(tick(60100, true, false) && tick(60349, true, false) && !tick(60350, true, false), "a plain menu after it does");
+        expect(tick(70000, true, true), "back to the tool: drawn at once");
+        expect(tick(70100, false, false), "and out of it");
+        expect(tick(70200, true, true, false) && !tick(72700, true, true, false), "a level that is gone rests it, tool or not");
     }
     {
         // Time from the last tick in play, with a load during or after the

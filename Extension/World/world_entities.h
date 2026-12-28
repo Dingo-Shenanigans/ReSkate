@@ -26,12 +26,16 @@ enum class Status { none, waiting, loading, missing, ready, hidden };
 // and its position an offset in world axes. `ground` (metres, 0 none): the object's height is the
 // floor's within that far below the joint, plus its matrix's height, when there is one (the object's
 // own bodies are not floor); else the joint's, as without it.
+// `lead` (0 to 1, the local skater's joints only): placed that much of the joint's last motion against the skater
+// ahead of it (skater_animation.h joint_led), so it does not trail a joint moving fast against the skater by a
+// frame. 0: where the joint was read.
 struct Attach {
     std::uint64_t player{};
     std::uint16_t joint{};
     bool upright{};
     bool turn{true};
     float ground{};
+    float lead{};
 };
 // The client physics world, as the runtime gives it (Extension/Objects/ParkEditor/world_pick.cpp;
 // Engine/Game/Build/20260929/physics_bodies.h): a body is {world, index | generation << 32}. A
@@ -72,16 +76,45 @@ void remove_piece(std::string_view owner, std::uint32_t id);
 bool piece_ready(std::string_view owner, std::uint32_t id);
 void set_physics(const Physics& physics) noexcept;
 // Where a skater's joint is in the world now, or empty (set by the runtime: the local skater's pose
-// and the session's drawn poses). Called on the client thread.
-using JointSource = std::optional<Matrix> (*)(std::uint64_t player, std::uint16_t joint) noexcept;
+// and the session's drawn poses). `lead`: the Attach's (the local skater's joints only). Called on the
+// client thread.
+using JointSource = std::optional<Matrix> (*)(std::uint64_t player, std::uint16_t joint, float lead) noexcept;
 void set_joint_source(JointSource source) noexcept;
 
 // An object of `owner` (a plugin's id). False and why when it cannot be kept.
 std::string set(std::string_view owner, std::uint32_t id, std::string asset, const Matrix& matrix, bool hidden,
                 std::optional<Attach> attach = std::nullopt, bool solid = true);
 void remove(std::string_view owner, std::uint32_t id);
+// One of an object's own shader parameters (entity_parameters.h): what its mesh draws with for that
+// key, over its blueprint's materials, that other copies of the blueprint do not share. `value` a
+// colour (all three, 0 to 1 or brighter) or a number (value[0]); nullopt lets the key go. Kept until
+// let go or the object is removed. The keys an object holds are fixed when its first values reach
+// it: a key added or let go after has it made again (out of sight a frame or two), so a plugin gives
+// every key it will change at once. At most 16 keys an object; the object must be set first.
+// False and why.
+std::string set_parameter(std::string_view owner, std::uint32_t id, std::uint64_t key, std::optional<std::array<float, 3>> value, bool colour);
 void clear(std::string_view owner);
 Status status(std::string_view owner, std::uint32_t id);
+// Where an object of the owner was last put in the world, as it is drawn: its matrix (its right, up and forward
+// rows, scaled, then its place). None while it is not made, or hidden. An attached object's is where its joint
+// carried it on the last client tick.
+std::optional<Matrix> placed(std::string_view owner, std::uint32_t id);
+// Objects of the owner its world shader follows: their places, as placed() gives them, handed on each tick once the
+// objects are moved (followed()), so the shader draws on them where they are drawn. The owner's list replaced; empty
+// lets them go.
+struct Follow {
+    std::uint32_t id{};
+    std::size_t at{}; // where in the shader's data (float4s)
+};
+void follow(std::string_view owner, std::vector<Follow> follows);
+struct Followed {
+    std::string owner;
+    std::size_t at{};
+    std::optional<Matrix> matrix; // none while the object is not made, or hidden
+};
+// Each followed object's place now: after tick(), on the same thread, every tick (64 bytes each: whatever reset the
+// shader's data, it is there again the next tick).
+std::vector<Followed> followed();
 // Every shown object of the owner exists in the world.
 bool ready(std::string_view owner);
 // The names of the world object blueprints the game has loaded now (what `set` can make), those

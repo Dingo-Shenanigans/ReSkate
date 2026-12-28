@@ -73,6 +73,7 @@
 #include <cctype>
 #include <chrono>
 #include <iomanip>
+#include <thread>
 #include <optional>
 #include <sstream>
 #include <format>
@@ -230,6 +231,59 @@ void apply_local_connection_timeouts() {
         }
     } catch (...) {}
 }
+void apply_streaming_settings() {
+    static int attempts = 0;
+    static ULONGLONG next_attempt = 0;
+    static std::array<bool, 3> applied{};
+    static std::string results;
+    if (attempts >= 120) return;
+    const auto now = GetTickCount64();
+    if (now < next_attempt) return;
+    next_attempt = now + 500;
+    try {
+        const unsigned threads = std::thread::hardware_concurrency();
+        const bool macos_wine = under_macos_wine();
+        std::array<std::pair<const char*, const char*>, 3> settings;
+        if (macos_wine || (threads > 0 && threads <= 4)) {
+            settings = {{
+                {"MeshStreaming.MaxPendingLoadCount", "8"},
+                {"TextureStreaming.MaxFrameTextureCreateCount", "16"},
+                {"TextureStreaming.MaxFrameTextureCreateSize", "12"},
+            }};
+        } else if (threads == 0 || threads <= 8) {
+            settings = {{
+                {"MeshStreaming.MaxPendingLoadCount", "12"},
+                {"TextureStreaming.MaxFrameTextureCreateCount", "32"},
+                {"TextureStreaming.MaxFrameTextureCreateSize", "20"},
+            }};
+        } else {
+            settings = {{
+                {"MeshStreaming.MaxPendingLoadCount", "16"},
+                {"TextureStreaming.MaxFrameTextureCreateCount", "64"},
+                {"TextureStreaming.MaxFrameTextureCreateSize", "32"},
+            }};
+        }
+        bool pending = false;
+        for (std::size_t i = 0; i < settings.size(); ++i) {
+            if (applied[i]) continue;
+            const auto result = dingosdk::change_named_setting(settings[i].first, settings[i].second, false);
+            if (result.starts_with("error: ")) {
+                pending = true;
+            } else {
+                applied[i] = true;
+                results += (results.empty() ? "" : " | ") + result;
+            }
+        }
+        if (!pending || ++attempts == 120) {
+            attempts = 120;
+            if (!results.empty())
+                dingosdk::logging::log(pending ? dingosdk::logging::Level::warning : dingosdk::logging::Level::info,
+                    dingosdk::logging::Channel::runtime,
+                    "Streaming catch-up settings ({} threads{}): {}",
+                    threads, macos_wine ? ", macOS Wine" : "", results);
+        }
+    } catch (...) {}
+}
 // The mesh streaming pool holds every render mesh the world has loaded, in video memory.
 // GraphicsPC.lua fixes it at 532960 KB (520 MB) on every PC quality level, sized for San Van's
 // streamed cells; a big custom map's meshes do not fit, so its level either never finishes
@@ -374,10 +428,17 @@ const mesh_pool::Card& mesh_pool_card() {
     static bool reported = false;
     if (!reported) {
         reported = true;
-        dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
-            "Mesh streaming pool: the game's own 520 MB for San Van; for a custom map, what its meshes need, "
-            "at most half the video memory free as it loads, on {} ({:.1f} GB).",
-            card.name.empty() ? std::string("an unknown card") : card.name, static_cast<double>(card.memory) / (1ull << 30));
+        if (const auto chosen = mesh_pool::player_kb()) {
+            dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
+                "Mesh streaming pool: {} MB (set in the launcher) for all maps, on {} ({:.1f} GB).",
+                chosen / 1024,
+                card.name.empty() ? std::string("an unknown card") : card.name, static_cast<double>(card.memory) / (1ull << 30));
+        } else {
+            dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
+                "Mesh streaming pool: the game's own 520 MB for San Van; for a custom map, what its meshes need, "
+                "at most half the video memory free as it loads, on {} ({:.1f} GB).",
+                card.name.empty() ? std::string("an unknown card") : card.name, static_cast<double>(card.memory) / (1ull << 30));
+        }
     }
     return card;
 }
@@ -511,10 +572,15 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
     }
     lod_scale::lower(short_of_room, "its meshes need more than the card has room for");
     if (!kb) {
-        // San Van and the game's other maps: its own, once a custom map has raised it.
-        if (!mesh_pool_wanted_kb) return;
-        kb = mesh_pool::stock_kb;
-        how = "not a custom map";
+        if (const auto chosen = mesh_pool::player_kb()) {
+            kb = chosen;
+            how = "the size set in the launcher";
+        } else {
+            // San Van and the game's other maps: its own, once a custom map has raised it.
+            if (!mesh_pool_wanted_kb) return;
+            kb = mesh_pool::stock_kb;
+            how = "not a custom map";
+        }
     }
     mesh_pool_wanted_kb = kb;
     mesh_pool_measure_again = custom && how.ends_with("budget");
@@ -627,6 +693,7 @@ void update_model(std::uintptr_t client, TickState& frame) {
     dingosdk::time_of_day_lighting::tick(settings_now, state == 13 || state == 21); // (13, 21: a level played)
     dingosdk::world_shader::measure_heights(&dingosdk::local_ground_height); // a world shader's ground heights
     apply_local_connection_timeouts();
+    apply_streaming_settings();
     dingosdk::job_spin::apply_default();
     apply_mesh_streaming_pool(state);
     dingosdk::multiplayer::apply_throwdown_strings(r.base);
@@ -1854,11 +1921,9 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
         }
         if (state == 13 || state == 21) {
             DINGO_PROFILE_ZONE("tick/camera view");
-            // The camera ReSkate's nametags start from, and the spectate camera's lesson in how
-            // the game frames the local skater.
-            if (dingosdk::publish_local_camera_view(r.base, client))
-                if (const auto view = dingosdk::latest_game_view())
-                    dingosdk::multiplayer::observe_gameplay_camera(r.base, *view);
+            // Spectate learns the game's framing before the plugins' zoom and shift.
+            if (const auto native = dingosdk::publish_local_camera_view(r.base, client))
+                dingosdk::multiplayer::observe_gameplay_camera(r.base, *native);
         }
         // Same verified client scope in which remote skater actors are created.
         {
@@ -1868,6 +1933,17 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
         {
             DINGO_PROFILE_ZONE("tick/world objects");
             dingosdk::world_entities::tick(r.base, client, multiplayer_ready);
+            // The objects world shaders follow, where they were just put: four float4s each in its shader's data, its
+            // place (w 1 while it is there, 0 while not) and its right, up and forward, scaled.
+            for (auto& f : dingosdk::world_entities::followed()) {
+                std::array<float, 16> rows{};
+                if (f.matrix) {
+                    const auto& m = *f.matrix;
+                    rows = {m[12], m[13], m[14], 1, m[0], m[1], m[2], 0, m[4], m[5], m[6], 0, m[8], m[9], m[10], 0};
+                }
+                dingosdk::world_shader::set_data(
+                    f.owner, std::make_shared<const std::string>(reinterpret_cast<const char*>(rows.data()), sizeof rows), f.at);
+            }
         }
         {
             DINGO_PROFILE_ZONE("tick/trainer");

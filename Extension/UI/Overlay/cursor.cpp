@@ -2,12 +2,14 @@
 #include "cursor.h"
 #include "input_capture.h"
 #include "Engine/Core/Log/logging.h"
+#include "Engine/Game/Input/controller_bindings.h"
 #include <array>
 #include <cfloat>
 #include <climits>
 #include <cmath>
 #include <atomic>
 #include <cstdint>
+#include <vector>
 
 namespace dingosdk::overlay::detail {
 namespace {
@@ -41,8 +43,23 @@ DesktopSample& desktop() {
 constexpr ULONGLONG idle_ms = 2000;
 constexpr LONGLONG period_100ns = 4 * 10000; // 4 ms: 250 samples a second while read
 
+const std::vector<int>& sampled_key_list() {
+    static const auto keys = [] {
+        std::vector<int> list;
+        for (int key = 1; key < 255; ++key) {
+            const bool prompt = key == VK_LEFT || key == VK_RIGHT || key == VK_RETURN || key == VK_ESCAPE || key == VK_BACK;
+            const bool flight = key == 'W' || key == 'A' || key == 'S' || key == 'D' || key == 'Q' || key == 'E' ||
+                                key == VK_SHIFT || key == VK_RBUTTON;
+            if (prompt || flight || dingosdk::bindable_keyboard_key(static_cast<std::uint32_t>(key))) list.push_back(key);
+        }
+        return list;
+    }();
+    return keys;
+}
+
 DWORD WINAPI sample_desktop(void*) noexcept {
     auto& d = desktop();
+    const auto& polled_keys = sampled_key_list();
     const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     for (;;) {
         // (Nothing asking, as when the game is minimised or closing: no polling.)
@@ -55,7 +72,7 @@ DWORD WINAPI sample_desktop(void*) noexcept {
         std::array<std::uint64_t, 4> keys{};
         if (front) {
             OverlayInputAccess access; // the real keyboard, whatever the menus hold from the game
-            for (int key = 1; key < 255; ++key)
+            for (const int key : polled_keys)
                 if (GetAsyncKeyState(key) & 0x8000) keys[key / 64] |= std::uint64_t{1} << (key % 64);
         }
         d.window.store(window, std::memory_order_relaxed);

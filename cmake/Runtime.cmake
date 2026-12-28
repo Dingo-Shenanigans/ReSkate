@@ -108,12 +108,18 @@ add_library(dingosdk_runtime SHARED
     Extension/World/texture_handle_guard.cpp
     Extension/World/reference_list_guard.cpp
     Extension/World/physics_wake_guard.cpp
+    Extension/World/load_wait_limit.cpp
     Extension/World/streaming_copy_guard.cpp
     Extension/Settings/replay_drafts.cpp
     Extension/UI/ui_pointer_skip.cpp
     Extension/Settings/named_settings.cpp
+    Extension/World/ambience.cpp
+    Extension/World/sun.cpp
     Extension/World/console_commands.cpp
     Extension/World/world_entities.cpp
+    Extension/World/entity_parameters.cpp
+    Extension/World/world_holes.cpp
+    Extension/World/doorways.cpp
     Extension/World/owned_bodies.cpp
     Extension/World/traffic_vehicles.cpp
     Extension/World/character_room.cpp
@@ -186,7 +192,10 @@ add_library(dingosdk_runtime SHARED
     Extension/World/spatial_cull_ids.cpp
     Extension/Rendering/display_startup.cpp
     Extension/Rendering/replay_export.cpp
+    Extension/ReplayKeyframes/replay_clock.cpp
     Extension/ReplayKeyframes/replay_curve.cpp
+    Extension/ReplayKeyframes/replay_editor.cpp
+    Extension/ReplayKeyframes/replay_restore.cpp
     Extension/ReplayKeyframes/replay_keyframes.cpp
     Extension/ReplayKeyframes/replay_keyframes_commands.cpp
     Extension/ReplayKeyframes/replay_settings.cpp
@@ -204,6 +213,7 @@ add_library(dingosdk_runtime SHARED
     Extension/Skater/client_source_spawn.cpp
     Extension/Skater/source_spawn_camera.cpp
     Extension/Skater/client_noclip.cpp
+    Extension/Skater/plant_search.cpp
     Extension/Skater/skater_push.cpp
     Extension/Skater/client_first_person.cpp
     Extension/Skater/client_debug.cpp
@@ -222,6 +232,7 @@ add_library(dingosdk_runtime SHARED
     Extension/Trainer/trainer_waypoint.cpp
     Extension/Skater/offboard_flight.cpp
     Extension/Skater/camera_observer.cpp
+    Extension/Skater/camera_carry.cpp
     Extension/Skater/trick_watch.cpp
     Extension/Skater/score_hud.cpp
     Extension/Boot/offline_boot.cpp

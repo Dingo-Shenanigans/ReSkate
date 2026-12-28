@@ -232,8 +232,9 @@ struct CaptureApi {
         push_menu_state(L, game_of(plugin).menu_state());
         return 1;
     }
-    // menu.replay_time(): where the replay editor's playhead is, in seconds from the start of the clip; nil when the editor is not
-    // open (or the game's value cannot be read). menu.state() says whether it is open.
+    // menu.replay_time(): where the replay editor's playhead is, in seconds on the replay's own clock, which runs for as long as
+    // the game is open: the difference of two readings is how far it moved. nil when the editor is not open (or the game's value
+    // cannot be read). menu.state() says whether it is open.
     static int menu_replay_time(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "menu", "reskate.menu.replay_time");

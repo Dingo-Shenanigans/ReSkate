@@ -284,6 +284,17 @@ const TransportStatus &SteamTransport::status() const { return impl_->state; }
 std::string SteamTransport::name(std::uint64_t id) { return "Player " + std::to_string(id); }
 bool SteamTransport::socket_test() { return true; }
 std::vector<std::string> SteamTransport::take_direct_notes() { return {}; }
+bool SteamTransport::host_local_loopback(std::uint64_t, std::uint16_t, unsigned,
+                                         std::array<std::uint8_t, 16> &out_token, std::uint16_t &out_port) {
+    out_token.fill(0);
+    out_port = 0;
+    return false;
+}
+bool SteamTransport::join_local_loopback(std::uint64_t, std::uint64_t, std::uint16_t,
+                                         const std::array<std::uint8_t, 16> &) {
+    return false;
+}
+bool SteamTransport::is_local_loopback() const noexcept { return false; }
 
 // No native/game/UI calls in this harness.
 NativeFrame tick_frame;

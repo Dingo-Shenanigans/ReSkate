@@ -12,6 +12,7 @@
 #include "Extension/Multiplayer/Hud/game_ui_state.h"
 #include "Extension/Skater/no_bail.h"
 #include "Extension/Skater/skater_movement.h"
+#include "Extension/World/load_wait_limit.h"
 #include "ParkEditor/park_editor_bodies.h"
 #include "ParkEditor/park_editor_runtime.h"
 #include "local_placements_runtime.h"
@@ -376,12 +377,17 @@ void return_hook(std::uintptr_t controller, const float* transform, std::uintptr
     std::uint32_t before{}, after{};
     const bool saved = reinterpret_cast<std::uintptr_t>(transform) == controller + abi::marker_transform &&
                        memory::peek(controller + abi::marker_transition, before) && before == 0;
+    std::array<float, 3> at{};
+    const bool placed = saved && memory::peek(controller + abi::marker_position, at);
     return_original(controller, transform, label, options);
-    if (saved && memory::peek(controller + abi::marker_transition, after) && after == 1)
+    if (saved && memory::peek(controller + abi::marker_transition, after) && after == 1) {
+        if (placed)
+            load_wait_limit::going_to(at);
         try {
             enqueue(controller, false);
         } catch (...) {
         }
+    }
 }
 bool start_markers(std::uintptr_t base) {
     if (marker_attempted)
@@ -572,6 +578,14 @@ std::string pose(std::string_view plugin, std::uint64_t id, const std::array<flo
     lease.sampled = now;
     lease.pose_at = now;
     return {};
+}
+bool watch_markers(std::uintptr_t base) noexcept {
+    try {
+        std::lock_guard lock(local_runtime().native_mutex);
+        return start_markers(base);
+    } catch (...) {
+        return false;
+    }
 }
 std::optional<plugins::MarkerEvents> marker_events(std::uintptr_t base, std::string_view plugin) {
     std::lock_guard native_lock(local_runtime().native_mutex);

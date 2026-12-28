@@ -262,6 +262,7 @@ std::vector<std::byte> read_asset(const CasStore& store, const fs::path& root, c
 struct StreamedTextures {
     std::map<std::size_t, std::vector<std::byte>> headers;
     std::vector<std::size_t> offsets;   // already-streamed textures whose chunk logicalOffset was 0
+    std::map<fb::Guid, fb::Guid> renamed; // chunk GUIDs whose low bit was set so the streamer reads blocks
     std::uint64_t bytes{};              // what no longer stays loaded
     std::string example;
     std::string offset_example;
@@ -270,7 +271,8 @@ struct StreamedTextures {
 StreamedTextures stream_resident_textures(const CasStore& store, const fs::path& root, fb::BinaryBundle& manifest,
                                           std::vector<fb::BundleFileInfo>& files, std::size_t first,
                                           const std::set<fb::Guid>& tocChunks, const fs::path& gameRoot,
-                                          const std::vector<std::uint32_t>* only = nullptr);
+                                          const std::vector<std::uint32_t>* only = nullptr,
+                                          const std::set<fb::Guid>* takenChunks = nullptr);
 
 // Which ReSkate.dll merges (its size and time): what it found reading a mod holds for it alone.
 std::string sdk_stamp();

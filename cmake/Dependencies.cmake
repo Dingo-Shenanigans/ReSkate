@@ -35,6 +35,12 @@ target_include_directories(dingosdk_miniz SYSTEM PUBLIC External/miniz)
 # Deflate is on for the captures' PNG and APNG files (Extension/Rendering/Capture).
 target_compile_definitions(dingosdk_miniz PUBLIC MINIZ_NO_ARCHIVE_WRITING_APIS MINIZ_NO_ZLIB_APIS MINIZ_NO_STDIO MINIZ_NO_TIME)
 set_target_properties(dingosdk_miniz PROPERTIES FOLDER "Dependencies")
+# Ogg Vorbis, for the sounds plugins ship (Extension/Plugins/plugin_vorbis.cpp): read from memory only. The definitions are
+# the users' too, whose include of the same file declares only what is built.
+add_library(dingosdk_stb_vorbis STATIC External/stb_vorbis/stb_vorbis.c)
+target_include_directories(dingosdk_stb_vorbis SYSTEM PUBLIC External/stb_vorbis)
+target_compile_definitions(dingosdk_stb_vorbis PUBLIC STB_VORBIS_NO_STDIO STB_VORBIS_NO_PUSHDATA_API STB_VORBIS_NO_COMMENTS)
+set_target_properties(dingosdk_stb_vorbis PROPERTIES FOLDER "Dependencies")
 add_library(dingosdk_lz4 STATIC External/lz4/lz4.c)
 target_include_directories(dingosdk_lz4 SYSTEM PUBLIC External/lz4)
 set_target_properties(dingosdk_lz4 PROPERTIES FOLDER "Dependencies")

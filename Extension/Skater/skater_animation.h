@@ -86,6 +86,21 @@ void pose(std::vector<PoseOffset> offsets, float weight, Shown shown = Shown::ev
 // empty without a skater. Asking keeps that joint read for two seconds, so the first ask comes back
 // empty.
 std::optional<anim_studio::Joint> joint(std::uint16_t index);
+// The same joint where the skater is drawn, for what is put on a joint each tick: the joint as last drawn (the pose
+// handed to the renderer, after everything here went on it), if that was in the last 0.1 s, pushed on by the move of
+// the skater's placement over the last drawn frame (not by a move over 1 m): where it is drawn next. Without one, the
+// joint from the last animation update moved with the placement as it is now (joint 1 in the pose buffer): the game's
+// body physics moves the placement after the animation update (a running skater by a step's worth), so a joint's
+// place from the update trails the skater drawn. As joint() in the character room, or where that placement moved
+// more than 2 m (a teleport). Client thread.
+std::optional<anim_studio::Joint> joint_as_drawn(std::uint16_t index);
+// The same, led on by `lead` (0 to 1) of the joint's own motion against the skater: between the last two poses drawn
+// (each against its own placement) when the later was drawn in the last 0.1 s and the two under 0.1 s apart, else
+// between the last two animation updates. What is put on a joint each tick is placed from a pose before the one drawn, so on a joint that moves fast
+// against the skater (a hand in an emote) it trails it by that motion; led by 1 it is where the joint goes next if
+// it goes on as it went. 0, or neither pair (or one 0.1 s or more apart), or a step over 0.5 m: as joint_as_drawn.
+// Client thread.
+std::optional<anim_studio::Joint> joint_led(std::uint16_t index, float lead);
 // The local skater's whole pose (each of the 395 joints in its parent's frame) as the game animated it in
 // the last update, before any clip, pose, carry or reach here; empty without a skater. Asking keeps it
 // read for two seconds, so the first ask comes back empty. Client thread.

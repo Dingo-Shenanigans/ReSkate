@@ -1,4 +1,5 @@
 #include "plugin_wave.h"
+#include "plugin_vorbis.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -58,11 +59,53 @@ std::vector<float> decode_ima(std::span<const std::uint8_t> data, unsigned chann
     for (auto& v : mono) v /= 32768.0f * static_cast<float>(channels);
     return mono;
 }
+// `frames` frames at `rate`, `at` each one's mono sample (-1 to 1), as a wave: each of its samples is the mean of those it
+// spans (a plain low-pass).
+template <class At>
+std::shared_ptr<const Wave> resampled(std::size_t frames, unsigned rate, At&& at, std::string& error) {
+    const double step = static_cast<double>(rate) / wave_rate;
+    const auto count = static_cast<std::size_t>(static_cast<double>(frames) / step);
+    auto wave = std::make_shared<Wave>();
+    wave->samples.resize(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto from = static_cast<std::size_t>(static_cast<double>(i) * step);
+        const auto to = std::min(frames, std::max(from + 1, static_cast<std::size_t>(static_cast<double>(i + 1) * step)));
+        float sum = 0.0f;
+        for (auto f = from; f < to; ++f) sum += at(f);
+        wave->samples[i] = static_cast<std::int16_t>(std::clamp(sum / static_cast<float>(to - from), -1.0f, 1.0f) * 32767.0f);
+    }
+    if (wave->samples.empty()) {
+        error = "it holds no sound";
+        return nullptr;
+    }
+    return wave;
+}
+std::string too_long(float most_seconds) { return "it is longer than " + std::to_string(static_cast<int>(most_seconds)) + " s"; }
+std::shared_ptr<const Wave> decode_ogg(std::span<const std::uint8_t> bytes, float most_seconds, std::string& error) {
+    const auto sound = Vorbis::open(bytes, error);
+    if (!sound) return nullptr;
+    if (static_cast<double>(sound->frames()) / sound->rate() > most_seconds) {
+        error = too_long(most_seconds);
+        return nullptr;
+    }
+    const unsigned channels = sound->channels();
+    std::vector<float> mono;
+    mono.reserve(sound->frames());
+    std::vector<std::int16_t> block(4096u * channels);
+    while (const auto got = sound->read(block))
+        for (std::size_t f = 0; f < got; ++f) {
+            float sum = 0.0f;
+            for (unsigned c = 0; c < channels; ++c) sum += static_cast<float>(block[f * channels + c]);
+            mono.push_back(sum / (32768.0f * static_cast<float>(channels)));
+        }
+    return resampled(mono.size(), sound->rate(), [&](std::size_t frame) { return mono[frame]; }, error);
+}
 }
 
 std::shared_ptr<const Wave> decode_wave(std::span<const std::uint8_t> bytes, float most_seconds, std::string& error) {
+    if (is_ogg(bytes)) return decode_ogg(bytes, most_seconds, error);
     if (bytes.size() < 12 || std::memcmp(bytes.data(), "RIFF", 4) || std::memcmp(bytes.data() + 8, "WAVE", 4)) {
-        error = "it is not a WAVE file";
+        error = "it is not a WAVE or Ogg Vorbis file";
         return nullptr;
     }
     std::span<const std::uint8_t> format, data, fact;
@@ -106,7 +149,7 @@ std::shared_ptr<const Wave> decode_wave(std::span<const std::uint8_t> bytes, flo
         frames = data.size() / stride;
     }
     if (static_cast<double>(frames) / rate > most_seconds) {
-        error = "it is longer than " + std::to_string(static_cast<int>(most_seconds)) + " s";
+        error = too_long(most_seconds);
         return nullptr;
     }
     const auto mono = ima ? decode_ima(data, channels, block_align, block_frames, frames) : std::vector<float>{};
@@ -125,22 +168,6 @@ std::shared_ptr<const Wave> decode_wave(std::span<const std::uint8_t> bytes, flo
         }
         return sum / static_cast<float>(channels);
     };
-    // Each output sample is the mean of the input samples it spans (a plain low-pass).
-    const double step = static_cast<double>(rate) / wave_rate;
-    const auto count = static_cast<std::size_t>(static_cast<double>(frames) / step);
-    auto wave = std::make_shared<Wave>();
-    wave->samples.resize(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        const auto from = static_cast<std::size_t>(static_cast<double>(i) * step);
-        const auto to = std::min(frames, std::max(from + 1, static_cast<std::size_t>(static_cast<double>(i + 1) * step)));
-        float sum = 0.0f;
-        for (auto f = from; f < to; ++f) sum += at(f);
-        wave->samples[i] = static_cast<std::int16_t>(std::clamp(sum / static_cast<float>(to - from), -1.0f, 1.0f) * 32767.0f);
-    }
-    if (wave->samples.empty()) {
-        error = "it holds no sound";
-        return nullptr;
-    }
-    return wave;
+    return resampled(frames, rate, at, error);
 }
 }

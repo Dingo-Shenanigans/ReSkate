@@ -18,6 +18,9 @@ namespace dingosdk {
 HookStatus WINAPI hook_prepare(void*, void*, void**) { return HookNotInitialized; }
 HookStatus WINAPI hook_enable(void*) { return HookNotInitialized; }
 HookStatus WINAPI hook_remove(void*) { return HookNotInitialized; }
+namespace camera_carry {
+void on_update(std::uintptr_t, std::uintptr_t) noexcept {} // (the camera's carry is not under test here)
+}
 }
 using namespace dingosdk;
 void check(bool value, const char* message) { if (!value) throw std::runtime_error(message); }

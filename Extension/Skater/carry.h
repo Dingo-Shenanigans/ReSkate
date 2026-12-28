@@ -36,6 +36,10 @@ inline constexpr std::array<Quat, 7> standing_back{{{0.0f, 0.0f, 0.16592f, 0.986
                                                     {0.0f, 0.0f, -0.00959f, 0.99995f}}};
 // Every joint carry() may write, lowest first: the hips and legs, the back and head, both arms.
 inline constexpr std::array<std::uint16_t, 22> written{7, 8, 9, 10, 42, 43, 44, 45, 46, 47, 48, 49, 101, 102, 103, 275, 276, 277, 278, 341, 342, 343};
+// The hips and legs among them, written only by a crouch, a turn or a step (Held::legs).
+inline constexpr std::array<std::uint16_t, 7> lower{7, 8, 9, 10, 341, 342, 343};
+// The joints from the back to the last arm joint: all carry() writes when it leaves the hips and legs.
+inline constexpr std::uint16_t upper_first = 42, upper_last = 278;
 
 // Worn on the hand (a cosmetic weighted wholly to the hand): the item's rows (right, up, back) in the
 // hand joint's own frame, and where its grip is from the hand joint, in that frame, both from the
@@ -53,19 +57,34 @@ struct Goal {
     float weight = 1.0f;   // 0: the body as the animation has it, 1: carrying
     bool both{};           // the other hand holds it too, from the side and underneath
     Vec3 support{};        // with both: moved from where the other hand takes it, in the item's frame (metres)
+    std::optional<Grip> support_worn; // with both: the other hand turned on the item so (as `worn` for the first), its grip at the support point
     bool exact{};          // its front held at `front` itself, not on the sweep the aim gives (still out of the body, in reach)
     std::optional<Vec3> look_at; // the neck and head turned so the face looks at this point (in the world)
+    float look_weight{1};    // how far of the way to it (0 to 1)
     float crouch{};        // how far the hips go down (metres), the feet kept where they are
     float hunch{};         // how far the back curls over it (radians), the head looking down at it
+    float twist{1};        // with a hunch: how far the body turns toward the way it points, times its turn from the body's facing
+    float hips{0.25f};     // with a hunch: the hips' share of that turn (0 to 1), the back, shoulders and head the rest; at 0
+                           // the legs and feet are left as the animation has them, unless a crouch, a turn or a step moves them
     bool still{};          // the back, neck and head from a still standing pose (no idle fidgets)
     float turn{};          // the whole body turned round the upright through the hips (radians)
     float step{}, step_phase{}; // turning on the spot: how much the feet step (0..1), where in the stride (one per 1)
+    float hand_out{0.24f};   // the holding hand kept at least this far out in front of the shoulder (metres, along the aim, level)
+    float body_room{0.24f};  // the arms kept out of a column through the hips and chest this wide (metres, never wider than
+                             // inside the shoulders); 0: none
+    Vec3 elbow{0.8f, 0.45f, 0.35f}; // which way the elbows bend, as weights: out to the arm's own side, down, back
+    std::optional<Vec3> support_elbow; // with both: the other arm's elbow, the same way (none: as `elbow`)
+    float head{1};           // with a hunch: how much of its bend and turn the neck and head take (0 to 1)
 };
 struct Held {
     bool valid{};
     Placed item;      // where the item's grip is, turned the way it points
     Vec3 front{};     // where its front ended up (short of the goal when out of reach)
     bool reached{};
+    bool legs{};      // whether the hips or legs were changed, or asked to be (a crouch, a hunch's turn of the hips, a
+                      // turn or a step): when not, only
+                      // upper_first to upper_last need be written, and whatever places the feet after
+                      // the animation (on the board) is left to it
 };
 // Bends the pose (in place) to carry the item as the goal says. Leaves the pose alone and returns
 // invalid when the joints are not there, or the arm's bones are not an arm's length.
@@ -80,6 +99,7 @@ Vec3 body_facing(std::span<const Joint> pose) noexcept;
 bool crouch(std::span<Joint> pose, float depth, float twist = 0.0f) noexcept;
 // Curls the back over toward `toward` (a direction in the world, level) by `angle` radians spread
 // down the spine, and the neck and head on down by `look` more; first turns the upper body and the
-// head round the upright by `twist` radians (most of it in the neck and head).
-bool hunch(std::span<Joint> pose, const Vec3& toward, float angle, float look, float twist = 0.0f) noexcept;
+// head round the upright by `twist` radians (most of it in the back, nearly half in the neck and head, which take
+// `head` of their share).
+bool hunch(std::span<Joint> pose, const Vec3& toward, float angle, float look, float twist = 0.0f, float head = 1.0f) noexcept;
 }

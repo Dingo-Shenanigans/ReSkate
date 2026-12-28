@@ -219,7 +219,7 @@ std::optional<bool> in_the_air(std::uintptr_t base, std::uintptr_t component) no
 // (component +0xa0) -> +0x20 -> +0x250 -> +0x98, a C string (found 2026-10-18 for PR 297; right from
 // 0.05 s after takeoff and through the whole air). Empty when the chain or the text looks wrong.
 std::string trick_of(std::uintptr_t component) noexcept {
-    const auto holder = read<std::uintptr_t>(component + 0xa0).value_or(0);
+    const auto holder = read<std::uintptr_t>(component + addr::native_skater::component_animation_holder_offset).value_or(0);
     const auto a = holder ? read<std::uintptr_t>(holder + 0x20).value_or(0) : 0;
     const auto b = a ? read<std::uintptr_t>(a + 0x250).value_or(0) : 0;
     const auto c = b ? read<std::uintptr_t>(b + 0x98).value_or(0) : 0;
@@ -312,6 +312,23 @@ std::array<PreviewSample, 2> preview_samples;
 // The joints asked for as last evaluated (joint()), for the client thread.
 std::mutex joints_mutex;
 std::vector<std::pair<std::uint16_t, Joint>> joints_now;
+// The placement (joint 1 in the world) in the pose joints_now were read from (joint_as_drawn()).
+Joint joints_placement;
+bool joints_placement_valid{};
+// The joints asked for (joint()) as the renderer was handed them, after everything here went on the pose: what is
+// on the screen. An emote's arms are drawn while the animation's pose (joints_now) still has the carry's, and an
+// object put on a hand from joints_now hung half a metre from the hand drawn (2026-12-17). Taken in on_render() while
+// shown_until is ahead, each with the placement (joint 1) of that pose; the one before kept for joint_led().
+std::vector<std::uint16_t> shown_read;
+std::atomic<double> shown_until{};
+std::vector<std::pair<std::uint16_t, Joint>> shown_now, shown_before;
+Joint shown_placement, shown_before_placement;
+double shown_at{-1e9}, shown_before_at{-1e9};
+// The joints_now snapshot before it (joint_led()), and when each was taken.
+std::vector<std::pair<std::uint16_t, Joint>> joints_before;
+Joint joints_before_placement;
+bool joints_before_valid{};
+double joints_at{-1e9}, joints_before_at{-1e9};
 // The whole pose as the game animated it (local_pose()), and when it was read.
 std::vector<Joint> local_pose_now;
 double local_pose_at{-1e9};
@@ -656,7 +673,7 @@ void on_animation(std::uintptr_t component) noexcept {
             return;
         }
         const auto base = l.base.load(std::memory_order_acquire);
-        const auto holder = read<std::uintptr_t>(component + 0xa0);
+        const auto holder = read<std::uintptr_t>(component + addr::native_skater::component_animation_holder_offset);
         if (!holder || !*holder) throw std::runtime_error("the skater has no animation yet");
         const auto layout = multiplayer::read_native_pose_layout(peek, base, *holder, 512);
         if (!layout.buffer) throw std::runtime_error("the skater's pose is still loading");
@@ -899,8 +916,11 @@ void on_animation(std::uintptr_t component) noexcept {
         const auto carry_item = [&](std::vector<Joint>& pose, std::size_t& first, std::size_t& last) {
             auto goal = *snap->carry;
             goal.crouch *= 1.0f - 0.65f * l.carry_push;
-            if (carry::carry(std::span<Joint>(pose.data(), pose.size()), goal).valid)
-                widen(first, last, carry::written.front(), carry::written.back() + 1u);
+            // (Only the back and arms, unless the hips or legs were changed: written, they would be the
+            // animation's, and the feet not where the game then places them on the board.)
+            if (const auto held = carry::carry(std::span<Joint>(pose.data(), pose.size()), goal); held.valid)
+                widen(first, last, held.legs ? carry::written.front() : carry::upper_first,
+                      held.legs ? carry::written.back() + 1u : carry::upper_last + 1u);
         };
         const auto reach_arm = [&](std::vector<Joint>& pose, std::size_t& first, std::size_t& last) {
             const auto& goal = *snap->reach;
@@ -941,8 +961,16 @@ void on_animation(std::uintptr_t component) noexcept {
             for (const auto index : snap->joints_read)
                 if (index < pose.size())
                     if (const auto w = anim_studio::world(pose, index); anim_studio::finite(w)) placed.emplace_back(index, w);
+            const auto placement = anim_studio::world(pose, placement_joint);
             std::lock_guard lock(joints_mutex);
+            joints_before.swap(joints_now);
+            joints_before_placement = joints_placement;
+            joints_before_valid = joints_placement_valid;
+            joints_before_at = joints_at;
             joints_now.swap(placed);
+            joints_placement = placement;
+            joints_placement_valid = anim_studio::finite(placement);
+            joints_at = now_seconds();
         }
         // In the room the placement is written too (it is the room's), and nothing else need change.
         if (in_room) {
@@ -1095,7 +1123,7 @@ void hide_in_room(std::uintptr_t animation_interface, bool skater) noexcept {
     const bool hide = room_shown.load(std::memory_order_acquire), watch = room_watch.load(std::memory_order_acquire);
     if (!hide && !watch && now_seconds() > room_restore_until.load(std::memory_order_acquire)) return;
     auto& l = live();
-    const auto holder = animation_interface - 0xc0;
+    const auto holder = animation_interface - addr::native_skater::render_animation_interface_offset;
     const auto layout = multiplayer::read_native_pose_layout(peek, l.base.load(std::memory_order_acquire), holder, 512);
     if (!layout.buffer || layout.count != (skater ? skeleton_joints : board_bones)) return;
     std::array<NativeBone, 3> b{};
@@ -1126,7 +1154,7 @@ void hide_in_room(std::uintptr_t animation_interface, bool skater) noexcept {
             if (const double now = now_seconds(); now - said.load(std::memory_order_acquire) >= 10) {
                 said.store(now, std::memory_order_release);
                 const auto component = l.component.load(std::memory_order_acquire);
-                const auto own = component ? read<std::uintptr_t>(component + 0xa0) : std::optional<std::uintptr_t>{};
+                const auto own = component ? read<std::uintptr_t>(component + addr::native_skater::component_animation_holder_offset) : std::optional<std::uintptr_t>{};
                 logging::log(Level::info, Channel::skater, "Character room: a skater standing in the room was hidden ({} hidden so far; it is {}the local skater's).",
                              pr.hidden, own && *own == holder ? "" : "not ");
             }
@@ -1154,14 +1182,14 @@ void say_not_drawn(const char* why, std::atomic<double>& last) noexcept {
 
 // The local skater's pose handed to the renderer: the clip's pose goes in now, over whatever the
 // body physics left there, each joint's own lanes only (each bone's 4th lane stays).
-void on_render(std::uintptr_t animation_interface) noexcept {
+static void render_pose(std::uintptr_t animation_interface) noexcept {
     auto& l = live();
     const auto component = l.component.load(std::memory_order_acquire);
     if (!component) return;
     const auto error = GetLastError();
     try {
-        const auto holder = read<std::uintptr_t>(component + 0xa0);
-        if (!holder || !*holder || animation_interface != *holder + 0xc0) {
+        const auto holder = read<std::uintptr_t>(component + addr::native_skater::component_animation_holder_offset);
+        if (!holder || !*holder || animation_interface != *holder + addr::native_skater::render_animation_interface_offset) {
             observe_preview(animation_interface, true);
             hide_in_room(animation_interface, true);
             SetLastError(error);
@@ -1177,7 +1205,7 @@ void on_render(std::uintptr_t animation_interface) noexcept {
             const auto shown = multiplayer::read_native_pose_layout(peek, l.base.load(std::memory_order_acquire), *holder, 512);
             thread_local std::vector<NativeBone> bones;
             thread_local std::vector<Joint> pose;
-            bones.resize(shown.count);
+            bones.resize(skeleton_joints); // (sized to the joints it must have, not to the count read, checked next)
             if (shown.buffer && shown.count == skeleton_joints && peek(shown.buffer, bones.data(), bones.size() * sizeof(NativeBone))) {
                 pose.resize(bones.size());
                 for (std::size_t i = 0; i < bones.size(); ++i) pose[i] = joint_of(bones[i]);
@@ -1286,6 +1314,61 @@ void on_render(std::uintptr_t animation_interface) noexcept {
     }
     SetLastError(error);
 }
+// The local skater's pose buffer as it is now, from his component (with `animation_interface`: only when that is his):
+// none when it is not there or is not of the 395 joints. May throw, as read_native_pose_layout.
+static multiplayer::NativePoseLayout skater_pose_buffer(std::uintptr_t component, std::uintptr_t base, std::uintptr_t animation_interface = 0) {
+    const auto holder = read<std::uintptr_t>(component + addr::native_skater::component_animation_holder_offset);
+    if (!holder || !*holder || (animation_interface && animation_interface != *holder + addr::native_skater::render_animation_interface_offset)) return {};
+    const auto layout = multiplayer::read_native_pose_layout(peek, base, *holder, 512);
+    if (!layout.buffer || layout.count != skeleton_joints) return {};
+    return layout;
+}
+// The joints asked for, read from the pose as the renderer is handed it (shown_now): after render_pose() put everything
+// of ours on it.
+static void read_shown(std::uintptr_t animation_interface) noexcept {
+    const double now = now_seconds();
+    if (now >= shown_until.load(std::memory_order_acquire)) return;
+    auto& l = live();
+    const auto component = l.component.load(std::memory_order_acquire);
+    if (!component || room_shown.load(std::memory_order_acquire)) return;
+    const auto error = GetLastError();
+    try {
+        if (const auto layout = skater_pose_buffer(component, l.base.load(std::memory_order_acquire), animation_interface); layout.buffer) {
+            thread_local std::vector<NativeBone> bones;
+            thread_local std::vector<Joint> pose;
+            thread_local std::vector<std::pair<std::uint16_t, Joint>> read_now;
+            bones.resize(layout.count);
+            if (peek(layout.buffer, bones.data(), bones.size() * sizeof(NativeBone))) {
+                pose.resize(bones.size());
+                for (std::size_t i = 0; i < bones.size(); ++i) pose[i] = joint_of(bones[i]);
+                const std::span<const Joint> view(pose.data(), pose.size());
+                const auto placement = anim_studio::world(view, placement_joint);
+                thread_local std::vector<std::uint16_t> wanted;
+                {
+                    std::lock_guard lock(joints_mutex);
+                    wanted.assign(shown_read.begin(), shown_read.end());
+                }
+                read_now.clear();
+                for (const auto index : wanted)
+                    if (index < view.size())
+                        if (const auto w = anim_studio::world(view, index); anim_studio::finite(w)) read_now.emplace_back(index, w);
+                if (anim_studio::finite(placement)) {
+                    std::lock_guard lock(joints_mutex);
+                    shown_before.swap(shown_now);
+                    shown_before_placement = shown_placement, shown_before_at = shown_at;
+                    shown_now.swap(read_now);
+                    shown_placement = placement, shown_at = now;
+                }
+            }
+        }
+    } catch (...) {
+    }
+    SetLastError(error);
+}
+void on_render(std::uintptr_t animation_interface) noexcept {
+    render_pose(animation_interface);
+    read_shown(animation_interface);
+}
 
 // The renderer has copied the pose: the buffer gets back what the game had there.
 void on_drawn(std::uintptr_t animation_interface) noexcept {
@@ -1317,7 +1400,7 @@ void on_board_render(std::uintptr_t animation_interface, std::uintptr_t /*render
     const auto error = GetLastError();
     try {
         const auto bh = l.board_holder.load(std::memory_order_acquire);
-        if (!bh || animation_interface != bh + 0xc0) {
+        if (!bh || animation_interface != bh + addr::native_skater::render_animation_interface_offset) {
             observe_preview(animation_interface, false);
             hide_in_room(animation_interface, false);
             SetLastError(error);
@@ -1525,6 +1608,11 @@ std::optional<Joint> joint(std::uint16_t index) {
     for (const auto& a : joints_asked) read.push_back(a.first);
     std::sort(read.begin(), read.end());
     if (read != plan_draft.joints_read || plan_draft.joints_until < now + 1.0) {
+        {
+            std::lock_guard lock(joints_mutex);
+            shown_read = read;
+        }
+        shown_until.store(now + 2.0, std::memory_order_release);
         plan_draft.joints_read = std::move(read);
         plan_draft.joints_until = now + 2.0;
         publish();
@@ -1533,6 +1621,113 @@ std::optional<Joint> joint(std::uint16_t index) {
     for (const auto& [at, w] : joints_now)
         if (at == index) return w;
     return std::nullopt;
+}
+// The placement (joint 1 in the world) in the local skater's pose buffer as it is now: the game's, after
+// the body physics that ran since the animation update. Empty without a skater or in the character room, or when
+// the buffer was being written as it was read (a render putting a pose on it, or the game): read twice, the two the same.
+static std::optional<Joint> placement_in_buffer() noexcept {
+    if (room_shown.load(std::memory_order_acquire)) return std::nullopt;
+    auto& l = live();
+    const auto component = l.component.load(std::memory_order_acquire);
+    const auto base = l.base.load(std::memory_order_acquire);
+    if (!component || !base) return std::nullopt;
+    try {
+        const auto layout = skater_pose_buffer(component, base);
+        if (!layout.buffer) return std::nullopt;
+        std::array<NativeBone, 2> b{}, again{};
+        if (!peek(layout.buffer, b.data(), sizeof(b)) || !peek(layout.buffer, again.data(), sizeof(again)) ||
+            std::memcmp(b.data(), again.data(), sizeof(b)) != 0)
+            return std::nullopt;
+        const auto placed = compose(joint_of(b[0]), joint_of(b[1]));
+        if (!finite(placed)) return std::nullopt;
+        return placed;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+// The joint as drawn last (shown_now), if it was drawn in the last 0.1 s, carried on with the skater as it went from the
+// pose drawn before it to that one (its placement's move between the two, once more): where it will be drawn next. Only
+// from what was drawn: the placement in the pose buffer read at the client's tick is not the one drawn, and running
+// sideways the two were tens of centimetres apart, the object beside the hand (2026-12-17).
+static std::optional<Joint> shown_joint(std::uint16_t index, double now) {
+    std::lock_guard lock(joints_mutex);
+    if (now - shown_at > 0.1) return std::nullopt;
+    for (const auto& [at, w] : shown_now) {
+        if (at != index) continue;
+        Joint next = w;
+        const double step = shown_at - shown_before_at;
+        if (step > 0.0 && step < 0.1) {
+            const float dx = shown_placement.position[0] - shown_before_placement.position[0], dy = shown_placement.position[1] - shown_before_placement.position[1],
+                        dz = shown_placement.position[2] - shown_before_placement.position[2];
+            if (dx * dx + dy * dy + dz * dz <= 1.0f) next.position = {w.position[0] + dx, w.position[1] + dy, w.position[2] + dz};
+        }
+        return next;
+    }
+    return std::nullopt;
+}
+std::optional<Joint> joint_as_drawn(std::uint16_t index) {
+    auto w = joint(index); // (asked for: read from the pose drawn as well from now on)
+    if (!w) return w;
+    Joint was;
+    const double asked = now_seconds();
+    if (const auto shown = shown_joint(index, asked)) {
+        // (Where it will be drawn next: no placement read now to move it by.)
+        return shown;
+    } else {
+        // (The joint and the placement of the same animation update: on_animation may have swapped both in since.)
+        std::lock_guard lock(joints_mutex);
+        if (!joints_placement_valid) return w;
+        was = joints_placement;
+        for (const auto& [at, j] : joints_now)
+            if (at == index) { w = j; break; }
+    }
+    const auto now = placement_in_buffer();
+    if (!now) return w;
+    const float dx = now->position[0] - was.position[0], dy = now->position[1] - was.position[1], dz = now->position[2] - was.position[2];
+    if (!(dx * dx + dy * dy + dz * dz <= 4.0f)) return w;
+    const auto moved = compose(*now, relative(was, *w));
+    return finite(moved) ? moved : *w;
+}
+std::optional<Joint> joint_led(std::uint16_t index, float lead) {
+    const auto drawn = joint_as_drawn(index);
+    if (!drawn) return drawn;
+    Joint now_joint, before_joint, now_place, before_place;
+    {
+        std::lock_guard lock(joints_mutex);
+        // (From the last two poses drawn where they are there, else from the animation's two.)
+        const auto take = [&](const std::vector<std::pair<std::uint16_t, Joint>>& later, const std::vector<std::pair<std::uint16_t, Joint>>& earlier,
+                              const Joint& later_place, const Joint& earlier_place) {
+            const auto is_index = [&](const auto& j) { return j.first == index; };
+            const auto later_it = std::find_if(later.begin(), later.end(), is_index);
+            const auto earlier_it = std::find_if(earlier.begin(), earlier.end(), is_index);
+            if (later_it == later.end() || earlier_it == earlier.end()) return false;
+            now_joint = later_it->second, before_joint = earlier_it->second;
+            now_place = later_place, before_place = earlier_place;
+            return true;
+        };
+        const bool shown_fresh = now_seconds() - shown_at <= 0.1 && shown_at - shown_before_at < 0.1 && shown_at > shown_before_at;
+        if (!(shown_fresh && take(shown_now, shown_before, shown_placement, shown_before_placement))) {
+            if (!joints_placement_valid || !joints_before_valid || joints_at - joints_before_at >= 0.1 || joints_at - joints_before_at <= 0.0) return drawn;
+            if (!take(joints_now, joints_before, joints_placement, joints_before_placement)) return drawn;
+        }
+    }
+    // The joint against the skater's placement in each update, and its motion from the one to the other (in its own
+    // frame then).
+    const auto was = relative(before_place, before_joint), is = relative(now_place, now_joint);
+    auto step = relative(was, is);
+    const float k = (was.scale[0] + was.scale[1] + was.scale[2]) / 3.0f;
+    const float metres = std::sqrt(step.position[0] * step.position[0] + step.position[1] * step.position[1] + step.position[2] * step.position[2]) * k;
+    lead = std::clamp(lead, 0.0f, 1.0f);
+    if (!(lead > 0.0f) || !(metres <= 0.5f)) return drawn;
+    // `lead` of it again: the step's move that much, its turn that much of the way from none (its scale none).
+    step.position = {step.position[0] * lead, step.position[1] * lead, step.position[2] * lead};
+    auto& q = step.rotation;
+    if (q[3] < 0) q = {-q[0], -q[1], -q[2], -q[3]};
+    q = normalised({q[0] * lead, q[1] * lead, q[2] * lead, 1.0f - lead + q[3] * lead});
+    step.scale = {1, 1, 1};
+    // Ahead of the joint as drawn (moved with the placement as it is now).
+    const auto led = compose(*drawn, step);
+    return anim_studio::finite(led) ? led : *drawn;
 }
 std::vector<Joint> local_pose() {
     const double now = now_seconds();

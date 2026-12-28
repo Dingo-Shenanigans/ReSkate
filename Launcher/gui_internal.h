@@ -764,6 +764,7 @@ struct ModsPanel {
         std::unique_ptr<mods::ConflictChecker> checker;   // the worker's alone while it runs
         std::thread worker;
         std::atomic<bool> running{};
+        bool show_report{};
         double due{-1};                     // ImGui time the next check starts; -1 when none is asked
         std::uint64_t asked{}, checked{};   // which change the latest result is for
         bool ready{};                       // a result is in
@@ -959,6 +960,7 @@ void pump_vram_scan(ModsPanel& panel);
 void wait_for_vram_scan(ModsPanel& panel);
 const mods::ModVram* mod_vram(const ModsPanel& panel, std::string_view name);
 std::string mod_vram_text(const ModsPanel& panel, const mods::Mod& mod);
+std::string mod_vram_on_demand_text(const ModsPanel& panel, const mods::Mod& mod);
 std::string mod_vram_detail(const ModsPanel& panel, const mods::Mod& mod);
 // Whether `package` is ticked for the next install, and ticking it.
 bool picked(const Store& store, const std::string& full_name);

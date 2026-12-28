@@ -1,5 +1,6 @@
 #include "world_entities.h"
 #include "world_entities_contract.h"
+#include "entity_parameters.h"
 #include "level_loading.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/memory.h"
@@ -57,6 +58,8 @@ struct Live {
     std::vector<Body> bodies;
     bool looked{}, ghosted{};
     std::uint64_t made{}, next_look{};
+    // Its own shader parameters, once given (entity_parameters.h).
+    parameters::Held held;
 };
 struct Asset {
     std::uintptr_t asset{};
@@ -75,8 +78,19 @@ struct State {
     bool verified{};
     std::string error, waiting;
     std::map<Key, std::uint64_t> lost; // client thread: attached objects whose joint is not known, since when
+    std::map<Key, parameters::Values> parameters;
+    // What each owner's world shader follows.
+    std::map<std::string, std::vector<Follow>, std::less<>> follows;
+    std::vector<parameters::Held> released; // of objects the game took away: let go on the next tick
 };
 State& state() { static auto* s = new State; return *s; }
+// Every live object forgotten, not destroyed (its entity gone with its world, or not destroyed now): the parameters'
+// states they hold are let go of on the next tick, as entity_destroyed's are. Under s.mutex.
+void forget_live(State& s) {
+    for (auto& [key, l] : s.live)
+        if (l.held.state[0]) s.released.push_back(std::exchange(l.held, {}));
+    s.live.clear();
+}
 std::atomic<JointSource> joint_source{};
 Physics& physics() { static auto* value = new Physics; return *value; }
 std::mutex test_mutex;
@@ -211,10 +225,22 @@ Live create(std::uintptr_t base, std::uintptr_t parent, std::uintptr_t asset, co
 void move(std::uintptr_t base, const Live& l, const Matrix& matrix) {
     reinterpret_cast<void (*)(std::uintptr_t, const void*, std::uint8_t, std::uint8_t)>(base + e::move_spatial_entity)(l.entity, matrix.data(), 1, 1);
 }
-void destroy(std::uintptr_t base, const Live& l) {
+// `owned`: l was taken out of the live objects (destroy_all), and its parameters' state is its own; any other l is a
+// copy, whose state is let go of only as the live object still holds it (one the game took away meanwhile was passed
+// to `released` by entity_destroyed, and let go of there).
+void destroy(std::uintptr_t base, const Live& l, bool owned = false) {
+    // Its parameters' state, as kept now (taken out first: the hook below passes on what it finds).
+    auto held = owned ? l.held : parameters::Held{};
+    {
+        auto& s = state();
+        std::lock_guard lock(s.mutex);
+        for (auto& [key, kept] : s.live)
+            if (kept.entity == l.entity) held = std::exchange(kept.held, {});
+    }
     // No lock held: the shared destroy hook calls entity_destroyed back.
     if (ptr(l.entity, 0x20) == l.context && ptr(l.entity, 0x40) == l.owner)
         reinterpret_cast<void (*)(std::uintptr_t, std::uintptr_t)>(base + e::destroy_entity)(l.entity, l.owner);
+    parameters::release(base, held);
 }
 // Set pieces (world_entities.h set_piece).
 struct PieceWanted {
@@ -385,7 +411,22 @@ void destroy_all(std::uintptr_t base) {
         std::lock_guard lock(s.mutex);
         old.swap(s.live);
     }
-    for (const auto& [key, l] : old) destroy(base, l);
+    // (Each taken out of `old` once destroyed: if one throws, it and those after it are put back, for the caller to
+    // let go of what they hold.)
+    try {
+        for (auto at = old.begin(); at != old.end(); at = old.erase(at)) destroy(base, at->second, true);
+    } catch (...) {
+        std::lock_guard lock(s.mutex);
+        s.live.merge(old);
+        throw;
+    }
+    // (And the parameters of objects the game took away since the last tick: let go of in this world, not the next.)
+    std::vector<parameters::Held> released;
+    {
+        std::lock_guard lock(s.mutex);
+        released.swap(s.released);
+    }
+    for (auto& held : released) parameters::release(base, held);
     std::vector<Key> pieces;
     {
         std::lock_guard lock(pieces_mutex);
@@ -600,6 +641,7 @@ std::string set(std::string_view owner, std::uint32_t id, std::string asset, con
     if (!finite(matrix)) return "an object's transform must be finite, within 100 km, each axis at most 200 long";
     if (attach && attach->joint >= 395) return "a skater's joints are 0 to 394";
     if (attach && !(attach->ground >= 0 && attach->ground <= 50)) return "an object finds the ground at most 50 m below its joint";
+    if (attach && !(attach->lead >= 0 && attach->lead <= 1)) return "an attached object's lead is 0 to 1";
     if ((!solid || (attach && attach->ground > 0)) && !physics_set.load(std::memory_order_acquire))
         return "objects that are not solid or stand on the ground are unavailable for this game build";
     auto& s = state();
@@ -612,11 +654,32 @@ void remove(std::string_view owner, std::uint32_t id) {
     auto& s = state();
     std::lock_guard lock(s.mutex);
     s.wanted.erase({std::string(owner), id});
+    s.parameters.erase({std::string(owner), id});
+}
+std::string set_parameter(std::string_view owner, std::uint32_t id, std::uint64_t key, std::optional<std::array<float, 3>> value, bool colour) {
+    if (value && !std::all_of(value->begin(), value->end(), [](float v) { return std::isfinite(v) && std::abs(v) <= 1e6f; }))
+        return "a parameter's value is finite, -1e6 to 1e6";
+    auto& s = state();
+    std::lock_guard lock(s.mutex);
+    const Key at{std::string(owner), id};
+    if (!s.wanted.contains(at)) return "no such object: set it first";
+    auto& values = s.parameters[at];
+    if (!value) {
+        values.erase(key);
+    } else {
+        if (!values.contains(key) && values.size() >= parameters::most) return std::format("an object holds at most {} parameters", parameters::most);
+        values[key] = {*value, colour};
+    }
+    if (values.empty()) s.parameters.erase(at);
+    return {};
 }
 void clear(std::string_view owner) {
     auto& s = state();
     std::lock_guard lock(s.mutex);
     std::erase_if(s.wanted, [&](const auto& w) { return w.first.first == owner; });
+    std::erase_if(s.parameters, [&](const auto& w) { return w.first.first == owner; });
+    // (The shader's follows stay: an object taken away is a row of zeros from the next tick, as remove's are. They go
+    // with the shader, or the plugin: follow(owner, {}).)
     std::lock_guard pieces_lock(pieces_mutex);
     std::erase_if(pieces_wanted, [&](const auto& w) { return w.first.first == owner; });
 }
@@ -631,6 +694,34 @@ Status status(std::string_view owner, std::uint32_t id) {
     const auto a = s.assets.find(w->second.asset);
     if (a == s.assets.end() || !a->second.looked) return Status::waiting;
     return a->second.asset ? Status::loading : Status::missing;
+}
+// (Under the state's lock.)
+static std::optional<Matrix> placed_now(State& s, const Key& key) {
+    const auto w = s.wanted.find(key);
+    if (w == s.wanted.end() || w->second.hidden) return std::nullopt;
+    const auto l = s.live.find(key);
+    if (l == s.live.end() || l->second.asset != w->second.asset) return std::nullopt;
+    return l->second.matrix;
+}
+std::optional<Matrix> placed(std::string_view owner, std::uint32_t id) {
+    auto& s = state();
+    std::lock_guard lock(s.mutex);
+    return placed_now(s, Key{std::string(owner), id});
+}
+void follow(std::string_view owner, std::vector<Follow> follows) {
+    auto& s = state();
+    std::lock_guard lock(s.mutex);
+    if (follows.empty()) s.follows.erase(std::string(owner));
+    else s.follows[std::string(owner)] = std::move(follows);
+}
+std::vector<Followed> followed() {
+    auto& s = state();
+    std::lock_guard lock(s.mutex);
+    std::vector<Followed> out;
+    for (const auto& [owner, list] : s.follows) {
+        for (const auto& f : list) out.push_back({owner, f.at, placed_now(s, Key{owner, f.id})});
+    }
+    return out;
 }
 bool ready(std::string_view owner) {
     auto& s = state();
@@ -659,7 +750,11 @@ std::vector<std::uintptr_t> live_entities() {
 void entity_destroyed(std::uintptr_t entity) noexcept {
     auto& s = state();
     std::lock_guard lock(s.mutex);
-    std::erase_if(s.live, [&](const auto& l) { return l.second.entity == entity; });
+    std::erase_if(s.live, [&](const auto& l) {
+        if (l.second.entity != entity) return false;
+        if (l.second.held.state[0]) s.released.push_back(l.second.held);
+        return true;
+    });
     if (!pieces_active.load(std::memory_order_acquire)) return;
     std::lock_guard pieces_lock(pieces_mutex);
     for (auto& [key, l] : pieces_live) std::erase(l.entities, entity);
@@ -736,6 +831,80 @@ void bodies_for(std::uintptr_t base, const Key& key, Live& l, const Wanted& w, s
 }
 } // namespace
 
+namespace {
+// Each live object's own shader parameters as its owner wants them now (entity_parameters.h); one
+// whose keys changed, or whose mesh was made again, is made again (next tick) to take them.
+void apply_parameters(std::uintptr_t base, std::uint64_t now) {
+    auto& s = state();
+    static const parameters::Values none;
+    // What an object to be given its values needs, found under the lock. One that holds them already, its render
+    // entity still the one its state went on (a few reads), is passed over there: a tick copies nothing of it.
+    struct Job {
+        Key key;
+        std::uintptr_t entity{}, blueprint{};
+        parameters::Values wanted;
+    };
+    std::vector<parameters::Held> released;
+    std::vector<Job> jobs;
+    {
+        std::lock_guard lock(s.mutex);
+        released.swap(s.released);
+        for (auto& [key, l] : s.live) {
+            const auto w = s.parameters.find(key);
+            if (w == s.parameters.end() && !l.held.attached) {
+                // (Every key let go of one never given them, its search failed: given them again, it is looked for anew.)
+                if (!l.held.applied.empty()) l.held.applied.clear(), l.held.first = l.held.next_look = 0, l.held.told = false;
+                continue;
+            }
+            const auto& wanted = w != s.parameters.end() ? w->second : none;
+            if (wanted == l.held.applied && parameters::current(base, l.held)) continue;
+            Job job{key, l.entity, 0, wanted};
+            if (const auto a = s.assets.find(l.asset); a != s.assets.end()) job.blueprint = a->second.asset;
+            jobs.push_back(std::move(job));
+        }
+    }
+    for (auto& held : released) parameters::release(base, held);
+    for (auto& job : jobs) {
+        // (What it holds is this call's alone while its values are given, out of the live object: one the game takes away
+        // meanwhile, or whose level goes, has no state there for anyone else to let go of.)
+        parameters::Held held;
+        {
+            std::lock_guard lock(s.mutex);
+            const auto at = s.live.find(job.key);
+            if (at == s.live.end() || at->second.entity != job.entity) continue;
+            held = at->second.held;
+            at->second.held.state = {};
+        }
+        std::string why;
+        const auto result = parameters::apply(base, job.entity, job.blueprint, held, job.wanted, now, why);
+        // Failed (and logged there): not tried again until its owner gives other values, and then looked for anew.
+        if (result == parameters::Result::failed) {
+            held.applied = std::move(job.wanted);
+            held.first = held.next_look = 0;
+            held.told = false;
+        }
+        {
+            std::lock_guard lock(s.mutex);
+            if (const auto at = s.live.find(job.key); at != s.live.end() && at->second.entity == job.entity) at->second.held = std::exchange(held, {});
+        }
+        parameters::release(base, held); // (its object gone meanwhile: nothing else has it)
+        if (result == parameters::Result::remake) {
+            // (destroy takes its state out of the live object, under the lock: only what finds it is copied here.)
+            Live l;
+            {
+                std::lock_guard lock(s.mutex);
+                const auto at = s.live.find(job.key);
+                if (at == s.live.end() || at->second.entity != job.entity) continue;
+                l.entity = at->second.entity, l.owner = at->second.owner, l.context = at->second.context;
+            }
+            destroy(base, l);
+            std::lock_guard lock(s.mutex);
+            s.live.erase(job.key);
+        }
+    }
+}
+} // namespace
+
 void tick(std::uintptr_t base, std::uintptr_t client, bool ready) noexcept {
     auto& s = state();
     try {
@@ -749,7 +918,7 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool ready) noexcept {
         if (s.context && s.context != context) {
             // The old client context took its entities with it.
             std::lock_guard lock(s.mutex);
-            s.live.clear();
+            forget_live(s);
             s.assets.clear();
             s.context = 0;
             std::lock_guard pieces_lock(pieces_mutex);
@@ -791,7 +960,7 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool ready) noexcept {
         std::vector<Key> unplaced;
         for (auto& [key, w] : wanted) {
             if (!w.attach || w.hidden) continue;
-            if (const auto at = source ? source(w.attach->player, w.attach->joint) : std::nullopt; at && finite(*at)) {
+            if (const auto at = source ? source(w.attach->player, w.attach->joint, w.attach->lead) : std::nullopt; at && finite(*at)) {
                 const Matrix held{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, (*at)[12], (*at)[13], (*at)[14], 1};
                 const float height = w.matrix[13];
                 w.matrix = on_joint(!w.attach->turn ? held : w.attach->upright ? level(*at) : *at, w.matrix);
@@ -886,6 +1055,7 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool ready) noexcept {
             s.live[key] = std::move(made);
         }
         if (created) note(s, std::format("{} object(s) created", created));
+        apply_parameters(base, now);
         // Test only: a per-body setter on every live object's bodies.
         std::string test;
         {
@@ -927,10 +1097,11 @@ void before_level_transition(std::uintptr_t base, unsigned next) noexcept {
         logging::write(logging::Level::error, logging::Channel::runtime, "World object cleanup before a level change failed.");
     }
     std::lock_guard lock(s.mutex);
-    s.live.clear();
+    forget_live(s);
     s.wanted.clear();
     s.assets.clear();
     s.lost.clear();
+    s.parameters.clear();
     s.context = 0;
     {
         std::lock_guard pieces_lock(pieces_mutex);

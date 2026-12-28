@@ -20,6 +20,7 @@
 #include "Extension/World/texture_handle_guard.h"
 #include "Extension/World/reference_list_guard.h"
 #include "Extension/World/physics_wake_guard.h"
+#include "Extension/World/load_wait_limit.h"
 #include "Extension/World/streaming_copy_guard.h"
 #include "Extension/World/stack_check_report.h"
 #include "Extension/World/world_entities.h"
@@ -40,6 +41,7 @@
 #include "Engine/Game/Build/supported_build.h"
 #include "Engine/Vfs/mod_catalog.h"
 #include "Extension/Assets/map_download.h"
+#include "Extension/Boot/game_fatal_dump.h"
 #include "Extension/Boot/offline_boot.h"
 #include "Extension/Boot/offline_local_settings.h"
 #include "Extension/Skater/skater_physics.h"
@@ -411,6 +413,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI DingoSDKDebugInitialize() {
         (void)dingosdk::texture_handle_guard::install(r.base);
         (void)dingosdk::reference_list_guard::install(r.base);
         (void)dingosdk::physics_wake_guard::install(r.base);
+        if (dingosdk::load_wait_limit::install(r.base)) (void)dingosdk::placement_physics::watch_markers(r.base);
         (void)dingosdk::streaming_copy_guard::install(r.base);
         (void)dingosdk::load_error_guard::install(r.base);
         (void)dingosdk::texture_handle_limit::install(r.base);
@@ -578,6 +581,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI DingoSDKDebugInitialize() {
         }
         r.native_loading_logging = dingosdk::start_level_loading_logging(r.base,
             [](std::uintptr_t base, unsigned next) noexcept {
+                if (next == 24 || next == 25) dingosdk::set_game_shutting_down(true);
                 dingosdk::effects::before_level_transition(next);
                 dingosdk::skater_events::before_level_transition(next);
                 dingosdk::local_profile_before_level_transition(next);

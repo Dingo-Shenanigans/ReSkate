@@ -105,6 +105,14 @@ struct WorldApi {
         luaL_checktype(L, 1, LUA_TBOOLEAN);
         return result(L, game_of(plugin).skater_foot_sounds(plugin.id(), lua_toboolean(L, 1) != 0));
     }
+    // bushing_sounds(false) quiets the local board's squeak in turns until every caller releases
+    // it with true or stops. Others in a session hear the same sound.
+    static int bushing_sounds(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "skater.control", "reskate.skater.bushing_sounds");
+        luaL_checktype(L, 1, LUA_TBOOLEAN);
+        return result(L, game_of(plugin).skater_bushing_sounds(plugin.id(), lua_toboolean(L, 1) != 0));
+    }
     static int control(lua_State* L, const char* action) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "skater.control", "reskate.skater control");
@@ -272,22 +280,24 @@ struct WorldApi {
         const auto forward = position_of(L, 2, "the camera's forward");
         const auto up_hint = position_of(L, 3, "the camera's up");
         const float fov = fov_at(L, 4);
+        return result(L, game_of(plugin).set_camera(plugin.id(), camera_pose(L, eye, forward, up_hint), fov));
+    }
+    // A camera's pose (rows right, up, back and position) from where it is, the way it looks and an up that gives its roll.
+    static std::array<float, 16> camera_pose(lua_State* L, const Vec3& eye, const Vec3& forward, const Vec3& up_hint, const char* who = "the camera") {
         const auto length = [](const Vec3& v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); };
         const auto cross = [](const Vec3& a, const Vec3& b) {
             return Vec3{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
         };
         Vec3 back{-forward[0], -forward[1], -forward[2]};
         const float lb = length(back);
-        if (!(lb > 1e-4f)) luaL_error(L, "the camera's forward has no length");
+        if (!(lb > 1e-4f)) luaL_error(L, "%s's forward has no length", who);
         for (auto& v : back) v /= lb;
         auto right = cross(up_hint, back);
         const float lr = length(right);
-        if (!(lr > 1e-4f)) luaL_error(L, "the camera's up is along its forward");
+        if (!(lr > 1e-4f)) luaL_error(L, "%s's up is along its forward", who);
         for (auto& v : right) v /= lr;
         const auto up = cross(back, right);
-        const std::array<float, 16> pose{right[0], right[1], right[2], 0, up[0], up[1], up[2], 0,
-                                         back[0], back[1], back[2], 0, eye[0], eye[1], eye[2], 1};
-        return result(L, game_of(plugin).set_camera(plugin.id(), pose, fov));
+        return {right[0], right[1], right[2], 0, up[0], up[1], up[2], 0, back[0], back[1], back[2], 0, eye[0], eye[1], eye[2], 1};
     }
     static int camera_follow(lua_State* L) {
         auto& plugin = plugin_of(L);
@@ -320,6 +330,45 @@ struct WorldApi {
         }
         return result(L, game_of(plugin).camera_cycle(plugin.id(), state));
     }
+    // camera.zoom(scale): the view the game draws, with its field of view times `scale`, 0.25 to 2 (under 1 narrower,
+    // closer), for 0.3 s, so every tick; nil or 1 lets it go. Every plugin's zoom counts, multiplied. Whichever camera has
+    // the view (the game's, a plugin's, Spectate's, Freecam's, first person's) is left as it is, so it goes with a camera
+    // another plugin holds; camera.get's fov, and what is placed over the picture, are as drawn. True, or false and why.
+    // (Whether this build's views can be changed is found on the client tick after the first ask: until then true means
+    // asked for, and an ask after that is false, with why, if they cannot.)
+    static int camera_zoom(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "camera", "reskate.camera.zoom");
+        float scale = 1.0f;
+        if (!lua_isnoneornil(L, 1)) {
+            const double value = luaL_checknumber(L, 1);
+            if (!(value >= 0.25 && value <= 2)) luaL_argerror(L, 1, "a zoom is 0.25 to 2 times the field of view");
+            scale = static_cast<float>(value);
+        }
+        return result(L, game_of(plugin).camera_zoom(plugin.id(), scale));
+    }
+    // camera.shift(offset): the view the game draws moved by `offset` (a vector: metres along the camera's own right, up and
+    // back, each -2 to 2), for 0.3 s, so every tick; nil or a zero vector lets it go. Every plugin's shift counts, added.
+    // As with camera.zoom, no camera is touched (it goes with a camera another plugin holds), and camera.get, and what is
+    // placed over the picture, are as drawn. True, or false and why. (The first ask, as with camera.zoom.)
+    static int camera_shift(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "camera", "reskate.camera.shift");
+        std::array<float, 3> offset{};
+        if (!lua_isnoneornil(L, 1)) {
+            const auto v = position_of(L, 1, "the camera's shift");
+            for (std::size_t i = 0; i < 3; ++i) {
+                if (!(v[i] >= -2 && v[i] <= 2)) luaL_argerror(L, 1, "a shift is at most 2 m each way");
+                offset[i] = v[i];
+            }
+        }
+        return result(L, game_of(plugin).camera_shift(plugin.id(), offset));
+    }
+    // camera.get(): the view as drawn: {position, forward, right, up, fov, free, zoom, shift}, or nil without a camera.
+    // position and fov are with every plugin's zoom and shift (camera.zoom, camera.shift), as the picture is: `zoom` the field
+    // of view's scale and `shift` the move (metres along right, up and back) in it now. The camera's own is fov / zoom (at
+    // the renderer's limits, near enough), and position - right * shift.x - up * shift.y + forward * shift.z: a plugin
+    // holding a camera of its own sets it from that, not from what is drawn, or the zoom and shift are put on twice.
     static int camera_get(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "camera", "reskate.camera.get");
@@ -341,7 +390,37 @@ struct WorldApi {
         lua_setfield(L, -2, "fov");
         lua_pushboolean(L, view->free_camera);
         lua_setfield(L, -2, "free");
+        lua_pushnumber(L, view->zoom);
+        lua_setfield(L, -2, "zoom");
+        push_position(L, view->shift);
+        lua_setfield(L, -2, "shift");
         return 1;
+    }
+    // camera.cut(): the game's own camera is where it means to be at its next update, with none of its easing: for
+    // a plugin that has just moved the skater. True, or false and why.
+    static int camera_cut(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "camera", "reskate.camera.cut");
+        if (!within(plugin.services_.now_ms(), plugin.control_second_, plugin.controls_, Plugin::control_budget)) return result(L, "asked more than 20 times in a second");
+        return result(L, game_of(plugin).camera_cut(plugin.id()));
+    }
+    // camera.carry(rotation, options): the game's own camera turned by `rotation` ({x, y, z, w}; none: no turn) in one
+    // update, as the skater it follows was just moved and turned by it, and following on from there: its yaw is turned by
+    // as much as `rotation` turns the way it looks, and its place is worked out again about the moved skater (a cut). For a
+    // plugin that moves the skater in the same tick (called after skater.warp: then at the first update after the warp's
+    // physics step; none when the warp is refused). options: hold_ms (0 to 5000, 0 default: at most that long, until the game's own follow has caught up with the turn, the camera keeps the turn
+    // whole instead of swinging back to the heading it had and easing round again). True, or false and why.
+    static int camera_carry(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "camera", "reskate.camera.carry");
+        const auto rotation = lua_isnoneornil(L, 1) ? std::array<float, 4>{0, 0, 0, 1} : quaternion_at(L, 1);
+        std::uint32_t hold_ms = 0;
+        if (!lua_isnoneornil(L, 2)) {
+            luaL_checktype(L, 2, LUA_TTABLE);
+            hold_ms = static_cast<std::uint32_t>(number_option(L, 2, "hold_ms", 0, 0, 5000, "hold_ms is 0 to 5000"));
+        }
+        if (!within(plugin.services_.now_ms(), plugin.control_second_, plugin.controls_, Plugin::control_budget)) return result(L, "asked more than 20 times in a second");
+        return result(L, game_of(plugin).camera_carry(plugin.id(), rotation, hold_ms));
     }
     // ---- trainer: one save point of the plugin's own -------------------------------------------
     static int set_point(lua_State* L) {
@@ -698,7 +777,7 @@ struct WorldApi {
         const auto asset = checked_text(L, 2, 200, "a blueprint's name");
         const auto matrix = transform_of(L, 3);
         // entities.set(id, blueprint, transform, hidden?, attach?, options?).
-        // attach = {player = id?, joint = number or name, upright = bool?, turn = bool?, ground = metres?}: kept on that
+        // attach = {player = id?, joint = number or name, upright = bool?, turn = bool?, ground = metres?, lead = 0 to 1?}: kept on that
         // skater's joint, the transform in the joint's frame (upright: level, turned only by the joint's
         // heading; turn = false: the joint's position only, the transform's rotation in the world).
         std::optional<Game::EntityAttach> attach;
@@ -724,6 +803,15 @@ struct WorldApi {
                 const double reach = luaL_checknumber(L, -1);
                 if (!(reach >= 0 && reach <= 50)) luaL_error(L, "an object finds the ground at most 50 m below its joint");
                 attach->ground = static_cast<float>(reach);
+            }
+            lua_pop(L, 1);
+            // lead = 0 to 1: your skater's joint, led on by that much of its last motion against you (a hand moving
+            // fast in an emote is not trailed by a frame).
+            lua_getfield(L, 5, "lead");
+            if (!lua_isnil(L, -1)) {
+                const double lead = luaL_checknumber(L, -1);
+                if (!(lead >= 0 && lead <= 1)) luaL_error(L, "an attached object's lead is 0 to 1");
+                attach->lead = static_cast<float>(lead);
             }
             lua_pop(L, 1);
         }
@@ -790,6 +878,41 @@ struct WorldApi {
         game_of(plugin).entity_remove(plugin.id(), entity_id(L, 1));
         return 0;
     }
+    // set_parameter(id, key, value): one of the object's own shader parameters, a colour {r, g, b} or a
+    // number, by its 16 hex digit key (the 64-bit key a material lists it by); nil lets the key go. Only
+    // this object draws with it, over its blueprint's materials. The keys it holds are fixed when its
+    // first values reach it: give every key at once (one added or let go later has it made again). New values
+    // for the same keys keep the object as it is, so they may change every tick. At most 16 keys an object and 64
+    // calls a tick. True, or false and why.
+    static int entities_set_parameter(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "world.entities", "reskate.entities.set_parameter");
+        const auto id = entity_id(L, 1);
+        std::size_t length{};
+        const char* text = luaL_checklstring(L, 2, &length);
+        std::uint64_t key{};
+        const auto [end, error] = std::from_chars(text, text + length, key, 16);
+        if (length != 16 || error != std::errc{} || end != text + length) luaL_argerror(L, 2, "a key is 16 hex digits");
+        std::optional<std::array<float, 3>> value;
+        bool colour{};
+        if (lua_type(L, 3) == LUA_TTABLE) {
+            colour = true;
+            value.emplace();
+            const char* channels[] = {"r", "g", "b"};
+            for (std::size_t c = 0; c < 3; ++c) {
+                lua_getfield(L, 3, channels[c]);
+                if (!lua_isnumber(L, -1)) luaL_argerror(L, 3, "a colour is {r, g, b}");
+                (*value)[c] = static_cast<float>(lua_tonumber(L, -1));
+                lua_pop(L, 1);
+            }
+        } else if (!lua_isnoneornil(L, 3)) {
+            value = std::array<float, 3>{static_cast<float>(luaL_checknumber(L, 3)), 0.f, 0.f};
+        }
+        if (value && !std::all_of(value->begin(), value->end(), [](float v) { return std::abs(v) <= 1e6f; }))
+            luaL_argerror(L, 3, "a parameter's value is finite, -1e6 to 1e6");
+        if (++plugin.parameter_sets_ > plugin.limits_.parameter_sets_per_tick) return result(L, std::format("asked more than {} times in one tick", plugin.limits_.parameter_sets_per_tick));
+        return result(L, game_of(plugin).entity_set_parameter(plugin.id(), id, key, value, colour));
+    }
     static int entities_clear(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "world.entities", "reskate.entities.clear");
@@ -802,6 +925,29 @@ struct WorldApi {
         const auto status = game_of(plugin).entity_status(plugin.id(), entity_id(L, 1));
         if (status <= 0 || status > static_cast<int>(std::size(entity_statuses))) lua_pushnil(L);
         else lua_pushlstring(L, entity_statuses[status - 1].data(), entity_statuses[status - 1].size());
+        return 1;
+    }
+    // entities.placed(id): where the object was last put in the world, as it is drawn, in entities.set's form
+    // ({position, right, up, forward}, the axes scaled); nil while it is not made or is hidden. For an attached
+    // object, where its joint carried it: a shader can find it on screen. Plugins tick before the objects are moved:
+    // read in a tick, it is where the last tick put it.
+    static int entities_placed(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "world.entities", "reskate.entities.placed");
+        const auto m = game_of(plugin).entity_placed(plugin.id(), entity_id(L, 1));
+        if (!m) {
+            lua_pushnil(L);
+            return 1;
+        }
+        lua_createtable(L, 0, 4);
+        const auto row = [&](const char* name, int at) {
+            lua_pushvector(L, (*m)[at * 4], (*m)[at * 4 + 1], (*m)[at * 4 + 2]);
+            lua_setfield(L, -2, name);
+        };
+        row("right", 0);
+        row("up", 1);
+        row("forward", 2);
+        row("position", 3);
         return 1;
     }
     static int entities_ready(lua_State* L) {
@@ -836,7 +982,9 @@ struct WorldApi {
     // fraction. A clear result qualifies this ray, not streaming for a region. No native identity,
     // surface normal or velocity is supplied. Each call is one of the tick's raycasts, like
     // world.raycast and world.pick, and its native casts also count against the VM's native cast
-    // budget, which only world.probe and world.physics.probe_batch spend.
+    // budget, which only world.probe and world.physics.probe_batch spend. world.trace(from, to): the same, and a hit has
+    // normal_available (and normal, a unit vector, when true), and moving when it could be read: true on something that
+    // moves (a dynamic or keyframed physics body: a car, a prop), false on the still level.
     static int world_query(lua_State* L, bool contact) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "world.raycast", contact ? "reskate.world.trace" : "reskate.world.probe");
@@ -878,6 +1026,11 @@ struct WorldApi {
                 if (normal) {
                     push_position(L, n);
                     lua_setfield(L, -2, "normal");
+                }
+                // (Only when it could be read of the hit: a dynamic or keyframed body, or the still level.)
+                if (probe.moving_known) {
+                    lua_pushboolean(L, probe.moving);
+                    lua_setfield(L, -2, "moving");
                 }
             }
         }
@@ -1048,6 +1201,71 @@ struct WorldApi {
         }
         if (!within(plugin.services_.now_ms(), plugin.environment_second_, plugin.environments_, 4)) return result(L, "more than 4 changes in a second");
         return result(L, game_of(plugin).set_atmosphere(values));
+    }
+    // sun({direction = vector, intensity = n, color = {r, g, b}}): the sun as the game draws it, its light and its shadows,
+    // held until replaced or let go of with nil; what is not given is the level's own. `direction` is toward the sun (any
+    // length), `intensity` its brightness as sun_state gives the level's, `color` linear. Nothing is saved and the level is
+    // not changed. One plugin's at a time. True, or false and why not: whether the game's sun was found is known a moment
+    // after the first ask, so one that has to know asks again.
+    static int sun(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "world.environment", "reskate.world.sun");
+        if (lua_isnoneornil(L, 1)) return result(L, game_of(plugin).sun(plugin.id(), std::nullopt));
+        luaL_checktype(L, 1, LUA_TTABLE);
+        Game::SunChange change;
+        lua_getfield(L, 1, "direction");
+        if (!lua_isnil(L, -1)) {
+            const float* v = lua_tovector(L, -1);
+            const double length = v ? std::hypot(static_cast<double>(v[0]), static_cast<double>(v[1]), static_cast<double>(v[2])) : 0;
+            if (!std::isfinite(length) || length < 1e-6) luaL_error(L, "a sun's direction is a vector toward it, not 0");
+            change.direction = Vec3{static_cast<float>(v[0] / length), static_cast<float>(v[1] / length), static_cast<float>(v[2] / length)};
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "intensity");
+        if (!lua_isnil(L, -1)) {
+            const double value = lua_type(L, -1) == LUA_TNUMBER ? lua_tonumber(L, -1) : -1;
+            if (!(value >= 0 && value <= 1e6)) luaL_error(L, "a sun's intensity is a number from 0 to 1000000");
+            change.intensity = static_cast<float>(value);
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "color");
+        if (!lua_isnil(L, -1)) {
+            luaL_checktype(L, -1, LUA_TTABLE);
+            const int table = lua_gettop(L);
+            change.color.emplace();
+            for (int i = 0; i < 3; ++i) {
+                lua_rawgeti(L, table, i + 1);
+                const double value = lua_type(L, -1) == LUA_TNUMBER ? lua_tonumber(L, -1) : -1;
+                if (!(value >= 0 && value <= 1000)) luaL_error(L, "a sun's color is {r, g, b}, each from 0 to 1000");
+                (*change.color)[static_cast<std::size_t>(i)] = static_cast<float>(value);
+                lua_pop(L, 1);
+            }
+        }
+        lua_pop(L, 1);
+        return result(L, game_of(plugin).sun(plugin.id(), change));
+    }
+    // sun_state(): the level's own sun, {direction = vector, intensity = n, color = {r, g, b}}, whether or not a plugin has
+    // another on; nil until it is known (some frames after the first time it or `sun` is called, with a level in play).
+    static int sun_state(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "world.environment", "reskate.world.sun_state");
+        const auto now = game_of(plugin).sun_state();
+        if (!now) {
+            lua_pushnil(L);
+            return 1;
+        }
+        lua_createtable(L, 0, 3);
+        lua_pushvector(L, now->direction[0], now->direction[1], now->direction[2]);
+        lua_setfield(L, -2, "direction");
+        lua_pushnumber(L, now->intensity);
+        lua_setfield(L, -2, "intensity");
+        lua_createtable(L, 3, 0);
+        for (int i = 0; i < 3; ++i) {
+            lua_pushnumber(L, now->color[static_cast<std::size_t>(i)]);
+            lua_rawseti(L, -2, i + 1);
+        }
+        lua_setfield(L, -2, "color");
+        return 1;
     }
     // ---- travel ------------------------------------------------------------------------------------
     static int locations(lua_State* L) {
@@ -1720,13 +1938,30 @@ struct WorldApi {
         lua_pop(L, 1);
         return shown;
     }
-    // skater.carry({at = vector, rotation = {x, y, z, w}, hand, both, support, exact, look_at, front, grip,
-    // weight, crouch, hunch, still, turn, step, step_phase, push_straightens, shown}): something held out in
-    // the hands and aimed, its front at `at`; for 0.3 s, so every tick. nil lets it go. `support` (a vector,
-    // at most 0.3 m each way): with both, the other hand moved from where it takes the item, in the item's
-    // frame. `exact`: the front held at `at` itself (kept out of the body and in the arm's reach) instead of
+    // skater.carry({at = vector, rotation = {x, y, z, w}, hand, both, support, support_grip, exact, look_at, look_weight, front, grip, weight,
+    // crouch, hunch, twist, hips, still, turn, step, step_phase, push_straightens, hand_out, body_room, elbow,
+    // support_elbow, head, shown}):
+    // something held out in the hands and aimed, its front at `at`; for 0.3 s, so every tick. nil lets it go. `support` (a vector,
+    // at most 0.6 m each way): with both, the other hand moved from where it takes the item, in the item's
+    // frame. `support_grip` ({rotation, offset}, as `grip`; nothing without both): with both, the other hand turned on the item as
+    // that says, its grip at the support point (palm up under a long item's front, say); without it that hand
+    // keeps its own turn. `exact`: the front held at `at` itself (kept out of the body and in the arm's reach) instead of
     // where the aim puts it, for a plugin that sweeps it itself. `look_at` (a point in the world, within 3 m
-    // of `at`): the neck and head turned so the face looks at it.
+    // of `at`): the neck and head turned so the face looks at it; `look_weight` (0 to 1, 1 if none) of the way there, so
+    // a plugin can ease the look in and out. `twist` (0 to 1.5, 1 if none; with a hunch): how
+    // far the hips, back and shoulders turn toward the way it points, times its turn from the way the body faces:
+    // over 1 they turn past it, so a hand holding it off to the far side does not reach across the chest. `hips`
+    // (0 to 1, 0.25 if none; with a hunch): the hips' share of that turn, the back, shoulders and head the rest; at 0 the
+    // legs and feet stay as the animation has them (riding, the feet on the board) unless a crouch, a turn or a step moves them. `hand_out` (0 to 0.5 m, 0.24 if none): the
+    // holding hand kept about this far out in front of the shoulder at least, along the aim (less aimed up, and toward
+    // its own side). `body_room` (0 to 0.4 m, 0.24 if
+    // none; 0 for none): the arms kept out of a column through the hips and chest this wide (inside the shoulders), so a
+    // thing can be held in close. `elbow` (a vector: out to the arm's own side, down, back; each -2 to 2, {0.8, 0.45,
+    // 0.35} if none; not all 0): which way the elbows bend, as weights (down and back for a relaxed hold low in front of
+    // the hips).
+    // `support_elbow` (as `elbow`; with both): the other arm's, when it reaches across the body another way. `head` (0 to 1,
+    // 1 if none; with a hunch): how much of its bend and turn the neck and head take (low: the chest turned to the aim,
+    // the head not turned or tipped past it).
     static int carry(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "skater.animation", "reskate.skater.carry");
@@ -1747,7 +1982,7 @@ struct WorldApi {
         if (!lua_isnil(L, -1)) {
             goal.support = position_of(L, lua_gettop(L), "a carry's support");
             for (const auto v : goal.support)
-                if (!(std::abs(v) <= 0.3f)) luaL_error(L, "a carry's support is at most 0.3 m on each axis");
+                if (!(std::abs(v) <= 0.6f)) luaL_error(L, "a carry's support is at most 0.6 m on each axis");
         }
         lua_pop(L, 1);
         lua_getfield(L, 1, "exact");
@@ -1764,6 +1999,7 @@ struct WorldApi {
             goal.look_at = look;
         }
         lua_pop(L, 1);
+        goal.look_weight = static_cast<float>(number_option(L, 1, "look_weight", 1, 0, 1, "a carry's look_weight is 0 to 1"));
         lua_getfield(L, 1, "rotation");
         if (lua_isnil(L, -1)) luaL_error(L, "a carry needs a rotation {x, y, z, w}: the way the thing held points");
         goal.aim = quaternion_at(L, lua_gettop(L));
@@ -1775,8 +2011,13 @@ struct WorldApi {
                 if (std::abs(v) > 1) luaL_error(L, "a carry's front is at most 1 m from its grip on each axis");
         }
         lua_pop(L, 1);
-        lua_getfield(L, 1, "grip");
-        if (!lua_isnil(L, -1)) {
+        // (A grip table, `grip` or `support_grip`: {rotation, offset}.)
+        const auto grip_at = [&](const char* field) -> std::optional<std::pair<std::array<float, 4>, Vec3>> {
+            lua_getfield(L, 1, field);
+            if (lua_isnil(L, -1)) {
+                lua_pop(L, 1);
+                return std::nullopt;
+            }
             luaL_checktype(L, -1, LUA_TTABLE);
             const int grip = lua_gettop(L);
             std::pair<std::array<float, 4>, Vec3> worn{{0, 0, 0, 1}, {}};
@@ -1789,16 +2030,42 @@ struct WorldApi {
                 for (const auto v : worn.second)
                     if (std::abs(v) > 0.5f) luaL_error(L, "a grip's offset is at most 0.5 m from the hand on each axis");
             }
-            lua_pop(L, 1);
-            goal.worn = worn;
-        }
-        lua_pop(L, 1);
+            lua_pop(L, 2);
+            return worn;
+        };
+        if (const auto worn = grip_at("grip")) goal.worn = worn;
+        goal.support_worn = grip_at("support_grip");
         goal.weight = static_cast<float>(number_option(L, 1, "weight", 1, 0, 1, "a carry's weight is 0 to 1"));
         goal.crouch = static_cast<float>(number_option(L, 1, "crouch", 0, 0, 0.6, "a carry's crouch is 0 to 0.6 m"));
         goal.hunch = static_cast<float>(number_option(L, 1, "hunch", 0, 0, 1.2, "a carry's hunch is 0 to 1.2 radians"));
+        goal.twist = static_cast<float>(number_option(L, 1, "twist", 1, 0, 1.5, "a carry's twist is 0 to 1.5"));
+        goal.hips = static_cast<float>(number_option(L, 1, "hips", 0.25, 0, 1, "a carry's hips is 0 to 1"));
         goal.turn = static_cast<float>(number_option(L, 1, "turn", 0, -3.2, 3.2, "a carry's turn is -pi to pi radians"));
         goal.step = static_cast<float>(number_option(L, 1, "step", 0, 0, 1, "a carry's step is 0 to 1"));
         goal.step_phase = static_cast<float>(number_option(L, 1, "step_phase", 0, -1e6, 1e6, "a carry's step_phase is a finite number"));
+        goal.hand_out = static_cast<float>(number_option(L, 1, "hand_out", 0.24, 0, 0.5, "a carry's hand_out is 0 to 0.5 m"));
+        goal.body_room = static_cast<float>(number_option(L, 1, "body_room", 0.24, 0, 0.4, "a carry's body_room is 0 to 0.4 m"));
+        // (An elbow's way: each axis -2 to 2, not all 0.)
+        const auto elbow_at = [&](const char* field, const char* what) -> std::optional<Vec3> {
+            lua_getfield(L, 1, field);
+            if (lua_isnil(L, -1)) {
+                lua_pop(L, 1);
+                return std::nullopt;
+            }
+            const float* given = luaL_checkvector(L, lua_gettop(L));
+            const Vec3 way{given[0], given[1], given[2]};
+            float sum = 0;
+            for (const auto v : way) {
+                if (!(std::abs(v) <= 2.0f)) luaL_error(L, "%s is -2 to 2 on each axis", what);
+                sum += std::abs(v);
+            }
+            if (sum < 0.01f) luaL_error(L, "%s needs a way to bend (not all 0)", what);
+            lua_pop(L, 1);
+            return way;
+        };
+        if (const auto way = elbow_at("elbow", "a carry's elbow")) goal.elbow = *way;
+        goal.support_elbow = elbow_at("support_elbow", "a carry's support_elbow");
+        goal.head = static_cast<float>(number_option(L, 1, "head", 1, 0, 1, "a carry's head is 0 to 1"));
         lua_getfield(L, 1, "still");
         goal.still = lua_toboolean(L, -1);
         lua_pop(L, 1);
@@ -2307,17 +2574,19 @@ struct WorldApi {
     }
     static std::array<float, 4> quaternion_at(lua_State* L, int index) {
         luaL_checktype(L, index, LUA_TTABLE);
-        std::array<float, 4> q{};
+        // (Normalised in double: a huge component would make a float's length infinite, the rotation zeros or NaN.)
+        std::array<double, 4> d{};
         for (int i = 0; i < 4; ++i) {
             lua_rawgeti(L, index, i + 1);
             const double v = luaL_checknumber(L, -1);
-            if (!std::isfinite(v)) luaL_error(L, "a rotation is 4 finite numbers {x, y, z, w}");
-            q[static_cast<std::size_t>(i)] = static_cast<float>(v);
+            if (!(std::abs(v) <= 1e6)) luaL_error(L, "a rotation is 4 finite numbers {x, y, z, w}, each at most 1e6");
+            d[static_cast<std::size_t>(i)] = v;
             lua_pop(L, 1);
         }
-        const float n = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-        if (!(n > 1e-4f)) luaL_error(L, "a rotation {x, y, z, w} has a length");
-        for (auto& v : q) v /= n;
+        const double n = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2] + d[3] * d[3]);
+        if (!(n > 1e-4)) luaL_error(L, "a rotation {x, y, z, w} has a length");
+        std::array<float, 4> q{};
+        for (std::size_t i = 0; i < 4; ++i) q[i] = static_cast<float>(d[i] / n);
         return q;
     }
     // bones(): {[0] = {position, rotation = {x, y, z, w}, scale}, ... [15]} as last drawn, or nil.
@@ -2939,7 +3208,8 @@ struct WorldApi {
         }
         lua_pop(L, 1);
     }
-    // play(path or "motor", options): a sound in the game where it is, or at the skater; its id.
+    // play(path or "motor", options): a sound in the game where it is, or at the skater; its id. A path is a WAVE or an Ogg
+    // Vorbis file in the plugin's package; `stream = true` plays a long one (16-bit if a WAVE) from disk as music.
     static int audio_play(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "audio", "reskate.audio.play");
@@ -2955,7 +3225,7 @@ struct WorldApi {
             if (!lua_isnil(L, -1)) start.clear = luaL_checkboolean(L, -1) != 0;
             lua_pop(L, 1);
         }
-        if (stream && what == "motor") luaL_error(L, "a stream plays a packaged PCM WAVE");
+        if (stream && what == "motor") luaL_error(L, "a stream plays a packaged music file");
         if ((stream || start.clear) && start.position) luaL_error(L, "direct audio plays at the listener");
         if (start.clear && what == "motor") luaL_error(L, "clear playback requires a packaged sound");
         if (!stream && what != "motor") start.wave = wave_at(L, plugin, what);
@@ -3020,6 +3290,18 @@ struct WorldApi {
         need(L, plugin, "audio", "reskate.audio.playing");
         lua_pushboolean(L, game_of(plugin).sound_playing(plugin.id(), sound_id(L, 1)));
         return 1;
+    }
+    // audio.ambience(on): false keeps the game's own background sounds quiet (the city's and the parks' hum and wind, water,
+    // weather, what is placed in the world to be heard), as long as any plugin asks: for a place of the plugin's own that
+    // should not sound like the city. Music, voices, menus, skaters and boards, and what plugins play, sound as they did, and
+    // the player's sound settings are left alone. It goes and comes over about half a second; true gives them back, and a
+    // plugin's ask goes when it stops. True, or false and why not: whether the game's sounds were found is known a moment
+    // after the first ask, so one that has to know asks again. (They are looked for as long as quiet is asked for.)
+    static int audio_ambience(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "audio", "reskate.audio.ambience");
+        luaL_checktype(L, 1, LUA_TBOOLEAN);
+        return result(L, game_of(plugin).ambience_sounds(plugin.id(), lua_toboolean(L, 1) != 0));
     }
     // ---- server: what only the session's authority does ----------------------------------------------
     static Plugin& authority(lua_State* L, const char* what, const char* permission = "server") {
@@ -3913,8 +4195,10 @@ struct WorldApi {
         need(L, plugin, "input", "reskate.input.capture");
         return result(L, game_of(plugin).capture_input(plugin.id(), lua_toboolean(L, 1) != 0));
     }
-    // input.hide({left_trigger = true, right_trigger = true, left_x = "grinding"}): those kept from the
-    // game while asked; nil or {} gives them back.
+    // input.hide({left_trigger = true, right_trigger = true, left_x = "grinding", chords = {{"lb", "start"}}}): those kept
+    // from the game while asked; nil or {} gives them back. chords: up to four, of two to four buttons each: one pressed
+    // while the rest of its chord is held is kept from the game until it is let go of, given back or not (Start too:
+    // pressed alone, or before the rest, it reaches the game as ever). All plugins' chords together are at most 16.
     static int input_hide(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "input", "reskate.input.hide");
@@ -3955,6 +4239,39 @@ struct WorldApi {
                     const auto found = std::find_if(names.begin(), names.end(), [&](const auto& n) { return n.first == name; });
                     if (found == names.end()) luaL_error(L, "a hidden button is a, b, x, y, lb, rb, up, down, left, right or back");
                     hidden.buttons = static_cast<std::uint16_t>(hidden.buttons | found->second);
+                    lua_pop(L, 1);
+                }
+            }
+            lua_pop(L, 1);
+            lua_getfield(L, 1, "chords");
+            if (!lua_isnil(L, -1)) {
+                constexpr std::array<std::pair<std::string_view, std::uint32_t>, 16> names{{
+                    {"up", 0x1}, {"down", 0x2}, {"left", 0x4}, {"right", 0x8}, {"start", 0x10}, {"back", 0x20},
+                    {"left_stick_click", 0x40}, {"right_stick_click", 0x80}, {"lb", 0x100}, {"rb", 0x200},
+                    {"a", 0x1000}, {"b", 0x2000}, {"x", 0x4000}, {"y", 0x8000},
+                    {"left_trigger", 0x10000}, {"right_trigger", 0x20000}, // (as pad_hide.h has them)
+                }};
+                constexpr const char* chords_are = "chords is a list of up to four chords, each a list of two to four buttons: chords = {{\"lb\", \"start\"}}";
+                if (!lua_istable(L, -1)) luaL_error(L, "%s", chords_are);
+                const int count = lua_objlen(L, -1);
+                if (count > static_cast<int>(hidden.chords.size())) luaL_error(L, "%s", chords_are);
+                for (int i = 1; i <= count; ++i) {
+                    lua_rawgeti(L, -1, i);
+                    const int size = lua_istable(L, -1) ? lua_objlen(L, -1) : 0;
+                    if (size < 2 || size > 4) luaL_error(L, "%s", chords_are);
+                    std::uint32_t chord = 0;
+                    for (int k = 1; k <= size; ++k) {
+                        lua_rawgeti(L, -1, k);
+                        const std::string_view name = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : "";
+                        const auto found = std::find_if(names.begin(), names.end(), [&](const auto& n) { return n.first == name; });
+                        if (found == names.end())
+                            luaL_error(L, "a chord's button is a, b, x, y, lb, rb, up, down, left, right, start, back, left_stick_click, "
+                                          "right_stick_click, left_trigger or right_trigger");
+                        if (chord & found->second) luaL_error(L, "a chord names each button once");
+                        chord |= found->second;
+                        lua_pop(L, 1);
+                    }
+                    hidden.chords[static_cast<std::size_t>(i - 1)] = chord;
                     lua_pop(L, 1);
                 }
             }
@@ -4175,15 +4492,19 @@ struct WorldApi {
         shader.kind = file.kind;
         return result(L, game_of(plugin).screen_shader(plugin.id(), std::move(shader)));
     }
-    // world.shader(file, {values = {...}, heights = bool, body = bool, data_most = bytes, layer = n, memory = bool}): the plugin's own
+    // world.shader(file, {values = {...}, heights = bool, body = bool, data_most = bytes, layer = n, memory = bool,
+    // follow = {...}, sun_shadow = bool, menus = bool}): the plugin's own
     // pixel shader in the game's lit picture of the world, before its UI (Extension/UI/Overlay/world_shader.h says what it
     // is given), on until nil. Up to four plugins' at once, each drawn over the picture the one before it left: `layer`
     // its place among them (lower first; -1000 to 1000, 0 unless asked; of the same layer, the one turned on first).
     // `heights`: the ground heights round the camera are measured for it (t3). `body`: the local skater's body coordinates
     // are drawn for it (t5; needs "skater.read"). `data_most`: the room for its data (world.shader_data), whole float4s,
     // 64 KB unless asked, 256 KB at most (512 KB is shared by all those on). `memory`: what it writes through SV_Target1 is
-    // kept and given back to it next frame (t7), its own. True, or false and why it is not drawn; a file
-    // that is not a shader at all, or options that are not as said, are an error.
+    // kept and given back to it next frame (t7), its own. `sun_shadow`: the game's picture of the sun's shadows is given to it
+    // (t12). `menus`: it goes on being drawn while a game menu is open over the level in play (the others rest then, their
+    // memories let go of), and so do its plugin's world views; a menu's own scene, such as the character room, is drawn
+    // into as the world is. True, or false and why it is not drawn; a file that is not a shader at all, or options that
+    // are not as said, are an error.
     static int world_shader_set(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "world.shader", "reskate.world.shader");
@@ -4210,6 +4531,12 @@ struct WorldApi {
             shader.body = lua_toboolean(L, -1) != 0;
             lua_pop(L, 1);
             if (shader.body) need(L, plugin, "skater.read", "reskate.world.shader's body");
+            // `view`: the game's own camera planes and jitter (reskate_view, reskate_jitter) without drawing the skater
+            // body pass (t5/t6). Implied by `body`.
+            lua_getfield(L, 2, "view");
+            if (!lua_isnil(L, -1) && lua_type(L, -1) != LUA_TBOOLEAN) luaL_error(L, "a world shader's view is true or false");
+            shader.view = lua_toboolean(L, -1) != 0 || shader.body;
+            lua_pop(L, 1);
             lua_getfield(L, 2, "data_most");
             if (!lua_isnil(L, -1)) {
                 const double most = lua_type(L, -1) == LUA_TNUMBER ? lua_tonumber(L, -1) : -1;
@@ -4219,12 +4546,54 @@ struct WorldApi {
                 shader.data_most = static_cast<std::size_t>(most);
             }
             lua_pop(L, 1);
+            // `follow`: objects of the plugin's own (reskate.entities) it draws on, at most 8, {object = id, at = n} each:
+            // each tick, once the objects are moved, where the object is goes to its data at float4 n (reskate_data):
+            // [n] its place, w 1 while it is there (0 while it is not made, hidden or taken away), [n + 1] to [n + 3]
+            // its right, up and forward as placed (scaled). So what the shader draws on it is where it is drawn, not a
+            // tick behind (a plugin ticks before the objects are moved). The plugin keeps its own data off those float4s.
+            lua_getfield(L, 2, "follow");
+            if (!lua_isnil(L, -1)) {
+                need(L, plugin, "world.entities", "reskate.world.shader's follow");
+                luaL_checktype(L, -1, LUA_TTABLE);
+                const int list = lua_gettop(L);
+                const int count = static_cast<int>(lua_objlen(L, list));
+                if (count > 8) luaL_error(L, "a world shader follows at most 8 objects");
+                const std::size_t room = shader.data_most / 16;
+                for (int i = 1; i <= count; ++i) {
+                    lua_rawgeti(L, list, i);
+                    if (!lua_istable(L, -1)) luaL_error(L, "a world shader's follow is {object = id, at = n} each");
+                    lua_getfield(L, -1, "object");
+                    const double object = lua_type(L, -1) == LUA_TNUMBER ? lua_tonumber(L, -1) : 0;
+                    if (!(object >= 1 && object <= 2147483647.0) || std::floor(object) != object)
+                        luaL_error(L, "a followed object's object is an id, a whole number from 1");
+                    const auto id = static_cast<std::uint32_t>(object);
+                    lua_pop(L, 1);
+                    lua_getfield(L, -1, "at");
+                    const double at = lua_type(L, -1) == LUA_TNUMBER ? lua_tonumber(L, -1) : -1;
+                    if (!(at >= 0 && at + 4 <= static_cast<double>(room)) || std::floor(at) != at)
+                        luaL_error(L, "a followed object's at is a float4's place, from 0, its four within the data's room (%d float4s)", static_cast<int>(room));
+                    lua_pop(L, 2);
+                    const auto place = static_cast<std::size_t>(at);
+                    for (const auto& [_, other] : shader.follow)
+                        if (place < other + 4 && other < place + 4) luaL_error(L, "two followed objects' four float4s overlap (at %d and %d)", static_cast<int>(other), static_cast<int>(place));
+                    shader.follow.emplace_back(id, place);
+                }
+            }
+            lua_pop(L, 1);
             lua_getfield(L, 2, "layer");
             shader.layer = shader_layer(L, lua_gettop(L), "world shader");
             lua_pop(L, 1);
             lua_getfield(L, 2, "memory");
             if (!lua_isnil(L, -1) && lua_type(L, -1) != LUA_TBOOLEAN) luaL_error(L, "a world shader's memory is true or false");
             shader.memory = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
+            lua_getfield(L, 2, "sun_shadow");
+            if (!lua_isnil(L, -1) && lua_type(L, -1) != LUA_TBOOLEAN) luaL_error(L, "a world shader's sun_shadow is true or false");
+            shader.sun_shadow = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
+            lua_getfield(L, 2, "menus");
+            if (!lua_isnil(L, -1) && lua_type(L, -1) != LUA_TBOOLEAN) luaL_error(L, "a world shader's menus is true or false");
+            shader.menus = lua_toboolean(L, -1) != 0;
             lua_pop(L, 1);
         }
         const auto& file = shader_file(L, plugin, path, "world shader");
@@ -4294,6 +4663,292 @@ struct WorldApi {
         need(L, plugin, "overlay", "reskate.screen.slap");
         return result(L, game_of(plugin).screen_slap(plugin.id()));
     }
+    // ---- world.view --------------------------------------------------------------------------------------
+    static int view_slot(lua_State* L) {
+        const double slot = lua_type(L, 1) == LUA_TNUMBER ? lua_tonumber(L, 1) : 0;
+        if (!(slot >= 1 && slot <= Game::world_view_slots) || std::floor(slot) != slot) luaL_argerror(L, 1, "a world view is 1 or 2");
+        return static_cast<int>(slot) - 1;
+    }
+    static Vec3 vector_field(lua_State* L, int table, const char* name, const char* what) {
+        lua_getfield(L, table, name);
+        const auto v = position_of(L, lua_gettop(L), what);
+        lua_pop(L, 1);
+        return v;
+    }
+    // A direction (or a side's length along one), not a place: said as one when it is not finite.
+    static Vec3 direction_field(lua_State* L, int table, const char* name, const char* what) {
+        lua_getfield(L, table, name);
+        const float* v = luaL_checkvector(L, lua_gettop(L));
+        for (int i = 0; i < 3; ++i)
+            if (!(std::fabs(v[i]) <= 1e5f)) luaL_error(L, "%s must be a finite vector, each part at most 1e5", what);
+        const Vec3 out{v[0], v[1], v[2]};
+        lua_pop(L, 1);
+        return out;
+    }
+    // world.view(slot, {camera = {position, forward, up, fov} | through = {from, to, rotation}, clip = {point, normal},
+    // scale = n} | nil): another view of the world, drawn by the game each frame beside its own, for 0.3 s (so every
+    // tick), until nil. `slot`: 1 or 2. `camera`: a camera of the plugin's own (`up` straight up and `fov`, 1 to 150
+    // degrees, the game's camera's unless given or 0). `through`: the game's own camera of each frame, carried through the rigid move that takes
+    // `from` to `to` turned by `rotation` ({x, y, z, w}; a point p goes to to + rotation * (p - from)): what is seen
+    // through a doorway at `from` that opens at `to`. Its picture then lies over the game's own, a screen position going to
+    // its picture's through reskate_view_*_fit (world_shader.h): a few rows fewer than the screen's, not one for one. With
+    // `opening = {right, up}` in it (the doorway's half width and half height at `to`, as vectors, each 0.05 to 50 m long) the view takes in
+    // only that opening, all its picture's pixels going to it and no more of the world drawn: a shader then finds a
+    // pixel's place in the picture by the pixel's direction and the view's camera, not by the screen's position.
+    // `clip`: only what is in front of the plane through `point` is drawn, `normal` pointing at what is: the view's near
+    // plane is brought out to the plane where the view's edges meet it nearest, so nothing in front of it is lost and some
+    // of what is behind it may still be drawn where it is seen slantwise; with `strict = true` (a through with an opening
+    // only) it is brought out to the opening's farthest point instead: nothing behind the plane is drawn in the opening,
+    // and what is in front of it nearer than that point is left out (the back of a wall behind a doorway's far side seen
+    // slantwise, and so also what stands by the far side close up, such as a skater). `scale`: its picture's size against
+    // the game's (0.125 to 1; 0.5 unless given; both views together at most the screen's size, their scales' squares
+    // adding up to 1 at most). `keep_ms`: how long its texture is kept after it was last drawn (0 to
+    // 120000; 5000 unless given), for a view that comes and goes to come back without the game making it anew (the
+    // scene's depth is lost to the world shaders for a moment each time it is). For its cost a view may leave
+    // out: `shadows` (0 to 1: how far its sun shadows reach against the game's own view's, 0 none) and `seen_through`
+    // (false: no particles, glass or flares in it). `depth` (false unless given): the depth it was drawn with given to the
+    // world shaders too, as reskate_view_a_depth (t10) and reskate_view_b_depth (t11): how far off what each of its pixels
+    // shows is, for a shadow cast from a light the view is drawn from, or anything placed in the view's world. The
+    // plugins' world shaders read view 1 as
+    // reskate_view_a (t8) and view 2 as reskate_view_b (t9), with the cameras they were drawn with
+    // (Extension/UI/Overlay/world_shader.h). At most eight calls a tick, both places together (nil, letting one go,
+    // always). True, or false and why it is not drawn.
+    static int world_view(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "world.view", "reskate.world.view");
+        const int slot = view_slot(L);
+        if (lua_isnoneornil(L, 2)) return result(L, game_of(plugin).world_view(plugin.id(), slot, std::nullopt));
+        luaL_checktype(L, 2, LUA_TTABLE);
+        Game::WorldView view;
+        lua_getfield(L, 2, "camera");
+        const bool own = !lua_isnil(L, -1);
+        if (own) {
+            luaL_checktype(L, -1, LUA_TTABLE);
+            const int camera = lua_gettop(L);
+            const auto eye = vector_field(L, camera, "position", "the view's camera's position");
+            const auto forward = direction_field(L, camera, "forward", "the view's camera's forward");
+            Vec3 up{0, 1, 0};
+            lua_getfield(L, camera, "up");
+            const bool up_given = !lua_isnil(L, -1);
+            lua_pop(L, 1);
+            if (up_given) up = direction_field(L, camera, "up", "the view's camera's up");
+            view.pose = camera_pose(L, eye, forward, up, "the view's camera");
+            // (0 as none, the game camera's own, as camera.set's and camera.look's fov.)
+            view.fov = static_cast<float>(number_option(L, camera, "fov", 0, 0, 150, "a view's camera's fov is 1 to 150 degrees (0 or none: the game's camera's)"));
+            if (view.fov != 0 && view.fov < 1) luaL_error(L, "a view's camera's fov is 1 to 150 degrees (0 or none: the game's camera's)");
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, 2, "through");
+        if (!lua_isnil(L, -1)) {
+            if (own) luaL_error(L, "a world view has a camera or a through, not both");
+            luaL_checktype(L, -1, LUA_TTABLE);
+            const int through = lua_gettop(L);
+            view.through = true;
+            view.from = vector_field(L, through, "from", "where the view's move is from");
+            view.to = vector_field(L, through, "to", "where the view's move is to");
+            lua_getfield(L, through, "rotation");
+            if (!lua_isnil(L, -1)) view.rotation = quaternion_at(L, lua_gettop(L));
+            lua_pop(L, 1);
+            lua_getfield(L, through, "opening");
+            if (!lua_isnil(L, -1)) {
+                luaL_checktype(L, -1, LUA_TTABLE);
+                const int opening = lua_gettop(L);
+                view.opening = true;
+                view.opening_right = direction_field(L, opening, "right", "the opening's half width");
+                view.opening_up = direction_field(L, opening, "up", "the opening's half height");
+                for (const auto* side : {&view.opening_right, &view.opening_up}) {
+                    const float length = std::sqrt((*side)[0] * (*side)[0] + (*side)[1] * (*side)[1] + (*side)[2] * (*side)[2]);
+                    if (!(length >= 0.05f && length <= 50.0f)) luaL_error(L, "an opening's half width and half height are 0.05 to 50 m long");
+                }
+            }
+            lua_pop(L, 1);
+        } else if (!own) {
+            luaL_error(L, "a world view needs a camera or a through");
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, 2, "clip");
+        if (!lua_isnil(L, -1)) {
+            luaL_checktype(L, -1, LUA_TTABLE);
+            const int clip = lua_gettop(L);
+            view.clipped = true;
+            view.clip_point = vector_field(L, clip, "point", "a point of the view's clip plane");
+            view.clip_normal = direction_field(L, clip, "normal", "the view's clip plane's normal");
+            auto& n = view.clip_normal;
+            const float length = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            if (!(length > 1e-4f)) luaL_error(L, "the view's clip plane's normal has no length");
+            for (auto& v : n) v /= length;
+            lua_getfield(L, clip, "strict");
+            view.clip_strict = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
+            if (view.clip_strict && !view.opening) luaL_error(L, "a strict clip needs a through with an opening");
+        }
+        lua_pop(L, 1);
+        view.scale = static_cast<float>(number_option(L, 2, "scale", 0.5, 0.125, 1, "a world view's scale is 0.125 to 1 of the game's picture"));
+        view.shadows = static_cast<float>(number_option(L, 2, "shadows", 1, 0, 1, "a world view's shadows are 0 (none) to 1 (as far as the game's own)"));
+        view.keep_ms = static_cast<std::uint32_t>(number_option(L, 2, "keep_ms", 5000, 0, 120000, "a world view's keep_ms is 0 to 120000"));
+        lua_getfield(L, 2, "seen_through"); // (as every flag of the plugins' options: nil the default, else as Lua tells true)
+        if (!lua_isnil(L, -1)) view.seen_through = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        lua_getfield(L, 2, "depth");
+        view.depth = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        if (++plugin.view_calls_ > plugin.limits_.view_calls_per_tick) return result(L, std::format("asked more than {} times in one tick", plugin.limits_.view_calls_per_tick));
+        return result(L, game_of(plugin).world_view(plugin.id(), slot, std::move(view)));
+    }
+    // doorways({a, b}, options) or doorways(nil): two doorways linked to each other, for 300 ms a call (so every tick):
+    // the skater going into one comes out of the other as it was, its speed and its facing turned as the doorways turn,
+    // the camera with it; ReSkate tells the crossing itself in each physics step (Extension/World/doorways.h): the
+    // skater's centre passing an end's surface inside its rectangle, whatever way the end faces. Each end: {point (its
+    // middle, on the surface), normal (out of the surface), right (along it; the end's up is normal x right, and right
+    // on one end is carried to left on the other), half_width and half_height (0.2 to 5 m, its rectangle along right and
+    // up), least_out (m/s along its normal, 0 to 40: what comes out of it is at least this fast that way; 0 default,
+    // none), most_out (m/s, 0 to 60: else at most this fast; 0 default, no limit)}. The two are at least 0.5 m apart.
+    // options (each, unless given, as in brackets below: holes, room_check and carry on, the numbers as given, every
+    // other off): holes (true: the level's collision opened in the
+    // openings near the skater, so it reaches the surface, and no footplant comes down on one, nor on an object left solid in it),
+    // floor_fall (false: true, the ground under a skater on foot is open in the openings too, so it falls into a floor's as anything else does; else the game stands it on the
+    // floor across the opening), objects (false: true, with holes objects placed in the level are opened in the openings
+    // too, an object the park editor placed or a plugin's own entities; else the level's own collision alone), floor_angle (30: within this many degrees, 0 to 60, of facing up an end is a floor's),
+    // reenter_ms (150, 0 to 5000: an end is not gone into again this soon after something came out of it), exit_solid_ms
+    // (600, 0 to 5000: put out in front of the way out, not exact, its surface is solid this long, so nothing is pulled
+    // back into it), room_check (true: an end whose way out has no room for the skater stays solid, and a skater on foot
+    // come out of a wall's onto the ground found in front of it has its speed held level for a few steps; without it,
+    // gravity takes that speed as it does out in the air), level_out (0: a half-life in
+    // seconds, 0 to 1; a skater on its board come out leaning is brought upright, every physics step by what is left of
+    // the lean times 1 - 2^(-dt / level_out), at least 10 degrees a second; 0.125 is quick), exact (false: true, the skater comes out exactly
+    // where going through carries it, the level opened at the way out before it gets there, and on its board or as a
+    // ragdoll every body's velocity its own, turned; false, put out in front of the way out), camera_hold_ms (0, 0 to 5000: as
+    // camera.carry's hold_ms), bail_grace_ms (0, 0 to 1000: after a crossing, what the move itself makes of the skater's
+    // contacts and pose is not a bail this long, as if nothing were solid while it is moved through), loop_gain (1, 0.9 to 1.1: the fall in the part of the step after the crossing, taken out before the speed
+    // is turned, is given back times this; over 1 a fall between two floors' doorways loses a little speed every pass;
+    // 1.008 keeps a fall's loop from running away), exit_centring (0, 0 to 40 m/s: coming out faster than this along the way out's normal,
+    // or out of a slope's at any speed, the skater is moved toward the middle of the way out until every body of it is
+    // exit_margin inside its rectangle, so a skater flung out clears its edges; 0, never), exit_margin (0.1, 0 to 1
+    // m), unstick (false: true, a body that would come out inside what is beside the way out moves the skater away from
+    // it along the surface first, its centre kept in front, before it is pushed out along the normal), keep_floor (false:
+    // true, the ground behind a wall's doorway below its opening stays solid, so wheels rolling into a doorway at the
+    // ground keep their support until the skater goes through; not for an end with a `behind`), keep_loaded (false: true, the game loads the world round
+    // each end as round a player, collision and all, as its own teleport loads where it is going first: a far end is
+    // there to come out into; two places of the game's sixteen), carry (true: false, a crossing is told by doorway_state
+    // but the skater is not moved, turned or carried with the camera, for the plugin to move it its own way; the openings
+    // stay open as ever, so it goes into the surface first; nor is the board). The skater's centre is its pelvis and its
+    // speed its bodies' own. On its board or in a ragdoll the skater is turned whole; on its feet, about the upright
+    // (rolling_turn, an option before, is not read now: turned whole, a skater on its board comes out as it went in). With
+    // carry, the skater's board goes through on its own too while the skater is off it and away from it (dropped,
+    // rolling or falling loose; gone in by the skater, it goes through once away from them, unless the skater's own
+    // crossing took it along), its speed held to the way out's least_out and most_out as the skater's. Refused in a
+    // session whose host turned teleporting or boosts off (as skater.set_velocity is), in a
+    // competition, and while a throwdown runs. An end may also have `behind`: a guarded collision copy of this plugin's
+    // (world.physics.copy_collision), what is beyond the other end put behind this one, solid while the skater goes
+    // into this end. At most four calls a tick (nil, letting the pair go, always). True, or false and why.
+    static int world_doorways(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "skater.teleport", "reskate.world.doorways");
+        need(L, plugin, "skater.control", "reskate.world.doorways");
+        Game::DoorwayOptions options;
+        if (lua_isnoneornil(L, 1)) return result(L, game_of(plugin).doorways(plugin.id(), std::nullopt, options));
+        luaL_checktype(L, 1, LUA_TTABLE);
+        std::array<Game::Doorway, 2> pair{};
+        for (int i = 0; i < 2; ++i) {
+            lua_rawgeti(L, 1, i + 1);
+            if (!lua_istable(L, -1)) luaL_error(L, "doorways are two tables, {point, normal, right, half_width, half_height}");
+            const int end = lua_gettop(L);
+            auto& d = pair[static_cast<std::size_t>(i)];
+            d.point = vector_field(L, end, "point", "a doorway's point");
+            d.normal = direction_field(L, end, "normal", "a doorway's normal");
+            d.right = direction_field(L, end, "right", "a doorway's right");
+            for (const char* size : {"half_width", "half_height"}) {
+                lua_getfield(L, end, size);
+                if (!lua_isnumber(L, -1)) luaL_error(L, "a doorway's %s is a number (m)", size);
+                lua_pop(L, 1);
+            }
+            d.half_width = static_cast<float>(number_option(L, end, "half_width", 0, 0.2, 5, "a doorway's half_width is 0.2 to 5 m"));
+            d.half_height = static_cast<float>(number_option(L, end, "half_height", 0, 0.2, 5, "a doorway's half_height is 0.2 to 5 m"));
+            d.least_out = static_cast<float>(number_option(L, end, "least_out", 0, 0, 40, "a doorway's least_out is 0 to 40 m/s"));
+            d.most_out = static_cast<float>(number_option(L, end, "most_out", 0, 0, 60, "a doorway's most_out is 0 to 60 m/s"));
+            // behind: a guarded collision copy of this plugin's (world.physics.copy_collision), what is beyond the other end
+            // put behind this one: solid while the skater goes into this end, inside it, as what it is going into.
+            lua_getfield(L, end, "behind");
+            if (!lua_isnil(L, -1)) {
+                const auto* value = static_cast<const collision_copy::CopyValue*>(luaL_checkudata(L, lua_gettop(L), collision_copy::type));
+                if (value->owner != plugin.instance()) luaL_error(L, "a doorway's behind is a collision copy of this plugin");
+                d.behind_owner = value->owner;
+                d.behind = value->handle;
+            }
+            lua_pop(L, 2);
+        }
+        if (!lua_isnoneornil(L, 2)) {
+            luaL_checktype(L, 2, LUA_TTABLE);
+            const auto flag = [&](const char* name, bool& value) {
+                lua_getfield(L, 2, name);
+                if (!lua_isnil(L, -1)) value = lua_toboolean(L, -1) != 0;
+                lua_pop(L, 1);
+            };
+            flag("holes", options.holes);
+            flag("floor_fall", options.floor_fall);
+            flag("objects", options.objects);
+            flag("room_check", options.room_check);
+            flag("exact", options.exact);
+            options.floor_angle = static_cast<float>(number_option(L, 2, "floor_angle", 30, 0, 60, "floor_angle is 0 to 60 degrees"));
+            options.reenter_ms = static_cast<std::uint32_t>(number_option(L, 2, "reenter_ms", 150, 0, 5000, "reenter_ms is 0 to 5000"));
+            options.exit_solid_ms = static_cast<std::uint32_t>(number_option(L, 2, "exit_solid_ms", 600, 0, 5000, "exit_solid_ms is 0 to 5000"));
+            options.camera_hold_ms = static_cast<std::uint32_t>(number_option(L, 2, "camera_hold_ms", 0, 0, 5000, "camera_hold_ms is 0 to 5000"));
+            options.level_out = static_cast<float>(number_option(L, 2, "level_out", 0, 0, 1, "level_out is 0 to 1 second"));
+            options.bail_grace_ms = static_cast<std::uint32_t>(number_option(L, 2, "bail_grace_ms", 0, 0, 1000, "bail_grace_ms is 0 to 1000"));
+            options.loop_gain = static_cast<float>(number_option(L, 2, "loop_gain", 1, 0.9, 1.1, "loop_gain is 0.9 to 1.1"));
+            options.exit_centring = static_cast<float>(number_option(L, 2, "exit_centring", 0, 0, 40, "exit_centring is 0 to 40 m/s"));
+            options.exit_margin = static_cast<float>(number_option(L, 2, "exit_margin", 0.1, 0, 1, "exit_margin is 0 to 1 m"));
+            flag("unstick", options.unstick);
+            flag("keep_floor", options.keep_floor);
+            flag("keep_loaded", options.keep_loaded);
+            flag("carry", options.carry);
+        }
+        if (++plugin.doorway_calls_ > plugin.limits_.doorway_calls_per_tick) return result(L, std::format("asked more than {} times in one tick", plugin.limits_.doorway_calls_per_tick));
+        return result(L, game_of(plugin).doorways(plugin.id(), pair, options));
+    }
+    // doorway_state(): {held, holes (the level opened near the skater now), crossings (since ReSkate started), last_from
+    // (1 or 2: the end the last crossing went into), last_ago_ms, why (the last crossing not made, or the opening): those
+    // four only to the plugin holding the pair, carry (the held pair's carry option; true when none is held)}.
+    static int world_doorway_state(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "skater.teleport", "reskate.world.doorway_state");
+        const auto s = game_of(plugin).doorway_state(plugin.id());
+        lua_createtable(L, 0, 7);
+        lua_pushboolean(L, s.held);
+        lua_setfield(L, -2, "held");
+        lua_pushboolean(L, s.carry);
+        lua_setfield(L, -2, "carry");
+        lua_pushboolean(L, s.holes);
+        lua_setfield(L, -2, "holes");
+        field_number(L, "crossings", s.crossings);
+        if (s.last_from) {
+            field_number(L, "last_from", s.last_from);
+            field_number(L, "last_ago_ms", s.last_ago_ms);
+        }
+        if (!s.why.empty()) field_text(L, "why", s.why);
+        return 1;
+    }
+    // world.view_state(slot): {state = "off" | "waiting" (asked for, no picture yet) | "drawn" | "refused", why (when
+    // refused, or what a waiting view waits for), width, height (its picture's, once known), age_ms (how old its newest picture is, once there is one),
+    // fitted (drawn of its opening alone now, not whole), depth (drawn with its depth for the world shaders)}.
+    static int world_view_state(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "world.view", "reskate.world.view_state");
+        const auto s = game_of(plugin).world_view_state(plugin.id(), view_slot(L));
+        lua_createtable(L, 0, 6);
+        field_text(L, "state", s.state);
+        if (!s.why.empty()) field_text(L, "why", s.why);
+        if (s.width > 0 && s.height > 0) {
+            field_number(L, "width", s.width);
+            field_number(L, "height", s.height);
+        }
+        if (s.age_ms >= 0) field_number(L, "age_ms", s.age_ms);
+        lua_pushboolean(L, s.fitted);
+        lua_setfield(L, -2, "fitted");
+        lua_pushboolean(L, s.depth);
+        lua_setfield(L, -2, "depth");
+        return 1;
+    }
     // ---- ui.screen ---------------------------------------------------------------------------------------
     // screen(title, build): a full-screen screen, drawn while open() has it open; Esc closes it.
     static int screen(lua_State* L) {
@@ -4307,9 +4962,12 @@ struct WorldApi {
         if (plugin.screens_.size() >= 4) luaL_error(L, "at most 4 screens");
         for (const auto& entry : plugin.screens_)
             if (entry.title == title) luaL_error(L, "the screen \"%s\" is there already", title.c_str());
-        // {dock = "left" | "right", width = 0.2 to 0.6}: beside the game instead of over it.
+        // {dock = "left" | "right", width = 0.2 to 0.6}: beside the game instead of over it. {covers = true}: it covers the
+        // whole window, so ReSkate's nametags, chat bubbles and S.K.A.T.E. board are not drawn while it is open, as in the
+        // game's menus (not with a dock).
         int dock = 0;
         float width = 0.3f;
+        bool covers = false;
         if (!lua_isnoneornil(L, 3)) {
             luaL_checktype(L, 3, LUA_TTABLE);
             lua_getfield(L, 3, "dock");
@@ -4333,9 +4991,14 @@ struct WorldApi {
                 width = static_cast<float>(w);
             }
             lua_pop(L, 1);
+            lua_getfield(L, 3, "covers");
+            if (!lua_isnil(L, -1) && lua_type(L, -1) != LUA_TBOOLEAN) luaL_error(L, "a screen's covers is true or false");
+            covers = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
+            if (covers && (dock == 1 || dock == 2)) luaL_error(L, "a docked screen does not cover the window");
         }
         lua_pushvalue(L, 2);
-        plugin.screens_.push_back({title, lua_ref(L, -1), dock, width});
+        plugin.screens_.push_back({title, lua_ref(L, -1), dock, width, covers});
         lua_pop(L, 1);
         return 0;
     }
@@ -4474,26 +5137,29 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
     lua_pushstring(L, "locked");
     lua_setfield(L, -2, "__metatable");
     lua_setfield(L, LUA_REGISTRYINDEX, "reskate.permissions");
-    add_functions(L, "skater", {{"state", state}, {"surface_sound", surface_sound}, {"air_sounds", air_sounds}, {"foot_sounds", foot_sounds}, {"noclip", noclip}, {"boost", boost}, {"freeze", freeze}, {"wipeout", wipeout}, {"skydive", skydive}, {"xray", xray},
+    add_functions(L, "skater", {{"state", state}, {"surface_sound", surface_sound}, {"air_sounds", air_sounds}, {"foot_sounds", foot_sounds},
+                                {"bushing_sounds", bushing_sounds}, {"noclip", noclip}, {"boost", boost}, {"freeze", freeze}, {"wipeout", wipeout}, {"skydive", skydive}, {"xray", xray},
                                 {"shape_launch", shape_launch}, {"hide", hide_skater}, {"reach", reach}, {"carry", carry}, {"hand", hand}, {"joint", skater_joint}, {"pose", skater_pose}, {"pose_others", skater_pose_others},
                                 {"read_pose", skater_read_pose}});
     add_functions(L, "board", {{"motion", board_motion}, {"bones", board_bones}, {"set", board_set}, {"mount", board_mount}, {"hide", board_hide}, {"clear", board_clear}, {"scale", board_scale},
                                {"park", board_park}, {"fit", board_fit}, {"toss", board_toss}, {"parameters", board_parameters},
                                {"set_parameter", board_set_parameter}, {"clear_parameter", board_clear_parameter}, {"parameter_scopes", board_parameter_scopes}});
-    add_functions(L, "camera", {{"look", camera_look}, {"set", camera_set}, {"follow", camera_follow}, {"release", camera_release}, {"held", camera_held}, {"get", camera_get}, {"cycle", camera_cycle}});
+    add_functions(L, "camera", {{"look", camera_look}, {"set", camera_set}, {"follow", camera_follow}, {"release", camera_release}, {"held", camera_held}, {"get", camera_get}, {"cycle", camera_cycle},
+                                {"cut", camera_cut}, {"carry", camera_carry}, {"zoom", camera_zoom}, {"shift", camera_shift}});
     add_functions(L, "trainer", {{"set_point", set_point}, {"back", back}, {"hold_preset", hold_preset}});
     add_functions(L, "hud", {{"hide", hide_hud}, {"corner", hud_corner}, {"score_line", score_line}});
     add_functions(L, "time", {{"slow", slow}, {"speed", speed}});
     add_functions(L, "objects", {{"catalog", catalog}, {"list", objects}, {"place", place}, {"move", move}, {"remove", remove}});
     add_functions(L, "skater", {{"copy", skater_copy}, {"copy_shown", skater_copy_shown}});
     add_functions(L, "entities", {{"piece", entities_piece}, {"piece_remove", entities_piece_remove}, {"piece_ready", entities_piece_ready}});
-    add_functions(L, "entities", {{"set", entities_set}, {"remove", entities_remove}, {"clear", entities_clear}, {"status", entities_status},
+    add_functions(L, "entities", {{"set", entities_set}, {"remove", entities_remove}, {"set_parameter", entities_set_parameter}, {"clear", entities_clear}, {"status", entities_status}, {"placed", entities_placed},
                                   {"ready", entities_ready}, {"blueprints", entities_blueprints},
                                   {"bounds", entities_bounds}});
     add_functions(L, "world", {{"set_time", set_time}, {"time", time_now}, {"set_control", set_control}, {"set_park", set_park}, {"controls", controls},
-                               {"controls_text", controls_text}, {"set_atmosphere", set_atmosphere}, {"pick", world_pick}, {"probe", world_probe}, {"trace", world_trace}, {"map", world_map},
+                               {"controls_text", controls_text}, {"set_atmosphere", set_atmosphere}, {"sun", sun}, {"sun_state", sun_state}, {"pick", world_pick}, {"probe", world_probe}, {"trace", world_trace}, {"map", world_map},
                                {"shader", world_shader_set}, {"shaders", world_shaders}, {"shader_data", world_shader_data}, {"shader_anchor", world_shader_anchor},
-                               {"shader_cost", world_shader_cost}, {"shader_clock", world_shader_clock}});
+                               {"shader_cost", world_shader_cost}, {"shader_clock", world_shader_clock}, {"view", world_view}, {"view_state", world_view_state},
+                               {"doorways", world_doorways}, {"doorway_state", world_doorway_state}});
     add_functions(L, "travel", {{"locations", locations}, {"levels", levels}, {"go", go}, {"load", load}});
     add_functions(L, "ai", {{"spawn", ai_spawn}, {"clear", ai_clear}, {"count", ai_count}});
     add_functions(L, "session", {{"skaters", skaters}, {"tag", tag}, {"nametags", nametags}, {"joint", session_joint}, {"touch", session_touch},
@@ -4510,7 +5176,7 @@ void WorldApi::install(Plugin& plugin, lua_State* L) {
                                    {"mirror", animation_mirror}, {"preload", animation_preload}});
     add_functions(L, "outfit", {{"set", outfit_set}, {"clear", outfit_clear}, {"find", outfit_find}, {"slots", outfit_slots}, {"status", outfit_status}, {"stand_ins", outfit_stand_ins}});
     add_functions(L, "audio", {{"play", audio_play}, {"set", audio_set}, {"stop", audio_stop}, {"playing", audio_playing}, {"preload", audio_preload},
-                               {"levels", audio_levels}, {"spectrum", audio_spectrum}, {"beat", audio_beat}});
+                               {"levels", audio_levels}, {"spectrum", audio_spectrum}, {"beat", audio_beat}, {"ambience", audio_ambience}});
     add_functions(L, "server", {{"kick", server_kick}, {"say", server_say}, {"tell", server_tell}, {"move", server_move},
                                 {"ban", server_ban}, {"unban", server_unban}, {"parks", server_parks}, {"park_spawn", server_park_spawn},
                                 {"park_remove", server_park_remove}, {"card", server_card}, {"poll", server_poll}, {"poll_close", server_poll_close},

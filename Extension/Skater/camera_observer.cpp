@@ -5,6 +5,7 @@
 #include "Engine/Game/Build/20260929/camera_observer.h"
 #include "Engine/Game/Build/20260929/engine.h"
 #include <Windows.h>
+#include "camera_carry.h"
 #include "Engine/Core/Hooks/hooks.h"
 #include <array>
 #include <atomic>
@@ -155,7 +156,7 @@ bool camera_begin_sample(CameraObserver& state, CameraSample& sample, std::uint6
         const auto now = GetTickCount64();
         const auto generation = state.observation_generation.load();
         std::uintptr_t evaluator{};
-        if (camera_range(time_input, 0x10)) (void)memory::peek(time_input + 8, evaluator);
+        if (camera_range(time_input, 0x10)) (void)memory::peek(time_input + addr::camera_observer::time_input_evaluator_offset, evaluator);
         const auto& previous = camera_local_sample;
         if (previous.id && previous.generation == generation && previous.before.callback == callback &&
             previous.before.evaluator == evaluator && now - previous.before_at < 500) return false;
@@ -212,6 +213,13 @@ void camera_hook(std::uintptr_t callback, std::uintptr_t time_input, std::uintpt
     auto& state = camera_state();
     const auto original = state.original.load(std::memory_order_acquire);
     CameraCall call(state, callback, caller, time_input);
+    // (A plugin's carry of the camera, before any part of it works: from the game's own camera update only, which reads the
+    // cut after this call. The manager updating is the evaluator its input names, as camera_identity reads it.)
+    if (caller == state.base + camera_addresses::native_caller_return) {
+        std::uintptr_t updating{};
+        if (camera_range(time_input, 0x10)) (void)memory::peek(time_input + addr::camera_observer::time_input_evaluator_offset, updating);
+        camera_carry::on_update(state.base, updating);
+    }
     SetLastError(incoming);
     original(callback, time_input, output);
     const auto returned = GetLastError();

@@ -48,6 +48,10 @@ struct CameraView {
     float fov{};
     Vec3 right{}, up{};
     bool free_camera{}; // the view is Freecam's, verified selected (not just asked for)
+    // The plugins' zoom and shift put on that view (camera.zoom, camera.shift; 1 and none: neither, or not put on): the
+    // position and field of view above are as drawn, with them, so a plugin can tell its own camera from what is drawn.
+    float zoom{1};
+    Vec3 shift{}; // metres along the camera's own right, up and back
 };
 // What a game layer reads of the local skater each tick (reskate.skater.telemetry): the trainer's
 // telemetry and its last measured jump, the physics state the skater's selector chose (with No
@@ -184,6 +188,11 @@ struct SlamNews {
 struct CatalogItem {
     std::string key, title, category;
 };
+// A plugin's collision copy (reskate.world.physics.copy_collision) as Lua holds it: the plugin instance and the copy.
+namespace collision_copy {
+inline constexpr char type[] = "reskate.world.physics.copy";
+struct CopyValue { std::uint64_t owner{}; owned_body::Handle handle{}; };
+}
 // A park editor object on the map being played: its layout id, the item, where and how it sits.
 struct GameObject {
     std::uint64_t id{};
@@ -373,6 +382,13 @@ public:
     // body_follow::Reason name (owned_bodies::follow). Stopping leaves the body active and owned.
     virtual std::string body_follow(std::uint64_t, const owned_body::Handle&, const dingosdk::body_follow::Attachment&) { return unavailable; }
     virtual void body_stop_follow(std::uint64_t, const owned_body::Handle&) {}
+    // Copies of the collision the rays (from, to) hit, on one keyframed body set to pose
+    // (owned_bodies::copy_collision). allowed is the VM's remaining native cast budget and casts
+    // counts the rays cast.
+    virtual std::string collision_copy(std::uint64_t, const std::vector<std::array<Vec3, 2>>&, unsigned, const owned_body::CopyPose&,
+        const owned_body::CopyMasks&, const owned_body::CopyRules&, owned_body::Handle&, owned_body::CopyReport&, unsigned& casts) { casts = 0; return unavailable; }
+    virtual std::string collision_copy_move(std::uint64_t, const owned_body::Handle&, const owned_body::CopyPose&) { return unavailable; }
+    virtual std::string collision_copy_release(std::uint64_t, const owned_body::Handle&) { return unavailable; }
     // Client-only particles and projected materials. Handles are owned by their plugin.
     virtual std::uint64_t effect_create(std::string_view, const EffectRequest&) { return 0; }
     // Asks for one of the game's effect bundles, so the named effect in it can be played.
@@ -396,6 +412,22 @@ public:
     // together, each a value as text or "default" for the level's own; saved in the player's profile
     // as the menu's are. Empty, or what was refused.
     virtual std::string set_atmosphere(const std::vector<std::pair<std::string, std::string>>&) { return unavailable; }
+    // The sun as the game draws it (reskate.world.sun; Extension/World/sun.h): the direction to it, of length 1, its
+    // brightness and its colour. A change of the plugin's is held until it is replaced or let go of (none), and what is not in
+    // it is the level's own; nothing is saved. Empty, or why not.
+    struct SunChange {
+        std::optional<Vec3> direction;
+        std::optional<float> intensity;
+        std::optional<std::array<float, 3>> color;
+    };
+    virtual std::string sun(std::string_view /*plugin*/, std::optional<SunChange>) { return unavailable; }
+    // The level's own sun, whatever a plugin has made of it; none until it is known.
+    struct Sun {
+        Vec3 direction{};
+        float intensity{};
+        std::array<float, 3> color{};
+    };
+    virtual std::optional<Sun> sun_state() { return std::nullopt; }
 
     virtual std::string object_physics(std::string_view, std::uint64_t, const std::optional<ObjectPhysics>&) { return unavailable; }
     virtual std::string object_velocity(std::string_view, std::uint64_t, const Vec3&) { return unavailable; }
@@ -433,12 +465,19 @@ public:
         bool upright{}; // level at the joint, turned only by its heading
         bool turn{true}; // false: the joint's position only, the transform's rotation in the world
         float ground{};  // metres below the joint to find the floor in, 0 none
+        float lead{};    // 0 to 1: placed ahead by that much of the joint's last motion (world_entities.h Attach)
     };
     virtual std::string entity_set(std::string_view /*plugin*/, std::uint32_t, std::string_view, const std::array<float, 16>&, bool,
                                    std::optional<EntityAttach> /*attach*/, bool /*solid*/) {
         return unavailable;
     }
     virtual void entity_remove(std::string_view /*plugin*/, std::uint32_t) {}
+    // One of a world object's own shader parameters (world_entities.h set_parameter; reskate.entities.set_parameter):
+    // a colour (all three) or a number (value[0]); nullopt lets the key go. Why not, or an empty text.
+    virtual std::string entity_set_parameter(std::string_view /*plugin*/, std::uint32_t, std::uint64_t /*key*/,
+                                             std::optional<std::array<float, 3>> /*value*/, bool /*colour*/) {
+        return unavailable;
+    }
     // A copy of the local skater drawn with its root at a place (skater_copy.h; reskate.skater.copy), with
     // its board or not; nullopt lets it go. Why not, or an empty text. Whether it is drawn now.
     struct SkaterCopyPlace {
@@ -454,6 +493,8 @@ public:
     virtual bool piece_ready(std::string_view /*plugin*/, std::uint32_t) { return false; }
     virtual void entity_clear(std::string_view /*plugin*/) {}
     virtual int entity_status(std::string_view /*plugin*/, std::uint32_t) { return 0; }
+    // Where the plugin's object was last put in the world (right, up, forward rows, scaled, then its place), or none.
+    virtual std::optional<std::array<float, 16>> entity_placed(std::string_view /*plugin*/, std::uint32_t) { return std::nullopt; }
     virtual bool entities_ready(std::string_view /*plugin*/) { return false; }
     // The world object blueprints loaded now, those starting with `prefix` (case ignored), sorted
     // (Extension/World/world_entities.h).
@@ -469,6 +510,9 @@ public:
         float fraction{};
         Vec3 normal{};
         bool normal_available{};
+        // (world_trace_bounded) Whether what was hit moves: a dynamic or keyframed physics body (true) or the still
+        // level (false), when that could be read of the hit.
+        bool moving{}, moving_known{};
     };
     // At most `allowed` native casts (what is left of the VM's native cast budget, never more than
     // body_query::casts_per_ray), all of them counted, failed ones included; the game's ray makes
@@ -476,7 +520,8 @@ public:
     struct CountedProbe { WorldProbe probe{}; unsigned native_casts{}; };
     virtual CountedProbe world_probe_bounded(const Vec3&, const Vec3&, unsigned) { return {}; }
     // A current-world ray with a measured contact normal, when the native contact reader is
-    // available. No body, owner, motion or world epoch is exposed; the cast uses the camera filter.
+    // available, and whether the body hit moves (moving_known). No body, owner, velocity or world
+    // epoch is exposed; the cast uses the camera filter.
     virtual CountedProbe world_trace_bounded(const Vec3&, const Vec3&, unsigned) { return {}; }
     // The world raycast and the object it meets (Extension/Objects/ParkEditor/park_editor_runtime.h,
     // local_world_pick): where; and the object's transform (rows right, up, forward with their
@@ -664,7 +709,7 @@ public:
         bool operator==(const MenuState&) const = default;
     };
     virtual MenuState menu_state() { return {}; }
-    // Where the replay editor's playhead is, in seconds from the start of the clip (reskate.menu.replay_time): nothing while
+    // Where the replay editor's playhead is, in seconds on the replay's own clock (reskate.menu.replay_time): nothing while
     // the editor is not open. Not part of MenuState: it changes every frame and menu_changed would be heard each tick.
     virtual std::optional<double> replay_time() { return std::nullopt; }
     // The customization grid that has the focus (Extension/Customization/item_browser.h), when one does.
@@ -932,6 +977,44 @@ public:
     virtual void release_camera(std::string_view /*plugin*/) {}
     // "" while the plugin's view is the one shown, otherwise why not.
     virtual std::string camera_status(std::string_view /*plugin*/) { return unavailable; }
+    // ---- the replay editor (reskate.replay; Extension/ReplayKeyframes/replay_editor.h says how each is read) ------------
+    struct ReplayChunk {
+        double clock_from{}, clock_to{}; // its footage on the replay's clock
+        float from{}, to{};              // the share of the whole replay it fills
+    };
+    struct ReplayState {
+        double time{};     // the moment the picture shows, on the replay's clock (an export's: the frame it films)
+        double playhead{}; // the editor's playhead on the clock
+        double from{}, to{}; // the replay's footage on its clock
+        bool timeline{};   // the editor's timeline was read: its bar's start on the clock and length (seconds), the
+                           // playhead's share of it, the trim and the part of the whole replay the bar shows (shares)
+        double start{}, length{};
+        float at{}, trim_from{}, trim_to{1}, shown_from{}, shown_to{1};
+        std::vector<ReplayChunk> chunks;
+        bool keys_playing{}, exporting{}, ui_hidden{};
+        std::uint64_t frame{}; // an export's frames encoded so far
+        float fps{};           // and its frame rate
+    };
+    // Nothing outside the replay editor.
+    virtual std::optional<ReplayState> replay_state() { return std::nullopt; }
+    struct ReplayKey {
+        int session{};
+        double time{};
+        int camera{}; // 0 orbit, 1 free
+        float fov{}, speed{};
+    };
+    virtual std::vector<ReplayKey> replay_keys() { return {}; }
+    // A copy of every camera keyframe, kept by ReSkate for the plugin (it gets only the copy's number; 0: none), and that
+    // copy put back (`put`: how many; else why not, and `unfinished` when part of it went back and calling again with the
+    // copy finishes it).
+    virtual std::uint64_t replay_copy_keys(std::string_view /*plugin*/) { return 0; }
+    virtual std::string replay_put_keys(std::string_view /*plugin*/, std::uint64_t /*copy*/, std::size_t& /*put*/, bool& /*unfinished*/) {
+        return unavailable;
+    }
+    struct ReplaySkater {
+        Vec3 body{}, upper{}, board{};
+    };
+    virtual std::optional<ReplaySkater> replay_skater() { return std::nullopt; }
     // The plugin's camera as a step of the game's camera height button cycle (Engine/Game/Skater/
     // first_person_cycle.h): out of it, in it and off (ready to start), or in it and on. Held 300 ms,
     // so said every tick; one plugin at a time. The steps the button asks for come back from
@@ -943,6 +1026,26 @@ public:
         bool enter{};
     };
     virtual std::vector<CycleNews> take_camera_cycle() { return {}; }
+    // The game's own camera, for a plugin that has just moved what it follows (reskate.camera.cut and
+    // reskate.camera.carry; Extension/Skater/camera_carry.h). cut: at its next update the camera is where
+    // it means to be, with none of its easing. carry: it is turned by `rotation` in one update, as the
+    // skater it follows was just moved and turned by it, and follows on from there (its yaw turned by
+    // `rotation`, its place worked out again about the moved skater). Neither while another plugin or
+    // Spectate holds the camera. Empty, or why not.
+    virtual std::string camera_cut(std::string_view /*plugin*/) { return unavailable; }
+    // hold_ms: for that long after, the camera swung back toward its old heading is turned again (camera_carry.h).
+    virtual std::string camera_carry(std::string_view /*plugin*/, const std::array<float, 4>& /*rotation*/, std::uint32_t /*hold_ms*/) {
+        return unavailable;
+    }
+    // The view the game draws, whichever camera has it (the game's, a plugin's, Spectate's, Freecam's, first person's), with
+    // its field of view times `scale` while the plugin asks (reskate.camera.zoom: every tick; 1 lets it go). Every plugin's
+    // zoom counts, multiplied. No camera is touched: neither its place, its own field of view, nor which has the view.
+    // Empty, or why not.
+    virtual std::string camera_zoom(std::string_view /*plugin*/, float /*scale*/) { return unavailable; }
+    // The view the game draws moved by `offset`, metres along its camera's own right, up and back, while the plugin asks
+    // (reskate.camera.shift: every tick; all 0 lets it go). Every plugin's shift counts, added. No camera is touched, as
+    // with camera_zoom. Empty, or why not.
+    virtual std::string camera_shift(std::string_view /*plugin*/, const std::array<float, 3>& /*offset*/) { return unavailable; }
     // Holds the skater where it is (noclip, with no input), while any plugin asks.
     virtual std::string freeze(std::string_view /*plugin*/, bool) { return unavailable; }
     // The local skater's sounds as on the surface a physics material word names, wherever it is, in the
@@ -956,6 +1059,11 @@ public:
     virtual std::string skater_air_sounds(std::string_view /*plugin*/, bool /*on*/, bool /*flicks*/ = false) { return unavailable; }
     // The local skater's footsteps as they walk: quiet while any plugin asks (on false), the game's own once none does.
     virtual std::string skater_foot_sounds(std::string_view /*plugin*/, bool /*on*/) { return unavailable; }
+    // The game's own background sounds (Extension/World/ambience.h): quiet while any plugin asks (on false), the game's own
+    // once none does.
+    virtual std::string ambience_sounds(std::string_view /*plugin*/, bool /*on*/) { return unavailable; }
+    // The local board's bushings in turns, quiet while any plugin asks.
+    virtual std::string skater_bushing_sounds(std::string_view /*plugin*/, bool /*on*/) { return unavailable; }
     // ---- the session's authority (plugins' server copies) --------------------------------------------
     // Drops a player from the session; a chat line to everyone; one to one player (a dedicated
     // server's only: a lobby has no private chat); moves a player's skater (their game does the move).
@@ -1092,11 +1200,18 @@ public:
         Vec3 support{}; // with both: the other hand moved from where it takes the item, in the item's frame
         bool exact{};   // the front held at `front` itself, not on the aim's own sweep
         std::optional<Vec3> look_at; // the face turned to look at this point
+        float look_weight{1};        // how far of the way to look_at (0 to 1)
         std::array<float, 4> aim{0, 0, 0, 1};
         Vec3 front_from_grip{};
         // Worn on the hand: the item's rotation in the hand joint's frame, and its grip from the hand joint.
         std::optional<std::pair<std::array<float, 4>, Vec3>> worn;
-        float weight{1}, crouch{}, hunch{}, turn{}, step{}, step_phase{};
+        // With both: the other hand's grip, the same way (it is turned on the item, its grip at the support point).
+        std::optional<std::pair<std::array<float, 4>, Vec3>> support_worn;
+        float weight{1}, crouch{}, hunch{}, twist{1}, hips{0.25f}, turn{}, step{}, step_phase{};
+        float hand_out{0.24f}, body_room{0.24f}; // (Extension/Skater/carry.h Goal's)
+        Vec3 elbow{0.8f, 0.45f, 0.35f};
+        std::optional<Vec3> support_elbow;
+        float head{1};
         bool still{}, push_straightens{};
         Shown shown{};
     };
@@ -1312,8 +1427,28 @@ public:
     // The skater carried up to a speed (m/s, 0 off) for the next 300 ms, eased down to it with may_slow.
     virtual std::string cruise(std::string_view /*plugin*/, float /*speed*/, bool /*may_slow*/) { return unavailable; }
     // The board's velocity set (or `add`ed to) by the next physics step with the skater on its board,
-    // within 500 ms.
-    virtual std::string set_velocity(std::string_view /*plugin*/, const Vec3& /*velocity*/, bool /*add*/) { return unavailable; }
+    // within 500 ms. hold_steps (a set one, off the board): set again for that many physics steps after the first,
+    // gravity taken off each; spin (world axis times rad/s): the first step turns the skater about its middle too.
+    struct VelocityOptions {
+        std::uint32_t hold_steps{};
+        std::optional<Vec3> spin;
+    };
+    virtual std::string set_velocity(std::string_view /*plugin*/, const Vec3& /*velocity*/, bool /*add*/, const VelocityOptions& /*options*/) {
+        return unavailable;
+    }
+    // The skater and its board moved as one rigid piece by the next physics step, within
+    // 250 ms: a point p goes to turn * (p - from) + to (turn a proper rotation, row-major), velocities
+    // and spins turned with it. Nothing is made anew, as teleport does. The options as a doorway's of the same names:
+    // bail_grace_ms, level_out (the half-life, s; 0 none), airborne (the warp leaves the skater in the air).
+    struct WarpOptions {
+        std::uint32_t bail_grace_ms{};
+        float level_out{};
+        bool airborne{};
+    };
+    virtual std::string warp(std::string_view /*plugin*/, const std::array<float, 9>& /*turn*/, const Vec3& /*from*/, const Vec3& /*to*/,
+                             const WarpOptions& /*options*/) {
+        return unavailable;
+    }
     // The skater this plugin holds (freeze) flown at `velocity` (m/s, in the world) for the next 300 ms;
     // nothing: let go of, hovering as held.
     virtual std::string fly(std::string_view /*plugin*/, std::optional<Vec3> /*velocity*/) { return unavailable; }
@@ -1323,10 +1458,13 @@ public:
     virtual std::string flip_speed(std::string_view /*plugin*/, float /*factor*/) { return unavailable; }
     // What of the pad the game does not see (reskate.input.hide): the triggers, the left stick's
     // sideways while grinding, the right stick, the stick clicks, and buttons (XInput's bits; never
-    // Start, which stays the player's way to the pause menu).
+    // Start, which stays the player's way to the pause menu); and chords (pad_hide.h's bits): a
+    // chord's button pressed while the rest of it is held, until it is let go of (Start too: alone it
+    // reaches the game).
     struct PadHidden {
         bool left_trigger{}, right_trigger{}, left_x_grinding{}, right_stick{}, left_stick_click{}, right_stick_click{};
         std::uint16_t buttons{};
+        std::array<std::uint32_t, 4> chords{};
     };
     virtual std::string hide_pad(std::string_view /*plugin*/, const PadHidden&) { return unavailable; }
     // A camcorder look over the game's picture (reskate.screen.look; Extension/UI/Overlay/screen_look.h
@@ -1369,9 +1507,14 @@ public:
         std::array<float, screen_shader::value_count> values{};
         bool heights{};
         bool body{};
+        bool view{};       // camera view planes & jitter (reskate_view, reskate_jitter) without the body GPU pass
         std::size_t data_most{screen_shader::world_data_most_bytes};
         int layer{};
         bool memory{}; // what it writes through SV_Target1 kept for it, read back next frame (t7)
+        bool sun_shadow{}; // the game's picture of the sun's shadows given to it (t12)
+        bool menus{};      // drawn while a game menu is open over the level in play too
+        // Objects of the plugin it follows: each one's id and where in the data (float4s) its place goes.
+        std::vector<std::pair<std::uint32_t, std::size_t>> follow;
     };
     virtual std::string world_shader(std::string_view /*plugin*/, std::optional<WorldShader>) { return unavailable; }
     // The plugins' shaders on (reskate.world.shaders, reskate.screen.shaders), in the order they are drawn: whose, its
@@ -1394,6 +1537,70 @@ public:
     virtual std::optional<double> world_shader_cost(std::string_view /*plugin*/) { return std::nullopt; }
     // The world shader's clock (its reskate_clock.x): seconds, from 0 again every 1000.
     virtual double world_shader_clock() { return 0; }
+    // Another view of the world, drawn by the game each frame beside its own and given to the plugins' world shaders
+    // as a picture (reskate.world.view; Extension/Rendering/world_views.h): a camera of the plugin's own, or the game's
+    // camera of each frame carried through a rigid move (a point p goes to to + rotation * (p - from)): what is seen
+    // through a doorway to somewhere else, or in a mirror's place. Held 300 ms, so said every tick; `world_view_slots` of
+    // them at once, among all plugins. Empty, or why it is not drawn.
+    struct WorldView {
+        bool through{};                     // the game's camera, carried through the move below
+        std::array<float, 16> pose{};       // otherwise the plugin's camera: rows right, up, back and position
+        float fov{};                        // and its vertical field of view in degrees (0: the game's camera's)
+        Vec3 from{}, to{};
+        std::array<float, 4> rotation{0, 0, 0, 1};
+        bool clipped{};                     // only what is in front of a plane is drawn: the one through
+        Vec3 clip_point{}, clip_normal{};   // clip_point, whose normal points at what is drawn
+        bool clip_strict{};                 // brought out to the opening's farthest point, not the view's nearest
+        float scale{0.5f};                  // its picture's size against the game's own
+        bool opening{};                     // a view through a move takes in only the opening at `to`: its half width
+        Vec3 opening_right{}, opening_up{}; // and half height there, as vectors
+        float shadows{1};                   // how far its sun shadows reach against the game's own view's (0: none)
+        bool seen_through{true};            // particles, glass and flares are drawn in it
+        std::uint32_t keep_ms{5000};        // its texture kept this long after it was last drawn
+        bool depth{};                       // its depth given to the world shaders beside its picture
+    };
+    static constexpr int world_view_slots = 2; // views among all plugins at once, places 1 to this (shared: one plugin's at a time)
+    virtual std::string world_view(std::string_view /*plugin*/, int /*slot*/, std::optional<WorldView>) { return unavailable; }
+    // "off", "waiting" (asked for, no picture yet), "drawn" or "refused" (and why); its picture's size, and how old
+    // the newest one is (ms; -1 without one).
+    struct WorldViewState {
+        std::string state{"off"}, why;
+        int width{}, height{};
+        double age_ms{-1};
+        bool fitted{}; // drawn of its opening alone now, not whole
+        bool depth{};  // with its depth
+    };
+    virtual WorldViewState world_view_state(std::string_view /*plugin*/, int /*slot*/) { return {}; }
+    // Two doorways linked to each other, for 300 ms a call (Extension/World/doorways.h); none ends them.
+    struct Doorway {
+        Vec3 point{}, normal{}, right{};
+        float half_width{}, half_height{};
+        float least_out{}, most_out{};
+        // (behind.generation 0: none) A guarded collision copy of the plugin instance behind_owner's, solid behind this
+        // end's surface while the skater goes into it (doorways::End::behind_world).
+        std::uint64_t behind_owner{};
+        owned_body::Handle behind{};
+    };
+    struct DoorwayOptions {
+        bool holes{true}, floor_fall{false}, room_check{true}, exact{false};
+        float floor_angle{30.0f}, level_out{0.0f};
+        std::uint32_t reenter_ms{150}, exit_solid_ms{600}, camera_hold_ms{0}, bail_grace_ms{0};
+        float loop_gain{1.0f}, exit_centring{0.0f}, exit_margin{0.1f};
+        bool unstick{false}, keep_floor{false}, keep_loaded{false}, carry{true}, objects{false};
+    };
+    virtual std::string doorways(std::string_view /*plugin*/, std::optional<std::array<Doorway, 2>>, const DoorwayOptions&) { return unavailable; }
+    struct DoorwayState {
+        bool held{}, holes{};
+        std::uint32_t crossings{};
+        int last_from{};
+        double last_ago_ms{-1};
+        std::string why;
+        bool carry{true};
+    };
+    virtual DoorwayState doorway_state(std::string_view /*plugin*/) { return {}; }
+    // Whatever world views need made ready (the game's hooks), on ReSkate's own tick while a loaded plugin may ask for
+    // views: their first one then costs that plugin's handler nothing more than any other.
+    virtual void prepare_world_views() {}
     // A hand slaps the lens, while this plugin has the look.
     virtual std::string screen_slap(std::string_view /*plugin*/) { return unavailable; }
     // The skater bails as from a slam of `force` (0.5 to 3); not in a throwdown. While No Bail protects

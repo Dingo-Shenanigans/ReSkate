@@ -272,6 +272,14 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS)
     add_executable(dingosdk_allocator_rings_tests Extension/UI/Overlay/Test/allocator_rings_tests.cpp)
     target_include_directories(dingosdk_allocator_rings_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME world_shader_allocator_rings COMMAND dingosdk_allocator_rings_tests)
+    # How long a black screen waits for the world to load (load_wait_policy.h).
+    add_executable(dingosdk_load_wait_tests Extension/World/Test/load_wait_tests.cpp)
+    target_include_directories(dingosdk_load_wait_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME load_wait COMMAND dingosdk_load_wait_tests)
+    # Which body of a contact the holes and guards look at (Extension/World/still_side.h).
+    add_executable(dingosdk_still_side_tests Extension/World/Test/still_side_tests.cpp)
+    target_include_directories(dingosdk_still_side_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME still_side COMMAND dingosdk_still_side_tests)
 endif()
 if(DINGOSDK_BUILD_MULTIPLAYER_TESTS AND WIN32)
     add_executable(dingosdk_velocity_boost_tests Engine/Game/Skater/Test/velocity_boost_tests.cpp)
@@ -364,6 +372,11 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS AND WIN32)
     target_link_libraries(dingosdk_multiplayer_mesh_tests PRIVATE dingosdk_logging dingosdk_launcher_support dingosdk_lz4 dingosdk_zstd bcrypt
         dingosdk_word_filter dingosdk_json)
     add_test(NAME multiplayer_mesh COMMAND dingosdk_multiplayer_mesh_tests)
+    add_executable(dingosdk_local_loopback_transport_tests
+        Extension/Multiplayer/Test/local_loopback_transport_tests.cpp)
+    target_include_directories(dingosdk_local_loopback_transport_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(dingosdk_local_loopback_transport_tests PRIVATE ws2_32 bcrypt)
+    add_test(NAME local_loopback_transport COMMAND dingosdk_local_loopback_transport_tests)
     add_executable(dingosdk_developer_identity_tests
         Extension/Multiplayer/Test/developer_identity_tests.cpp Extension/Multiplayer/developer_identity.cpp
         Extension/Multiplayer/developer_identity_fetch.cpp Extension/Multiplayer/word_lists.cpp)
@@ -389,6 +402,35 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS AND WIN32)
     add_executable(dingosdk_depth_reuse_tests Extension/UI/Overlay/Test/depth_reuse_tests.cpp)
     target_include_directories(dingosdk_depth_reuse_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME world_shader_depth_reuse COMMAND dingosdk_depth_reuse_tests)
+    # Which depth of its size takes the world's place once it is gone (depth_candidates.h).
+    add_executable(dingosdk_depth_candidates_tests Extension/UI/Overlay/Test/depth_candidates_tests.cpp)
+    target_include_directories(dingosdk_depth_candidates_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME world_shader_depth_candidates COMMAND dingosdk_depth_candidates_tests)
+    # Telling a place in the world from an offset, near its middle and far from it (kept_place.h).
+    add_executable(dingosdk_kept_place_tests Extension/Skater/Test/kept_place_tests.cpp)
+    target_include_directories(dingosdk_kept_place_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME skater_kept_place COMMAND dingosdk_kept_place_tests)
+    # The record a skater on the board follows in the air, which the trainer's gravity is written to (flight_record.h), and
+    # how fast its animations run then (air_timing.h).
+    add_executable(dingosdk_flight_record_tests Extension/Skater/Test/flight_record_tests.cpp)
+    target_include_directories(dingosdk_flight_record_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME skater_flight_record COMMAND dingosdk_flight_record_tests)
+    # The footplant or the boneless a warp takes the skater out of, and what the warp carries of it (plant_record.h).
+    add_executable(dingosdk_plant_record_tests Extension/Skater/Test/plant_record_tests.cpp)
+    target_include_directories(dingosdk_plant_record_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME skater_plant_record COMMAND dingosdk_plant_record_tests)
+    # The ground the game finds ahead for a footplant, and how it is made none in a doorway's opening (plant_search.h).
+    add_executable(dingosdk_plant_search_tests Extension/Skater/Test/plant_search_tests.cpp)
+    target_include_directories(dingosdk_plant_search_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME skater_plant_search COMMAND dingosdk_plant_search_tests)
+    # How long a Dark Pop has left in the air, whatever gravity its curve falls with (pop_flight.h).
+    add_executable(dingosdk_pop_flight_tests Extension/Skater/Test/pop_flight_tests.cpp)
+    target_include_directories(dingosdk_pop_flight_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME skater_pop_flight COMMAND dingosdk_pop_flight_tests)
+    # The skater's board on its own, dropped or flung, under the trainer's gravity (loose_board.h).
+    add_executable(dingosdk_loose_board_tests Extension/Skater/Test/loose_board_tests.cpp)
+    target_include_directories(dingosdk_loose_board_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME skater_loose_board COMMAND dingosdk_loose_board_tests)
     # The camera a world shader's picture is found with (picture_camera.h): the renderer's own view while it is this picture's.
     add_executable(dingosdk_picture_camera_tests Extension/UI/Overlay/Test/picture_camera_tests.cpp)
     target_include_directories(dingosdk_picture_camera_tests PRIVATE "${PROJECT_SOURCE_DIR}")
@@ -495,9 +537,10 @@ option(DINGOSDK_BUILD_REPLAY_KEYFRAMES_TESTS "Build replay keyframe smoothing re
 if(DINGOSDK_BUILD_REPLAY_KEYFRAMES_TESTS)
     enable_testing()
     # The smoother curve: stock at 0, every key met, C2 at 1, and a framing segment the game's spline plays as
-    # meant; the saved settings read back as written.
+    # meant; the saved settings read back as written; the editor's clock; keyframes put back, safe to try again.
     add_executable(dingosdk_replay_keyframes_tests Extension/ReplayKeyframes/Test/replay_keyframes_tests.cpp
-        Extension/ReplayKeyframes/replay_curve.cpp Extension/ReplayKeyframes/replay_settings.cpp)
+        Extension/ReplayKeyframes/replay_curve.cpp Extension/ReplayKeyframes/replay_settings.cpp Extension/ReplayKeyframes/replay_clock.cpp
+        Extension/ReplayKeyframes/replay_restore.cpp)
     target_include_directories(dingosdk_replay_keyframes_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME replay_keyframes COMMAND dingosdk_replay_keyframes_tests)
 endif()
@@ -583,7 +626,9 @@ option(DINGOSDK_BUILD_PLUGIN_TESTS "Build plugin host regression tests" OFF)
 if(DINGOSDK_BUILD_PLUGIN_TESTS)
     enable_testing()
     if(WIN32)
-        add_executable(dingosdk_stream_wave_tests Extension/Plugins/Test/stream_wave_tests.cpp Extension/Plugins/plugin_stream_wave.cpp)
+        add_executable(dingosdk_stream_wave_tests Extension/Plugins/Test/stream_wave_tests.cpp Extension/Plugins/plugin_stream_wave.cpp
+            Extension/Plugins/plugin_vorbis.cpp)
+        target_link_libraries(dingosdk_stream_wave_tests PRIVATE dingosdk_stb_vorbis)
         add_test(NAME stream_wave COMMAND dingosdk_stream_wave_tests)
     endif()
     add_executable(dingosdk_native_menu_observation_tests
@@ -650,6 +695,12 @@ if(DINGOSDK_BUILD_PLUGIN_TESTS)
     endforeach()
 endif()
 if(DINGOSDK_BUILD_PLUGIN_TESTS AND WIN32)
+    # A loose thing and the skater through a pair of doorways (Extension/World/doorways.cpp's step_loose and step) and what
+    # is in an opening (in_opening), what they ask of the game answered by the test.
+    add_executable(dingosdk_loose_crossing_tests Extension/World/Test/loose_crossing_tests.cpp Extension/World/doorways.cpp)
+    target_include_directories(dingosdk_loose_crossing_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(dingosdk_loose_crossing_tests PRIVATE dingosdk_logging)
+    add_test(NAME loose_crossing COMMAND dingosdk_loose_crossing_tests)
     add_executable(dingosdk_pad_hide_menu_tests Extension/Skater/Test/pad_hide_menu_tests.cpp
         Extension/Skater/pad_hide.cpp Extension/Input/native_menu_observation.cpp)
     target_include_directories(dingosdk_pad_hide_menu_tests PRIVATE "${PROJECT_SOURCE_DIR}")
@@ -702,6 +753,14 @@ if(DINGOSDK_BUILD_PLUGIN_TESTS AND WIN32)
     target_include_directories(dingosdk_effect_lifetime_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(dingosdk_effect_lifetime_tests PRIVATE dingosdk_logging)
     add_test(NAME effect_lifetime COMMAND dingosdk_effect_lifetime_tests)
+    # The plugins' zoom and shift on the game's view (Extension/Rendering/game_view_change.h): never their own changed again.
+    add_executable(dingosdk_game_view_change_tests Extension/Rendering/Test/game_view_change_tests.cpp)
+    target_include_directories(dingosdk_game_view_change_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME game_view_change COMMAND dingosdk_game_view_change_tests)
+    # How a plugin's world view is kept to what is in front of its clip plane (Extension/Rendering/view_clip.h).
+    add_executable(dingosdk_view_clip_tests Extension/Rendering/Test/view_clip_tests.cpp)
+    target_include_directories(dingosdk_view_clip_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME view_clip COMMAND dingosdk_view_clip_tests)
     # Tricks read from the score HUD's values (Extension/Skater/trick_watch.h), what plugins hear.
     add_executable(dingosdk_trick_watch_tests Extension/Skater/Test/trick_watch_tests.cpp Extension/Skater/trick_watch.cpp)
     target_include_directories(dingosdk_trick_watch_tests PRIVATE "${PROJECT_SOURCE_DIR}")

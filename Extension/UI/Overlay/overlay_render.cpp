@@ -8,6 +8,8 @@
 #include "screen_look.h"
 #include "screen_shader.h"
 #include "world_shader.h"
+#include "Extension/Rendering/sun_shadow.h"
+#include "Extension/Rendering/world_views.h"
 #include "viewmodel.h"
 #include "park_previews.h"
 #include "chat_emotes.h"
@@ -107,6 +109,8 @@ void destroy_graphics() {
     screen_look::release();
     screen_shader::release();
     world_shader::release();
+    world_views::release();
+    sun_shadow::release();
     viewmodel::release();
     s.commands.Reset(); s.rtvs.Reset(); s.srvs.Reset(); s.fence.Reset(); s.device.Reset();
     if (s.fence_event) CloseHandle(s.fence_event);
@@ -794,7 +798,11 @@ void render(IDXGISwapChain* presented, UINT flags) {
     // A plugin's world shader (reskate.world.shader): the game's next frame begins after this present.
     if (s.swapchain) {
         DXGI_SWAP_CHAIN_DESC world_chain{};
-        if (SUCCEEDED(s.swapchain->GetDesc(&world_chain))) world_shader::present(world_chain.BufferDesc.Width, world_chain.BufferDesc.Height);
+        if (SUCCEEDED(s.swapchain->GetDesc(&world_chain))) {
+            world_shader::present(world_chain.BufferDesc.Width, world_chain.BufferDesc.Height);
+            world_views::screen(world_chain.BufferDesc.Width, world_chain.BufferDesc.Height); // (a world view's size is a part of it)
+            sun_shadow::presented();
+        }
     }
     // Keep swapchain/window selection, initialization, stop and resize/fence
     // handling alive while hidden, but do no per-frame UI or backbuffer work --
@@ -900,11 +908,18 @@ void render(IDXGISwapChain* presented, UINT flags) {
         draw_console();
         draw_perf_window();
     }
+    // What is over the world in play, the players' nametags and chat bubbles and the game's own text and S.K.A.T.E.
+    // board, goes first on the background list, so the pause menu's page and plugins' drawing (a plugin's own menu)
+    // are over it; ReSkate's performance readout is drawn after them. A plugin's screen that covers the whole window
+    // (reskate.ui.screen's covers) hides it, as the game's menus do: what the world shows there (the game's own models,
+    // a world shader's drawing) is under everything the overlay draws.
+    if (!plugin_screen_covers()) {
+        draw_nametags();
+        draw_game_text();
+        draw_skate_hud();
+    }
     draw_hub_page();
     draw_plugins();
-    draw_nametags();
-    draw_game_text();
-    draw_skate_hud();
     draw_perf_hud();
     draw_trainer_hud();
     draw_notices();

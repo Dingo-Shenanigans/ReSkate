@@ -21,7 +21,8 @@ void set_surface_sound(std::uint32_t word, std::uint32_t fields = ~0U) noexcept;
 void set_air_sounds_quiet(bool quiet, bool flicks = false) noexcept;
 // The local skater's footsteps (the game's, as they walk) kept quiet, or the game's own again.
 void set_foot_sounds_quiet(bool quiet) noexcept;
-// Whether the local skater's sound has been changed in this run (a surface sound set, or the air or foot sounds kept
-// quiet): only then is it followed outside a session (prepare_audio_capture) and read before it is passed on.
+// The local skater's bushings as the board turns.
+void set_bushing_sounds_quiet(bool quiet) noexcept;
+// Only follow the local skater outside a session when a plugin has changed their sound in this run.
 bool surface_sound_used() noexcept;
 } // namespace dingosdk::multiplayer

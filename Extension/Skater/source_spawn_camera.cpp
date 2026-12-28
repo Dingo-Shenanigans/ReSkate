@@ -194,22 +194,21 @@ bool read_local_camera_transform(std::uintptr_t base, std::uintptr_t client, std
         return true;
     } catch (...) { return false; }
 }
-bool publish_local_camera_view(std::uintptr_t base, std::uintptr_t client) noexcept {
+std::optional<GameView> publish_local_camera_view(std::uintptr_t base, std::uintptr_t client) noexcept {
     SourceLastError error;
     auto& state = source_state();
-    if (!state.initialized.load(std::memory_order_acquire) || state.busy.test_and_set(std::memory_order_acquire)) return false;
+    if (!state.initialized.load(std::memory_order_acquire) || state.busy.test_and_set(std::memory_order_acquire)) return std::nullopt;
     SourceBusyScope scope{state.busy};
     try {
-        if (state.trial.base != base) return false;
+        if (state.trial.base != base) return std::nullopt;
         const auto camera = source_camera_snapshot(state.trial, client);
         const auto view = debug_view_matrix(state.trial, camera);
         SourceReader reader;
         // Camera's degree FOV at +ac, initialized by spawn::camera_fov_init.
-        const auto fov = reader.value<float>(camera.active, 0xac);
+        const auto fov = reader.value<float>(camera.active, spawn::camera_fov_offset);
         reader.verify();
-        if (!std::isfinite(fov) || fov <= 1 || fov >= 175) return false;
-        publish_game_view({view, fov, camera.active});
-        return true;
-    } catch (...) { return false; }
+        if (!std::isfinite(fov) || fov <= 1 || fov >= 175) return std::nullopt;
+        return publish_game_view({view, fov, camera.active});
+    } catch (...) { return std::nullopt; }
 }
 }

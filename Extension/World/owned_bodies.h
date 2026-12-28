@@ -44,7 +44,28 @@ std::string submit(std::uint64_t owner, const owned_body::Handle&, const owned_b
 std::string receipt(std::uint64_t owner, const owned_body::Handle&, std::uint64_t sequence, owned_body::Receipt&) noexcept;
 std::string acknowledge(std::uint64_t owner, const owned_body::Handle&, std::uint64_t sequence) noexcept;
 std::string release(std::uint64_t owner, const owned_body::Handle&) noexcept;
+// Parks this owner's bodies and its collision copies.
 void release_all(std::uint64_t owner) noexcept;
+
+// Client thread, under the same readiness as create. sources are the shapes rays just hit in
+// world (16-byte native handles, as a hit returns them, read in this same call); each is checked
+// again here. One keyframed body gets a copy of each distinct copyable source, at the source's
+// place, and is then set to pose, which moves every copy with it. Shapes of the SDK's own bodies
+// are never copied. Nothing is made unless the world keeps collision_copy's reserve of free
+// shapes after all of them. The report is filled whenever a source was looked at.
+std::string copy_collision(std::uint64_t owner, std::uintptr_t context, std::uintptr_t world,
+    const std::array<std::uint64_t, 2>* sources, std::size_t count, const owned_body::CopyPose& pose,
+    const owned_body::CopyMasks& masks, const owned_body::CopyRules& rules, owned_body::Handle& out, owned_body::CopyReport& report) noexcept;
+// The world and body index of an active guarded copy of owner's (for a keep region): found; gone (released, gone
+// with its world, or the client not eligible: copies are released when a session is joined); or not_guarded (active,
+// but made without `guarded`).
+enum class GuardedCopy { found, gone, not_guarded };
+GuardedCopy guarded_copy_body(std::uint64_t owner, const owned_body::Handle&, std::uintptr_t& world, std::uint32_t& body) noexcept;
+// Moves a copy body (and every copy on it) to pose.
+std::string move_copy(std::uint64_t owner, const owned_body::Handle&, const owned_body::CopyPose& pose) noexcept;
+// Parks a copy body: its copies collide with nothing and sit in no category. Its slot and body are taken again by a
+// later copy (of any plugin), or come back when the world changes.
+std::string release_copy(std::uint64_t owner, const owned_body::Handle&) noexcept;
 
 // Non-zero only while a body carries the local skater: that skater's rig. The motion callback's
 // one relaxed load, so every other rig, and every idle player, pays nothing more.

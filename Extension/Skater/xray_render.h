@@ -26,11 +26,16 @@ struct Picture {
 };
 // Render thread: the latest picture's, while the renderer draws the local skater.
 bool latest_picture(Picture& picture) noexcept;
+// Render thread: only the latest skinning matrices (reusing caller capacity, zero per-frame allocs).
+bool latest_skin(std::vector<game::LinearTransform>& skin) noexcept;
 // A main view the renderer set up: its camera, field of view and planes.
 struct MainView {
     std::array<float, 16> camera{}; // world matrix: right, up, back, position rows
     float vertical_fov{};           // degrees
     float near_plane{}, far_plane{}; // metres; 0 when not known
+    // The scene's shift that frame, on the picture: what the picture shows at a place uv (0 to 1, down the picture) the
+    // scene drew at uv + jitter. 0 0 while the renderer shifts it none.
+    std::array<float, 2> jitter{};
 };
 // Any thread: the frame number of the main view the renderer set up last (0: none since the hooks went on). Every
 // main view the renderer sets up gets the next number, sound or not, so a frame whose view was not kept has none.

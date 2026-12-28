@@ -1,6 +1,8 @@
 #include "overlay_internal.h"
 #include "Engine/Core/Log/logging.h"
 #include "world_shader.h"
+#include "Extension/Rendering/sun_shadow.h"
+#include "Extension/Rendering/world_views.h"
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -107,6 +109,14 @@ void STDMETHODCALLTYPE hooked_barrier(ID3D12GraphicsCommandList* list, UINT coun
     }
     // A plugin's world shader (world_shader.h) copies the main depth and follows the world's colour.
     if (list && barriers && world_shader::on()) world_shader::on_barriers(list, count, barriers, original);
+    // A world view's picture (Extension/Rendering/world_views.h) is copied as the game finishes it.
+    if (list && barriers && original && world_views::on()) {
+        for (UINT i = 0; i < count; ++i) world_views::on_barrier(list, barriers[i], original);
+    }
+    // And the game's picture of the sun's shadows (Extension/Rendering/sun_shadow.h).
+    if (list && barriers && original && sun_shadow::on()) {
+        for (UINT i = 0; i < count; ++i) sun_shadow::on_barrier(list, barriers[i], original);
+    }
 #if defined(DINGOSDK_DEV_TOOLS)
     detail::depth_probe_barrier(list, count, barriers, original);
 #endif

@@ -53,6 +53,11 @@ struct WorldLayersRuntime {
     std::uintptr_t context{};
     std::vector<std::optional<bool>> original = std::vector<std::optional<bool>>(world_layer_nodes().size());
     std::vector<bool> managed = std::vector<bool>(world_layer_nodes().size());
+    // The map's time layers, each lighting tier's with them (time_of_day_layers), and which are a tier's
+    // (time_of_day_tier_layers), as last found: for `tod_map`.
+    WorldMap tod_map{WorldMap::none};
+    std::array<std::vector<std::size_t>, 7> tod_layers;
+    std::vector<bool> tod_tiers;
     WorldLayersModel model;
     WorldLayerOverride lobby_override;
 };

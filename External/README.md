@@ -10,6 +10,7 @@
 | Valve networking ABI headers | `a424b7db649438acafb60c99cae6667587c42732` | BSD-3-Clause | [ValveSoftware/GameNetworkingSockets](https://github.com/ValveSoftware/GameNetworkingSockets/tree/a424b7db649438acafb60c99cae6667587c42732) |
 | miniz | `3.1.2` | MIT | [richgel999/miniz](https://github.com/richgel999/miniz/releases/tag/3.1.2) |
 | bcdec | `80859ed3b7afb1c527a2a99d70c61457bea72d0c` | MIT or Unlicense | [iOrange/bcdec](https://github.com/iOrange/bcdec/tree/80859ed3b7afb1c527a2a99d70c61457bea72d0c) |
+| stb_vorbis (v1.25) | `033efa1bcb750136ac98e997d53833b758e0089b` | Public domain or MIT | [nothings/stb](https://github.com/nothings/stb/tree/033efa1bcb750136ac98e997d53833b758e0089b) |
 | LZ4 | `1.10.0` | BSD-2-Clause | [lz4/lz4](https://github.com/lz4/lz4/releases/tag/v1.10.0) |
 | Zstandard | `1.5.7` | BSD-3-Clause (dual-licensed with GPLv2; used under BSD) | [facebook/zstd](https://github.com/facebook/zstd/releases/tag/v1.5.7) |
 | Montserrat font | `fonts/Montserrat-*.ttf` | SIL Open Font License 1.1 | [JulietaUla/Montserrat](https://github.com/JulietaUla/Montserrat) |

@@ -24,10 +24,13 @@ GameplaySettingFunctions& gameplay_settings() { static GameplaySettingFunctions 
 
 unsigned gameplay_expression_kind(std::uintptr_t vm) {
     std::uintptr_t instance{}, resource{}, current{}; std::uint32_t key{};
+    if (!vm || !memory::peek(vm + 0x38, current) || !current || !memory::peek(current + 0x10, key)) return 0;
+    const bool kind1 = key == 0x6777763e || key == 0xff4a234e || key == 0xff2662d5 || key == 0x82c1331d || key == 0x6e9f5108;
+    const bool kind2 = !kind1 && (key == 0x7a55b1d7 || key == 0x375c4ce9);
+    if (!kind1 && !kind2) return 0;
     std::array<std::uint32_t, 10> layout{};
-    if (!vm || !read(vm + 0x30, instance) || !read(instance, resource) ||
-        !read(vm + 0x38, current) || current != resource || !read(resource + 0x10, key) ||
-        !read(resource + 0x20, layout)) return 0;
+    if (!memory::peek(vm + 0x30, instance) || !instance || !memory::peek(instance, resource) ||
+        current != resource || !memory::peek(resource + 0x20, layout)) return 0;
     if ((key == 0x6777763e && layout == std::array<std::uint32_t, 10>{112,2696,1010,2329,11,0,35,1638514,6881314,66563}) ||
         (key == 0xff4a234e && layout == std::array<std::uint32_t, 10>{80,416,184,359,6,0,6,327698,2949131,1}) ||
         (key == 0xff2662d5 && layout == std::array<std::uint32_t, 10>{96,2000,661,1338,6,0,23,983108,5046294,2}) ||

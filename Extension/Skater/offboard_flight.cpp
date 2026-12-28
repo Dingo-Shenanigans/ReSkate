@@ -170,4 +170,32 @@ bool set_offboard_velocity(std::uintptr_t base, std::uintptr_t core,
     }
     return true;
 }
+bool add_offboard_velocity(std::uintptr_t base, std::uintptr_t core,
+    std::uintptr_t context, std::uintptr_t rig, const std::array<float, 3>& added) noexcept {
+    FlightLastError error;
+    if (!object(base) || !object(context) || link(core) != base + addr::no_bail::bail_core_vtable ||
+        link(core, core_context_offset) != context) return false;
+    const auto parent = link(core, core_offboard_offset);
+    if (link(parent) != base + offboard_flight_vtable || link(parent, offboard_context_offset) != context) return false;
+    const auto active = link(parent, state_now_offset);
+    bool keeps = false;
+    for (const auto& state : offboard_flight_states) {
+        if (active != parent + state.offset) continue;
+        if (link(active) != base + state.vtable_rva) return false;
+        keeps = true;
+    }
+    for (const auto& state : offboard_ragdoll_states) {
+        if (active != parent + state[0]) continue;
+        if (link(active) != base + state[1]) return false;
+        keeps = true;
+    }
+    if (!keeps) return true;
+    std::array<float, 3> kept{};
+    if (!memory::read(active + state_velocity_offset, kept)) return false;
+    for (std::size_t i = 0; i < kept.size(); ++i) {
+        if (!std::isfinite(kept[i]) || !std::isfinite(added[i])) return false;
+        kept[i] += added[i];
+    }
+    return set_offboard_velocity(base, core, context, rig, kept);
+}
 }

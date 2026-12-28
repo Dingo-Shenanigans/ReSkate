@@ -10,6 +10,9 @@ std::string configure(std::uintptr_t base, std::string_view plugin, std::uint64_
 std::string velocity(std::string_view plugin, std::uint64_t id, const std::array<float, 3>&);
 std::string pose(std::string_view plugin, std::uint64_t id, const std::array<float, 3>&, const std::array<float, 4>&);
 std::optional<plugins::ObjectMotion> sample(std::string_view plugin, std::uint64_t id);
+// Hooks the marker save and return, once: for marker_events, and so that a return's black screen knows
+// the spot it goes to (load_wait_limit.h). False when this build's code differs.
+bool watch_markers(std::uintptr_t base) noexcept;
 std::optional<plugins::MarkerEvents> marker_events(std::uintptr_t base, std::string_view plugin);
 std::optional<plugins::ObjectContact> contact(std::string_view plugin, const std::array<float,3>& from, const std::array<float,3>& to);
 // Whether a plugin holds physics on the placement saved as `id` (its pose must not be saved).
