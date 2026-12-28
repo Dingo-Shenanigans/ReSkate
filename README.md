@@ -69,18 +69,6 @@ ReSkate supports one game build at a time (Steam build `25414733`).
 3. Press **Play** on skate. in your Steam library. The launcher installs its own copy of the game
    into that folder the first time.
 
-**If the download stops** with *The Steam download did not finish*: the Windows DepotDownloader that the
-launcher runs can fail under Proton with `Invalid handle` after a few GB, and again on every retry
-([#489](https://github.com/Dingo-Shenanigans/ReSkate/pull/489)). The one for Linux finishes the same download:
-
-1. Press **Copy details** in the launcher and paste it into a text file: it ends with these steps and the
-   command for your folder.
-2. Download `DepotDownloader-linux-x64.zip` from
-   [DepotDownloader's releases](https://github.com/SteamRE/DepotDownloader/releases) and unpack it.
-3. Open a terminal in its folder (on a Steam Deck, in Desktop Mode), run the command, and scan the code it
-   shows with the Steam app of an account that owns skate.
-4. When it is done, press **RETRY** in the launcher, or **Play** in Steam.
-
 Steam starts EA's anti-cheat launcher (`EAAntiCheat.GameServiceLauncher.exe`), not `Skate.exe`, and the
 anti-cheat refuses to run under Proton (*E111000B … Wine, Proton, and Steam Deck are not supported*).
 The launch option swaps it for ReSkate's launcher, which starts the game itself. Launching from the game's
