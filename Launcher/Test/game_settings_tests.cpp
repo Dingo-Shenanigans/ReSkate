@@ -198,6 +198,20 @@ int main(int argc, char** argv) {
             if (item.kind == graphics::Kind::choice) items = items && !item.choices.empty();
         }
         check(items && graphics::items().size() > 60, "offered settings are well formed");
+        const auto low = graphics::parse_options(graphics::preset_options("VSync;v_sync_on|Resolution;resolution_scale_1", 0));
+        const auto find_opt = [](const graphics::Options& opts, std::string_view name) -> std::string_view {
+            for (const auto& o : opts) if (o.name == name) return o.value;
+            return {};
+        };
+        check(find_opt(low, "VSync") == "v_sync_on" && find_opt(low, "Resolution") == "resolution_scale_1",
+              "preset_options preserves non-GRAPHICS options");
+        check(find_opt(low, graphics::preset_name) == "global_graphics_quality_low" &&
+              find_opt(low, "Texture Quality") == "texture_quality_low",
+              "preset_options applies Low preset");
+        const auto ultra = graphics::parse_options(graphics::preset_options(graphics::join_options(low), 99));
+        check(find_opt(ultra, graphics::preset_name) == "global_graphics_quality_ultra" &&
+              find_opt(ultra, "Texture Quality") == "texture_quality_ultra",
+              "preset_options clamps level to Ultra");
     }
     {
         // On disk: two containers of the options and one save that is something else.

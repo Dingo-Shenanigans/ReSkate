@@ -221,6 +221,7 @@ Plugin& permitted(lua_State* L, const char* permission, const char* what) {
     return plugin;
 }
 Game& game_of(Plugin& plugin) { return plugin.services_.game(); }
+bool is_authority(Plugin& plugin) { return plugin.services_.authority(); }
 bool within(double now, double& second, int& count, int most) {
     if (now - second >= 1000) {
         second = now;
@@ -975,6 +976,7 @@ void Api::install(Plugin& plugin, lua_State* L) {
     install_files_api(plugin, L);
     install_picture_api(plugin, L);
     install_replay_api(plugin, L);
+    install_graphics_api(plugin, L);
     readonly();
     lua_setglobal(L, "reskate");
     lua_pushcfunction(L, ApiFunctions::print, "print");

@@ -1,6 +1,7 @@
 // The plugin host apart from the game: manifests, the reskate API, storage, modules, hot reload,
 // and the sandbox against plugins written to break it (loops, memory, error floods, escapes).
 #include "Extension/Plugins/plugin_approval.h"
+#include "Extension/Plugins/held_tier_settings.h"
 #include "Extension/Plugins/plugin_content.h"
 #include "Extension/Plugins/plugin_discovery.h"
 #include "Extension/Plugins/plugin_host.h"
@@ -1873,9 +1874,63 @@ struct FakeGame final : Game {
         binds[std::string(plugin) + "/" + std::string(action)] = combo;
         return {};
     }
+    std::map<std::string, std::string> tier_settings;
+    struct HeldTier {
+        std::string plugin, before, ours;
+    };
+    std::map<std::string, HeldTier> tier_owners;
+    bool tier_mp_locked{};
+    int tier_rebuilds{};
+    std::vector<std::string> available_presets{"Low", "Medium", "High", "Ultra"};
+    std::vector<bool> monitor_hdr{true, false};
+    bool graphics_apply_tier_setting(std::string_view plugin, std::string_view key,
+                                     std::string_view value, std::string& error) override {
+        error.clear();
+        const std::string k(key);
+        if (const auto holder = tier_owners.find(k); holder != tier_owners.end() && holder->second.plugin != plugin) {
+            error = holder->second.plugin + " holds " + k;
+            return false;
+        }
+        if (tier_mp_locked && key == "Target Simulation") {
+            error = "Target Simulation is locked during multiplayer";
+            return false;
+        }
+        const std::string before = graphics_read_tier_setting(key);
+        tier_settings[k] = std::string(value);
+        auto& hold = tier_owners[k];
+        if (hold.plugin.empty()) {
+            hold.plugin = std::string(plugin);
+            hold.before = before;
+        }
+        hold.ours = std::string(value);
+        return true;
+    }
+    std::string graphics_read_tier_setting(std::string_view key) override {
+        const auto found = tier_settings.find(std::string(key));
+        return found != tier_settings.end() ? found->second : std::string{};
+    }
+    void graphics_request_tier_rebuild() override { ++tier_rebuilds; }
+    std::vector<std::string> graphics_presets() override { return available_presets; }
+    bool graphics_monitor_windows_hdr(std::size_t monitor) override {
+        return monitor < monitor_hdr.size() ? monitor_hdr[monitor] : false;
+    }
     std::vector<std::pair<std::string, std::string>> take_presses() override { return std::exchange(presses, {}); }
     void release(std::string_view plugin) override {
         released.emplace_back(plugin);
+        bool restored_tier = false;
+        for (auto it = tier_owners.begin(); it != tier_owners.end();) {
+            if (it->second.plugin == plugin) {
+                if (tier_settings[it->first] == it->second.ours) {
+                    if (it->second.before.empty()) tier_settings.erase(it->first);
+                    else tier_settings[it->first] = it->second.before;
+                    restored_tier = true;
+                }
+                it = tier_owners.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (restored_tier) ++tier_rebuilds;
         score_lines.release(plugin);
         entity_clear(plugin);
         effects_clear(plugin);
@@ -9556,6 +9611,193 @@ void plugins_have_menu_panels() {
 
 // A plugin's own page in the menu's PLUGINS section: named in the section, built only while the menu
 // shows it, page first and its panels after, with cards, tabs, info lines and help.
+void plugins_use_graphics_api_only_with_permission() {
+    TestEnvironment environment;
+    environment.fake.tier_settings["Texture Quality"] = "texture_quality_high";
+    Host host(environment, Side::client);
+    host.apply({
+        script("gfx-ok", R"(
+            assert(reskate.graphics.apply_tier_setting("Texture Quality", "texture_quality_low") == true)
+            assert(reskate.graphics.read_tier_setting("Texture Quality") == "texture_quality_low")
+            reskate.graphics.request_tier_rebuild()
+            local presets = reskate.graphics.get_graphics_presets()
+            assert(#presets == 4 and presets[1] == "Low" and presets[4] == "Ultra")
+            assert(reskate.graphics.is_monitor_windows_hdr_enabled(0) == true)
+            assert(reskate.graphics.is_monitor_windows_hdr_enabled(1) == false)
+            assert(not pcall(reskate.graphics.is_monitor_windows_hdr_enabled, -1))
+            assert(not pcall(reskate.graphics.is_monitor_windows_hdr_enabled, 16))
+            assert(not pcall(reskate.graphics.is_monitor_windows_hdr_enabled, -0.5))
+            assert(not pcall(reskate.graphics.is_monitor_windows_hdr_enabled, 1.5))
+            assert(not pcall(reskate.graphics.is_monitor_windows_hdr_enabled, 0 / 0))
+            assert(not pcall(reskate.graphics.is_monitor_windows_hdr_enabled, 1 / 0))
+            assert(not pcall(reskate.graphics.is_monitor_windows_hdr_enabled, "0"))
+            assert(not pcall(reskate.graphics.apply_tier_setting, "Bad;Key", "texture_quality_low"))
+            assert(not pcall(reskate.graphics.apply_tier_setting, "Texture Quality", "bad|value"))
+            assert(not pcall(reskate.graphics.apply_tier_setting, string.rep("x", 65), "low"))
+            reskate.log("gfx ok")
+        )", R"("graphics")"),
+        script("gfx-other", R"(
+            local ok, err = pcall(reskate.graphics.apply_tier_setting, "Texture Quality", "texture_quality_medium")
+            assert(not ok and tostring(err):find("gfx%-ok holds"), tostring(err))
+            reskate.log("gfx conflict")
+        )", R"("graphics")"),
+        script("gfx-denied", R"(
+            assert(not pcall(reskate.graphics.apply_tier_setting, "Texture Quality", "texture_quality_high"))
+            assert(not pcall(reskate.graphics.read_tier_setting, "Texture Quality"))
+            assert(not pcall(reskate.graphics.request_tier_rebuild))
+            assert(not pcall(reskate.graphics.get_graphics_presets))
+            assert(not pcall(reskate.graphics.is_monitor_windows_hdr_enabled, 0))
+            reskate.log("gfx denied")
+        )", R"("chat.local")")
+    });
+    running(host, "gfx-ok", environment);
+    running(host, "gfx-other", environment);
+    running(host, "gfx-denied", environment);
+    check(environment.logged("gfx ok") && environment.logged("gfx conflict") && environment.logged("gfx denied") &&
+              environment.fake.tier_rebuilds == 1 &&
+              environment.fake.tier_settings["Texture Quality"] == "texture_quality_low",
+          "reskate.graphics requires graphics permission, validates inputs, and enforces ownership\n" + environment.all());
+
+    // Unloading gfx-ok restores Texture Quality back to texture_quality_high.
+    host.apply({});
+    ticks(host, environment, 2);
+    check(environment.fake.tier_settings["Texture Quality"] == "texture_quality_high" &&
+              environment.fake.tier_rebuilds == 2,
+          "reskate.graphics restores tier settings on plugin unload\n" + environment.all());
+
+    // Multiplayer sim-rate lock refuses Target Simulation.
+    environment.fake.tier_mp_locked = true;
+    host.apply({
+        script("gfx-mp", R"(
+            local ok, err = pcall(reskate.graphics.apply_tier_setting, "Target Simulation", "target_30_sim")
+            assert(not ok and tostring(err):find("locked"), tostring(err))
+            reskate.log("gfx mp locked")
+        )", R"("graphics")")
+    });
+    running(host, "gfx-mp", environment);
+    check(environment.logged("gfx mp locked"), "Target Simulation blocked when MP locked\n" + environment.all());
+
+    // Side::server plugins cannot call client-only reskate.graphics APIs.
+    TestEnvironment server_env;
+    Host server_host(server_env, Side::server);
+    server_host.apply({package("gfx-server", {{manifest_file, manifest(R"("graphics")", "server")}, {"plugin/main.lua", R"(
+        assert(not pcall(reskate.graphics.apply_tier_setting, "Texture Quality", "texture_quality_low"))
+        assert(not pcall(reskate.graphics.read_tier_setting, "Texture Quality"))
+        assert(not pcall(reskate.graphics.request_tier_rebuild))
+        assert(not pcall(reskate.graphics.get_graphics_presets))
+        assert(not pcall(reskate.graphics.is_monitor_windows_hdr_enabled, 0))
+        reskate.log("gfx server denied")
+    )"}})});
+    running(server_host, "gfx-server", server_env);
+    check(server_env.logged("gfx server denied"), "reskate.graphics denied on Side::server\n" + server_env.all());
+}
+
+void held_tier_settings_restore_across_deferred_rebuilds() {
+    std::map<std::string, std::string> cached;
+    std::map<std::string, std::string> active;
+    int normal_rebuilds = 0;
+    int urgent_rebuilds = 0;
+    bool mp_locked = false;
+    bool reject_custom_preset = true;
+    auto flush = [&] {
+        for (const auto& [k, v] : active) cached[k] = v;
+        if (auto it = active.find("Global Graphics Quality"); it != active.end() && it->second == "global_graphics_quality_low") {
+            cached["Texture Quality"] = "texture_quality_low";
+            cached["Shadows"] = "shadows_low";
+        }
+    };
+    HeldTierSettings store({
+        [&](std::string_view key) {
+            const auto it = cached.find(std::string(key));
+            return it != cached.end() ? it->second : std::string{};
+        },
+        [&](std::string_view key, std::string_view value) {
+            if (reject_custom_preset && key == "Global Graphics Quality" && value == "global_graphics_quality_custom")
+                return false;
+            active[std::string(key)] = std::string(value);
+            return true;
+        },
+        [&](std::string_view key) {
+            active.erase(std::string(key));
+            return true;
+        },
+        [&](bool urgent) {
+            if (urgent) ++urgent_rebuilds;
+            else ++normal_rebuilds;
+            flush();
+        },
+        [&] { return mp_locked; },
+    });
+
+    // 1. Unload after deferred rebuild restores prior value and requests non-urgent rebuild.
+    cached["Texture Quality"] = "texture_quality_high";
+    active["Texture Quality"] = "texture_quality_high";
+    std::string error;
+    check(store.set("gfx-a", "Texture Quality", "texture_quality_low", error), "set before rebuild failed: " + error);
+    check(cached["Texture Quality"] == "texture_quality_high" && active["Texture Quality"] == "texture_quality_low",
+          "simulated deferred store keeps cached read stale until rebuild");
+    flush();
+    store.release("gfx-a");
+    check(active["Texture Quality"] == "texture_quality_high" && cached["Texture Quality"] == "texture_quality_high" &&
+              normal_rebuilds == 1 && urgent_rebuilds == 0,
+          "unload after deferred rebuild must restore original value and request non-urgent rebuild");
+
+    // 2. Unload before deferred rebuild (current == found) still restores activeUserSettings.
+    check(store.set("gfx-a", "Texture Quality", "texture_quality_low", error), "second set failed: " + error);
+    check(cached["Texture Quality"] == "texture_quality_high" && active["Texture Quality"] == "texture_quality_low",
+          "pre-rebuild state setup mismatch");
+    store.release("gfx-a");
+    check(active["Texture Quality"] == "texture_quality_high" && normal_rebuilds == 2 && urgent_rebuilds == 0,
+          "unload before deferred rebuild must still clean up activeUserSettings");
+
+    // 3. Manual user override skips restore and does not request a rebuild.
+    check(store.set("gfx-a", "Texture Quality", "texture_quality_low", error), "third set failed: " + error);
+    cached["Texture Quality"] = "texture_quality_medium";
+    active["Texture Quality"] = "texture_quality_medium";
+    store.release("gfx-a");
+    check(active["Texture Quality"] == "texture_quality_medium" && normal_rebuilds == 2 && urgent_rebuilds == 0,
+          "manual user override must not be overwritten or trigger rebuild");
+
+    // 4. restore_locked() restores Target Simulation pre- and post-rebuild with urgent=true, and skips when nothing held.
+    cached["Target Simulation"] = "target_60_sim";
+    active["Target Simulation"] = "target_60_sim";
+    store.restore_locked();
+    check(urgent_rebuilds == 0, "restore_locked must not rebuild when nothing was restored");
+    check(store.set("gfx-a", "Target Simulation", "target_30_sim", error), "sim set failed: " + error);
+    flush();
+    mp_locked = true;
+    store.restore_locked();
+    check(active["Target Simulation"] == "target_60_sim" && urgent_rebuilds == 1,
+          "restore_locked post-rebuild must restore Target Simulation urgently");
+    mp_locked = false;
+    check(store.set("gfx-a", "Target Simulation", "target_30_sim", error), "sim set 2 failed: " + error);
+    mp_locked = true;
+    store.restore_locked();
+    check(active["Target Simulation"] == "target_60_sim" && urgent_rebuilds == 2,
+          "restore_locked pre-rebuild must restore Target Simulation urgently");
+    mp_locked = false;
+
+    // 5. Global Graphics Quality snapshots cascaded settings and falls back to erase for custom preset.
+    cached["Global Graphics Quality"] = "global_graphics_quality_custom";
+    active["Global Graphics Quality"] = "global_graphics_quality_custom";
+    cached["Texture Quality"] = "texture_quality_ultra";
+    active["Texture Quality"] = "texture_quality_ultra";
+    cached["Shadows"] = "shadows_high";
+    active["Shadows"] = "shadows_high";
+    check(store.set("gfx-preset", "Global Graphics Quality", "global_graphics_quality_low", error),
+          "preset set failed: " + error);
+    check(!store.set("gfx-other", "Texture Quality", "texture_quality_medium", error) &&
+              error.find("gfx-preset holds Texture Quality") != std::string::npos,
+          "another plugin cannot steal a cascaded quality key while preset is held");
+    flush();
+    store.release("gfx-preset");
+    check(!active.contains("Global Graphics Quality") &&
+              active["Texture Quality"] == "texture_quality_ultra" &&
+              active["Shadows"] == "shadows_high" &&
+              normal_rebuilds == 3,
+          "unloading Global Graphics Quality must erase custom preset fallback and restore cascaded settings");
+}
+
 void plugins_have_pages() {
     TestEnvironment environment;
     Host host(environment, Side::client);
@@ -12067,6 +12309,8 @@ int main() {
         run(plugins_stream_packaged_music);
         run(plugins_have_menu_panels);
         run(plugins_have_pages);
+        run(plugins_use_graphics_api_only_with_permission);
+        run(held_tier_settings_restore_across_deferred_rebuilds);
         run(plugins_spatialize_the_station);
         run(plugins_read_where_the_song_is);
         run(plugins_play_sounds_and_read_the_mods);

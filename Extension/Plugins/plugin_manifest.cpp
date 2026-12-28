@@ -89,7 +89,9 @@ namespace {
 // only the copy's number. "replay.write" (with "replay") also puts such a copy back into the editor's sessions with no
 // keys of their own on a later visit (put_keys: the game's own add): it changes the editor's keyframes, so it is asked
 // for apart, and a plugin approved for "replay" alone cannot.
-constexpr std::array<std::string_view, 79> permissions{
+// "graphics" reads and applies live TierManager user settings, requests pipeline rebuilds, and queries
+// per-monitor Windows HDR status (reskate.graphics).
+constexpr std::array<std::string_view, 80> permissions{
     "console", "storage", "overlay", "menu", "ui.screen", "input", "input.lease", "input.capture", "input.write", "hud", "events.tricks", "events.skater",
     "skater.read", "skater.teleport", "skater.control", "skater.animation", "trainer", "camera",
     "world.raycast", "world.vehicles", "world.physics", "world.physics.observe", "world.physics.collide", "world.physics.reuse", "world.physics.follow", "world.physics.copy", "world.objects", "world.entities", "world.environment", "world.ai", "travel", "session.read",
@@ -97,7 +99,7 @@ constexpr std::array<std::string_view, 79> permissions{
     "chat.send", "chat.local", "chat.commands", "server", "server.parks", "throwdowns", "replay", "music", "progression.read", "settings.read", "audio.ui", "audio", "outfit", "board", "mods.read",
     "events.physics", "game.speed", "files", "variants", "settings.write", "room", "capture", "effects", "events.physics.geometry", "viewmodel", "strings", "outfit.stand_ins",
     "objects.physics", "marker.read", "ui.models", "hud.score", "effects.game", "screen.shader", "world.shader", "world.sets", "skater.copy",
-    "files.folders", "music.listen", "game.listen", "world.view", "replay.write"};
+    "files.folders", "music.listen", "game.listen", "world.view", "replay.write", "graphics"};
 // "files.folders" reads and writes files in folders beside the game that the manifest's "folders" names
 // (reskate.files with "<folder>:<path>"): for files a player keeps, shares or brings from another tool,
 // where a data folder under Mods would hide them. Never one of the game's or ReSkate's own folders.
