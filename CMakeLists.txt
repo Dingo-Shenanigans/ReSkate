@@ -783,6 +783,13 @@ if(DINGOSDK_BUILD_PLUGIN_TESTS AND WIN32)
     add_executable(dingosdk_board_material_tests Extension/Customization/Test/board_material_tests.cpp)
     target_include_directories(dingosdk_board_material_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME board_material COMMAND dingosdk_board_material_tests)
+    # The game's board script asking for a board's shape (Extension/Customization/board_loader_script.h), run in the
+    # plugins' Lua, and a script's text read ahead of the game's compiler (Extension/Scripting/lua_script_input.h).
+    add_executable(dingosdk_board_loader_script_tests Extension/Customization/Test/board_loader_script_tests.cpp
+        Extension/Customization/board_loader_script.cpp)
+    target_include_directories(dingosdk_board_loader_script_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(dingosdk_board_loader_script_tests PRIVATE dingosdk_luau)
+    add_test(NAME board_loader_script COMMAND dingosdk_board_loader_script_tests)
     # What a catalog category is worn as (Extension/Customization/outfit_kind.h, reskate.outfit.worn).
     add_executable(dingosdk_outfit_kind_tests Extension/Customization/Test/outfit_kind_tests.cpp)
     target_include_directories(dingosdk_outfit_kind_tests PRIVATE "${PROJECT_SOURCE_DIR}")

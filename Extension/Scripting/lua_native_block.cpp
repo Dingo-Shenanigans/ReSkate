@@ -1,12 +1,17 @@
 #include "lua_native_block.h"
+#include "lua_script_input.h"
 #include "Engine/Core/Hooks/hooks.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/memory.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/lua_natives.h"
+#include "Engine/Game/Build/supported_build.h"
+#include "Engine/Vfs/board_shapes.h"
+#include "Extension/Customization/board_loader_script.h"
 #include <Windows.h>
 #include <array>
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <string_view>
 
@@ -19,7 +24,7 @@ using ParseChunk = void (*)(void* state, void* parser);
 using LuaFunction = int (*)(void* state);
 
 std::mutex install_mutex;
-std::uintptr_t installed_base{};
+std::atomic<std::uintptr_t> installed_base{};
 PushFormat push_format{};
 std::atomic<ParseChunk> original_parse{};
 
@@ -49,10 +54,31 @@ int load_library(void* state, const char* path, const char*) {
     return 1;
 }
 
+// The script that builds boards, asking for their shapes (board_loader_script.h). Kept for as long as
+// the game runs: the same script is compiled again with every level.
+std::string_view board_script(std::string text) {
+    static std::mutex mutex;
+    static auto& kept = *new std::map<std::string, std::string>;
+    std::lock_guard lock(mutex);
+    if (const auto known = kept.find(text); known != kept.end()) return known->second;
+    logging::log(logging::Level::info, logging::Channel::customization,
+        "Board shapes: the game's board script ({} bytes) asks for them from now on.", text.size());
+    auto shaped = board_loader_script::with_shapes(text);
+    return kept.emplace(std::move(text), std::move(shaped)).first->second;
+}
+
 // Text only. A chunk that starts with the bytecode signature fails Lua's own check
 // ("attempt to load a binary chunk (mode is 't')").
 void parse_chunk(void* state, void* parser) {
-    if (parser) *reinterpret_cast<const char**>(static_cast<unsigned char*>(parser) + lua::parser_mode_offset) = "t";
+    if (parser) {
+        *reinterpret_cast<const char**>(static_cast<unsigned char*>(parser) + lua::parser_mode_offset) = "t";
+        // (With no shape in the game, every script goes to the parser unread, as it always did.)
+        if (mods::board_shapes_in_game())
+            lua_script_input::read_ahead(state, parser, [](lua_script_input::Reader reader) {
+                const auto at = reinterpret_cast<std::uintptr_t>(reader);
+                return at >= installed_base && at < installed_base + supported_build::game_image_size;
+            }, board_loader_script::recognise, board_script);
+    }
     original_parse.load(std::memory_order_acquire)(state, parser);
 }
 
