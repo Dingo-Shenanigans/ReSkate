@@ -495,33 +495,38 @@ void time_of_day_page(SkateMenu& menu, const Model& model, const CallbacksV3& ca
 
 // One page per sidebar entry; each page's tabs switch between focused panels.
 void map_page(SkateMenu& menu, const Model& model, const CallbacksV3& callbacks) {
-    category_tabs(menu, menu.map_tab, {"TRAVEL", "PARKS", "TIME AND WEATHER", "LAYERS AND CROWDS"}, "map-tabs");
+    const auto* plugin_tab = category_tabs_with_plugins(
+        menu, menu.map_tab, {"TRAVEL", "PARKS", "TIME AND WEATHER", "LAYERS AND CROWDS"}, "overlay.world", "map-tabs");
     ImGui::PushID(menu.map_tab);
     ImGui::BeginChild("map-tab", ImVec2(0, page_body_height(menu)), ImGuiChildFlags_NavFlattened);
-    const bool loaded = model.world.map != WorldMap::none;
-    switch (menu.map_tab) {
-    case 0: level_picker(menu, model, callbacks); break;
-    case 1: parks(menu, model, callbacks); break;
-    case 2:
-        time_of_day_page(menu, model, callbacks);
-        if (loaded) {
-            atmosphere_menu(menu, model, callbacks);
-        } else {
-            begin_card(menu, "atmosphere", "FOG, SKY AND WIND");
-            note("Load a map in Map > Travel to change its fog, sky and wind.");
-            end_card();
+    if (plugin_tab) {
+        draw_plugin_tab(menu, *plugin_tab);
+    } else {
+        const bool loaded = model.world.map != WorldMap::none;
+        switch (menu.map_tab) {
+        case 0: level_picker(menu, model, callbacks); break;
+        case 1: parks(menu, model, callbacks); break;
+        case 2:
+            time_of_day_page(menu, model, callbacks);
+            if (loaded) {
+                atmosphere_menu(menu, model, callbacks);
+            } else {
+                begin_card(menu, "atmosphere", "FOG, SKY AND WIND");
+                note("Load a map in Map > Travel to change its fog, sky and wind.");
+                end_card();
+            }
+            break;
+        case 3:
+            world_layers_page(menu, model, callbacks);
+            if (loaded) {
+                population_controls(menu, model, callbacks);
+            } else {
+                begin_card(menu, "population", "POPULATION");
+                note("Load a map in Map > Travel to change its traffic and pedestrians.");
+                end_card();
+            }
+            break;
         }
-        break;
-    case 3:
-        world_layers_page(menu, model, callbacks);
-        if (loaded) {
-            population_controls(menu, model, callbacks);
-        } else {
-            begin_card(menu, "population", "POPULATION");
-            note("Load a map in Map > Travel to change its traffic and pedestrians.");
-            end_card();
-        }
-        break;
     }
     ImGui::EndChild();
     ImGui::PopID();
@@ -620,10 +625,12 @@ void time_of_day_page(SkateMenu& menu, const Model& model, const CallbacksV3& ca
 }
 
 void build_page(SkateMenu& menu, const Model& model, const CallbacksV3& callbacks) {
-    category_tabs(menu, menu.build_tab, {"PARK EDITOR", "PARK MODS", "SAVED OBJECTS"}, "build-tabs");
+    const auto* plugin_tab = category_tabs_with_plugins(
+        menu, menu.build_tab, {"PARK EDITOR", "PARK MODS", "SAVED OBJECTS"}, "overlay.build", "build-tabs");
     ImGui::PushID(menu.build_tab);
     ImGui::BeginChild("build-tab", ImVec2(0, page_body_height(menu)), ImGuiChildFlags_NavFlattened);
-    if (menu.build_tab == 0) park_editor_panel(menu, model, callbacks);
+    if (plugin_tab) draw_plugin_tab(menu, *plugin_tab);
+    else if (menu.build_tab == 0) park_editor_panel(menu, model, callbacks);
     else if (menu.build_tab == 1) park_mods_panel(menu, model, callbacks);
     else saved_objects(menu, model, callbacks);
     ImGui::EndChild();
