@@ -89,8 +89,8 @@ namespace {
 // only the copy's number. "replay.write" (with "replay") also puts such a copy back into the editor's sessions with no
 // keys of their own on a later visit (put_keys: the game's own add): it changes the editor's keyframes, so it is asked
 // for apart, and a plugin approved for "replay" alone cannot.
-// "links" opens https pages of its "domains" in the player's browser, from its own screens and page
-// (reskate.ui.open_url). "secrets" keeps sign-ins the plugin can send to its domains but never read
+// "links" opens https pages of its "domains" in the player's browser, when the player presses one of its
+// buttons (reskate.ui.open_url). "secrets" keeps sign-ins the plugin can send to its domains but never read
 // (reskate.secrets). "net.upload" sends a file of its folders to an address one of its domains' answers
 // named (a web request's issued_by). "audio.game_mute" mutes the game's sound while it asks.
 constexpr std::array<std::string_view, 83> permissions{
@@ -134,7 +134,23 @@ bool granted_folder_name(std::string_view name) noexcept {
     return true;
 }
 
+bool host_name(std::string_view host) noexcept {
+    if (host.empty() || host.size() > 253) return false;
+    int labels = 0;
+    for (std::size_t start = 0; start <= host.size(); ++labels) {
+        const auto dot = std::min(host.find('.', start), host.size());
+        const auto label = host.substr(start, dot - start);
+        if (label.empty() || label.size() > 63 || label.front() == '-' || label.back() == '-') return false;
+        for (const char c : label)
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
+        start = dot + 1;
+    }
+    return labels >= 2;
+}
+
 bool upload_host_allowed(const Manifest& manifest, std::string_view host) noexcept {
+    // (A suffix match alone would take evil.com?.example.net, or evil.com\.example.net, for a host under it.)
+    if (!host_name(host)) return false;
     for (const auto& allowed : manifest.upload_hosts) {
         if (allowed == host) return true;
         if (allowed.starts_with("*.") && host.size() > allowed.size() - 1 && host.ends_with(std::string_view(allowed).substr(1))) return true;
@@ -291,10 +307,7 @@ Manifest parse_manifest(std::string_view text) {
             for (auto& c : name) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
             const std::string_view bare = name.starts_with("*.") ? std::string_view(name).substr(2) : std::string_view(name);
             // (A pattern covers names under one of at least two labels: "*.com" would be every site.)
-            const bool valid = !bare.empty() && bare.size() <= 253 && bare.front() != '.' && bare.back() != '.' &&
-                               bare.find("..") == std::string_view::npos && bare.find('.') != std::string_view::npos &&
-                               std::all_of(bare.begin(), bare.end(), [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-'; });
-            if (!valid) throw std::runtime_error("\"" + item.string() + "\" is not a host name for \"upload_hosts\" (such as storage.example.com or *.storage.example.com)");
+            if (!host_name(bare)) throw std::runtime_error("\"" + item.string() + "\" is not a host name for \"upload_hosts\" (such as storage.example.com or *.storage.example.com)");
             result.upload_hosts.push_back(name);
         }
     }

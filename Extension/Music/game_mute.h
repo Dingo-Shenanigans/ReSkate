@@ -1,5 +1,9 @@
 #pragma once
 #include <filesystem>
+#include <functional>
+#include <set>
+#include <string>
+#include <string_view>
 
 // The game's own sound muted on this PC while a plugin asks (reskate.audio.game_mute): the game
 // process's audio sessions on every playback device, as the Windows volume mixer has them. Windows
@@ -11,4 +15,18 @@ namespace dingosdk::game_mute {
 void set(bool muted, const std::filesystem::path& marker) noexcept;
 // Whether the game runs under Wine, where it is never muted.
 bool under_wine() noexcept;
+// Which plugins ask for the mute: the game's sound is muted while any one of them does.
+class Askers {
+public:
+    // `plugin` asks for the mute, or lets it go; whether the game is to be muted now.
+    bool ask(std::string_view plugin, bool muted) {
+        if (muted) askers_.emplace(plugin);
+        else if (const auto found = askers_.find(plugin); found != askers_.end()) askers_.erase(found);
+        return !askers_.empty();
+    }
+    bool asks(std::string_view plugin) const { return askers_.contains(plugin); }
+
+private:
+    std::set<std::string, std::less<>> askers_;
+};
 }

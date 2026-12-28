@@ -102,10 +102,13 @@ void worker() {
             if (!std::filesystem::exists(marker, error)) std::ofstream(marker) << "The game's sound is muted while a plugin asks.\n";
             our_sessions([&](const std::wstring& id, ISimpleAudioVolume* volume) {
                 BOOL already{};
-                volume->GetMute(&already);
-                std::lock_guard lock(s.mutex);
-                // Muted by ReSkate at the end of the last run is not the player's own: it is unmuted afterwards.
-                if (!s.muted.contains(id)) s.muted[id] = already != FALSE && !stale;
+                if (FAILED(volume->GetMute(&already))) return;
+                {
+                    std::lock_guard lock(s.mutex);
+                    // Muted by ReSkate at the end of the last run is not the player's own: it is unmuted afterwards.
+                    if (!s.muted.contains(id)) s.muted[id] = already != FALSE && !stale;
+                }
+                // Outside the lock: SetMute is a call into the audio service, and set() is waiting on that lock.
                 if (!already) volume->SetMute(TRUE, nullptr);
             });
             std::lock_guard lock(s.mutex);

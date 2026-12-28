@@ -581,7 +581,7 @@ private:
     std::map<std::uint64_t, std::pair<std::string, double>> upload_used_; // its answer, when it was first used
     std::set<std::uint64_t> upload_requests_;
     double opened_url_ms_{}; // ui.open_url: when it last opened one
-    double pressed_ms_{-1e9}; // links: when the player last clicked or pressed Enter (the mouse and keyboard, which no plugin writes)
+    bool pressed_{};          // links: the build going on has a press of one of this plugin's buttons in it
     double muted_ms_{-1e9};   // audio.game_mute: when it last changed
     bool muting_{};           // ...and whether it asks for it now
     double control_second_{}, edit_second_{}, environment_second_{}, voice_second_{}, music_second_{};

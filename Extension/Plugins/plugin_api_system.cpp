@@ -9,9 +9,11 @@
 namespace dingosdk::plugins {
 struct SystemApi {
     // ---- links -----------------------------------------------------------------------------------
-    // ui.open_url(url): an https page of a site in "domains", in the player's browser. Only from
-    // the plugin's own screen, page or panel: a browser window opens in answer to what the player
-    // did, not out of nowhere. One in 3 s, said in a toast. true, or false and why.
+    // ui.open_url(url): an https page of a site in "domains", in the player's browser. Only while the
+    // plugin's own screen, page or panel is built with a press of one of its buttons in it (ui:button
+    // or ui:buttons), after that press: a browser window opens in answer to what the player did, not
+    // out of nowhere. The press is the overlay's, so a mouse, keyboard or controller press all count,
+    // and no plugin can make one. One page a press, one in 3 s, said in a toast. true, or false and why.
     static int open_url(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "links", "reskate.ui.open_url");
@@ -20,14 +22,13 @@ struct SystemApi {
         const auto& domains = plugin.manifest().domains;
         if (std::find(domains.begin(), domains.end(), host) == domains.end())
             luaL_error(L, "%s is not in reskate-plugin.json's \"domains\"", host.c_str());
-        if (plugin.open_screen_.empty() && !plugin.building_)
-            return result(L, "a web page opens only from the plugin's own screen or menu page");
+        if (!plugin.building_) return result(L, "a web page opens only from the plugin's own screen or menu page");
         const double now = plugin.services_.now_ms();
-        // (The player's own click or Enter, a moment ago: no plugin writes the mouse or the keyboard.)
-        if (now - plugin.pressed_ms_ > 1500) return result(L, "a web page opens only when the player clicks or presses Enter");
         if (plugin.opened_url_ms_ && now - plugin.opened_url_ms_ < 3000) return result(L, "a web page was just opened");
+        if (!plugin.pressed_) return result(L, "a web page opens only when the player presses one of the plugin's buttons");
         const auto why = game_of(plugin).open_url(plugin.id(), url);
         if (why.empty()) {
+            plugin.pressed_ = false;
             plugin.opened_url_ms_ = now;
             plugin.services_.toast(plugin.id(), LogLevel::info, "Opened " + host + " in your browser");
         }
@@ -44,7 +45,7 @@ struct SystemApi {
         if (host.ends_with(":443")) host.resize(host.size() - 4);
         for (auto& c : host)
             if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
-        if (host.empty() || host.find_first_of("@:[]") != std::string::npos)
+        if (!host_name(host))
             luaL_error(L, "a url's host is a name from \"domains\", with no user, password or other port");
         return host;
     }
@@ -58,12 +59,14 @@ struct SystemApi {
         luaL_checktype(L, 1, LUA_TBOOLEAN);
         const bool on = lua_toboolean(L, 1) != 0;
         const double now = plugin.services_.now_ms();
-        if (on != plugin.muting_) {
-            if (now - plugin.muted_ms_ < 1000) return result(L, "the game's sound changes once a second");
-            plugin.muted_ms_ = now;
-        }
+        const bool change = on != plugin.muting_;
+        if (change && now - plugin.muted_ms_ < 1000) return result(L, "the game's sound changes once a second");
         const auto why = game_of(plugin).game_mute(plugin.id(), on);
-        if (why.empty() && on && !plugin.muting_) plugin.services_.toast(plugin.id(), LogLevel::info, "The game's sound is muted");
+        // (Only a change that was made counts towards the next: a refusal, under Wine, is not one.)
+        if (why.empty() && change) {
+            plugin.muted_ms_ = now;
+            if (on) plugin.services_.toast(plugin.id(), LogLevel::info, "The game's sound is muted");
+        }
         if (why.empty()) plugin.muting_ = on;
         return result(L, why);
     }
@@ -72,6 +75,11 @@ struct SystemApi {
     // Each touches a file, so they share reskate.files' calls a second.
     static bool file_call(Plugin& plugin) {
         return within(plugin.services_.now_ms(), plugin.files_second_, plugin.file_calls_, plugin.limits_.file_calls_per_second);
+    }
+    // For has and fingerprint, whose false and nil mean there is no sign-in: past the limit is a Lua
+    // error, so a plugin never takes it for being signed out.
+    static void file_call_or_error(lua_State* L, Plugin& plugin) {
+        if (!file_call(plugin)) luaL_error(L, "too many file calls in a second");
     }
     static std::filesystem::path file(Plugin& plugin) {
         return plugin.services_.storage_file(plugin.id()).parent_path() / "secrets.json";
@@ -119,7 +127,8 @@ struct SystemApi {
     static int has(lua_State* L) {
         auto& plugin = keeper(L, "reskate.secrets.has");
         const auto name = name_of(L, 1);
-        lua_pushboolean(L, file_call(plugin) && secrets::get(file(plugin), plugin.id(), name).has_value());
+        file_call_or_error(L, plugin);
+        lua_pushboolean(L, secrets::get(file(plugin), plugin.id(), name).has_value());
         return 1;
     }
     static int forget(lua_State* L) {
@@ -133,7 +142,8 @@ struct SystemApi {
     static int fingerprint(lua_State* L) {
         auto& plugin = keeper(L, "reskate.secrets.fingerprint");
         const auto name = name_of(L, 1);
-        const auto secret = file_call(plugin) ? secrets::get(file(plugin), plugin.id(), name) : std::nullopt;
+        file_call_or_error(L, plugin);
+        const auto secret = secrets::get(file(plugin), plugin.id(), name);
         if (!secret) {
             lua_pushnil(L);
             return 1;

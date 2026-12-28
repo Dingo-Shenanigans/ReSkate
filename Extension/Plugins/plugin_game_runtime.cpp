@@ -354,12 +354,10 @@ public:
     }
     std::string game_mute(std::string_view plugin, bool muted) override {
         if (muted && game_mute::under_wine()) return "the game's sound cannot be muted under Wine";
-        if (muted) muters_.emplace(plugin);
-        else if (const auto found = muters_.find(plugin); found != muters_.end()) muters_.erase(found);
-        game_mute::set(!muters_.empty(), mute_marker());
+        game_mute::set(muters_.ask(plugin, muted), mute_marker());
         return {};
     }
-    std::set<std::string, std::less<>> muters_;
+    game_mute::Askers muters_;
     bool input_lease_request(std::uint64_t owner, std::uint32_t user, input_lease::Handle& h, input_lease::Reason& why) noexcept override { return native_input_source::lease_request(owner, user, h, why); }
     bool input_lease_read(std::uint64_t owner, input_lease::Handle h, input_lease::Snapshot& s, input_lease::Reason& why) noexcept override { return native_input_source::lease_read(owner, h, s, why); }
     bool input_lease_renew(std::uint64_t owner, input_lease::Handle h, const input_lease::Snapshot& s, input_lease::Reason& why) noexcept override { return native_input_source::lease_renew(owner, h, s, why); }
@@ -3051,7 +3049,7 @@ public:
     }
     void release(std::string_view plugin) override {
         native_input_source::release_pad_output(plugin);
-        if (muters_.contains(plugin)) game_mute(plugin, false);
+        if (muters_.asks(plugin)) game_mute(plugin, false);
         if (const auto found = air_quieters_.find(plugin); found != air_quieters_.end()) {
             air_quieters_.erase(found);
             apply_air_sounds();

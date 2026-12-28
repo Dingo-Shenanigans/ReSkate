@@ -515,10 +515,6 @@ void Plugin::tick(double dt_ms) {
     collect_when_nearly_full();
     ++tick_number_;
     raycasts_ = 0;
-    if (has("links")) {
-        auto& game = services_.game();
-        if (game.key_down(1) || game.key_down(13)) pressed_ms_ = services_.now_ms();
-    }
     native_casts_ = {};
     body_prepares_ = 0;
     input_lease_requests_ = input_lease_calls_ = 0;
@@ -638,10 +634,12 @@ std::vector<plugin_ui::Panel> Plugin::build_panels(const std::vector<plugin_ui::
         plugin_ui::Panel panel{id_, entry.title, {}};
         panel.page = page;
         building_ = &panel;
+        pressed_ = false;
         lua_getref(L_, entry.function);
         lua_getref(L_, ui_table_);
         call(1, (page ? "the page " : "the panel ") + entry.title, limits_.call_ms);
         building_ = nullptr;
+        pressed_ = false;
         result.push_back(std::move(panel));
     }
     pending_.clear();
@@ -994,10 +992,12 @@ std::optional<plugin_ui::Panel> Plugin::build_screen(const std::vector<plugin_ui
     panel.covers = entry.covers;
     pending_ = actions;
     building_ = &panel;
+    pressed_ = false;
     lua_getref(L_, entry.function);
     lua_getref(L_, ui_table_);
     call(1, "the screen " + entry.title, limits_.call_ms);
     building_ = nullptr;
+    pressed_ = false;
     pending_.clear();
     if (state_ != State::running || open_screen_ != entry.title) return std::nullopt;
     return panel;

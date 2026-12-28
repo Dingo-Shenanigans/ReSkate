@@ -719,6 +719,7 @@ struct UiApi {
         plugin_ui::Widget widget{plugin_ui::Widget::Kind::button, widget_id(L, plugin, 2), checked_text(L, 3, 60, "a button's text")};
         widget.on = lua_toboolean(L, 4) != 0; // the card's main action
         const bool pressed = pending(plugin, plugin.pending_, plugin.building_->title, widget.id) != nullptr;
+        if (pressed) plugin.pressed_ = true; // (links: the player's own press, whichever way they made it)
         plugin.building_->widgets.push_back(std::move(widget));
         lua_pushboolean(L, pressed);
         return 1;
@@ -740,8 +741,12 @@ struct UiApi {
         widget.chosen = lit >= 1 && lit <= count ? lit : 0;
         const auto* action = pending(plugin, plugin.pending_, plugin.building_->title, widget.id);
         plugin.building_->widgets.push_back(std::move(widget));
-        if (action && action->chosen >= 1 && action->chosen <= count) lua_pushinteger(L, action->chosen);
-        else lua_pushnil(L);
+        if (action && action->chosen >= 1 && action->chosen <= count) {
+            plugin.pressed_ = true;
+            lua_pushinteger(L, action->chosen);
+        } else {
+            lua_pushnil(L);
+        }
         return 1;
     }
     // text(id, label, value, hint): a line to type in; what it holds now (at most 200 characters).

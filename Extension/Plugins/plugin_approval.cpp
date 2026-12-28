@@ -26,7 +26,7 @@ constexpr Capability capabilities[] = {
     {"net.http", "WEB", Risk::red, "Send requests over the internet"},
     // Red: a file of its own folders goes wherever one of its sites says.
     {"net.upload", "WEB", Risk::red, "Upload any data it writes to its upload hosts"},
-    {"links", "WEB", Risk::amber, "Open pages of its sites in your web browser when you click"},
+    {"links", "WEB", Risk::amber, "Open pages of its sites in your web browser when you press one of its buttons"},
     {"secrets", "WEB", Risk::grey, "Keep sign-ins for its sites, encrypted on your PC, and send them to those sites"},
     {"net.session", "PLAYERS", Risk::red, "Send messages to the same plugin on other players' games"},
     {"throwdowns", "PLAYERS", Risk::red, "Host and manage throwdowns"},
@@ -253,7 +253,9 @@ std::vector<PermissionGroup> permission_groups(const Manifest& manifest) {
             for (const auto& host : manifest.upload_hosts) text += (&host == &manifest.upload_hosts.front() ? "" : ", ") + host;
             text += ')';
         }
-        if (capability.permission == "net.http" && !manifest.domains.empty()) {
+        // Its sites go beside each permission that reaches them, so links alone still names them.
+        if ((capability.permission == "net.http" || capability.permission == "links" || capability.permission == "secrets") &&
+            !manifest.domains.empty()) {
             text += " (";
             for (const auto& domain : manifest.domains) text += (&domain == &manifest.domains.front() ? "" : ", ") + domain;
             text += ')';

@@ -146,15 +146,19 @@ struct MoreApi {
         // https://<host>[:443]<path>: nothing else, the host one the manifest lists.
         constexpr std::string_view scheme = "https://";
         if (!url.starts_with(scheme)) luaL_error(L, "a web request is HTTPS: its url starts with https://");
-        const auto rest = std::string_view(url).substr(scheme.size());
-        const auto slash = rest.find('/');
-        std::string host(rest.substr(0, slash));
-        std::string path = slash == std::string_view::npos ? std::string("/") : std::string(rest.substr(slash));
+        for (const char c : url)
+            if (c <= 0x20 || c > 0x7e || c == '\\') luaL_error(L, "a url is printable text with no spaces or backslashes");
+        // The host ends where a url's path, query or fragment starts, as a browser reads it; the fragment
+        // is not sent.
+        auto rest = std::string_view(url).substr(scheme.size());
+        rest = rest.substr(0, rest.find('#'));
+        const auto end = rest.find_first_of("/?");
+        std::string host(rest.substr(0, end));
+        std::string path = end == std::string_view::npos ? std::string("/") : std::string(rest.substr(end));
+        if (path.front() == '?') path.insert(path.begin(), '/');
         if (host.ends_with(":443")) host.resize(host.size() - 4);
         for (auto& c : host) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
-        for (const char c : url)
-            if (c <= 0x20 || c > 0x7e) luaL_error(L, "a url is printable text with no spaces");
-        if (host.find_first_of("@:[]") != std::string::npos) luaL_error(L, "a url's host is a name from \"domains\", with no user, password or other port");
+        if (!host_name(host)) luaL_error(L, "a url's host is a name from \"domains\", with no user, password or other port");
         const auto& domains = plugin.manifest().domains;
         // issued_by = id: a file sent to an address the answer to request `id` named, which may be any
         // public host (an upload's storage). Only a PUT of a file, with nothing of the plugin's beside it.
