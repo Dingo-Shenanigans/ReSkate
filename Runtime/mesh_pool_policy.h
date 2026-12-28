@@ -39,4 +39,22 @@ constexpr std::uint32_t map_kb(std::uint64_t mesh_bytes, bool limited) noexcept 
     const auto extra = limited ? mesh_bytes / 2 / 1024 : mesh_bytes * 3 / 2 / 1024;
     return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(stock_kb + extra, stock_kb, limited ? most_shared_kb : most_kb));
 }
+
+// What stays free for the rest of the game, in bytes, where the pool comes out of the PC's RAM. (From one map to the next
+// the game itself took up to 1.8 GB more, by its own log's memory lines.)
+inline constexpr std::uint64_t kept_free = 2ull << 30;
+
+// Integrated graphics under Windows: the least a custom map gets there, however little RAM is free. Its pool goes by the
+// free RAM (client_tick.cpp, budget_of), and with less than 2.5 GB of that every map was left with the game's own 520 MB,
+// which a big one does not load with. But RAM that is full makes room, into the page file, as it does for the rest of the
+// game. So a map gets what it does on a limited card, as long as
+// - that is at most half of what Windows still lets the GPU use (`free_kb`), as on any card, and
+// - RAM and page file together (`left`, in bytes) keep kept_free over: it is with both full that the game ends
+//   (E_OUTOFMEMORY), and those are the PCs that a pool of 1.3 to 2.2 GB ended it on (budget_of).
+// `pool_kb`: the pool in use, which the load gives back. The game's own size when the map's meshes are not known.
+constexpr std::uint32_t integrated_kb(std::uint64_t mesh_bytes, std::uint32_t pool_kb, std::uint32_t free_kb, std::uint64_t left) noexcept {
+    const auto have = std::uint64_t{pool_kb} * 1024 + left;
+    const auto room = have > kept_free ? (have - kept_free) / 1024 : 0;
+    return static_cast<std::uint32_t>(std::max<std::uint64_t>(stock_kb, std::min<std::uint64_t>({map_kb(mesh_bytes, true), free_kb, room})));
+}
 } // namespace dingosdk::mesh_pool_policy

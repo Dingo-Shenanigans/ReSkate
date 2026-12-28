@@ -44,4 +44,9 @@ void watch_addresses(ID3D12GraphicsCommandList* list) noexcept;
 void record_gpu_identity(ID3D12Device* device) noexcept;
 // The adapter the game renders on, once record_gpu_identity has seen its device.
 bool render_adapter_luid(LUID& luid) noexcept;
+// Whether that adapter's memory is the PC's RAM (D3D12's UMA); false until its device is seen. On Windows every integrated
+// GPU says so, also one the BIOS sets gigabytes aside for, and no other card does (all 438 reports from such GPUs in the
+// public D3d12infoDB, none of the 917 from other cards, 2026-12-28). Not to go by under Wine: vkd3d-proton says no for a
+// Steam Deck.
+bool render_adapter_shares_ram() noexcept;
 }

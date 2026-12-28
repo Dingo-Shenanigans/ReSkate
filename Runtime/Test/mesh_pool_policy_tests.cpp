@@ -33,7 +33,7 @@ void whose_memory_it_is() {
             check(!linux_shares_ram({amd, 0x7480, own, seen / 2}), "an AMD card of its own memory");
     check(!linux_shares_ram({nvidia, 0x2684, 8 * gb, 4 * gb}), "only AMD's is shown so");
     check(!linux_shares_ram({intel, 0x46a6, 8 * gb, 4 * gb}), "nor Intel's");
-    check(!linux_shares_ram({amd, 0x15bf, 512 * mb, 7950 * mb}), "as Windows shows one: known by its size (budget_of)");
+    check(!linux_shares_ram({amd, 0x15bf, 512 * mb, 7950 * mb}), "as Windows shows one: known by the game's device (integrated)");
     check(!linux_shares_ram({amd, 0x15bf, 0, 0}) && !linux_shares_ram({}), "nothing known");
     // Linux shows a little less RAM than the PC has.
     check(little_ram(14848 * mb) && little_ram(7 * gb) && little_ram(16 * gb), "16 GB and less is little");
@@ -58,12 +58,45 @@ void what_a_map_gets() {
         }
     }
 }
+
+// Integrated graphics under Windows, by what RAM and page file have left instead of by the RAM that is free.
+void on_integrated_graphics() {
+    const auto in_mb = [](std::uint64_t meshes, std::uint32_t pool_kb, std::uint64_t free, std::uint64_t left) {
+        return integrated_kb(meshes * mb, pool_kb, static_cast<std::uint32_t>(free * 1024), left * mb) / 1024;
+    };
+    constexpr std::uint32_t skate_3 = 1158;   // what a limited card gets for that map
+    // A laptop with 16 GB: its GPU may use some 7.4 GB (the game has 4.4 of it, so half of the rest is 1.7), 6 GB are left.
+    check(in_mb(1277, stock_kb, 1700, 6144) == skate_3, "Skate 3 Improved");
+    check(in_mb(2040, stock_kb, 1700, 6144) == 1280, "Skate 2 Improved: the limit");
+    check(in_mb(127, stock_kb, 1700, 6144) == 583, "a small map: no more than it needs");
+    check(integrated_kb(0, stock_kb, 1700 * 1024, 6 * gb) == stock_kb, "meshes not known: the game's own");
+    // RAM and page file nearly full: what keeps 2 GB of them over, and then nothing more than before.
+    check(in_mb(1277, stock_kb, 1700, 2700) == skate_3, "just room for all of it");
+    check(in_mb(1277, stock_kb, 1700, 2560) == 1032, "room for a part");
+    for (const std::uint64_t left : {2048, 2000, 1000, 0}) check(in_mb(1277, stock_kb, 1700, left) == 520, "no room");
+    // From one custom map to the next: the pool in use is given back, so it does not come out smaller for being there.
+    const auto in_use = map_kb(1277 * mb, true);
+    check(in_mb(1277, in_use, 1700, 2048) == skate_3, "the same again");
+    check(in_mb(1277, in_use, 1700, 1900) == 1010 && in_mb(1277, in_use, 1700, 1000) == 520, "less, to get back to 2 GB");
+    // What the GPU may still use is short, as on a PC with 8 GB.
+    check(in_mb(1277, stock_kb, 800, 6144) == 800 && in_mb(1277, stock_kb, 300, 6144) == 520, "half of the GPU's share");
+    for (const std::uint32_t pool_kb : {stock_kb, 900u * 1024, most_shared_kb})
+        for (std::uint64_t meshes = 0; meshes < 8 * gb; meshes += 211 * mb)
+            for (std::uint64_t left = 0; left < 9 * gb; left += 97 * mb)
+                for (const std::uint32_t free_kb : {stock_kb, 1000u * 1024, most_kb}) {
+                    const auto kb = integrated_kb(meshes, pool_kb, free_kb, left);
+                    check(kb >= stock_kb && kb <= map_kb(meshes, true) && kb <= free_kb, "within its bounds");
+                    check(kb == stock_kb || pool_kb * 1024ull + left >= kb * 1024ull + kept_free, "raised only with 2 GB over");
+                    check(kb <= integrated_kb(meshes, pool_kb, free_kb, left + mb), "more left, more room");
+                }
+}
 } // namespace
 
 int main() {
     try {
         whose_memory_it_is();
         what_a_map_gets();
+        on_integrated_graphics();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "mesh pool policy: %s\n", error.what());
         return 1;

@@ -1,5 +1,6 @@
 #include "Extension/Input/native_input_source.h"
 #include "Extension/Input/native_menu_observation.h"
+#include "Extension/UI/Overlay/gpu_diagnostics.h"
 #include "Extension/UI/Overlay/input_capture.h"
 #include "Extension/Rendering/plugin_effects.h"
 #include "runtime_internal.h"
@@ -331,8 +332,16 @@ std::uint32_t override_kb() { return size_from(L"RESKATE_MESH_POOL_MB"); }
 // has room for it.
 std::uint32_t player_kb() { return size_from(L"RESKATE_MAP_MESH_POOL_MB"); }
 // What Windows lets this process use of the card's own memory now, and what it uses: the budget
-// (DXGI 1.4) and the current usage, in bytes. Nothing when the driver does not say.
-struct Budget { std::uint64_t budget{}, usage{}; };
+// (DXGI 1.4) and the current usage, in bytes. Nothing when the driver does not say. `reported`: the
+// budget as Windows gives it, before budget_of limits it.
+struct Budget { std::uint64_t budget{}, usage{}, reported{}; };
+// A card with less memory of its own than this is an integrated GPU.
+constexpr std::uint64_t integrated_below = 1ull << 30;
+// Whether the card is an integrated GPU under Windows: by that, or by the game's own device, since the
+// BIOS can set gigabytes aside for one (2 to 8 GB on AMD's).
+bool integrated(const Card& card) {
+    return wine_host().empty() && (card.memory < integrated_below || dingosdk::overlay::render_adapter_shares_ram());
+}
 std::optional<Budget> budget_of(const Card& card) {
     const auto module = GetModuleHandleW(L"dxgi.dll");
     using Create = HRESULT(WINAPI*)(REFIID, void**);
@@ -349,7 +358,7 @@ std::optional<Budget> budget_of(const Card& card) {
             SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&three))) && three) {
             DXGI_QUERY_VIDEO_MEMORY_INFO info{};
             if (SUCCEEDED(three->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) && info.Budget)
-                result = Budget{info.Budget, info.CurrentUsage};
+                result = Budget{info.Budget, info.CurrentUsage, info.Budget};
             three->Release();
         }
         adapter->Release();
@@ -358,18 +367,18 @@ std::optional<Budget> budget_of(const Card& card) {
     // An integrated GPU's own memory is the PC's RAM, so its budget is only what the PC has free,
     // less room for the rest of the game. 2.1.1's out-of-memory exits (the game's E_OUTOFMEMORY,
     // 3,300 reports) were mostly 8 to 16 GB PCs with RAM and page file nearly full, and integrated
-    // GPUs whose custom-map pool had been set to 1.3 to 2.2 GB from that budget (2026-10-21).
+    // GPUs whose custom-map pool had been set to 1.3 to 2.2 GB from that budget (2026-10-21). (A map
+    // gets a certain size all the same while the page file has room: policy::integrated_kb.)
     // A translation layer (D3DMetal on macOS) can report a local budget larger than the adapter's
     // own dedicated memory (24 GB on an 11.8 GB adapter of a 16 GB Mac) while Wine's
     // GlobalMemoryStatusEx reports only free pages (1 to 1.8 GB, excluding macOS's inactive file
     // cache), which would clamp room to 0 and keep every custom map at 520 MB; cap the budget at
     // the adapter's memory instead.
-    constexpr std::uint64_t integrated_below = 1ull << 30, reserve = 2ull << 30;
     if (result && card.memory >= integrated_below)
         result->budget = (std::min)(result->budget, card.memory);
     if (MEMORYSTATUSEX status{sizeof(status)}; result && card.memory < integrated_below && GlobalMemoryStatusEx(&status)) {
         const auto spare = (std::min)(status.ullAvailPhys, status.ullAvailPageFile);
-        const auto room = spare > reserve ? spare - reserve : 0;
+        const auto room = spare > policy::kept_free ? spare - policy::kept_free : 0;
         result->budget = (std::min)(result->budget, result->usage + room);
     }
     return result;
@@ -395,6 +404,10 @@ std::uint32_t size_kb(std::uint64_t memory) {
 // What the pool should be for the level loading or loaded now: 0 until a load asks (the game's
 // own value is left alone), then a custom map's size, the game's own for any other.
 std::uint32_t mesh_pool_wanted_kb = 0;
+// What the pool in use was made with: the size set as its load was asked for. The game makes it as
+// Waiting for level ends (the client's handler for that, FUN_142e71850, begins the level in the level
+// registry, FUN_1446497a0, which calls FUN_14507a2d0), so one set after that does not reach this pool.
+std::uint32_t mesh_pool_made_kb = mesh_pool::stock_kb;
 // A custom map's load whose pool is measured again once the map it leaves has gone.
 bool mesh_pool_measure_again = false;
 // The most the custom map loading needs: the game's own pool and half as much again as its own
@@ -512,8 +525,8 @@ std::uint32_t custom_pool_kb(const mesh_pool::Budget& budget, std::uint32_t curr
 // Measured here, the map being left still holds its textures and meshes: from one custom map to the
 // next the pool came out smaller each time (1846 MB down to 1253 MB over five maps on an 8 GB
 // RTX 5050), until The Mashup loaded to a black screen (2026-10-17). So a custom map's pool is
-// measured again at Starting level load (mesh_pool_after_leaving), which the pools' re-creation
-// comes after: it reads the new level's own data (FUN_14507a2d0).
+// measured again at Starting level load (mesh_pool_after_leaving). (That was taken to be before the
+// pools are made, but it is just after, mesh_pool_made_kb: this load's pool keeps the first size.)
 // Half of what was free went to every custom map, however few meshes it has: most of the maps
 // measured had 25 to 70 MB of meshes, and reserved 1 to 2 GB of the card for them.
 void mesh_pool_for_load(bool custom, std::string_view level) {
@@ -539,7 +552,15 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
             how = needs + "the size set in the launcher";
         } else if (const auto budget = mesh_pool::budget_of(card)) {
             kb = custom_pool_kb(*budget, current, short_of_room);
-            how = std::format("{}{} MB free of a {} MB budget", needs,
+            std::string whose_memory;
+            if (MEMORYSTATUSEX status{sizeof(status)}; mesh_pool::integrated(card) && GlobalMemoryStatusEx(&status)) {
+                // (What the process can still commit: the PC's RAM and page file together.)
+                const auto left = status.ullAvailPageFile;
+                const auto free = mesh_pool::free_kb({budget->reported, budget->usage}, mesh_pool_made_kb);
+                kb = (std::max)(kb, mesh_pool::policy::integrated_kb(bytes, mesh_pool_made_kb, free, left));
+                whose_memory = std::format("integrated graphics with {} MB of RAM and page file left, ", left >> 20);
+            }
+            how = std::format("{}{}{} MB free of a {} MB budget", needs, whose_memory,
                               (budget->budget - (std::min)(budget->budget, budget->usage)) >> 20, budget->budget >> 20);
         } else {
             kb = (std::max)(mesh_pool::size_kb(card.memory), mesh_pool::stock_kb);
@@ -559,7 +580,7 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
             how = "not a custom map";
         }
     }
-    mesh_pool_wanted_kb = kb;
+    mesh_pool_wanted_kb = mesh_pool_made_kb = kb;
     mesh_pool_measure_again = custom && how.ends_with("budget");
     dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
         "Mesh streaming pool for this load: {} MB ({}).", kb / 1024, how);
