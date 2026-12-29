@@ -288,9 +288,10 @@ static_assert((std::uint64_t{most_kb} + 24576u) * 1024u <= 0xffffffffull);
 // `limited`: the card reports gigabytes of its own, but they are the PC's RAM, and there is little of that: a Mac's under
 // Wine, a Steam Deck's (mesh_pool_policy.h). A custom map gets less there.
 struct Card { std::uint64_t memory{}; std::string name; LUID luid{}; policy::CardFacts facts; bool limited{}; };
-// The hardware adapter with the most dedicated memory: the one the game renders on (a laptop's
-// integrated GPU has little or none). The game's own dxgi.dll, so nothing new is loaded.
-Card largest_card() {
+bool same_adapter(LUID a, LUID b) { return a.LowPart == b.LowPart && a.HighPart == b.HighPart; }
+// Prefer the device the game actually renders on. Before its LUID is known, or if it is not
+// enumerated, use the hardware adapter with the most dedicated memory (which can be zero).
+Card rendering_card(const LUID* render) {
     Card card;
     card.limited = under_macos_wine();
     const auto module = GetModuleHandleW(L"dxgi.dll");
@@ -299,10 +300,13 @@ Card largest_card() {
     IDXGIFactory1* factory{};
     if (!create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) return card;
     IDXGIAdapter1* adapter{};
-    for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+    bool found = false;
+    for (UINT i = 0; SUCCEEDED(factory->EnumAdapters1(i, &adapter)); ++i) {
         DXGI_ADAPTER_DESC1 desc{};
-        if (SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
-            desc.DedicatedVideoMemory > card.memory) {
+        const bool hardware = SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE);
+        const bool rendering = hardware && render && same_adapter(desc.AdapterLuid, *render);
+        if (hardware && (!found || rendering || desc.DedicatedVideoMemory > card.memory)) {
+            found = true;
             card.memory = desc.DedicatedVideoMemory;
             card.luid = desc.AdapterLuid;
             card.facts = {desc.VendorId, desc.DeviceId, desc.DedicatedVideoMemory, desc.SharedSystemMemory};
@@ -310,6 +314,7 @@ Card largest_card() {
             for (const auto* c = desc.Description; *c; ++c) card.name.push_back(*c < 128 ? static_cast<char>(*c) : '?');
         }
         adapter->Release();
+        if (rendering) break;
     }
     factory->Release();
     if (MEMORYSTATUSEX status{sizeof(status)}; wine_host() == "Linux" && GlobalMemoryStatusEx(&status))
@@ -358,11 +363,10 @@ IDXGIAdapter3* adapter_of(const Card& card) {
     if (!create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) return nullptr;
     IDXGIAdapter3* found{};
     IDXGIAdapter1* adapter{};
-    for (UINT i = 0; !found && factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+    for (UINT i = 0; !found && SUCCEEDED(factory->EnumAdapters1(i, &adapter)); ++i) {
         DXGI_ADAPTER_DESC1 desc{};
         IDXGIAdapter3* three{};
-        if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.AdapterLuid.LowPart == card.luid.LowPart &&
-            desc.AdapterLuid.HighPart == card.luid.HighPart &&
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && same_adapter(desc.AdapterLuid, card.luid) &&
             SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&three))) && three) {
             if (budget_from(three)) found = three;
             else three->Release();
@@ -376,10 +380,12 @@ std::optional<Budget> budget_of(const Card& card) {
     // Kept for as long as it answers: the budget is looked at in every update while a map goes (mesh_pool_while_leaving), and
     // finding the adapter takes a new DXGI factory, made through the overlay's hook. (Client thread.)
     static IDXGIAdapter3* adapter{};
-    auto result = budget_from(adapter);
+    static LUID luid{};
+    auto result = same_adapter(luid, card.luid) ? budget_from(adapter) : std::nullopt;
     if (!result) {
         if (adapter) adapter->Release();
         adapter = adapter_of(card);
+        luid = card.luid;
         result = budget_from(adapter);
     }
     // An integrated GPU's own memory is the PC's RAM, so its budget is only what the PC has free,
@@ -453,9 +459,14 @@ MeshPoolLoad mesh_pool_load;
 // that is not known, and half of what is free is all there is to go by.
 std::uint32_t mesh_pool_map_kb = 0;
 const mesh_pool::Card& mesh_pool_card() {
-    static const auto card = mesh_pool::largest_card();
+    static mesh_pool::Card card;
+    static LUID last_render{};
     static bool reported = false;
-    if (!reported) {
+    LUID render{};
+    const bool known = dingosdk::overlay::render_adapter_luid(render);
+    if (!reported || (known && !mesh_pool::same_adapter(last_render, render))) {
+        card = mesh_pool::rendering_card(known ? &render : nullptr);
+        last_render = render;
         reported = true;
         if (const auto chosen = mesh_pool::player_kb()) {
             dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
@@ -552,9 +563,8 @@ void keep() {
 }
 // For a custom map with a budget: what it needs, at most half of what is free once the pool in use, which takes
 // `current_kb`, has been given back. On integrated graphics at least integrated_kb, by what RAM and page file have left.
-std::uint32_t custom_pool_kb(const mesh_pool::Budget& budget, std::uint32_t current_kb, std::uint64_t left) {
+std::uint32_t custom_pool_kb(const mesh_pool::Card& card, const mesh_pool::Budget& budget, std::uint32_t current_kb, std::uint64_t left) {
     namespace policy = mesh_pool::policy;
-    const auto& card = mesh_pool_card();
     // (A limited card's limit is also that of a map whose meshes are not known.)
     const auto free = (std::min)(policy::half_free_kb(budget.budget, budget.usage, current_kb),
                                  card.limited ? mesh_pool::most_shared_kb : mesh_pool::most_kb);
@@ -599,7 +609,7 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
             mesh_pool_load.by_budget = true;
             const auto pool = mesh_pool::in_use();
             const auto left = mesh_pool::ram_and_page_file_left();
-            kb = custom_pool_kb(*budget, pool ? pool->whole_kb : mesh_pool_made_kb, left);
+            kb = custom_pool_kb(card, *budget, pool ? pool->whole_kb : mesh_pool_made_kb, left);
             const auto whose_memory = mesh_pool::integrated(card)
                 ? std::format("integrated graphics with {} MB of RAM and page file left, ", left >> 20) : std::string();
             how = std::format("{}{}{} MB free of a {} MB budget", needs, whose_memory,
@@ -628,7 +638,7 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
         "Mesh streaming pool for this load: {} MB ({}).", kb / 1024, how);
     set_mesh_pool(kb, true);
 }
-// The custom map's pool again, at each update while the last map goes: only ever larger than the first, and never more than
+// The custom map's pool again, at each update while the last map goes: never below the first size, and never more than
 // the map needs. The last map's pool is still in use then, and the game knows its size, so what is left over once it is
 // gone is known too. That ends as the game gives it up, late in Starting server: from then on there is no telling whether
 // it still counts (Engine/Game/Build/20260929/mesh_pool.h). By that time the rest of the last map has gone: in the logs
@@ -647,10 +657,9 @@ void mesh_pool_while_leaving() {
     load.free = load.budget - (std::min)(load.budget, budget->usage);
     load.left = mesh_pool::ram_and_page_file_left();
     load.last_kb = pool->whole_kb;
-    const auto kb = mesh_pool::policy::raised_kb(mesh_pool_wanted_kb, custom_pool_kb(*budget, load.last_kb, load.left),
-                                                 load.last_kb, load.free, load.left);
-    constexpr std::uint32_t worth_it = 16 * 1024;
-    if (kb >= mesh_pool_wanted_kb + worth_it && set_mesh_pool(kb, false, true)) mesh_pool_wanted_kb = kb;
+    const auto fits = custom_pool_kb(card, *budget, load.last_kb, load.left);
+    const auto kb = mesh_pool::policy::while_leaving_kb(load.first_kb, mesh_pool_wanted_kb, fits, load.last_kb, load.free, load.left);
+    if (kb != mesh_pool_wanted_kb && set_mesh_pool(kb, false, true)) mesh_pool_wanted_kb = kb;
 }
 // The last map has gone, and the new pool is made in the next frames.
 void mesh_pool_settled() {

@@ -75,12 +75,21 @@ constexpr std::uint32_t integrated_kb(std::uint64_t mesh_bytes, std::uint32_t po
 // - what the card has left now, the last pool still in it (`free`), holds the new one with `spare` over; and
 // - so does what RAM and page file have left (`left`), which Windows counts video memory against as well (a heap of 1 GB
 //   took 1 GB of it, measured 2026-12-28), and they keep kept_free over once the last pool is gone.
-// Never less than `first_kb`, the size set so far.
+// Never less than `first_kb`, the size set when the load was requested.
 inline constexpr std::uint64_t spare = 128ull << 20;   // (24 MB of it is the new pool's headroom.)
 constexpr std::uint32_t raised_kb(std::uint32_t first_kb, std::uint32_t fits_kb, std::uint32_t pool_kb, std::uint64_t free, std::uint64_t left) noexcept {
     const auto over = [](std::uint64_t have, std::uint64_t keep) { return (have > keep ? have - keep : 0) / 1024; };
     const auto room = std::min({over(free, spare), over(left, spare), over(left + std::uint64_t{pool_kb} * 1024, kept_free)});
     return std::max(first_kb, static_cast<std::uint32_t>(std::min<std::uint64_t>(fits_kb, room)));
+}
+
+// Ignore small increases to avoid changing the setting every frame. Take back even a small
+// increase as soon as there is no longer room for it beside the old pool.
+constexpr std::uint32_t while_leaving_kb(std::uint32_t first_kb, std::uint32_t current_kb, std::uint32_t fits_kb,
+                                         std::uint32_t pool_kb, std::uint64_t free, std::uint64_t left) noexcept {
+    const auto kb = raised_kb(first_kb, fits_kb, pool_kb, free, left);
+    constexpr std::uint32_t worth_it = 16 * 1024;
+    return kb < current_kb || kb >= current_kb + worth_it ? kb : current_kb;
 }
 
 // What there is to do about the pool of a load that was asked for, by the client's state (client_state.h) after each of

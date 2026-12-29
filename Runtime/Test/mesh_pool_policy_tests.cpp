@@ -109,6 +109,17 @@ void from_one_map_to_the_next() {
     const auto then = [&](std::uint32_t first_kb, std::uint64_t budget, std::uint64_t usage, std::uint32_t pool, std::uint64_t left) {
         return raised_kb(first_kb, first(budget, usage, pool), pool, (budget - usage) * mb, left);
     };
+    // Free memory rises from 1600 MB to 2800 MB and falls again before the pool is made.
+    constexpr auto old = 1600u * 1024;
+    const auto initial = first(7200, 5600, old);
+    auto current = initial;
+    const auto measure = [&](std::uint64_t free) {
+        current = while_leaving_kb(initial, current, first(7200, 7200 - free, old), old, free * mb, plenty);
+        return current / 1024;
+    };
+    check(initial == old && measure(2800) == 2200 && measure(1950) == 1775, "give back an increase that no longer fits");
+    check(measure(1960) == 1775 && measure(1948) == 1774, "only increases have a threshold");
+    check(measure(1500) == 1600, "the size first requested is the floor");
     // From San Van, whose pool is the game's own: 1 GB of it was still there as the load was asked for.
     const auto from_san_van = first(7256, 4359, whole(stock_kb));
     check(from_san_van / 1024 == 1720, "as the load is asked for");
