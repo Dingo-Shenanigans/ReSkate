@@ -243,6 +243,13 @@ void Plugin::untime(Clock::duration took) {
     slow_after_ += moved;
 }
 
+void Plugin::library_ran(Clock::duration took) {
+    const auto moved = std::clamp(took, Clock::duration::zero(), library_left_);
+    library_left_ -= moved;
+    deadline_ += moved;
+    slow_after_ += moved;
+}
+
 bool Plugin::load_chunk(lua_State* L, const std::string& relative, const std::filesystem::path& file) {
     const Untimed untimed{*this}; // a module's compile is ReSkate's work, as the entry's is
     std::string error;
@@ -296,6 +303,7 @@ bool Plugin::call(int count, std::string_view what, double limit_ms, int results
     slow_at_.reset();
     timed_ = true;
     untimed_ = {};
+    library_left_ = strict ? Clock::duration::zero() : ms(limits_.hang_ms); // unload's share is all the time it has
     interrupts_ = 0;
     ++calls_;
     const double charged_before = charged_ms;
@@ -303,9 +311,11 @@ bool Plugin::call(int count, std::string_view what, double limit_ms, int results
     --calls_;
     timed_ = calls_ > 0; // a call this one was made from goes on, timed
     const double took = elapsed_ms(start);
-    spent_ms_ += took - (charged_ms - charged_before); // a plugin it called (require_plugin) is charged its own share
+    // A plugin it called (require_plugin) is charged its own share. Never below 0, which rounding could make it.
+    const double charged = std::max(0.0, took - (charged_ms - charged_before));
+    spent_ms_ += charged;
     charged_ms = charged_before + took;
-    const double own = took - std::chrono::duration<double, std::milli>(untimed_).count();
+    const double own = charged - std::chrono::duration<double, std::milli>(untimed_).count();
     if (halt_ == Halt::none && own > limit_ms && services_.now_ms() - slow_told_ >= 10'000) {
         slow_told_ = services_.now_ms();
         log(LogLevel::warn, std::format("{} took {:.0f} ms, over its {:g} ms{}; ReSkate stops a plugin past {:g} ms", what, own, limit_ms,

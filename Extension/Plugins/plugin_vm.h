@@ -394,6 +394,18 @@ private:
         ~Untimed() { plugin.untime(Clock::now() - start); }
     };
     void untime(Clock::duration took);
+    // A library's function this plugin called (require_plugin): the call's deadline moves on by the time it took, up to
+    // limits_.hang_ms a call. That is the longest one library call may run, so a library that hangs is stopped and not its
+    // caller, while a plugin that calls a library in a loop is still stopped.
+    struct InLibrary {
+        Plugin& plugin;
+        Clock::time_point start = Clock::now();
+        explicit InLibrary(Plugin& of) : plugin(of) {}
+        InLibrary(const InLibrary&) = delete;
+        InLibrary& operator=(const InLibrary&) = delete;
+        ~InLibrary() { plugin.library_ran(Clock::now() - start); }
+    };
+    void library_ran(Clock::duration took);
 
     static void* allocate(void* ud, void* ptr, std::size_t old_size, std::size_t new_size);
     static void interrupt(lua_State* L, int gc);
@@ -436,6 +448,7 @@ private:
     std::optional<std::string> slow_at_; // where the script was when it passed slow_after_
     double slow_told_{-1e9};          // a slow call is said at most every 10 s
     Clock::duration untimed_{}; // of limits_.io_ms, used by this call
+    Clock::duration library_left_{}; // of limits_.hang_ms, what the libraries this call calls may still move its deadline by
     bool timed_{};
     unsigned interrupts_{};
     double spent_ms_{};

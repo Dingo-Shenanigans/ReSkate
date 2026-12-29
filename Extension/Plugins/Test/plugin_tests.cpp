@@ -5269,6 +5269,45 @@ void a_slow_call_is_said_and_a_hung_one_stopped() {
     stopped(host, "hung", "the tick handler ran longer than 300 ms (at plugin/main.lua:1");
 }
 
+// A library's time (require_plugin) counts towards neither its caller's slow mark nor its hang: the library is the one said
+// or stopped. A plugin that calls a library without end is stopped all the same.
+void a_librarys_time_is_not_its_callers_hang() {
+    TestEnvironment environment;
+    Limits limits;
+    limits.call_ms = 100;
+    limits.hang_ms = 300;
+    Host host(environment, Side::client, limits);
+    const auto library = [](const char* id, const char* name, const std::string& work) {
+        return package(id, {{manifest_file, manifest()}, {"manifest.json", std::format(R"({{"name": "{}"}})", name)},
+            {"plugin/main.lua", "reskate.expose({work = function() " + work + " end})"}});
+    };
+    // (The loops after a call give the interrupt its safe points, where it looks at the clock.)
+    const auto caller = [](const char* id, const char* name, const std::string& calls) {
+        return script(id, std::format(R"(local n = 0
+reskate.on("tick", function()
+    n += 1
+    if n > 1 then return end
+    local lib = reskate.require_plugin("{}")
+    {}
+    for i = 1, 1000 do end
+    reskate.log("{} went on")
+end))", name, calls, id));
+    };
+    host.apply({library("slow-library", "Slow", "local s = os.clock() while os.clock() - s < 0.2 do end"),
+                library("stuck-library", "Stuck", "while true do end"), library("quick-library", "Quick", ""),
+                caller("patient", "slow", "lib.work() lib.work()"), caller("trusting", "stuck", "pcall(lib.work)"),
+                caller("endless", "quick", "while true do lib.work() end")});
+    ticks(host, environment, 2);
+    running(host, "patient", environment);
+    check(environment.logged("patient went on") && !environment.logged("[patient] the tick handler took"),
+          "400 ms in a library is neither a hang nor a slow call of its caller's\n" + environment.all());
+    check(environment.logged("[slow-library] its exposed function work took"), "The library is said to be slow\n" + environment.all());
+    stopped(host, "stuck-library", "its exposed function work ran longer than 300 ms");
+    running(host, "trusting", environment);
+    check(environment.logged("trusting went on"), "A library that hangs is stopped, not its caller\n" + environment.all());
+    stopped(host, "endless", "the tick handler ran longer than 300 ms");
+}
+
 void a_runaway_plugin_is_stopped_and_the_rest_go_on() {
     TestEnvironment environment;
     Limits limits;
@@ -11928,6 +11967,7 @@ int main() {
         run(the_player_sets_how_strict_the_limits_are);
         run(a_plugin_keeps_two_minutes_of_its_cost);
         run(a_plugin_is_charged_its_own_time);
+        run(a_librarys_time_is_not_its_callers_hang);
         run(plugin_costs_add_up_and_export);
         run(a_plugin_reloads_when_its_files_change);
         run(the_skater_can_be_read_moved_and_the_world_probed);
