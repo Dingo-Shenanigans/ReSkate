@@ -344,28 +344,44 @@ constexpr std::uint64_t integrated_below = 1ull << 30;
 bool integrated(const Card& card) {
     return wine_host().empty() && (card.memory < integrated_below || dingosdk::overlay::render_adapter_shares_ram());
 }
-std::optional<Budget> budget_of(const Card& card) {
+std::optional<Budget> budget_from(IDXGIAdapter3* adapter) {
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    if (!adapter || FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) || !info.Budget) return std::nullopt;
+    return Budget{info.Budget, info.CurrentUsage, info.Budget};
+}
+// The card's adapter, when it reports a budget; the caller lets go of it.
+IDXGIAdapter3* adapter_of(const Card& card) {
     const auto module = GetModuleHandleW(L"dxgi.dll");
     using Create = HRESULT(WINAPI*)(REFIID, void**);
     const auto create = module ? reinterpret_cast<Create>(GetProcAddress(module, "CreateDXGIFactory1")) : nullptr;
     IDXGIFactory1* factory{};
-    if (!create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) return std::nullopt;
-    std::optional<Budget> result;
+    if (!create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) return nullptr;
+    IDXGIAdapter3* found{};
     IDXGIAdapter1* adapter{};
-    for (UINT i = 0; !result && factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+    for (UINT i = 0; !found && factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
         DXGI_ADAPTER_DESC1 desc{};
         IDXGIAdapter3* three{};
         if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.AdapterLuid.LowPart == card.luid.LowPart &&
             desc.AdapterLuid.HighPart == card.luid.HighPart &&
             SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&three))) && three) {
-            DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-            if (SUCCEEDED(three->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) && info.Budget)
-                result = Budget{info.Budget, info.CurrentUsage, info.Budget};
-            three->Release();
+            if (budget_from(three)) found = three;
+            else three->Release();
         }
         adapter->Release();
     }
     factory->Release();
+    return found;
+}
+std::optional<Budget> budget_of(const Card& card) {
+    // Kept for as long as it answers: the budget is looked at in every update while a map goes (mesh_pool_while_leaving), and
+    // finding the adapter takes a new DXGI factory, made through the overlay's hook. (Client thread.)
+    static IDXGIAdapter3* adapter{};
+    auto result = budget_from(adapter);
+    if (!result) {
+        if (adapter) adapter->Release();
+        adapter = adapter_of(card);
+        result = budget_from(adapter);
+    }
     // An integrated GPU's own memory is the PC's RAM, so its budget is only what the PC has free,
     // less room for the rest of the game. 2.1.1's out-of-memory exits (the game's E_OUTOFMEMORY,
     // 3,300 reports) were mostly 8 to 16 GB PCs with RAM and page file nearly full, and integrated
