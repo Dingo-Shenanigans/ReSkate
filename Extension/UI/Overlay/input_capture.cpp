@@ -168,8 +168,9 @@ struct InputCaptureHooks {
     std::map<HANDLE, unsigned> hid_slots;
     unsigned hid_slots_given{};
     std::map<OVERLAPPED*, HidRead> hid_reads;
-    // One of the seven could not be hooked, so none of a pad's reads are followed (install_input_capture).
-    std::atomic<bool> hid_off{false};
+    // None of a pad's reads are followed: not before all seven functions are hooked, and never when one of them cannot be
+    // (install_input_capture). What another thread read meanwhile would be noted, and then never cleared.
+    std::atomic<bool> hid_off{true};
     Hook register_raw;
     Hook async_key, key, keyboard, raw_data, raw_buffer, capture, release_capture, cursor, show_cursor, physical_cursor, cursor_position;
     std::array<Hook, 5> xinput_state, xinput_extended, xinput_keystroke, xinput_capabilities;

@@ -17,9 +17,10 @@ bool fixture_countdown{};
 WORD fixture_pad_key = VK_PAD_START;
 WORD fixture_pad_flags = XINPUT_KEYSTROKE_KEYDOWN;
 USHORT fixture_raw_key = VK_ESCAPE;
-// Whether install works at all, and the one function it refuses then.
+// Whether install works at all, the one function it refuses then, and what goes on in the game before each one.
 bool fixture_hooks{};
 void* fixture_refused{};
+void (*fixture_meanwhile)(){};
 }
 #define GetTickCount64 fixture_tick_count
 #define DINGOSDK_INPUT_SOURCE_TEST
@@ -47,6 +48,7 @@ bool owns_menu_cursor(const State&) { return overlay_owns; }
 bool interactive_visible(const State&) { return false; }
 // (Nothing is patched: a hook that is in place calls the function itself.)
 bool install(Hook& hook, void* target, void*) {
+    if (fixture_meanwhile) fixture_meanwhile();
     if (!fixture_hooks || !target || target == fixture_refused) return false;
     hook = {target, target};
     return true;
@@ -377,6 +379,10 @@ BOOL WINAPI fake_read_file(HANDLE, LPVOID buffer, DWORD size, LPDWORD bytes, LPO
     *bytes = size;
     return TRUE;
 }
+BOOL WINAPI fake_pending_read(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED) {
+    SetLastError(ERROR_IO_PENDING);
+    return FALSE;
+}
 // A function that is missing from this Windows or Wine, or that cannot be hooked there, does not stop the start, and takes
 // none of the others with it but those a PlayStation pad's reads are followed through: these go together.
 void functions_that_cannot_be_hooked() {
@@ -402,6 +408,7 @@ void functions_that_cannot_be_hooked() {
     const auto start = [&](void* refused) {
         for (const auto& function : functions) *function.hook = {};
         for (auto* family : {&h.xinput_state, &h.xinput_extended, &h.xinput_keystroke, &h.xinput_capabilities}) family->fill({});
+        h.hid_off = capture::InputCaptureHooks{}.hid_off.load(); // as at start-up
         fixture_refused = refused;
         capture::install_input_capture();
     };
@@ -443,6 +450,25 @@ void functions_that_cannot_be_hooked() {
         assert(read && ((read->buttons & XINPUT_GAMEPAD_A) != 0) == !followed);
         assert(h.hid_devices.empty() == !followed && h.hid_reads.empty());
     }
+    // A pad that another thread asks for and reads while the seven are being hooked, of which the last cannot be: nothing is
+    // left of it either.
+    h.hid_devices.clear();
+    h.hid_slots.clear();
+    fixture_meanwhile = [] {
+        auto& hooks = capture::input_hooks();
+        hooks.hid_attributes.original = reinterpret_cast<void*>(&fake_attributes);
+        hooks.read_file.original = reinterpret_cast<void*>(&fake_pending_read);
+        const auto other = reinterpret_cast<HANDLE>(std::uintptr_t{0x8765});
+        HIDD_ATTRIBUTES attributes{sizeof(attributes)};
+        assert(capture::captured_hid_attributes(other, &attributes));
+        static std::array<std::uint8_t, 64> report{};
+        static OVERLAPPED request{};
+        assert(!capture::captured_read_file(other, report.data(), static_cast<DWORD>(report.size()), nullptr, &request) &&
+            GetLastError() == ERROR_IO_PENDING);
+    };
+    start(address(functions[6]));
+    fixture_meanwhile = nullptr;
+    assert(h.hid_off.load() && h.hid_devices.empty() && h.hid_slots.empty() && h.hid_reads.empty());
     overlay::pause_game_input(false);
     fixture_hooks = false;
 }
