@@ -6,7 +6,6 @@ namespace dingosdk::profile_runtime {
 // Catalog views: node bundles, parents and autoload flags; each row's leaf and switch node.
 inline const std::string& seasonal_bundle(unsigned slot) { return world_layer_nodes()[slot].bundle; }
 inline int world_parent(int slot) { return world_layer_nodes()[static_cast<std::size_t>(slot)].parent; }
-inline bool world_autoload(unsigned slot) { return world_layer_nodes()[slot].autoload; }
 inline unsigned world_leaf(unsigned row) { return world_layers()[row].leaf; }
 inline unsigned world_switch(unsigned row) { return world_layers()[row].switch_slot; }
 

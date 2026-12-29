@@ -305,7 +305,6 @@ void set_puppet_saving(PuppetSaving saving, bool enabled) noexcept {
     else
         enabled_savings().fetch_and(~bit(saving), std::memory_order_relaxed);
 }
-bool puppet_saving(PuppetSaving saving) noexcept { return on(saving); }
 
 void note_remote_distance(float metres) noexcept {
     auto &r = remote();

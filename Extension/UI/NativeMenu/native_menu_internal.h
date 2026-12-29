@@ -49,7 +49,6 @@ struct State {
     unsigned section_total = section_count;
     unsigned failures{};
     native_tools::State tools;
-    overlay::Model tools_model;
     overlay::CallbacksV3 tools_callbacks{};
     std::mutex mutex;
     std::string status = "Native multiplayer menu: waiting for the pause menu.";
@@ -84,7 +83,7 @@ struct State {
     bool browsing{};  // the lobby browser was on screen at the last render
     bool back_held{}; // its Back is held by the overlay (hold_native_menu_back)
     std::uint64_t next_id = 1, next_scan{}, next_retry{}, next_update{}, next_render{}, owner{}, feedback_until{};
-    std::string feedback, feedback_status;
+    std::string feedback;
 };
 State& page_state(unsigned slot);
 State& state();

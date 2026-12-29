@@ -351,14 +351,6 @@ bool left_out_by_choice(const ModsPanel& panel, const std::string& name) {
     }
     return any;
 }
-// What two mods both change, for a player: "Both change scripts (6 files)".
-std::string pair_reason(const ConflictPair& pair) {
-    std::string areas;
-    for (std::size_t at = 0; at < pair.row->areas.size(); ++at)
-        areas += (at == 0 ? "" : at + 1 == pair.row->areas.size() ? " and " : ", ") + pair.row->areas[at];
-    return "Both change " + (areas.empty() ? std::string("the same game files") : areas) +
-           std::format(" ({} {})", pair.row->assets, pair.row->assets == 1 ? "file" : "files");
-}
 
 // What a mod brings, for the list's Type column: what says most about it, and on hover all of it.
 struct Kind {

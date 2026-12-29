@@ -454,49 +454,6 @@ void Host::send_required(Guest &g, const std::vector<std::uint8_t> &bytes) {
     if (!p || !send_packet(g, *p, true, false))
         transport_.disconnect(g.member.id, "Cannot deliver required session data. Join again.");
 }
-void Host::measure_pose(Guest &from, const Packet &packet) {
-    auto raw = encode(packet, true);
-    // As DeltaSender would send it: the patch packed, behind its 34 byte header.
-    const auto cost = [&](const Guest::Earlier &reference) -> std::uint64_t {
-        if (reference.raw.empty()) return 0;
-        const auto patch = pose_delta::encode(raw, reference.raw);
-        return patch.empty() ? 0 : 34 + compress_block(patch).bytes.size();
-    };
-    if (packet.sequence % 4 == 0) {
-        const auto last = cost(from.pose_last), quarter = cost(from.pose_quarter), second = cost(from.pose_second);
-        if (last && quarter && second) {
-            ++pose_sizes_.samples;
-            // What changed since the pose before, field by field, as pose_delta walks them.
-            try {
-                constexpr auto prefix = packet_header_size + 6;
-                const auto bones = pose_delta::count(raw);
-                if (bones && bones == pose_delta::count(from.pose_last.raw)) {
-                    pose_delta::Cursor now_at{raw, prefix}, before_at{from.pose_last.raw, prefix};
-                    pose_sizes_.bones += bones;
-                    for (unsigned bone = 0; bone < bones; ++bone) {
-                        const auto current = pose_delta::fields(now_at), earlier = pose_delta::fields(before_at);
-                        // Fields: flags, position (12 bytes as floats, 6 in mm), rotation, scale.
-                        for (unsigned field = 1; field < 4; ++field) {
-                            if (std::equal(current[field].begin(), current[field].end(), earlier[field].begin(), earlier[field].end())) continue;
-                            auto &kind = pose_sizes_.changed[field == 1 ? (current[1].size() == 12 ? 0 : 1) : field];
-                            ++kind.fields;
-                            kind.bytes += current[field].size();
-                        }
-                    }
-                }
-            } catch (...) {
-            }
-            pose_sizes_.whole += encode_wire_bytes(raw).size() + 4;
-            pose_sizes_.last += last;
-            pose_sizes_.quarter += quarter;
-            pose_sizes_.second += second;
-        }
-    }
-    // Each kept reference is replaced once it is its age old, as a whole state sent that often would be.
-    for (auto [kept, age] : {std::pair{&from.pose_quarter, 250000ULL}, std::pair{&from.pose_second, 1000000ULL}})
-        if (kept->raw.empty() || packet.time_us < kept->time || packet.time_us - kept->time >= age) *kept = {raw, packet.time_us};
-    from.pose_last = {std::move(raw), packet.time_us};
-}
 Host::Guest::KeptPose *Host::keep_pose(Guest &from, const Packet &packet) {
     auto &kept = from.kept_poses;
     std::erase_if(kept, [&](const Guest::KeptPose &pose) { return now_ - pose.kept_at > pose_kept_for[std::min<std::size_t>(pose.keep, 3)]; });
@@ -2066,9 +2023,9 @@ void Host::tick(std::uint64_t now) {
             drop(g.member.id, "The server stopped waiting for the map download.");
             continue;
         }
-        const std::uint64_t handshake_timeout = g.map_authorized ? 180000000 : 8000000;
+        const std::uint64_t handshake_timeout = g.map_authorized ? map_fetch_policy::map_load_us : 8000000;
         if (g.handshaken && g.travel_since) {
-            if (now_ - g.travel_since > 180000000) drop(g.member.id, "Could not finish loading the new map.");
+            if (now_ - g.travel_since > map_fetch_policy::map_load_us) drop(g.member.id, "Could not finish loading the new map.");
             continue;
         }
         // The connection is still open but nothing came over it: what Steam measures of it says

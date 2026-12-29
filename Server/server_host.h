@@ -209,10 +209,6 @@ class Host {
         std::optional<Transform> latest_root;
         // Where they last stood and faced, and when they last moved from it: a player standing
         // still (in a menu, away from the keyboard, watching) is sent on at the low rate.
-        // Their earlier poses, as encoded: the one before, and ones kept a quarter of a second
-        // and a second (measure_pose).
-        struct Earlier { std::vector<std::uint8_t> raw; std::uint64_t time{}; };
-        Earlier pose_last, pose_quarter, pose_second;
         // Their own last poses, rounded (pose_codec.h): what the others' differences are built
         // on. `keep` is how long one stays, by the slowest rate anyone was sent it at: a
         // player sent this one once a second must still find it here when their ack arrives.
@@ -441,18 +437,10 @@ class Host {
     } loop_, last_loop_, worst_loop_;
     std::uint64_t pass_started_{};
     Counted traffic_;
-    // What a pose costs to send as a difference from references of different ages, measured on
-    // every fourth pose that arrives (net). A nearer reference changes less, so it packs
-    // smaller: this says by how much, before the server is made to send them that way.
+    // What the poses sent took (net).
     struct PoseSizes {
-        std::uint64_t samples{}, whole{}, last{}, quarter{}, second{};
         std::array<std::uint64_t, 4> sent{}, sent_bytes{}; // differences sent, by rate: full, half, low, out of sight
         std::uint64_t whole_sent{}, whole_sent_bytes{}, held{}; // whole poses sent; differences sent without fingers
-        // Of the poses measured, what had changed since the pose before, by the kind of field:
-        // how many, and the bytes they take before packing. Says what a pose's size is made of.
-        struct Changed { std::uint64_t fields{}, bytes{}; };
-        std::array<Changed, 4> changed{}; // positions as floats, positions in mm, rotations, scales
-        std::uint64_t bones{};
     } pose_sizes_;
     struct Flushed {
         Traffic traffic;
@@ -463,7 +451,6 @@ class Host {
     // each send into the transport is made under.
     std::unique_ptr<WorkerPool> workers_;
     std::mutex send_mutex_;
-    void measure_pose(Guest &from, const Packet &packet);
     Guest::KeptPose *keep_pose(Guest &from, const Packet &packet);
     // What sending one player their part of a pass added to the server's own counts, and the
     // whole poses it sent (the player they are of, and which): see flush_player.

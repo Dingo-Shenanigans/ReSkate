@@ -96,7 +96,6 @@ public:
     }
     void start_async() { start_server_async(); }
     void stop();
-    void tick_once();
     bool is_running() const noexcept { return state_.load(std::memory_order_relaxed) == ServerState::Running; }
 
     // Thread-safe command execution

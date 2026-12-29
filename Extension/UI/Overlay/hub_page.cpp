@@ -1771,25 +1771,6 @@ struct Column {
     void end() { list.end(); }
 };
 
-// A settings tab's two columns: side by side on a page wide enough for two, so that short rows do not
-// leave most of a wide page empty; else one after the other in a single column.
-template<class Left, class Right> void two_columns(Ui &ui, std::uint32_t id, ImVec2 a, ImVec2 z, Left &&left_side, Right &&right_side) {
-    const float u = ui.u, gap = 60 * u, room = z.x - a.x;
-    if (room >= 2600 * u) {
-        const float w = std::min((room - gap) * .5f, 1900 * u);
-        Column first(ui, hash("left", id), a, ImVec2(a.x + w, z.y));
-        left_side(first);
-        first.end();
-        Column second(ui, hash("right", id), ImVec2(a.x + w + gap, a.y), ImVec2(a.x + w * 2 + gap, z.y));
-        right_side(second);
-        second.end();
-        return;
-    }
-    Column only(ui, id, a, ImVec2(a.x + std::min(room, 2100 * u), z.y));
-    left_side(only);
-    right_side(only);
-    only.end();
-}
 
 // The page's tabs. What a control does, and when it can, is the same as on ReSkate's own menu
 // (native_tools_view.h for travel, parks and the world; the same requests and commands that

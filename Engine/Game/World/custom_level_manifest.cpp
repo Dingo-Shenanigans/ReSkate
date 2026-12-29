@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <fstream>
 #include <limits>
+#include <new>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -175,7 +176,7 @@ CustomLevelManifest parse_custom_level_manifest(std::string_view text) noexcept 
     }
 }
 
-CustomLevelManifest read_custom_level_manifest(const std::filesystem::path& path) noexcept {
+CustomLevelManifest read_custom_level_manifest(const std::filesystem::path& path) {
     try {
         std::error_code error;
         const auto exists = std::filesystem::exists(path, error);
@@ -194,9 +195,11 @@ CustomLevelManifest read_custom_level_manifest(const std::filesystem::path& path
         std::string text(static_cast<std::size_t>(bytes), '\0');
         if (bytes && !file.read(text.data(), static_cast<std::streamsize>(bytes)))
             throw std::runtime_error("custom-level manifest cannot be read");
-        auto result = parse_custom_level_manifest(text);
-        result.present = true;
-        return result;
+        // The noexcept parser turns every exception into a file issue. Here the caller needs
+        // to distinguish running out of memory from invalid JSON.
+        return parse(text);
+    } catch (const std::bad_alloc&) {
+        throw;
     } catch (const std::exception& error) {
         CustomLevelManifest result;
         result.present = true;

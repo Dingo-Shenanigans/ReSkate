@@ -93,7 +93,7 @@ bool initialize_bootstrap(std::uintptr_t base, std::string& failure) {
     error.clear(); ready = start_native_render_resource_pool(base, error);
     if (!stage(Channel::assets, "Native render-resource pools", ready, error)) return false;
     error.clear(); ready = start_native_entity_pages(base, error);
-    if (!stage(Channel::world, "Native entity pages (524288 entity/update slots, 1048576 render slots, 16384 spatial blocks/bucket, 128 MiB arena minimum)", ready, error)) return false;
+    if (!stage(Channel::world, "Native entity pages (262144 entity/update slots, 1048576 render slots, 16384 spatial blocks/bucket, 128 MiB arena minimum)", ready, error)) return false;
     error.clear(); ready = start_spatial_cull_ids(base, error);
     if (!stage(Channel::world, "Spatial cull IDs (262144 a queue)", ready, error)) return false;
     // (Diagnostics only: how full those pools get. A mismatch leaves the game as it is.)

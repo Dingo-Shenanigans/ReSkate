@@ -27,7 +27,6 @@ struct BoneCamInjury {
 struct BoneCamMark {
     std::vector<std::array<float, 3>> path; // world, along the ground
     float alpha{};                          // 0..1, fading with age
-    bool skid{};
 };
 // The skater's pose for a 3D X-ray, in world space. Sides are [0] right, [1] left. `valid` once a
 // pose has been read this bail.

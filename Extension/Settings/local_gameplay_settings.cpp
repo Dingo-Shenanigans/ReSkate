@@ -191,9 +191,6 @@ void* gameplay_get_string(std::uintptr_t m, void* out, const void* a) {
 }
 
 void gameplay_set_bool(std::uintptr_t m, const void* a, bool v) {
-    if (local_runtime().active.load(std::memory_order_acquire)) {
-        PreserveError preserve; std::string key;
-    }
     if (!gameplay_user_edit()) {
         const bool applied = saved_gameplay_setting<bool>(a).value_or(v);
         gameplay_settings().set_bool(m, a, applied);

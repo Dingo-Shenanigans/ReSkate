@@ -87,10 +87,7 @@ void warn(const char* text);
 bool choice(SkateMenu& menu, const char* id, int& selected, std::initializer_list<const char*> options,
             bool enabled = true, float width = 0.0f, std::initializer_list<const char*> tooltips = {});
 void tag(SkateMenu& menu, const char* text, ImU32 colour);
-// Whether the shared controls draw for a controller. Always now: the menu has one look in both
-// layouts. Pages still ask, and their window-only branches behind it wait for their redesign.
-// console_hint is what the focused control does (a controller has no hover tooltips).
-bool console_style();
+// What the focused control does (a controller has no hover tooltips).
 const std::string& console_hint();
 // For a control drawn by hand: left / right while it has the focus (-1, 0, 1), which then never
 // moves the focus; and the line the menu shows for it.

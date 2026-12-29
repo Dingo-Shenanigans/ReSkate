@@ -427,7 +427,6 @@ class Sender {
     }
     // The player left: their stream is nobody's.
     void forget(std::uint64_t source) { streams_.erase(source); }
-    std::size_t unacked() const noexcept { return sent_.size(); }
 
   private:
     struct Out {

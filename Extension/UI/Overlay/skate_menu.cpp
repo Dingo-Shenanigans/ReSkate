@@ -303,7 +303,6 @@ void begin_controls_frame(ImFont* bold) {
     next_step = 0;
 }
 }
-bool console_style() { return true; }
 int console_step(bool focused) {
     if (!focused) return 0;
     const int direction = left_pressed() ? -1 : right_pressed() ? 1 : 0;

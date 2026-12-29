@@ -1,0 +1,204 @@
+// Whose memory is really the PC's RAM, what a custom map's meshes get, and what they get once the last map has gone
+// (mesh_pool_policy.h), with the numbers Linux's driver and DXVK give for a Steam Deck and for cards of their own memory,
+// and those of an 8 GB card's logs.
+#include "Runtime/mesh_pool_policy.h"
+#include <algorithm>
+#include <cstdio>
+#include <initializer_list>
+#include <stdexcept>
+#include <string>
+
+namespace {
+using namespace dingosdk::mesh_pool_policy;
+void check(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
+
+constexpr std::uint64_t mb = 1ull << 20, gb = 1ull << 30;
+constexpr std::uint32_t amd = 0x1002, nvidia = 0x10de, intel = 0x8086;
+
+// As the driver splits what such a GPU may use (two thirds, in whole pages of 4 KB, and the rest), and DXVK hands it on.
+CardFacts split(std::uint32_t device, std::uint64_t total) {
+    const auto as_dxvk = [](std::uint64_t size) { return size && !(size & 0xffffffffull) ? size - 32 * mb : size; };
+    const auto own = (total * 2 / 3 + 4095) / 4096 * 4096;
+    return {amd, device, as_dxvk(own), as_dxvk(total - own)};
+}
+
+void whose_memory_it_is() {
+    // A Deck: 1 GB set aside for the GPU, and what Linux lets it use of the rest.
+    check(linux_shares_ram(split(0x163f, 1024 * mb + 8128 * mb)), "a Steam Deck");
+    check(linux_shares_ram(split(0x1435, 1024 * mb + 7400 * mb)), "a Steam Deck OLED");
+    check(linux_shares_ram({amd, 0x163f, 9152 * mb, 9152 * mb}), "a Deck by its number, however its memory is shown");
+    // Other GPUs inside AMD processors, by the split alone, for any amount.
+    for (std::uint64_t total = 2 * gb; total <= 48 * gb; total += 97 * mb)
+        check(linux_shares_ram(split(0x15bf, total)), "another handheld or a laptop");
+    for (const auto total : {6 * gb, 12 * gb, 24 * gb}) check(linux_shares_ram(split(0x15bf, total)), "sizes DXVK takes 32 MB off");
+    // Cards with memory of their own, in a PC with 8 to 64 GB of RAM (Linux lets a card use half of what it sees of it).
+    for (const auto own : {4080 * mb, 6128 * mb, 8176 * mb, 12272 * mb, 16368 * mb, 24560 * mb})
+        for (const auto seen : {7880 * mb, 15900 * mb, 31900 * mb, 64200 * mb})
+            check(!linux_shares_ram({amd, 0x7480, own, seen / 2}), "an AMD card of its own memory");
+    check(!linux_shares_ram({nvidia, 0x2684, 8 * gb, 4 * gb}), "only AMD's is shown so");
+    check(!linux_shares_ram({intel, 0x46a6, 8 * gb, 4 * gb}), "nor Intel's");
+    check(!linux_shares_ram({amd, 0x15bf, 512 * mb, 7950 * mb}), "as Windows shows one: known by the game's device (integrated)");
+    check(!linux_shares_ram({amd, 0x15bf, 0, 0}) && !linux_shares_ram({}), "nothing known");
+    // Linux shows a little less RAM than the PC has.
+    check(little_ram(14848 * mb) && little_ram(7 * gb) && little_ram(16 * gb), "16 GB and less is little");
+    check(!little_ram(23 * gb) && !little_ram(31 * gb), "24 GB and more is not");
+}
+
+void what_a_map_gets() {
+    const auto in_mb = [](std::uint64_t meshes, bool limited) { return map_kb(meshes * mb, limited) / 1024; };
+    // The maps of pull request 402, by what it says they got on a Mac with 16 GB.
+    check(in_mb(515, true) == 777 || in_mb(515, true) == 778, "DHS");
+    check(in_mb(1277, true) == 1158 || in_mb(1277, true) == 1159, "Skate 3 Improved");
+    check(in_mb(2040, true) == 1280, "Skate 2 Improved: the limit");
+    // The same on a card of its own memory, as before.
+    check(in_mb(1277, false) == 2435 || in_mb(1277, false) == 2436, "Skate 3 Improved");
+    check(in_mb(2040, false) == 3580 && in_mb(6758, false) == 3584, "the most the engine holds");
+    for (const bool limited : {false, true}) {
+        check(map_kb(0, limited) == stock_kb, "never under the game's own");
+        for (std::uint64_t meshes = 0; meshes < 8 * gb; meshes += 37 * mb) {
+            const auto kb = map_kb(meshes, limited);
+            check(kb >= stock_kb && kb <= (limited ? most_shared_kb : most_kb), "within its bounds");
+            check(kb <= map_kb(meshes + mb, limited) && map_kb(meshes, true) <= map_kb(meshes, false), "more meshes, more room");
+        }
+    }
+}
+
+// Integrated graphics under Windows, by what RAM and page file have left instead of by the RAM that is free.
+void on_integrated_graphics() {
+    const auto in_mb = [](std::uint64_t meshes, std::uint32_t pool_kb, std::uint64_t free, std::uint64_t left) {
+        return integrated_kb(meshes * mb, pool_kb, static_cast<std::uint32_t>(free * 1024), left * mb) / 1024;
+    };
+    constexpr std::uint32_t skate_3 = 1158;   // what a limited card gets for that map
+    // A laptop with 16 GB: its GPU may use some 7.4 GB (the game has 4.4 of it, so half of the rest is 1.7), 6 GB are left.
+    check(in_mb(1277, stock_kb, 1700, 6144) == skate_3, "Skate 3 Improved");
+    check(in_mb(2040, stock_kb, 1700, 6144) == 1280, "Skate 2 Improved: the limit");
+    check(in_mb(127, stock_kb, 1700, 6144) == 583, "a small map: no more than it needs");
+    check(integrated_kb(0, stock_kb, 1700 * 1024, 6 * gb) == stock_kb, "meshes not known: the game's own");
+    // RAM and page file nearly full: what keeps 2 GB of them over, and then nothing more than before.
+    check(in_mb(1277, stock_kb, 1700, 2700) == skate_3, "just room for all of it");
+    check(in_mb(1277, stock_kb, 1700, 2560) == 1032, "room for a part");
+    for (const std::uint64_t left : {2048, 2000, 1000, 0}) check(in_mb(1277, stock_kb, 1700, left) == 520, "no room");
+    // From one custom map to the next: the pool in use is given back, so it does not come out smaller for being there.
+    const auto in_use = map_kb(1277 * mb, true);
+    check(in_mb(1277, in_use, 1700, 2048) == skate_3, "the same again");
+    check(in_mb(1277, in_use, 1700, 1900) == 1010 && in_mb(1277, in_use, 1700, 1000) == 520, "less, to get back to 2 GB");
+    // What the GPU may still use is short, as on a PC with 8 GB.
+    check(in_mb(1277, stock_kb, 800, 6144) == 800 && in_mb(1277, stock_kb, 300, 6144) == 520, "half of the GPU's share");
+    for (const std::uint32_t pool_kb : {stock_kb, 900u * 1024, most_shared_kb})
+        for (std::uint64_t meshes = 0; meshes < 8 * gb; meshes += 211 * mb)
+            for (std::uint64_t left = 0; left < 9 * gb; left += 97 * mb)
+                for (const std::uint32_t free_kb : {stock_kb, 1000u * 1024, most_kb}) {
+                    const auto kb = integrated_kb(meshes, pool_kb, free_kb, left);
+                    check(kb >= stock_kb && kb <= map_kb(meshes, true) && kb <= free_kb, "within its bounds");
+                    check(kb == stock_kb || pool_kb * 1024ull + left >= kb * 1024ull + kept_free, "raised only with 2 GB over");
+                    check(kb <= integrated_kb(meshes, pool_kb, free_kb, left + mb), "more left, more room");
+                }
+}
+
+// What a pool takes: its size and the engine's headroom.
+constexpr std::uint32_t whole(std::uint32_t kb) { return kb + 24576; }
+
+// From one map to the next on an 8 GB card, from its logs: what was in use as the load was asked for, and while the last
+// map went. The one loaded is a big one, with 1909 MB of meshes.
+void from_one_map_to_the_next() {
+    constexpr std::uint64_t plenty = 18 * gb;   // of RAM and page file left
+    const auto needs = map_kb(1909 * mb, false);
+    const auto first = [&](std::uint64_t budget, std::uint64_t usage, std::uint32_t pool) {
+        return std::min(needs, half_free_kb(budget * mb, usage * mb, pool));
+    };
+    const auto then = [&](std::uint32_t first_kb, std::uint64_t budget, std::uint64_t usage, std::uint32_t pool, std::uint64_t left) {
+        return raised_kb(first_kb, first(budget, usage, pool), pool, (budget - usage) * mb, left);
+    };
+    // Free memory rises from 1600 MB to 2800 MB and falls again before the pool is made.
+    constexpr auto old = 1600u * 1024;
+    const auto initial = first(7200, 5600, old);
+    auto current = initial;
+    const auto measure = [&](std::uint64_t free) {
+        current = while_leaving_kb(initial, current, first(7200, 7200 - free, old), old, free * mb, plenty);
+        return current / 1024;
+    };
+    check(initial == old && measure(2800) == 2200 && measure(1950) == 1775, "give back an increase that no longer fits");
+    check(measure(1960) == 1775 && measure(1948) == 1774, "only increases have a threshold");
+    check(measure(1500) == 1600, "the size first requested is the floor");
+    // From San Van, whose pool is the game's own: 1 GB of it was still there as the load was asked for.
+    const auto from_san_van = first(7256, 4359, whole(stock_kb));
+    check(from_san_van / 1024 == 1720, "as the load is asked for");
+    const auto pool = then(from_san_van, 7256, 3356, whole(stock_kb), plenty);
+    check(pool / 1024 == 2222, "once San Van has gone");
+    // The same map again, with the pool it had then (1709 MB).
+    const auto again = first(7200, 5558, whole(1709 * 1024));
+    check(again / 1024 == 1687 && then(again, 7200, 4669, whole(1709 * 1024), plenty) / 1024 == 2132, "from a custom map to itself");
+    // And with the larger one, which has to fit beside the new one for a moment: a little less.
+    const auto beside = first(7200, 6071, whole(pool));
+    check(beside / 1024 == 1687 && then(beside, 7200, 5182, whole(pool), plenty) / 1024 == 1890, "room for both pools");
+    // RAM and page file: enough of them for both, and 2 GB over once the last one has gone.
+    const auto with = [&](std::uint64_t left) { return then(from_san_van, 7256, 3356, whole(stock_kb), left * mb) / 1024; };
+    check(with(3727) == 2222 && with(3500) == 1996, "all of it, or a part");
+    for (const std::uint64_t left : {3200, 2048, 1000, 0}) check(with(left) == 1720, "never less than the first size");
+    check(raised_kb(1000 * 1024, most_kb, whole(most_kb), 8 * gb, 3000 * mb) / 1024 == 2872, "a large pool given back is not free yet");
+    // A map that has all it needs gets no more.
+    const auto small = map_kb(270 * mb, false);
+    check(raised_kb(small, small, whole(stock_kb), 4 * gb, plenty) == small, "a small map");
+
+    check(half_free_kb(0, 0, 0) == stock_kb && half_free_kb(4 * gb, 5 * gb, 0) == stock_kb, "nothing free: the game's own");
+    check(half_free_kb(24 * gb, 3 * gb, 0) == most_kb, "the most the engine holds");
+    check(half_free_kb(6 * gb, 1 * gb, whole(1024 * 1024 * 3)) == 3 * 1024 * 1024, "a pool that is not all counted");
+    for (const std::uint32_t first_kb : {stock_kb, 1700u * 1024, most_kb})
+        for (const std::uint32_t pool_kb : {0u, whole(stock_kb), whole(2200 * 1024), whole(most_kb)})
+            for (const std::uint32_t fits_kb : {stock_kb, 1300u * 1024, 2500u * 1024, most_kb})
+                for (std::uint64_t free = 0; free < 9 * gb; free += 211 * mb)
+                    for (std::uint64_t left = 0; left < 9 * gb; left += 307 * mb) {
+                        const auto kb = raised_kb(first_kb, fits_kb, pool_kb, free, left);
+                        check(kb >= first_kb && kb <= std::max(first_kb, fits_kb), "between the first size and what fits");
+                        const auto bytes = kb * 1024ull;
+                        check(kb == first_kb || bytes + spare <= free, "raised only with room beside the last pool");
+                        check(kb == first_kb || bytes + spare <= left, "in RAM and page file too");
+                        check(kb == first_kb || bytes + kept_free <= left + pool_kb * 1024ull, "and with 2 GB over");
+                        check(kb <= raised_kb(first_kb, fits_kb, pool_kb, free + mb, left), "more free, more room");
+                        check(kb <= raised_kb(first_kb, fits_kb, pool_kb, free, left + mb), "more left, more room");
+                    }
+}
+
+// When that is measured, by the states a client goes through (client_state.h).
+void when_it_is_measured() {
+    for (unsigned state = 0; state <= 26; ++state) {
+        check(step(Stage::none, state) == Step::nothing, "no load was asked for");
+        const auto leaving = step(Stage::leaving, state), making = step(Stage::making, state);
+        check((leaving == Step::measure) == (state == 14 || state == 5), "while the last map goes");
+        check((leaving == Step::settle) == (state >= 6 && state <= 12), "and settled from then on");
+        check(leaving != Step::look && making != Step::measure && making != Step::settle, "one after the other");
+        check((making == Step::look) == (state >= 8 && state <= 13), "the new pool is there once the level's load has started");
+    }
+    // Whole loads: what is done at each update, in order (m: measured, s: settled, l: looked at).
+    const auto load = [](std::initializer_list<unsigned> states) {
+        std::string done;
+        auto stage = Stage::leaving;
+        for (const auto state : states) switch (step(stage, state)) {
+            case Step::measure: done += 'm'; break;
+            case Step::settle: done += 's'; stage = Stage::making; break;
+            case Step::look: done += 'l'; stage = Stage::none; break;
+            case Step::nothing: done += '.'; break;
+        }
+        return done;
+    };
+    check(load({13, 13, 14, 14, 5, 5, 5, 6, 7, 7, 8, 8, 9, 10, 11, 12, 13, 13}) == "..mmmmms..l.......", "from a map");
+    check(load({13, 5, 7, 8, 9, 13}) == ".msl..", "with states that no update ended in");
+    check(load({13, 14, 9, 9, 13}) == ".msl.", "even most of them");
+    check(load({4, 5, 6, 7, 8, 13}) == ".ms.l.", "from the title screen");
+    check(load({13, 13, 21, 13}) == "....", "a load the game did not take");
+}
+} // namespace
+
+int main() {
+    try {
+        whose_memory_it_is();
+        what_a_map_gets();
+        on_integrated_graphics();
+        from_one_map_to_the_next();
+        when_it_is_measured();
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "mesh pool policy: %s\n", error.what());
+        return 1;
+    }
+    std::puts("mesh pool policy tests passed");
+}

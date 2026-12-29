@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+#include <format>
 #include <initializer_list>
 #include <string>
 #include <string_view>
@@ -29,6 +31,26 @@ inline constexpr std::string_view attach_advice =
 // running, and stopped on purpose. Its reason leads; anti-virus is not a cause
 // here unless the reason is a hook another program got in the way of.
 inline constexpr std::string_view stopped_while_starting = "ReSkate stopped while starting";
+
+// The Windows DepotDownloader, run under Proton, can stop on one of the game's .cas files with "Invalid handle", after a few
+// GB and again on every try, where the one for Linux downloads the same files (pull request 489). run_download says it in
+// these words, so that a download that stopped for another reason keeps the advice for that.
+inline constexpr std::string_view download_under_proton = "The Steam download did not finish under Proton";
+
+// How to finish that download outside Proton, for Copy details. `folder` is the launcher's own, as Linux names it (empty when
+// that is not known).
+inline std::string finish_download_on_linux(std::uint32_t app, std::uint32_t depot, std::string_view manifest, std::string_view folder) {
+    std::string directory = "'"; // one word to the shell, whatever is in it
+    for (const char c : folder.empty() ? std::string_view("/the/folder/ReSkateLauncher.exe/is/in") : folder)
+        if (c == '\'') directory += "'\\''";
+        else directory += c;
+    directory += "'";
+    return std::format("To finish it outside Proton, download DepotDownloader-linux-x64.zip from "
+                       "https://github.com/SteamRE/DepotDownloader/releases, unpack it, open a terminal in its folder and run:\n"
+                       "chmod +x DepotDownloader && ./DepotDownloader -app {} -depot {} -manifest {} -dir {} -validate -qr\n"
+                       "Scan the code with the Steam app. When it is done, press RETRY in the launcher.",
+                       app, depot, manifest, directory);
+}
 
 // The runtime's reason as the start of the advice, ending like a sentence.
 inline std::string sentence(std::string_view text) {
@@ -66,6 +88,10 @@ inline Problem explain_stop(std::string_view raw) {
 
 inline Problem explain(std::string_view raw) {
     if (raw.starts_with(stopped_while_starting)) return explain_stop(raw);
+    if (raw.starts_with(download_under_proton))
+        return {"The Steam download did not finish",
+                "Proton gets in its way, and trying again rarely helps. Press Copy details: it has the steps and the command to "
+                "finish it with DepotDownloader for Linux."};
     // Most specific first: the later rules match whole families of failures.
     if (mentions(raw, "must be beside ReSkateLauncher.exe"))
         return {"ReSkate's files are not together",

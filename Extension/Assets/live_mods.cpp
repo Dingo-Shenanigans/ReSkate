@@ -1,5 +1,6 @@
 #include "live_mods.h"
 #include "mod_layers.h"
+#include "pending_tables.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Game/Abi/native_data.h"
 #include "Engine/Game/Build/20260929/engine.h"
@@ -35,15 +36,19 @@ using Attach = void *(*)(void *superbundle, unsigned kind, void *chunk, int mode
 using PrepareToc = void (*)(void *data);
 
 std::atomic<bool> merging{};
-std::atomic<bool> reload_after{}, reload_ready{};
+std::atomic<bool> reload_after{};
 std::mutex state_mutex;
 std::string last_status;
 Progress merge_progress; // under state_mutex, while merging
-std::optional<std::vector<std::filesystem::path>> pending_levels;
+PendingLevels pending_levels; // under state_mutex
 std::optional<std::vector<std::string>> applied; // set by a live apply; the launch's list before one
 // Each level the mods in effect register, and the folder of the mod that does: set by a live apply.
 std::optional<std::vector<std::pair<std::string, std::filesystem::path>>> applied_levels;
 std::string current_level;
+PendingTables pending_tables; // under state_mutex: globals and items, merged and not yet given to the game
+// The client's state changes are told of here (before_level_transition). Where the hook that follows them could
+// not go in, nothing would ever say when, and the tables go to the game as soon as they are merged.
+std::atomic<bool> transitions_followed{};
 
 template <std::size_t N> bool matches(std::uintptr_t address, const std::array<std::uint8_t, N> &prefix) {
     std::array<std::uint8_t, N> actual{};
@@ -205,26 +210,34 @@ std::vector<std::string> register_on_demand_levels(const std::vector<std::string
     return added;
 }
 
-// Hands the game the TOC a live merge rewrote for a superbundle it mounted at
+// A TOC a live merge rewrote, or nothing when the game cannot be given it. The engine keeps TOC data in native
+// byte order; this copy is converted the same way.
+std::vector<char> read_toc(const std::filesystem::path &file, std::string &problem) {
+    std::ifstream in(file, std::ios::binary);
+    std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (bytes.size() <= native::toc_header + 4) {
+        problem = path_utf8(file.filename()) + " could not be read";
+        return {};
+    }
+    const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+    if (!matches(base + native::find_superbundle, native::find_superbundle_prefix) ||
+        !matches(base + native::prepare_toc, native::prepare_toc_prefix)) {
+        problem = "this game build differs";
+        return {};
+    }
+    reinterpret_cast<PrepareToc>(base + native::prepare_toc)(bytes.data() + native::toc_header);
+    return bytes;
+}
+
+// Hands the game the TOC a live merge rewrote (read_toc) for a superbundle it mounted at
 // launch: globals (loading-screen widgets of maps added since) and items (the
 // cosmetics bundle the ownables system reloads at every level load, with its
 // item collections and bundle ref table). Bundles are looked up in the TOC data
 // when they load, so the top layer's entry is pointed at a copy of the new
 // file; the old copy stays allocated for anything still holding it. The merge
 // always writes these TOCs, so the top layer is the merged patch's.
-bool refresh_toc(const std::string &superbundle, const std::filesystem::path &file, std::string &problem) {
-    std::ifstream in(file, std::ios::binary);
-    std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (bytes.size() <= native::toc_header + 4) {
-        problem = path_utf8(file.filename()) + " could not be read";
-        return false;
-    }
+bool refresh_toc(const std::string &superbundle, const std::vector<char> &bytes, std::string &problem) {
     const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
-    if (!matches(base + native::find_superbundle, native::find_superbundle_prefix) ||
-        !matches(base + native::prepare_toc, native::prepare_toc_prefix)) {
-        problem = "this game build differs";
-        return false;
-    }
     const auto objects = layout_objects();
     std::uintptr_t registry{};
     if (!objects.manager || !objects.layers ||
@@ -243,8 +256,6 @@ bool refresh_toc(const std::string &superbundle, const std::filesystem::path &fi
         problem = superbundle + " is not mounted";
         return false;
     }
-    // The engine keeps TOC data in native byte order; convert a copy the same way.
-    reinterpret_cast<PrepareToc>(base + native::prepare_toc)(bytes.data() + native::toc_header);
     std::uint32_t wanted_format{};
     std::memcpy(&wanted_format, bytes.data() + native::toc_header, 4);
     std::size_t swapped{};
@@ -278,6 +289,14 @@ bool refresh_toc(const std::string &superbundle, const std::filesystem::path &fi
     }
     if (!swapped) problem = "no mounted copy of " + superbundle + " is the merged patch's (" + std::format("{:#x}", wanted_format) + "):" + seen;
     return swapped != 0;
+}
+// Gives the game one of them, and says what went wrong, if anything did.
+std::string hand_over(const PendingTable &table) {
+    const auto name = table.superbundle.substr(table.superbundle.rfind('/') + 1);
+    std::string problem;
+    if (!refresh_toc(table.superbundle, table.bytes, problem)) return name + " was not refreshed: " + problem;
+    logging::log(logging::Level::info, logging::Channel::assets, "Live mods: the game now reads the merged {} TOC", name);
+    return {};
 }
 
 // True when everything a mod changes only matters once one of its maps is
@@ -381,10 +400,8 @@ void apply_now() {
         merging = false;
         return;
     }
-    if (!left_out.empty())
-        overlay::notify(overlay::NoticeLevel::warning, "Left out " + left_out,
-                        "It could not be merged cleanly. The other mods were applied without it.");
-    // A mod switched on now can change how tricks score from the next level load on.
+    // A mod switched on now can change how tricks score from the next level load on. The game reads its level tables
+    // from this merge then, whether or not the two below can be read.
     if (const auto scoring = mods::check_scoring(catalog); scoring.fingerprint) {
         const bool already = mods::scoring_state().fingerprint != 0;
         mods::publish_scoring(scoring);
@@ -398,6 +415,18 @@ void apply_now() {
             overlay::notify(overlay::NoticeLevel::warning, names + " changes scoring or physics",
                             "In multiplayer you are kept out of throwdowns and coop challenges until you restart without it.");
     }
+    // Read both before publishing anything else from this merge. A failed read leaves the last pair intact.
+    const auto patch = mods::engine_data_root() / L"Mods" / L".reskate";
+    std::string toc_problem;
+    auto tables = read_tables([&](const std::string &name) { return read_toc(patch / (name + ".toc"), toc_problem); });
+    if (!tables) {
+        set_status("could not apply: " + toc_problem, logging::Level::warning);
+        merging = false;
+        return;
+    }
+    if (!left_out.empty())
+        overlay::notify(overlay::NoticeLevel::warning, "Left out " + left_out,
+                        "It could not be merged cleanly. The other mods were applied without it.");
     std::string problem;
     const auto added = register_superbundles(report.superbundle_chunks, problem);
     for (const auto &name : added)
@@ -414,6 +443,8 @@ void apply_now() {
         logging::log(logging::Level::info, logging::Channel::assets, "Live mods: removed {}", name);
     // Loading screens: mods installed since launch had no row in the
     // configuration, nor their widget in the globals TOC the game read then.
+    static std::optional<std::vector<loading_screen::LiveScreen>> known; // in the last live merge's globals; the launch's before one
+    bool new_screen{};
     std::vector<loading_screen::LiveScreen> screens;
     for (const auto &screen : report.load_screens) {
         // A mod's copy of the configuration keeps the game's own rows; only its maps' rows are its.
@@ -422,26 +453,28 @@ void apply_now() {
         if (!placed_at_launch(screen.mod)) logging::log(logging::Level::info, logging::Channel::assets,
                                                         "Live mods: {} adds a loading screen for {}", screen.mod, screen.level);
         screens.push_back({screen.level, screen.bundle, screen.widget});
+        new_screen |= known ? std::ranges::find(*known, screens.back()) == known->end() : !placed_at_launch(screen.mod);
     }
+    known = screens;
     loading_screen::set_live_screens(std::move(screens));
-    for (const auto *name : {"globals", "items"}) {
-        std::string toc_problem;
-        const auto file = mods::engine_data_root() / L"Mods" / L".reskate" / L"Win32" / (std::string(name) + ".toc");
-        if (refresh_toc(std::string("Win32/") + name, file, toc_problem))
-            logging::log(logging::Level::info, logging::Channel::assets, "Live mods: the game now reads the merged {} TOC", name);
-        else if (problem.empty())
-            problem = std::string(name) + " was not refreshed: " + toc_problem;
+    // Without the transition hook, hand over the complete pair here as before.
+    const bool defer = transitions_followed.load();
+    if (new_screen) tables->front().before = starting_server;
+    if (!defer) {
+        for (const auto &table : *tables) {
+            toc_problem = hand_over(table);
+            if (problem.empty()) problem = std::move(toc_problem);
+        }
     }
     // Only maps added or taken away: nothing in the level being played changed,
     // so it is not reloaded even when asked; the maps are there to load.
     const bool reload = reload_after.exchange(false);
-    const bool needed = reload && changes_current_level(catalog, before);
+    bool needed = reload && changes_current_level(catalog, before);
     {
         std::lock_guard lock(state_mutex);
-        // Set with the manifests, so the client tick sees both in one update.
-        if (needed) reload_ready = true;
+        if (defer) pending_tables.keep(std::move(*tables));
         mods::variants_applied(catalog);
-        pending_levels = mods::level_manifest_paths(catalog);
+        needed = pending_levels.keep(mods::level_manifest_paths(catalog), needed);
         applied.emplace();
         for (const auto &mod : catalog.mods) applied->push_back(mod.name);
         applied_levels.emplace();
@@ -491,7 +524,19 @@ std::string apply(bool reload_level) {
     return reload_level ? "Applying mods; the level reloads when they are ready, unless only maps changed."
                         : "Applying mods; they take effect at the next level load.";
 }
-bool take_reload() { return reload_ready.exchange(false); }
+void before_level_transition(unsigned next) noexcept {
+    try {
+        transitions_followed = true;
+        std::vector<PendingTable> due;
+        {
+            std::lock_guard lock(state_mutex);
+            due = pending_tables.take(next);
+        }
+        for (const auto &table : due)
+            if (auto problem = hand_over(table); !problem.empty())
+                set_status(std::move(problem) + "; restart the game to use what changed", logging::Level::warning);
+    } catch (...) {}
+}
 void set_current_level(std::string level) {
     std::lock_guard lock(state_mutex);
     if (current_level != level) current_level = std::move(level);
@@ -561,9 +606,13 @@ bool placed_at_launch(const std::string &name) {
     const auto named = [&](const mods::Mod &mod) { return _stricmp(mod.name.c_str(), name.c_str()) == 0; };
     return std::ranges::any_of(launch.mods, named);   // (a mod disabled at launch is in no part of the patch)
 }
-std::optional<std::vector<std::filesystem::path>> take_level_manifests() {
+PendingLevels::Snapshot level_manifests() {
     std::lock_guard lock(state_mutex);
-    return std::exchange(pending_levels, std::nullopt);
+    return pending_levels.current();
+}
+bool finish_level_manifests(const PendingLevels::Snapshot& read) {
+    std::lock_guard lock(state_mutex);
+    return pending_levels.finish(read);
 }
 std::filesystem::path level_mod_directory(std::string_view asset) {
     const auto same = [&](const std::string &level) {

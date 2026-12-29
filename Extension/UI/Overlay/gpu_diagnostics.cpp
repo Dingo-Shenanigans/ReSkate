@@ -1073,6 +1073,7 @@ void watch_draws(ID3D12GraphicsCommandList* list) noexcept {
 
 namespace {
 std::atomic<std::uint64_t> render_luid{};
+std::atomic<bool> render_shares_ram{};
 }
 
 bool render_adapter_luid(LUID& luid) noexcept {
@@ -1083,12 +1084,17 @@ bool render_adapter_luid(LUID& luid) noexcept {
     return true;
 }
 
+bool render_adapter_shares_ram() noexcept { return render_shares_ram.load(); }
+
 void record_gpu_identity(ID3D12Device* device) noexcept {
     static std::atomic<bool> recorded{};
     const auto error = GetLastError();
     if (device) {
         const auto luid = device->GetAdapterLuid();
         render_luid = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(luid.HighPart)) << 32) | luid.LowPart;
+        D3D12_FEATURE_DATA_ARCHITECTURE architecture{};
+        render_shares_ram = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &architecture, sizeof(architecture))) &&
+            architecture.UMA;
     }
     try {
         ComPtr<IDXGIFactory4> factory;
@@ -1105,7 +1111,8 @@ void record_gpu_identity(ID3D12Device* device) noexcept {
             dingosdk::crash_report::set_gpu(description.Description, driver);
             dingosdk::crash_report::set_gpu_breadcrumbs(gpu_breadcrumbs());
             dingosdk::logging::write(dingosdk::logging::Level::info, dingosdk::logging::Channel::graphics,
-                std::wstring(L"Graphics card: ") + description.Description + (driver.empty() ? L"" : L", driver " + driver) + L".");
+                std::wstring(L"Graphics card: ") + description.Description + (driver.empty() ? L"" : L", driver " + driver) +
+                (render_shares_ram ? L", its memory being the PC's RAM." : L"."));
         }
     } catch (...) {}
     SetLastError(error);

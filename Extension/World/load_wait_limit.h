@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <string>
 
 // Going back to a session marker, or leaving the replay editor, could leave the screen black for a
 // minute: the game waits there until everything round the skater is loaded at its highest quality,
@@ -13,7 +14,7 @@
 // what ReSkate's own teleports ask for, and loading has stood still for 3 s. They take low after 10 s,
 // and after 20 s go on without the textures if the rest is there; what is missing sharpens in view. That
 // is every teleport, and the end of a map's load too where the game gives it no more than 60 s; a
-// longer limit, 180 s for some maps, is left alone. A wait that the world meets in time ends as it
+// longer limit, 180 s for some maps, has its own rules below. A wait that the world meets in time ends as it
 // did. The log names what was behind each time. Meshes count as there once all of them are loaded, and
 // textures over 75%, even where the game still answers none for them.
 // Where the spot the skater goes to is known, a wait also ends once there is ground at it: after 5 s if
@@ -21,10 +22,17 @@
 // skater had just spawned waited out its whole 30 s because the game called a section of the map missing,
 // and the skater stood on the ground there right after (a player's log, 2026-12-22). With no ground there
 // yet, it goes on as before.
+// Loading can also stop for good short of low, with a model that never comes in. With the map's sections there and
+// nothing but meshes and textures behind, a wait ends once they have stood still for 10 s with a tenth of the meshes in,
+// and one with a longer limit once they have for 20 s. The clock restarts when either loaded share moves more
+// than two percentage points from where it started. Slower progress can still count as a stall. On the longer
+// waits, textures alone hold the screen for at most 30 s.
 namespace dingosdk::load_wait_limit {
 // Checks this build's code and hooks the waits' update; once. False when the build differs (the
 // game's own limits stay).
 bool install(std::uintptr_t base) noexcept;
 // A teleport to `spot` has just started: its black screen may end once there is ground there. Any thread.
 void going_to(const std::array<float, 3>& spot) noexcept;
+// What holds the screen now, and what of the world is not all there, for the log. Client thread.
+std::string holding();
 }

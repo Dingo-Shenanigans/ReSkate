@@ -192,8 +192,8 @@ inline constexpr Patch patches[]{
     // consumed by the following routine instead of folding 0x2000+ entries
     // onto stock slot 0x1fff.
     {0x03f60237, resource_lookup_clamp_before, resource_lookup_clamp_after},
-    // The fill helper receives owner+0x290410. The replacement loads the
-    // metadata end pointer at owner+0x11ab400, which is also the beginning of
+    // The fill helper receives owner+0x290300. The replacement loads the
+    // metadata end pointer at owner+0x11aae30, which is also the beginning of
     // the adjacent external per-resource byte flags.
     {0x03e898f3, resource_flags_fill_before, resource_flags_fill_after},
     // Buffer 4: mesh-group priority array (0x8000 -> 0x40000 bytes).
@@ -210,11 +210,11 @@ inline constexpr Patch patches[]{
 // Generated resource-flag stubs: the replaced priority/visibility reads, now
 // loading the external flag array from the metadata end pointer.
 inline constexpr std::array<std::uint8_t, 12> priority_stub_prefix{
-    0x49, 0x8b, 0x80, 0x30, 0xae, 0x1a, 0x01, // mov rax,[r8+0x11ab400]
+    0x49, 0x8b, 0x80, 0x30, 0xae, 0x1a, 0x01, // mov rax,[r8+0x11aae30]
     0x42, 0x0f, 0xb6, 0x04, 0x08              // movzx eax,byte ptr [rax+r9]
 };
 inline constexpr std::array<std::uint8_t, 11> visibility_stub_prefix{
-    0x48, 0x8b, 0x97, 0x30, 0xae, 0x1a, 0x01, // mov rdx,[rdi+0x11ab400]
+    0x48, 0x8b, 0x97, 0x30, 0xae, 0x1a, 0x01, // mov rdx,[rdi+0x11aae30]
     0x0f, 0xb6, 0x14, 0x0a                    // movzx edx,byte ptr [rdx+rcx]
 };
 inline constexpr std::array<std::uint8_t, 14> lod_entries_mesh_stub_prefix{

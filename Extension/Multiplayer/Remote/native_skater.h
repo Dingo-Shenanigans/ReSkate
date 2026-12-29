@@ -83,7 +83,6 @@ enum class PuppetSaving : std::uint8_t {
     far_components,
 };
 void set_puppet_saving(PuppetSaving saving, bool enabled) noexcept;
-bool puppet_saving(PuppetSaving saving) noexcept;
 // Client thread, for the current PeerScope slot, after show_remote: the player's distance in
 // metres to the nearer of the local skater and the camera (non-finite = unknown, treated as
 // near). Call it whenever the player's pose is sampled.

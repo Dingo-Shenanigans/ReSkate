@@ -4,6 +4,7 @@
 #include "trainer_gamestate.h"
 #include "trainer_jump.h"
 #include "trainer_presets.h"
+#include "trainer_search_wait.h"
 #include "trainer_session.h"
 #include "trainer_landing.h"
 #include "trainer_motion.h"
@@ -32,6 +33,7 @@
 #include <shlobj.h>
 #include <xinput.h>
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <cstring>
@@ -132,8 +134,6 @@ struct Motion {
 struct Boosts {
     float flip{1}, hippy{1}, nocomply{1}, boneless{1}, offboard{1}, cruise{};
 };
-// How long a new skater alone waits for a memory search: doubled while searches find nothing new.
-constexpr std::uint64_t class_skater_wait_low = 20000, class_skater_wait_high = 600000;
 struct State {
     bool loaded{}; // the store was read
     std::shared_ptr<const tuning::Model> model;
@@ -308,7 +308,6 @@ struct State {
         bool air_grinds_off{};             // the air grind reach is held at 0 now
         float lean{};                      // the lean in force, eased
         std::uint64_t reports{};           // physics-step reports told so far
-        std::uint64_t log_at{};
     } tr;
     float revert_boost{};            // 0: off
     float pump_power{1};             // x what pumping a transition gains
@@ -327,14 +326,8 @@ struct State {
     float flip_applied{1};                  // the flip speed the catch times were last set for
     float late_flip_applied{1};             // the factor the late flip's speed ends were last set for
     std::uint64_t class_entity{};           // the skater the last search was for
-    std::uint64_t class_research_after{};   // no new search before this, however many skaters come and go
     std::uint64_t class_creations{};        // the skaters the game had built at the last look
-    bool class_research_due{};              // a new skater came while a search could not start: look when it can
-    bool class_skater_due{};                // the same, for a new skater alone (nothing looked lost)
-    bool class_skater_judged{true};         // the search a new skater asked for has been compared with what was known
-    std::uint64_t class_skater_after{};     // no search for a new skater alone before this
-    std::uint64_t class_skater_wait{class_skater_wait_low};
-    std::uint64_t class_found{};            // class_search_found() before that search
+    SearchSchedule class_search;
     std::vector<std::size_t> class_entries; // the entries that are fields of those classes
     // A session whose host sets everyone's physics (session_physics.h): what the host shares
     // beyond its tuning, and what each class field holds for it. The player's own stand down.
@@ -1583,6 +1576,7 @@ void take_map_file() {
                                                 s.map_file.preset.size()));
     changed(false);
 }
+std::atomic<bool> left_level{};
 void enter_map(const std::string &level) {
     auto &s = state();
     s.map = level;
@@ -1597,13 +1591,13 @@ void enter_map(const std::string &level) {
     s.return_at = 0;
     s.profile_due = false;
     // A level brings fresh copies of the game's tuning classes: look for them once it has settled.
+    // Also discard an old walk here if the native transition hook was unavailable.
+    stop_finding_classes();
     s.class_search_at = level.empty() ? 0 : GetTickCount64() + 10000;
     s.class_search_tries = 0;
     s.class_search_seen = class_searches();
-    s.class_skater_wait = class_skater_wait_low;
-    s.class_skater_after = 0;
-    s.class_skater_due = false;
-    s.class_skater_judged = true;
+    s.class_search = {};
+    s.class_search.missing.asked(class_search_found());
     s.class_list_wanted = false;
     if (!level.empty()) {
         const auto found = s.maps.find(level);
@@ -2324,11 +2318,6 @@ constexpr float skate3_tr_lean = 0.6f, skate3_tr_carry = 1.0f, skate3_tr_drop = 
 // The sign of each stick axis the lean is sent on (`trainer transition leanframe <x> <y>`): the camera's axes as the
 // game reads the stick against them. Not measured yet.
 float lean_frame_x = 1.0f, lean_frame_y = 1.0f;
-bool transition_stock() {
-    auto &s = state();
-    return s.tr_lean == 0.0f && s.tr_carry == 0.0f && s.tr_unstick == 0.0f && s.tr_lockout == 0.0f && !s.tr_spine && s.tr_plant == 0.0f &&
-           std::ranges::all_of(s.tr_setting, [](std::int8_t mode) { return mode < 0; });
-}
 void reset_transition() {
     auto &s = state();
     s.tr_lean = s.tr_carry = s.tr_unstick = s.tr_lockout = s.tr_plant = 0.0f;
@@ -2820,6 +2809,12 @@ std::optional<int> slot_argument(const std::vector<std::string> &arguments, std:
 }
 } // namespace
 
+void before_level_transition(unsigned next) noexcept {
+    if (next != 3 && next != 14 && next != 22 && next != 24 && next != 25) return;
+    stop_finding_classes(); // the native handler can free the level before the next client tick
+    left_level.store(true);
+}
+
 void tick(std::uintptr_t base, std::uintptr_t client, bool playing, const std::string &level) noexcept {
     try {
         auto &s = state();
@@ -2828,7 +2823,9 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool playing, const std::s
         s.base = base;
         sync_session();
         s.boosts = boosts_in_force();
-        if (const auto key = ascii_lower(playing ? level : std::string{}); key != s.map) enter_map(key);
+        // A reload can return to the same map between two ticks.
+        const bool left = left_level.exchange(false);
+        if (const auto key = ascii_lower(playing ? level : std::string{}); key != s.map || (left && !key.empty())) enter_map(key);
         take_map_file();
         if (const auto key = ascii_lower(level); !key.empty() && key != s.waypoint_level) {
             s.waypoint_level = key;
@@ -2861,23 +2858,6 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool playing, const std::s
         (void)start_trick_heights(base);
         (void)start_state_holds(base);
         if (take_class_list_shown()) s.class_list_wanted = true;
-        // The search reads all of the game's writable memory, so it runs only for a player with
-        // a use for it: one of the classes' values or the flip speed is not the game's own
-        // (theirs, or a host's they skate with), or they have the list of every value open.
-        if (s.class_search_at && now >= s.class_search_at && playing && s.telemetry.skater && !finding_classes() &&
-            (s.class_list_wanted || classes_wanted())) {
-            // A level brings fresh copies, so only a search finished since it loaded counts. The
-            // skater's own classes arrive a little after the skater does: a search that came up
-            // empty is repeated, twice.
-            const bool have = class_searches() > s.class_search_seen && class_copies(0) != 0;
-            if (have || s.class_search_tries >= 3) {
-                s.class_search_at = 0;
-            } else {
-                ++s.class_search_tries;
-                s.class_search_at = now + 15000;
-                find_classes();
-            }
-        }
         flip_speed_in_use(s.boosts.flip != 1.0f || s.flip_advanced || s.flip_trick[late_flip_slot] != 1.0f || s.flip_flick || !s.flip_limit || underflip_in_force() != 1.0f ||
                           underflip_split_in_force() || plugin_flip_factor() != 1.0f);
         // The speed itself goes straight to the trick in the air (drive_flip_speed); the flip curves
@@ -2900,11 +2880,12 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool playing, const std::s
             for (const auto &e : s.entries)
                 if (e.class_field >= 0 && late_flip_speed(e.key)) want_class(e);
         }
-        (void)apply_classes();
+        // (Only in a level: the copies go with the one being left, and the next brings its own.)
+        if (playing) (void)apply_classes();
         // The game builds its tuning objects again with a new skater (a respawn, a teleport, a
         // session change) and they start at its own numbers: look again, but not in a flurry.
         {
-            const bool lost = refresh_classes(now);
+            const bool lost = playing && refresh_classes(now, s.flip_live);
             const auto entity = static_cast<std::uint64_t>(s.entity);
             bool new_skater = entity && s.class_entity && entity != s.class_entity;
             if (entity) s.class_entity = entity;
@@ -2915,30 +2896,34 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool playing, const std::s
                 new_skater = new_skater || s.class_creations != 0;
                 s.class_creations = creations;
             }
-            // A bail builds a new skater too, and most of those bring nothing new: a search that a
-            // new skater asked for and that found only what was known doubles the wait before the
-            // next one (a search reads all of the game's writable memory, for seconds).
-            if (!s.class_skater_judged && !s.class_search_at && !finding_classes()) {
-                s.class_skater_judged = true;
-                s.class_skater_wait = class_search_found() == s.class_found ? std::min(s.class_skater_wait * 2, class_skater_wait_high) : class_skater_wait_low;
-                s.class_skater_after = now + s.class_skater_wait;
+            // A bail builds a new skater too, and most of those bring nothing new; and something the game no
+            // longer has, or never had, stays lost however often it is looked for (SearchWait).
+            auto &search = s.class_search;
+            search.observe(lost, new_skater);
+            const bool wanted = classes_wanted();
+            if (!wanted) search.lost = search.respawn = false;
+            // The search reads all of the game's writable memory, so it runs only for a player with
+            // a use for it: one of the classes' values or the flip speed is not the game's own
+            // (theirs, or a host's they skate with), or they have the list of every value open.
+            if (s.class_search_at && now >= s.class_search_at && playing && s.telemetry.skater && !finding_classes() &&
+                (s.class_list_wanted || wanted)) {
+                // A level brings fresh copies, so only a search finished since it loaded counts. The
+                // skater's own classes arrive a little after the skater does: a search that came up
+                // empty is repeated, twice.
+                const bool have = class_searches() > s.class_search_seen && class_copies(0) != 0;
+                if (have || s.class_search_tries >= 3) {
+                    s.class_search_at = 0;
+                } else {
+                    ++s.class_search_tries;
+                    s.class_search_at = now + 15000;
+                    search.started();
+                    find_classes();
+                }
             }
-            s.class_research_due = s.class_research_due || lost;
-            s.class_skater_due = s.class_skater_due || new_skater;
-            if (!classes_wanted()) s.class_research_due = s.class_skater_due = false;
-            const bool for_lost = s.class_research_due && now >= s.class_research_after;
-            const bool for_skater = s.class_skater_due && now >= s.class_skater_after && now >= s.class_research_after;
-            if ((for_lost || for_skater) && !s.class_search_at && !finding_classes()) {
-                s.class_research_due = s.class_skater_due = false;
+            if (playing && search.pending() && !s.class_search_at && !finding_classes() && search.due(now, class_search_found())) {
                 s.class_search_seen = class_searches();
                 s.class_search_tries = 0;
                 s.class_search_at = now + 3000;
-                s.class_research_after = now + 20000;
-                if (!for_lost) {
-                    s.class_skater_judged = false;
-                    s.class_found = class_search_found();
-                    s.class_skater_after = now + s.class_skater_wait;
-                }
             }
         }
         set_trick_heights(s.boosts.nocomply, s.boosts.boneless);

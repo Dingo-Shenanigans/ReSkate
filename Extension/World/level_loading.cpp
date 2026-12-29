@@ -11,6 +11,7 @@
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/engine.h"
 #include "Engine/Game/Build/20260929/level_loading.h"
+#include "Engine/Game/Build/20260929/world_model.h"
 #include "Extension/Assets/map_download.h"
 #include "Extension/Boot/exit_watch.h"
 #include "Engine/Core/Debug/crash_report.h"
@@ -80,6 +81,24 @@ std::string level_hint(std::string_view destination) {
     }
 }
 
+// What of the last level "Starting server" still waits for. Two loads that stayed there for good (reports of
+// 2026-12) could not say. Only reads: the game's own checks take its locks, and change what they look at.
+std::string level_waits(unsigned state) {
+    if (state != 5) return {};
+    const auto base = observer().base;
+    std::uintptr_t resources{}, first{}, registry{};
+    std::uint32_t uses{1};
+    std::uint8_t pools{};
+    level_logging::LastLevel left;
+    if (!read(base + resource_manager, resources) || !resources || !read(resources + streamed_bundles_first, first) ||
+        !read(base + addr::world_model::level_registry, registry) || !registry ||
+        !read(registry + registry_step, left.step) || !read(base + renderer_module + renderer_pools_left, pools)) return {};
+    left.bundles = first != resources + streamed_bundles && read(first + streamed_bundle_uses, uses) && !uses;
+    left.meshes = pools & renderer_meshes_left;
+    left.textures = pools & renderer_textures_left;
+    const auto what = level_logging::still_there(left);
+    return what.empty() ? std::string{} : std::format("; of the last level, {} is still there", what);
+}
 bool snapshot(std::uintptr_t client, Sample& s) {
     auto& o = observer();
     std::uintptr_t vt{};
@@ -261,6 +280,13 @@ void transition(std::uintptr_t client, std::uint32_t next, std::uint32_t previou
     }
     SetLastError(outgoing_error);
 }
+bool matches(std::uintptr_t base, std::initializer_list<game::build::Fingerprint> contracts) noexcept {
+    for (const auto& contract : contracts) {
+        std::array<unsigned char, 32> actual{};
+        if (!read(base + contract.rva, actual) || actual != contract.bytes) return false;
+    }
+    return true;
+}
 bool compatible(std::uintptr_t base) noexcept {
     if (base < 0x10000 || base > highest - supported_build::game_image_size) return false;
     IMAGE_DOS_HEADER dos{};
@@ -269,11 +295,7 @@ bool compatible(std::uintptr_t base) noexcept {
         !read(base + dos.e_lfanew, nt) || nt.Signature != IMAGE_NT_SIGNATURE ||
         nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 || nt.OptionalHeader.SizeOfImage != supported_build::game_image_size)
         return false;
-    for (const auto& contract : {level_transition_contract, level_transition_caller_contract}) {
-        std::array<unsigned char, 32> actual{};
-        if (!read(base + contract.rva, actual) || actual != contract.bytes) return false;
-    }
-    return true;
+    return matches(base, {level_transition_contract, level_transition_caller_contract});
 }
 std::string native_callers() {
     const auto& o = observer();
@@ -393,6 +415,8 @@ bool start_level_loading_logging(std::uintptr_t base, BeforeLevelTransition befo
             return false;
         }
         o.progress.hint = &level_hint;
+        if (matches(base, {last_level_gone, streamed_bundles_gone, registry_gives_back, renderer_ready, renderer_registers}))
+            o.progress.waits = &level_waits;
         o.active.store(true);
         trace_disconnects();
         trace_state_requests();

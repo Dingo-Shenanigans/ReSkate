@@ -660,6 +660,7 @@ void networking(Session &s, const NativeFrame &local, std::uint64_t now) {
                 fetching_map_flag.store(false, std::memory_order_relaxed);
                 s.map = 0;
                 s.map_load_submitted = false;
+                map_load_submitted_us.store(0, std::memory_order_relaxed);
                 s.last_map_load_check = 0;
             }
             if (!s.join_destination.empty() && !p.destination.empty() && s.map != p.map) {
@@ -1194,11 +1195,11 @@ void networking(Session &s, const NativeFrame &local, std::uint64_t now) {
             if (s.mode == Mode::off) return;
             continue;
         }
-        const std::uint64_t handshake_timeout = p.map_authorized ? 180000000 : 8000000;
+        const std::uint64_t handshake_timeout = p.map_authorized ? map_fetch_policy::map_load_us : 8000000;
         const bool fetching_from_host = s.mode == Mode::join && p.member.id == s.host_id &&
             s.map_fetch_deadline && !map_fetch_policy::expired(s.map_fetch_deadline, now);
         if (p.handshaken && (s.travelling || p.travel_since)) {
-            if (p.travel_since && now - p.travel_since > 180000000) {
+            if (p.travel_since && now - p.travel_since > map_fetch_policy::map_load_us) {
                 disconnect(s, p.member.id, "A player could not finish loading the new map.");
                 if (s.mode == Mode::off) return;
             }

@@ -236,7 +236,7 @@ void find_state_objects(std::uintptr_t start, std::size_t size) noexcept {
             object.at.store(here, std::memory_order_relaxed);
         };
         const auto &filter = state_id_filter();
-        for (std::size_t i = 0; i + 0x20 < size / 4; ++i) {
+        for (std::size_t i = 0; i + state_object_reach / 4 < size / 4; ++i) {
             if (const auto h = (words[i] * 0x9e3779b1u) >> 20; !((filter[h >> 6] >> (h & 63)) & 1)) continue;
             for (auto *object : objects) look(*object, i);
             for (auto &object : grind_objects) look(object, i);

@@ -1,8 +1,11 @@
 #include "Extension/Input/native_input_source.h"
 #include "Extension/Input/native_menu_observation.h"
+#include "Extension/UI/Overlay/gpu_diagnostics.h"
 #include "Extension/UI/Overlay/input_capture.h"
 #include "Extension/Rendering/plugin_effects.h"
 #include "runtime_internal.h"
+#include "mesh_pool_policy.h"
+#include "Engine/Game/Build/20260929/mesh_pool.h"
 #include "Extension/Customization/developer_hoodie.h"
 #include "Extension/Customization/developer_board.h"
 #include "Extension/Assets/live_mods.h"
@@ -62,6 +65,7 @@
 #include "Extension/Skater/pad_flight.h"
 #include "Extension/Trainer/trainer.h"
 #include "Extension/World/level_loading.h"
+#include "Extension/World/load_wait_limit.h"
 #include "Extension/World/loading_screen.h"
 #include "Extension/Rendering/graphics_labels.h"
 #include <Windows.h>
@@ -74,8 +78,6 @@
 #include <cctype>
 #include <chrono>
 #include <iomanip>
-#include <thread>
-#include <optional>
 #include <sstream>
 #include <format>
 #include <thread>
@@ -141,19 +143,21 @@ void refresh_interactive_model(std::uintptr_t client, DWORD state, DWORD game_ty
 // - the in-game advertising (billboards served by EA's ad service, with a render pass that
 //   measures how long each was on screen) has nothing to show offline and still costs frame
 //   time: its three switches, the renderer's, the service's and the game's own;
-// Running under Wine on macOS (CrossOver), where hardware_concurrency() includes Efficiency
-// cores under Rosetta 2.
-bool under_macos_wine() noexcept {
-    static const bool macos = []() noexcept {
+// The system Wine runs on: "Linux" (Proton) or "Darwin" (macOS); empty on Windows.
+std::string_view wine_host() noexcept {
+    static const std::string_view name = []() noexcept {
         using HostVersion = void(__cdecl*)(const char**, const char**);
         const auto ntdll = GetModuleHandleW(L"ntdll.dll");
         const auto host = ntdll ? reinterpret_cast<HostVersion>(GetProcAddress(ntdll, "wine_get_host_version")) : nullptr;
         const char* sysname{};
         if (host) host(&sysname, nullptr);
-        return sysname && std::string_view(sysname) == "Darwin";
+        return sysname ? std::string_view(sysname) : std::string_view{};
     }();
-    return macos;
+    return name;
 }
+// Running under Wine on macOS (CrossOver), where hardware_concurrency() includes Efficiency
+// cores under Rosetta 2.
+bool under_macos_wine() noexcept { return wine_host() == "Darwin"; }
 // - the world-transform update, which grows with every remote player's entities, is split
 //   over more jobs than Game.cfg's 2 (left at 2 under Wine on macOS, where splitting the
 //   synchronous per-frame barrier across half the logical cores schedules barrier jobs onto
@@ -232,11 +236,12 @@ void apply_local_connection_timeouts() {
         }
     } catch (...) {}
 }
+// How many meshes the game may be waiting for at once while it streams, by how many threads there are to load
+// them. (TextureStreaming's MaxFrameTextureCreateCount and MaxFrameTextureCreateSize were set here too: they
+// have names in the game, but nothing in it reads them.)
 void apply_streaming_settings() {
     static int attempts = 0;
     static ULONGLONG next_attempt = 0;
-    static std::array<bool, 3> applied{};
-    static std::string results;
     if (attempts >= 120) return;
     const auto now = GetTickCount64();
     if (now < next_attempt) return;
@@ -244,45 +249,14 @@ void apply_streaming_settings() {
     try {
         const unsigned threads = std::thread::hardware_concurrency();
         const bool macos_wine = under_macos_wine();
-        std::array<std::pair<const char*, const char*>, 3> settings;
-        if (macos_wine || (threads > 0 && threads <= 4)) {
-            settings = {{
-                {"MeshStreaming.MaxPendingLoadCount", "8"},
-                {"TextureStreaming.MaxFrameTextureCreateCount", "16"},
-                {"TextureStreaming.MaxFrameTextureCreateSize", "12"},
-            }};
-        } else if (threads == 0 || threads <= 8) {
-            settings = {{
-                {"MeshStreaming.MaxPendingLoadCount", "12"},
-                {"TextureStreaming.MaxFrameTextureCreateCount", "32"},
-                {"TextureStreaming.MaxFrameTextureCreateSize", "20"},
-            }};
-        } else {
-            settings = {{
-                {"MeshStreaming.MaxPendingLoadCount", "16"},
-                {"TextureStreaming.MaxFrameTextureCreateCount", "64"},
-                {"TextureStreaming.MaxFrameTextureCreateSize", "32"},
-            }};
-        }
-        bool pending = false;
-        for (std::size_t i = 0; i < settings.size(); ++i) {
-            if (applied[i]) continue;
-            const auto result = dingosdk::change_named_setting(settings[i].first, settings[i].second, false);
-            if (result.starts_with("error: ")) {
-                pending = true;
-            } else {
-                applied[i] = true;
-                results += (results.empty() ? "" : " | ") + result;
-            }
-        }
-        if (!pending || ++attempts == 120) {
-            attempts = 120;
-            if (!results.empty())
-                dingosdk::logging::log(pending ? dingosdk::logging::Level::warning : dingosdk::logging::Level::info,
-                    dingosdk::logging::Channel::runtime,
-                    "Streaming catch-up settings ({} threads{}): {}",
-                    threads, macos_wine ? ", macOS Wine" : "", results);
-        }
+        const char* waiting = macos_wine || (threads > 0 && threads <= 4) ? "8" : threads <= 8 ? "12" : "16";
+        const auto result = dingosdk::change_named_setting("MeshStreaming.MaxPendingLoadCount", waiting, false);
+        const bool failed = result.starts_with("error: ");
+        if (failed && ++attempts < 120) return;
+        attempts = 120;
+        dingosdk::logging::log(failed ? dingosdk::logging::Level::warning : dingosdk::logging::Level::info,
+            dingosdk::logging::Channel::runtime, "Streaming catch-up setting ({} threads{}): {}",
+            threads, macos_wine ? ", macOS Wine" : "", result);
     } catch (...) {}
 }
 // The mesh streaming pool holds every render mesh the world has loaded, in video memory.
@@ -302,38 +276,50 @@ void apply_streaming_settings() {
 // with a big map and texture mods on top the game ran out of video memory (E_OUTOFMEMORY from
 // CreateCommittedResource on an RTX 4070 SUPER, 2026-10-04).
 // Since 2026-10-17 it is raised only for a custom map's load (mesh_pool_for_load): San Van fits
-// the game's own pool. And it is sized from the video memory free as the load starts, not from
+// the game's own pool, unless the player chose a size (player_kb). And it is sized from the video memory free for it, not from
 // the card: raised on every map by the card's size, 8 GB cards ran out of video memory creating
 // the 2 GB pool itself (E_OUTOFMEMORY from CreateHeap, the game's DirectX error box, on an RTX 4060
 // and an RX 7600). The card's size (size_kb) is only the fallback for a driver that reports no
 // budget.
 namespace mesh_pool {
-constexpr std::uint32_t stock_kb = 532960, most_kb = 3584u * 1024u, most_to_12gb_kb = 2048u * 1024u,
-                        most_macos_wine_kb = 1280u * 1024u;
+namespace policy = dingosdk::mesh_pool_policy;
+using policy::stock_kb, policy::most_kb, policy::most_shared_kb;
+constexpr std::uint32_t most_to_12gb_kb = 2048u * 1024u;
 static_assert((std::uint64_t{most_kb} + 24576u) * 1024u <= 0xffffffffull);
-struct Card { std::uint64_t memory{}; std::string name; LUID luid{}; };
-// The hardware adapter with the most dedicated memory: the one the game renders on (a laptop's
-// integrated GPU has little or none). The game's own dxgi.dll, so nothing new is loaded.
-Card largest_card() {
+// `limited`: the card reports gigabytes of its own, but they are the PC's RAM, and there is little of that: a Mac's under
+// Wine, a Steam Deck's (mesh_pool_policy.h). A custom map gets less there.
+struct Card { std::uint64_t memory{}; std::string name; LUID luid{}; policy::CardFacts facts; bool limited{}; };
+bool same_adapter(LUID a, LUID b) { return a.LowPart == b.LowPart && a.HighPart == b.HighPart; }
+// Prefer the device the game actually renders on. Before its LUID is known, or if it is not
+// enumerated, use the hardware adapter with the most dedicated memory (which can be zero).
+Card rendering_card(const LUID* render) {
     Card card;
+    card.limited = under_macos_wine();
     const auto module = GetModuleHandleW(L"dxgi.dll");
     using Create = HRESULT(WINAPI*)(REFIID, void**);
     const auto create = module ? reinterpret_cast<Create>(GetProcAddress(module, "CreateDXGIFactory1")) : nullptr;
     IDXGIFactory1* factory{};
     if (!create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) return card;
     IDXGIAdapter1* adapter{};
-    for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+    bool found = false;
+    for (UINT i = 0; SUCCEEDED(factory->EnumAdapters1(i, &adapter)); ++i) {
         DXGI_ADAPTER_DESC1 desc{};
-        if (SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
-            desc.DedicatedVideoMemory > card.memory) {
+        const bool hardware = SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE);
+        const bool rendering = hardware && render && same_adapter(desc.AdapterLuid, *render);
+        if (hardware && (!found || rendering || desc.DedicatedVideoMemory > card.memory)) {
+            found = true;
             card.memory = desc.DedicatedVideoMemory;
             card.luid = desc.AdapterLuid;
+            card.facts = {desc.VendorId, desc.DeviceId, desc.DedicatedVideoMemory, desc.SharedSystemMemory};
             card.name.clear();
             for (const auto* c = desc.Description; *c; ++c) card.name.push_back(*c < 128 ? static_cast<char>(*c) : '?');
         }
         adapter->Release();
+        if (rendering) break;
     }
     factory->Release();
+    if (MEMORYSTATUSEX status{sizeof(status)}; wine_host() == "Linux" && GlobalMemoryStatusEx(&status))
+        card.limited = policy::linux_shares_ram(card.facts) && policy::little_ram(status.ullTotalPhys);
     return card;
 }
 // A pool size in MB from the environment, in KiB (520 to 3584 MB); 0 when not set.
@@ -347,63 +333,100 @@ std::uint32_t size_from(const wchar_t* variable) {
 // RESKATE_MESH_POOL_MB: the pool's size for this session in MB, whatever the card and the map;
 // for finding what size a map that fails needs.
 std::uint32_t override_kb() { return size_from(L"RESKATE_MESH_POOL_MB"); }
-// RESKATE_MAP_MESH_POOL_MB: the player's size for custom maps, from the launcher (Settings, GAME).
+// RESKATE_MAP_MESH_POOL_MB: the player's size, from the launcher (Settings, GAME), for every map.
 // The automatic size is at most half the video memory free, which starves a big map on a small
 // card: on a 6 GB RTX 2060 a map with 6.6 GB of meshes got 1438 MB and took 77 s to show the
 // skater, and 15 s with 1600 MB (reported by its maker, 2026-11-16). Nothing checks that the card
-// has room for it. San Van keeps the game's own pool.
+// has room for it.
 std::uint32_t player_kb() { return size_from(L"RESKATE_MAP_MESH_POOL_MB"); }
 // What Windows lets this process use of the card's own memory now, and what it uses: the budget
-// (DXGI 1.4) and the current usage, in bytes. Nothing when the driver does not say.
-struct Budget { std::uint64_t budget{}, usage{}; };
-std::optional<Budget> budget_of(const Card& card) {
+// (DXGI 1.4) and the current usage, in bytes. Nothing when the driver does not say. `reported`: the
+// budget as Windows gives it, before budget_of limits it.
+struct Budget { std::uint64_t budget{}, usage{}, reported{}; };
+// A card with less memory of its own than this is an integrated GPU.
+constexpr std::uint64_t integrated_below = 1ull << 30;
+// Whether the card is an integrated GPU under Windows: by that, or by the game's own device, since the
+// BIOS can set gigabytes aside for one (2 to 8 GB on AMD's).
+bool integrated(const Card& card) {
+    return wine_host().empty() && (card.memory < integrated_below || dingosdk::overlay::render_adapter_shares_ram());
+}
+std::optional<Budget> budget_from(IDXGIAdapter3* adapter) {
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    if (!adapter || FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) || !info.Budget) return std::nullopt;
+    return Budget{info.Budget, info.CurrentUsage, info.Budget};
+}
+// The card's adapter, when it reports a budget; the caller lets go of it.
+IDXGIAdapter3* adapter_of(const Card& card) {
     const auto module = GetModuleHandleW(L"dxgi.dll");
     using Create = HRESULT(WINAPI*)(REFIID, void**);
     const auto create = module ? reinterpret_cast<Create>(GetProcAddress(module, "CreateDXGIFactory1")) : nullptr;
     IDXGIFactory1* factory{};
-    if (!create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) return std::nullopt;
-    std::optional<Budget> result;
+    if (!create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) return nullptr;
+    IDXGIAdapter3* found{};
     IDXGIAdapter1* adapter{};
-    for (UINT i = 0; !result && factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+    for (UINT i = 0; !found && SUCCEEDED(factory->EnumAdapters1(i, &adapter)); ++i) {
         DXGI_ADAPTER_DESC1 desc{};
         IDXGIAdapter3* three{};
-        if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.AdapterLuid.LowPart == card.luid.LowPart &&
-            desc.AdapterLuid.HighPart == card.luid.HighPart &&
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && same_adapter(desc.AdapterLuid, card.luid) &&
             SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&three))) && three) {
-            DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-            if (SUCCEEDED(three->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) && info.Budget)
-                result = Budget{info.Budget, info.CurrentUsage};
-            three->Release();
+            if (budget_from(three)) found = three;
+            else three->Release();
         }
         adapter->Release();
     }
     factory->Release();
+    return found;
+}
+std::optional<Budget> budget_of(const Card& card) {
+    // Kept for as long as it answers: the budget is looked at in every update while a map goes (mesh_pool_while_leaving), and
+    // finding the adapter takes a new DXGI factory, made through the overlay's hook. (Client thread.)
+    static IDXGIAdapter3* adapter{};
+    static LUID luid{};
+    auto result = same_adapter(luid, card.luid) ? budget_from(adapter) : std::nullopt;
+    if (!result) {
+        if (adapter) adapter->Release();
+        adapter = adapter_of(card);
+        luid = card.luid;
+        result = budget_from(adapter);
+    }
     // An integrated GPU's own memory is the PC's RAM, so its budget is only what the PC has free,
     // less room for the rest of the game. 2.1.1's out-of-memory exits (the game's E_OUTOFMEMORY,
     // 3,300 reports) were mostly 8 to 16 GB PCs with RAM and page file nearly full, and integrated
-    // GPUs whose custom-map pool had been set to 1.3 to 2.2 GB from that budget (2026-10-21).
+    // GPUs whose custom-map pool had been set to 1.3 to 2.2 GB from that budget (2026-10-21). (A map
+    // gets a certain size all the same while the page file has room: policy::integrated_kb.)
     // A translation layer (D3DMetal on macOS) can report a local budget larger than the adapter's
     // own dedicated memory (24 GB on an 11.8 GB adapter of a 16 GB Mac) while Wine's
     // GlobalMemoryStatusEx reports only free pages (1 to 1.8 GB, excluding macOS's inactive file
     // cache), which would clamp room to 0 and keep every custom map at 520 MB; cap the budget at
     // the adapter's memory instead.
-    constexpr std::uint64_t integrated_below = 1ull << 30, reserve = 2ull << 30;
     if (result && card.memory >= integrated_below)
         result->budget = (std::min)(result->budget, card.memory);
     if (MEMORYSTATUSEX status{sizeof(status)}; result && card.memory < integrated_below && GlobalMemoryStatusEx(&status)) {
         const auto spare = (std::min)(status.ullAvailPhys, status.ullAvailPageFile);
-        const auto room = spare > reserve ? spare - reserve : 0;
+        const auto room = spare > policy::kept_free ? spare - policy::kept_free : 0;
         result->budget = (std::min)(result->budget, result->usage + room);
     }
     return result;
 }
-// KiB for a custom map's pool from what is free now: half of it, the rest left for the map's
-// textures and whatever else loads with it. `current_kb` is the pool in use now, which the load
-// frees and makes again. Never under the game's own size nor over the engine's limit.
-std::uint32_t free_kb(const Budget& b, std::uint32_t current_kb) {
-    const auto used = b.usage > std::uint64_t{current_kb} * 1024 ? b.usage - std::uint64_t{current_kb} * 1024 : 0;
-    const auto free = b.budget > used ? b.budget - used : 0;
-    return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(free / 2 / 1024, stock_kb, most_kb));
+// What the PC's RAM and page file have left together, in bytes: what the process can still commit. 0 when Windows
+// does not say.
+std::uint64_t ram_and_page_file_left() {
+    MEMORYSTATUSEX status{sizeof(status)};
+    return GlobalMemoryStatusEx(&status) ? status.ullAvailPageFile : 0;
+}
+// The pool the game has now, in KiB: the size it was made with, and what it takes, which is that and its headroom. Both 0
+// while there is none; nothing when the game is not the one that keeps them there.
+struct Pool { std::uint32_t size_kb{}, whole_kb{}; };
+std::optional<Pool> in_use() {
+    namespace game = dingosdk::addr::mesh_pool;
+    const auto base = runtime().base;
+    static const bool known = matches(base + game::heap_use.rva, game::heap_use.bytes) &&
+                              matches(base + game::manager_use.rva, game::manager_use.bytes);
+    std::uintptr_t manager{}, heap{};
+    std::uint32_t size{}, whole{};
+    if (!known || !memory::peek(base + game::manager, manager) || !manager || !memory::peek(manager + game::heap, heap) ||
+        !memory::peek(manager + game::size, size) || !memory::peek(manager + game::whole, whole)) return std::nullopt;
+    return heap ? Pool{size / 1024, whole / 1024} : Pool{};
 }
 // The fallback, by the card's size, for a driver that reports no budget: 0 keeps the game's own.
 std::uint32_t size_kb(std::uint64_t memory) {
@@ -418,16 +441,33 @@ std::uint32_t size_kb(std::uint64_t memory) {
 // What the pool should be for the level loading or loaded now: 0 until a load asks (the game's
 // own value is left alone), then a custom map's size, the game's own for any other.
 std::uint32_t mesh_pool_wanted_kb = 0;
-// A custom map's load whose pool is measured again once the map it leaves has gone.
-bool mesh_pool_measure_again = false;
+// What the pool in use takes, for when the game's own numbers cannot be read (mesh_pool::in_use).
+std::uint32_t mesh_pool_made_kb = mesh_pool::stock_kb;
+// The load asked for last, as far as its pool goes.
+struct MeshPoolLoad {
+    mesh_pool::policy::Stage stage{};
+    bool by_budget{};              // sized from what is free, so measured again while the last map goes
+    std::uint64_t mesh_bytes{};    // the map's own meshes, 0 when not known
+    std::uint32_t first_kb{};      // the size set as it was asked for
+    // The last look while the last map went, in bytes: what was free of how much, with that map's pool (`last_kb`) still
+    // in use, and what RAM and page file had left.
+    std::uint64_t free{}, budget{}, left{};
+    std::uint32_t last_kb{};
+};
+MeshPoolLoad mesh_pool_load;
 // The most the custom map loading needs: the game's own pool and half as much again as its own
 // meshes take, every level of detail (the merge measures them: reskate-map-meshes.json). 0 when
 // that is not known, and half of what is free is all there is to go by.
 std::uint32_t mesh_pool_map_kb = 0;
 const mesh_pool::Card& mesh_pool_card() {
-    static const auto card = mesh_pool::largest_card();
+    static mesh_pool::Card card;
+    static LUID last_render{};
     static bool reported = false;
-    if (!reported) {
+    LUID render{};
+    const bool known = dingosdk::overlay::render_adapter_luid(render);
+    if (!reported || (known && !mesh_pool::same_adapter(last_render, render))) {
+        card = mesh_pool::rendering_card(known ? &render : nullptr);
+        last_render = render;
         reported = true;
         if (const auto chosen = mesh_pool::player_kb()) {
             dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
@@ -437,13 +477,17 @@ const mesh_pool::Card& mesh_pool_card() {
         } else {
             dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
                 "Mesh streaming pool: the game's own 520 MB for San Van; for a custom map, what its meshes need, "
-                "at most half the video memory free as it loads, on {} ({:.1f} GB).",
-                card.name.empty() ? std::string("an unknown card") : card.name, static_cast<double>(card.memory) / (1ull << 30));
+                "at most half the video memory free as it loads{}, on {} ({:.1f} GB, {:.1f} GB shared, {:04x}:{:04x}).",
+                card.limited ? std::format(" and {} MB, its memory being the PC's RAM", mesh_pool::most_shared_kb / 1024) : std::string(),
+                card.name.empty() ? std::string("an unknown card") : card.name, static_cast<double>(card.memory) / (1ull << 30),
+                static_cast<double>(card.facts.shared) / (1ull << 30), card.facts.vendor, card.facts.device);
         }
     }
     return card;
 }
-void set_mesh_pool(std::uint32_t kb, bool now_or_never) {
+// Whether it is set now. `now_or_never`: a load needs it, so the log says when it is not. `quietly`: one of several sizes in
+// a row, of which the log gets the last (mesh_pool_settled).
+bool set_mesh_pool(std::uint32_t kb, bool now_or_never, bool quietly = false) {
     static std::string last_result;
     try {
         const auto result = dingosdk::change_named_setting("MeshStreaming.PoolSize", std::to_string(kb), false);
@@ -451,13 +495,14 @@ void set_mesh_pool(std::uint32_t kb, bool now_or_never) {
             if (now_or_never)
                 dingosdk::logging::log(dingosdk::logging::Level::warning, dingosdk::logging::Channel::runtime,
                     "Mesh streaming pool not set for this load: {}", result);
-            return;
+            return false;
         }
-        if (result != last_result && !result.ends_with("(unchanged)"))
+        if (!quietly && result != last_result && !result.ends_with("(unchanged)"))
             dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
                 "Mesh streaming pool for this level: {}", result);
         last_result = result;
-    } catch (...) {}
+        return true;
+    } catch (...) { return false; }
 }
 // A custom map's own meshes, by its level (levels/game/<folder>/<folder>), as the merge measured
 // them; 0 when not known (a patch from before, or a map the merge could not read).
@@ -517,13 +562,20 @@ void keep() {
     } catch (...) {}
 }
 }
-// For a custom map with a budget: what it needs, at most half of what is free; and whether that
-// leaves it short, which brings the coarser levels of detail in sooner.
-std::uint32_t custom_pool_kb(const mesh_pool::Budget& budget, std::uint32_t current_kb, bool& short_of_room) {
-    const auto free = mesh_pool::free_kb(budget, current_kb);
-    short_of_room = mesh_pool_map_kb && free < mesh_pool_map_kb;
-    return mesh_pool_map_kb ? (std::min)(free, mesh_pool_map_kb) : free;
+// For a custom map with a budget: what it needs, at most half of what is free once the pool in use, which takes
+// `current_kb`, has been given back. On integrated graphics at least integrated_kb, by what RAM and page file have left.
+std::uint32_t custom_pool_kb(const mesh_pool::Card& card, const mesh_pool::Budget& budget, std::uint32_t current_kb, std::uint64_t left) {
+    namespace policy = mesh_pool::policy;
+    // (A limited card's limit is also that of a map whose meshes are not known.)
+    const auto free = (std::min)(policy::half_free_kb(budget.budget, budget.usage, current_kb),
+                                 card.limited ? mesh_pool::most_shared_kb : mesh_pool::most_kb);
+    const auto kb = mesh_pool_map_kb ? (std::min)(free, mesh_pool_map_kb) : free;
+    if (!mesh_pool::integrated(card)) return kb;
+    return (std::max)(kb, policy::integrated_kb(mesh_pool_load.mesh_bytes, current_kb,
+                                                policy::half_free_kb(budget.reported, budget.usage, current_kb), left));
 }
+// Whether a size leaves the custom map short of room, which brings the coarser levels of detail in sooner.
+bool short_of_room(std::uint32_t kb) { return mesh_pool_map_kb && kb < mesh_pool_map_kb; }
 // Just before a level load is submitted (the pools are re-created at its start, from the setting):
 // for a custom map, what its meshes need (mesh_pool_map_kb), at most half the video memory free
 // now (or by the card's size when the driver reports no budget); the game's own for any other.
@@ -531,39 +583,37 @@ std::uint32_t custom_pool_kb(const mesh_pool::Budget& budget, std::uint32_t curr
 // Measured here, the map being left still holds its textures and meshes: from one custom map to the
 // next the pool came out smaller each time (1846 MB down to 1253 MB over five maps on an 8 GB
 // RTX 5050), until The Mashup loaded to a black screen (2026-10-17). So a custom map's pool is
-// measured again at Starting level load (mesh_pool_after_leaving), which the pools' re-creation
-// comes after: it reads the new level's own data (FUN_14507a2d0).
+// measured again while that map goes (mesh_pool_while_leaving). (Until 2026-12-28 that was done at
+// Starting level load. The game has made the pool by then, so every map kept the first size.)
 // Half of what was free went to every custom map, however few meshes it has: most of the maps
 // measured had 25 to 70 MB of meshes, and reserved 1 to 2 GB of the card for them.
 void mesh_pool_for_load(bool custom, std::string_view level) {
-    mesh_pool_measure_again = false;
+    mesh_pool_load = {};
     mesh_pool_map_kb = 0;
     const auto& card = mesh_pool_card();
     std::uint32_t kb = mesh_pool::override_kb();
     std::string how = "RESKATE_MESH_POOL_MB";
-    bool short_of_room = false;
     if (!kb && custom) {
-        const auto bytes = map_mesh_bytes(level);
+        const auto bytes = mesh_pool_load.mesh_bytes = map_mesh_bytes(level);
         // Under Wine on macOS (CrossOver / D3DMetal), the adapter's reported dedicated memory
         // (11.8 GB on a 16 GB Mac) is carved out of unified system RAM alongside macOS, Wine and
         // the game's own 11 to 12 GB commit; sizing a custom map's pool at 520 MB + 0.5x its
         // all-LOD mesh bytes (up to 1,280 MB instead of 3,584 MB) gives heavy custom maps more
-        // than double the 520 MB base pool while saving 1.1 to 2.3 GB of unified RAM.
-        const bool macos_wine = under_macos_wine();
-        const auto map_most_kb = macos_wine ? mesh_pool::most_macos_wine_kb : mesh_pool::most_kb;
-        if (bytes) {
-            const auto extra_kb = macos_wine ? (bytes / 2 / 1024) : (bytes * 3 / 2 / 1024);
-            mesh_pool_map_kb = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
-                mesh_pool::stock_kb + extra_kb, mesh_pool::stock_kb, map_most_kb));
-        }
-        const auto current = mesh_pool_wanted_kb ? mesh_pool_wanted_kb : mesh_pool::stock_kb;
+        // than double the 520 MB base pool while saving 1.1 to 2.3 GB of unified RAM. A Steam Deck
+        // is such a PC too, and gets the same.
+        if (bytes) mesh_pool_map_kb = mesh_pool::policy::map_kb(bytes, card.limited);
         const auto needs = bytes ? std::format("its meshes {} MB, ", bytes >> 20) : std::string();
         if (const auto chosen = mesh_pool::player_kb()) {
             kb = chosen;
             how = needs + "the size set in the launcher";
         } else if (const auto budget = mesh_pool::budget_of(card)) {
-            kb = custom_pool_kb(*budget, current, short_of_room);
-            how = std::format("{}{} MB free of a {} MB budget", needs,
+            mesh_pool_load.by_budget = true;
+            const auto pool = mesh_pool::in_use();
+            const auto left = mesh_pool::ram_and_page_file_left();
+            kb = custom_pool_kb(card, *budget, pool ? pool->whole_kb : mesh_pool_made_kb, left);
+            const auto whose_memory = mesh_pool::integrated(card)
+                ? std::format("integrated graphics with {} MB of RAM and page file left, ", left >> 20) : std::string();
+            how = std::format("{}{}{} MB free of a {} MB budget", needs, whose_memory,
                               (budget->budget - (std::min)(budget->budget, budget->usage)) >> 20, budget->budget >> 20);
         } else {
             kb = (std::max)(mesh_pool::size_kb(card.memory), mesh_pool::stock_kb);
@@ -571,7 +621,7 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
             how = needs + "no budget reported: by the card's size";
         }
     }
-    lod_scale::lower(short_of_room, "its meshes need more than the card has room for");
+    lod_scale::lower(mesh_pool_load.by_budget && short_of_room(kb), "its meshes need more than the card has room for");
     if (!kb) {
         if (const auto chosen = mesh_pool::player_kb()) {
             kb = chosen;
@@ -583,42 +633,83 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
             how = "not a custom map";
         }
     }
-    mesh_pool_wanted_kb = kb;
-    mesh_pool_measure_again = custom && how.ends_with("budget");
+    mesh_pool_wanted_kb = mesh_pool_load.first_kb = kb;
+    mesh_pool_load.stage = mesh_pool::policy::Stage::leaving;
     dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
         "Mesh streaming pool for this load: {} MB ({}).", kb / 1024, how);
     set_mesh_pool(kb, true);
 }
-// The custom map's pool again, now that the map it left has gone: only ever larger than the first,
-// and never more than the map needs.
-void mesh_pool_after_leaving() {
-    mesh_pool_measure_again = false;
-    const auto budget = mesh_pool::budget_of(mesh_pool_card());
+// The custom map's pool again, at each update while the last map goes: never below the first size, and never more than
+// the map needs. The last map's pool is still in use then, and the game knows its size, so what is left over once it is
+// gone is known too. That ends as the game gives it up, late in Starting server: from then on there is no telling whether
+// it still counts (Engine/Game/Build/20260929/mesh_pool.h). By that time the rest of the last map has gone: in the logs
+// looked at, on an 8 GB card, 0.1 to 0.2 s before that state ended.
+void mesh_pool_while_leaving() {
+    auto& load = mesh_pool_load;
+    if (!load.by_budget) return;
+    const auto pool = mesh_pool::in_use();
+    if (!pool || !pool->whole_kb) return;
+    const auto& card = mesh_pool_card();
+    const auto budget = mesh_pool::budget_of(card);
     if (!budget) return;
-    bool short_of_room = false;
-    const auto kb = custom_pool_kb(*budget, mesh_pool_wanted_kb, short_of_room);
-    const auto free_mb = (budget->budget - (std::min)(budget->budget, budget->usage)) >> 20;
-    if (!short_of_room) lod_scale::lower(false, {});
-    if (kb <= mesh_pool_wanted_kb) {
-        dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
-            "Mesh streaming pool stays {} MB after the last map left ({} MB free of a {} MB budget).",
-            mesh_pool_wanted_kb / 1024, free_mb, budget->budget >> 20);
-        return;
+    // (An integrated GPU's budget is limited to the RAM that is free, budget_of. RAM that is full makes room into the page
+    // file: for whether both pools fit, `left` stands for that.)
+    load.budget = mesh_pool::integrated(card) ? budget->reported : budget->budget;
+    load.free = load.budget - (std::min)(load.budget, budget->usage);
+    load.left = mesh_pool::ram_and_page_file_left();
+    load.last_kb = pool->whole_kb;
+    const auto fits = custom_pool_kb(card, *budget, load.last_kb, load.left);
+    const auto kb = mesh_pool::policy::while_leaving_kb(load.first_kb, mesh_pool_wanted_kb, fits, load.last_kb, load.free, load.left);
+    if (kb != mesh_pool_wanted_kb && set_mesh_pool(kb, false, true)) mesh_pool_wanted_kb = kb;
+}
+// The last map has gone, and the new pool is made in the next frames.
+void mesh_pool_settled() {
+    auto& load = mesh_pool_load;
+    load.stage = mesh_pool::policy::Stage::making;
+    mesh_pool_made_kb = mesh_pool_wanted_kb;
+    if (load.by_budget) {
+        if (!short_of_room(mesh_pool_wanted_kb)) lod_scale::lower(false, {});
+        const auto seen = load.budget
+            ? std::format("{} MB free of a {} MB budget and {} MB in the last map's pool; {} MB of RAM and page file left",
+                          load.free >> 20, load.budget >> 20, load.last_kb / 1024, load.left >> 20)
+            : std::string("not measured while it left");
+        if (mesh_pool_wanted_kb > load.first_kb)
+            dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
+                "Mesh streaming pool for this load: {} MB once the last map left ({}).", mesh_pool_wanted_kb / 1024, seen);
+        else
+            dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
+                "Mesh streaming pool stays {} MB after the last map left ({}).", mesh_pool_wanted_kb / 1024, seen);
     }
-    dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
-        "Mesh streaming pool for this load: {} MB once the last map left ({} MB free of a {} MB budget).",
-        kb / 1024, free_mb, budget->budget >> 20);
-    mesh_pool_wanted_kb = kb;
-    set_mesh_pool(kb, true);
+    // Again, in case the graphics quality script has set the game's own value since.
+    set_mesh_pool(mesh_pool_wanted_kb, true);
+}
+// The pool the game made for this load: what the next one gives back, and for the log whether the size set was in time.
+void mesh_pool_look() {
+    const auto pool = mesh_pool::in_use();
+    if (pool && !pool->size_kb) return;   // not there yet
+    mesh_pool_load.stage = mesh_pool::policy::Stage::none;
+    if (!pool) return;
+    mesh_pool_made_kb = pool->whole_kb;
+    const bool as_set = pool->size_kb == mesh_pool_wanted_kb;
+    const auto budget = mesh_pool::budget_of(mesh_pool_card());
+    dingosdk::logging::log(as_set ? dingosdk::logging::Level::info : dingosdk::logging::Level::warning,
+        dingosdk::logging::Channel::runtime, "Mesh streaming pool in use: {} MB{}{}.", pool->size_kb / 1024,
+        as_set ? std::string() : std::format(", not the {} MB set for this load", mesh_pool_wanted_kb / 1024),
+        budget ? std::format(", with {} MB of video memory in use of a {} MB budget", budget->usage >> 20, budget->reported >> 20)
+               : std::string());
 }
 // Every tick: the graphics quality script sets the game's own value again whenever settings are
 // applied, so the wanted one is put back. `state` is the client state (client_state.h).
 void apply_mesh_streaming_pool(DWORD state) {
     (void)mesh_pool_card();
     if (!mesh_pool_wanted_kb) return;
-    if (mesh_pool_measure_again && state == 8) mesh_pool_after_leaving();   // Starting level load
-    // Past it without a tick there (the load is asked for while the old map is still active, 13).
-    else if (mesh_pool_measure_again && state >= 9 && state <= 12) mesh_pool_measure_again = false;
+    using mesh_pool::policy::Step;
+    switch (mesh_pool::policy::step(mesh_pool_load.stage, state)) {
+    case Step::measure: mesh_pool_while_leaving(); break;
+    case Step::settle: mesh_pool_settled(); break;
+    case Step::look: mesh_pool_look(); break;
+    case Step::nothing: break;
+    }
     static ULONGLONG next_check = 0;
     const auto now = GetTickCount64();
     if (now < next_check) return;
@@ -1332,21 +1423,25 @@ void update_model(std::uintptr_t client, TickState& frame) {
     // A live mod apply hands over the destinations its mods declare. A map
     // being played that is no longer among them (its mod disabled or deleted)
     // cannot stay loaded: the player goes to San Van.
-    bool left_map{}, manifests_applied{};
-    if (auto manifests = dingosdk::live_mods::take_level_manifests()) {
-        manifests_applied = true;
-        auto next = read_custom_levels(*manifests);
+    bool left_map{}, manifests_applied{}, reload{};
+    if (const auto manifests = dingosdk::live_mods::level_manifests()) {
+        // An exception while reading leaves these paths available to the next update.
+        auto next = read_custom_levels(manifests->paths);
         const auto listed = [&](const dingosdk::CustomLevelManifest& set) {
             return std::ranges::any_of(set.levels, [&](const auto& level) { return equals(level.asset, description.lm_level); });
         };
-        left_map = !description.lm_level.empty() && listed(r.custom_levels) && !listed(next);
-        r.custom_levels = std::move(next);
-        dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::level,
-            "Custom-level destinations after the live mod apply: {}.", r.custom_levels.levels.size());
+        const bool removed = !description.lm_level.empty() && listed(r.custom_levels) && !listed(next);
+        if (dingosdk::live_mods::finish_level_manifests(manifests)) {
+            manifests_applied = true;
+            left_map = removed;
+            reload = manifests->reload;
+            r.custom_levels = std::move(next);
+            dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::level,
+                "Custom-level destinations after the live mod apply: {}.", r.custom_levels.levels.size());
+        }
     }
     // Handed out with the manifests: once the merge is in, load the level being
     // played again ("Apply and reload level"), or San Van when that map is gone.
-    const bool reload = dingosdk::live_mods::take_reload();
     // In a session the map is reloaded where the player is, as their own business: the session is
     // told first, so it neither ends (a guest) nor moves everyone (a host, or a server's admin, whose
     // "load" would change the server's map).
@@ -1586,7 +1681,7 @@ void update_model(std::uintptr_t client, TickState& frame) {
             const bool content_confirmed = playable_destination || (manifest_sublevel ? manifest_description_active :
                 (sublevel_active && client_sublevel_present));
             const bool settled = r.transition_seen && (state == 13 || state == 21) && content_confirmed;
-            const bool timed_out = now - r.request_started >= 90000 && (state == 13 || state == 21) && local;
+            const bool timed_out = r.arrival.over(now, state) && local;
             const bool cancelled = state == 2 || state == 24 || state == 25 || dingosdk::texture_handle_limit::giving_up_load();
             if (settled || timed_out || cancelled) {
                 const bool destination_matched = settled && equals(description.level, r.last_request) &&
@@ -1619,6 +1714,8 @@ void update_model(std::uintptr_t client, TickState& frame) {
                         : (timed_out ? "Level load timed out: " : "Level load did not complete: ") + r.last_request,
                     matched ? dingosdk::ConsoleSeverity::success : dingosdk::ConsoleSeverity::warning);
                 r.requests.finish_load();
+                // (A load that does not come has no pool to be measured or looked at: the next one made is another map's.)
+                if (!settled) mesh_pool_load.stage = mesh_pool::policy::Stage::none;
                 dingosdk::loading_screen::cancel();
             }
         }
@@ -1677,10 +1774,9 @@ void update_model(std::uintptr_t client, TickState& frame) {
     }
     {
         std::lock_guard lock(r.mutex);
-        r.requests.submitted_load();
         r.transition_seen = false;
         r.requested_from = state;
-        r.request_started = now;
+        r.arrival = {};
         r.last_request = request->asset;
         r.last_start = request->start;
         r.last_lm_level = request->lm_level;
@@ -1702,13 +1798,44 @@ void update_model(std::uintptr_t client, TickState& frame) {
            "\",\"selection\":" + dingosdk::world_description_json(selected) + "}");
     dingosdk::multiplayer::host_map_change(request->asset + "|" + request->lm_level);
     {
-        // A custom map gets the raised mesh streaming pool; San Van the game's own.
+        // A custom map gets the raised mesh streaming pool; San Van the game's own, or the player's size.
         bool custom = selected_level->custom;
         for (const auto& level : catalog.levels)
             if (!request->lm_level.empty() && equals(level.asset, request->lm_level)) custom = custom || level.custom;
         mesh_pool_for_load(custom, request->lm_level);
     }
     submit_local(r.base, client, *request, selected_level->level_flag68);
+    // (Not before: an error on the way here ends a load the game was not asked for yet, RequestScheduler::interrupted.)
+    std::lock_guard lock(r.mutex);
+    r.requests.submitted_load();
+}
+// An error ended this update (UpdateFaults). Called on the way back to the game's own code, so nothing may get
+// out of here, though memory may be what ran out.
+void update_failed(Runtime& r, const char* what) noexcept {
+    const bool stopped = r.observer_failed.load();
+    using Result = UpdateFaults::Result;
+    const auto result = stopped ? Result::stop : r.update_faults.add(GetTickCount64());
+    const bool stop = result == Result::stop;
+    if (!stopped && result != Result::repeat) try {
+        dingosdk::logging::log(stop ? dingosdk::logging::Level::error : dingosdk::logging::Level::warning,
+            dingosdk::logging::Channel::runtime, "The client's update met an error, {}: {}.",
+            stop ? "the last of several, and stops: maps cannot be loaded until the game is started again" : "and goes on with the next one", what);
+    } catch (...) {}
+    if (!stop) {
+        std::lock_guard lock(r.mutex);
+        r.requests.interrupted();
+        if (!r.requests.loading()) mesh_pool_load.stage = mesh_pool::policy::Stage::none; // (as in update_model)
+        return;
+    }
+    if (!r.observer_failed.exchange(true)) try {
+        activity_line(dingosdk::ConsoleSource::runtime,
+            "Debug controller stopped after an observation error. See the runtime log.", dingosdk::ConsoleSeverity::error);
+    } catch (...) {}
+    std::lock_guard lock(r.mutex);
+    r.model.can_queue_load = false;
+    try { r.model.load_block_reason = "Debug controller stopped after a local observation error."; } catch (...) {}
+    ++r.model_revision;
+    r.requests.fault();
 }
 }
 void tick(std::uintptr_t client, std::uintptr_t update) {
@@ -1795,6 +1922,24 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
                 dingosdk::logging::log(dingosdk::logging::Level::debug, dingosdk::logging::Channel::music, "Trace: a menu of the game's is {}.", menu ? "up" : "no longer up");
             } catch (...) {}
         }
+        // A map's loading screen counts as a menu too. One that stays up says what it waits for: a player closes the game
+        // long before the game's own limit ends it. (Once it went down, a menu is the player's own.)
+        try {
+            constexpr std::array<std::uint64_t, 5> after{12'000, 25'000, 45'000, 90'000, 185'000};
+            static std::uint64_t level_since{}, up_since{};
+            static std::size_t told{};
+            const auto now = GetTickCount64();
+            if (!r.named_context_ready) level_since = up_since = told = 0;
+            else if (!level_since) level_since = now;
+            if (!menu && up_since) told = after.size();
+            if (menu && level_since && !up_since && now - level_since < 10'000) up_since = now;
+            if (menu && up_since && told < after.size() && now - up_since >= after[told]) {
+                ++told;
+                dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::level,
+                                       "Loading screen or menu still up {:.0f} s after the map came in: {}.", static_cast<double>(now - level_since) / 1000.0,
+                                       dingosdk::load_wait_limit::holding());
+            }
+        } catch (...) {}
         dingosdk::spotify_station::set_music_screen(menu);
     }
     dingosdk::spotify_station::tick();
@@ -1966,16 +2111,10 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
             dingosdk::multiplayer::tick_native_menu(r.base, loading);
         }
     }
-    catch (const std::exception&) {
+    catch (const std::exception& error) {
         if (r.engine_thread.load() == GetCurrentThreadId())
             dingosdk::native_input_source::tick(r.base, client, false);
-        if (!r.observer_failed.exchange(true)) activity_line(dingosdk::ConsoleSource::runtime,
-            "Debug controller stopped after an observation error. See the runtime log.", dingosdk::ConsoleSeverity::error);
-        std::lock_guard lock(r.mutex);
-        r.model.can_queue_load = false;
-        r.model.load_block_reason = "Debug controller stopped after a local observation error.";
-        ++r.model_revision;
-        r.requests.fault();
+        update_failed(r, error.what());
     }
 }
 }

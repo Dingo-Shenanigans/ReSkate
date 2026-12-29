@@ -39,9 +39,6 @@ template <std::size_t N> std::array<float, N> numbers(const Json& value, const c
     for (std::size_t i = 0; i < N; ++i) out[i] = number(value.at(i), what);
     return out;
 }
-std::string_view ease_name(Ease ease) noexcept {
-    return ease == Ease::linear ? "linear" : ease == Ease::step ? "step" : "smooth";
-}
 
 constexpr std::array<EditableJoint, 25> joints{{
     {board_joint, "Board", true},

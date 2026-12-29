@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <emmintrin.h>
 
 // The game can stream 20480 textures at once and hangs when a map and its mods need more
@@ -79,7 +80,8 @@ inline void priority_merge_chunk(float* dst, const float* base_src, std::size_t 
 // loses one either never finishes or crashes the game as its level is first drawn
 // (texture_streaming.h, full_check). So the load is given up as soon as it loses one, before its
 // level can be drawn; once for each load. If the client is not back at the menu (the title screen in
-// Startup, or the menu's level up) `stuck_ms` after that, leaving did not work, and the player is told.
+// Startup, or the menu's level up) `stuck_ms` after that, the player is told. It may still come: a slow
+// PC can take longer than that to unload a map, and one that is short of memory much longer.
 struct LoadWatch {
     static constexpr std::uint64_t stuck_ms = 15000;
     static constexpr unsigned active = 13, startup = 4; // Level active (a map, or the menu's own level); the title screen
@@ -126,12 +128,15 @@ struct LoadWatch {
 // (texture_handle_limit.cpp, give_up). So the menu is asked for only once the map is quiet: for
 // `settle_ms` no texture lost and no final answer given to the request list, and no batch of textures
 // in flight. Until then the title screen's own timer is held (`holding`), so the game does not load
-// the menu by itself either. A map still not quiet `settle_max_ms` after leaving is not going to be:
-// the menu is never loaded over it, and the player is told to close the game. A menu asked for and
-// not up `menu_up_max_ms` later is not coming either.
+// the menu by itself either. A map still not quiet `settle_max_ms` after the client came to the title
+// screen is not going to be: the menu is never loaded over it, and the player is told to close the game.
+// (Not after leaving: how long the client takes to unload the map and get there says nothing about that,
+// and on a slow PC it can be longer.) A menu asked for and not up `menu_up_max_ms` later may not be
+// coming, and the player is told (`slow`, once); on a slow PC it can still be loading, so it is not given
+// up on.
 struct MenuWait {
     static constexpr std::uint64_t settle_ms = 1000, settle_max_ms = 30000, menu_up_max_ms = 35000;
-    enum class Step { wait, menu, stuck };
+    enum class Step { wait, menu, slow, stuck };
 
     // Leaving: the time, and how many textures have gone without a slot and final answers have been
     // given since the game started.
@@ -150,20 +155,23 @@ struct MenuWait {
         if (lost_so_far != lost || answers_so_far != answers) lost = lost_so_far, answers = answers_so_far, since = now;
         batches = in_flight;
         if (!asked) {
-            if (title_screen && settled(now)) {
+            if (!title_screen) return Step::wait;
+            if (!title_at) title_at = now;
+            if (settled(now)) {
                 asked = true;
                 asked_at = now;
                 return Step::menu;
             }
-            if (now < left_at + settle_max_ms) return Step::wait;
-        } else if (menu_up) {
+            if (now < *title_at + settle_max_ms) return Step::wait;
             over = true;
-            return Step::wait;
-        } else if (now < asked_at + menu_up_max_ms) {
-            return Step::wait;
+            return Step::stuck;
         }
-        over = true;
-        return Step::stuck;
+        if (menu_up) over = true;
+        else if (!told_slow && now >= asked_at + menu_up_max_ms) {
+            told_slow = true;
+            return Step::slow;
+        }
+        return Step::wait;
     }
     bool settled(std::uint64_t now) const noexcept { return now >= since + settle_ms && batches == 0; }
     // The title screen's timer is held from leaving until the menu is asked for, and for good when it
@@ -171,7 +179,8 @@ struct MenuWait {
     bool holding() const noexcept { return left && !asked; }
 
     std::uint64_t left_at{}, asked_at{}, since{}, lost{};
+    std::optional<std::uint64_t> title_at; // when the client came to the title screen
     std::uint32_t answers{}, batches{~0u};
-    bool left{}, asked{}, over{};
+    bool left{}, asked{}, told_slow{}, over{};
 };
 }

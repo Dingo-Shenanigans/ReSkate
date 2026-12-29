@@ -108,7 +108,7 @@ static_assert(raised_slots % 8 == 0 && raised_floats % 4 == 0 && lists_begin % 8
 // The renderer's object: four blocks of floats from +0x40, then its fields.
 inline constexpr std::uint32_t renderer_blocks = 0x40;
 inline constexpr std::uint32_t renderer_stock_fields = renderer_blocks + 4 * stock_count * 4;   // 0x50040
-inline constexpr std::uint32_t renderer_raised_fields = renderer_blocks + 4 * raised_count * 4; // 0x80000
+inline constexpr std::uint32_t renderer_raised_fields = renderer_blocks + 4 * raised_count * 4; // 0x100000
 static_assert(renderer_stock_fields == 0x50040 && renderer_raised_fields % 16 == 0);
 // layer * count + 0x10, in floats: twelve bytes either way.
 struct Rewrite {

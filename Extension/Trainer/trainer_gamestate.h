@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -29,8 +30,10 @@ struct FlipState {
     explicit operator bool() const noexcept { return speed_at != 0; }
 };
 FlipState read_flip_state(std::uintptr_t base, std::uintptr_t entity) noexcept;
-// The state objects are loaded with a level: the memory search (trainer_classes.cpp) hands
-// every region it reads to this, which keeps the ones it knows. True once both are known.
+// The state objects are loaded with a level: the memory search (trainer_classes.cpp) hands what
+// it reads to this, a part at a time, and it keeps the ones it knows. One that begins in the last
+// `state_object_reach` bytes of a part is not looked for. True once both are known.
+inline constexpr std::size_t state_object_reach = 0x80;
 void find_state_objects(std::uintptr_t start, std::size_t size) noexcept;
 bool flip_states_found() noexcept;
 bool write_flip_speed(const FlipState &state, float speed) noexcept;

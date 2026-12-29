@@ -26,7 +26,9 @@ struct CustomLevelManifest {
 // Parse a mod's or the Patch folder's reskate-levels.json. Invalid input
 // fails closed: no partial set of destinations is returned.
 CustomLevelManifest parse_custom_level_manifest(std::string_view text) noexcept;
-CustomLevelManifest read_custom_level_manifest(const std::filesystem::path& path) noexcept;
+// A bad file is reported in issue. Allocation failures propagate so a live apply can retry
+// the same set of files without mistaking a missing result for a removed map.
+CustomLevelManifest read_custom_level_manifest(const std::filesystem::path& path);
 
 // Combines manifests in priority order, so one folder per mod can each declare
 // destinations. The earlier manifest wins when two declare the same asset, and

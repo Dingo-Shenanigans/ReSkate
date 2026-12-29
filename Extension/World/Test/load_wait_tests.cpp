@@ -20,6 +20,9 @@ int main() {
         check(quality_taken(high, 20.0f, false, true, false, false) == none, "then textures are not waited for");
         check(quality_taken(high, 20.0f, true, true, false, false) == none, "standing still or not");
         check(quality_taken(low, 60.0f, false, false, false, false) == low, "with the ground or meshes missing it goes on for low");
+        check(long_quality_taken(high, 29.9f, true) == high, "a longer wait keeps textures too at first");
+        check(long_quality_taken(high, 30.0f, true) == none, "then they do not hold it");
+        check(long_quality_taken(high, 170.0f, false) == high, "the map or its meshes hold it to the end");
         check(quality_taken(high, 4.9f, false, false, true, true) == high, "ground at the spot is not enough at once");
         check(quality_taken(high, 5.0f, false, false, true, true) == none, "after 5 s it is, with loading at a stand still");
         check(quality_taken(low, 5.0f, false, false, true, true) == none, "for a wait that asks for low too");
@@ -137,6 +140,46 @@ int main() {
             check(!hold(std::nanf(""), 0.4f, 80), "a share that is no number is never still");
             clock.reset();
             check(!clock.step(1.0f, 0.4f, 60.0f) && !clock.step(1.0f, 0.4f, 60.0f), "a stall of the game is not one of the loading");
+        }
+        {
+            // A join whose meshes stop halfway, with everything but them and the textures there (a player's log, 2026-12-29).
+            StallClock clock;
+            float black{};
+            const auto wait = [&](float meshes, float seconds) {
+                for (float gone = 0.0f; gone < seconds; gone += frame) {
+                    clock.step(meshes, 1.0f, frame);
+                    black += frame;
+                    if (stuck(clock.still(), stuck_for, meshes, true, Ground::unknown)) return true;
+                }
+                return false;
+            };
+            check(!wait(0.1f, 2.0f) && !wait(0.3f, 2.0f), "while the meshes come in the wait goes on");
+            check(!wait(0.5f, 9.0f), "a pause is not the end of the loading");
+            check(wait(0.5f, 60.0f) && black < 15.0f, "meshes that stay at half do not hold the screen for the game's whole minute");
+            check(!stuck(clock.still(), long_stuck_for, 0.5f, true, Ground::unknown), "a map with a longer limit is given longer");
+            check(!stuck(60.0f, stuck_for, 0.5f, false, Ground::unknown), "without the map's sections, or with another part behind, the wait goes on");
+            check(!stuck(60.0f, stuck_for, 0.5f, true, Ground::missing) && stuck(60.0f, stuck_for, 0.5f, true, Ground::there),
+                  "so it does for a spot with no ground yet");
+            clock.reset();
+            check(!wait(0.0f, 60.0f), "a disk that has not come to the first of the meshes: nothing to see yet, the wait goes on");
+            check(!stuck(60.0f, stuck_for, 0.09f, true, Ground::there) && !stuck(60.0f, long_stuck_for, 0.09f, true, Ground::unknown),
+                  "nor with hardly any of them in");
+            check(stuck(60.0f, stuck_for, 0.1f, true, Ground::unknown) && !stuck(60.0f, stuck_for, std::nanf(""), true, Ground::unknown),
+                  "a tenth of them is enough, a share that is no number is not");
+            clock.reset();
+            float meshes{};
+            bool ended{};
+            for (int i = 0; i < 1600; ++i) {
+                clock.step(meshes += 0.0005f, 1.0f, frame);
+                ended = ended || stuck(clock.still(), stuck_for, meshes, true, Ground::unknown);
+            }
+            check(!ended, "a slow PC that needs minutes for the meshes keeps its time");
+            clock.reset();
+            clock.step(0.1f, 1.0f, frame);
+            for (int i = 1; i <= 10; ++i) clock.step(0.1f + 0.0019f * static_cast<float>(i), 1.0f, 1.0f);
+            check(stuck(clock.still(), stuck_for, 0.119f, true, Ground::unknown), "less than two percentage points can count as a stall");
+            clock.step(0.121f, 1.0f, frame);
+            check(clock.still() == 0.0f, "more than two percentage points starts the clock again");
         }
         std::puts("load wait tests passed");
         return 0;

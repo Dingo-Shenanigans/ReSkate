@@ -1,5 +1,6 @@
 #pragma once
 #include "request_scheduler.h"
+#include "update_faults.h"
 #include "Engine/Core/Console/console_activity.h"
 #include "Engine/Core/Platform/memory.h"
 #include "Engine/Game/Build/addresses.h"
@@ -8,6 +9,7 @@
 #include "Engine/Game/Input/controller_bindings.h"
 #include "Engine/Game/Settings/named_settings.h"
 #include "Engine/Game/World/custom_level_manifest.h"
+#include "Engine/Game/World/load_completion.h"
 #include "Engine/Game/World/world_model.h"
 #include "Extension/Multiplayer/Session/session.h"
 #include "Extension/UI/Overlay/overlay.h"
@@ -88,12 +90,14 @@ struct Runtime {
     // startup commands (queue_menu_bam): the startup commands drop it rather than load it again.
     bool startup_map_taken{};
     std::atomic<bool> observer_failed{};
+    UpdateFaults update_faults; // game thread only
     // Refreshed with the 500 ms world model; the spectate camera reads it every tick.
     bool spectate_ready{};
     std::uintptr_t spectate_client{};
     std::atomic<DWORD> engine_thread{};
     DWORD previous_state{~DWORD{0}}, requested_from{13};
-    ULONGLONG next_model{}, request_started{};
+    ULONGLONG next_model{};
+    dingosdk::ArrivalWait arrival; // of the load asked for last
     std::string last_request, last_start, last_lm_level, last_lm_start, last_level, load_result, last_sublevels;
     std::string multiplayer_map;
     // Game thread only. The native level registry changes only with a mod apply

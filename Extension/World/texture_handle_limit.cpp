@@ -715,6 +715,9 @@ constexpr const char* card_label = "TEXTURES";
 constexpr const char* cannot_leave =
     "It needs more textures than the game can hold, so it cannot load, and the game cannot go back to the menu from here. Close "
     "the game, turn off some mods and start it again.";
+constexpr const char* slow_to_leave =
+    "It needs more textures than the game can hold, so it was stopped. The game is taking long to go back to the menu. If it does "
+    "not get there, close the game, turn off some mods and start it again.";
 
 // The game's own way out: the connection closes as when its world stops answering, and the client goes
 // to Lost connection, which a client only reaches by itself from a level that is up: there it unloads
@@ -777,10 +780,23 @@ void give_up(std::uintptr_t client, unsigned state, std::uint64_t lost) noexcept
         leave_now(client);
     }
 }
-// A given-up load still loading well after (LoadWatch::stuck_ms), a given-up map that never goes quiet
-// (MenuWait::settle_max_ms) or a menu not up long after it was asked for (MenuWait::menu_up_max_ms):
-// the game cannot go back, and the player is told to close it. Until the menu is asked for, the title
-// screen's timer stays held (MenuWait::holding), so the menu never loads over the map.
+// A given-up load the client has not left well after (LoadWatch::stuck_ms), or a menu not up long after it
+// was asked for (MenuWait::menu_up_max_ms): the player is told, and the way back goes on. On a slow PC both
+// only take longer, and given up on here the title screen's timer would have stayed held for good, the
+// lost textures would have been waited for again, and the menu's load would have lost the slots kept for it.
+void say_slow(unsigned state, std::uint64_t seconds) noexcept {
+    try {
+        logging::log(logging::Level::warning, logging::Channel::runtime,
+            "Texture streaming: the client is in {} {} s after the load was given up, not back at the menu yet.", client_state_name(state), seconds);
+        if (!told_cannot_leave) {
+            told_cannot_leave = true;
+            overlay::show_message(stopped_title, slow_to_leave, card_label);
+        }
+    } catch (...) {}
+}
+// A given-up map that never goes quiet (MenuWait::settle_max_ms): the game cannot go back, and the player is
+// told to close it. The title screen's timer stays held (MenuWait::holding), so the menu never loads over the
+// map.
 void say_stuck(unsigned state, std::uint64_t seconds) noexcept {
     returning = false;
     giving_up.store(false);
@@ -790,11 +806,10 @@ void say_stuck(unsigned state, std::uint64_t seconds) noexcept {
         logging::log(logging::Level::error, logging::Channel::runtime,
             "Texture streaming: the client is in {} {} s after the load was given up, not back at the menu; it cannot go back to it.",
             client_state_name(state), seconds);
-        if (!told_cannot_leave) {
-            told_cannot_leave = true;
-            overlay::notify(overlay::NoticeLevel::error, stopped_title, cannot_leave);
-            overlay::show_message(stopped_title, cannot_leave, card_label);
-        }
+        // (Also where it was said to be slow: this is what became of it.)
+        told_cannot_leave = true;
+        overlay::notify(overlay::NoticeLevel::error, stopped_title, cannot_leave);
+        overlay::show_message(stopped_title, cannot_leave, card_label);
     } catch (...) {}
 }
 #if defined(DINGOSDK_DEV_TOOLS)
@@ -834,7 +849,7 @@ void tick(std::uintptr_t client) noexcept {
         if (client_state == LoadWatch::active) level_was_up = true;
         switch (watch.step(now, client_state, skipped)) {
         case LoadWatch::Step::give_up: give_up(client, client_state, watch.lost(skipped)); break;
-        case LoadWatch::Step::stuck: say_stuck(client_state, LoadWatch::stuck_ms / 1000); break;
+        case LoadWatch::Step::stuck: say_slow(client_state, LoadWatch::stuck_ms / 1000); break;
         case LoadWatch::Step::nothing: break;
         }
         // The title screen's timer never runs out by itself while the given-up map may still be loading.
@@ -880,17 +895,16 @@ void tick(std::uintptr_t client) noexcept {
                     } catch (...) {}
                 }
                 break;
+            case MenuWait::Step::slow: say_slow(client_state, (now - given_up_at) / 1000); break;
             case MenuWait::Step::stuck:
-                if (!menu_wait.asked) {
-                    try {
-                        logging::log(logging::Level::error, logging::Channel::runtime,
-                            "Texture streaming: the given-up map was still loading {} s after the client left it ({}); the menu is not "
-                            "loaded over it.",
-                            MenuWait::settle_max_ms / 1000,
-                            batches == ~0u ? std::string("its batches in flight could not be read") :
-                                             std::to_string(batches) + " batch(es) of textures in flight");
-                    } catch (...) {}
-                }
+                try {
+                    logging::log(logging::Level::error, logging::Channel::runtime,
+                        "Texture streaming: the given-up map was still loading {} s after the client came to the title screen ({}); the "
+                        "menu is not loaded over it.",
+                        MenuWait::settle_max_ms / 1000,
+                        batches == ~0u ? std::string("its batches in flight could not be read") :
+                                         std::to_string(batches) + " batch(es) of textures in flight");
+                } catch (...) {}
                 say_stuck(client_state, (now - given_up_at) / 1000);
                 break;
             case MenuWait::Step::wait: break;
