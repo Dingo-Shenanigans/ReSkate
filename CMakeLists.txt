@@ -267,6 +267,12 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS)
     add_executable(dingosdk_multiplayer_prediction_tests
         Extension/Multiplayer/Test/prediction_tests.cpp Extension/Multiplayer/Net/protocol.cpp Extension/Multiplayer/Remote/playback_buffers.cpp)
     add_test(NAME multiplayer_prediction COMMAND dingosdk_multiplayer_prediction_tests)
+    # A board a plugin tows (reskate.board.set), as the others get it: past the reach limits, and played back.
+    add_executable(dingosdk_sent_board_tests Extension/Skater/Test/sent_board_tests.cpp Extension/AnimationStudio/anim_core.cpp
+        Extension/Multiplayer/Net/protocol.cpp Extension/Multiplayer/Remote/playback_buffers.cpp)
+    target_include_directories(dingosdk_sent_board_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(dingosdk_sent_board_tests PRIVATE dingosdk_json)
+    add_test(NAME sent_board COMMAND dingosdk_sent_board_tests)
     # The shader's allocators and the copies' in rings of their own (allocator_rings.h): the copies never leave the shader none.
     # Plain C++ with no D3D12, so it runs on Linux too, unlike the overlay's other tests.
     add_executable(dingosdk_allocator_rings_tests Extension/UI/Overlay/Test/allocator_rings_tests.cpp)

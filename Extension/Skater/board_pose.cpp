@@ -6,6 +6,7 @@
 #include "Extension/AnimationStudio/pose_math.h"
 #include "Extension/Multiplayer/Remote/native_pose_layout.h"
 #include "Extension/Multiplayer/Remote/native_skater.h"
+#include "Extension/Skater/sent_board.h"
 #include "Extension/Skater/skater_animation.h"
 #include <Windows.h>
 #include <algorithm>
@@ -26,7 +27,7 @@ using anim_studio::conjugate;
 using anim_studio::multiply;
 using anim_studio::normalised;
 using anim_studio::rotate;
-constexpr int place_bone = 1;
+constexpr int place_bone = 1, mount_bone = 2;
 constexpr std::uintptr_t highest_user = 0x00007fffffffffffULL;
 bool peek(std::uintptr_t address, void* out, std::size_t size) noexcept {
     if (address < 0x10000 || address > highest_user - size) return false;
@@ -129,6 +130,14 @@ std::atomic<std::uint32_t> hidden_from_all{};
 // The bones sized (scale) the same way, and each one's size, so the others see them too.
 std::atomic<std::uint32_t> sized_bones{};
 std::array<std::array<std::atomic<float>, 3>, bones> sized_to{};
+// The deck's mount as a plugin has it drawn (set), and as the game had it then, so the others are sent the
+// board there (sent_board.h). On the client thread alone, as set, clear and the filter are: the render hook
+// leaves the plugins' board out of a frame when it finds the lock taken.
+struct SentMount {
+    Wanted drawn;
+    Bone own;
+};
+std::optional<SentMount> sent_mount;
 // How every board is fitted (fit): the baseplates held on the deck, and the wheels' spread. Read by
 // the render hook without the lock; the owner is under it.
 std::atomic<bool> fitted{}, fit_plates{};
@@ -175,12 +184,25 @@ void refresh_any(Shared& s) {
         sized |= 1u << b;
     }
     sized_bones.store(sized, std::memory_order_release);
+    if (const auto mount = s.wanted.find(mount_bone); mount != s.wanted.end() && !mount->second.hidden)
+        sent_mount = SentMount{mount->second, s.drawn ? (*s.drawn)[mount_bone] : Bone{}};
+    else sent_mount.reset();
 }
-// The local skater's pose as it is sent: the bones hidden from everyone out of sight in it too, and the
-// sized ones at their sizes, as they are drawn here (each player's game then holds the sizes to the
-// session's bone scale limit: limit_bone_scale, protocol.h). board[0] is the board entity's place in
-// the world, then its rig's bones from 0.
+// The local skater's pose as it is sent: the deck's mount where a plugin has it, the bones hidden from
+// everyone out of sight in it too, and the sized ones at their sizes, as they are drawn here (each player's
+// game then holds the sizes to the session's bone scale limit: limit_bone_scale, protocol.h). board[0] is
+// the board entity's place in the world, then its rig's bones from 0.
 void on_sent_pose(std::uintptr_t, multiplayer::Pose& pose) noexcept {
+    if (sent_mount && pose.board.size() > static_cast<std::size_t>(mount_bone + 1)) {
+        const auto& [want, own] = *sent_mount;
+        Mount drawn{want.position, want.rotation};
+        if (want.space == Space::world) {
+            const auto& place = pose.board[static_cast<std::size_t>(place_bone + 1)];
+            const auto back = conjugate(normalised(place.rotation));
+            drawn = {rotate(back, sub(want.position, place.position)), normalised(multiply(back, want.rotation))};
+        }
+        send_mount(pose, drawn, {own.position, own.rotation});
+    }
     const auto bits = hidden_from_all.load(std::memory_order_acquire);
     const auto sized = sized_bones.load(std::memory_order_acquire);
     if (!bits && !sized) return;

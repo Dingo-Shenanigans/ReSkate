@@ -27,6 +27,7 @@ enum class Space { local, world };
 inline constexpr int bones = 16, first_writable = 2;
 
 // Client thread. One owner holds the local board's bones at a time; empty when taken, else why not.
+// A board drawn elsewhere by its deck's mount (2), however far, is there for the other players too (sent_board.h).
 std::string set(std::string_view owner, int bone, const Bone& value, Space space);
 // `everyone`: hidden from the other players too (the board as you are sent: Extension/Multiplayer/
 // Remote/native_skater.h's sent pose filter), not only on this screen.
