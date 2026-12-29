@@ -49,7 +49,8 @@ inline constexpr std::uint32_t quality_none = 0, quality_low = 1, quality_high =
 inline constexpr const char* mesh_provider = "MeshStreamingLoadStateProvider";
 inline constexpr const char* texture_provider = "TextureStreamingLoadStateProvider";
 inline constexpr std::uint32_t mesh_streaming = 0x7703180, mesh_counter = 0x11ab008, mesh_copies = 0x11ab00c,
-                               mesh_copy_size = 8, mesh_share = 4;
+                               mesh_copy_size = 8, mesh_enabled = 0, mesh_forced_done = 1, mesh_all_done = 2,
+                               mesh_share = 4;
 inline constexpr std::uint32_t texture_streaming = 0x76e92e0, texture_counter = 0x24e598, texture_copies = 0x24e59c,
                                texture_copy_size = 0x18, textures_wanted = 8, textures_loaded = 0xc, textures_waiting = 0x10;
 inline constexpr std::uint32_t mesh_share_use = 0x5efe5e, texture_share_use = 0x5eff1c, texture_counts_use = 0x5f0b40;

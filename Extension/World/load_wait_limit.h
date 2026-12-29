@@ -22,6 +22,9 @@
 // skater had just spawned waited out its whole 30 s because the game called a section of the map missing,
 // and the skater stood on the ground there right after (a player's log, 2026-12-22). With no ground there
 // yet, it goes on as before.
+// Loading can also stop for good short of low, with a model that never comes in. With the map's sections there and
+// nothing but meshes and textures behind, a wait ends once they have stood still for 10 s, and one with a longer limit
+// once they have for 20 s. A map that is still coming in moves, however slowly, and keeps its time.
 namespace dingosdk::load_wait_limit {
 // Checks this build's code and hooks the waits' update; once. False when the build differs (the
 // game's own limits stay).

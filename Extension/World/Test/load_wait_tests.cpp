@@ -141,6 +141,34 @@ int main() {
             clock.reset();
             check(!clock.step(1.0f, 0.4f, 60.0f) && !clock.step(1.0f, 0.4f, 60.0f), "a stall of the game is not one of the loading");
         }
+        {
+            // A join whose meshes stop halfway, with everything but them and the textures there (a player's log, 2026-12-29).
+            StallClock clock;
+            float black{};
+            const auto wait = [&](float meshes, float seconds) {
+                for (float gone = 0.0f; gone < seconds; gone += frame) {
+                    clock.step(meshes, 1.0f, frame);
+                    black += frame;
+                    if (stuck(clock.still(), stuck_for, true, Ground::unknown)) return true;
+                }
+                return false;
+            };
+            check(!wait(0.1f, 2.0f) && !wait(0.3f, 2.0f), "while the meshes come in the wait goes on");
+            check(!wait(0.5f, 9.0f), "a pause is not the end of the loading");
+            check(wait(0.5f, 60.0f) && black < 15.0f, "meshes that stay at half do not hold the screen for the game's whole minute");
+            check(!stuck(clock.still(), long_stuck_for, true, Ground::unknown), "a map with a longer limit is given longer");
+            check(!stuck(60.0f, stuck_for, false, Ground::unknown), "without the map's sections, or with another part behind, the wait goes on");
+            check(!stuck(60.0f, stuck_for, true, Ground::missing) && stuck(60.0f, stuck_for, true, Ground::there),
+                  "so it does for a spot with no ground yet");
+            clock.reset();
+            float meshes{};
+            bool ended{};
+            for (int i = 0; i < 1600; ++i) {
+                clock.step(meshes += 0.0005f, 1.0f, frame);
+                ended = ended || stuck(clock.still(), stuck_for, true, Ground::unknown);
+            }
+            check(!ended, "a slow PC that needs minutes for the meshes keeps its time");
+        }
         std::puts("load wait tests passed");
         return 0;
     } catch (const std::exception& e) {

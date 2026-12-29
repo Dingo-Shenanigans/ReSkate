@@ -177,9 +177,24 @@ public:
         return still_ >= still_for;
     }
     void reset() noexcept { *this = {}; }
+    // The seconds they have stood still.
+    float still() const noexcept { return still_; }
 
 private:
     bool begun_{};
     float meshes_{}, textures_{}, still_{};
 };
+
+// Whether loading gets no further, though the world is not there at low: the shares have stood still for `needed`
+// seconds, and nothing but the meshes and textures they are of is behind (`only_streaming`: the map's sections round
+// the skater are in, so there is ground, and every other part is at low). What is missing then is not on its way, and
+// the screen stayed black for the game's whole limit over a map that was there: a join stood at "MeshStreaming (none,
+// 50% loaded), TextureStreaming (none, 100% loaded)" from 12 s on until the player gave up (a player's log,
+// 2026-12-29). It is given longer than a world that is there at low (StallClock's 3 s), since the loading of a slow PC
+// can pause, and longer still where the game itself allows for a slow load (a limit over longest_limit). A teleport to
+// a spot with no ground yet waits on.
+inline constexpr float stuck_for = 10.0f, long_stuck_for = 20.0f;
+constexpr bool stuck(float still, float needed, bool only_streaming, Ground ground) noexcept {
+    return still >= needed && only_streaming && ground != Ground::missing;
+}
 }

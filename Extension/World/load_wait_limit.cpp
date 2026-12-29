@@ -140,6 +140,17 @@ bool only_textures_behind(Address manager) {
     return only;
 }
 
+// Whether the map's sections are in and nothing but meshes and textures is short of low, whatever share of those is
+// loaded (load_wait_policy.h, stuck).
+bool only_streaming_behind(Address manager) {
+    bool only = answer(manager, lw::part_sections) >= high;
+    if (only)
+        each_behind(manager, [&](std::string_view name, std::uint32_t quality) {
+            only = only && (quality >= low || name == lw::mesh_provider || name == lw::texture_provider);
+        });
+    return only;
+}
+
 // Whether there is ground at the spot this black screen goes to. No lock of the manager's is held: the
 // ray takes ReSkate's own.
 void look_for_ground(const std::optional<Destination::Point>& spot) noexcept {
@@ -175,6 +186,18 @@ std::string behind(Address manager) {
     return text;
 }
 
+// What the streaming of the meshes says of itself. Its count goes up with every update of it: a count that stands still
+// between two lines of the log is a streaming that does not run, one that moves waits for something that does not come.
+std::string mesh_state() {
+    const auto streaming = at<Address>(image + lw::mesh_streaming);
+    if (!streaming) return "not there";
+    const auto count = at<std::uint32_t>(streaming + lw::mesh_counter);
+    const auto copy = streaming + lw::mesh_copies + (count & 1) * lw::mesh_copy_size;
+    const auto done = [&](std::uint32_t byte) { return at<std::uint8_t>(copy + byte) ? "done" : "not done"; };
+    return std::format("{}, forced loads {}, all {}, update {}", at<std::uint8_t>(copy + lw::mesh_enabled) ? "on" : "off",
+                       done(lw::mesh_forced_done), done(lw::mesh_all_done), count);
+}
+
 __declspec(noinline) void note(Address manager, float seconds, bool timed_out) noexcept {
     try {
         // Nothing behind any more: it was all there just as the wait was let go.
@@ -189,9 +212,11 @@ __declspec(noinline) void note(Address manager, float seconds, bool timed_out) n
     } catch (...) {}
 }
 
-// The waits with a longer limit, a map's load: they keep it, but for textures alone (long_quality_taken).
+// The waits with a longer limit, a map's load: they keep it, but for textures alone (long_quality_taken) and for
+// loading that gets no further (stuck).
 void update_longer(Address manager, float seconds) {
     static WaitClock held;
+    static StallClock shares_held;
     static bool taken{};
     bool waiting{}, ended{};
     {
@@ -206,16 +231,19 @@ void update_longer(Address manager, float seconds) {
     if (ended && taken) note(manager, total, false);
     if (!waiting) {
         taken = taken && !ended;
+        shares_held.reset();
         return;
     }
-    if (total < long_textures_can_wait) return;
+    shares_held.step(meshes_loaded(), textures_loaded(), seconds);
+    const auto stopped = stuck(shares_held.still(), long_stuck_for, only_streaming_behind(manager), Ground::unknown);
+    if (total < long_textures_can_wait && !stopped) return;
     const auto only_textures = only_textures_behind(manager);
     const Lock lock(manager);
     for (const auto& holder : holders) {
         const auto wait = wait_of(holder);
         if (!wait || !listed(manager, wait) || shortened(at<float>(wait + lw::wait_limit))) continue;
         auto& quality = at<std::uint32_t>(wait + lw::wait_quality);
-        const auto now = long_quality_taken(quality, total, only_textures);
+        const auto now = stopped ? none : long_quality_taken(quality, total, only_textures);
         taken = taken || now < quality;
         quality = now;
     }
@@ -256,8 +284,10 @@ void update(Address manager, float seconds) {
     if (begun || !waiting) stall.reset();
     if (total <= 0.0f) shares.reset();
     if (waiting) {
-        const auto stalled = stands_still(manager, seconds);
+        const auto there = stands_still(manager, seconds);
         const auto still = shares.step(meshes_loaded(), textures_loaded(), seconds);
+        const auto stopped = stuck(shares.still(), stuck_for, only_streaming_behind(manager), ground.ground());
+        const auto stalled = there || stopped;
         const auto grounded = ground.ground() == Ground::there;
         const auto only_textures = total >= textures_can_wait && only_textures_behind(manager);
         // The providers take locks of their own, so they are asked without this one.
@@ -296,7 +326,7 @@ std::string holding() {
                             quality_name(answer(flow, lw::part_sections)));
     }
     const auto parts = behind(flow);
-    return text + "; short of high: " + (parts.empty() ? std::string("nothing") : parts);
+    return text + "; short of high: " + (parts.empty() ? std::string("nothing") : parts) + "; mesh streaming: " + mesh_state();
 }
 
 void going_to(const std::array<float, 3>& spot) noexcept {
