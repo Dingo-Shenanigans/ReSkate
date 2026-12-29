@@ -56,7 +56,11 @@ struct MoreApi {
         const int count = lua_gettop(L);
         for (int i = 1; i <= count; ++i) arguments.push_back(lua_to_json(L, i));
         Json result;
-        const auto error = plugin.services_.call_plugin(plugin.id(), target, function, arguments, result);
+        std::string error;
+        {
+            const Plugin::InLibrary running{plugin};
+            error = plugin.services_.call_plugin(plugin.id(), target, function, arguments, result);
+        }
         if (!error.empty()) luaL_error(L, "%s.%s: %s", target.c_str(), function.c_str(), error.c_str());
         push_json(L, result);
         return 1;

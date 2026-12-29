@@ -15,6 +15,7 @@ namespace dingosdk::plugins {
 namespace {
 // Each load gets a new VM instance, so a reloaded plugin never adopts the old VM's bodies.
 std::atomic<std::uint64_t> next_instance{1};
+thread_local double charged_ms{}; // every plugin's time on this thread so far, so a call can take out the plugins it called
 double elapsed_ms(std::chrono::steady_clock::time_point since) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count();
 }
@@ -228,6 +229,8 @@ bool Plugin::load(std::string entry) {
         close();
         return false;
     }
+    load_ms_ = spent_ms_; // its own figure, not its first tick's
+    spent_ms_ = 0;
     return true;
 }
 
@@ -236,6 +239,13 @@ void Plugin::untime(Clock::duration took) {
     const auto allowance = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(limits_.io_ms));
     const auto moved = std::clamp(took, Clock::duration::zero(), std::max(Clock::duration::zero(), allowance - untimed_));
     untimed_ += moved;
+    deadline_ += moved;
+    slow_after_ += moved;
+}
+
+void Plugin::library_ran(Clock::duration took) {
+    const auto moved = std::clamp(took, Clock::duration::zero(), library_left_);
+    library_left_ -= moved;
     deadline_ += moved;
     slow_after_ += moved;
 }
@@ -293,14 +303,19 @@ bool Plugin::call(int count, std::string_view what, double limit_ms, int results
     slow_at_.reset();
     timed_ = true;
     untimed_ = {};
+    library_left_ = strict ? Clock::duration::zero() : ms(limits_.hang_ms); // unload's share is all the time it has
     interrupts_ = 0;
     ++calls_;
+    const double charged_before = charged_ms;
     const int status = lua_pcall(L_, count, results, function);
     --calls_;
     timed_ = calls_ > 0; // a call this one was made from goes on, timed
     const double took = elapsed_ms(start);
-    spent_ms_ += took;
-    const double own = took - std::chrono::duration<double, std::milli>(untimed_).count();
+    // A plugin it called (require_plugin) is charged its own share. Never below 0, which rounding could make it.
+    const double charged = std::max(0.0, took - (charged_ms - charged_before));
+    spent_ms_ += charged;
+    charged_ms = charged_before + took;
+    const double own = charged - std::chrono::duration<double, std::milli>(untimed_).count();
     if (halt_ == Halt::none && own > limit_ms && services_.now_ms() - slow_told_ >= 10'000) {
         slow_told_ = services_.now_ms();
         log(LogLevel::warn, std::format("{} took {:.0f} ms, over its {:g} ms{}; ReSkate stops a plugin past {:g} ms", what, own, limit_ms,
@@ -555,6 +570,7 @@ void Plugin::tick(double dt_ms) {
     }
     // The time budget: everything it ran since the last tick counts towards this one.
     window_spent_ += spent_ms_;
+    window_longest_ = std::max(window_longest_, spent_ms_);
     spent_ms_ = 0;
     ++window_ticks_;
     if (!window_started_) {
@@ -563,8 +579,12 @@ void Plugin::tick(double dt_ms) {
     } else if (now - window_start_ >= 1000) {
         last_window_ms_ = window_spent_ / window_ticks_;
         over_windows_ = last_window_ms_ > limits_.tick_ms ? over_windows_ + 1 : 0;
+        if (seconds_.size() == plugin_usage::kept_seconds) seconds_.erase(seconds_.begin());
+        seconds_.push_back({static_cast<float>(last_window_ms_), static_cast<float>(window_longest_),
+            static_cast<float>(memory_ / 1048576.0), static_cast<float>((clip_bytes_ + wave_bytes_) / 1048576.0)});
         window_start_ = now;
         window_spent_ = 0;
+        window_longest_ = 0;
         window_ticks_ = 0;
         if (over_windows_ >= limits_.over_windows && state_ == State::running)
             stop(std::format("it took {:.2f} ms a tick for {} s, over its {} ms", last_window_ms_, limits_.over_windows,

@@ -1,6 +1,7 @@
 #pragma once
 #include "plugin_manifest.h"
 #include "plugin_ui.h"
+#include "plugin_usage.h"
 #include "plugin_game.h"
 #include "Engine/Core/Json/json.h"
 #include <array>
@@ -338,6 +339,9 @@ public:
     double tick_ms() const noexcept { return last_window_ms_; }
     // Its limits from now on (the player's own choice of how strict: Host::set_limits).
     void set_limits(const Limits& limits) noexcept { limits_ = limits; }
+    double load_ms() const noexcept { return load_ms_; } // its entry and load handlers, kept out of its ticks
+    // Each of its last windows (a second each), oldest first: the profiler's graphs.
+    const std::vector<plugin_usage::Second>& seconds() const noexcept { return seconds_; }
     // Its console commands, and the subcommands each declared ("prop random", run by "prop"'s
     // function): the name, its arguments as help shows them, and its help.
     std::vector<CommandInfo> commands() const;
@@ -394,6 +398,18 @@ private:
         ~Untimed() { plugin.untime(Clock::now() - start); }
     };
     void untime(Clock::duration took);
+    // A library's function this plugin called (require_plugin): the call's deadline moves on by the time it took, up to
+    // limits_.hang_ms a call. That is the longest one library call may run, so a library that hangs is stopped and not its
+    // caller, while a plugin that calls a library in a loop is still stopped.
+    struct InLibrary {
+        Plugin& plugin;
+        Clock::time_point start = Clock::now();
+        explicit InLibrary(Plugin& of) : plugin(of) {}
+        InLibrary(const InLibrary&) = delete;
+        InLibrary& operator=(const InLibrary&) = delete;
+        ~InLibrary() { plugin.library_ran(Clock::now() - start); }
+    };
+    void library_ran(Clock::duration took);
 
     static void* allocate(void* ud, void* ptr, std::size_t old_size, std::size_t new_size);
     static void interrupt(lua_State* L, int gc);
@@ -436,15 +452,17 @@ private:
     std::optional<std::string> slow_at_; // where the script was when it passed slow_after_
     double slow_told_{-1e9};          // a slow call is said at most every 10 s
     Clock::duration untimed_{}; // of limits_.io_ms, used by this call
+    Clock::duration library_left_{}; // of limits_.hang_ms, what the libraries this call calls may still move its deadline by
     bool timed_{};
     unsigned interrupts_{};
     double spent_ms_{};
 
     bool window_started_{};
     double window_start_{};
-    double window_spent_{};
+    double window_spent_{}, window_longest_{};
     int window_ticks_{}, over_windows_{};
-    double last_window_ms_{};
+    double last_window_ms_{}, load_ms_{};
+    std::vector<plugin_usage::Second> seconds_;
     std::vector<double> errors_;
     double log_second_{};
     int log_lines_{};

@@ -324,6 +324,7 @@ void set_hud(bool visible) noexcept { hud_visible.store(visible, std::memory_ord
 bool hud() noexcept { return hud_visible.load(std::memory_order_acquire); }
 void set_window(bool visible) noexcept { window_visible.store(visible, std::memory_order_release); detail::wake_monitor(); }
 bool window() noexcept { return window_visible.load(std::memory_order_acquire); }
+bool shown() noexcept { return hud() || window(); }
 bool active() noexcept { return wanted(); }
 
 void keep_zones(bool on) noexcept {

@@ -817,7 +817,7 @@ void render(IDXGISwapChain* presented, UINT flags) {
     const bool nametag_frame = nametags_pending();
     const bool plugins_frame = plugins_pending();
     const bool item_browser_frame = item_browser_pending();
-    const bool perf_frame = perf_hud_pending() || trainer_hud_pending();
+    const bool perf_frame = dingosdk::profiler::shown() || trainer_hud_pending();
     const bool hub_frame = hub_page_pending();
     const bool grab_frame = frame_grab_pending() || depth_tap_pending() || depth_probe_pending();
     // A plugin's screen look is drawn under every frame it asks for (reskate.screen.look).
@@ -906,8 +906,8 @@ void render(IDXGISwapChain* presented, UINT flags) {
         draw_menu();
         draw_plugin_screen();
         draw_console();
-        draw_perf_window();
     }
+    draw_perf_window();
     // What is over the world in play, the players' nametags and chat bubbles and the game's own text and S.K.A.T.E.
     // board, goes first on the background list, so the pause menu's page and plugins' drawing (a plugin's own menu)
     // are over it; ReSkate's performance readout is drawn after them. A plugin's screen that covers the whole window

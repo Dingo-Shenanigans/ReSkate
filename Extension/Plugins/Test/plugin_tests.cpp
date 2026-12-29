@@ -49,6 +49,7 @@
 
 using namespace dingosdk::plugins;
 namespace plugin_ui = dingosdk::plugin_ui;
+namespace plugin_usage = dingosdk::plugin_usage;
 namespace board_material = dingosdk::board_material;
 namespace mods = dingosdk::mods;
 namespace owned_body = dingosdk::owned_body;
@@ -5367,6 +5368,45 @@ void a_slow_call_is_said_and_a_hung_one_stopped() {
     stopped(host, "hung", "the tick handler ran longer than 300 ms (at plugin/main.lua:1");
 }
 
+// A library's time (require_plugin) counts towards neither its caller's slow mark nor its hang: the library is the one said
+// or stopped. A plugin that calls a library without end is stopped all the same.
+void a_librarys_time_is_not_its_callers_hang() {
+    TestEnvironment environment;
+    Limits limits;
+    limits.call_ms = 100;
+    limits.hang_ms = 300;
+    Host host(environment, Side::client, limits);
+    const auto library = [](const char* id, const char* name, const std::string& work) {
+        return package(id, {{manifest_file, manifest()}, {"manifest.json", std::format(R"({{"name": "{}"}})", name)},
+            {"plugin/main.lua", "reskate.expose({work = function() " + work + " end})"}});
+    };
+    // (The loops after a call give the interrupt its safe points, where it looks at the clock.)
+    const auto caller = [](const char* id, const char* name, const std::string& calls) {
+        return script(id, std::format(R"(local n = 0
+reskate.on("tick", function()
+    n += 1
+    if n > 1 then return end
+    local lib = reskate.require_plugin("{}")
+    {}
+    for i = 1, 1000 do end
+    reskate.log("{} went on")
+end))", name, calls, id));
+    };
+    host.apply({library("slow-library", "Slow", "local s = os.clock() while os.clock() - s < 0.2 do end"),
+                library("stuck-library", "Stuck", "while true do end"), library("quick-library", "Quick", ""),
+                caller("patient", "slow", "lib.work() lib.work()"), caller("trusting", "stuck", "pcall(lib.work)"),
+                caller("endless", "quick", "while true do lib.work() end")});
+    ticks(host, environment, 2);
+    running(host, "patient", environment);
+    check(environment.logged("patient went on") && !environment.logged("[patient] the tick handler took"),
+          "400 ms in a library is neither a hang nor a slow call of its caller's\n" + environment.all());
+    check(environment.logged("[slow-library] its exposed function work took"), "The library is said to be slow\n" + environment.all());
+    stopped(host, "stuck-library", "its exposed function work ran longer than 300 ms");
+    running(host, "trusting", environment);
+    check(environment.logged("trusting went on"), "A library that hangs is stopped, not its caller\n" + environment.all());
+    stopped(host, "endless", "the tick handler ran longer than 300 ms");
+}
+
 void a_runaway_plugin_is_stopped_and_the_rest_go_on() {
     TestEnvironment environment;
     Limits limits;
@@ -5476,6 +5516,87 @@ void a_plugin_over_its_time_budget_is_stopped() {
     running(host, "steady", environment);
     running(host, "light", environment);
 }
+
+// The profiler's Plugins tab: a plugin's time a tick, longest tick and heap, a second at a time for two minutes.
+void a_plugin_keeps_two_minutes_of_its_cost() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("spiky", R"(local n = 0
+reskate.on("tick", function() n += 1 if n % 60 == 0 then local s = os.clock() while os.clock() - s < 0.003 do end end end))")});
+    ticks(host, environment, 60 * 5);
+    const auto seconds = status_of(host, "spiky").seconds;
+    check(seconds.size() == 4, "A second at a time: " + std::to_string(seconds.size()));
+    const auto& last = seconds.back();
+    check(last.longest_ms >= 3 && last.ms < last.longest_ms / 10 && last.memory_mb > 0,
+          std::format("The longest tick stands out from the average: {:.3f} ms, longest {:.3f}, {:.2f} MB", last.ms, last.longest_ms,
+                      last.memory_mb));
+    ticks(host, environment, 60 * 130);
+    check(status_of(host, "spiky").seconds.size() == plugin_usage::kept_seconds, "Two minutes are kept, no more");
+}
+
+// The profiler's figures are each plugin's own: a library's work is not its caller's too, and a load is not a tick.
+void a_plugin_is_charged_its_own_time() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    const std::string wait = "local function wait(ms) local s = os.clock() while os.clock() - s < ms / 1000 do end end\n";
+    host.apply({package("library", {{manifest_file, manifest()}, {"manifest.json", R"({"name": "Lib"})"},
+                    {"plugin/main.lua", wait + "reskate.expose({work = function() wait(2) end})"}}),
+                script("caller", wait + R"(wait(20)
+reskate.on("tick", function() local lib = reskate.require_plugin("lib") if lib then lib.work() end end))")});
+    running(host, "library", environment);
+    running(host, "caller", environment);
+    ticks(host, environment, 60 * 3);
+    const auto library = status_of(host, "library").seconds, caller = status_of(host, "caller").seconds;
+    check(!library.empty() && !caller.empty(), "Both have figures");
+    check(library.back().ms >= 2 && caller.back().ms < library.back().ms / 4,
+          std::format("The library's 2 ms a tick is its own: library {:.3f} ms, caller {:.3f} ms", library.back().ms, caller.back().ms));
+    check(status_of(host, "caller").load_ms >= 20 && caller.front().longest_ms < 20,
+          std::format("Its load is its own figure: {:.1f} ms, its first second's longest tick {:.2f} ms", status_of(host, "caller").load_ms,
+                      caller.front().longest_ms));
+}
+
+// The profiler's totals and its CSV export.
+void plugin_costs_add_up_and_export() {
+    const std::vector<plugin_usage::Plugin> plugins{
+        {.id = "a", .state = "running", .seconds = {{1, 2, 3, 0}, {0.5f, 1, 4, 0.25f}}},
+        {.id = "b \"x\", y", .state = "running", .seconds = {{2, 9, 1, 0}}},
+        {.id = "c", .state = "stopped", .reason = "slow"}};
+    const auto sum = plugin_usage::totals(plugins);
+    check(sum.ms == 2.5f && sum.memory_mb == 5 && sum.stopped == 1 && sum.busiest == &plugins[1], "The last second of each is added up");
+    check(!plugin_usage::totals({}).busiest, "No plugins, no busiest");
+    check(plugin_usage::csv(plugins) == "plugin,seconds ago,ms a tick,longest ms,memory MB,clips and sounds MB\n"
+                                        "\"a\",1,1.000,2.000,3.00,0.00\n\"a\",0,0.500,1.000,4.00,0.25\n"
+                                        "\"b \"\"x\"\", y\",0,2.000,9.000,1.00,0.00\n",
+          "A row a second, oldest first: " + plugin_usage::csv(plugins));
+}
+
+#if defined(_WIN32)
+// The export is written on a thread of its own, each to a new file, and only where the log is.
+void plugin_costs_are_exported_to_a_file_each() {
+    const auto finished = [] {
+        for (int i = 0; i < 1000 && plugin_usage::last_export().writing; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return plugin_usage::last_export();
+    };
+    const auto none = plugin_usage::start_export({});
+    check(none.failed && !none.writing && none.path.empty(), "Without a log folder nothing is written");
+    plugin_usage::publish({{.id = "a", .state = "running", .seconds = {{1, 2, 3, 0}}}});
+    const auto folder = scratch / "exports";
+    std::filesystem::create_directories(folder);
+    check(plugin_usage::start_export(folder).writing, "An export starts");
+    const auto first = finished();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20)); // (Windows' clock can move 16 ms at a time)
+    plugin_usage::start_export(folder);
+    const auto second = finished();
+    check(!first.failed && !second.failed && first.path != second.path, "Two in a second are two files");
+    for (const auto& done : {first, second}) {
+        std::ifstream file(done.path, std::ios::binary);
+        const std::string text{std::istreambuf_iterator<char>(file), {}};
+        check(text == plugin_usage::csv(*plugin_usage::latest()), "The file holds the costs: " + text);
+    }
+    plugin_usage::start_export(folder / "missing");
+    check(finished().failed, "A file that cannot be written is said");
+}
+#endif
 
 void a_plugin_reloads_when_its_files_change() {
     TestEnvironment environment;
@@ -12350,6 +12471,13 @@ int main() {
         run(reskates_own_reading_is_not_a_plugins_time);
         run(a_plugin_over_its_time_budget_is_stopped);
         run(the_player_sets_how_strict_the_limits_are);
+        run(a_plugin_keeps_two_minutes_of_its_cost);
+        run(a_plugin_is_charged_its_own_time);
+        run(a_librarys_time_is_not_its_callers_hang);
+        run(plugin_costs_add_up_and_export);
+#if defined(_WIN32)
+        run(plugin_costs_are_exported_to_a_file_each);
+#endif
         run(a_plugin_reloads_when_its_files_change);
         run(the_skater_can_be_read_moved_and_the_world_probed);
         run(teleport_equipment_choices_keep_permissions_and_host_limits);

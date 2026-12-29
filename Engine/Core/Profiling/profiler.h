@@ -100,6 +100,7 @@ void set_hud(bool visible) noexcept;
 bool hud() noexcept;
 void set_window(bool visible) noexcept;
 bool window() noexcept;
+bool shown() noexcept; // the HUD or the window
 // Whether anything wants the profiler running (HUD, window or a sample).
 bool active() noexcept;
 
