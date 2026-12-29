@@ -31,7 +31,7 @@ constexpr int record_version = 1;
 struct Record {
     std::string state, text;
 };
-constexpr std::string_view shape = "shape", plain = "plain", refused = "refused";
+constexpr std::string_view is_shape = "shape", is_plain = "plain", is_refused = "refused";
 
 // (Named by a number: the mod's own name and the game's folders under it can be too long for a path.)
 fs::path kept_in(const fs::path& data_root, std::string_view variant) {
@@ -58,7 +58,7 @@ std::optional<Record> read_record(const fs::path& directory, const std::string& 
     Record record;
     if (!file || !std::getline(file, held) || held != from || !std::getline(file, record.state)) return std::nullopt;
     std::getline(file, record.text);
-    if (record.state != plain && (record.text.empty() || (record.state != shape && record.state != refused))) return std::nullopt;
+    if (record.state != is_plain && (record.text.empty() || (record.state != is_shape && record.state != is_refused))) return std::nullopt;
     return record;
 }
 void write_record(const fs::path& directory, const std::string& from, const Record& record) {
@@ -113,19 +113,19 @@ std::vector<BoardShape> make_board_shapes(const fs::path& data_root, const Mod& 
                     const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
                     if (!made.id.empty()) notes.push_back("Board shapes: made " + made.id + " of " + variant.name + " in " + std::to_string(took) + " ms");
                     for (const auto& note : made.notes) notes.push_back("Board shapes: " + variant.name + ": " + note);
-                    record = Record{std::string(made.id.empty() ? plain : shape), made.id};
+                    record = Record{std::string(made.id.empty() ? is_plain : is_shape), made.id};
                 } catch (const std::exception& failure) {
                     fs::remove_all(long_path(directory), error);
-                    record = Record{std::string(refused), one_line(failure.what())};
+                    record = Record{std::string(is_refused), one_line(failure.what())};
                 }
                 write_record(directory, from, *record);
             }
-            if (record->state == refused) {
+            if (record->state == is_refused) {
                 notes.push_back("Board shapes: the variants of " + owner.name + " are merged in place, one at a time, because of " +
                                 variant_of(variant.name) + ": " + record->text);
                 return {};
             }
-            const bool changes = record->state == shape;
+            const bool changes = record->state == is_shape;
             found = found || changes;
             result.push_back({owner.name, variant_of(variant.name), changes ? record->text : std::string{}, changes ? directory : fs::path{}});
         }
@@ -151,7 +151,7 @@ bool refuse_left_out_shapes(const Catalog& catalog) noexcept {
                 std::ifstream file(long_path(mod.directory / record_name), std::ios::binary);
                 if (!file || !std::getline(file, from)) continue;
             }
-            write_record(mod.directory, from, {std::string(refused), mod.problems.empty() ? std::string("it could not be merged") : mod.problems.front()});
+            write_record(mod.directory, from, {std::string(is_refused), mod.problems.empty() ? std::string("it could not be merged") : mod.problems.front()});
             any_left = true;
         }
     } catch (...) {}
