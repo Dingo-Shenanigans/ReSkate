@@ -130,9 +130,15 @@ void curves() {
     (void)refresh_classes(402000, false);
     check(!std::memcmp(points, other.data(), other.size()), "a refresh leaves reused points alone too");
 
+    // The live state is back before the next search. The old scale must not reach the new curve.
+    want_flip_speed(1);
+    (void)apply_classes();
     store(points + 0x14, first[4]);
     store(points + 0x1c + 0x14, 1.05f);
     search();
+    check(output(0) == first[4], "a search never reapplies a speed that was cleared while the curves were gone");
+    want_flip_speed(0.5f);
+    (void)apply_classes();
     store(owner + 0x18, std::uintptr_t{});
     want_flip_speed(1);
     (void)apply_classes();
@@ -168,13 +174,31 @@ void waits() {
     w.ended(now + 1, 9);
     check(w.ended_at == now, "a search ends once");
 
+    SearchSchedule initial;
+    initial.missing.asked(3);
+    initial.observe(true, true); // the first skater and a missing value during the delay at map entry
+    initial.started();
+    check(!initial.due(now, 9) && !initial.pending(), "the first walk covers requests made before it began");
+    initial.observe(true, false);
+    check(!initial.due(now + 1, 9), "a missing value waits");
+    initial.observe(false, false);
+    check(!initial.due(now + shortest, 9), "a value that came back in the meantime needs no walk");
+    initial.missing.asked(9);
+    initial.started();
+    initial.observe(false, true);
+    initial.observe(false, false);
+    now += 60000;
+    check(!initial.due(now, 9) && initial.due(now + shortest, 9), "a skater created during the walk still gets a search");
+
     SearchSchedule searches;
     searches.missing = w;
+    searches.missing.ended_at = now;
     searches.missing.wait = longest;
     searches.lost = true;
     check(!searches.due(now + shortest, 9), "the same missing object can wait");
     searches.respawn = true;
     check(searches.due(now + shortest, 9), "a new skater with unchanged addresses need not wait minutes for it");
+    searches.started();
     now += shortest + 23000;
     check(!searches.due(now, 9) && !searches.pending(), "one walk served both requests");
     searches.respawn = true;

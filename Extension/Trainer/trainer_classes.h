@@ -58,8 +58,8 @@ std::size_t apply_classes() noexcept;
 bool refresh_classes(std::uint64_t now, bool flip_live = false) noexcept;
 std::string classes_summary();
 // Board flip trick speed. The game's flip trick tuning is a class of eight curves and no numbers
-// (speed against the flick, against the ollie...); the search finds it as eight curve references
-// in a row and apply_classes multiplies the outputs of its four speed curves by this.
+// (speed against the flick, against the ollie...). The search finds eight curve references in
+// a row. Where the live state is unavailable, apply_classes scales the gesture speed curve.
 void want_flip_speed(float factor) noexcept;
 // A flip setting is in use. The curves are the fallback when the skater's flip state is unavailable.
 void flip_speed_in_use(bool used) noexcept;

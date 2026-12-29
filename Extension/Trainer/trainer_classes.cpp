@@ -708,7 +708,8 @@ std::size_t apply_classes() noexcept {
     if (!lock.owns_lock() || !f.ready || !f.dirty) return 0;
     f.dirty = false;
     std::size_t count{};
-    if (f.flip_wanted != f.flip_written && !f.flip.empty()) {
+    // A later search also uses flip_written for new curves, even if the old ones have all gone.
+    if (f.flip_wanted != f.flip_written) {
         std::erase_if(f.flip, [&](const FlipCurve &curve) {
             if (!curve_holds(curve, f.flip_written)) return true;
             count += write_flip_curve(curve, f.flip_wanted);

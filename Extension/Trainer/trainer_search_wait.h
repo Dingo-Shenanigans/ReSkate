@@ -40,6 +40,13 @@ struct SearchSchedule {
     SearchWait missing, skater;
     bool lost{}, respawn{};
 
+    // A missing object is reported again each second while it is missing. A new skater is
+    // reported only once. The next walk covers all skaters seen before it actually starts.
+    void observe(bool missing_now, bool new_skater) noexcept {
+        lost = missing_now;
+        respawn = respawn || new_skater;
+    }
+    void started() noexcept { lost = respawn = false; }
     bool pending() const noexcept { return lost || respawn || missing.running || skater.running; }
 
     // Called once the current search (including any retries) is over.
@@ -52,7 +59,6 @@ struct SearchSchedule {
         if (!for_missing && !for_skater) return false;
         if (for_missing) missing.asked(known);
         if (for_skater) skater.asked(known);
-        lost = respawn = false;
         return true;
     }
 };
