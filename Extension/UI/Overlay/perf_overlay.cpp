@@ -53,12 +53,12 @@ float client_budget(const profiler::Summary& s) {
 
 std::optional<std::size_t> perf_graph(const char* label, std::span<const float> values, float budget, float height, bool fit) {
     const auto at = ImGui::GetCursorScreenPos();
-    const ImVec2 size(ImGui::GetContentRegionAvail().x, height);
+    const ImVec2 size(std::max(0.0f, ImGui::GetContentRegionAvail().x), height); // a window made very narrow leaves none
     ImGui::Dummy(size);
     const bool hovered = ImGui::IsItemHovered() && !values.empty();
     bars(ImGui::GetWindowDrawList(), at, size, values, budget, fit);
     ImGui::TextDisabled("%s", label);
-    if (!hovered) return std::nullopt;
+    if (!hovered || size.x <= 0) return std::nullopt;
     const float along = std::max(0.0f, ImGui::GetMousePos().x - at.x) / size.x;
     return std::min(values.size() - 1, static_cast<std::size_t>(along * static_cast<float>(values.size())));
 }

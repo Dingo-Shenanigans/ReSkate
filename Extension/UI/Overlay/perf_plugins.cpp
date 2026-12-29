@@ -73,7 +73,7 @@ void draw_perf_plugins(float scale) {
     ImGui::TextDisabled("Click a plugin for its last two minutes. One that %sgoes over %.0f MB is stopped.",
         std::isinf(limits.budget_ms) ? "" : std::format("stays over {:.0f} ms a tick or ", limits.budget_ms).c_str(), limits.memory_limit_mb);
     const auto open = std::ranges::find(*plugins, selected, &Plugin::id);
-    const float height = open == plugins->end() ? 0 : ImGui::GetContentRegionAvail().y * 0.5f; // 0: all that is left
+    const float height = open == plugins->end() ? 0 : std::max(0.0f, ImGui::GetContentRegionAvail().y * 0.5f); // 0: all that is left
     if (ImGui::BeginTable("##plugins", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
             ImVec2(0, height))) {
         ImGui::TableSetupScrollFreeze(0, 1);
