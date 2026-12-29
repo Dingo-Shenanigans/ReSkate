@@ -65,8 +65,8 @@ struct MapNeed {
 std::optional<MapNeed> take_map_need();
 // Whether a session is waiting on a map being fetched right now. Thread-safe.
 bool fetching_map() noexcept;
-// Whether the game has been asked to load the map of the session being joined, or that it moved to. Thread-safe.
-bool map_load_submitted() noexcept;
+// When the native loader accepted this session's map, in monotonic microseconds. Zero until then. Thread-safe.
+std::uint64_t map_load_submitted_at() noexcept;
 std::uint64_t map_fetch_deadline() noexcept;
 // Held for the named package while it is being downloaded, installed or applied: unrelated
 // joins are not held. The session waits as it does for a missing map. A map that is being

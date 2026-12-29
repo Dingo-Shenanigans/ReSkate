@@ -875,13 +875,17 @@ void tick() {
         return;
     }
     if (now == Stage::joining) {
-        const auto waited = multiplayer::now_us() - join_at.load();
-        if (waited < 2500000) return;
+        const auto installed = join_at.load();
+        const auto time = multiplayer::now_us();
+        if (time - installed < 2500000) return;
         // Still waiting on it: the game has the mods and the session still cannot go on.
         const auto session = multiplayer::model();
         if (multiplayer::fetching_map() || (session.active && !session.connected)) {
-            // (Once the game loads it, that takes what it takes: more than half a minute on a slow PC.)
-            if (waited >= (multiplayer::map_load_submitted() ? policy::map_load_us : policy::installed_load_us))
+            // Give the game 30 seconds to accept the request, then a full load from that instant.
+            const auto accepted = multiplayer::map_load_submitted_at();
+            const auto start_by = installed + policy::installed_load_us;
+            const auto load_by = accepted >= installed && accepted < start_by ? accepted + policy::map_load_us : start_by;
+            if (policy::expired(load_by, time))
                 fail(need_package().empty() ? "They are installed, but the session still does not see them. Restart the game and join again."
                                             : "It is installed, but the game still cannot load the map. Restart the game and join again.");
             return;

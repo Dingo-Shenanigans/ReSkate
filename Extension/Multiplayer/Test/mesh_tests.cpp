@@ -1467,11 +1467,13 @@ void map_checks() {
         pair.run(65);
         check(pair.guest.join_map_authorized && pair.guest.map_load_submitted && MapPair::loads == 1,
               "Authorized cross-map join did not queue exactly one load");
-        check(map_load_submitted(), "The map downloader was not told that the load began");
+        const auto accepted = map_load_submitted_at();
+        check(accepted != 0 && accepted <= pair.now, "The map downloader was not told that the load began");
         check(!find_peer(pair.host, pair.guest.transport.status().local_id)->handshaken,
               "Guest admitted before host map loaded");
         pair.ready = false;
         pair.run(400); // Well beyond the old eight-second handshake timeout.
+        check(map_load_submitted_at() == accepted, "Polling the loader restarted the map timeout");
         check(pair.guest.mode == Mode::join && MapPair::loads == 1,
               "Loading disconnected the guest or queued duplicate loads");
         pair.current = pair.host.map_name;
@@ -1519,7 +1521,7 @@ void map_checks() {
         pair.run(20);
         check(pair.guest.mode == Mode::off && !pair.guest.awaiting_map && pair.guest.join_destination.empty(),
               "Cancelled map load rejoined the server");
-        check(!map_load_submitted(), "A load of a session that ended was still told of");
+        check(!map_load_submitted_at(), "A load of a session that ended was still told of");
     }
     {
         MapPair pair;
@@ -1583,6 +1585,28 @@ void map_checks() {
               "Welcome did not retire a successfully completed download deadline");
         check(prepare_join_map(pair.guest, true, pair.current, MapPair::loader, deadline + 1),
               "A successfully joined player was disconnected by a retired deadline");
+        map_package_lookup.store(nullptr);
+    }
+    {
+        map_package_lookup.store(+[](std::string_view) { return std::string("Team-Map-1.0.0"); });
+        MapPair pair;
+        MapPair::missing = true;
+        pair.run(20);
+        auto &guest = pair.guest;
+        const auto deadline = guest.map_fetch_deadline;
+        guest.travelling = true;
+        guest.travel_started = pair.now;
+        MapPair::missing = false;
+        const auto waiting = +[](std::string_view, bool, std::string &) { return MapLoadResult::waiting; };
+        check(!prepare_join_map(guest, false, pair.current, waiting, pair.now + map_fetch_policy::second_us) &&
+                  !guest.map_load_submitted, "Waiting for the loader counted as an accepted request");
+        const auto accepted = pair.now + 20 * map_fetch_policy::second_us;
+        check(!prepare_join_map(guest, false, pair.current, MapPair::loader, accepted) &&
+                  map_load_submitted_at() == accepted && guest.map_fetch_deadline == deadline,
+              "Accepting a delayed request changed the original session limit or used the wrong start time");
+        check(observe_local_world(guest, NativeFrame{}, pair.current, accepted + map_fetch_policy::map_load_us - 1),
+              "Travel timed out before the accepted map had six minutes to load");
+        stop(guest, "Cancelled");
         map_package_lookup.store(nullptr);
     }
     {

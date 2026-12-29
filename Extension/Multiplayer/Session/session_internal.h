@@ -513,7 +513,7 @@ inline std::atomic<MapPackageLookup> map_package_lookup{};
 inline std::atomic<PluginCheck> plugin_check{};
 inline std::atomic<LevelCheck> level_check{};
 inline std::atomic<bool> fetching_map_flag{};
-inline std::atomic<bool> map_load_submitted_flag{}; // Session::map_load_submitted
+inline std::atomic<std::uint64_t> map_load_submitted_us{}; // first accepted request for this world
 inline std::atomic<std::uint64_t> map_fetch_deadline_flag{}, map_load_held{};
 // A guest without the map is downloading it: the clock they are loading against starts over
 // each time they say so, for as long as map_fetch_limit_us from the first time.

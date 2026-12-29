@@ -660,7 +660,7 @@ void networking(Session &s, const NativeFrame &local, std::uint64_t now) {
                 fetching_map_flag.store(false, std::memory_order_relaxed);
                 s.map = 0;
                 s.map_load_submitted = false;
-                map_load_submitted_flag.store(false, std::memory_order_relaxed);
+                map_load_submitted_us.store(0, std::memory_order_relaxed);
                 s.last_map_load_check = 0;
             }
             if (!s.join_destination.empty() && !p.destination.empty() && s.map != p.map) {

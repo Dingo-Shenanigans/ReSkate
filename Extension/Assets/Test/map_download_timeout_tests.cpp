@@ -28,7 +28,8 @@ std::atomic<std::uint64_t> clock{1000000};
 constexpr auto use_download_deadline = static_cast<std::uint64_t>(-1);
 std::atomic<std::uint64_t> active_deadline{use_download_deadline};
 std::atomic<bool> downloading{}, installing{}, release_download{}, release_install{}, merging{};
-std::atomic<bool> fetching{true}, loading{}, held{}, observed_cancel{}, installed_cancel{};
+std::atomic<std::uint64_t> accepted_at{};
+std::atomic<bool> fetching{true}, held{}, observed_cancel{}, installed_cancel{};
 std::atomic<unsigned> downloads{}, installs{}, applies{}, stops{}, rejoins{}, removals{};
 std::atomic<std::uint64_t> queued_stop_deadline{};
 // The Mods folder: whether a map is in it, and a reading of it held after it has looked.
@@ -195,7 +196,7 @@ std::string status() { return "applied"; }
 namespace dingosdk::multiplayer {
 MultiplayerModel model() { return fixture::session; }
 bool fetching_map() noexcept { return fixture::fetching.load(); }
-bool map_load_submitted() noexcept { return fixture::loading.load(); }
+std::uint64_t map_load_submitted_at() noexcept { return fixture::accepted_at.load(); }
 std::uint64_t map_fetch_deadline() noexcept {
     const auto active = fixture::active_deadline.load();
     return active == fixture::use_download_deadline ? map_download::deadline.load() : active;
@@ -255,7 +256,7 @@ void reset() {
     release_install.store(false);
     merging.store(false);
     fetching.store(true);
-    loading.store(false);
+    accepted_at.store(0);
     held.store(false);
     observed_cancel.store(false);
     installed_cancel.store(false);
@@ -660,14 +661,19 @@ void tests() {
     applying();
     merging.store(false);
     download::tick();
-    loading.store(true);
-    clock.store(download::join_at.load() + 2 * policy::installed_load_us);
+    const auto installed = download::join_at.load();
+    const auto session_limit = download::deadline.load();
+    clock.store(installed + 20 * policy::second_us);
     download::tick();
-    require(download::view().stage == Stage::joining && stops.load() == 0,
-        "a slow PC still loading the map after 30 seconds stays in the session");
-    clock.store(download::join_at.load() + policy::map_load_us - 1);
+    require(download::view().stage == Stage::joining, "the native loader can take 20 seconds to accept the map");
+    accepted_at.store(clock.load());
+    clock.store(installed + policy::map_load_us);
     download::tick();
-    require(download::view().stage == Stage::joining, "a map load keeps all the time one has");
+    require(download::view().stage == Stage::joining && stops.load() == 0 && download::deadline.load() == session_limit,
+        "the first 20 seconds do not shorten the load or extend the session");
+    clock.store(accepted_at.load() + policy::map_load_us - 1);
+    download::tick();
+    require(download::view().stage == Stage::joining, "a map load keeps its last microsecond from acceptance");
     clock.fetch_add(1);
     download::tick();
     idle("map load that never ended");
@@ -677,7 +683,7 @@ void tests() {
     applying();
     merging.store(false);
     download::tick();
-    loading.store(true);
+    accepted_at.store(clock.load());
     clock.store(download::join_at.load() + 2 * policy::installed_load_us);
     fetching.store(false); // loaded, after a minute: the host has yet to answer
     download::tick();
