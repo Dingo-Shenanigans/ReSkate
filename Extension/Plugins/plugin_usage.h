@@ -71,5 +71,12 @@ inline std::string csv(const Plugins& plugins) { // a row a second of each plugi
     }
     return text;
 }
-std::filesystem::path write_csv(); // the latest, beside ReSkate.log; empty when it could not be written
+struct Export { // the last CSV export
+    std::filesystem::path path; // empty when none was started, or it could not be
+    bool writing{}, failed{};
+};
+// Writes the latest to a new file in `folder` on a thread of its own: the profiler asks on the thread that presents frames.
+// One at a time: while one is being written, that one is the answer.
+Export start_export(const std::filesystem::path& folder);
+Export last_export();
 }

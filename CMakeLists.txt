@@ -623,7 +623,11 @@ if(DINGOSDK_BUILD_PLUGIN_TESTS)
     target_include_directories(dingosdk_plugin_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     # (miniz: the tests pack the zips they hand the unpacker.)
     target_link_libraries(dingosdk_plugin_tests PRIVATE dingosdk_plugins dingosdk_miniz)
-    if(NOT WIN32)
+    if(WIN32)
+        # The profiler's CSV export, which the overlay builds.
+        target_sources(dingosdk_plugin_tests PRIVATE Extension/Plugins/plugin_usage.cpp)
+        target_link_libraries(dingosdk_plugin_tests PRIVATE dingosdk_logging)
+    else()
         # The Linux plugins library leaves out finding plugins among the mods; the tests need it.
         target_sources(dingosdk_plugin_tests PRIVATE Extension/Plugins/plugin_discovery.cpp Engine/Vfs/mod_list.cpp)
     endif()

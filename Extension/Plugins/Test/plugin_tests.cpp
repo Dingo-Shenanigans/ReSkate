@@ -5471,6 +5471,34 @@ void plugin_costs_add_up_and_export() {
           "A row a second, oldest first: " + plugin_usage::csv(plugins));
 }
 
+#if defined(_WIN32)
+// The export is written on a thread of its own, each to a new file, and only where the log is.
+void plugin_costs_are_exported_to_a_file_each() {
+    const auto finished = [] {
+        for (int i = 0; i < 1000 && plugin_usage::last_export().writing; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return plugin_usage::last_export();
+    };
+    const auto none = plugin_usage::start_export({});
+    check(none.failed && !none.writing && none.path.empty(), "Without a log folder nothing is written");
+    plugin_usage::publish({{.id = "a", .state = "running", .seconds = {{1, 2, 3, 0}}}});
+    const auto folder = scratch / "exports";
+    std::filesystem::create_directories(folder);
+    check(plugin_usage::start_export(folder).writing, "An export starts");
+    const auto first = finished();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20)); // (Windows' clock can move 16 ms at a time)
+    plugin_usage::start_export(folder);
+    const auto second = finished();
+    check(!first.failed && !second.failed && first.path != second.path, "Two in a second are two files");
+    for (const auto& done : {first, second}) {
+        std::ifstream file(done.path, std::ios::binary);
+        const std::string text{std::istreambuf_iterator<char>(file), {}};
+        check(text == plugin_usage::csv(*plugin_usage::latest()), "The file holds the costs: " + text);
+    }
+    plugin_usage::start_export(folder / "missing");
+    check(finished().failed, "A file that cannot be written is said");
+}
+#endif
+
 void a_plugin_reloads_when_its_files_change() {
     TestEnvironment environment;
     Host host(environment, Side::client);
@@ -11969,6 +11997,9 @@ int main() {
         run(a_plugin_is_charged_its_own_time);
         run(a_librarys_time_is_not_its_callers_hang);
         run(plugin_costs_add_up_and_export);
+#if defined(_WIN32)
+        run(plugin_costs_are_exported_to_a_file_each);
+#endif
         run(a_plugin_reloads_when_its_files_change);
         run(the_skater_can_be_read_moved_and_the_world_probed);
         run(teleport_equipment_choices_keep_permissions_and_host_limits);

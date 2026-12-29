@@ -13,6 +13,7 @@
 #include "Extension/UI/ui_pointer_skip.h"
 #include "Extension/World/texture_handle_limit.h"
 #include "Engine/Core/Hooks/hooks.h"
+#include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/path_text.h"
 #include <Windows.h>
 #include <Psapi.h>
@@ -284,8 +285,8 @@ void register_perf_commands(Commands& registry) {
     exported.execution = Execution::local;
     exported.run = [](const Model&, const Values&, const Output& out) {
         if (!profiler::shown()) return out(profiler_off);
-        const auto path = plugin_usage::write_csv();
-        out(path.empty() ? std::string("error: the file could not be written") : "Plugin costs: " + path_utf8(path));
+        const auto started = plugin_usage::start_export(logging::status().directory);
+        out(started.failed ? std::string("error: the file could not be written") : "Writing plugin costs to " + path_utf8(started.path));
     };
     registry.add(std::move(exported));
 
