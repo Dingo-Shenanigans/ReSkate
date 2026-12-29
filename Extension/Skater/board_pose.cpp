@@ -122,7 +122,7 @@ struct Shared {
     // holding it (the game does not set the board anew while it lies still) has not the game's mount to read there.
     struct MountUnder {
         std::uintptr_t holder{};
-        Lane written{};
+        std::array<float, sizeof(Lane) / sizeof(float)> written{}; // (all of the bone's lane, as it was read back)
         Bone game;
     };
     std::optional<MountUnder> mount_under;
@@ -542,8 +542,10 @@ void on_render_pose(std::uintptr_t animation_interface) noexcept {
             }
         }
         s.mount_under.reset();
-        if (const auto mount = s.wanted.find(mount_bone); mount != s.wanted.end() && !mount->second.hidden)
-            if (Lane now{}; peek(bone_at(buffer, mount_bone), &now, sizeof(now))) s.mount_under = {holder, now, drawn[mount_bone]};
+        if (const auto mount = s.wanted.find(mount_bone); mount != s.wanted.end() && !mount->second.hidden) {
+            Shared::MountUnder under{holder, {}, drawn[mount_bone]};
+            if (peek(bone_at(buffer, mount_bone), under.written.data(), sizeof(Lane))) s.mount_under = under;
+        }
         if (s.piece) {
             auto& p = *s.piece;
             // A piece leaves from where the plugin last put its bones (the pose before this frame's
