@@ -2,6 +2,7 @@
 #include "Engine/Core/Log/logging.h"
 #include "local_customization_runtime.h"
 #include "Extension/Profile/runtime_internal.h"
+#include "Engine/Vfs/board_shape_names.h"
 #include "Engine/Vfs/content_catalogs.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/engine.h"
@@ -83,6 +84,7 @@ bool reserved_cosmetic_hash(std::uint32_t hash) {
 }
 bool installed_item_owned(const profile::Snapshot& snapshot, std::string_view key, std::uint32_t hash, bool build_kit) {
     if (cosmetic_runtime().ownership_unavailable || reserved_cosmetic_hash(hash)) return false;
+    if (!mods::board_shape_of_item(key).empty()) return false;
     const auto option = snapshot.bool_options.find(build_kit ? profile::unlock_objects_option : profile::unlock_cosmetics_option);
     if (option != snapshot.bool_options.end() && option->second) return true;
     const dingosdk::Json* section = &snapshot.customization;

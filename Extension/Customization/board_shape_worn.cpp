@@ -18,8 +18,6 @@ namespace dingosdk::board_shape_worn {
 namespace {
 using skater_items::SkaterItems;
 
-
-
 struct State {
     std::string wanted, shown;                 // the item to wear, and the one we put on; empty: none
     std::uint32_t revision{};
@@ -125,6 +123,7 @@ void tick() noexcept {
         }
         if (board != s.board) {
             // A respawn or a level change: the next board comes from the player's, or from the recipe ours was in (take_over).
+            mods::board_wears(s.board, {}); // (Another board can be made in the same place.)
             s.board = board;
             s.looked = false;
             s.feed.reset();

@@ -61,7 +61,8 @@ bool reserved_cosmetic_hash(std::uint32_t hash);
 // Whether the player owns an installed cosmetic or Build object (`build_kit`). A paid store copy
 // never; with the kind's unlock option on (the default) every other one, with nothing per item
 // saved; off, what the profile saved. Nothing while the content cache that names the paid copies
-// is unavailable.
+// is unavailable. Nor the item of a board shape (Engine/Vfs/board_shape_names.h): ReSkate puts it on the
+// board, and one picked in the game's menus would be saved with the player's own board.
 bool installed_item_owned(const profile::Snapshot& snapshot, std::string_view key, std::uint32_t hash, bool build_kit);
 
 struct CosmeticNativeItem {
