@@ -9,7 +9,8 @@ constexpr std::string_view opening = "local reskateLoader = (function(...) ";
 // (Lua 5.2, the game's, and Luau, the tests', both run this.)
 constexpr std::string_view closing = R"lua(
 end)(...)
-if type(reskateLoader) == "table" and type(reskateLoader.loadAsset) == "function" then
+if type(reskateLoader) == "table" and type(reskateLoader.loadAsset) == "function" and type(pcall) == "function" and
+    type(setmetatable) == "function" and type(ipairs) == "function" and type(string) == "table" then
     local plainLoad = reskateLoader.loadAsset
     -- What `changed` holds, and for everything else what `original` does.
     local function view(original, changed)

@@ -172,6 +172,10 @@ void shapes() {
          "characters/deck/Deck_Gen_Popsicle grip_00001_ap art_00001_ap reskate_shape_" + id + " truck_gen_default "
          "truck_gen_default_00001_ap characters/wheel/wheel_gen_classic wheel_00001_ap" + rest,
          "a table that cannot be asked leaves the board the game's");
+    same(run(board_loader_script::with_shapes(std::string("pcall = nil\n") + board_script), "return build(board(" + cutout + "))"),
+         "characters/deck/Deck_Gen_Popsicle grip_00001_ap art_00001_ap reskate_shape_" + id + " truck_gen_default "
+         "truck_gen_default_00001_ap characters/wheel/wheel_gen_classic wheel_00001_ap" + rest,
+         "a game without what the shapes need builds its boards as before");
 }
 
 void scripts() {
