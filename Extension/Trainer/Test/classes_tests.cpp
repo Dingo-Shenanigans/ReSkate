@@ -67,14 +67,90 @@ bool untouched(const std::uint8_t *memory) {
         if (memory[i] != reused) return false;
     return true;
 }
-void search() {
-    const auto before = class_searches();
+void walk() {
     parts = 0;
     find_classes();
     for (int i = 0; i < 6000 && finding_classes(); ++i) Sleep(10);
-    check(class_searches() == before + 1, "a search finishes");
+    check(!finding_classes(), "the walk finishes");
+}
+void search() {
+    const auto before = class_searches();
+    walk();
+    (void)apply_classes();
+    check(class_searches() == before + 1, "the client took the result");
 }
 template <class T> void store(std::uint8_t *at, T value) { std::memcpy(at, &value, sizeof(value)); }
+void handoff(const ClassSpec &spec, std::size_t carve, float wanted) {
+    const auto push = field_index(class_specs[spec_index("push")], "MaxPushSpeedLight");
+    static constexpr float native[]{0.25f, 0.85f, 2.356f, 1.5f, 0.7f, 4.0f, 8.5f, 9.5f, 0.45f, 0.15f, 7.2f, 12.0f, 0.9f, 0, 6.25f};
+    auto *mirror = new_page();
+    const auto speed = [&] {
+        float value{};
+        std::memcpy(&value, mirror + 5 * sizeof(float), sizeof(value));
+        return value;
+    };
+    want_class_value(push, 6.0f);
+    (void)apply_classes();
+    fill(staying, spec);
+    fill(leaving, spec);
+    std::memcpy(mirror, native, sizeof(native));
+    const auto before = class_searches();
+    walk();
+    check(number(staying, carve) == class_fields[carve].stock && number(leaving, carve) == class_fields[carve].stock &&
+          speed() == native[5], "the worker writes neither of two copies nor a native one");
+    // Both have been seen. The first is given to something else before the client takes the result.
+    std::memset(leaving, reused, page);
+    stop_finding_classes();
+    (void)apply_classes();
+    (void)refresh_classes(210000);
+    check(untouched(leaving) && number(staying, carve) == class_fields[carve].stock && speed() == native[5] &&
+          class_searches() == before, "leaving the level discards even a completed walk without writing either copy");
+
+    fill(leaving, spec);
+    walk();
+    std::memset(leaving, reused, page);
+    std::memset(mirror, reused, page);
+    (void)apply_classes();
+    check(untouched(leaving) && untouched(mirror) && number(staying, carve) == wanted,
+          "the client rechecks each copy, including native ones, even without a stop");
+    std::memcpy(mirror, native, sizeof(native));
+    search();
+    check(speed() == 6.0f, "a fresh native copy gets the chosen speed");
+    std::memset(mirror, reused, page);
+    want_class_value(push, class_fields[push].stock);
+    (void)apply_classes();
+    check(untouched(mirror), "a known native copy is checked again on a settings change");
+    VirtualFree(mirror, 0, MEM_RELEASE);
+}
+void gates() {
+    auto *memory = new_page();
+    auto *value = reinterpret_cast<float *>(memory + copy_at);
+    store(memory + copy_at - 12, 0x00010300u);
+    store(memory + copy_at + 8, 0x2419u);
+    *value = flip_gate_stock;
+    search();
+    want_flip_gate(0.25f);
+    (void)apply_classes();
+    search();
+    check(*value == 0.25f, "a gate remembers a custom value through a search");
+    want_flip_gate(flip_gate_off);
+    (void)apply_classes();
+    check(*value == flip_gate_off, "the trainer can change its own value");
+    *value = flip_gate_stock;
+    want_flip_gate(0.25f);
+    (void)apply_classes();
+    check(*value == 0.25f, "the game can put its number back");
+    *value = 9.25f;
+    want_flip_gate(flip_gate_off);
+    (void)apply_classes();
+    check(*value == 9.25f, "the same surrounding words do not authorise changing a different expression");
+    *value = flip_gate_stock;
+    (void)refresh_classes(350000);
+    check(*value == flip_gate_stock, "the reused gate was forgotten");
+    want_flip_gate(flip_gate_stock);
+    (void)apply_classes();
+    VirtualFree(memory, 0, MEM_RELEASE);
+}
 void curves() {
     flip_speed_in_use(true);
     check(!refresh_classes(400000, true), "the skater's live flip state needs no curves");
@@ -119,10 +195,11 @@ void curves() {
     (void)apply_classes();
     check(!std::memcmp(points, other.data(), other.size()), "the last output alone cannot authorise writing the first two");
 
-    // A fresh copy is scaled by the search. Restoring only the last point must not fool the periodic check.
+    // A fresh copy is scaled on the client. Restoring only the last point must not fool the periodic check.
     store(points + 0x14, first[4]);
     store(points + 0x1c + 0x14, 1.05f);
-    search();
+    walk();
+    check(output(0) == first[4], "the worker leaves a fresh curve alone");
     (void)apply_classes();
     check(output(0) == 0.025f, "the new curve gets the chosen speed");
     std::memcpy(points, other.data(), other.size());
@@ -252,7 +329,7 @@ int main() {
     check(number(staying, carve) == wanted_later, "and is still known");
     check(untouched(leaving), "the one that went is not");
 
-    // A fresh copy that stays is brought level by the search itself.
+    // A fresh copy that stays is brought level on the next client tick.
     fill(leaving, spec);
     search();
     check(number(leaving, carve) == wanted_later, "a fresh copy gets what the older ones hold");
@@ -268,10 +345,11 @@ int main() {
     (void)refresh_classes(200000);
     check(number(staying, carve) == wanted_later && number(leaving, carve) == carve_before, "nor later");
 
+    handoff(spec, carve, wanted_later);
     // Told to stop: at once, not counted, and what it had found is not written.
     fill(staying, spec);
     fill(leaving, spec);
-    const auto finished = class_searches();
+    auto finished = class_searches();
     stop_here = true;
     parts = 0;
     find_classes();
@@ -280,7 +358,11 @@ int main() {
     check(!finding_classes() && class_searches() == finished, "a search that is stopped ends, and is not counted");
     check(parts == 1, "it reads no further");
     check(number(staying, carve) == class_fields[carve].stock && number(leaving, carve) == class_fields[carve].stock, "and writes nothing");
-    // Told to stop once it has read everything, while it waits for the lock to keep what it found: the same.
+    // Resume on a new level, then stop the next walk as it waits for the lock to look up the curve type.
+    search();
+    finished = class_searches();
+    fill(staying, spec);
+    fill(leaving, spec);
     line_held = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     line_goes_on = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     hold_line = true;
@@ -295,12 +377,15 @@ int main() {
     SetEvent(line_goes_on);
     writer.join();
     for (int i = 0; i < 6000 && finding_classes(); ++i) Sleep(10);
-    check(!finding_classes() && class_searches() == finished, "one that is stopped as it waits to write is not counted either");
+    check(!finding_classes() && class_searches() == finished, "one that is stopped as it waits for the lock is not counted either");
     check(number(leaving, carve) == class_fields[carve].stock, "and writes nothing");
     stop_finding_classes(); // (none is running)
     search();
     check(number(staying, carve) == wanted_later && number(leaving, carve) == wanted_later, "the next one goes to the end");
 
+    CloseHandle(line_held);
+    CloseHandle(line_goes_on);
+    gates();
     curves();
     // A copy that begins in one part of a region and ends in the next.
     constexpr std::size_t part = 1u << 20;

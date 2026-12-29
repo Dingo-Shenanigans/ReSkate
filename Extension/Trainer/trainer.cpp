@@ -33,6 +33,7 @@
 #include <shlobj.h>
 #include <xinput.h>
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <cstring>
@@ -1575,6 +1576,7 @@ void take_map_file() {
                                                 s.map_file.preset.size()));
     changed(false);
 }
+std::atomic<bool> left_level{};
 void enter_map(const std::string &level) {
     auto &s = state();
     s.map = level;
@@ -1589,8 +1591,7 @@ void enter_map(const std::string &level) {
     s.return_at = 0;
     s.profile_due = false;
     // A level brings fresh copies of the game's tuning classes: look for them once it has settled.
-    // One still going reads the memory of the level being left: while that is given back it could only slow the
-    // next level's load down.
+    // Also discard an old walk here if the native transition hook was unavailable.
     stop_finding_classes();
     s.class_search_at = level.empty() ? 0 : GetTickCount64() + 10000;
     s.class_search_tries = 0;
@@ -2808,6 +2809,12 @@ std::optional<int> slot_argument(const std::vector<std::string> &arguments, std:
 }
 } // namespace
 
+void before_level_transition(unsigned next) noexcept {
+    if (next != 3 && next != 14 && next != 22 && next != 24 && next != 25) return;
+    stop_finding_classes(); // the native handler can free the level before the next client tick
+    left_level.store(true);
+}
+
 void tick(std::uintptr_t base, std::uintptr_t client, bool playing, const std::string &level) noexcept {
     try {
         auto &s = state();
@@ -2816,7 +2823,9 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool playing, const std::s
         s.base = base;
         sync_session();
         s.boosts = boosts_in_force();
-        if (const auto key = ascii_lower(playing ? level : std::string{}); key != s.map) enter_map(key);
+        // A reload can return to the same map between two ticks.
+        const bool left = left_level.exchange(false);
+        if (const auto key = ascii_lower(playing ? level : std::string{}); key != s.map || (left && !key.empty())) enter_map(key);
         take_map_file();
         if (const auto key = ascii_lower(level); !key.empty() && key != s.waypoint_level) {
             s.waypoint_level = key;

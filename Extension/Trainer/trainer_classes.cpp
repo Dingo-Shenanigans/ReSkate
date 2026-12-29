@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <memory>
 #include <mutex>
 #include <string_view>
 #include <vector>
@@ -70,13 +71,25 @@ struct FlipCurve {
     float low{}, high{}; // the input range the curve is read over (MinX, MaxX at +0x20, +0x24): never written
 };
 constexpr std::size_t curve_point = 0x1c, curve_x = 0xc, curve_y = 0x14, curve_points_at = 0x18;
+struct SearchResult {
+    Copies copies;
+    MirrorCopies mirror_copies;
+    std::vector<FlipCurve> flip;
+    std::vector<std::uintptr_t> gates;
+    std::size_t bytes{};
+    std::uint64_t elapsed{}, walk{};
+};
+struct Gate {
+    std::uintptr_t address;
+    float written{flip_gate_stock};
+};
 struct Found {
     std::mutex mutex;
     std::vector<FlipCurve> flip;
     float flip_wanted{1}, flip_written{1};
     bool flip_used{}; // a flip speed other than the game's is set, though not written at this moment
     bool states_used{}; // the game states are wanted for something else
-    std::vector<std::uintptr_t> gates; // where the flick warp limit's number lives
+    std::vector<Gate> gates; // where the flick warp limit's number lives
     float gate_wanted{flip_gate_stock}; // the seconds before landing a flip must be round by
     Copies copies;
     MirrorCopies mirror_copies;
@@ -84,6 +97,8 @@ struct Found {
     std::array<float, class_field_count> wanted{};               // what each field should hold
     std::array<float, class_field_count> written{};              // what the copies hold (the defaults until written)
     bool ready{};
+    // The worker owns pending until it releases searching. Only the client starts a walk or takes its result.
+    std::unique_ptr<SearchResult> pending;
     std::atomic<bool> searching{};
     std::atomic<bool> stop{}; // the running search is to end, and what it found is not wanted
     std::atomic<std::uint64_t> searches{};
@@ -210,6 +225,7 @@ bool mirror_still_there(std::size_t m, const std::array<int, 15> &fields, std::u
     }
 }
 bool put(std::uintptr_t address, float value) noexcept {
+    if (stopping()) return false;
     __try {
         *reinterpret_cast<volatile float *>(address) = value;
         return true;
@@ -340,19 +356,16 @@ std::vector<FlipCurve> find_flip_curves(std::vector<std::uintptr_t> objects) {
 // left before landing less one number: 1/6 s as shipped. That number sits in the expression's
 // kernel between words that do not change; far below zero, the limit never binds and a slow flip
 // stays slow all the way to the ground.
-constexpr float gate_stock = flip_gate_stock, gate_off = flip_gate_off;
-// The words around the number: enough to know a place already found is still the rule.
+constexpr float gate_stock = flip_gate_stock;
+// Other expressions share the words around the number.
 bool gate_shape(std::uintptr_t address, std::uintptr_t low, std::uintptr_t high) noexcept {
     if (address < low + 12 || address + 12 > high) return false;
     const auto *words = reinterpret_cast<const std::uint32_t *>(address);
     return words[2] == 0x2419u && words[-3] == 0x00010300u && !words[-2] && !words[-1] && !words[1];
 }
-// A search also wants the number itself (the game's, or the trainer's "off"): other expressions
-// share the shape.
+// Only a known address may hold a different number, and only the one written there.
 bool is_gate(std::uintptr_t address, std::uintptr_t low, std::uintptr_t high) noexcept {
-    if (!gate_shape(address, low, high)) return false;
-    const auto word = *reinterpret_cast<const std::uint32_t *>(address);
-    return word == bits(gate_stock) || word == bits(gate_off);
+    return gate_shape(address, low, high) && *reinterpret_cast<const std::uint32_t *>(address) == bits(gate_stock);
 }
 void collect_gates(const Part &part, std::vector<std::uintptr_t> &gates) noexcept {
     __try {
@@ -361,26 +374,23 @@ void collect_gates(const Part &part, std::vector<std::uintptr_t> &gates) noexcep
             if (words[i] == 0x2419u && is_gate(part.from + i * 4 - 8, part.low, part.high) && gates.size() < 16) gates.push_back(part.from + i * 4 - 8);
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
-bool gate_still_there(std::uintptr_t address) noexcept {
+bool gate_still_there(const Gate &gate, float &now) noexcept {
+    const auto address = gate.address;
     __try {
         MEMORY_BASIC_INFORMATION info{};
         if (VirtualQuery(reinterpret_cast<void *>(address), &info, sizeof(info)) != sizeof(info) || info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE)
             return false;
         const auto low = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
-        return gate_shape(address, low, low + info.RegionSize);
+        return gate_shape(address, low, low + info.RegionSize) && peek(address, now) && (now == gate_stock || now == gate.written);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
 }
 DWORD WINAPI search(void *) noexcept {
     auto &f = found();
-    // However it ends. One that was stopped is not counted: what it looked through was the level before.
     struct End {
         Found &f;
-        ~End() {
-            if (!stopping()) f.searches.fetch_add(1, std::memory_order_release);
-            f.searching.store(false, std::memory_order_release);
-        }
+        ~End() { f.searching.store(false, std::memory_order_release); }
     } end{f};
     try {
         // The defaults are what a fresh copy holds.
@@ -397,22 +407,21 @@ DWORD WINAPI search(void *) noexcept {
             anchors.push_back({pattern, static_cast<std::uint16_t>(class_count + m)});
             filter |= std::uint64_t{1} << (pattern % 61);
         }
-        Copies fresh;
-        MirrorCopies fresh_mirrors;
+        auto result = std::make_unique<SearchResult>();
         const auto started = GetTickCount64();
         std::size_t bytes{};
         // One walk over memory for everything that can be looked for at once: under memory pressure each walk
         // pages the whole game back in, and there were five.
-        std::vector<std::uintptr_t> gates, curve_objects;
+        std::vector<std::uintptr_t> curve_objects;
         const auto curve_type_known = f.curve_type; // only this thread writes it
         each_region([&](std::uintptr_t start, std::size_t size) {
             const auto end = start + size;
             for (auto at = start; at < end && !stopping(); at += part_size) {
                 const Part part{start, end, at, std::min(at + part_size, end)};
-                search_part(part, anchors, filter, fresh, fresh_mirrors, f.mirror_fields, stock);
+                search_part(part, anchors, filter, result->copies, result->mirror_copies, f.mirror_fields, stock);
                 // The flip states' objects (trainer_gamestate.cpp): one begins within its bytes, less the last few.
                 find_state_objects(at, std::min(part.to + state_object_reach, end) - at);
-                collect_gates(part, gates);
+                collect_gates(part, result->gates);
                 if (curve_type_known) collect_typed(at, part.to - at, curve_type_known, curve_objects);
                 bytes += part.to - at;
             }
@@ -423,125 +432,67 @@ DWORD WINAPI search(void *) noexcept {
                            std::format("Trainer: the search for the game's tuning classes stopped after {} MB, {} ms: the level is being left.", bytes >> 20, scanned - started));
             return 0;
         }
-        std::size_t classes{}, copies{}, native{};
+        // A push class gives the type of the flip curves. Look in the walk and in known copies:
+        // a push speed the player changed takes a known one out of the stock pattern.
+        std::uintptr_t curve_type{};
         {
             std::lock_guard lock(f.mutex);
-            if (stopping()) return 0; // (asked with the lock held, here and below: it can be told so while it waits for that)
-            // The walk takes seconds, and a level unloaded meanwhile gives its copies back to the game's
-            // heap, readable still: only one that holds the defaults now is a copy. Writing the others put
-            // 0.2975, a plugin's CarveFrictionGrowResponsiveness, over a pointer in whatever the game made
-            // there next (Skate.exe+0x28424b, two seconds after such a search; 2026-12-21). One the trainer
-            // has written since the walk passed it is dropped here too, and kept below as a known one.
-            std::array<bool, class_count> too_many{};
+            if (stopping()) return 0;
             for (std::size_t c = 0; c < class_count; ++c) {
-                too_many[c] = fresh[c].size() > max_copies;
-                std::erase_if(fresh[c], [&](Copy copy) { return !still_there(class_specs[c], copy, stock); });
+                if (std::string_view(class_specs[c].key) != "push") continue;
+                const auto look = [&](const std::vector<Copy> &copies, const float *expected) {
+                    for (const auto copy : copies) {
+                        std::uintptr_t curve{};
+                        if (!copy.slots && still_there(class_specs[c], copy, expected) && peek(copy.base + 0x10, curve) &&
+                            curve && peek(curve, curve_type) && curve_type) break;
+                    }
+                };
+                if (result->copies[c].size() <= max_copies) look(result->copies[c], stock);
+                if (!curve_type) look(f.copies[c], f.written.data());
+                break;
             }
-            std::array<bool, mirror_count> too_many_mirrors{};
-            for (std::size_t m = 0; m < mirror_count; ++m) {
-                too_many_mirrors[m] = fresh_mirrors[m].size() > max_copies;
-                std::erase_if(fresh_mirrors[m], [&](std::uintptr_t base) { return !mirror_still_there(m, f.mirror_fields[m], base, stock); });
-            }
-            for (std::size_t c = 0; c < class_count; ++c) {
-                // Copies the trainer has already written no longer hold the defaults: keep the
-                // ones that still hold what it wrote.
-                std::vector<Copy> kept;
-                for (const auto copy : f.copies[c])
-                    if (std::ranges::find(fresh[c], copy) == fresh[c].end() && still_there(class_specs[c], copy, f.written.data())) kept.push_back(copy);
-                if (too_many[c]) fresh[c].clear();
-                // A fresh copy holds the defaults: bring it level with what the older ones hold.
-                for (const auto copy : fresh[c])
-                    for (std::size_t i = 0; i < class_specs[c].count; ++i)
-                        if (const auto index = class_specs[c].first + i; f.written[index] != class_fields[index].stock)
-                            (void)put(copy.base + field_offset(class_specs[c], i, copy.slots), f.written[index]);
-                kept.insert(kept.end(), fresh[c].begin(), fresh[c].end());
-                f.copies[c] = std::move(kept);
-                classes += !f.copies[c].empty();
-                copies += f.copies[c].size();
-            }
-            for (std::size_t m = 0; m < mirror_count; ++m) {
-                std::vector<std::uintptr_t> kept;
-                for (const auto base : f.mirror_copies[m])
-                    if (std::ranges::find(fresh_mirrors[m], base) == fresh_mirrors[m].end() && mirror_still_there(m, f.mirror_fields[m], base, f.written.data()))
-                        kept.push_back(base);
-                if (too_many_mirrors[m]) fresh_mirrors[m].clear();
-                for (const auto base : fresh_mirrors[m])
-                    for (std::size_t i = 0; i < mirrors[m].slots.size(); ++i)
-                        if (const auto index = f.mirror_fields[m][i]; index >= 0 && f.written[index] != class_fields[index].stock)
-                            (void)put(base + i * 4, f.written[index]);
-                kept.insert(kept.end(), fresh_mirrors[m].begin(), fresh_mirrors[m].end());
-                f.mirror_copies[m] = std::move(kept);
-                native += f.mirror_copies[m].size();
-            }
-            f.ready = true;
-            f.dirty = true;
-        }
-        // The flip trick curves: any FloatCurve gives the type to look for, and the push class
-        // keeps one 0x10 after its first number.
-        std::uintptr_t curve_type{};
-        std::size_t flip_found{};
-        {
-            std::uintptr_t push_copy{};
-            {
-                std::lock_guard lock(f.mutex);
-                for (std::size_t c = 0; c < class_count && !push_copy; ++c)
-                    if (std::string_view(class_specs[c].key) == "push")
-                        for (const auto copy : f.copies[c])
-                            if (!copy.slots) { push_copy = copy.base; break; }
-            }
-            std::uintptr_t curve{};
-            if (push_copy && peek(push_copy + 0x10, curve) && curve) (void)peek(curve, curve_type);
         }
         if (curve_type && curve_type != curve_type_known) {
             curve_objects.clear(); // first search, or the type moved: one more walk for the curves
             each_region([&](std::uintptr_t start, std::size_t size) { if (!stopping()) collect_typed(start, size, curve_type, curve_objects); });
         }
+        if (curve_type && !stopping()) result->flip = find_flip_curves(std::move(curve_objects));
+        if (stopping()) return 0;
         if (curve_type) f.curve_type = curve_type;
-        if (curve_type) {
-            // Curves already scaled no longer look like the shipped ones: those are kept while they
-            // still hold what was written. Fresh ones (the game builds new ones with a new skater)
-            // hold the game's own outputs and are brought level.
-            auto curves = find_flip_curves(std::move(curve_objects));
-            std::lock_guard lock(f.mutex);
-            if (stopping()) return 0;
-            std::erase_if(f.flip, [&](const FlipCurve &curve) { return !curve_holds(curve, f.flip_written); });
-            for (auto &curve : curves) {
-                if (std::ranges::any_of(f.flip, [&](const FlipCurve &known) { return known.points == curve.points; })) continue;
-                if (!curve_holds(curve, 1)) continue;
-                if (f.flip_written != 1) write_flip_curve(curve, f.flip_written);
-                f.flip.push_back(std::move(curve));
-            }
-            flip_found = f.flip.size();
-            f.dirty = true;
-        }
-        std::size_t gates_found{};
-        {
-            std::lock_guard lock(f.mutex);
-            if (stopping()) return 0;
-            // One already known may hold a number of the trainer's own that a search does not look for.
-            for (const auto known : f.gates)
-                if (std::ranges::find(gates, known) == gates.end() && gate_still_there(known)) gates.push_back(known);
-            f.gates = std::move(gates);
-            gates_found = f.gates.size();
-        }
-        logging::write(logging::Level::info, logging::Channel::skater,
-                       std::format("Trainer: found {} of {} game tuning classes ({} copies, {} native), {} flip trick speed curves, {} flip landing limit and the flip states{} in {} MB, {} ms ({} ms the walk over memory).",
-                                   classes, class_count, copies, native, flip_found, gates_found, flip_states_found() ? "" : " (not found)", bytes >> 20, GetTickCount64() - started,
-                                   scanned - started));
+        result->bytes = bytes;
+        result->walk = scanned - started;
+        result->elapsed = GetTickCount64() - started;
+        f.pending = std::move(result);
     } catch (...) {}
     return 0;
 }
 // Brings every known copy of the flip gate's number to what is wanted; forgets the ones that are
 // someone else's memory now.
 std::size_t write_gates(Found &f) noexcept {
-    std::erase_if(f.gates, [](std::uintptr_t address) { return !gate_still_there(address); });
     std::size_t count{};
-    const float want = f.gate_wanted;
-    for (const auto address : f.gates) {
+    std::erase_if(f.gates, [&](Gate &gate) {
         float now{};
-        if (peek(address, now) && now != want && put(address, want)) ++count;
-    }
+        if (!gate_still_there(gate, now)) return true;
+        if (now != f.gate_wanted) {
+            if (!put(gate.address, f.gate_wanted)) return true;
+            ++count;
+        }
+        gate.written = f.gate_wanted;
+        return false;
+    });
     return count;
+}
+// The walk can take seconds. A freed copy may still be readable, with a pointer where the trainer
+// once wrote 0.2975. Check and update one copy at a time on the client, while still in that level.
+// Known copies can hold our previous settings. Every new one must still have the game's defaults.
+template <class T, class Update>
+void update_copies(std::vector<T> &known, const std::vector<T> *fresh, const float *written, Update update) {
+    std::erase_if(known, [&](T copy) { return !update(copy, written); });
+    if (!fresh || fresh->size() > max_copies) return;
+    for (const auto copy : *fresh) {
+        if (stopping()) return;
+        if (std::ranges::find(known, copy) == known.end() && update(copy, stock_values())) known.push_back(copy);
+    }
 }
 } // namespace
 
@@ -554,7 +505,7 @@ bool refresh_classes(std::uint64_t now, bool flip_live) noexcept {
     if (now < next) return false;
     next = now + 1000;
     std::unique_lock lock(f.mutex, std::try_to_lock);
-    if (!lock.owns_lock() || !f.ready || f.searching.load(std::memory_order_acquire)) return false;
+    if (!lock.owns_lock() || stopping() || !f.ready || f.searching.load(std::memory_order_acquire)) return false;
     bool lost = false;
     std::size_t repaired{};
     repaired += write_gates(f);
@@ -624,6 +575,11 @@ bool refresh_classes(std::uint64_t now, bool flip_live) noexcept {
 void find_classes() noexcept {
     auto &f = found();
     if (f.searching.exchange(true, std::memory_order_acq_rel)) return;
+    if (f.pending && !stopping()) { // the client has yet to take this level's result
+        f.searching.store(false, std::memory_order_release);
+        return;
+    }
+    f.pending.reset();
     f.stop.store(false, std::memory_order_release);
     f.search_started.store(GetTickCount64(), std::memory_order_release);
     const auto thread = CreateThread(nullptr, 0, search, nullptr, 0, nullptr);
@@ -658,7 +614,7 @@ std::uint64_t class_search_found() noexcept {
         add(sum + list.size());
     }
     std::uint64_t sum{};
-    for (const auto address : f.gates) sum += address;
+    for (const auto &gate : f.gates) sum += gate.address;
     add(sum + f.gates.size());
     sum = 0;
     for (const auto &curve : f.flip) sum += curve.points;
@@ -698,54 +654,85 @@ bool classes_wanted() noexcept {
     auto &f = found();
     std::lock_guard lock(f.mutex);
     if (f.flip_wanted != 1 || f.flip_used || f.states_used || f.gate_wanted != gate_stock) return true;
+    // A setting cleared between levels may still need restoring in a surviving copy.
+    if (f.flip_written != 1 || std::ranges::any_of(f.gates, [](const Gate &gate) { return gate.written != gate_stock; })) return true;
     for (std::size_t i = 0; i < class_field_count; ++i)
-        if (f.wanted[i] != class_fields[i].stock) return true;
+        if (f.wanted[i] != class_fields[i].stock || f.written[i] != class_fields[i].stock) return true;
     return false;
 }
-std::size_t apply_classes() noexcept {
+std::size_t apply_classes() noexcept try {
     auto &f = found();
     std::unique_lock lock(f.mutex, std::try_to_lock);
-    if (!lock.owns_lock() || !f.ready || !f.dirty) return 0;
-    f.dirty = false;
+    if (!lock.owns_lock() || stopping()) return 0;
+    auto fresh = f.searching.load(std::memory_order_acquire) ? nullptr : std::move(f.pending);
+    if (!fresh && (!f.ready || !f.dirty)) return 0;
     std::size_t count{};
-    // A later search also uses flip_written for new curves, even if the old ones have all gone.
-    if (f.flip_wanted != f.flip_written) {
+    if (fresh) {
+        for (const auto address : fresh->gates)
+            if (std::ranges::find(f.gates, address, &Gate::address) == f.gates.end()) f.gates.push_back({address});
+    }
+    count += write_gates(f);
+    if (fresh || f.flip_wanted != f.flip_written) {
         std::erase_if(f.flip, [&](const FlipCurve &curve) {
             if (!curve_holds(curve, f.flip_written)) return true;
-            count += write_flip_curve(curve, f.flip_wanted);
+            if (f.flip_wanted != f.flip_written) count += write_flip_curve(curve, f.flip_wanted);
             return false;
         });
+        if (fresh) {
+            for (auto &curve : fresh->flip) {
+                if (std::ranges::find(f.flip, curve.points, &FlipCurve::points) != f.flip.end() || !curve_holds(curve, 1)) continue;
+                if (f.flip_wanted != 1) count += write_flip_curve(curve, f.flip_wanted);
+                f.flip.push_back(std::move(curve));
+            }
+        }
         f.flip_written = f.flip_wanted;
     }
-    for (std::size_t m = 0; m < mirror_count; ++m) {
-        auto &list = f.mirror_copies[m];
-        bool differs = false;
-        for (const auto index : f.mirror_fields[m]) differs = differs || (index >= 0 && f.wanted[index] != f.written[index]);
-        if (!differs || list.empty()) continue;
-        std::erase_if(list, [&](std::uintptr_t base) { return !mirror_still_there(m, f.mirror_fields[m], base, f.written.data()); });
-        for (std::size_t i = 0; i < mirrors[m].slots.size(); ++i)
-            if (const auto index = f.mirror_fields[m][i]; index >= 0 && f.wanted[index] != f.written[index])
-                for (const auto base : list)
-                    if (put(base + i * 4, f.wanted[index])) ++count;
+    std::size_t classes{}, copies{}, native{};
+    for (std::size_t m = 0; m < mirror_count && !stopping(); ++m) {
+        const auto &fields = f.mirror_fields[m];
+        if (!fresh && std::ranges::none_of(fields, [&](int i) { return i >= 0 && f.wanted[i] != f.written[i]; })) continue;
+        update_copies(f.mirror_copies[m], fresh ? &fresh->mirror_copies[m] : nullptr, f.written.data(),
+                      [&](std::uintptr_t base, const float *expected) {
+            if (!mirror_still_there(m, fields, base, expected)) return false;
+            for (std::size_t i = 0; i < fields.size(); ++i) {
+                const auto index = fields[i];
+                if (index < 0 || f.wanted[index] == expected[index]) continue;
+                if (!put(base + i * 4, f.wanted[index])) return false;
+                ++count;
+            }
+            return true;
+        });
+        native += f.mirror_copies[m].size();
     }
-    for (std::size_t c = 0; c < class_count; ++c) {
+    for (std::size_t c = 0; c < class_count && !stopping(); ++c) {
         const auto &spec = class_specs[c];
-        auto &list = f.copies[c];
-        bool differs = false;
-        for (std::size_t i = 0; i < spec.count && !differs; ++i) differs = f.wanted[spec.first + i] != f.written[spec.first + i];
-        if (!differs) continue;
-        // A copy that no longer holds what was last written is someone else's memory now.
-        std::erase_if(list, [&](Copy copy) { return !still_there(spec, copy, f.written.data()); });
-        for (std::size_t i = 0; i < spec.count; ++i) {
-            const auto index = spec.first + i;
-            if (f.wanted[index] == f.written[index]) continue;
-            for (const auto copy : list)
-                if (put(copy.base + field_offset(spec, i, copy.slots), f.wanted[index])) ++count;
-            f.written[index] = f.wanted[index];
-        }
+        if (!fresh && std::equal(f.wanted.begin() + spec.first, f.wanted.begin() + spec.first + spec.count, f.written.begin() + spec.first)) continue;
+        update_copies(f.copies[c], fresh ? &fresh->copies[c] : nullptr, f.written.data(), [&](Copy copy, const float *expected) {
+            if (!still_there(spec, copy, expected)) return false;
+            for (std::size_t i = 0; i < spec.count; ++i) {
+                const auto index = spec.first + i;
+                if (f.wanted[index] == expected[index]) continue;
+                if (!put(copy.base + field_offset(spec, i, copy.slots), f.wanted[index])) return false;
+                ++count;
+            }
+            return true;
+        });
+        classes += !f.copies[c].empty();
+        copies += f.copies[c].size();
+    }
+    if (stopping()) return count;
+    f.written = f.wanted;
+    f.ready = true;
+    f.dirty = false;
+    if (fresh) {
+        f.searches.fetch_add(1, std::memory_order_release);
+        logging::write(logging::Level::info, logging::Channel::skater,
+                       std::format("Trainer: found {} of {} game tuning classes ({} copies, {} native), {} flip trick speed curves, {} flip landing limit and the flip states{} in {} MB, {} ms ({} ms the walk over memory).",
+                                   classes, class_count, copies, native, f.flip.size(), f.gates.size(), flip_states_found() ? "" : " (not found)",
+                                   fresh->bytes >> 20, fresh->elapsed, fresh->walk));
     }
     return count;
-}
+} catch (...) { return 0; }
 void want_flip_speed(float factor) noexcept {
     auto &f = found();
     if (!(factor >= 0.005f) || !(factor <= 1000.0f)) return;
@@ -771,7 +758,7 @@ void want_flip_gate(float seconds) noexcept {
     std::lock_guard lock(f.mutex);
     if (f.gate_wanted == seconds) return;
     f.gate_wanted = seconds;
-    (void)write_gates(f);
+    f.dirty = true;
 }
 std::size_t class_field_copies(std::size_t field, FieldCopy *out, std::size_t capacity) noexcept {
     auto &f = found();

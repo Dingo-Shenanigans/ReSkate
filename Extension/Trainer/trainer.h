@@ -212,6 +212,9 @@ bool stage_import(std::string_view text) noexcept;
 void note_teleport_card_shown() noexcept;
 bool take_teleport_card_shown() noexcept;
 
+// Stop a tuning search before the native level handler can release the copies it found.
+void before_level_transition(unsigned next) noexcept;
+
 // Game thread (trainer.cpp).
 // Each client tick; `playing` while a local skater can exist, `level` the loaded level asset.
 void tick(std::uintptr_t base, std::uintptr_t client, bool playing, const std::string &level) noexcept;

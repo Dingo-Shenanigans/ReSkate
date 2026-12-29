@@ -1,5 +1,6 @@
 #include "Extension/Rendering/plugin_effects.h"
 #include "Extension/Skater/skater_events.h"
+#include "Extension/Trainer/trainer.h"
 #include "runtime_internal.h"
 #include "Extension/Customization/item_browser.h"
 #include "Extension/Rendering/Capture/capture_runtime.h"
@@ -583,6 +584,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI DingoSDKDebugInitialize() {
         r.native_loading_logging = dingosdk::start_level_loading_logging(r.base,
             [](std::uintptr_t base, unsigned next) noexcept {
                 if (next == 24 || next == 25) dingosdk::set_game_shutting_down(true);
+                dingosdk::trainer::before_level_transition(next);
                 dingosdk::effects::before_level_transition(next);
                 dingosdk::skater_events::before_level_transition(next);
                 dingosdk::live_mods::before_level_transition(next);
