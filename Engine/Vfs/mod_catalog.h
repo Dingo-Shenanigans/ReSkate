@@ -1,5 +1,6 @@
 #pragma once
 
+#include "board_shapes.h"
 #include "mod_list.h"
 #include "mod_merge.h"
 
@@ -50,6 +51,9 @@ struct Catalog {
     // displaces. Those are not loaded and nothing about them waits to be applied.
     std::map<std::string, std::string, std::less<>> variants_in_play;
     std::vector<std::string> set_aside;
+    // Of those mods, the ones whose variants are board shapes (board_shapes.h): every one of them is in
+    // the game, each in a mod made for it, and variants_in_play has the one of the player's own board.
+    std::vector<BoardShape> board_shapes;
 };
 
 // Retry rounds and live apply may remove a previously admitted donor or its

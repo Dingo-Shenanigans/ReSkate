@@ -1,0 +1,612 @@
+// Board shapes (Engine/Vfs/board_shapes.h): what is made of a variant that brings its own deck, on a small made-up game;
+// which one the player's board has; and what the list of mods does with them. No game files are needed.
+//
+// The made-up game has a deck (a blueprint that names a mesh), the texture of the plain grip cutout, the item that wears
+// it, the list the item is in and the table that says where the game finds each. The variant has a mesh of its own in
+// place of the deck's, and a mask of its own that only a material names.
+#include "Engine/Core/Text/ascii.h"
+#include "Engine/Resource/binary_bundle.h"
+#include "Engine/Resource/bundle_ref_table.h"
+#include "Engine/Resource/cas_codec.h"
+#include "Engine/Resource/ebx_carry.h"
+#include "Engine/Resource/ebx_document.h"
+#include "Engine/Resource/mesh_set.h"
+#include "Engine/Resource/texture.h"
+#include "Engine/Resource/toc.h"
+#include "Engine/Vfs/Test/bundle_ref_test_tables.h"
+#include "Engine/Vfs/board_shape_maker.h"
+#include "Engine/Vfs/board_shape_names.h"
+#include "Engine/Vfs/board_shapes.h"
+#include "Engine/Vfs/mod_catalog.h"
+#include "Engine/Vfs/mod_merge_internal.h"
+#include "Engine/Vfs/native_db.h"
+#include "Engine/Game/Build/supported_build.h"
+
+#include <Windows.h>
+
+#include <algorithm>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace fs = std::filesystem;
+namespace fb = dingosdk::frostbite;
+namespace ebx = dingosdk::frostbite::ebx;
+namespace db = dingosdk::native_db;
+using namespace dingosdk;
+
+namespace {
+using Bytes = std::vector<std::byte>;
+using fb::AssetKind;
+
+constexpr std::uint32_t package = 0x1234, mesh_set_type = 0x49b156d4, depot_type = 0x73312045;
+constexpr char shared_bundle[] = "win32/characters/customization/configs/cas_main_sharedbundle";
+constexpr char board_bundle[] = "win32/characters/customization/presets";   // as the test tables call every bundle
+constexpr char preset_table[] = "characters/customization/configs/cas_main_bundlereftable";
+constexpr char variation_database[] = "win32/characters/customization/presets/meshvariationdb_win32";
+constexpr char deck[] = "characters/board/deck", deck_mesh[] = "characters/board/deck_mesh", deck_mask[] = "characters/board/deck_msk";
+constexpr char cutout[] = "characters/board/gripcutout_plain";
+constexpr char item_list[] = "items/itemmastercollection";
+constexpr char plain_item[] = "items/boardtapetextures/own_deckgripcutout_gen_popsicle_00001";
+constexpr char plain_key[] = "Own_DeckGripCutout_Gen_Popsicle_00001";
+
+int failures = 0;
+void expect(bool ok, const std::string& what) {
+    if (ok) return;
+    std::cerr << "FAIL: " << what << '\n';
+    ++failures;
+}
+
+fb::Guid guid(unsigned seed) {
+    fb::Guid value;
+    value.bytes.fill(static_cast<std::byte>(seed));
+    return value;
+}
+std::uint32_t hash_of(std::string_view name) {
+    std::uint32_t value = 5381;
+    for (const char c : name) value = value * 33U ^ static_cast<unsigned char>(c);
+    return value;
+}
+template <class T> void put(Bytes& bytes, std::size_t at, T value) { std::memcpy(bytes.data() + at, &value, sizeof(value)); }
+void write(const fs::path& path, std::span<const std::byte> bytes) {
+    fs::create_directories(path.parent_path());
+    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+}
+void write(const fs::path& path, const std::string& text) { write(path, std::as_bytes(std::span(text))); }
+std::vector<std::string> lines_of(const fs::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    std::vector<std::string> lines;
+    for (std::string line; std::getline(file, line);) lines.push_back(line);
+    return lines;
+}
+
+// ---- Documents: kept here, and in the made-up files as a number ------------------------------------------------------
+std::vector<ebx::Document>& kept() {
+    static std::vector<ebx::Document> documents;
+    return documents;
+}
+Bytes write_kept(const ebx::Document& document) {
+    kept().push_back(ebx::detail::clone_document(document));
+    Bytes bytes(8);
+    put(bytes, 0, 0x5450454BU);
+    put(bytes, 4, static_cast<std::uint32_t>(kept().size() - 1));
+    return bytes;
+}
+ebx::Document read_kept(std::span<const std::byte> bytes) {
+    if (bytes.size() != 8) throw std::runtime_error("not one of the made-up documents");
+    std::uint32_t at{};
+    std::memcpy(&at, bytes.data() + 4, sizeof(at));
+    return ebx::detail::clone_document(kept().at(at));
+}
+constexpr mods::DocumentCodec made_up{read_kept, write_kept};
+
+template <class T> ebx::Value value_of(T data) {
+    ebx::Value value;
+    value.data = std::move(data);
+    return value;
+}
+ebx::Value outside(std::int32_t import) { return value_of(ebx::PointerReference{ebx::PointerKind::external, import}); }
+using Fields = std::vector<std::pair<std::string, ebx::Value>>;
+std::shared_ptr<ebx::Object> object(std::int32_t type, Fields fields) {
+    auto result = std::make_shared<ebx::Object>();
+    result->descriptor = type;
+    for (auto& [name, value] : fields) result->fields.push_back({result->fields.size(), std::move(name), std::move(value)});
+    return result;
+}
+// A document with one object, whose guid is the document's with the first byte changed.
+fb::Guid root_of(const fb::Guid& file) {
+    auto value = file;
+    value.bytes[0] = std::byte{0xCC};
+    return value;
+}
+ebx::Document document(unsigned seed, std::string type, Fields fields, std::vector<ebx::ImportReference> imports = {}) {
+    ebx::Document made;
+    made.fileGuid = guid(seed);
+    made.rootType = type;
+    made.types.resize(2);
+    made.types[0].name = std::move(type);
+    made.types[1].name = "Entry";
+    made.imports = std::move(imports);
+    ebx::InstanceRecord root;
+    root.descriptor = 0;
+    root.exported = true;
+    root.instanceGuid = root_of(made.fileGuid);
+    root.object = object(0, std::move(fields));
+    made.instances.push_back(std::move(root));
+    return made;
+}
+template <class T> T field(const ebx::Object& from, std::string_view name) {
+    const auto* found = from.find(name);
+    const auto* value = found ? std::get_if<T>(&found->value.data) : nullptr;
+    if (!value) throw std::runtime_error("no field " + std::string(name));
+    return *value;
+}
+const ebx::Object& root(const ebx::Document& from) { return *from.root()->object; }
+
+// ---- Resources -------------------------------------------------------------------------------------------------------
+// A mesh set with one level of detail, no sections and its geometry in `chunk`.
+Bytes mesh_set(const fb::Guid& chunk, std::uint32_t geometry) {
+    constexpr std::size_t lod = 208;
+    Bytes bytes(lod + 144);
+    put(bytes, 0, 192U);
+    put(bytes, 4, 176U);
+    put(bytes, 8, 384U);
+    put(bytes, 48, std::uint64_t{lod - 16});
+    put(bytes, 180, std::uint16_t{1});
+    put(bytes, lod, 1U);
+    put(bytes, lod + 84, 33U);
+    put(bytes, lod + 92, geometry);
+    std::ranges::copy(chunk.bytes, bytes.begin() + lod + 116);
+    return bytes;
+}
+Bytes texture(const fb::Guid& chunk, std::uint8_t format) {
+    Bytes bytes(144);
+    put(bytes, 12, std::uint32_t{format});
+    put(bytes, 22, std::uint16_t{4});
+    put(bytes, 24, std::uint16_t{4});
+    put(bytes, 30, std::uint8_t{1});
+    std::ranges::copy(chunk.bytes, bytes.begin() + 36);
+    return bytes;
+}
+Bytes texture_meta() {
+    Bytes meta(16);
+    put(meta, 0, 13U);
+    return meta;
+}
+Bytes pixels(unsigned seed, std::size_t size = 32) { return Bytes(size, static_cast<std::byte>(seed)); }
+
+// ---- Files -----------------------------------------------------------------------------------------------------------
+struct Asset {
+    AssetKind kind{};
+    std::string name;            // of a chunk: the resource it belongs to
+    Bytes payload;
+    std::uint32_t type{};
+    std::uint64_t id{};
+    Bytes meta;
+    fb::Guid guid;
+};
+Asset ebx_asset(std::string name, const ebx::Document& from) { return {AssetKind::ebx, std::move(name), write_kept(from), 0, 0, {}, {}}; }
+Asset resource(std::string name, std::uint32_t type, std::uint64_t id, Bytes payload, Bytes meta = Bytes(16)) {
+    return {AssetKind::resource, std::move(name), std::move(payload), type, id, std::move(meta), {}};
+}
+Asset chunk(const fb::Guid& id, std::string owner, Bytes payload) { return {AssetKind::chunk, std::move(owner), std::move(payload), 0, 0, {}, id}; }
+
+db::Node number(unsigned type, const char* name, std::uint64_t value, std::size_t size) {
+    db::Node node;
+    node.type = type;
+    node.named = true;
+    node.name = name;
+    for (std::size_t byte = 0; byte < size; ++byte) node.owned.push_back(static_cast<unsigned char>(value >> (8 * byte)));
+    return node;
+}
+db::Node container(unsigned type, const char* name, std::vector<db::Node> children) {
+    db::Node node;
+    node.type = type;
+    node.named = *name != '\0';
+    node.name = name;
+    node.terminated = true;
+    node.children = std::move(children);
+    return node;
+}
+Bytes chunk_list(const std::vector<std::string>& owners) {
+    std::vector<db::Node> rows;
+    for (const auto& owner : owners)
+        rows.push_back(container(2, "", {number(9, "h64", mods::detail::owner_hash(owner), 8), container(2, "meta", {number(8, "firstMip", 0, 4)})}));
+    const auto written = db::write(container(1, "chunkMeta", std::move(rows)));
+    const auto* bytes = reinterpret_cast<const std::byte*>(written.data());
+    return {bytes, bytes + written.size()};
+}
+std::vector<std::uint64_t> owners_in(std::span<const std::byte> list) {
+    std::vector<std::uint64_t> owners;
+    const std::span<const unsigned char> bytes(reinterpret_cast<const unsigned char*>(list.data()), list.size());
+    for (const auto& row : db::read(bytes, "chunk metadata", nullptr, {.unique_fields = false, .max_entries = bytes.size()}).children) {
+        std::uint64_t owner{};
+        if (const auto* held = row.field("h64"); held && held->payload().size() == 8) std::memcpy(&owner, held->payload().data(), 8);
+        owners.push_back(owner);
+    }
+    return owners;
+}
+// layout.toc with one install chunk, `package`, whose archives are in Win32/pkg.
+Bytes layout_toc() {
+    const auto low = static_cast<unsigned char>(package & 0xFF), high = static_cast<unsigned char>(package >> 8);
+    db::Node files = number(19, "layeredInstallChunkFiles", 0, 0);
+    files.owned = {1, 0, low, high, 0, 0, 0, 0};
+    const auto tree = db::write(container(2, "", {
+        container(1, "superBundles", {db::make_named_record("name", "Win32/items")}),
+        container(2, "installManifest", {container(1, "installChunks", {
+            container(2, "", {db::make_named_record("name", "pkg").children.front(), number(8, "persistentIndex", package, 4), container(1, "superbundles", {})})})}),
+        std::move(files)}));
+    Bytes file(db::envelope_size + tree.size());
+    std::memcpy(file.data(), db::magic, sizeof(db::magic));
+    std::memcpy(file.data() + db::envelope_size, tree.data(), tree.size());
+    return file;
+}
+
+using Bundles = std::map<std::string, std::vector<Asset>>;
+// One layer's files: the game's, or a variant's, which leaves in the game's archive what it does not change.
+struct Layer {
+    bool patch{};
+    Bytes archive;
+    std::map<Bytes, fb::BundleFileInfo> placed;
+
+    fb::BundleFileInfo store(const Bytes& bytes) {
+        const fb::BundleFileInfo file{{patch, package, 1}, static_cast<std::uint32_t>(archive.size()), static_cast<std::uint32_t>(bytes.size())};
+        archive.insert(archive.end(), bytes.begin(), bytes.end());
+        return file;
+    }
+    fb::BundleFileInfo place(const Bytes& payload, const Layer* game) {
+        if (game)
+            if (const auto held = game->placed.find(payload); held != game->placed.end()) return held->second;
+        if (const auto held = placed.find(payload); held != placed.end()) return held->second;
+        const auto file = store(fb::encode_cas(payload, {.compression = fb::CasCompression::raw}));
+        placed.emplace(payload, file);
+        return file;
+    }
+};
+Layer write_layer(const fs::path& directory, const Bundles& bundles, const std::vector<Asset>& loose, const Layer* game) {
+    Layer layer;
+    layer.patch = game != nullptr;
+    std::vector<fb::TocBundle> listed;
+    for (const auto& [name, assets] : bundles) {
+        fb::BinaryBundle manifest;
+        std::vector<fb::BundleFileInfo> files;
+        std::vector<std::string> owners;
+        for (const auto kind : {AssetKind::ebx, AssetKind::resource, AssetKind::chunk})
+            for (const auto& asset : assets) {
+                if (asset.kind != kind) continue;
+                fb::BundleAsset entry;
+                entry.kind = kind;
+                entry.sha1 = mods::detail::sha1_of(asset.payload);
+                entry.originalSize = asset.payload.size();
+                entry.guid = asset.guid;
+                if (kind == AssetKind::chunk) {
+                    entry.logicalSize = static_cast<std::uint32_t>(asset.payload.size());
+                    owners.push_back(asset.name);
+                } else {
+                    entry.name = asset.name;
+                }
+                if (kind == AssetKind::resource) {
+                    entry.resourceId = asset.id;
+                    entry.resourceType = asset.type;
+                    entry.resourceMeta = asset.meta;
+                }
+                (kind == AssetKind::ebx ? manifest.ebx : kind == AssetKind::resource ? manifest.resources : manifest.chunks).push_back(std::move(entry));
+                files.push_back(layer.place(asset.payload, game));
+            }
+        if (!owners.empty()) manifest.chunkMetadata = chunk_list(owners);
+        files.insert(files.begin(), layer.store(fb::write_binary_bundle(manifest)));
+        listed.push_back({name, fb::write_bundle_region(files), 1});
+    }
+    std::vector<fb::TocChunk> chunks;
+    for (const auto& one : loose) {
+        const auto file = layer.place(one.payload, game);
+        chunks.push_back({one.guid, file.location, file.offset, file.size, false});
+    }
+    write(directory / "layout.toc", layout_toc());
+    write(directory / "Win32" / "items.toc", fb::write_patch_toc(listed, chunks));
+    write(directory / "Win32" / "pkg" / "cas_01.cas", layer.archive);
+    return layer;
+}
+
+Asset& asset(Bundles& bundles, const char* bundle, AssetKind kind, std::string_view name) {
+    for (auto& one : bundles.at(bundle))
+        if (one.kind == kind && one.name == name) return one;
+    throw std::runtime_error("no asset " + std::string(name));
+}
+
+const auto mesh_file = 0x12U, deck_file = 0x11U, item_file = 0x14U;
+Bundles made_up_game() {
+    const auto mesh = document(mesh_file, "SkinnedMeshAsset", {{"Name", value_of(std::string("Characters/Board/Deck_Mesh"))},
+        {"NameHash", value_of(std::uint64_t{hash_of(deck_mesh)})}, {"MeshSetResource", value_of(ebx::ResourceReference{0x1111})}});
+    const auto blueprint = document(deck_file, "ObjectBlueprint", {{"Name", value_of(std::string(deck))}, {"Mesh", outside(0)}},
+                                    {{guid(mesh_file), root_of(guid(mesh_file))}});
+    const auto variations = document(0x13, "MeshVariationDatabase", {{"Entries", value_of(ebx::Value::Array{value_of(object(1, {
+        {"Mesh", outside(0)}, {"VariationAssetNameHash", value_of(std::uint64_t{0})}, {"SubVariationNameHash", value_of(std::uint64_t{0})}}))})}},
+                                     {{guid(mesh_file), root_of(guid(mesh_file))}});
+    const auto item = document(item_file, "BoardTapeTexture", {{"Name", value_of(std::string(plain_item))}, {"Key", value_of(std::string(plain_key))},
+        {"HashedAssetKey", value_of(std::uint64_t{hash_of(plain_key)})}, {"TextureName", value_of(std::string("gripcutout_plain"))}});
+    const auto list = document(0x15, "ItemCollection", {{"Items", value_of(ebx::Value::Array{outside(0)})}},
+                               {{guid(item_file), root_of(guid(item_file))}});
+    const auto plain_texture = document(0x16, "TextureAsset", {{"Name", value_of(std::string(cutout))}, {"Resource", value_of(ebx::ResourceReference{0x2221})}});
+    const auto table = ref_table_test::make_table({{deck, 1}, {cutout, 2}});
+    return {{board_bundle, {ebx_asset(deck, blueprint), ebx_asset(deck_mesh, mesh), ebx_asset(cutout, plain_texture), ebx_asset(variation_database, variations),
+                            resource(deck_mesh, mesh_set_type, 0x1111, mesh_set(guid(0x51), 32)),
+                            resource(deck_mask, fb::texture_resource_type, 0x3331, texture(guid(0x52), 1), texture_meta()),
+                            resource(cutout, fb::texture_resource_type, 0x2221, texture(guid(0x53), 2), texture_meta()),
+                            resource("characters/board/depot", depot_type, 0x4441, pixels(9)),
+                            chunk(guid(0x51), deck_mesh, pixels(1)), chunk(guid(0x52), deck_mask, pixels(2))}},
+            {shared_bundle, {ebx_asset(item_list, list), ebx_asset(plain_item, item), resource(preset_table, 0xb2c465f6, 0x5551, table.bytes, table.meta)}}};
+}
+// The variant: another mesh for the deck, the geometry in its bundle and in its own list of chunks, and another mask.
+Bundles wide(const Bundles& game, unsigned seed) {
+    Bundles own{{board_bundle, game.at(board_bundle)}};
+    asset(own, board_bundle, AssetKind::resource, deck_mesh).payload = mesh_set(guid(seed), 48);
+    asset(own, board_bundle, AssetKind::resource, deck_mask).payload = texture(guid(seed + 1), 1);
+    own.at(board_bundle).push_back(chunk(guid(seed), deck_mesh, pixels(seed, 48)));
+    own.at(board_bundle).push_back(chunk(guid(seed + 1), deck_mask, pixels(seed + 1)));
+    return own;
+}
+
+// ---- What is made of it ----------------------------------------------------------------------------------------------
+class Folder {
+public:
+    Folder() {
+        wchar_t temp[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, temp);
+        path = fs::path(temp) / ("reskate-board-shapes-" + std::to_string(GetCurrentProcessId()));
+        fs::remove_all(path);
+    }
+    ~Folder() {
+        std::error_code ignored;
+        fs::remove_all(path, ignored);
+    }
+    fs::path path;
+};
+
+std::string refusal(const fs::path& game, const fs::path& source, const fs::path& target) {
+    try {
+        (void)mods::make_board_shape(game, source, target, made_up);
+    } catch (const std::exception& failure) {
+        return failure.what();
+    }
+    return {};
+}
+
+void made(const fs::path& folder) {
+    const auto game = folder / "game", source = folder / "wide", target = folder / "made";
+    const auto shipped = made_up_game();
+    const std::vector<Asset> loose{chunk(guid(0x53), cutout, pixels(3))};
+    const auto layer = write_layer(game / "Data", shipped, loose, nullptr);
+    write_layer(source, wide(shipped, 0x61), {chunk(guid(0x61), deck_mesh, pixels(0x61, 48))}, &layer);
+
+    const auto shape = mods::make_board_shape(game, source, target, made_up);
+    expect(shape.id.size() == 16 && shape.id.find_first_not_of("0123456789abcdef") == std::string::npos, "a shape's id is 16 digits: " + shape.id);
+    expect(std::ranges::any_of(shape.notes, [](const auto& note) { return note.find("deck_msk") != std::string::npos; }), "the mask that is not copied is not told");
+    for (const auto& note : shape.notes) expect(note.find("level of detail") == std::string::npos, "a copied mesh is not whole: " + note);
+
+    const auto layout = vfs::read_layout(target / "layout.toc");
+    const auto base = game / "Data";
+    const mods::detail::CasStore store(base, folder / "nothing", layout.root);
+    const auto toc = fb::read_toc(mods::detail::read_file(target / "Win32" / "items.toc"));
+    std::map<std::string, mods::detail::Listing> bundles;
+    for (const auto& bundle : toc.bundles) {
+        auto listing = mods::detail::list_bundle(store, target, base, bundle, game);
+        expect(listing.has_value(), bundle.name + " cannot be read");
+        if (listing) bundles.emplace(bundle.name, std::move(*listing));
+    }
+    if (bundles.size() != 2 || !bundles.contains(board_bundle) || !bundles.contains(shared_bundle)) {
+        expect(false, "the bundles made are not the board's and the shared one");
+        return;
+    }
+    const auto& board = bundles.at(board_bundle);
+    const auto& shared = bundles.at(shared_bundle);
+    const auto bytes = [&](const mods::detail::Listing& in, std::size_t place) { return mods::detail::read_asset(store, target, base, in, place, game); };
+    const auto ebx_named = [&](const mods::detail::Listing& in, const std::string& name) {
+        const auto held = std::ranges::find(in.manifest.ebx, name, &fb::BundleAsset::name);
+        if (held == in.manifest.ebx.end()) throw std::runtime_error("no document " + name);
+        return read_kept(bytes(in, static_cast<std::size_t>(held - in.manifest.ebx.begin())));
+    };
+
+    // The game's own are all there, where they were, and only the lists have changed.
+    const auto& theirs = shipped.at(board_bundle);
+    for (const auto& one : theirs) {
+        const auto& list = one.kind == AssetKind::ebx ? board.manifest.ebx : one.kind == AssetKind::resource ? board.manifest.resources : board.manifest.chunks;
+        const auto held = std::ranges::find_if(list, [&](const auto& entry) { return one.kind == AssetKind::chunk ? entry.guid == one.guid : entry.name == one.name; });
+        expect(held != list.end(), one.name + " of the game's is gone");
+        if (held == list.end() || one.name == variation_database) continue;
+        expect(held->sha1 == mods::detail::sha1_of(one.payload), one.name + " of the game's is changed");
+    }
+
+    // The mesh and what leads to it have names and numbers of their own.
+    const auto folder_name = std::string(mods::board_shape_folder);
+    const auto deck_copy = folder_name + mods::board_shape_asset(shape.id, "deck"), mesh_copy = folder_name + mods::board_shape_asset(shape.id, "deck_mesh");
+    const auto cutout_copy = folder_name + mods::board_shape_cutout(shape.id);
+    const auto blueprint = ebx_named(board, deck_copy), mesh = ebx_named(board, mesh_copy), pattern = ebx_named(board, cutout_copy);
+    expect(field<std::string>(root(blueprint), "Name") == deck_copy && field<std::string>(root(mesh), "Name") == mesh_copy, "a copy has the original's name");
+    expect(blueprint.fileGuid != guid(deck_file) && mesh.fileGuid != guid(mesh_file), "a copy has the original's guid");
+    expect(blueprint.imports.size() == 1 && blueprint.imports[0].fileGuid == mesh.fileGuid && blueprint.imports[0].classGuid == mesh.root()->instanceGuid,
+           "the deck's copy does not name the mesh's");
+    expect(field<std::uint64_t>(root(mesh), "NameHash") == hash_of(mesh_copy), "the mesh's copy has not the hash of its own name");
+
+    const auto model = std::ranges::find(board.manifest.resources, mesh_copy, &fb::BundleAsset::name);
+    expect(model != board.manifest.resources.end(), "the mesh set was not copied");
+    if (model == board.manifest.resources.end()) return;
+    expect(model->resourceType == mesh_set_type && model->resourceId != 0x1111 && field<ebx::ResourceReference>(root(mesh), "MeshSetResource").id == model->resourceId,
+           "the mesh's copy does not name its own mesh set");
+    const auto set = bytes(board, board.manifest.ebx.size() + static_cast<std::size_t>(model - board.manifest.resources.begin()));
+    const auto geometry = fb::any_mesh_lod_geometry(set, 0, nullptr);
+    expect(geometry.vertex_bytes == 48 && geometry.chunk != guid(0x61) && geometry.chunk != guid(0x51), "the mesh set's copy is not the variant's, or names its chunk");
+    const auto listed = std::ranges::find(board.manifest.chunks, geometry.chunk, &fb::BundleAsset::guid);
+    expect(listed != board.manifest.chunks.end() && std::ranges::any_of(toc.chunks, [&](const auto& one) { return one.guid == geometry.chunk; }),
+           "the geometry is not in both lists the variant has it in");
+    const auto owners = owners_in(board.manifest.chunkMetadata);
+    expect(owners.size() == board.manifest.chunks.size(), "a chunk has no record");
+    if (listed != board.manifest.chunks.end() && owners.size() == board.manifest.chunks.size())
+        expect(owners[static_cast<std::size_t>(listed - board.manifest.chunks.begin())] == mods::detail::owner_hash(mesh_copy), "the geometry's record does not name the copy");
+    expect(std::ranges::none_of(board.manifest.resources, [](const auto& one) { return one.name.ends_with("_deck_msk") && one.name != deck_mask; }),
+           "a mask that nothing can name was copied");
+
+    // The copy of the mesh is listed beside the original, or it would not be drawn.
+    const auto variations = ebx_named(board, variation_database);
+    expect(field<ebx::Value::Array>(root(variations), "Entries").size() == 2 &&
+               std::ranges::any_of(variations.imports, [&](const auto& one) { return one.fileGuid == mesh.fileGuid; }) &&
+               std::ranges::any_of(variations.imports, [&](const auto& one) { return one.fileGuid == guid(mesh_file); }),
+           "the variation database does not list both meshes");
+
+    // The item that has it: like the plain grip, under a key and with a texture of its own.
+    const auto item_name = std::string("items/boardtapetextures/") + mods::board_shape_item(shape.id);
+    const auto item = ebx_named(shared, item_name);
+    expect(field<std::string>(root(item), "Key") == mods::board_shape_item(shape.id) &&
+               field<std::uint64_t>(root(item), "HashedAssetKey") == hash_of(mods::board_shape_item(shape.id)), "the item's key is not its own");
+    expect(field<std::string>(root(item), "TextureName") == mods::board_shape_cutout(shape.id), "the item does not wear its own texture");
+    const auto list = ebx_named(shared, item_list);
+    expect(field<ebx::Value::Array>(root(list), "Items").size() == 2 && list.imports.size() == 2 && list.imports[1].fileGuid == item.fileGuid &&
+               list.imports[1].classGuid == item.root()->instanceGuid, "the item is in no list");
+    const auto grip = std::ranges::find(board.manifest.resources, cutout_copy, &fb::BundleAsset::name);
+    expect(grip != board.manifest.resources.end() && field<ebx::ResourceReference>(root(pattern), "Resource").id == grip->resourceId, "the item's texture was not copied");
+    if (grip != board.manifest.resources.end()) {
+        const auto header = bytes(board, board.manifest.ebx.size() + static_cast<std::size_t>(grip - board.manifest.resources.begin()));
+        const auto plain = fb::read_texture_header(header, grip->resourceMeta).chunk;
+        const auto held = std::ranges::find(toc.chunks, plain, &fb::TocChunk::guid);
+        expect(plain != guid(0x53) && held != toc.chunks.end() && !held->location.patch, "the item's texture does not read the plain grip's pixels");
+    }
+
+    // The game finds them by name.
+    const auto table = std::ranges::find(shared.manifest.resources, std::string(preset_table), &fb::BundleAsset::name);
+    const auto table_bytes = bytes(shared, shared.manifest.ebx.size() + static_cast<std::size_t>(table - shared.manifest.resources.begin()));
+    const auto presets = fb::bundle_ref::presets({table_bytes, table->resourceMeta});
+    const auto named = [&](const std::string& path) {
+        return std::ranges::any_of(presets, [&](const auto& preset) { return preset.path == path && preset.bundle == board_bundle; });
+    };
+    expect(presets.size() == 4 && named(deck) && named(cutout) && named(deck_copy) && named(cutout_copy), "the table does not name the copies");
+
+    // The same models are the same shape wherever they are, and others are another.
+    write_layer(folder / "again", wide(shipped, 0x61), {chunk(guid(0x61), deck_mesh, pixels(0x61, 48))}, &layer);
+    write_layer(folder / "other", wide(shipped, 0x71), {}, &layer);
+    expect(mods::make_board_shape(game, folder / "again", folder / "made-again", made_up).id == shape.id, "the same models have another id");
+    expect(mods::make_board_shape(game, folder / "other", folder / "made-other", made_up).id != shape.id, "other models have the same id");
+
+    // What is more than a board's models is refused, and what is nothing is the game's board.
+    auto depot = wide(shipped, 0x61);
+    asset(depot, board_bundle, AssetKind::resource, "characters/board/depot").payload = pixels(10);
+    write_layer(folder / "depot", depot, {}, &layer);
+    expect(refusal(game, folder / "depot", folder / "made-depot").find("characters/board/depot") != std::string::npos, "a changed depot is not refused");
+    auto theirs_changed = wide(shipped, 0x61);
+    asset(theirs_changed, board_bundle, AssetKind::chunk, deck_mesh).payload = pixels(11);   // the game's own geometry, which nothing of the variant's reads
+    write_layer(folder / "chunk", theirs_changed, {}, &layer);
+    expect(refusal(game, folder / "chunk", folder / "made-chunk").find("changes the game's chunk") != std::string::npos, "a changed chunk of the game's is not refused");
+    auto mask_only = Bundles{{board_bundle, shipped.at(board_bundle)}};
+    asset(mask_only, board_bundle, AssetKind::resource, deck_mask).payload = texture(guid(0x52), 3);
+    write_layer(folder / "mask", mask_only, {}, &layer);
+    expect(!refusal(game, folder / "mask", folder / "made-mask").empty(), "a variant of which nothing can be copied is a shape");
+    write(folder / "plain" / "layout.toc", layout_toc());
+    expect(mods::make_board_shape(game, folder / "plain", folder / "made-plain", made_up).id.empty(), "a variant with no data is a shape");
+}
+
+// ---- The player's own ------------------------------------------------------------------------------------------------
+void chosen() {
+    const std::string first = "00000000000000a1", second = "00000000000000a2";
+    mods::Catalog in_game;
+    in_game.board_shapes = {{"Pack", "standard", "", {}}, {"Pack", "wide", first, "a"}, {"Pack", "long", second, "b"}};
+    in_game.variants_in_play["Pack"] = "wide";
+    in_game.mods.resize(2);
+    in_game.mods[0].name = mods::board_shape_mod(first);
+    in_game.mods[1].name = mods::board_shape_mod(second);
+    expect(!mods::board_shapes_in_game() && !mods::board_shape_in_play("Pack") && mods::board_shape_to_wear().empty(), "there is a shape before any mod");
+    mods::board_shapes_are(in_game);
+    expect(mods::board_shapes_in_game() && mods::board_shape_in_play("pack") == "wide" && mods::board_shape_to_wear() == mods::board_shape_item(first),
+           "the board has not the shape chosen before");
+    const auto before = mods::board_shapes_revision();
+    expect(mods::choose_board_shape("Pack", "long") && mods::board_shape_in_play("Pack") == "long" &&
+               mods::board_shape_to_wear() == mods::board_shape_item(second) && mods::board_shapes_revision() != before, "another shape is not on the board at once");
+    expect(mods::choose_board_shape("Pack", "standard") && mods::board_shape_to_wear().empty(), "the game's own board cannot be chosen");
+    expect(!mods::choose_board_shape("Pack", "gone") && !mods::choose_board_shape("Other", "wide"), "a shape that is not there was chosen");
+    in_game.mods.pop_back();
+    mods::board_shapes_are(in_game);
+    expect(!mods::choose_board_shape("Pack", "long") && mods::choose_board_shape("Pack", "wide"), "a shape the merge left out can be chosen");
+    mods::board_shapes_are({});
+    expect(!mods::board_shapes_in_game() && !mods::board_shape_in_play("Pack"), "a shape outlives its mod");
+}
+
+// ---- The list of mods ------------------------------------------------------------------------------------------------
+bool listed(const std::vector<mods::Mod>& in, std::string_view name) {
+    return std::ranges::any_of(in, [&](const auto& mod) { return mod.name == name; });
+}
+void catalogue(const fs::path& root) {
+    SetEnvironmentVariableW(L"LOCALAPPDATA", (root / "appdata").wstring().c_str());
+    const auto folder = root / "Mods", kept_in = folder / fs::path(mods::board_shapes_folder);
+    const auto stamp = "ReSkate Studio native Patch v1\nskate_sha256=" + std::string(supported_build::game_sha256) + "\n";
+    write(folder / "Pack" / ".reskate-studio-patch", stamp);
+    write(folder / "Pack" / "reskate-plugin.json",
+          std::string(R"({"api":1,"entry":"plugin/main.lua","variants":{"folder":"decks","order":["wide"],"displaces":["deck_bundle"]}})"));
+    write(folder / "Pack" / "decks" / "standard" / "layout.toc", std::string("a"));
+    write(folder / "Pack" / "decks" / "wide" / "layout.toc", std::string("b"));
+    write(folder / "OtherDeck" / "layout.toc", std::string("superbundles deck_bundle"));
+    write(folder / "OtherDeck" / ".reskate-studio-patch", stamp);
+
+    // Variants nothing can be made of are merged in place, one of them, and what was found is kept.
+    auto catalog = mods::load_catalog(root, {}, false);
+    expect(catalog.board_shapes.empty() && !catalog.mods.empty() && catalog.mods.front().name == "Pack#wide" && !listed(catalog.mods, "OtherDeck"),
+           "variants that are no shapes are not merged in place");
+    expect(std::ranges::any_of(catalog.notes, [](const auto& note) { return note.starts_with("Board shapes: ") && note.find("wide") != std::string::npos; }),
+           "why there is no shape is not told");
+
+    // As if both had been made: each load tries the next one.
+    unsigned made_ids{};
+    for (int round = 0; round < 3 && catalog.board_shapes.empty(); ++round) {
+        for (const auto& entry : fs::directory_iterator(kept_in)) {
+            const auto record = entry.path() / "shape.txt";
+            const auto lines = lines_of(record);
+            expect(lines.size() == 3, "a record is not three lines");
+            if (lines.size() != 3 || lines[1] != "refused") continue;
+            write(record, lines[0] + "\nshape\n00000000000000b" + std::to_string(++made_ids) + "\n");
+        }
+        catalog = mods::load_catalog(root, {}, false);
+    }
+    expect(catalog.board_shapes.size() == 2 && made_ids == 2, "what was made is not used again");
+    expect(!listed(catalog.mods, "Pack#wide") && !listed(catalog.mods, "Pack#standard") && listed(catalog.mods, "OtherDeck"),
+           "a variant is still merged in place, or another mod is set aside for it");
+    expect(catalog.mods.size() >= 2 && mods::is_board_shape_mod(catalog.mods.back().name) && mods::is_board_shape_mod(catalog.mods[catalog.mods.size() - 2].name),
+           "the shapes are not mods of their own below the others");
+    expect(std::ranges::find(catalog.set_aside, std::string("Pack#wide")) != catalog.set_aside.end(), "a variant that is a shape waits to be applied");
+    expect(catalog.variants_in_play["Pack"] == "wide", "with nothing chosen, the board has not the first of the order");
+    expect(mods::save_variant("Pack", "standard"), "a choice was not kept");
+    catalog = mods::load_catalog(root, {}, false);
+    expect(catalog.variants_in_play["Pack"] == "standard" && catalog.board_shapes.size() == 2, "the choice is not the board's");
+
+    // One the merge cannot take: from then on they are merged in place.
+    mods::Catalog left;
+    expect(!mods::refuse_left_out_shapes(left), "nothing was left out");
+    left.excluded.push_back(catalog.mods.back());
+    left.excluded.back().problems = {"a reason"};
+    expect(mods::refuse_left_out_shapes(left), "a shape that was left out is not noticed");
+    catalog = mods::load_catalog(root, {}, false);
+    expect(catalog.board_shapes.empty() && !catalog.mods.empty() && catalog.mods.front().name == "Pack#standard", "a shape that cannot be merged is tried again");
+
+    // What is kept goes with its variant.
+    mods::tidy_board_shapes(root, {"Pack#wide"});
+    expect(std::distance(fs::directory_iterator(kept_in), fs::directory_iterator{}) == 1, "what was made of a variant that is gone stays");
+}
+} // namespace
+
+int main() try {
+    const Folder folder;
+    made(folder.path);
+    chosen();
+    catalogue(folder.path / "mods");
+    if (failures) return 1;
+    std::cout << "Board shapes: made, chosen, listed and refused as they should be.\n";
+    return 0;
+} catch (const std::exception& failure) {
+    std::cerr << "FAIL: " << failure.what() << '\n';
+    return 1;
+}

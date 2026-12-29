@@ -33,6 +33,7 @@
 #include "Extension/Skater/outfit_overlay.h"
 #include "Extension/Skater/board_pose.h"
 #include "Extension/Customization/board_material.h"
+#include "Extension/Customization/board_shape_worn.h"
 #include "Extension/Localization/text_overrides.h"
 #include "Engine/Vfs/mod_catalog.h"
 #include "Engine/Core/Log/logging.h"
@@ -1049,7 +1050,8 @@ public:
         if (std::find(state->installed.begin(), state->installed.end(), name) == state->installed.end()) return "its mod has no variant " + name;
         if (now && live_mods::busy()) return "the mods are being applied";
         if (!mods::save_variant(plugin, name)) return "the choice could not be saved";
-        if (now && name != state->in_play) (void)live_mods::apply(true);
+        // (A variant that is a board shape is in the game already: the board changes, and nothing is merged or loaded.)
+        if (now && name != state->in_play && !mods::choose_board_shape(plugin, name)) (void)live_mods::apply(true);
         return {};
     }
     // ---- outfit --------------------------------------------------------------------------------------
@@ -2404,6 +2406,7 @@ public:
         game_speed::tick();
         launches::tick(client);
         outfit_overlay::tick();
+        board_shape_worn::tick();
         board_pose::tick(base, local_skater_component(base, client));
         board_material::tick(base, client);
         const bool allowed = !multiplayer::local_throwdown_active();

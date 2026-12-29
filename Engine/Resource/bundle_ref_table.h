@@ -52,4 +52,20 @@ struct MergedTable {
 // (MergedTable::refused) rather than failing the others.
 [[nodiscard]] MergedTable merge(const Table& base, std::span<const Table> edits);
 
+// What a table names: each preset's path, as the table spells it, and the bundle it is in.
+struct Preset {
+    std::string path;
+    std::string bundle;
+};
+[[nodiscard]] std::vector<Preset> presets(const Table& table);
+
+// The table with more presets, each in the bundle that has `like`, a path the table names. Throws when
+// it names no such path or already has an added one. An added preset whose leaf name another preset
+// already answers to is told in `shadowed`, as in merge().
+struct Addition {
+    std::string path;
+    std::string like;
+};
+[[nodiscard]] MergedTable add(const Table& table, std::span<const Addition> additions);
+
 } // namespace dingosdk::frostbite::bundle_ref

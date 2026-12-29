@@ -1,17 +1,60 @@
 #pragma once
 
-// Whether the mods that load give boards shapes of their own (board_shape_names.h). Set where the mods are put
-// together; read for every script the game compiles, from any thread, so it is a flag and not a look at the catalogue.
+// Boards with models of their own, side by side.
+//
+// A variant of a mod (mod_catalog.h) that brings its own deck, trucks or wheels takes the place of the game's: one of
+// them could be in the game, for every board in it, and another one meant merging all the mods again. When that is all
+// a mod's variants do, each is made into a shape before the merge: a mod that only adds copies of the game's board
+// models under names of their own (board_shape_maker.h). They are all in the game from the start. A board has the shape
+// whose item it wears in its grip cutout's slot, and that item goes to other players with the rest of the board, so on
+// every PC that has the mod each board has the shape its own player chose. A PC without the mod shows a plain board.
 
-#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace dingosdk::mods {
 
-namespace detail {
-inline std::atomic<bool> board_shapes_here{false};
-}
+struct Catalog;
+struct Mod;
 
-inline bool board_shapes_in_game() noexcept { return detail::board_shapes_here.load(std::memory_order_acquire); }
-inline void set_board_shapes_in_game(bool any) noexcept { detail::board_shapes_here.store(any, std::memory_order_release); }
+struct BoardShape {
+    std::string owner;                // the folder of the mod that has it
+    std::string variant;              // which of that mod's variants it is
+    std::string id;                   // board_shape_names.h; empty for one that changes nothing: the game's own board
+    std::filesystem::path directory;  // the mod made for it, which the merge takes; empty without an id
+    bool operator==(const BoardShape&) const = default;
+};
+
+// The folder in Mods that the ones made are kept in (a dot folder: no mod list shows it), and what the merge calls one.
+inline constexpr std::string_view board_shapes_folder = ".reskate-shapes";
+std::string board_shape_mod(std::string_view id);
+bool is_board_shape_mod(std::string_view mod) noexcept;
+
+// `variants`, the ones of `owner` that load, as shapes. Each is made once and kept until it, the game or ReSkate
+// changes. Empty when one of them does more than bring board models, and `notes` says what: that mod's variants are
+// then merged in place, one at a time.
+std::vector<BoardShape> make_board_shapes(const std::filesystem::path& data_root, const Mod& owner, const std::vector<Mod>& variants,
+                                          std::vector<std::string>& notes) noexcept;
+// Whether the merge left a shape out of `catalog`. Its mod's variants are merged in place from the next time on.
+bool refuse_left_out_shapes(const Catalog& catalog) noexcept;
+// Takes away what is kept for variants that are gone. `variants`: the installed ones, <mod's folder>#<variant>.
+void tidy_board_shapes(const std::filesystem::path& data_root, const std::vector<std::string>& variants) noexcept;
+
+// What the mods in the game give: told at launch and after every live merge.
+void board_shapes_are(const Catalog& catalog) noexcept;
+// Whether there is a shape at all. Asked for every script the game compiles, from any thread.
+bool board_shapes_in_game() noexcept;
+// The variant of `mod` that the player's board has; nothing when its variants are not shapes.
+std::optional<std::string> board_shape_in_play(std::string_view mod) noexcept;
+// Gives the player's board another one of `mod`'s, at once. False when its variants are not shapes.
+bool choose_board_shape(std::string_view mod, std::string_view variant) noexcept;
+// The key of the item the player's board has to wear, empty for the board as the player put it together; and a number
+// that goes up whenever that may be another one.
+std::string board_shape_to_wear() noexcept;
+std::uint32_t board_shapes_revision() noexcept;
 
 } // namespace dingosdk::mods

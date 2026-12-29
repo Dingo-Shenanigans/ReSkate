@@ -376,6 +376,7 @@ void apply_now() {
         }
         if (!report.issue.empty() || !removed) break;
     }
+    (void)mods::refuse_left_out_shapes(catalog);
     if (!report.issue.empty()) {
         set_status("could not apply: " + report.issue, logging::Level::warning);
         merging = false;

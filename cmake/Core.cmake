@@ -123,6 +123,8 @@ if(WIN32)
         Engine/Vfs/mod_scoring.cpp
         Engine/Vfs/mod_store_copies.cpp
         Engine/Vfs/mod_item_sources.cpp
+        Engine/Vfs/board_shapes.cpp
+        Engine/Vfs/board_shape_maker.cpp
         Engine/Vfs/builtin_packs.cpp)
     target_link_libraries(dingosdk_mods PUBLIC dingosdk_json dingosdk_mod_list PRIVATE dingosdk_game_archives dingosdk_native_db dingosdk_frostbite dingosdk_content_cache dingosdk_miniz dingosdk_zstd shell32 bcrypt)
 

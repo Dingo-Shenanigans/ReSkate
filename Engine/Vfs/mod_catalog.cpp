@@ -1,6 +1,7 @@
 #include "mod_catalog.h"
 #include "Engine/Core/Platform/path_text.h"
 #include "Engine/Core/Platform/user_data_paths.h"
+#include "board_shapes.h"
 #include "builtin_packs.h"
 
 #include "mod_merge.h"
@@ -315,6 +316,7 @@ bool save_items_left_out(std::string_view mod, const std::set<std::string>& keys
 }
 std::string variant_in_play(std::string_view mod) noexcept {
     try {
+        if (auto shape = board_shape_in_play(mod)) return *std::move(shape);
         const auto look = [&](const VariantMap& in_play) {
             for (const auto& [owner, variant] : in_play)
                 if (ascii_lower(owner) == ascii_lower(mod)) return variant;
@@ -343,6 +345,7 @@ void variants_applied(const Catalog& catalog) noexcept {
         for (const auto& mod : catalog.mods) sources.push_back({mod.name, mod.directory});
         applied_variants = VariantsApplied{catalog.variants_in_play, catalog.set_aside, std::move(sources)};
         applied_revision.fetch_add(1, std::memory_order_release);
+        board_shapes_are(catalog);
     } catch (...) {}
 }
 
@@ -426,7 +429,7 @@ void reconcile_variant_additions(Catalog& catalog) {
     }
 }
 
-Catalog load_catalog(const std::filesystem::path& data_root, const MergeObserver& observe, bool run_merge) noexcept {
+static Catalog read_catalog(const std::filesystem::path& data_root, const MergeObserver& observe, bool run_merge) noexcept {
     Catalog result;
     result.data_root = data_root;
     if (data_root.empty()) {
@@ -486,6 +489,60 @@ Catalog load_catalog(const std::filesystem::path& data_root, const MergeObserver
                 list.entries.insert(list.entries.begin() + static_cast<std::ptrdiff_t>(++i), std::move(part));
             }
         }
+        // Variants that only bring board models are shapes instead (board_shapes.h): every one of them is in the game,
+        // beside the others and the game's own, so none has to be chosen here and nothing has to be set aside for it.
+        std::set<std::string, std::less<>> shaped;
+        std::vector<ModEntry> shape_mods;
+        for (const auto& owner : owners) {
+            std::optional<Mod> holder;
+            std::vector<Mod> parts;
+            for (const auto& entry : list.entries) {
+                if (!entry.enabled) continue;
+                if (entry.mod.name == owner) holder = entry.mod;
+                else if (variant_owner(entry.mod.name) == owner) parts.push_back(entry.mod);
+            }
+            // (What was made for another build of the game is left out below, and mods that add to a variant's own
+            // bundles need that variant in place.)
+            const auto build = layout_changelist(data_root / L"Data" / L"layout.toc");
+            if (!holder || parts.empty() || !holder->outdated.empty() || !holder->variant_additions.accept.empty() ||
+                std::ranges::any_of(parts, [&](const Mod& part) { return layout_changelist(part.directory / L"layout.toc") != build; }))
+                continue;
+            const auto shapes = make_board_shapes(data_root, *holder, parts, result.notes);
+            if (shapes.empty()) continue;
+            shaped.insert(owner);
+            for (auto& entry : list.entries) {
+                if (!entry.enabled || variant_owner(entry.mod.name) != owner) continue;
+                entry.enabled = false;
+                result.set_aside.push_back(entry.mod.name);
+            }
+            const auto wanted = chosen_variant(owner);
+            const auto chosen = std::ranges::find(shapes, wanted, &BoardShape::variant);
+            result.variants_in_play.insert_or_assign(owner, chosen == shapes.end() ? shapes.front().variant : chosen->variant);
+            for (const auto& shape : shapes) {
+                result.board_shapes.push_back(shape);
+                const auto name = board_shape_mod(shape.id);
+                if (shape.id.empty() || std::ranges::any_of(shape_mods, [&](const ModEntry& entry) { return entry.mod.name == name; })) continue;
+                ModEntry part;
+                part.enabled = true;
+                part.mod.name = name;
+                part.mod.title = holder->title + " (" + shape.variant + ")";
+                part.mod.author = holder->author;
+                part.mod.tool = "ReSkate";
+                part.mod.directory = shape.directory;
+                part.mod.provides_layout = true;
+                part.mod.studio_marker = holder->studio_marker;
+                part.mod.skate_sha256 = holder->skate_sha256;
+                shape_mods.push_back(std::move(part));
+            }
+            result.notes.push_back("Variants: " + owner + "'s are board shapes, all of them in the game; the player's board has " +
+                                   result.variants_in_play.at(owner));
+        }
+        if (run_merge) {
+            std::vector<std::string> installed;
+            for (const auto& entry : list.entries)
+                if (!variant_owner(entry.mod.name).empty()) installed.push_back(entry.mod.name);
+            tidy_board_shapes(data_root, installed);
+        }
         // One variant of each loads, and what would fight it is set aside: the mod's other variants,
         // and every other mod whose layout lists a bundle its variants displace (the mod's own layout
         // too). Those are left out whole: with a variant in place of their own, such a mod would have
@@ -499,6 +556,7 @@ Catalog load_catalog(const std::filesystem::path& data_root, const MergeObserver
             compatibility_candidates = list.entries;
         std::map<std::string, std::string, std::less<>> addition_targets;
         for (const auto& owner : owners) {
+            if (shaped.contains(owner)) continue;
             const auto held = std::find_if(list.entries.begin(), list.entries.end(), [&](const auto& entry) { return entry.mod.name == owner; });
             if (held == list.entries.end() || !held->enabled) continue;
             const auto declared = *held->mod.variants;
@@ -556,6 +614,8 @@ Catalog load_catalog(const std::filesystem::path& data_root, const MergeObserver
                 result.notes.push_back("Variants: " + entry.mod.name + " is set aside because its verified variant no longer loads");
             }
         }
+        // They only add to the game's bundles, so they fight nothing: after every other mod.
+        for (auto& part : shape_mods) list.entries.push_back(std::move(part));
         for (auto& entry : list.entries) {
             if (!entry.enabled) {
                 if (std::find(result.set_aside.begin(), result.set_aside.end(), entry.mod.name) == result.set_aside.end()) {
@@ -666,7 +726,9 @@ Catalog load_catalog(const std::filesystem::path& data_root, const MergeObserver
         // The items the player left out of each mod; a variant takes its mod's.
         if (const auto chosen = items_left_out(); !chosen.empty()) {
             const auto apply = [&](Mod& mod) {
-                const auto owner = variant_owner(mod.name);
+                auto owner = variant_owner(mod.name);
+                for (const auto& shape : result.board_shapes)
+                    if (mod.name == board_shape_mod(shape.id)) owner = shape.owner;
                 if (const auto found = chosen.find(ascii_lower(owner.empty() ? mod.name : owner)); found != chosen.end())
                     mod.items_off = found->second;
             };
@@ -770,6 +832,9 @@ Catalog load_catalog(const std::filesystem::path& data_root, const MergeObserver
         for (const auto& mod : result.mods)
             if (const auto owner = variant_owner(mod.name); !owner.empty() && !result.variants_in_play.contains(owner))
                 result.variants_in_play.emplace(owner, variant_of(mod.name));
+        std::erase_if(result.board_shapes, [&](const BoardShape& shape) {
+            return !shape.id.empty() && std::ranges::none_of(result.mods, [&](const Mod& mod) { return mod.name == board_shape_mod(shape.id); });
+        });
         if (run_merge) write_exclusions(result.root, still_excluded);
         // One line per mod, so a log shows at a glance what was installed and
         // what built it.
@@ -815,8 +880,19 @@ Catalog load_catalog(const std::filesystem::path& data_root, const MergeObserver
     return result;
 }
 
+Catalog load_catalog(const std::filesystem::path& data_root, const MergeObserver& observe, bool run_merge) noexcept {
+    auto result = read_catalog(data_root, observe, run_merge);
+    // A shape the merge could not take: once more, with its mod's variants merged in place.
+    if (run_merge && refuse_left_out_shapes(result)) result = read_catalog(data_root, observe, run_merge);
+    return result;
+}
+
 const Catalog& catalog(const MergeObserver& observe) noexcept {
-    static const Catalog value = load_catalog(engine_data_root(), observe);
+    static const Catalog value = [&] {
+        auto loaded = load_catalog(engine_data_root(), observe);
+        board_shapes_are(loaded);
+        return loaded;
+    }();
     return value;
 }
 
