@@ -106,7 +106,7 @@ bool lists_bundle(const fs::path& mod, const std::vector<std::string>& bundles) 
 }
 // The choices of variant are kept beside ReSkate's other files for the user, so that they are there
 // before the profile is: the mods are put together as the game starts.
-// {"<mod folder, lower-case>": "<variant>", "#last": "<the mod folder chosen from last>"}
+// {"pack": "wide", "music": "mix", "#order": ["pack", "music"], "#last": "music"}
 fs::path variants_file() {
     // Empty (no choices kept) when the user-data folder cannot be used, as without LocalAppData.
     try { return user_data::root() / L"variants.json"; } catch (...) { return {}; }
@@ -168,9 +168,15 @@ std::vector<std::pair<std::string, fs::path>> variants_inside(const Mod& mod) {
 using VariantMap = std::map<std::string, std::string, std::less<>>;
 struct VariantChoices {
     VariantMap variants;
-    std::string last;   // the mod the last choice was made of
+    // A mod may become a shape pack only on the next merge. Keep one place per mod, newest last.
+    std::vector<std::string> order;
+    void remember(const std::string& owner) {
+        std::erase(order, owner);
+        order.push_back(owner);
+    }
 };
 constexpr std::string_view last_choice = "#last";   // (no mod's folder has a # in its name)
+constexpr std::string_view choice_order = "#order";
 struct VariantsApplied {
     VariantMap in_play;
     std::vector<std::string> set_aside;
@@ -187,13 +193,21 @@ VariantChoices read_choices() {
     if (path.empty() || !fs::is_regular_file(path, error)) return out;
     std::ifstream file(path, std::ios::binary);
     const std::string text{std::istreambuf_iterator<char>(file), {}};
-    const auto root = Json::parse(text, {64 * 1024, 4, 1024});
+    // Allow the same number of choices as before, plus their folder names in #order.
+    const auto root = Json::parse(text, {128 * 1024, 4, 2048});
     if (!root.is_object()) return out;
-    for (const auto& [mod, variant] : root.items()) {
-        if (!variant.is_string()) continue;
-        if (mod == last_choice) out.last = ascii_lower(variant.string());
-        else if (variant_name(ascii_lower(variant.string()))) out.variants[ascii_lower(mod)] = ascii_lower(variant.string());
-    }
+    for (const auto& [mod, variant] : root.items())
+        if (!mod.starts_with('#') && variant.is_string() && variant_name(ascii_lower(variant.string())))
+            out.variants[ascii_lower(mod)] = ascii_lower(variant.string());
+    const auto remember = [&](const Json& name) {
+        if (!name.is_string()) return;
+        const auto owner = ascii_lower(name.string());
+        if (out.variants.contains(owner)) out.remember(owner);
+    };
+    if (root.contains(choice_order) && root.at(choice_order).is_array())
+        for (const auto& name : root.at(choice_order)) remember(name);
+    // Older files have only #last. Also honour a choice made since by an older build.
+    if (root.contains(last_choice)) remember(root.at(last_choice));
     return out;
 }
 // Reads them once. `variants_mutex` is held.
@@ -245,13 +259,15 @@ std::string chosen_variant(std::string_view mod) noexcept {
         return {};
     }
 }
-std::string last_chosen_from() noexcept {
+std::string last_chosen_from(std::span<const BoardShape> shapes) noexcept {
     try {
         std::lock_guard lock(variants_mutex);
-        return choices_held().last;
-    } catch (...) {
-        return {};
-    }
+        const auto& order = choices_held().order;
+        for (auto it = order.rbegin(); it != order.rend(); ++it)
+            if (shapes.empty() || std::ranges::any_of(shapes, [&](const BoardShape& shape) { return ascii_lower(shape.owner) == *it; }))
+                return *it;
+    } catch (...) {}
+    return {};
 }
 bool save_variant(std::string_view mod, std::string_view variant) noexcept {
     try {
@@ -261,11 +277,12 @@ bool save_variant(std::string_view mod, std::string_view variant) noexcept {
         if (path.empty()) return false;
         std::lock_guard lock(variants_mutex);
         auto choices = choices_held(); // the file's other choices are kept
-        choices.last = ascii_lower(mod);
-        choices.variants[choices.last] = name;
+        choices.remember(ascii_lower(mod));
+        choices.variants[choices.order.back()] = name;
         auto root = Json::object();
         for (const auto& [owner, chosen] : choices.variants) root[owner] = chosen;
-        root[std::string(last_choice)] = choices.last;
+        root[choice_order] = Json(choices.order);
+        root[last_choice] = choices.order.back();
         std::error_code error;
         fs::create_directories(path.parent_path(), error);
         std::ofstream file(path, std::ios::binary | std::ios::trunc);
@@ -559,7 +576,6 @@ static Catalog read_catalog(const std::filesystem::path& data_root, const MergeO
             result.notes.push_back("Variants: " + owner + "'s are board shapes, all of them in the game; the player's board has " +
                                    result.variants_in_play.at(owner));
         }
-        result.variant_last_chosen = last_chosen_from();
         if (run_merge) {
             std::vector<Mod> installed;
             for (const auto& entry : list.entries)
@@ -858,6 +874,7 @@ static Catalog read_catalog(const std::filesystem::path& data_root, const MergeO
         std::erase_if(result.board_shapes, [&](const BoardShape& shape) {
             return !shape.id.empty() && std::ranges::none_of(result.mods, [&](const Mod& mod) { return mod.name == board_shape_mod(shape.id); });
         });
+        result.variant_last_chosen = last_chosen_from(result.board_shapes);
         if (run_merge) write_exclusions(result.root, still_excluded);
         // One line per mod, so a log shows at a glance what was installed and
         // what built it.

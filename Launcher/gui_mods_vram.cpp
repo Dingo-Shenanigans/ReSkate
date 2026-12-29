@@ -91,7 +91,8 @@ void work(ModVramScan& scan, std::vector<Job> jobs, fs::path root) {
         mods::ModVram vram;
         try {
             const auto shapes = mods::kept_board_shapes(data_root, job.mod, job.variants);
-            const auto fingerprint = mods::mod_fingerprint(job.mod.directory) + (shapes.empty() ? "" : "+shapes");
+            // Older estimates counted every variant name, including aliases of the same shape.
+            const auto fingerprint = mods::mod_fingerprint(job.mod.directory) + (shapes.empty() ? "" : "+unique-shapes");
             if (const auto found = before.find(job.mod.name); found != before.end() && found->second.first == fingerprint) {
                 vram = found->second.second;
                 kept[job.mod.name] = found->second;

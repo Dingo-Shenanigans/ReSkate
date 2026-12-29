@@ -1052,7 +1052,8 @@ public:
         if (!mods::save_variant(plugin, name)) return "the choice could not be saved";
         // (A variant that is a board shape is in the game already: the board changes, and nothing is merged or loaded. That
         // is asked first: the one in play for this mod is not on the board while the player has another mod's.)
-        if (now && !mods::choose_board_shape(plugin, name) && name != state->in_play) (void)live_mods::apply(true);
+        if (now && !mods::choose_board_shape(plugin, name) && name != state->in_play)
+            return live_mods::apply_variant(plugin, name);
         return {};
     }
     // ---- outfit --------------------------------------------------------------------------------------

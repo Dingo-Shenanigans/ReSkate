@@ -11,11 +11,16 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace dingosdk::mods {
+
+struct VariantChoice {
+    std::string owner, variant;
+};
 
 struct Catalog {
     std::filesystem::path data_root;  // what the engine mounts as /native_data
@@ -55,9 +60,11 @@ struct Catalog {
     // Of those mods, the ones whose variants are board shapes (board_shapes.h): every one of them is in
     // the game, each in a mod made for it, and variants_in_play has the one of the player's own board.
     std::vector<BoardShape> board_shapes;
-    // The mod a variant was last chosen of (last_chosen_from): of several with board shapes, the one
-    // whose shape the player's board has.
+    // The last mod chosen from among the packs that still have board shapes, including a plain board.
     std::string variant_last_chosen;
+    // Set only on a live merge requested by an immediate choice. Other saved choices may be
+    // for the next launch and must not replace the player's current deck.
+    VariantChoice requested_variant;
 };
 
 // Retry rounds and live apply may remove a previously admitted donor or its
@@ -91,8 +98,8 @@ std::filesystem::path variant_folder(const Mod& mod, std::string_view variant);
 // are put together, at launch and at every live apply. Saving a choice makes it this run's at once.
 std::string chosen_variant(std::string_view mod) noexcept;
 bool save_variant(std::string_view mod, std::string_view variant) noexcept;
-// The mod the last saved choice was made of, by its folder's name in small letters; empty when there is none.
-std::string last_chosen_from() noexcept;
+// Last mod chosen from, restricted to these shapes' owners when given. Empty before the first choice.
+std::string last_chosen_from(std::span<const BoardShape> shapes = {}) noexcept;
 
 // The items a player left out of a mod (Mod::items_off), chosen in the launcher's mod manager: a
 // pack of 200 decks of which a few are wanted. Kept beside the choices of variant, in

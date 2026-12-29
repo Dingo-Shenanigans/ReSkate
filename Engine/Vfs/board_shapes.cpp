@@ -121,6 +121,13 @@ Record make(const fs::path& data_root, const Mod& variant, const fs::path& direc
 template <class Known>
 std::vector<BoardShape> together(const fs::path& data_root, const Mod& owner, const std::vector<Mod>& variants, std::string& why, Known&& known) {
     std::vector<BoardShape> shapes;
+    // The game's material reader checks an item's owner against the mod that declares its inputs.
+    // A generated mod would replace that owner and leave the declaration in the original folder.
+    for (const auto& variant : variants)
+        if (fs::exists(long_path(variant.directory / L"reskate-materials.json"))) {
+            why = variant_of(variant.name) + " declares shader inputs in reskate-materials.json";
+            return {};
+        }
     std::map<std::string, std::pair<std::string, std::string>> added;   // by name: the first variant that adds it, and its hash
     bool changes{};
     for (const auto& variant : variants) {
@@ -201,8 +208,9 @@ std::vector<fs::path> kept_board_shapes(const fs::path& data_root, const Mod& ow
     std::vector<fs::path> folders;
     try {
         std::string why;
+        std::set<std::string> counted;
         for (auto& shape : together(data_root, owner, variants, why, [](const Mod&, const fs::path& directory, const std::string& from) { return read_record(directory, from); }))
-            if (!shape.id.empty()) folders.push_back(std::move(shape.directory));
+            if (!shape.id.empty() && counted.insert(shape.id).second) folders.push_back(std::move(shape.directory));
     } catch (...) {
         folders.clear();
     }
@@ -251,12 +259,19 @@ void board_shapes_are(const Catalog& catalog) noexcept {
         for (const auto& each : catalog.board_shapes)
             // (One whose mod did not make it into the merge is not in the game.)
             if (each.id.empty() || std::ranges::any_of(catalog.mods, [&](const Mod& mod) { return mod.name == board_shape_mod(each.id); })) now.shapes.push_back(each);
+        const auto& requested = catalog.requested_variant;
+        const auto requested_owner = ascii_lower(requested.owner);
         for (const auto& each : now.shapes) {
             const auto owner = ascii_lower(each.owner);
             if (now.chosen.contains(owner)) continue;
             const auto there = [&](const std::string& variant) {
                 return std::ranges::any_of(now.shapes, [&](const BoardShape& other) { return ascii_lower(other.owner) == owner && other.variant == variant; });
             };
+            if (owner == requested_owner && there(requested.variant)) {
+                now.chosen.emplace(owner, requested.variant);
+                now.last = owner;
+                continue;
+            }
             // What the player has on now stays on when other mods are applied: the saved choice can be for the next launch.
             const auto had = before.find(owner);
             const auto saved = catalog.variants_in_play.find(each.owner);
