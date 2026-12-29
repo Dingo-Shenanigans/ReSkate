@@ -18,6 +18,7 @@
 #include "Engine/Vfs/board_shape_names.h"
 #include "Engine/Vfs/board_shapes.h"
 #include "Engine/Vfs/mod_catalog.h"
+#include "Engine/Vfs/mod_merge.h"
 #include "Engine/Vfs/mod_merge_internal.h"
 #include "Engine/Vfs/native_db.h"
 #include "Engine/Game/Build/supported_build.h"
@@ -25,6 +26,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -629,9 +631,99 @@ void catalogue(const fs::path& root) {
     mods::tidy_board_shapes(root, {"Pack#wide"});
     expect(std::distance(fs::directory_iterator(kept_in), fs::directory_iterator{}) == 1, "what was made of a variant that is gone stays");
 }
+
+// ---- A real mod on the real game --------------------------------------------------------------------------------------
+// For a developer's own PC: board_shapes_tests <game folder> <a mod's folder of variants> <a new folder to write to>.
+// Makes the shapes of every variant there and merges them with the game's files, as a launch does, and says what became
+// of each. Only the last folder is written to.
+int real(const fs::path& game, const fs::path& variants, const fs::path& work) {
+    if (fs::exists(work)) throw std::runtime_error("the folder to write to is there already");
+    const auto since = [](std::chrono::steady_clock::time_point start) {
+        return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count()) + " ms";
+    };
+    mods::Catalog catalog;
+    catalog.data_root = game;
+    catalog.root = work / "Mods";
+    catalog.present = true;
+    std::map<std::string, std::string> made;   // id -> variant
+    bool all = true;
+    for (const auto& entry : fs::directory_iterator(variants)) {
+        if (!fs::exists(entry.path() / "layout.toc")) continue;
+        const auto variant = entry.path().filename().string();
+        const auto target = catalog.root / variant;
+        fs::create_directories(target);
+        const auto start = std::chrono::steady_clock::now();
+        try {
+            const auto shape = mods::make_board_shape(game, entry.path(), target);
+            std::cout << variant << ": " << (shape.id.empty() ? "the game's own board" : "shape " + shape.id) << ", " << since(start) << '\n';
+            for (const auto& note : shape.notes) std::cout << "    " << note << '\n';
+            if (shape.id.empty() || !made.emplace(shape.id, variant).second) continue;
+            mods::Mod mod;
+            mod.name = variant;
+            mod.directory = target;
+            mod.provides_layout = true;
+            catalog.mods.push_back(std::move(mod));
+        } catch (const std::exception& failure) {
+            all = false;
+            std::cout << variant << ": NO SHAPE, " << since(start) << ": " << failure.what() << '\n';
+        }
+    }
+    if (made.empty()) return 1;
+
+    const auto start = std::chrono::steady_clock::now();
+    const auto report = mods::merge_mods(catalog);
+    std::cout << "merged: " << (report.built ? "yes" : "NO") << ", " << since(start) << ", " << report.superbundles << " superbundles, " << report.mergedBundles
+              << " bundles combined, " << report.archives << " archives" << (report.issue.empty() ? "" : ", ") << report.issue << '\n';
+    for (const auto& note : report.notes) std::cout << "    " << note << '\n';
+    for (const auto& [mod, problems] : report.problems)
+        for (const auto& problem : problems) std::cout << "    PROBLEM with " << mod << ": " << problem << '\n';
+    for (const auto& conflict : report.conflicts) std::cout << "    CONFLICT: " << conflict.kept << " and " << conflict.lost << ": " << conflict.asset << '\n';
+    if (!report.built) return 1;
+    all &= report.problems.empty() && report.conflicts.empty();
+
+    // What the game will find of each: its copies, their names in the table of presets, and its item.
+    const auto merged = catalog.root / mods::generated_folder;
+    const auto layout = vfs::read_layout(merged / "layout.toc");
+    const mods::detail::CasStore store(game / "Data", work / "nothing", layout.root);
+    const auto toc = fb::read_toc(mods::detail::read_file(merged / "Win32" / "items.toc"));
+    std::map<std::string, std::size_t> documents, resources;
+    std::map<std::string, std::vector<std::string>> named;
+    std::map<std::string, bool> items;
+    for (const auto& bundle : toc.bundles) {
+        const auto listing = mods::detail::list_bundle(store, merged, game / "Data", bundle, game);
+        if (!listing) {
+            all = false;
+            std::cout << "    PROBLEM: " << bundle.name << " cannot be read back\n";
+            continue;
+        }
+        for (const auto& [id, variant] : made) {
+            const auto copy = "/rs_" + id + "_";
+            for (const auto& one : listing->manifest.ebx) {
+                documents[id] += ascii_lower(one.name).find(copy) != std::string::npos;
+                items[id] |= ascii_lower(one.name).ends_with(mods::board_shape_item(id));
+            }
+            for (const auto& one : listing->manifest.resources) resources[id] += ascii_lower(one.name).find(copy) != std::string::npos;
+        }
+        const auto table = std::ranges::find(listing->manifest.resources, std::string(preset_table), [](const auto& one) { return ascii_lower(one.name); });
+        if (table == listing->manifest.resources.end()) continue;
+        const auto place = listing->manifest.ebx.size() + static_cast<std::size_t>(table - listing->manifest.resources.begin());
+        for (const auto& preset : fb::bundle_ref::presets({mods::detail::read_asset(store, merged, game / "Data", *listing, place, game), table->resourceMeta}))
+            for (const auto& [id, variant] : made)
+                if (const auto at = preset.path.find("rs_" + id + "_"); at != std::string::npos) named[id].push_back(preset.path.substr(at + 4 + id.size()));
+    }
+    for (const auto& [id, variant] : made) {
+        std::cout << variant << ": " << documents[id] << " documents, " << resources[id] << " resources, item " << (items[id] ? "there" : "MISSING") << ", by name:";
+        for (const auto& name : named[id]) std::cout << ' ' << name;
+        std::cout << '\n';
+        all &= documents[id] && resources[id] && items[id] && !named[id].empty();
+    }
+    std::cout << (all ? "Everything is there.\n" : "Not everything is as it should be.\n");
+    return all ? 0 : 1;
+}
 } // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
+    if (argc == 4) return real(argv[1], argv[2], argv[3]);
     const Folder folder;
     made(folder.path);
     chosen();
