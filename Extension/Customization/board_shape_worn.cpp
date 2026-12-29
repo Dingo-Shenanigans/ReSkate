@@ -137,6 +137,8 @@ void tick() noexcept {
         if (!s.looked) {
             take_over(s, m); // (throws while the board cannot be read yet: tried again next tick)
             s.looked = true;
+            if (!s.wanted.empty())
+                logging::log(logging::Level::debug, logging::Channel::skater, "Board shape: a new board, {}.", s.shown.empty() ? "the player's own" : "with one on");
         }
         const bool menu = multiplayer::sample_game_ui_state(skater.base).in_menu;
         if (menu) s.menu_seen = now;
