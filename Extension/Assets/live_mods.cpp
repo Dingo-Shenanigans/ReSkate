@@ -400,19 +400,8 @@ void apply_now() {
         merging = false;
         return;
     }
-    // Read both before publishing anything from this merge. A failed read leaves the last pair intact.
-    const auto patch = mods::engine_data_root() / L"Mods" / L".reskate";
-    std::string toc_problem;
-    auto tables = read_tables([&](const std::string &name) { return read_toc(patch / (name + ".toc"), toc_problem); });
-    if (!tables) {
-        set_status("could not apply: " + toc_problem, logging::Level::warning);
-        merging = false;
-        return;
-    }
-    if (!left_out.empty())
-        overlay::notify(overlay::NoticeLevel::warning, "Left out " + left_out,
-                        "It could not be merged cleanly. The other mods were applied without it.");
-    // A mod switched on now can change how tricks score from the next level load on.
+    // A mod switched on now can change how tricks score from the next level load on. The game reads its level tables
+    // from this merge then, whether or not the two below can be read.
     if (const auto scoring = mods::check_scoring(catalog); scoring.fingerprint) {
         const bool already = mods::scoring_state().fingerprint != 0;
         mods::publish_scoring(scoring);
@@ -426,6 +415,18 @@ void apply_now() {
             overlay::notify(overlay::NoticeLevel::warning, names + " changes scoring or physics",
                             "In multiplayer you are kept out of throwdowns and coop challenges until you restart without it.");
     }
+    // Read both before publishing anything else from this merge. A failed read leaves the last pair intact.
+    const auto patch = mods::engine_data_root() / L"Mods" / L".reskate";
+    std::string toc_problem;
+    auto tables = read_tables([&](const std::string &name) { return read_toc(patch / (name + ".toc"), toc_problem); });
+    if (!tables) {
+        set_status("could not apply: " + toc_problem, logging::Level::warning);
+        merging = false;
+        return;
+    }
+    if (!left_out.empty())
+        overlay::notify(overlay::NoticeLevel::warning, "Left out " + left_out,
+                        "It could not be merged cleanly. The other mods were applied without it.");
     std::string problem;
     const auto added = register_superbundles(report.superbundle_chunks, problem);
     for (const auto &name : added)
