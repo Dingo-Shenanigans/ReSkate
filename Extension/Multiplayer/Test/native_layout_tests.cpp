@@ -736,6 +736,9 @@ void cosmetic_layout_regression() {
         check(stand_ins::excluded(blocked, "Own_Hoodie") && stand_ins::excluded(blocked, "ITEM12") &&
                   !stand_ins::excluded(blocked, "Own_Shirt") && !stand_ins::excluded(blocked, "Item2") && !stand_ins::excluded(blocked, ""),
               "An exclude list matches whole names and starts, in any case");
+        check(stand_ins::excluded(stand_ins::Policy{}, "own_reskateshape_00000000000000a1") &&
+                  !stand_ins::excluded(stand_ins::Policy{}, "Own_DeckGripCutout_Gen_Popsicle_00001"),
+              "A board's shape stands in for nobody's missing grip cutout, whatever a plugin leaves out");
         const auto star = [](std::string_view n, std::string_view r) { return stand_ins::fits(n, r); };
         check(star("own_costume_gen_ghostskater_00001", "*costume_gen_ghostskater_00001") &&
                   star("costume_gen_ghostskater_00001", "*costume_gen_ghostskater_00001") &&

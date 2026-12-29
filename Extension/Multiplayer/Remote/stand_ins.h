@@ -1,5 +1,6 @@
 #pragma once
 #include "Engine/Core/Text/ascii.h"
+#include "Engine/Vfs/board_shape_names.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -92,8 +93,10 @@ inline bool fits(std::string_view name, std::string_view rule) {
     }
     return true;
 }
-// Whether `asset` is in the policy's exclude list (which set() keeps lower case).
+// Whether `asset` never stands in: it is in the policy's exclude list (which set() keeps lower case), or it is a board's
+// shape. That item goes in the grip cutout's slot, but whoever wears it has another deck (Engine/Vfs/board_shapes.h).
 inline bool excluded(const Policy &policy, std::string_view asset) {
+    if (!mods::board_shape_of_item(asset).empty()) return true;
     if ((policy.exclude.empty() && policy.exclude_names.empty()) || asset.empty()) return false;
     const auto name = ascii_lower(asset);
     if (policy.exclude_names.contains(name)) return true;
