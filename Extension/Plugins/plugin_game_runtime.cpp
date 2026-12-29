@@ -1005,9 +1005,9 @@ public:
     std::string board_toss(std::string_view plugin, std::vector<int> bones, const Vec3& velocity, const Vec3& spin, float ground) override {
         return board_pose::toss(plugin, std::move(bones), velocity, spin, ground);
     }
-    std::string board_fit(std::string_view plugin, std::optional<BoardFit> fit) override {
-        if (!fit) return board_pose::fit(plugin, std::nullopt);
-        return board_pose::fit(plugin, board_pose::Fit{fit->plates, fit->axle});
+    std::string board_fit(std::string_view plugin, std::optional<BoardFit> fit, std::string_view variant) override {
+        if (!fit) return board_pose::fit(plugin, std::nullopt, variant);
+        return board_pose::fit(plugin, board_pose::Fit{fit->plates, fit->axle}, variant);
     }
     std::optional<std::vector<BoardParameter>> board_parameters(int part, bool preview = false) override {
         const auto found = board_material::read(static_cast<board_material::Part>(part), preview);
@@ -1050,8 +1050,9 @@ public:
         if (std::find(state->installed.begin(), state->installed.end(), name) == state->installed.end()) return "its mod has no variant " + name;
         if (now && live_mods::busy()) return "the mods are being applied";
         if (!mods::save_variant(plugin, name)) return "the choice could not be saved";
-        // (A variant that is a board shape is in the game already: the board changes, and nothing is merged or loaded.)
-        if (now && name != state->in_play && !mods::choose_board_shape(plugin, name)) (void)live_mods::apply(true);
+        // (A variant that is a board shape is in the game already: the board changes, and nothing is merged or loaded. That
+        // is asked first: the one in play for this mod is not on the board while the player has another mod's.)
+        if (now && !mods::choose_board_shape(plugin, name) && name != state->in_play) (void)live_mods::apply(true);
         return {};
     }
     // ---- outfit --------------------------------------------------------------------------------------
@@ -3130,9 +3131,7 @@ public:
         item_browser::release_owner(plugin);
         (void)outfit_overlay::set_layers(std::string(plugin), {});
         multiplayer::stand_ins::clear(plugin);
-        board_pose::clear(plugin);
-        board_pose::park(plugin, {});
-        (void)board_pose::fit(plugin, std::nullopt);
+        board_pose::release(plugin);
         board_material::clear(plugin);
         cancel_throwdown(plugin);
         multiplayer::custom_throwdowns::remove_plugin(plugin);

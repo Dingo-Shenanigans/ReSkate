@@ -1356,12 +1356,12 @@ public:
     // `variant`: of the plugin's own mod; empty for the one in play (board_pose.h).
     virtual void board_park(std::string_view /*plugin*/, std::vector<int>, std::string_view /*variant*/) {}
     virtual std::string board_toss(std::string_view /*plugin*/, std::vector<int>, const Vec3&, const Vec3&, float) { return unavailable; }
-    // How every board is fitted (board_pose.h fit); none: the plugin's fit ends.
+    // How the boards are fitted (board_pose.h fit), `variant` as for board_park; none: that fit ends.
     struct BoardFit {
         bool plates{};
         float axle = 1.0f;
     };
-    virtual std::string board_fit(std::string_view /*plugin*/, std::optional<BoardFit>) { return unavailable; }
+    virtual std::string board_fit(std::string_view /*plugin*/, std::optional<BoardFit>, std::string_view /*variant*/) { return unavailable; }
     // The shader parameters of a part of the local board (Extension/Customization/board_material.h):
     // part 0 the deck, 1 its grip, 2 the trucks, 3 the wheels. `type` is "colour", "number",
     // "integer", "switch" or "other"; `value` a colour's three channels or a number in [0], and

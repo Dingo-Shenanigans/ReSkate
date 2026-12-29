@@ -2723,6 +2723,10 @@ struct WorldApi {
         } else size = position_of(L, 2, "a bone's size");
         return result(L, game_of(plugin).board_scale(plugin.id(), bone, size));
     }
+    // Which boards a list or a fit is for: the name of one of the mod's variants, as its folder has it, or none.
+    static std::string board_variant(lua_State* L, int index) {
+        return lua_isnoneornil(L, index) ? std::string{} : ascii_lower(checked_text(L, index, 48, "a variant's name"));
+    }
     // park({12, 13, 14, 15}[, variant]): these bones out of sight on every board, other players' too. While the
     // variants of the plugin's own mod are all in the game together (reskate.package.variants().together), the boards are
     // not all alike: then it is on those that have the variant named, or the one in play when none is. Each variant has a
@@ -2730,16 +2734,18 @@ struct WorldApi {
     static int board_park(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "board", "reskate.board.park");
-        const auto variant = lua_isnoneornil(L, 2) ? std::string{} : std::string(checked_text(L, 2, 48, "a variant's name"));
+        const auto variant = board_variant(L, 2);
         game_of(plugin).board_park(plugin.id(), bone_list(L, 1), variant);
         return 0;
     }
-    // fit({plates = bool, axle = 0.8 to 1.6}): how every board in the game is fitted, for a deck model
-    // that is not the game's own: the baseplates held on the deck, the wheels' spread. fit(nil) ends it.
+    // fit({plates = bool, axle = 0.8 to 1.6}[, variant]): how the boards are fitted, for a deck model that is
+    // not the game's own: the baseplates held on the deck, the wheels' spread. For the same boards as a list of
+    // park's, and one for each variant too. fit(nil[, variant]) ends it.
     static int board_fit(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "board", "reskate.board.fit");
-        if (lua_isnoneornil(L, 1)) return result(L, game_of(plugin).board_fit(plugin.id(), std::nullopt));
+        const auto variant = board_variant(L, 2);
+        if (lua_isnoneornil(L, 1)) return result(L, game_of(plugin).board_fit(plugin.id(), std::nullopt, variant));
         luaL_checktype(L, 1, LUA_TTABLE);
         Game::BoardFit fit;
         lua_getfield(L, 1, "plates");
@@ -2748,7 +2754,7 @@ struct WorldApi {
         lua_getfield(L, 1, "axle");
         if (!lua_isnil(L, -1)) fit.axle = static_cast<float>(luaL_checknumber(L, -1));
         lua_pop(L, 1);
-        return result(L, game_of(plugin).board_fit(plugin.id(), fit));
+        return result(L, game_of(plugin).board_fit(plugin.id(), fit, variant));
     }
     // toss({bones}, {velocity, spin, ground}): a piece of the board comes off and falls.
     static int board_toss(lua_State* L) {

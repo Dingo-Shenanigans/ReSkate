@@ -46,16 +46,18 @@ std::string scale(std::string_view owner, int bone, std::optional<Vec3> value);
 // are such shapes, a list is for the boards that have `variant` of them, or the one in play when none is named. Each has
 // a list of its own; an empty one ends it.
 void park(std::string_view owner, std::vector<int> list, std::string_view variant = {});
-// How every board in the game is fitted, other players' included, for a deck model that is not the
-// game's own (a breakable deck pack's): `plates` holds each truck's baseplate (its effector, bones 5
-// and 9) on the deck as the truck steers, and `axle` sets the wheels as far apart as the deck's
-// trucks have them (1 the game's own, 0.8 to 1.6). One owner at a time; empty: fitted, else why not.
-// No value: that owner's fit ends.
+// How the boards are fitted, other players' included, for a deck model that is not the game's own (a
+// breakable deck pack's): `plates` holds each truck's baseplate (its effector, bones 5 and 9) on the
+// deck as the truck steers, and `axle` sets the wheels as far apart as the deck's trucks have them (1
+// the game's own, 0.8 to 1.6). For the same boards as a list of park's with that `variant`, and one for
+// each. Only one owner can fit every board; empty: fitted, else why not. No value: that fit ends.
 struct Fit {
     bool plates{};
     float axle = 1.0f;
 };
-std::string fit(std::string_view owner, std::optional<Fit> value);
+std::string fit(std::string_view owner, std::optional<Fit> value, std::string_view variant = {});
+// All of an owner's ends: what clear does for every bone, and its fits.
+void release(std::string_view owner);
 // A piece comes off the local board: these bones (hanging on bone 1) leave as one, from where they
 // are, at `velocity` (m/s, world) turning at `spin` (rad/s, world), fall, land on `ground` (a world
 // height) and lie there, until cleared.

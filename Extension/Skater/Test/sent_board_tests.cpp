@@ -97,6 +97,9 @@ int main() {
         const auto under = rotate(conjugate(deck.rotation), sub(at.position, deck.position));
         const auto rest = rotate(conjugate(drawn(still, 4).rotation), sub(still.board[0].position, drawn(still, 4).position));
         check(length(sub(under, rest)) < 0.002f, "The board's entity is not under the towed deck");
+        const At facing{{}, multiply(conjugate(deck.rotation), at.rotation)};
+        const At rest_facing{{}, multiply(conjugate(drawn(still, 4).rotation), still.board[0].rotation)};
+        check(turned(facing, rest_facing) < 0.002f, "The board's entity is not turned with the towed deck");
     }
     {
         // As it was before: with only the mount moved, a limit left the board behind.
