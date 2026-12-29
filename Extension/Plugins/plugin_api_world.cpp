@@ -6,6 +6,7 @@
 #include "Extension/Multiplayer/Remote/stand_ins.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/native_audio.h"
+#include "Engine/Vfs/mod_list.h"
 #include "lua.h"
 #include "lualib.h"
 #include <algorithm>
@@ -2725,7 +2726,7 @@ struct WorldApi {
     }
     // Which boards a list or a fit is for: the name of one of the mod's variants, as its folder has it, or none.
     static std::string board_variant(lua_State* L, int index) {
-        return lua_isnoneornil(L, index) ? std::string{} : ascii_lower(checked_text(L, index, 48, "a variant's name"));
+        return lua_isnoneornil(L, index) ? std::string{} : ascii_lower(checked_text(L, index, mods::maximum_mod_name, "a variant's name"));
     }
     // park({12, 13, 14, 15}[, variant]): these bones out of sight on every board, other players' too. While the
     // variants of the plugin's own mod are all in the game together (reskate.package.variants().together), the boards are

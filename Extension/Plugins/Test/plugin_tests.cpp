@@ -11382,6 +11382,14 @@ void the_wider_set_reaches_the_game() {
             assert(reskate.board.fit(nil, "long"))
             assert(not pcall(reskate.board.fit, {axle = 0.9}, {}), "a variant is named by its name")
             assert(not pcall(reskate.board.park, {6, 7}, {}), "a variant is named by its name")
+            for _, length in ipairs({49, 64}) do
+                local name = string.rep("A", length)
+                reskate.board.park({6}, name)
+                assert(reskate.board.fit({axle = 1.1}, name))
+            end
+            local tooLong = string.rep("a", 65)
+            assert(not pcall(reskate.board.park, {6}, tooLong))
+            assert(not pcall(reskate.board.fit, nil, tooLong))
             assert(reskate.board.scale(6, 1.5) and reskate.board.scale(7, vector.create(1, 2, 3)) and reskate.board.scale(10))
             assert(not pcall(reskate.board.scale, 1, 2), "bone 1 places the board")
             assert(not pcall(reskate.board.scale, 6, "big"), "a size is a number or a vector")
@@ -11541,6 +11549,8 @@ void the_wider_set_reaches_the_game() {
     host.run_console("deck");
     check(environment.logged("[wide] deck fine") && game.called("board wide 12 2.0 world") && game.called("board hide wide 3") &&
               game.called("board park wide 4") && game.called("board park wide 2 long") &&
+              game.called("board park wide 1 " + std::string(49, 'a')) && game.called("board park wide 1 " + std::string(64, 'a')) &&
+              game.called("board fit wide 1.1 " + std::string(49, 'a')) && game.called("board fit wide 1.1 " + std::string(64, 'a')) &&
               game.called("board fit wide 1.2 plates") && game.called("board fit wide 0.9 long") && game.called("board fit wide none long") && game.called("board toss wide 2 3 -2") && game.called("board scale wide 6 1.5 1.5 1.5") &&
               game.called("board scale wide 7 1.0 2.0 3.0") && game.called("board scale wide 10 none"),
           "A plugin changes what is drawn of the board\n" + environment.all());
