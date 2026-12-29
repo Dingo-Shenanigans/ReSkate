@@ -1700,6 +1700,8 @@ void update_model(std::uintptr_t client, TickState& frame) {
                         : (timed_out ? "Level load timed out: " : "Level load did not complete: ") + r.last_request,
                     matched ? dingosdk::ConsoleSeverity::success : dingosdk::ConsoleSeverity::warning);
                 r.requests.finish_load();
+                // (A load that does not come has no pool to be measured or looked at: the next one made is another map's.)
+                if (!settled) mesh_pool_load.stage = mesh_pool::policy::Stage::none;
                 dingosdk::loading_screen::cancel();
             }
         }
@@ -1758,7 +1760,6 @@ void update_model(std::uintptr_t client, TickState& frame) {
     }
     {
         std::lock_guard lock(r.mutex);
-        r.requests.submitted_load();
         r.transition_seen = false;
         r.requested_from = state;
         r.arrival = {};
@@ -1790,6 +1791,9 @@ void update_model(std::uintptr_t client, TickState& frame) {
         mesh_pool_for_load(custom, request->lm_level);
     }
     submit_local(r.base, client, *request, selected_level->level_flag68);
+    // (Not before: an error on the way here ends a load the game was not asked for yet, RequestScheduler::interrupted.)
+    std::lock_guard lock(r.mutex);
+    r.requests.submitted_load();
 }
 // An error ended this update (UpdateFaults). Called on the way back to the game's own code, so nothing may get
 // out of here, though memory may be what ran out.
@@ -1804,6 +1808,7 @@ void update_failed(Runtime& r, const char* what) noexcept {
     if (!stop) {
         std::lock_guard lock(r.mutex);
         r.requests.interrupted();
+        if (!r.requests.loading()) mesh_pool_load.stage = mesh_pool::policy::Stage::none; // (as in update_model)
         return;
     }
     if (!r.observer_failed.exchange(true)) try {
