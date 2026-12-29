@@ -1,5 +1,6 @@
 #include "gui_internal.h"
 
+#include "Engine/Vfs/board_shapes.h"
 #include "Engine/Vfs/mod_catalog.h"
 #include "Engine/Vfs/mod_vram.h"
 
@@ -20,10 +21,8 @@ namespace {
 constexpr wchar_t cache_file[] = L".reskate-vram.txt";
 
 struct Job {
-    std::string name;
-    fs::path directory;               // the mod's folder: what its fingerprint is of
-    std::vector<fs::path> own;        // the folders always in the game (the mod's own, when it ships a layout)
-    std::vector<fs::path> variants;   // its variants' folders: one of them is in the game at a time
+    mods::Mod mod;                    // its folder is what the fingerprint is of
+    std::vector<mods::Mod> variants;  // one of them is in the game at a time, unless they are board shapes
 };
 
 void add(mods::ModVram& to, const mods::ModVram& more) {
@@ -43,13 +42,17 @@ void add(mods::ModVram& to, const mods::ModVram& more) {
     if (to.problem.empty()) to.problem = more.problem;
 }
 
-mods::ModVram read(const Job& job, const fs::path& data_root, const std::atomic<bool>& stop) {
+// `shapes`: what was made of its variants when the mods were last merged (Engine/Vfs/board_shapes.h).
+mods::ModVram read(const Job& job, const std::vector<fs::path>& shapes, const fs::path& data_root, const std::atomic<bool>& stop) {
     mods::ModVram all;
-    for (const auto& folder : job.own) add(all, mods::read_mod_vram(data_root, folder, &stop));
-    // Of the variants, the heaviest: whichever is chosen, the mod takes no more.
+    if (job.mod.provides_layout) add(all, mods::read_mod_vram(data_root, job.mod.directory, &stop));
+    // Board shapes are all in the game.
+    for (const auto& folder : shapes) add(all, mods::read_mod_vram(data_root, folder, &stop));
+    if (!shapes.empty()) return all;
+    // Of other variants, the heaviest: whichever is chosen, the mod takes no more.
     mods::ModVram heaviest;
-    for (const auto& folder : job.variants) {
-        auto one = mods::read_mod_vram(data_root, folder, &stop);
+    for (const auto& variant : job.variants) {
+        auto one = mods::read_mod_vram(data_root, variant.directory, &stop);
         if (!one.problem.empty() && all.problem.empty()) all.problem = one.problem;
         if (one.most() >= heaviest.most()) heaviest = std::move(one);
     }
@@ -87,24 +90,25 @@ void work(ModVramScan& scan, std::vector<Job> jobs, fs::path root) {
         if (scan.stop) break;
         mods::ModVram vram;
         try {
-            const auto fingerprint = mods::mod_fingerprint(job.directory);
-            if (const auto found = before.find(job.name); found != before.end() && found->second.first == fingerprint) {
+            const auto shapes = mods::kept_board_shapes(data_root, job.mod, job.variants);
+            const auto fingerprint = mods::mod_fingerprint(job.mod.directory) + (shapes.empty() ? "" : "+shapes");
+            if (const auto found = before.find(job.mod.name); found != before.end() && found->second.first == fingerprint) {
                 vram = found->second.second;
-                kept[job.name] = found->second;
+                kept[job.mod.name] = found->second;
             } else {
-                vram = read(job, data_root, scan.stop);
+                vram = read(job, shapes, data_root, scan.stop);
                 if (scan.stop) break;   // (cut short: not what the mod costs)
                 // One that could not be read is read again next time, and says so in the log once a run.
-                if (vram.problem.empty()) kept[job.name] = {fingerprint, vram};
+                if (vram.problem.empty()) kept[job.mod.name] = {fingerprint, vram};
                 else logging::log(logging::Level::warning, logging::Channel::launcher, "{}: its video memory could not be read: {}",
-                                  job.name, vram.problem);
+                                  job.mod.name, vram.problem);
                 changed = true;
             }
         } catch (const std::exception& failure) {
             vram.problem = failure.what();
         }
         std::lock_guard lock(scan.mutex);
-        scan.done.emplace_back(job.name, std::move(vram));
+        scan.done.emplace_back(job.mod.name, std::move(vram));
     }
     if (!scan.stop && changed) write_kept(file, kept);
     scan.running = false;
@@ -122,11 +126,14 @@ void start_vram_scan(ModsPanel& panel) {
     for (const auto& entry : panel.list.entries) {
         const auto& mod = entry.mod;
         if (!mod.provides_layout && !mod.variants) continue;
-        Job job{mod.name, mod.directory, {}, {}};
-        if (mod.provides_layout) job.own.push_back(mod.directory);
+        Job job{mod, {}};
         if (mod.variants)
             for (const auto& variant : mods::installed_variants(mod))
-                if (auto folder = mods::variant_folder(mod, variant); !folder.empty()) job.variants.push_back(std::move(folder));
+                if (auto folder = mods::variant_folder(mod, variant); !folder.empty()) {
+                    auto& part = job.variants.emplace_back();
+                    part.name = mod.name + "#" + variant;
+                    part.directory = std::move(folder);
+                }
         jobs.push_back(std::move(job));
     }
     {
@@ -135,7 +142,7 @@ void start_vram_scan(ModsPanel& panel) {
     }
     // A mod that is gone is forgotten; the others keep what they showed until they are read again.
     std::erase_if(scan.known, [&](const auto& known) {
-        return std::none_of(jobs.begin(), jobs.end(), [&](const Job& job) { return job.name == known.first; });
+        return std::none_of(jobs.begin(), jobs.end(), [&](const Job& job) { return job.mod.name == known.first; });
     });
     scan.waiting = jobs.size();
     if (jobs.empty()) return;

@@ -9,6 +9,7 @@
 #include <vector>
 
 namespace dingosdk::mods {
+struct Catalog;
 struct ModList;
 }
 
@@ -220,6 +221,9 @@ struct DataMod {
     std::filesystem::path directory;
 };
 std::string game_data_signature(const std::vector<DataMod>& mods, const std::map<std::string, std::string, std::less<>>& variants);
+// The same for a loaded catalog. Board shapes are all in the game whichever of them the player's board has,
+// so which one it is changes nothing the shaders were built from.
+std::string game_data_signature(const mods::Catalog& catalog);
 // The game's own shader cache, kept apart from the normal game's (Extension/Boot/user_data_redirect.cpp):
 // %LOCALAPPDATA%\ReSkate\Game\Skate\cache. Not the shader_cache folder the game ships with.
 std::filesystem::path game_shader_cache();
