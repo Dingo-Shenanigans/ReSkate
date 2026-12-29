@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <memory>
 #include <string_view>
+#include <utility>
 
 #ifdef _WIN32
 #include <Windows.h>
@@ -345,7 +346,7 @@ public:
     ModsHandle open_mods(const std::filesystem::path& mods_dir, DirIdentity& out_id) const noexcept {
         out_id = {};
         auto watch = std::make_unique<AsyncModsWatch>();
-        watch->dir = CreateFileW(mods_dir.c_str(), FILE_LIST_DIRECTORY,
+        watch->dir = CreateFileW(mods_dir.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
         if (watch->dir == INVALID_HANDLE_VALUE) return {};
