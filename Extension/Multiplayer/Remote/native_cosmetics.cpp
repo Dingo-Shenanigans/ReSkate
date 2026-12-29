@@ -6,10 +6,13 @@
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/engine.h"
 #include "Engine/Game/Build/20260929/native_cosmetics.h"
+#include "Engine/Vfs/board_shape_names.h"
+#include "Engine/Vfs/board_shapes.h"
 #include "Engine/Vfs/content_catalogs.h"
 #include "Extension/Customization/local_customization_runtime.h"
 #include "Extension/Customization/local_player_card_runtime.h"
 #include <Windows.h>
+#include <algorithm>
 #include <map>
 #include <mutex>
 #include <numeric>
@@ -235,6 +238,11 @@ void apply_cosmetic_recipe(std::uintptr_t base, std::uintptr_t entity, std::uint
                      memory.get<std::uint8_t>(c, 0x10d) == 1 &&
                      memory.ptr(c, 0x158) != reinterpret_cast<std::uintptr_t>(borrowed.value.items),
                  "Native cosmetic copy did not take ownership.");
+    // Which boards have a shape of a mod's (Engine/Vfs/board_shapes.h), for what is hidden on those alone.
+    if (usable.key == board_recipe_key) {
+        const auto worn = std::ranges::find(usable.items, mods::board_shape_slot, &CosmeticSlot::slot);
+        mods::board_wears(entity, worn == usable.items.end() ? std::string_view{} : std::string_view(worn->asset));
+    }
     logging::log(
         logging::Level::debug, logging::Channel::runtime,
         "Multiplayer: peer cosmetics queued; entity={:#x}, component={:#x}, template={:#x}, slots={}.",

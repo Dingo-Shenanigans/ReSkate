@@ -4,11 +4,14 @@
 // asks for them: Extension/Customization/board_loader_script.h). `id` is sixteen hex digits made from the shape's own
 // models, so the same models have the same names on every PC, whatever the mod's folder is called there.
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 
 namespace dingosdk::mods {
 
+// The board recipe's slot the item goes in: the grip cutout's.
+inline constexpr std::uint32_t board_shape_slot = 0x976f18c4;
 inline constexpr std::string_view board_shape_folder = "characters/customization/reskate/boardshapes/";
 inline constexpr std::string_view board_shape_item_prefix = "own_reskateshape_";
 inline constexpr std::string_view board_shape_cutout_prefix = "reskate_shape_";

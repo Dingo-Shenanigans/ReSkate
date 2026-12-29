@@ -521,13 +521,29 @@ void chosen() {
     in_game.mods.resize(2);
     in_game.mods[0].name = mods::board_shape_mod(first);
     in_game.mods[1].name = mods::board_shape_mod(second);
+    mods::variants_applied({});   // (or the first question about a variant would read this folder's own mods)
     expect(!mods::board_shapes_in_game() && !mods::board_shape_in_play("Pack") && mods::board_shape_to_wear().empty(), "there is a shape before any mod");
     mods::board_shapes_are(in_game);
     expect(mods::board_shapes_in_game() && mods::board_shape_in_play("pack") == "wide" && mods::board_shape_to_wear() == mods::board_shape_item(first),
            "the board has not the shape chosen before");
+    // Which boards a list of a plugin's is for (Extension/Skater/board_pose.h), and which shape a board has.
+    using Which = mods::BoardsWith::Which;
+    expect(mods::boards_with("Pack").which == Which::shape && mods::boards_with("Pack").shape == 0xa1 && mods::boards_with("pack", "long").shape == 0xa2,
+           "a variant's boards are not those with its shape");
+    expect(mods::boards_with("Pack", "standard") == mods::BoardsWith{Which::shape, 0} && mods::boards_with("Pack", "gone").which == Which::none,
+           "the game's own boards, or a variant that is not there, are taken for others");
+    expect(mods::boards_with("Other").which == Which::every && mods::boards_with("Other", "wide").which == Which::none, "a mod without shapes is not about every board");
+    mods::board_wears(0x1000, mods::board_shape_item(second));
+    mods::board_wears(0x2000, "Own_DeckGripCutout_Gen_Popsicle_00001");
+    expect(mods::worn_board_shape(0x1000) == 0xa2 && mods::worn_board_shape(0x2000) == 0 && mods::worn_board_shape(0x3000) == 0, "a board has not the shape it wears");
+    mods::board_wears(0x1000, plain_key);
+    expect(mods::worn_board_shape(0x1000) == 0, "a board keeps a shape it has taken off");
     const auto before = mods::board_shapes_revision();
     expect(mods::choose_board_shape("Pack", "long") && mods::board_shape_in_play("Pack") == "long" &&
                mods::board_shape_to_wear() == mods::board_shape_item(second) && mods::board_shapes_revision() != before, "another shape is not on the board at once");
+    // Other mods applied while playing: the saved choice may be for the next launch, and the board stays as it is.
+    mods::board_shapes_are(in_game);
+    expect(mods::board_shape_in_play("Pack") == "long", "the board changed because other mods were applied");
     expect(mods::choose_board_shape("Pack", "standard") && mods::board_shape_to_wear().empty(), "the game's own board cannot be chosen");
     expect(!mods::choose_board_shape("Pack", "gone") && !mods::choose_board_shape("Other", "wide"), "a shape that is not there was chosen");
     in_game.mods.pop_back();

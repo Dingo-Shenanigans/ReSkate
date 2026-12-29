@@ -527,7 +527,9 @@ struct ApiFunctions {
     }
     // variants(): the variants the plugin's own mod holds (its reskate-plugin.json "variants",
     // Engine/Vfs/mod_list.h): {list = {...}, chosen = name or nil, in_play = name or nil}, its "order"
-    // first; nil when it declares none.
+    // first; nil when it declares none. `together` is true while all of them are in the game (they only
+    // bring board models): each board has its own then, in_play is the one of the player's, and choose
+    // changes that board at once.
     static int variants(lua_State* L) {
         auto& plugin = plugin_of(L);
         const auto state = game_of(plugin).variants(plugin.id(), plugin.directory());
@@ -535,11 +537,13 @@ struct ApiFunctions {
             lua_pushnil(L);
             return 1;
         }
-        lua_createtable(L, 0, 3);
+        lua_createtable(L, 0, 4);
         push_texts(L, state->installed);
         lua_setfield(L, -2, "list");
         for (const auto& [field, value] : {std::pair{"chosen", &state->chosen}, std::pair{"in_play", &state->in_play}})
             if (!value->empty()) field_text(L, field, *value);
+        lua_pushboolean(L, state->together);
+        lua_setfield(L, -2, "together");
         return 1;
     }
     // choose(name[, {now = false}]): that variant of the plugin's own mod in the game: kept as the

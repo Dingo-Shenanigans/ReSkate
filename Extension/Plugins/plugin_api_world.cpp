@@ -2723,11 +2723,15 @@ struct WorldApi {
         } else size = position_of(L, 2, "a bone's size");
         return result(L, game_of(plugin).board_scale(plugin.id(), bone, size));
     }
-    // park({12, 13, 14, 15}): these bones out of sight on every board, other players' too.
+    // park({12, 13, 14, 15}[, variant]): these bones out of sight on every board, other players' too. While the
+    // variants of the plugin's own mod are all in the game together (reskate.package.variants().together), the boards are
+    // not all alike: then it is on those that have the variant named, or the one in play when none is. Each variant has a
+    // list of its own, and an empty one ends it.
     static int board_park(lua_State* L) {
         auto& plugin = plugin_of(L);
         need(L, plugin, "board", "reskate.board.park");
-        game_of(plugin).board_park(plugin.id(), bone_list(L, 1));
+        const auto variant = lua_isnoneornil(L, 2) ? std::string{} : std::string(checked_text(L, 2, 48, "a variant's name"));
+        game_of(plugin).board_park(plugin.id(), bone_list(L, 1), variant);
         return 0;
     }
     // fit({plates = bool, axle = 0.8 to 1.6}): how every board in the game is fitted, for a deck model

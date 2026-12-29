@@ -636,7 +636,9 @@ struct FakeGame final : Game {
         calls.push_back(std::format("board hide {} {}{}", plugin, bone, everyone ? " everyone" : ""));
         return {};
     }
-    void board_park(std::string_view plugin, std::vector<int> bones) override { calls.push_back(std::format("board park {} {}", plugin, bones.size())); }
+    void board_park(std::string_view plugin, std::vector<int> bones, std::string_view variant) override {
+        calls.push_back(std::format("board park {} {}{}{}", plugin, bones.size(), variant.empty() ? "" : " ", variant));
+    }
     std::string board_scale(std::string_view plugin, int bone, std::optional<Vec3> size) override {
         if (!size) calls.push_back(std::format("board scale {} {} none", plugin, bone));
         else calls.push_back(std::format("board scale {} {} {:.1f} {:.1f} {:.1f}", plugin, bone, (*size)[0], (*size)[1], (*size)[2]));
@@ -11369,6 +11371,8 @@ void the_wider_set_reaches_the_game() {
             assert(not pcall(reskate.board.mount, {position = vector.create(0, 0, 0)}, 2), "a weight is 0 to 1")
             assert(not pcall(reskate.board.mount, {rotation = {0, 0, 0, 1}}), "a mount has a position")
             reskate.board.park({12, 13, 14, 15})
+            reskate.board.park({6, 7}, "long")
+            assert(not pcall(reskate.board.park, {6, 7}, {}), "a variant is named by its name")
             assert(reskate.board.scale(6, 1.5) and reskate.board.scale(7, vector.create(1, 2, 3)) and reskate.board.scale(10))
             assert(not pcall(reskate.board.scale, 1, 2), "bone 1 places the board")
             assert(not pcall(reskate.board.scale, 6, "big"), "a size is a number or a vector")
@@ -11527,7 +11531,7 @@ void the_wider_set_reaches_the_game() {
           "A plugin wears items over the outfit\n" + environment.all());
     host.run_console("deck");
     check(environment.logged("[wide] deck fine") && game.called("board wide 12 2.0 world") && game.called("board hide wide 3") &&
-              game.called("board park wide 4") && game.called("board toss wide 2 3 -2") && game.called("board scale wide 6 1.5 1.5 1.5") &&
+              game.called("board park wide 4") && game.called("board park wide 2 long") && game.called("board toss wide 2 3 -2") && game.called("board scale wide 6 1.5 1.5 1.5") &&
               game.called("board scale wide 7 1.0 2.0 3.0") && game.called("board scale wide 10 none"),
           "A plugin changes what is drawn of the board\n" + environment.all());
     check(game.called("board mount wide 0.00,1.10,0.40 r0.00,0.00,1.00,0.00 skater 1.00") &&

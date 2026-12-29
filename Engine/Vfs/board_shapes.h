@@ -57,4 +57,18 @@ bool choose_board_shape(std::string_view mod, std::string_view variant) noexcept
 std::string board_shape_to_wear() noexcept;
 std::uint32_t board_shapes_revision() noexcept;
 
+// The boards that have a variant of `mod`, or the one in play when none is named: those with the shape of this number
+// (0 is the game's own board), every board (it is merged in place of the game's), or none (another one is).
+struct BoardsWith {
+    enum class Which { none, every, shape };
+    Which which{};
+    std::uint64_t shape{};
+    bool operator==(const BoardsWith&) const = default;
+};
+BoardsWith boards_with(std::string_view mod, std::string_view variant = {}) noexcept;
+// Which shape a board in the level has, by its entity's address: told with the item in its slot (board_shape_names.h),
+// asked as the board is drawn, from any thread.
+void board_wears(std::uintptr_t board, std::string_view item) noexcept;
+std::uint64_t worn_board_shape(std::uintptr_t board) noexcept;
+
 } // namespace dingosdk::mods

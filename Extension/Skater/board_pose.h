@@ -40,7 +40,11 @@ void clear(std::string_view owner, int bone = -1);
 std::string scale(std::string_view owner, int bone, std::optional<Vec3> value);
 // These bones go out of sight on every board, other players' included (a breakable deck's
 // stretches, which the game would draw as cracks).
-void park(std::string_view owner, std::vector<int> list);
+//
+// Boards with models of their own are not all alike (Engine/Vfs/board_shapes.h): when the variants of the owner's mod
+// are such shapes, a list is for the boards that have `variant` of them, or the one in play when none is named. Each has
+// a list of its own; an empty one ends it.
+void park(std::string_view owner, std::vector<int> list, std::string_view variant = {});
 // How every board in the game is fitted, other players' included, for a deck model that is not the
 // game's own (a breakable deck pack's): `plates` holds each truck's baseplate (its effector, bones 5
 // and 9) on the deck as the truck steers, and `axle` sets the wheels as far apart as the deck's

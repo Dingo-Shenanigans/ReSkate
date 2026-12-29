@@ -8,11 +8,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <span>
+#include <system_error>
+#include <utility>
 
 namespace dingosdk::mods {
 namespace {
@@ -74,6 +78,18 @@ State& state() {
 }
 std::atomic<bool> any{false};
 std::atomic<std::uint32_t> revision{0};
+// Which board has which shape, for the threads that draw them.
+std::shared_mutex worn_mutex;
+std::map<std::uintptr_t, std::uint64_t>& worn() {
+    static auto* value = new std::map<std::uintptr_t, std::uint64_t>;
+    return *value;
+}
+// A shape's id as a number; 0 for none.
+std::uint64_t number_of(std::string_view id) noexcept {
+    std::uint64_t value{};
+    const auto [end, error] = std::from_chars(id.data(), id.data() + id.size(), value, 16);
+    return error == std::errc{} && end == id.data() + id.size() ? value : 0;
+}
 } // namespace
 
 std::string board_shape_mod(std::string_view id) { return std::string(mod_prefix) + std::string(id); }
@@ -157,14 +173,18 @@ void board_shapes_are(const Catalog& catalog) noexcept {
     try {
         std::lock_guard lock(state_mutex);
         auto& now = state();
+        const auto before = std::exchange(now.chosen, {});
         now.shapes.clear();
-        now.chosen.clear();
         for (const auto& each : catalog.board_shapes) {
             // (One whose mod did not make it into the merge is not in the game.)
             if (!each.id.empty() && std::ranges::none_of(catalog.mods, [&](const Mod& mod) { return mod.name == board_shape_mod(each.id); })) continue;
             now.shapes.push_back(each);
-            if (const auto variant = catalog.variants_in_play.find(each.owner); variant != catalog.variants_in_play.end())
-                now.chosen.insert_or_assign(ascii_lower(each.owner), variant->second);
+            const auto owner = ascii_lower(each.owner);
+            // What the player has on now stays on when other mods are applied: the saved choice can be for the next launch.
+            const auto had = before.find(owner);
+            const auto saved = catalog.variants_in_play.find(each.owner);
+            if (had != before.end() && had->second == each.variant) now.chosen.insert_or_assign(owner, each.variant);
+            else if (saved != catalog.variants_in_play.end()) now.chosen.try_emplace(owner, saved->second);
         }
         if (!now.chosen.contains(now.last)) now.last.clear();
         any.store(std::ranges::any_of(now.shapes, [](const BoardShape& each) { return !each.id.empty(); }), std::memory_order_release);
@@ -215,5 +235,47 @@ std::string board_shape_to_wear() noexcept {
 }
 
 std::uint32_t board_shapes_revision() noexcept { return revision.load(std::memory_order_acquire); }
+
+BoardsWith boards_with(std::string_view mod, std::string_view variant) noexcept {
+    try {
+        {
+            std::lock_guard lock(state_mutex);
+            const auto& now = state();
+            const auto owner = ascii_lower(mod);
+            if (const auto chosen = now.chosen.find(owner); chosen != now.chosen.end()) {
+                const auto wanted = variant.empty() ? std::string_view(chosen->second) : variant;
+                for (const auto& each : now.shapes)
+                    if (ascii_lower(each.owner) == owner && each.variant == wanted) return {BoardsWith::Which::shape, number_of(each.id)};
+                return {};
+            }
+        }
+        // (No shapes: its variant in play is every board's, and what names none is about every board.)
+        if (variant.empty() || variant_in_play(mod) == variant) return {BoardsWith::Which::every, 0};
+    } catch (...) {}
+    return {};
+}
+
+void board_wears(std::uintptr_t board, std::string_view item) noexcept {
+    try {
+        const auto shape = number_of(board_shape_of_item(item));
+        std::unique_lock lock(worn_mutex);
+        auto& boards = worn();
+        if (!shape) boards.erase(board);
+        else {
+            // (Boards that are gone are not told: far more than a session has at once are not all there.)
+            if (boards.size() >= 1024) boards.clear();
+            boards.insert_or_assign(board, shape);
+        }
+    } catch (...) {}
+}
+
+std::uint64_t worn_board_shape(std::uintptr_t board) noexcept {
+    try {
+        std::shared_lock lock(worn_mutex);
+        const auto& boards = worn();
+        if (const auto held = boards.find(board); held != boards.end()) return held->second;
+    } catch (...) {}
+    return 0;
+}
 
 } // namespace dingosdk::mods

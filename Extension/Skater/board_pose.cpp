@@ -1,6 +1,7 @@
 #include "board_pose.h"
 #include "Engine/Core/Hooks/hooks.h"
 #include "Engine/Core/Log/logging.h"
+#include "Engine/Vfs/board_shapes.h"
 #include "Extension/AnimationStudio/anim_core.h"
 #include "Extension/AnimationStudio/pose_math.h"
 #include "Extension/Multiplayer/Remote/native_pose_layout.h"
@@ -13,6 +14,10 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <optional>
+#include <vector>
+#include <string>
+#include <cstdint>
 #include <set>
 
 namespace dingosdk::board_pose {
@@ -96,8 +101,12 @@ struct Shared {
     std::mutex mutex;
     std::string owner;
     std::map<int, Wanted> wanted;
-    std::set<int> parked;
-    std::map<std::string, std::vector<int>, std::less<>> park_by;
+    struct Parked {
+        std::vector<int> list;
+        mods::BoardsWith on;
+    };
+    std::vector<Parked> parked;   // what is out of sight now, and on which boards
+    std::map<std::string, std::map<std::string, std::vector<int>>, std::less<>> park_by;   // by plugin, then by variant
     std::optional<Piece> piece;
     std::optional<std::array<Bone, bones>> drawn;
     std::uintptr_t drawn_holder{}; // whose board `drawn` is: a map load or a new board leaves it behind
@@ -146,6 +155,13 @@ bool store_float(std::uintptr_t address, float value) noexcept {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+// Which boards each list is for, now: it changes with the shapes in the game and with the one the player chose.
+void gather_parked(Shared& s) {
+    s.parked.clear();
+    for (const auto& [who, lists] : s.park_by)
+        for (const auto& [variant, list] : lists)
+            if (const auto on = mods::boards_with(who, variant); !list.empty() && on.which != mods::BoardsWith::Which::none) s.parked.push_back({list, on});
 }
 void refresh_any(Shared& s) {
     any.store(!s.wanted.empty() || !s.parked.empty() || s.piece.has_value() || !s.sized.empty(), std::memory_order_release);
@@ -250,8 +266,7 @@ void clear(std::string_view owner, int bone) {
     std::lock_guard lock(s.mutex);
     if (const auto parked = s.park_by.find(owner); parked != s.park_by.end() && bone < 0) {
         s.park_by.erase(parked);
-        s.parked.clear();
-        for (const auto& [who, list] : s.park_by) s.parked.insert(list.begin(), list.end());
+        gather_parked(s);
     }
     std::erase_if(s.sized, [&](const auto& entry) { return entry.second.first == owner && (bone < 0 || entry.first == bone); });
     if (s.owner == owner) {
@@ -276,13 +291,12 @@ std::string scale(std::string_view owner, int bone, std::optional<Vec3> value) {
     refresh_any(s);
     return {};
 }
-void park(std::string_view owner, std::vector<int> list) {
+void park(std::string_view owner, std::vector<int> list, std::string_view variant) {
     std::erase_if(list, [](int b) { return b < first_writable || b >= bones; });
     auto& s = used_by_plugin();
     std::lock_guard lock(s.mutex);
-    s.park_by[std::string(owner)] = std::move(list);
-    s.parked.clear();
-    for (const auto& [who, bones_of] : s.park_by) s.parked.insert(bones_of.begin(), bones_of.end());
+    s.park_by[std::string(owner)][std::string(variant)] = std::move(list);
+    gather_parked(s);
     refresh_any(s);
 }
 std::string fit(std::string_view owner, std::optional<Fit> value) {
@@ -331,6 +345,15 @@ std::optional<std::array<Bone, bones>> read() {
 void tick(std::uintptr_t base, std::uintptr_t component) noexcept {
     std::uintptr_t holder{};
     try {
+        // (Another shape chosen, or other mods applied: what is out of sight can be for other boards now.)
+        static std::uint32_t shapes{};
+        if (const auto revision = mods::board_shapes_revision(); revision != shapes) {
+            shapes = revision;
+            auto& s = shared();
+            std::lock_guard lock(s.mutex);
+            gather_parked(s);
+            refresh_any(s);
+        }
         if (component && base) {
             const auto collection = read_value<std::uintptr_t>(component + 0x18).value_or(0);
             const auto entity = collection ? read_value<std::uintptr_t>(collection).value_or(0) : 0;
@@ -397,7 +420,14 @@ void on_render_pose(std::uintptr_t animation_interface) noexcept {
             const Vec3 at{lanes[b].position[0], lanes[b].position[1], lanes[b].position[2]};
             if (length(at) < 100.0f) (void)store(bone_at(buffer, b), Quat{lanes[b].rotation}, add(at, {0, -2000, 0}));
         };
-        for (const int b : s.parked) away(b);
+        std::optional<std::uint64_t> shape;   // the one this board has, looked up once a list asks for it
+        for (const auto& parked : s.parked) {
+            if (parked.on.which == mods::BoardsWith::Which::shape) {
+                if (!shape) shape = mods::worn_board_shape(holder - addr::native_skater::board_embedded_holder_offset);
+                if (*shape != parked.on.shape) continue;
+            }
+            for (const int b : parked.list) away(b);
+        }
         if (fitting && fit_plates.load(std::memory_order_acquire)) {
             // Each baseplate on the deck, from its truck's bone as the animation left it (not while
             // the truck is off its place: a plugin moved it).

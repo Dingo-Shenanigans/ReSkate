@@ -4,6 +4,7 @@
 #include "Extension/Multiplayer/Remote/native_pose_layout.h"
 #include "Extension/Skater/no_bail.h"
 #include "Engine/Core/Log/logging.h"
+#include "Engine/Vfs/board_shape_names.h"
 #include "Engine/Vfs/board_shapes.h"
 #include <Windows.h>
 #include <algorithm>
@@ -17,7 +18,7 @@ namespace dingosdk::board_shape_worn {
 namespace {
 using skater_items::SkaterItems;
 
-constexpr std::uint32_t grip_cutout = 0x976f18c4;   // the board recipe's slot, as in worn_items.cpp
+
 
 struct State {
     std::string wanted, shown;                 // the item to wear, and the one we put on; empty: none
@@ -48,13 +49,14 @@ void give_back(State& s, const SkaterItems& m, std::uint64_t now) {
         }
     }
     s.shown.clear();
+    mods::board_wears(s.board, {});
 }
 
 void wear(State& s, const SkaterItems& m, std::uint64_t now) {
     const auto component = m.component(s.board);
     auto recipe = m.capture(s.board);
     SkaterItems::check(recipe.key == multiplayer::board_recipe_key, "The board's recipe is not a board's.");
-    const auto item = std::ranges::find(recipe.items, grip_cutout, &multiplayer::CosmeticSlot::slot);
+    const auto item = std::ranges::find(recipe.items, mods::board_shape_slot, &multiplayer::CosmeticSlot::slot);
     if (item == recipe.items.end()) {
         say(s, "this board has no place for one");
         return;
@@ -79,6 +81,7 @@ void wear(State& s, const SkaterItems& m, std::uint64_t now) {
         say(s, s.wanted + " is on the player's board");
     }
     s.shown = s.wanted;
+    mods::board_wears(s.board, s.shown);
 }
 } // namespace
 
