@@ -3,6 +3,7 @@
 #include "thunderstore.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
