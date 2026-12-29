@@ -194,7 +194,10 @@ private:
 // can pause, and longer still where the game itself allows for a slow load (a limit over longest_limit). A teleport to
 // a spot with no ground yet waits on.
 inline constexpr float stuck_for = 10.0f, long_stuck_for = 20.0f;
-constexpr bool stuck(float still, float needed, bool only_streaming, Ground ground) noexcept {
-    return still >= needed && only_streaming && ground != Ground::missing;
+// The least share of the meshes (`meshes`, 0 to 1) for that. With hardly any of them in there is next to nothing of the map
+// to see, and a slow disk, or a PC short of memory, may just not have got to them yet.
+inline constexpr float some_meshes = 0.1f;
+constexpr bool stuck(float still, float needed, float meshes, bool only_streaming, Ground ground) noexcept {
+    return still >= needed && meshes >= some_meshes && only_streaming && ground != Ground::missing;
 }
 }

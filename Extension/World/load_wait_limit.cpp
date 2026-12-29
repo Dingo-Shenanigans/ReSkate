@@ -41,7 +41,8 @@ StallClock stall;
 StallClock shares; // the shares alone, whatever the providers answer; kept from one wait of a black screen to the next
 std::array<Address, holders.size()> pending{}; // each holder's wait while it is not over
 bool lowered{};                                // this black screen's waits took less than they asked for
-Address flow{};                                // the manager, once its update ran
+
+std::atomic<Address> flow{}; // the manager, once its update ran; holding() asks it too
 
 std::mutex destination_mutex;
 Destination destination; // under destination_mutex
@@ -230,12 +231,14 @@ void update_longer(Address manager, float seconds) {
     const auto total = held.step(waiting, seconds);
     if (ended && taken) note(manager, total, false);
     if (!waiting) {
-        taken = taken && !ended;
+        // (A wait can also be dropped before it is over: that is forgotten with its black screen, as in update.)
+        taken = taken && !ended && total > 0.0f;
         shares_held.reset();
         return;
     }
-    shares_held.step(meshes_loaded(), textures_loaded(), seconds);
-    const auto stopped = stuck(shares_held.still(), long_stuck_for, only_streaming_behind(manager), Ground::unknown);
+    const auto meshes = meshes_loaded();
+    shares_held.step(meshes, textures_loaded(), seconds);
+    const auto stopped = stuck(shares_held.still(), long_stuck_for, meshes, only_streaming_behind(manager), Ground::unknown);
     if (total < long_textures_can_wait && !stopped) return;
     const auto only_textures = only_textures_behind(manager);
     const Lock lock(manager);
@@ -252,7 +255,7 @@ void update_longer(Address manager, float seconds) {
 void update(Address manager, float seconds) {
     original(manager, seconds);
     if (!manager) return;
-    flow = manager;
+    flow.store(manager, std::memory_order_release);
     update_longer(manager, seconds);
     bool waiting{}, ended{}, timed_out{};
     std::uint32_t begun{}; // a bit for each holder whose wait is new
@@ -285,8 +288,9 @@ void update(Address manager, float seconds) {
     if (total <= 0.0f) shares.reset();
     if (waiting) {
         const auto there = stands_still(manager, seconds);
-        const auto still = shares.step(meshes_loaded(), textures_loaded(), seconds);
-        const auto stopped = stuck(shares.still(), stuck_for, only_streaming_behind(manager), ground.ground());
+        const auto meshes = meshes_loaded();
+        const auto still = shares.step(meshes, textures_loaded(), seconds);
+        const auto stopped = stuck(shares.still(), stuck_for, meshes, only_streaming_behind(manager), ground.ground());
         const auto stalled = there || stopped;
         const auto grounded = ground.ground() == Ground::there;
         const auto only_textures = total >= textures_can_wait && only_textures_behind(manager);
@@ -310,22 +314,23 @@ template <class Bytes> bool same(Address base, Address rva, const Bytes& expecte
 } // namespace
 
 std::string holding() {
-    if (!flow) return "not known";
+    const auto manager = flow.load(std::memory_order_acquire);
+    if (!manager) return "not known";
     std::string text;
     {
-        const Lock lock(flow);
+        const Lock lock(manager);
         for (std::size_t i = 0; i < holders.size(); ++i) {
             const auto wait = wait_of(holders[i]);
-            if (!wait || !listed(flow, wait)) continue;
+            if (!wait || !listed(manager, wait)) continue;
             text += std::format("{}{} waits for {} for up to {:.0f} s{}", text.empty() ? "" : ", ", i ? "the picture" : "the teleport",
                                 quality_name(at<std::uint32_t>(wait + lw::wait_quality)), at<float>(wait + lw::wait_limit),
                                 at<std::uint8_t>(wait + lw::wait_over) ? " (over)" : "");
         }
         if (text.empty()) text = "neither the teleport nor the picture waits";
-        text += std::format("; {} wait(s) in all; the map's sections: {}", (at<Address>(flow + lw::waits_end) - at<Address>(flow + lw::waits_begin)) / sizeof(Address),
-                            quality_name(answer(flow, lw::part_sections)));
+        text += std::format("; {} wait(s) in all; the map's sections: {}", (at<Address>(manager + lw::waits_end) - at<Address>(manager + lw::waits_begin)) / sizeof(Address),
+                            quality_name(answer(manager, lw::part_sections)));
     }
-    const auto parts = behind(flow);
+    const auto parts = behind(manager);
     return text + "; short of high: " + (parts.empty() ? std::string("nothing") : parts) + "; mesh streaming: " + mesh_state();
 }
 
