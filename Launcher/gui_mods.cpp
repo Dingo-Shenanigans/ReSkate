@@ -2191,7 +2191,13 @@ void pump_scan(ModsPanel& panel) {
         mods_mutating(panel),
         !panel.drag_name.empty(),
         [&](ModsScan::ListSnapshot&& list_snap) { apply_scan_list(panel, std::move(list_snap)); },
-        [&](ModsScan::SizesSnapshot&& sizes_snap) { panel.sizes = std::move(sizes_snap.sizes); });
+        [&](ModsScan::SizesSnapshot&& sizes_snap) { panel.sizes = std::move(sizes_snap.sizes); },
+        [&] {
+            ModsScan::FolderList dirs;
+            dirs.reserve(panel.list.entries.size());
+            for (const auto& entry : panel.list.entries) dirs.emplace_back(entry.mod.name, entry.mod.directory);
+            return dirs;
+        });
     panel.scanned = panel.scan_state.scanned;
 }
 
@@ -2211,14 +2217,10 @@ void scan(ModsPanel& panel, const launcher_app::Session& session) {
     dirs.reserve(snap.list.entries.size());
     for (const auto& entry : snap.list.entries) dirs.emplace_back(entry.mod.name, entry.mod.directory);
     apply_scan_list(panel, std::move(snap));
-    panel.scan_state.mark_sync_applied();
+    panel.scan_state.mark_sync_applied(!dirs.empty());
     panel.scanned = true;
     if (!mods_mutating(panel) && !dirs.empty()) {
-        const auto gen = panel.mod_scan.request_sizes(panel.root, std::move(dirs));
-        if (gen != 0) {
-            panel.scan_state.applied_gen = gen;
-            panel.scan_state.scan_pending = true;
-        }
+        panel.scan_state.launch_sizes_if_needed(panel.mod_scan, panel.root, [&] { return std::move(dirs); });
     }
 }
 
@@ -2375,15 +2377,15 @@ void mods_outdated_window(Launcher& launcher, const Fonts& fonts, ImVec2 size, U
 
 void mods_window(Launcher& launcher, const Fonts& fonts, ImVec2 size, Ui& ui, ModsPanel& panel, HWND window) {
     const auto& session = launcher.session();
-    pump_scan(panel);
-    // MY MODS opened from another tab, or Mod Manager opened fresh: refresh asynchronously so the UI
-    // never freezes waiting on recursive folder walks.
+    // MY MODS opened from another tab, or Mod Manager opened fresh: request the refresh BEFORE
+    // pump_scan() so we never double-launch or skip refreshing after Mod Manager was closed.
     if (!panel.scanned) {
-        if (panel.root.empty() || panel.scan_state.disk_epoch == panel.scan_state.applied_disk_epoch)
+        if (panel.root.empty() || !panel.scan_state.list_refresh_requested())
             request_scan(panel, session);
     } else if (panel.tab == 0 && panel.shown_tab != -1 && panel.shown_tab != 0) {
         request_scan(panel, session);
     }
+    pump_scan(panel);
     panel.shown_tab = panel.tab;
     collect_install(panel, session);
     collect_skipped_op(panel, session);

@@ -541,6 +541,7 @@ inline StoreInstallPlan plan_store_install(
         if (const auto done_it = completed_version_of.find(ascii_fold_name(req_folder));
             done_it != completed_version_of.end() &&
             !done_it->second.empty() &&
+            !package.versions.empty() &&
             thunderstore::compare_versions(done_it->second, package.latest().number) >= 0) {
             continue;
         }
@@ -571,12 +572,22 @@ struct ModsScanState {
     std::uint64_t applied_gen{};
     std::uint64_t launched_gen{};
     std::uint64_t launched_epoch{};
+    std::uint64_t launched_sizes_gen{};
+    std::uint64_t launched_sizes_epoch{};
     bool scan_pending{};
     bool scan_list_pending{};
     std::vector<CompletedInstall> completed_installs;
 
+    [[nodiscard]] bool list_refresh_requested() const noexcept {
+        return applied_disk_epoch < disk_epoch;
+    }
+
     [[nodiscard]] bool list_refresh_outstanding() const noexcept {
         return !scanned || applied_disk_epoch < disk_epoch;
+    }
+
+    [[nodiscard]] bool sizes_refresh_needed() const noexcept {
+        return scanned && applied_disk_epoch >= disk_epoch && sizes_epoch > applied_sizes_epoch;
     }
 
     [[nodiscard]] bool can_rewrite_order() const noexcept {
@@ -616,12 +627,16 @@ struct ModsScanState {
     }
 
     // Marks a synchronous Phase 1 list read as applied (used by the synchronous `scan()` fallback).
-    std::uint64_t mark_sync_applied() noexcept {
+    std::uint64_t mark_sync_applied(bool want_sizes = true) noexcept {
         ++disk_epoch;
         applied_disk_epoch = disk_epoch;
+        if (want_sizes) sizes_epoch = disk_epoch;
+        else applied_sizes_epoch = sizes_epoch;
         scanned = true;
         launched_gen = 0;
         launched_epoch = disk_epoch;
+        launched_sizes_gen = 0;
+        launched_sizes_epoch = 0;
         scan_list_pending = false;
         std::erase_if(completed_installs, [&](const CompletedInstall& item) {
             return applied_disk_epoch >= item.disk_epoch;
@@ -641,6 +656,8 @@ struct ModsScanState {
 
     void on_sizes_applied() noexcept {
         if (applied_disk_epoch > applied_sizes_epoch) applied_sizes_epoch = applied_disk_epoch;
+        if (sizes_epoch > applied_sizes_epoch && applied_disk_epoch >= sizes_epoch)
+            applied_sizes_epoch = sizes_epoch;
     }
 
     void request(ModsScan& scan, const std::filesystem::path& root, bool mutating, bool measure_sizes = true) {
@@ -648,8 +665,11 @@ struct ModsScanState {
         if (!mutating) launch_if_needed(scan, root);
     }
 
+    // Only auto-launches Phase 1 when an explicit scan or disk mutation advanced `disk_epoch`
+    // beyond `applied_disk_epoch` — never merely because `scanned` is false (e.g. startup or
+    // after closing Mod Manager on the home screen).
     bool launch_if_needed(ModsScan& scan, const std::filesystem::path& root) {
-        if (!list_refresh_outstanding()) return false;
+        if (!list_refresh_requested()) return false;
         const bool alive = launched_epoch == disk_epoch && scan.is_list_alive(launched_gen);
         const bool failed_same = launched_epoch == disk_epoch && launched_gen != 0 &&
                                  scan.failed_generation() == launched_gen;
@@ -667,11 +687,35 @@ struct ModsScanState {
         return false;
     }
 
+    // Restarts Phase 2 folder-size measurement without re-running Phase 1 when Phase 1 already
+    // landed for the current epoch but Phase 2 was cancelled by a failed/aborted mutation.
+    template <class DirsProvider>
+    bool launch_sizes_if_needed(ModsScan& scan, const std::filesystem::path& root, DirsProvider&& dirs_provider) {
+        if (!sizes_refresh_needed() || scan.busy() || root.empty()) return false;
+        const bool failed_same = launched_sizes_epoch == sizes_epoch && launched_sizes_gen != 0 &&
+                                 scan.failed_generation() == launched_sizes_gen;
+        if (failed_same) return false;
+        auto dirs = dirs_provider();
+        if (dirs.empty()) {
+            applied_sizes_epoch = sizes_epoch;
+            return false;
+        }
+        const auto gen = scan.request_sizes(root, std::move(dirs));
+        if (gen != 0) {
+            applied_gen = gen;
+            launched_sizes_gen = gen;
+            launched_sizes_epoch = sizes_epoch;
+            scan_pending = true;
+            return true;
+        }
+        return false;
+    }
+
     // Pumps the background scanner: launches any required scan when no disk mutation is running,
     // and atomically collects + applies ready Phase 1 and Phase 2 snapshots.
-    template <class ApplyList, class ApplySizes>
+    template <class ApplyList, class ApplySizes, class DirsProvider>
     void pump(ModsScan& scan, const std::filesystem::path& root, bool mutating, bool hold_list,
-              ApplyList&& on_list, ApplySizes&& on_sizes) {
+              ApplyList&& on_list, ApplySizes&& on_sizes, DirsProvider&& dirs_provider) {
         if (!mutating) launch_if_needed(scan, root);
         const auto wanted = scan.wanted_generation();
         if (!hold_list) {
@@ -689,10 +733,22 @@ struct ModsScanState {
                 on_sizes_applied();
             }
         }
-        // If an applied snapshot belonged to an older epoch than `disk_epoch`, kick off the newer one now.
-        if (!mutating) launch_if_needed(scan, root);
+        // If an applied snapshot belonged to an older epoch than `disk_epoch`, kick off the newer one now;
+        // otherwise if Phase 2 sizes were interrupted after Phase 1 landed, restart Phase 2 only.
+        if (!mutating) {
+            if (!launch_if_needed(scan, root)) launch_sizes_if_needed(scan, root, dirs_provider);
+        }
         scan_list_pending = list_refresh_outstanding();
-        scan_pending = list_refresh_outstanding() || scan.busy();
+        scan_pending = list_refresh_requested() || scan.busy();
+    }
+
+    template <class ApplyList, class ApplySizes>
+    void pump(ModsScan& scan, const std::filesystem::path& root, bool mutating, bool hold_list,
+              ApplyList&& on_list, ApplySizes&& on_sizes) {
+        pump(scan, root, mutating, hold_list,
+             std::forward<ApplyList>(on_list),
+             std::forward<ApplySizes>(on_sizes),
+             [] { return ModsScan::FolderList{}; });
     }
 };
 

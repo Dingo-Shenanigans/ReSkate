@@ -727,6 +727,87 @@ void large_list_pruning_avoids_quadratic_walk() {
     check(elapsed_ms < 200, "prune_for_list completes 8,000-mod unchanged + all-selected list well under 200 ms");
 }
 
+// Regression: closing Mod Manager (scanned=false) must NOT auto-launch background scans on the home
+// screen, and interrupting Phase 2 sizes after Phase 1 lands must restart Phase 2 once idle.
+void closed_panel_does_not_auto_scan_and_interrupted_phase2_recovers(const fs::path& base) {
+    const fs::path root = base / "closed_and_phase2_recovery";
+    const fs::path mods_dir = root / "Mods";
+    fs::remove_all(root);
+    write_text(mods_dir / "Team-A" / "manifest.json", R"({"name":"A","version_number":"1.0.0"})");
+    write_text(mods_dir / "Team-A" / "payload.bin", std::string(2048, 'x'));
+
+    launcher_gui::ModsScan scan;
+    std::atomic<int> phase1_runs{0};
+    std::atomic<bool> block_size{false};
+    std::atomic<bool> in_size{false};
+    scan.set_readers(
+        [&](const fs::path& r, const std::function<bool()>& cancel) {
+            ++phase1_runs;
+            launcher_gui::ModsScan::ListSnapshot snap;
+            snap.list = mods::scan_mods(r.parent_path(), cancel);
+            return snap;
+        },
+        [&](const fs::path& dir, const std::function<bool()>& cancel) -> std::uint64_t {
+            in_size = true;
+            while (block_size.load() && (!cancel || !cancel()))
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            return launcher_gui::measure_folder_size(dir, cancel);
+        });
+
+    launcher_gui::ModsScanState state;
+    mods::ModList current_list;
+    std::map<std::string, std::uint64_t, std::less<>> sizes;
+    const auto dirs_provider = [&] {
+        launcher_gui::ModsScan::FolderList dirs;
+        for (const auto& entry : current_list.entries) dirs.emplace_back(entry.mod.name, entry.mod.directory);
+        return dirs;
+    };
+    const auto pump_once = [&](bool mutating) {
+        state.pump(scan, mods_dir, mutating, false,
+            [&](launcher_gui::ModsScan::ListSnapshot&& snap) { current_list = std::move(snap.list); },
+            [&](launcher_gui::ModsScan::SizesSnapshot&& snap) { sizes = std::move(snap.sizes); },
+            dirs_provider);
+    };
+
+    // 1. Home screen frames before Mod Manager opens (scanned=false, disk_epoch==applied_disk_epoch==0):
+    //    must NOT auto-launch a background scan!
+    for (int i = 0; i < 5; ++i) pump_once(false);
+    check(phase1_runs.load() == 0 && !state.scanned && !scan.busy(),
+          "Home-screen pump with scanned=false does not auto-launch a background scan");
+
+    // 2. Open Mod Manager (explicit request), let Phase 1 land while Phase 2 is blocked, then
+    //    interrupt Phase 2 with a failed/cancelled exclusion (no disk_epoch bump).
+    block_size = true;
+    state.request(scan, mods_dir, false, true);
+    check(wait_until([&] {
+        pump_once(false);
+        return state.scanned && in_size.load();
+    }), "Phase 1 landed while Phase 2 is blocked");
+    check(sizes.empty(), "Phase 2 has not landed yet");
+
+    {
+        auto excl = scan.acquire_exclusion(std::chrono::seconds(2));
+        check(static_cast<bool>(excl), "Exclusion cancels blocked Phase 2 cleanly");
+        pump_once(true);
+    }
+    check(sizes.empty(), "Sizes still empty right after failed mutation releases exclusion");
+
+    // 3. Unblock sizes and pump: Phase 2 must restart WITHOUT re-running Phase 1!
+    block_size = false;
+    const int phase1_before = phase1_runs.load();
+    check(wait_until([&] {
+        pump_once(false);
+        return sizes.contains("Team-A") && sizes.at("Team-A") >= 2048;
+    }), "Interrupted Phase 2 restarts automatically and delivers folder sizes");
+    check(phase1_runs.load() == phase1_before, "Phase 2 recovery does not re-run Phase 1");
+
+    // 4. Close Mod Manager (scanned=false): home-screen pumps must NOT flip scanned back to true.
+    state.scanned = false;
+    for (int i = 0; i < 5; ++i) pump_once(false);
+    check(!state.scanned && phase1_runs.load() == phase1_before,
+          "Closing Mod Manager keeps scanned=false on home screen so reopening triggers a fresh scan");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -740,6 +821,7 @@ int main(int argc, char** argv) {
     phase2_sizes_retained_across_edits_and_arrival_orders(fixture);
     icon_shutdown_interrupts_hung_http();
     large_list_pruning_avoids_quadratic_walk();
+    closed_panel_does_not_auto_scan_and_interrupted_phase2_recovers(fixture);
     if (failures) return 1;
     std::cout << "Launcher ModsScan tests passed\n";
     return 0;
