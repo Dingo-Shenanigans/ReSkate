@@ -543,7 +543,9 @@ struct ApiFunctions {
         return 1;
     }
     // choose(name[, {now = false}]): that variant of the plugin's own mod in the game: kept as the
-    // choice, the mods applied again and the level loaded again with it. With now = false it is only
+    // choice, the mods applied again and the level loaded again with it. (Variants that only bring board
+    // models are all in the game, Engine/Vfs/board_shapes.h: the player's board then has it at once, and
+    // nothing is applied or loaded again.) With now = false it is only
     // kept, for the game's next launch; the variant in play stays. true, or false and why not.
     static int choose(lua_State* L) {
         auto& plugin = plugin_of(L);

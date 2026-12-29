@@ -65,7 +65,8 @@ struct ResidentAssets {
 // '_'), laid out like a mod folder. "order" is the variants the menus list first, in that order; the
 // first of them loads when none was chosen. "displaces" names the bundles a variant replaces: while one
 // loads, every other mod whose layout lists one of them (the declaring mod's own layout too) is set
-// aside for the run (mod_catalog.h).
+// aside for the run (mod_catalog.h). Variants that only bring board models are all in the game instead,
+// beside each other and the game's own, and displace nothing (board_shapes.h).
 struct Variants {
     std::string folder;
     std::vector<std::string> order;
