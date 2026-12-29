@@ -56,17 +56,17 @@ void a_new_loading_screen() {
 
 void manifests() {
     PendingLevels levels;
-    levels.keep({"first.json"}, true);
+    check(levels.keep({"first.json"}, true), "a reload is requested");
     const auto first = levels.current();
     check(first && first->reload && first->paths.front() == "first.json", "the manifest and reload go together");
     // The read threw before finish: the next tick can try the same paths again.
     check(levels.current() == first, "an interrupted update leaves the manifests pending");
-    levels.keep({"second.json"}, false);
+    check(levels.keep({"second.json"}, false), "a later apply still reports the outstanding reload");
     check(!levels.finish(first), "a late read cannot take a newer apply's place");
     const auto second = levels.current();
     check(second && second->reload && second->paths.front() == "second.json", "the last paths keep the outstanding reload");
     check(levels.finish(second) && !levels.current() && !levels.finish(second), "only one tick accepts the result");
-    levels.keep({}, false);
+    check(!levels.keep({}, false), "a completed reload is no longer reported");
     const auto empty = levels.current();
     check(empty && empty->paths.empty() && !empty->reload && levels.finish(empty), "removing every map is an update too");
 }

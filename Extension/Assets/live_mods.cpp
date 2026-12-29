@@ -467,11 +467,11 @@ void apply_now() {
     // Only maps added or taken away: nothing in the level being played changed,
     // so it is not reloaded even when asked; the maps are there to load.
     const bool reload = reload_after.exchange(false);
-    const bool needed = reload && changes_current_level(catalog, before);
+    bool needed = reload && changes_current_level(catalog, before);
     {
         std::lock_guard lock(state_mutex);
         mods::variants_applied(catalog);
-        pending_levels.keep(mods::level_manifest_paths(catalog), needed);
+        needed = pending_levels.keep(mods::level_manifest_paths(catalog), needed);
         applied.emplace();
         for (const auto &mod : catalog.mods) applied->push_back(mod.name);
         applied_levels.emplace();

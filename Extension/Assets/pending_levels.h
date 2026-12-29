@@ -16,8 +16,10 @@ class PendingLevels {
 public:
     using Snapshot = std::shared_ptr<const LevelManifests>;
 
-    void keep(std::vector<std::filesystem::path> paths, bool reload) {
+    // The status shown to the player has to include a reload requested by an earlier apply too.
+    bool keep(std::vector<std::filesystem::path> paths, bool reload) {
         pending = std::make_shared<LevelManifests>(LevelManifests{std::move(paths), reload || (pending && pending->reload)});
+        return pending->reload;
     }
     Snapshot current() const noexcept { return pending; }
     bool finish(const Snapshot& read) noexcept {
