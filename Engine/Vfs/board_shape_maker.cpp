@@ -53,6 +53,11 @@ constexpr std::string_view metrics_suffix = "metricsasset";
 constexpr std::string_view plain_cutout = "own_deckgripcutout_gen_popsicle_00001";
 constexpr std::uint16_t first_archive = 1;   // what every mod is built with; the merge gives it a place of its own
 
+// What a board is built of, and the detail its materials share. What a player wears is in the same table of presets, but
+// no board asks for it.
+bool is_board_part(std::string_view name) {
+    return name.starts_with("characters/") && name.find("/skateboard/") != std::string_view::npos;
+}
 std::string leaf_of(std::string_view path) {
     const auto slash = path.rfind('/');
     return std::string(slash == std::string_view::npos ? path : path.substr(slash + 1));
@@ -610,7 +615,7 @@ private:
             // What the variant added keeps its name, and refers to the copies.
             if (known.added)
                 for (const auto& import : known.document.imports) take(import.fileGuid);
-            else if (presets_.contains(ascii_lower(known.name))) take(guid);
+            else if (const auto name = ascii_lower(known.name); is_board_part(name) && presets_.contains(name)) take(guid);
         }
         while (!open.empty()) {
             const auto guid = open.back();
@@ -630,6 +635,7 @@ private:
                     if (model.resourceType == mesh_set_type) meshes_.insert(guid);
                 }
                 if (models_.contains(name)) continue;
+                if (!is_board_part(name)) throw std::runtime_error("it changes " + model.name + ", which is no part of a board");
                 if (model.resourceType == mesh_set_type) throw std::runtime_error("the game asks for " + model.name + " by no name this can give a copy");
                 left.insert(leaf_of(name));
             }

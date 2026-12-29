@@ -53,8 +53,9 @@ constexpr char shared_bundle[] = "win32/characters/customization/configs/cas_mai
 constexpr char board_bundle[] = "win32/characters/customization/presets";   // as the test tables call every bundle
 constexpr char preset_table[] = "characters/customization/configs/cas_main_bundlereftable";
 constexpr char variation_database[] = "win32/characters/customization/presets/meshvariationdb_win32";
-constexpr char deck[] = "characters/board/deck", deck_mesh[] = "characters/board/deck_mesh", deck_mask[] = "characters/board/deck_msk";
-constexpr char cutout[] = "characters/board/gripcutout_plain";
+constexpr char deck[] = "characters/skateboard/deck", deck_mesh[] = "characters/skateboard/deck_mesh", deck_mask[] = "characters/skateboard/deck_msk";
+constexpr char cutout[] = "characters/skateboard/gripcutout_plain";
+constexpr char jacket[] = "characters/customization/tops/jacket", jacket_mesh[] = "characters/customization/tops/jacket_mesh", jacket_color[] = "characters/customization/tops/jacket_c";
 constexpr char item_list[] = "items/itemmastercollection";
 constexpr char plain_item[] = "items/boardtapetextures/own_deckgripcutout_gen_popsicle_00001";
 constexpr char plain_key[] = "Own_DeckGripCutout_Gen_Popsicle_00001";
@@ -325,7 +326,7 @@ Asset& asset(Bundles& bundles, const char* bundle, AssetKind kind, std::string_v
 
 const auto mesh_file = 0x12U, deck_file = 0x11U, item_file = 0x14U;
 Bundles made_up_game() {
-    const auto mesh = document(mesh_file, "SkinnedMeshAsset", {{"Name", value_of(std::string("Characters/Board/Deck_Mesh"))},
+    const auto mesh = document(mesh_file, "SkinnedMeshAsset", {{"Name", value_of(std::string("Characters/Skateboard/Deck_Mesh"))},
         {"NameHash", value_of(std::uint64_t{hash_of(deck_mesh)})}, {"MeshSetResource", value_of(ebx::ResourceReference{0x1111})}});
     const auto blueprint = document(deck_file, "ObjectBlueprint", {{"Name", value_of(std::string(deck))}, {"Mesh", outside(0)}},
                                     {{guid(mesh_file), root_of(guid(mesh_file))}});
@@ -337,13 +338,20 @@ Bundles made_up_game() {
     const auto list = document(0x15, "ItemCollection", {{"Items", value_of(ebx::Value::Array{outside(0)})}},
                                {{guid(item_file), root_of(guid(item_file))}});
     const auto plain_texture = document(0x16, "TextureAsset", {{"Name", value_of(std::string(cutout))}, {"Resource", value_of(ebx::ResourceReference{0x2221})}});
-    const auto table = ref_table_test::make_table({{deck, 1}, {cutout, 2}});
+    // What a player wears is in the same table of presets.
+    const auto worn_mesh = document(0x17, "SkinnedMeshAsset", {{"Name", value_of(std::string(jacket_mesh))},
+        {"NameHash", value_of(std::uint64_t{hash_of(jacket_mesh)})}, {"MeshSetResource", value_of(ebx::ResourceReference{0x6661})}});
+    const auto worn = document(0x18, "ObjectBlueprint", {{"Name", value_of(std::string(jacket))}, {"Mesh", outside(0)}}, {{guid(0x17), root_of(guid(0x17))}});
+    const auto table = ref_table_test::make_table({{deck, 1}, {cutout, 2}, {jacket, 3}});
     return {{board_bundle, {ebx_asset(deck, blueprint), ebx_asset(deck_mesh, mesh), ebx_asset(cutout, plain_texture), ebx_asset(variation_database, variations),
                             resource(deck_mesh, mesh_set_type, 0x1111, mesh_set(guid(0x51), 32)),
                             resource(deck_mask, fb::texture_resource_type, 0x3331, texture(guid(0x52), 1), texture_meta()),
                             resource(cutout, fb::texture_resource_type, 0x2221, texture(guid(0x53), 2), texture_meta()),
-                            resource("characters/board/depot", depot_type, 0x4441, pixels(9)),
-                            chunk(guid(0x51), deck_mesh, pixels(1)), chunk(guid(0x52), deck_mask, pixels(2))}},
+                            resource("characters/skateboard/depot", depot_type, 0x4441, pixels(9)),
+                            ebx_asset(jacket, worn), ebx_asset(jacket_mesh, worn_mesh), resource(jacket_mesh, mesh_set_type, 0x6661, mesh_set(guid(0x57), 32)),
+                            resource(jacket_color, fb::texture_resource_type, 0x6671, texture(guid(0x58), 1), texture_meta()),
+                            chunk(guid(0x51), deck_mesh, pixels(1)), chunk(guid(0x52), deck_mask, pixels(2)),
+                            chunk(guid(0x57), jacket_mesh, pixels(7)), chunk(guid(0x58), jacket_color, pixels(8))}},
             {shared_bundle, {ebx_asset(item_list, list), ebx_asset(plain_item, item), resource(preset_table, 0xb2c465f6, 0x5551, table.bytes, table.meta)}}};
 }
 // The variant: another mesh for the deck, the geometry in its bundle and in its own list of chunks, and another mask.
@@ -487,7 +495,7 @@ void made(const fs::path& folder) {
     const auto named = [&](const std::string& path) {
         return std::ranges::any_of(presets, [&](const auto& preset) { return preset.path == path && preset.bundle == board_bundle; });
     };
-    expect(presets.size() == 4 && named(deck) && named(cutout) && named(deck_copy) && named(cutout_copy), "the table does not name the copies");
+    expect(presets.size() == 5 && named(deck) && named(cutout) && named(deck_copy) && named(cutout_copy), "the table does not name the copies");
 
     // The same models are the same shape wherever they are, and others are another.
     write_layer(folder / "again", wide(shipped, 0x61), {chunk(guid(0x61), deck_mesh, pixels(0x61, 48))}, &layer);
@@ -497,9 +505,9 @@ void made(const fs::path& folder) {
 
     // What is more than a board's models is refused, and what is nothing is the game's board.
     auto depot = wide(shipped, 0x61);
-    asset(depot, board_bundle, AssetKind::resource, "characters/board/depot").payload = pixels(10);
+    asset(depot, board_bundle, AssetKind::resource, "characters/skateboard/depot").payload = pixels(10);
     write_layer(folder / "depot", depot, {}, &layer);
-    expect(refusal(game, folder / "depot", folder / "made-depot").find("characters/board/depot") != std::string::npos, "a changed depot is not refused");
+    expect(refusal(game, folder / "depot", folder / "made-depot").find("characters/skateboard/depot") != std::string::npos, "a changed depot is not refused");
     auto theirs_changed = wide(shipped, 0x61);
     asset(theirs_changed, board_bundle, AssetKind::chunk, deck_mesh).payload = pixels(11);   // the game's own geometry, which nothing of the variant's reads
     write_layer(folder / "chunk", theirs_changed, {}, &layer);
@@ -508,6 +516,15 @@ void made(const fs::path& folder) {
     asset(mask_only, board_bundle, AssetKind::resource, deck_mask).payload = texture(guid(0x52), 3);
     write_layer(folder / "mask", mask_only, {}, &layer);
     expect(!refusal(game, folder / "mask", folder / "made-mask").empty(), "a variant of which nothing can be copied is a shape");
+    auto jackets = Bundles{{board_bundle, shipped.at(board_bundle)}};
+    asset(jackets, board_bundle, AssetKind::resource, jacket_mesh).payload = mesh_set(guid(0x81), 48);
+    jackets.at(board_bundle).push_back(chunk(guid(0x81), jacket_mesh, pixels(0x81, 48)));
+    write_layer(folder / "jacket", jackets, {}, &layer);
+    expect(refusal(game, folder / "jacket", folder / "made-jacket").find("no part of a board") != std::string::npos, "a jacket is taken for a board");
+    auto outfit = wide(shipped, 0x61);
+    asset(outfit, board_bundle, AssetKind::resource, jacket_color).payload = texture(guid(0x58), 3);
+    write_layer(folder / "outfit", outfit, {}, &layer);
+    expect(refusal(game, folder / "outfit", folder / "made-outfit").find("no part of a board") != std::string::npos, "a jacket's texture that comes with a deck is lost");
     write(folder / "plain" / "layout.toc", layout_toc());
     expect(mods::make_board_shape(game, folder / "plain", folder / "made-plain", made_up).id.empty(), "a variant with no data is a shape");
 }
