@@ -414,6 +414,7 @@ DWORD WINAPI search(void *) noexcept {
         std::size_t classes{}, copies{}, native{};
         {
             std::lock_guard lock(f.mutex);
+            if (stopping()) return 0; // (asked with the lock held, here and below: it can be told so while it waits for that)
             // The walk takes seconds, and a level unloaded meanwhile gives its copies back to the game's
             // heap, readable still: only one that holds the defaults now is a copy. Writing the others put
             // 0.2975, a plugin's CarveFrictionGrowResponsiveness, over a pointer in whatever the game made
@@ -489,8 +490,8 @@ DWORD WINAPI search(void *) noexcept {
             // still hold what was written. Fresh ones (the game builds new ones with a new skater)
             // hold the game's own outputs and are brought level.
             auto curves = find_flip_curves(std::move(curve_objects));
-            if (stopping()) return 0;
             std::lock_guard lock(f.mutex);
+            if (stopping()) return 0;
             std::erase_if(f.flip, [&](const FlipCurve &curve) {
                 float y{};
                 return curve.outputs.empty() || !peek(probe_address(curve), y) ||
@@ -509,6 +510,7 @@ DWORD WINAPI search(void *) noexcept {
         std::size_t gates_found{};
         {
             std::lock_guard lock(f.mutex);
+            if (stopping()) return 0;
             // One already known may hold a number of the trainer's own that a search does not look for.
             for (const auto known : f.gates)
                 if (std::ranges::find(gates, known) == gates.end() && gate_still_there(known)) gates.push_back(known);

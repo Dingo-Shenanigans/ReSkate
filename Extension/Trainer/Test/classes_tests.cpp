@@ -15,6 +15,7 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace {
 using namespace dingosdk::trainer;
@@ -28,6 +29,9 @@ constexpr std::uint8_t reused = 0x11;
 std::uint8_t *staying{}, *leaving{};
 bool level_goes{}, stop_here{};
 std::atomic<int> parts{}; // handed over since the last search began
+// The next line of the log is held back, and with it the lock its writer has.
+std::atomic<bool> hold_line{};
+HANDLE line_held{}, line_goes_on{};
 
 std::size_t spec_index(std::string_view key) {
     for (std::size_t c = 0; c < class_count; ++c)
@@ -110,7 +114,11 @@ void find_state_objects(std::uintptr_t start, std::size_t size) noexcept {
 bool flip_states_found() noexcept { return false; }
 }
 namespace dingosdk::logging {
-void write(Level, Channel, std::string_view) noexcept {}
+void write(Level, Channel, std::string_view) noexcept {
+    if (!hold_line.exchange(false)) return;
+    SetEvent(line_held);
+    WaitForSingleObject(line_goes_on, 60000);
+}
 }
 
 int main() {
@@ -169,6 +177,23 @@ int main() {
     check(!finding_classes() && class_searches() == finished, "a search that is stopped ends, and is not counted");
     check(parts == 1, "it reads no further");
     check(number(staying, carve) == class_fields[carve].stock && number(leaving, carve) == class_fields[carve].stock, "and writes nothing");
+    // Told to stop once it has read everything, while it waits for the lock to keep what it found: the same.
+    line_held = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    line_goes_on = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    hold_line = true;
+    std::thread writer([] { (void)refresh_classes(300000); }); // it writes both copies again, and says so with the lock held
+    check(WaitForSingleObject(line_held, 60000) == WAIT_OBJECT_0, "the lock is held");
+    hold_line = false;
+    fill(leaving, spec);
+    parts = 0;
+    find_classes();
+    for (int before = -1; before != parts; Sleep(250)) before = parts;
+    stop_finding_classes();
+    SetEvent(line_goes_on);
+    writer.join();
+    for (int i = 0; i < 6000 && finding_classes(); ++i) Sleep(10);
+    check(!finding_classes() && class_searches() == finished, "one that is stopped as it waits to write is not counted either");
+    check(number(leaving, carve) == class_fields[carve].stock, "and writes nothing");
     stop_finding_classes(); // (none is running)
     search();
     check(number(staying, carve) == wanted_later && number(leaving, carve) == wanted_later, "the next one goes to the end");
