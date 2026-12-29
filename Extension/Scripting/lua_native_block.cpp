@@ -57,6 +57,7 @@ int load_library(void* state, const char* path, const char*) {
 // The script that builds boards, asking for their shapes (board_loader_script.h). Kept for as long as
 // the game runs: the same script is compiled again with every level.
 std::string_view board_script(const std::string& text) {
+    if (!board_loader_script::recognise(text)) return {};
     static std::mutex mutex;
     static auto& kept = *new std::map<std::string, std::string>;
     std::lock_guard lock(mutex);
@@ -70,15 +71,23 @@ std::string_view board_script(const std::string& text) {
 // Text only. A chunk that starts with the bytecode signature fails Lua's own check
 // ("attempt to load a binary chunk (mode is 't')").
 void parse_chunk(void* state, void* parser) {
+    lua_script_input::Buffer saved;
     if (parser) {
         *reinterpret_cast<const char**>(static_cast<unsigned char*>(parser) + lua::parser_mode_offset) = "t";
         // (With no shape in the game, every script goes to the parser unread, as it always did. No exception of ours comes
         // out of read_ahead into the game's code; a Lua error its reader raises does, for Lua.)
         if (mods::board_shapes_in_game())
-            lua_script_input::read_ahead(state, parser, [](lua_script_input::Reader reader) {
+            lua_script_input::read_ahead(state, parser, saved, [](lua_script_input::Reader reader) {
                 const auto at = reinterpret_cast<std::uintptr_t>(reader);
                 return at >= installed_base && at < installed_base + supported_build::game_image_size;
-            }, board_loader_script::recognise, board_script);
+            }, [parser](std::string_view first) {
+                const char* name{};
+                std::array<char, 512> path;
+                if (memory::peek(reinterpret_cast<std::uintptr_t>(parser) + lua::parser_name_offset, name) && name &&
+                    memory::peek_cstring(reinterpret_cast<std::uintptr_t>(name), path.data(), path.size()) >= 0)
+                    return board_loader_script::candidate(first, path.data());
+                return board_loader_script::candidate(first, {});
+            }, board_script);
     }
     original_parse.load(std::memory_order_acquire)(state, parser);
 }

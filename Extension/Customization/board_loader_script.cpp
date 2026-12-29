@@ -1,5 +1,7 @@
 #include "board_loader_script.h"
+#include "Engine/Core/Text/ascii.h"
 #include "Engine/Vfs/board_shape_names.h"
+#include <algorithm>
 
 namespace dingosdk::board_loader_script {
 namespace {
@@ -66,6 +68,22 @@ std::string filled(std::string text, std::string_view mark, std::string_view wit
     return text;
 }
 } // namespace
+
+bool candidate(std::string_view first, std::string_view name) noexcept {
+    if (first.starts_with(opening) || first.starts_with('\x1b')) return false;
+    if (name.starts_with('@') || name.starts_with('=')) name.remove_prefix(1);
+    const auto slash = name.find_last_of("/\\");
+    if (slash != std::string_view::npos) name.remove_prefix(slash + 1);
+    const auto lower = [](char c) { return ascii_lower(c); };
+    if (std::ranges::equal(name, std::string_view("skateboardloader.lua"), {}, lower)) return true;
+    if (first.find("CommonDeck") != std::string_view::npos || first.find("CommonWheel") != std::string_view::npos) return true;
+    // Other named Lua files often implement loadAsset too. Leave their readers with Lua.
+    if (name.size() >= 4 && std::ranges::equal(name.substr(name.size() - 4), std::string_view(".lua"), {}, lower)) return false;
+    // A mod can use a different chunk name, or none. The loader declaration may be all
+    // that precedes a split inside loadAsset. Confirm all three markers only after EOF.
+    return first.find("loadAsset") != std::string_view::npos || first.find("local loader") != std::string_view::npos ||
+           first.find("function loader") != std::string_view::npos;
+}
 
 bool recognise(std::string_view text) noexcept {
     return text.find("CommonDeck") != std::string_view::npos && text.find("CommonWheel") != std::string_view::npos &&
