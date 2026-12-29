@@ -229,14 +229,15 @@ std::string compiled(lua_script_input::Input &input) {
 
 void reading() {
     int lua{}, other{};
+    enum class Rewriting { changes, throws, gives_nothing };
     struct Case {
         std::string label;
         std::vector<std::string> pieces;
         std::string wanted;     // what is compiled
         bool taken{};
-        std::size_t left{};     // already in the input
         void *state{};          // the input's, when it is another than the parser's
         bool trusted{true};
+        Rewriting rewriting{};
     };
     const std::vector<Case> cases{
         {"a script in one piece is given changed", {"board script"}, "[board script]", true},
@@ -244,8 +245,11 @@ void reading() {
         {"another script stays as it is", {"menu script"}, "menu script", false},
         {"and so does one in pieces", {"menu ", "board"}, "menu board", false},
         {"an empty script stays empty", {}, "", false},
-        {"an input of another state is left alone", {"board script"}, "board script", false, 0, &other},
-        {"and so is a reader that is not the game's", {"board script"}, "board script", false, 0, nullptr, false},
+        {"an input of another state is left alone", {"board script"}, "board script", false, &other},
+        {"and so is a reader that is not the game's", {"board script"}, "board script", false, nullptr, false},
+        {"a script that cannot be changed stays as it is", {"board script"}, "board script", false, nullptr, true, Rewriting::throws},
+        {"and so does one in pieces", {"board ", "scr", "ipt"}, "board script", false, nullptr, true, Rewriting::throws},
+        {"and one that nothing was made of", {"board ", "script"}, "board script", false, nullptr, true, Rewriting::gives_nothing},
     };
     for (const auto &one : cases) {
         Pieces pieces{one.pieces, 0, 0};
@@ -255,9 +259,20 @@ void reading() {
         const bool taken = lua_script_input::read_ahead(
             &lua, &parser, [&](lua_script_input::Reader reader) { return one.trusted && reader == &read_piece; },
             [](std::string_view first) { return first.starts_with("board"); },
-            [&](std::string whole) -> std::string_view { return kept[static_cast<int>(kept.size())] = "[" + whole + "]"; });
+            [&](const std::string &whole) -> std::string_view {
+                if (one.rewriting == Rewriting::throws) throw std::runtime_error("no memory");
+                if (one.rewriting == Rewriting::gives_nothing) return {};
+                return kept[static_cast<int>(kept.size())] = "[" + whole + "]";
+            });
         check(taken == one.taken, one.label + ": whether it was taken");
         same(compiled(input), one.wanted, one.label);
+        // Once for each piece and once for the end: the game's reader is not asked again after that.
+        check(pieces.calls == one.pieces.size() + 1, one.label + ": its reader was called " + std::to_string(pieces.calls) + " times");
+    }
+    // What a script that was read to its end is read from: the end, each time, said in the 32 bits the game's Lua counts in.
+    for (int again = 0; again < 2; ++again) {
+        auto size = ~std::uint64_t{};
+        check(!lua_script_input::nothing_more(&lua, nullptr, &size) && size == 0xffffffff00000000ULL, "a script that was read has no more");
     }
     // One the parser has begun on is not touched, and its reader is not called.
     Pieces pieces{{"board script"}, 0, 0};

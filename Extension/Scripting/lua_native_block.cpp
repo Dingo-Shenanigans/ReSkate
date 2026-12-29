@@ -56,15 +56,15 @@ int load_library(void* state, const char* path, const char*) {
 
 // The script that builds boards, asking for their shapes (board_loader_script.h). Kept for as long as
 // the game runs: the same script is compiled again with every level.
-std::string_view board_script(std::string text) {
+std::string_view board_script(const std::string& text) {
     static std::mutex mutex;
     static auto& kept = *new std::map<std::string, std::string>;
     std::lock_guard lock(mutex);
     if (const auto known = kept.find(text); known != kept.end()) return known->second;
+    const auto& shaped = kept.emplace(text, board_loader_script::with_shapes(text)).first->second;
     logging::log(logging::Level::info, logging::Channel::customization,
         "Board shapes: the game's board script ({} bytes) asks for them from now on.", text.size());
-    auto shaped = board_loader_script::with_shapes(text);
-    return kept.emplace(std::move(text), std::move(shaped)).first->second;
+    return shaped;
 }
 
 // Text only. A chunk that starts with the bytecode signature fails Lua's own check
@@ -72,7 +72,8 @@ std::string_view board_script(std::string text) {
 void parse_chunk(void* state, void* parser) {
     if (parser) {
         *reinterpret_cast<const char**>(static_cast<unsigned char*>(parser) + lua::parser_mode_offset) = "t";
-        // (With no shape in the game, every script goes to the parser unread, as it always did.)
+        // (With no shape in the game, every script goes to the parser unread, as it always did. No exception of ours comes
+        // out of read_ahead into the game's code; a Lua error its reader raises does, for Lua.)
         if (mods::board_shapes_in_game())
             lua_script_input::read_ahead(state, parser, [](lua_script_input::Reader reader) {
                 const auto at = reinterpret_cast<std::uintptr_t>(reader);
