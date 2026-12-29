@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <mutex>
@@ -69,15 +70,6 @@ struct FlipCurve {
     float low{}, high{}; // the input range the curve is read over (MinX, MaxX at +0x20, +0x24): never written
 };
 constexpr std::size_t curve_point = 0x1c, curve_x = 0xc, curve_y = 0x14, curve_points_at = 0x18;
-// The point that tells what a curve holds: its largest output (some curves start at 0).
-std::size_t probe_point(const FlipCurve &curve) noexcept {
-    std::size_t best{};
-    for (std::size_t i = 1; i < curve.outputs.size(); ++i)
-        if (std::abs(curve.outputs[i]) > std::abs(curve.outputs[best])) best = i;
-    return best;
-}
-std::uintptr_t probe_address(const FlipCurve &curve) noexcept { return curve.points + probe_point(curve) * curve_point + curve_y; }
-float probe_output(const FlipCurve &curve) noexcept { return curve.outputs[probe_point(curve)]; }
 struct Found {
     std::mutex mutex;
     std::vector<FlipCurve> flip;
@@ -281,10 +273,30 @@ bool read_curve(std::uintptr_t curve, std::uint32_t count, float x0, float y0, F
     if (!peek(curve + 0x20, out.low) || !peek(curve + 0x24, out.high)) return false;
     out.outputs.clear();
     for (std::uint32_t i = 0; i < count; ++i) {
-        if (!peek(points + i * curve_point + curve_y, y)) return false;
+        if (!peek(points + i * curve_point + curve_y, y) || !std::isfinite(y)) return false;
         out.outputs.push_back(y);
     }
     return true;
+}
+bool same(float a, float b) noexcept { return std::abs(a - b) <= 1e-5f * std::max(1.0f, std::abs(b)); }
+// A new object can take just the first few points of a curve, leaving its largest output intact.
+// Check the owner's array and every number we are about to replace, even for a curve just found.
+bool curve_holds(const FlipCurve &curve, float factor) noexcept {
+    std::uintptr_t points{};
+    std::uint32_t count{};
+    if (curve.outputs.empty() || !peek(curve.curve + curve_points_at, points) || points != curve.points ||
+        !peek(points - 4, count) || (count & 0x7fffffffu) != curve.outputs.size()) return false;
+    for (std::size_t i = 0; i < curve.outputs.size(); ++i) {
+        float y{};
+        if (!peek(points + i * curve_point + curve_y, y) || !same(y, curve.outputs[i] * factor)) return false;
+    }
+    return true;
+}
+std::size_t write_flip_curve(const FlipCurve &curve, float factor) noexcept {
+    std::size_t written{};
+    for (std::size_t i = 0; i < curve.outputs.size(); ++i)
+        if (put(curve.points + i * curve_point + curve_y, curve.outputs[i] * factor)) ++written;
+    return written;
 }
 // The flip trick tuning's speed curves. `curve_type`: the first eight bytes of any FloatCurve.
 // The class's fields in memory order (the game's data): ExperimentalFlipTrickSpeedCurve,
@@ -492,16 +504,11 @@ DWORD WINAPI search(void *) noexcept {
             auto curves = find_flip_curves(std::move(curve_objects));
             std::lock_guard lock(f.mutex);
             if (stopping()) return 0;
-            std::erase_if(f.flip, [&](const FlipCurve &curve) {
-                float y{};
-                return curve.outputs.empty() || !peek(probe_address(curve), y) ||
-                       std::abs(y - probe_output(curve) * f.flip_written) > 0.001f * std::max(1.0f, std::abs(y));
-            });
+            std::erase_if(f.flip, [&](const FlipCurve &curve) { return !curve_holds(curve, f.flip_written); });
             for (auto &curve : curves) {
                 if (std::ranges::any_of(f.flip, [&](const FlipCurve &known) { return known.points == curve.points; })) continue;
-                if (f.flip_written != 1) {
-                    for (std::size_t i = 0; i < curve.outputs.size(); ++i) (void)put(curve.points + i * curve_point + curve_y, curve.outputs[i] * f.flip_written);
-                }
+                if (!curve_holds(curve, 1)) continue;
+                if (f.flip_written != 1) write_flip_curve(curve, f.flip_written);
                 f.flip.push_back(std::move(curve));
             }
             flip_found = f.flip.size();
@@ -524,13 +531,6 @@ DWORD WINAPI search(void *) noexcept {
     } catch (...) {}
     return 0;
 }
-// The game puts its own numbers back whenever it builds these objects again (a respawn, a
-// teleport, a new session) and may build new ones beside them: what was written once does not
-// stay written. Once a second, every copy that is wanted different from the game's own is
-// checked: one that went back to the game's number is written again, one that holds neither is
-// someone else's memory now and is forgotten. One number the game also uses elsewhere (1.0) is not
-// enough to write by: the rest of the copy must hold the game's or the trainer's too.
-bool same(float a, float b) noexcept { return std::abs(a - b) <= 1e-5f * std::max(1.0f, std::abs(b)); }
 // Brings every known copy of the flip gate's number to what is wanted; forgets the ones that are
 // someone else's memory now.
 std::size_t write_gates(Found &f) noexcept {
@@ -543,12 +543,11 @@ std::size_t write_gates(Found &f) noexcept {
     }
     return count;
 }
-void write_flip_curve(const FlipCurve &curve, float factor) noexcept {
-    for (std::size_t i = 0; i < curve.outputs.size(); ++i) (void)put(curve.points + i * curve_point + curve_y, curve.outputs[i] * factor);
-}
 } // namespace
 
-bool refresh_classes(std::uint64_t now) noexcept {
+// A respawn can restore the game's numbers or put a different object at the same address.
+// Only write again where the rest of the copy still holds the game's numbers or ours.
+bool refresh_classes(std::uint64_t now, bool flip_live) noexcept {
     auto &f = found();
     static std::uint64_t next{}, next_log{};
     static bool said_lost{};
@@ -560,27 +559,19 @@ bool refresh_classes(std::uint64_t now) noexcept {
     std::size_t repaired{};
     repaired += write_gates(f);
     lost = lost || (f.gate_wanted != gate_stock && f.gates.empty());
-    // On the ground the curves hold the game's own (the flip speed is written in the air only):
-    // one that holds something else is someone else's memory now.
+    // Keep checking known curves even while the speed goes straight to the skater's flip state.
     if (f.flip_used && f.flip_written == 1) {
+        std::erase_if(f.flip, [](const FlipCurve &curve) { return !curve_holds(curve, 1); });
+    } else if (f.flip_written != 1) {
         std::erase_if(f.flip, [&](const FlipCurve &curve) {
-            float y{};
-            return curve.outputs.empty() || !peek(probe_address(curve), y) || !same(y, probe_output(curve));
-        });
-        lost = lost || f.flip.empty();
-    }
-    if (f.flip_written != 1) {
-        std::erase_if(f.flip, [&](const FlipCurve &curve) {
-            float y{};
-            if (curve.outputs.empty() || !peek(probe_address(curve), y)) return true;
-            if (same(y, probe_output(curve) * f.flip_written)) return false;
-            if (!same(y, probe_output(curve))) return true;
+            if (curve_holds(curve, f.flip_written)) return false;
+            if (!curve_holds(curve, 1)) return true;
             write_flip_curve(curve, f.flip_written);
             ++repaired;
             return false;
         });
-        lost = lost || f.flip.empty();
     }
+    if (!flip_live && (f.flip_used || f.flip_wanted != 1) && f.flip.empty()) lost = true;
     for (std::size_t c = 0; c < class_count; ++c) {
         const auto &spec = class_specs[c];
         std::size_t probe = spec.count;
@@ -718,15 +709,11 @@ std::size_t apply_classes() noexcept {
     f.dirty = false;
     std::size_t count{};
     if (f.flip_wanted != f.flip_written && !f.flip.empty()) {
-        // A curve whose first output is not what was last written is no longer that curve.
         std::erase_if(f.flip, [&](const FlipCurve &curve) {
-            float y{};
-            return curve.outputs.empty() || !peek(probe_address(curve), y) || std::abs(y - probe_output(curve) * f.flip_written) > 0.001f * std::max(1.0f, std::abs(y));
+            if (!curve_holds(curve, f.flip_written)) return true;
+            count += write_flip_curve(curve, f.flip_wanted);
+            return false;
         });
-        for (const auto &curve : f.flip) {
-            for (std::size_t i = 0; i < curve.outputs.size(); ++i)
-                if (put(curve.points + i * curve_point + curve_y, curve.outputs[i] * f.flip_wanted)) ++count;
-        }
         f.flip_written = f.flip_wanted;
     }
     for (std::size_t m = 0; m < mirror_count; ++m) {

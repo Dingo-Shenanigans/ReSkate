@@ -326,8 +326,7 @@ struct State {
     float late_flip_applied{1};             // the factor the late flip's speed ends were last set for
     std::uint64_t class_entity{};           // the skater the last search was for
     std::uint64_t class_creations{};        // the skaters the game had built at the last look
-    bool class_research_due{};              // a new skater came, or something looked lost: look when a search may start
-    SearchWait class_wait;                  // when that is, on this level
+    SearchSchedule class_search;
     std::vector<std::size_t> class_entries; // the entries that are fields of those classes
     // A session whose host sets everyone's physics (session_physics.h): what the host shares
     // beyond its tuning, and what each class field holds for it. The player's own stand down.
@@ -1596,9 +1595,8 @@ void enter_map(const std::string &level) {
     s.class_search_at = level.empty() ? 0 : GetTickCount64() + 10000;
     s.class_search_tries = 0;
     s.class_search_seen = class_searches();
-    s.class_research_due = false;
-    s.class_wait = {};
-    s.class_wait.asked(class_search_found());
+    s.class_search = {};
+    s.class_search.missing.asked(class_search_found());
     s.class_list_wanted = false;
     if (!level.empty()) {
         const auto found = s.maps.find(level);
@@ -2895,7 +2893,7 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool playing, const std::s
         // The game builds its tuning objects again with a new skater (a respawn, a teleport, a
         // session change) and they start at its own numbers: look again, but not in a flurry.
         {
-            const bool lost = playing && refresh_classes(now);
+            const bool lost = playing && refresh_classes(now, s.flip_live);
             const auto entity = static_cast<std::uint64_t>(s.entity);
             bool new_skater = entity && s.class_entity && entity != s.class_entity;
             if (entity) s.class_entity = entity;
@@ -2908,18 +2906,14 @@ void tick(std::uintptr_t base, std::uintptr_t client, bool playing, const std::s
             }
             // A bail builds a new skater too, and most of those bring nothing new; and something the game no
             // longer has, or never had, stays lost however often it is looked for (SearchWait).
-            s.class_research_due = s.class_research_due || lost || new_skater;
-            if (!classes_wanted()) s.class_research_due = false;
-            if (playing && (s.class_wait.running || s.class_research_due) && !s.class_search_at && !finding_classes()) {
-                const auto known = class_search_found();
-                s.class_wait.ended(now, known);
-                if (s.class_research_due && s.class_wait.over(now, known)) {
-                    s.class_research_due = false;
-                    s.class_search_seen = class_searches();
-                    s.class_search_tries = 0;
-                    s.class_search_at = now + 3000;
-                    s.class_wait.asked(known);
-                }
+            auto &search = s.class_search;
+            search.lost = search.lost || lost;
+            search.respawn = search.respawn || new_skater;
+            if (!classes_wanted()) search.lost = search.respawn = false;
+            if (playing && search.pending() && !s.class_search_at && !finding_classes() && search.due(now, class_search_found())) {
+                s.class_search_seen = class_searches();
+                s.class_search_tries = 0;
+                s.class_search_at = now + 3000;
             }
         }
         set_trick_heights(s.boosts.nocomply, s.boosts.boneless);

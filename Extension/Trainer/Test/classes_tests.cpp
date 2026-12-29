@@ -74,6 +74,72 @@ void search() {
     for (int i = 0; i < 6000 && finding_classes(); ++i) Sleep(10);
     check(class_searches() == before + 1, "a search finishes");
 }
+template <class T> void store(std::uint8_t *at, T value) { std::memcpy(at, &value, sizeof(value)); }
+void curves() {
+    flip_speed_in_use(true);
+    check(!refresh_classes(400000, true), "the skater's live flip state needs no curves");
+    check(refresh_classes(401000, false), "without that state the missing curves call for a search");
+
+    // A push class gives the search the curve type. The fifth of the eight curves beside it
+    // controls flip speed, and has its largest output at the last point.
+    auto *memory = new_page();
+    fill(memory, class_specs[spec_index("push")]);
+    constexpr std::uint32_t counts[]{3, 3, 3, 4, 3, 2, 4, 4};
+    constexpr float first[]{0.4f, 0.65f, 0, 0, 0.05f, 1, 0, 0};
+    for (std::size_t i = 0; i < 8; ++i) {
+        auto *curve = memory + 0x400 + i * 0x40;
+        auto *points = memory + 0x808 + i * 0x100;
+        store(memory + 0x300 + i * 8, curve);
+        store(curve, memory + 0x200);
+        store(curve + 0x18, points);
+        store(points - 4, counts[i]);
+        store(points + 0xc, i == 1 ? 0.35f : 0.0f);
+        for (unsigned j = 0; j < counts[i]; ++j) store(points + j * 0x1c + 0x14, first[i] + static_cast<float>(j));
+    }
+    store(memory + copy_at + 0x10, memory + 0x400);
+    auto *points = memory + 0xc08;
+    auto *owner = memory + 0x500;
+    const auto output = [&](unsigned i) {
+        float value{};
+        std::memcpy(&value, points + i * 0x1c + 0x14, sizeof(value));
+        return value;
+    };
+    search();
+    want_flip_speed(0.5f);
+    (void)apply_classes();
+    check(output(0) == 0.025f && output(2) == 2.05f * 0.5f, "a live curve is scaled");
+    want_flip_speed(1);
+    (void)apply_classes();
+    check(output(0) == first[4] && output(2) == 2.05f, "the original outputs are restored");
+
+    std::array<std::uint8_t, 48> other{};
+    other.fill(reused);
+    std::memcpy(points, other.data(), other.size());
+    want_flip_speed(0.5f);
+    (void)apply_classes();
+    check(!std::memcmp(points, other.data(), other.size()), "the last output alone cannot authorise writing the first two");
+
+    // A fresh copy is scaled by the search. Restoring only the last point must not fool the periodic check.
+    store(points + 0x14, first[4]);
+    store(points + 0x1c + 0x14, 1.05f);
+    search();
+    (void)apply_classes();
+    check(output(0) == 0.025f, "the new curve gets the chosen speed");
+    std::memcpy(points, other.data(), other.size());
+    store(points + 2 * 0x1c + 0x14, 2.05f);
+    (void)refresh_classes(402000, false);
+    check(!std::memcmp(points, other.data(), other.size()), "a refresh leaves reused points alone too");
+
+    store(points + 0x14, first[4]);
+    store(points + 0x1c + 0x14, 1.05f);
+    search();
+    store(owner + 0x18, std::uintptr_t{});
+    want_flip_speed(1);
+    (void)apply_classes();
+    check(output(0) == 0.025f, "a curve that has let go of its points cannot write them");
+    flip_speed_in_use(false);
+    VirtualFree(memory, 0, MEM_RELEASE);
+}
 void waits() {
     constexpr auto shortest = SearchWait::shortest_ms, longest = SearchWait::longest_ms;
     SearchWait w;
@@ -101,6 +167,19 @@ void waits() {
     check(w.over(now + shortest, 9), "and what came for it puts the wait back");
     w.ended(now + 1, 9);
     check(w.ended_at == now, "a search ends once");
+
+    SearchSchedule searches;
+    searches.missing = w;
+    searches.missing.wait = longest;
+    searches.lost = true;
+    check(!searches.due(now + shortest, 9), "the same missing object can wait");
+    searches.respawn = true;
+    check(searches.due(now + shortest, 9), "a new skater with unchanged addresses need not wait minutes for it");
+    now += shortest + 23000;
+    check(!searches.due(now, 9) && !searches.pending(), "one walk served both requests");
+    searches.respawn = true;
+    check(!searches.due(now + shortest, 9) && searches.due(now + 2 * shortest, 9), "repeated bails still back off");
+    check(searches.missing.wait == longest, "the wait for the missing object is unchanged");
 }
 }
 
@@ -198,6 +277,7 @@ int main() {
     search();
     check(number(staying, carve) == wanted_later && number(leaving, carve) == wanted_later, "the next one goes to the end");
 
+    curves();
     // A copy that begins in one part of a region and ends in the next.
     constexpr std::size_t part = 1u << 20;
     auto *region = static_cast<std::uint8_t *>(VirtualAlloc(nullptr, 3 * part, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));

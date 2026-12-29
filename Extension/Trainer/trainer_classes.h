@@ -54,14 +54,14 @@ bool classes_wanted() noexcept;
 std::size_t apply_classes() noexcept;
 // Call each tick (it acts once a second): writes again what the game has put back to its own
 // numbers. True when something wanted has nowhere left to go, so a new search is due.
-bool refresh_classes(std::uint64_t now) noexcept;
+// flip_live means the current skater's flip state could actually be read.
+bool refresh_classes(std::uint64_t now, bool flip_live = false) noexcept;
 std::string classes_summary();
 // Board flip trick speed. The game's flip trick tuning is a class of eight curves and no numbers
 // (speed against the flick, against the ollie...); the search finds it as eight curve references
 // in a row and apply_classes multiplies the outputs of its four speed curves by this.
 void want_flip_speed(float factor) noexcept;
-// The player has a flip speed of their own set, whether or not it is written right now (it is
-// written only while the board is in the air): the curves must be found either way.
+// A flip setting is in use. The curves are the fallback when the skater's flip state is unavailable.
 void flip_speed_in_use(bool used) noexcept;
 // The game hurries a flip trick so that it is round 1/6 s before the landing it predicts, however
 // slow the flip speed is set. `kept` false holds that rule off: the board turns as slowly as set
