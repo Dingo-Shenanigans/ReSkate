@@ -40,12 +40,24 @@ void arrivals() {
 }
 
 void errors() {
+    using Result = UpdateFaults::Result;
     UpdateFaults f;
-    std::uint64_t now = 5000;
-    for (int i = 0; i < 100; ++i, now += UpdateFaults::within_ms / 2) check(!f.add(now), "one now and then never stops it");
-    now += UpdateFaults::within_ms;
-    for (unsigned i = 1; i < UpdateFaults::most; ++i) check(!f.add(now + i), "a few at once are let pass");
-    check(f.add(now + UpdateFaults::most), "one too many stops it");
+    for (std::uint64_t i = 0; i < 100; ++i)
+        check(f.add(i * (UpdateFaults::within_ms / 2)) == Result::retry, "one now and then never stops it");
+
+    f = {};
+    check(f.add(0) == Result::retry, "the first error is reported");
+    for (std::uint64_t ms = 1; ms < UpdateFaults::apart_ms; ++ms)
+        check(f.add(ms) == Result::repeat, "a burst of errors counts and logs once");
+    for (unsigned i = 1; i < UpdateFaults::most; ++i) {
+        const auto at = i * UpdateFaults::apart_ms;
+        check(f.add(at) == (i + 1 == UpdateFaults::most ? Result::stop : Result::retry), "a lasting error still stops the update");
+        if (i + 1 < UpdateFaults::most) check(f.add(at + 1) == Result::repeat, "the next frame is the same error");
+    }
+    f = {};
+    for (unsigned i = 0; i + 1 < UpdateFaults::most; ++i)
+        check(f.add(i * UpdateFaults::apart_ms) == Result::retry, "below the limit");
+    check(f.add(UpdateFaults::within_ms) == Result::retry, "a new minute starts the count over");
 }
 
 void requests() {

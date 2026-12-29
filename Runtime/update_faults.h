@@ -8,13 +8,17 @@ namespace dingosdk::runtime {
 // stop it.
 struct UpdateFaults {
     static constexpr unsigned most = 5;
-    static constexpr std::uint64_t within_ms = 60000;
-    // An error, at `now`: true when it is one too many.
-    constexpr bool add(std::uint64_t now) noexcept {
+    static constexpr std::uint64_t within_ms = 60000, apart_ms = 2000;
+    enum class Result { repeat, retry, stop };
+    // A load or a state change can bring the same error back every frame. Count and log it at most
+    // once every two seconds, measured from the last one counted so a lasting fault still stops us.
+    constexpr Result add(std::uint64_t now) noexcept {
+        if (count && now - last < apart_ms) return Result::repeat;
         if (!count || now - first >= within_ms) count = 0, first = now;
-        return ++count >= most;
+        last = now;
+        return ++count >= most ? Result::stop : Result::retry;
     }
     unsigned count{};
-    std::uint64_t first{}; // of those counted
+    std::uint64_t first{}, last{}; // of those counted
 };
 }

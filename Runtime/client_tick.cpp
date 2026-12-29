@@ -1799,8 +1799,10 @@ void update_model(std::uintptr_t client, TickState& frame) {
 // out of here, though memory may be what ran out.
 void update_failed(Runtime& r, const char* what) noexcept {
     const bool stopped = r.observer_failed.load();
-    const bool stop = stopped || r.update_faults.add(GetTickCount64());
-    if (!stopped) try {
+    using Result = UpdateFaults::Result;
+    const auto result = stopped ? Result::stop : r.update_faults.add(GetTickCount64());
+    const bool stop = result == Result::stop;
+    if (!stopped && result != Result::repeat) try {
         dingosdk::logging::log(stop ? dingosdk::logging::Level::error : dingosdk::logging::Level::warning,
             dingosdk::logging::Channel::runtime, "The client's update met an error, {}: {}.",
             stop ? "the last of several, and stops: maps cannot be loaded until the game is started again" : "and goes on with the next one", what);
