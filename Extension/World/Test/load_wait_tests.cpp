@@ -20,6 +20,9 @@ int main() {
         check(quality_taken(high, 20.0f, false, true, false, false) == none, "then textures are not waited for");
         check(quality_taken(high, 20.0f, true, true, false, false) == none, "standing still or not");
         check(quality_taken(low, 60.0f, false, false, false, false) == low, "with the ground or meshes missing it goes on for low");
+        check(long_quality_taken(high, 29.9f, true) == high, "a longer wait keeps textures too at first");
+        check(long_quality_taken(high, 30.0f, true) == none, "then they do not hold it");
+        check(long_quality_taken(high, 170.0f, false) == high, "the map or its meshes hold it to the end");
         check(quality_taken(high, 4.9f, false, false, true, true) == high, "ground at the spot is not enough at once");
         check(quality_taken(high, 5.0f, false, false, true, true) == none, "after 5 s it is, with loading at a stand still");
         check(quality_taken(low, 5.0f, false, false, true, true) == none, "for a wait that asks for low too");

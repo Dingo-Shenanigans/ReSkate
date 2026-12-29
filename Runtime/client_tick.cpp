@@ -65,6 +65,7 @@
 #include "Extension/Skater/pad_flight.h"
 #include "Extension/Trainer/trainer.h"
 #include "Extension/World/level_loading.h"
+#include "Extension/World/load_wait_limit.h"
 #include "Extension/World/loading_screen.h"
 #include <Windows.h>
 #include <dxgi1_4.h>
@@ -1884,6 +1885,24 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
                 dingosdk::logging::log(dingosdk::logging::Level::debug, dingosdk::logging::Channel::music, "Trace: a menu of the game's is {}.", menu ? "up" : "no longer up");
             } catch (...) {}
         }
+        // A map's loading screen counts as a menu too. One that stays up says what it waits for: a player closes the game
+        // long before the game's own limit ends it. (Once it went down, a menu is the player's own.)
+        try {
+            constexpr std::array<std::uint64_t, 5> after{12'000, 25'000, 45'000, 90'000, 185'000};
+            static std::uint64_t level_since{}, up_since{};
+            static std::size_t told{};
+            const auto now = GetTickCount64();
+            if (!r.named_context_ready) level_since = up_since = told = 0;
+            else if (!level_since) level_since = now;
+            if (!menu && up_since) told = after.size();
+            if (menu && level_since && !up_since && now - level_since < 10'000) up_since = now;
+            if (menu && up_since && told < after.size() && now - up_since >= after[told]) {
+                ++told;
+                dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::level,
+                                       "Loading screen or menu still up {:.0f} s after the map came in: {}.", static_cast<double>(now - level_since) / 1000.0,
+                                       dingosdk::load_wait_limit::holding());
+            }
+        } catch (...) {}
         dingosdk::spotify_station::set_music_screen(menu);
     }
     dingosdk::spotify_station::tick();

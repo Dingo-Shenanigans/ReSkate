@@ -41,6 +41,7 @@ StallClock stall;
 StallClock shares; // the shares alone, whatever the providers answer; kept from one wait of a black screen to the next
 std::array<Address, holders.size()> pending{}; // each holder's wait while it is not over
 bool lowered{};                                // this black screen's waits took less than they asked for
+Address flow{};                                // the manager, once its update ran
 
 std::mutex destination_mutex;
 Destination destination; // under destination_mutex
@@ -188,9 +189,43 @@ __declspec(noinline) void note(Address manager, float seconds, bool timed_out) n
     } catch (...) {}
 }
 
+// The waits with a longer limit, a map's load: they keep it, but for textures alone (long_quality_taken).
+void update_longer(Address manager, float seconds) {
+    static WaitClock held;
+    static bool taken{};
+    bool waiting{}, ended{};
+    {
+        const Lock lock(manager);
+        for (const auto& holder : holders) {
+            const auto wait = wait_of(holder);
+            if (!wait || !listed(manager, wait) || shortened(at<float>(wait + lw::wait_limit))) continue;
+            (at<std::uint8_t>(wait + lw::wait_over) ? ended : waiting) = true;
+        }
+    }
+    const auto total = held.step(waiting, seconds);
+    if (ended && taken) note(manager, total, false);
+    if (!waiting) {
+        taken = taken && !ended;
+        return;
+    }
+    if (total < long_textures_can_wait) return;
+    const auto only_textures = only_textures_behind(manager);
+    const Lock lock(manager);
+    for (const auto& holder : holders) {
+        const auto wait = wait_of(holder);
+        if (!wait || !listed(manager, wait) || shortened(at<float>(wait + lw::wait_limit))) continue;
+        auto& quality = at<std::uint32_t>(wait + lw::wait_quality);
+        const auto now = long_quality_taken(quality, total, only_textures);
+        taken = taken || now < quality;
+        quality = now;
+    }
+}
+
 void update(Address manager, float seconds) {
     original(manager, seconds);
     if (!manager) return;
+    flow = manager;
+    update_longer(manager, seconds);
     bool waiting{}, ended{}, timed_out{};
     std::uint32_t begun{}; // a bit for each holder whose wait is new
     {
@@ -243,6 +278,26 @@ template <class Bytes> bool same(Address base, Address rva, const Bytes& expecte
     return memory::peek(base + rva, found) && found == expected;
 }
 } // namespace
+
+std::string holding() {
+    if (!flow) return "not known";
+    std::string text;
+    {
+        const Lock lock(flow);
+        for (std::size_t i = 0; i < holders.size(); ++i) {
+            const auto wait = wait_of(holders[i]);
+            if (!wait || !listed(flow, wait)) continue;
+            text += std::format("{}{} waits for {} for up to {:.0f} s{}", text.empty() ? "" : ", ", i ? "the picture" : "the teleport",
+                                quality_name(at<std::uint32_t>(wait + lw::wait_quality)), at<float>(wait + lw::wait_limit),
+                                at<std::uint8_t>(wait + lw::wait_over) ? " (over)" : "");
+        }
+        if (text.empty()) text = "neither the teleport nor the picture waits";
+        text += std::format("; {} wait(s) in all; the map's sections: {}", (at<Address>(flow + lw::waits_end) - at<Address>(flow + lw::waits_begin)) / sizeof(Address),
+                            quality_name(answer(flow, lw::part_sections)));
+    }
+    const auto parts = behind(flow);
+    return text + "; short of high: " + (parts.empty() ? std::string("nothing") : parts);
+}
 
 void going_to(const std::array<float, 3>& spot) noexcept {
     try {

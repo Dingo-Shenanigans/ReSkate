@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <string>
 
 // Going back to a session marker, or leaving the replay editor, could leave the screen black for a
 // minute: the game waits there until everything round the skater is loaded at its highest quality,
@@ -27,4 +28,6 @@ namespace dingosdk::load_wait_limit {
 bool install(std::uintptr_t base) noexcept;
 // A teleport to `spot` has just started: its black screen may end once there is ground there. Any thread.
 void going_to(const std::array<float, 3>& spot) noexcept;
+// What holds the screen now, and what of the world is not all there, for the log. Client thread.
+std::string holding();
 }

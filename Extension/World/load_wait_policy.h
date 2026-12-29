@@ -20,6 +20,14 @@ inline constexpr float ground_is_enough = 5.0f, ground_while_loading = 10.0f;
 inline constexpr float longest_limit = 60.0f;
 constexpr bool shortened(float limit) noexcept { return limit <= longest_limit; }
 
+// A wait with a longer limit keeps it for the map and its meshes: a slow PC can need all of it. Textures alone do not hold
+// the screen that long: with the video memory full, some never come in, and the screen stayed black over a map that was
+// there. `only_textures` as in quality_taken.
+inline constexpr float long_textures_can_wait = 30.0f;
+constexpr std::uint32_t long_quality_taken(std::uint32_t asked, float waited, bool only_textures) noexcept {
+    return only_textures && waited >= long_textures_can_wait ? none : asked;
+}
+
 // A frame longer than this is a stall of the game itself, with little loaded meanwhile.
 inline constexpr float longest_frame = 1.0f;
 constexpr float frame_time(float seconds) noexcept { return seconds > 0.0f ? (std::min)(seconds, longest_frame) : 0.0f; }
