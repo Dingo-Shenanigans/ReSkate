@@ -106,7 +106,7 @@ bool lists_bundle(const fs::path& mod, const std::vector<std::string>& bundles) 
 }
 // The choices of variant are kept beside ReSkate's other files for the user, so that they are there
 // before the profile is: the mods are put together as the game starts.
-// {"<mod folder, lower-case>": "<variant>"}
+// {"<mod folder, lower-case>": "<variant>", "#last": "<the mod folder chosen from last>"}
 fs::path variants_file() {
     // Empty (no choices kept) when the user-data folder cannot be used, as without LocalAppData.
     try { return user_data::root() / L"variants.json"; } catch (...) { return {}; }
@@ -166,17 +166,22 @@ std::vector<std::pair<std::string, fs::path>> variants_inside(const Mod& mod) {
 // The choices made in this run, and what the last live apply gave the game (none since launch: the
 // launch's catalogue says).
 using VariantMap = std::map<std::string, std::string, std::less<>>;
+struct VariantChoices {
+    VariantMap variants;
+    std::string last;   // the mod the last choice was made of
+};
+constexpr std::string_view last_choice = "#last";   // (no mod's folder has a # in its name)
 struct VariantsApplied {
     VariantMap in_play;
     std::vector<std::string> set_aside;
     std::vector<ModSource> sources;
 };
 std::mutex variants_mutex;
-std::optional<VariantMap> chosen_variants;
+std::optional<VariantChoices> chosen_variants;
 std::optional<VariantsApplied> applied_variants;
 std::atomic<std::uint64_t> applied_revision{};
-VariantMap read_choices() {
-    VariantMap out;
+VariantChoices read_choices() {
+    VariantChoices out;
     const auto path = variants_file();
     std::error_code error;
     if (path.empty() || !fs::is_regular_file(path, error)) return out;
@@ -184,9 +189,23 @@ VariantMap read_choices() {
     const std::string text{std::istreambuf_iterator<char>(file), {}};
     const auto root = Json::parse(text, {64 * 1024, 4, 1024});
     if (!root.is_object()) return out;
-    for (const auto& [mod, variant] : root.items())
-        if (variant.is_string() && variant_name(ascii_lower(variant.string()))) out[ascii_lower(mod)] = ascii_lower(variant.string());
+    for (const auto& [mod, variant] : root.items()) {
+        if (!variant.is_string()) continue;
+        if (mod == last_choice) out.last = ascii_lower(variant.string());
+        else if (variant_name(ascii_lower(variant.string()))) out.variants[ascii_lower(mod)] = ascii_lower(variant.string());
+    }
     return out;
+}
+// Reads them once. `variants_mutex` is held.
+VariantChoices& choices_held() {
+    if (!chosen_variants) {
+        try {
+            chosen_variants = read_choices();
+        } catch (...) {
+            chosen_variants.emplace(); // an unreadable file chooses nothing
+        }
+    }
+    return *chosen_variants;
 }
 
 } // namespace
@@ -219,15 +238,17 @@ std::filesystem::path variant_folder(const Mod& mod, std::string_view variant) {
 std::string chosen_variant(std::string_view mod) noexcept {
     try {
         std::lock_guard lock(variants_mutex);
-        if (!chosen_variants) {
-            try {
-                chosen_variants = read_choices();
-            } catch (...) {
-                chosen_variants.emplace(); // an unreadable file chooses nothing
-            }
-        }
-        const auto found = chosen_variants->find(ascii_lower(mod));
-        return found == chosen_variants->end() ? std::string{} : found->second;
+        const auto& chosen = choices_held().variants;
+        const auto found = chosen.find(ascii_lower(mod));
+        return found == chosen.end() ? std::string{} : found->second;
+    } catch (...) {
+        return {};
+    }
+}
+std::string last_chosen_from() noexcept {
+    try {
+        std::lock_guard lock(variants_mutex);
+        return choices_held().last;
     } catch (...) {
         return {};
     }
@@ -238,12 +259,13 @@ bool save_variant(std::string_view mod, std::string_view variant) noexcept {
         if (mod.empty() || !variant_name(name)) return false;
         const auto path = variants_file();
         if (path.empty()) return false;
-        (void)chosen_variant(mod); // read the file once, so its other choices are kept
         std::lock_guard lock(variants_mutex);
-        auto choices = *chosen_variants;
-        choices[ascii_lower(mod)] = name;
+        auto choices = choices_held(); // the file's other choices are kept
+        choices.last = ascii_lower(mod);
+        choices.variants[choices.last] = name;
         auto root = Json::object();
-        for (const auto& [owner, chosen] : choices) root[owner] = chosen;
+        for (const auto& [owner, chosen] : choices.variants) root[owner] = chosen;
+        root[std::string(last_choice)] = choices.last;
         std::error_code error;
         fs::create_directories(path.parent_path(), error);
         std::ofstream file(path, std::ios::binary | std::ios::trunc);
@@ -537,10 +559,11 @@ static Catalog read_catalog(const std::filesystem::path& data_root, const MergeO
             result.notes.push_back("Variants: " + owner + "'s are board shapes, all of them in the game; the player's board has " +
                                    result.variants_in_play.at(owner));
         }
+        result.variant_last_chosen = last_chosen_from();
         if (run_merge) {
-            std::vector<std::string> installed;
+            std::vector<Mod> installed;
             for (const auto& entry : list.entries)
-                if (!variant_owner(entry.mod.name).empty()) installed.push_back(entry.mod.name);
+                if (!variant_owner(entry.mod.name).empty()) installed.push_back(entry.mod);
             tidy_board_shapes(data_root, installed);
         }
         // One variant of each loads, and what would fight it is set aside: the mod's other variants,
@@ -880,11 +903,18 @@ static Catalog read_catalog(const std::filesystem::path& data_root, const MergeO
     return result;
 }
 
+Catalog merged_with_shapes(const std::function<Catalog()>& read) {
+    auto catalog = read();
+    std::vector<std::string> notes;
+    for (const bool refused : {false, true})
+        if (settle_left_out_shapes(catalog, refused, notes)) catalog = read();
+    catalog.notes.insert(catalog.notes.begin(), notes.begin(), notes.end());
+    return catalog;
+}
+
 Catalog load_catalog(const std::filesystem::path& data_root, const MergeObserver& observe, bool run_merge) noexcept {
-    auto result = read_catalog(data_root, observe, run_merge);
-    // A shape the merge could not take: once more, with its mod's variants merged in place.
-    if (run_merge && refuse_left_out_shapes(result)) result = read_catalog(data_root, observe, run_merge);
-    return result;
+    const auto read = [&] { return read_catalog(data_root, observe, run_merge); };
+    return run_merge ? merged_with_shapes(read) : read();
 }
 
 const Catalog& catalog(const MergeObserver& observe) noexcept {

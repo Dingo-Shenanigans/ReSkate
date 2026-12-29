@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 
 // Variants (Engine/Vfs/mod_list.h): a mod that brings several takes on the same game data, one of
@@ -77,11 +78,22 @@ int main() {
     check(std::ranges::any_of(catalog.notes, [](const std::string &n) { return n.find("Odd") != std::string::npos && n.find("variants") != std::string::npos; }),
           "A malformed declaration made no note");
 
+    check(mods::last_chosen_from().empty(), "A mod was chosen from before any choice");
     check(mods::save_variant("Pack", "Standard") && mods::chosen_variant("pack") == "standard", "A choice was not kept");
     check(fs::is_regular_file(root / "appdata" / "ReSkate" / "variants.json"), "The choice was not saved");
+    check(mods::last_chosen_from() == "pack", "The mod last chosen from was not kept");
+    {
+        std::ifstream file(root / "appdata" / "ReSkate" / "variants.json", std::ios::binary);
+        const std::string saved{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        check(saved.find("\"pack\"") != std::string::npos && saved.find("\"standard\"") != std::string::npos &&
+                  saved.find("\"#last\"") != std::string::npos,
+              "The saved file does not hold the choice and the mod last chosen from");
+    }
+    check(mods::chosen_variant("#last").empty(), "The mod last chosen from is read as a choice");
     catalog = mods::load_catalog(root, {}, false);
     check(!catalog.mods.empty() && catalog.mods.front().name == "Pack#standard" && aside(catalog, "Pack#wide"),
           "The chosen variant does not load");
+    check(catalog.variant_last_chosen == "pack", "The catalog does not name the mod last chosen from");
     // A choice that is not installed falls back to the order's first.
     check(mods::save_variant("Pack", "gone"), "A choice was not kept");
     catalog = mods::load_catalog(root, {}, false);

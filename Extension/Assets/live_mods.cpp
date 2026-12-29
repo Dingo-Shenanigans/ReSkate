@@ -335,20 +335,14 @@ void set_status(std::string text, logging::Level level = logging::Level::info) {
     last_status = std::move(text);
 }
 
-void apply_now() {
-    const auto started = GetTickCount64();
-    const auto before = applied_mods();
+// The mods as they are on disk now, merged. As at launch (mods::load_catalog): a mod that cannot be merged
+// cleanly is left out and the others merged again without it, so applying mods now never loads one a restart
+// would not.
+mods::Catalog merge_installed(const std::vector<std::string> &before, mods::MergeReport &report, std::string &left_out) {
     auto catalog = mods::load_catalog(mods::engine_data_root(), {}, false);
-    if (!catalog.issue.empty()) {
-        set_status("mods.json could not be read: " + catalog.issue, logging::Level::warning);
-        merging = false;
-        return;
-    }
-    // As at launch (mods::load_catalog): a mod that cannot be merged cleanly is left out and the
-    // others merged again without it, so applying mods now never loads one a restart would not.
-    mods::MergeReport report;
-    std::string left_out;
-    for (int round = 0;; ++round) {
+    report = {};
+    left_out.clear();
+    for (int round = 0; catalog.issue.empty(); ++round) {
         mods::reconcile_variant_additions(catalog);
         // The mods in the game now were checked against the store when they went in.
         report = mods::merge_mods(catalog, [](const mods::MergeProgress &now) {
@@ -360,14 +354,16 @@ void apply_now() {
         for (std::size_t i = catalog.mods.size(); i-- > 0;) {
             const auto found = report.problems.find(catalog.mods[i].name);
             if (found == report.problems.end() || found->second.empty()) continue;
+            // (A board shape's name is a number: its title says whose it is.)
+            const auto name = mods::is_board_shape_mod(catalog.mods[i].name) ? catalog.mods[i].title : catalog.mods[i].name;
             if (round == 3) {
-                report.issue = catalog.mods[i].name + " still could not be merged cleanly; restart the game to load the others";
+                report.issue = name + " still could not be merged cleanly; restart the game to load the others";
                 break;
             }
             logging::log(logging::Level::warning, logging::Channel::assets,
                          "Live mods: leaving out {}: it could not be merged cleanly ({} problem(s), first: {})",
-                         catalog.mods[i].name, found->second.size(), found->second.front());
-            left_out += (left_out.empty() ? "" : ", ") + catalog.mods[i].name;
+                         name, found->second.size(), found->second.front());
+            left_out += (left_out.empty() ? "" : ", ") + name;
             auto mod = std::move(catalog.mods[i]);
             catalog.mods.erase(catalog.mods.begin() + static_cast<std::ptrdiff_t>(i));
             mod.problems = found->second;
@@ -376,7 +372,20 @@ void apply_now() {
         }
         if (!report.issue.empty() || !removed) break;
     }
-    (void)mods::refuse_left_out_shapes(catalog);
+    return catalog;
+}
+
+void apply_now() {
+    const auto started = GetTickCount64();
+    const auto before = applied_mods();
+    mods::MergeReport report;
+    std::string left_out;
+    const auto catalog = mods::merged_with_shapes([&] { return merge_installed(before, report, left_out); });
+    if (!catalog.issue.empty()) {
+        set_status("mods.json could not be read: " + catalog.issue, logging::Level::warning);
+        merging = false;
+        return;
+    }
     if (!report.issue.empty()) {
         set_status("could not apply: " + report.issue, logging::Level::warning);
         merging = false;
@@ -454,9 +463,10 @@ void apply_now() {
     for (const auto &note : report.notes)
         if (note.starts_with("Merge times:")) logging::log(logging::Level::info, logging::Channel::assets, "Live mods: {}", note);
     // And which variant of each mod is in the game now, as the launch's merge says it: a variant chosen
-    // while the game ran left no trace of whether it went in (2026-11-11).
+    // while the game ran left no trace of whether it went in (2026-11-11). And why a mod's are not all in.
     for (const auto &note : catalog.notes)
-        if (note.starts_with("Variants:")) logging::log(logging::Level::info, logging::Channel::assets, "Live mods: {}", note);
+        if (note.starts_with("Variants:") || note.starts_with("Board shapes:"))
+            logging::log(logging::Level::info, logging::Channel::assets, "Live mods: {}", note);
     const auto elapsed = static_cast<double>(GetTickCount64() - started) / 1000.0;
     set_status("applied " + std::to_string(catalog.mods.size()) + " mod(s) in " + std::to_string(elapsed).substr(0, 4) + "s; " +
                    (needed ? "reloading the level"

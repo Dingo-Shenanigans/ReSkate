@@ -19,6 +19,7 @@
 namespace dingosdk::mods {
 
 struct Catalog;
+struct DocumentCodec;
 struct Mod;
 
 struct BoardShape {
@@ -35,14 +36,24 @@ std::string board_shape_mod(std::string_view id);
 bool is_board_shape_mod(std::string_view mod) noexcept;
 
 // `variants`, the ones of `owner` that load, as shapes. Each is made once and kept until it, the game or ReSkate
-// changes. Empty when one of them does more than bring board models, and `notes` says what: that mod's variants are
-// then merged in place, one at a time.
+// changes. Empty when one of them does more than bring board models, or two of them add something of their own under one
+// name, of which the game has only one. `notes` says what it was, and that mod's variants are then merged in place, one
+// at a time. So they are when one cannot be made this time (a file is in use): that one is tried again the next time.
 std::vector<BoardShape> make_board_shapes(const std::filesystem::path& data_root, const Mod& owner, const std::vector<Mod>& variants,
                                           std::vector<std::string>& notes) noexcept;
-// Whether the merge left a shape out of `catalog`. Its mod's variants are merged in place from the next time on.
-bool refuse_left_out_shapes(const Catalog& catalog) noexcept;
-// Takes away what is kept for variants that are gone. `variants`: the installed ones, <mod's folder>#<variant>.
-void tidy_board_shapes(const std::filesystem::path& data_root, const std::vector<std::string>& variants) noexcept;
+// (With another way to read the game's documents, for the tests' made-up ones: board_shape_maker.h.)
+std::vector<BoardShape> make_board_shapes(const std::filesystem::path& data_root, const Mod& owner, const std::vector<Mod>& variants,
+                                          std::vector<std::string>& notes, const DocumentCodec& documents) noexcept;
+// The folders of the shapes that are kept of `variants`, all of which the game has together; empty when they are merged in
+// place, or when nothing was made of one of them yet. Only looks.
+std::vector<std::filesystem::path> kept_board_shapes(const std::filesystem::path& data_root, const Mod& owner,
+                                                     const std::vector<Mod>& variants) noexcept;
+// Whether the merge left a shape out of `catalog`; `notes` says why. The mods are then to be read and merged again: with
+// that shape made anew, as what was in the way may have passed, or `refused` for one that was: its mod's variants are
+// merged in place from then on.
+bool settle_left_out_shapes(const Catalog& catalog, bool refused, std::vector<std::string>& notes) noexcept;
+// Takes away what is kept for variants that are gone or have changed. `variants`: the installed ones.
+void tidy_board_shapes(const std::filesystem::path& data_root, const std::vector<Mod>& variants) noexcept;
 
 // What the mods in the game give: told at launch and after every live merge.
 void board_shapes_are(const Catalog& catalog) noexcept;

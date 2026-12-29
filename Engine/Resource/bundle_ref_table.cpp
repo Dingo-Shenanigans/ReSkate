@@ -264,7 +264,6 @@ MergedTable merge(const Table& base, std::span<const Table> edits) {
     return result;
 }
 
-
 std::vector<Preset> presets(const Table& table) {
     Reader reader(table.resource, table.resourceMeta);
     std::map<std::uint32_t, std::string> bundles;

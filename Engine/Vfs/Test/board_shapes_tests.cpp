@@ -34,6 +34,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -118,6 +119,12 @@ template <class T> ebx::Value value_of(T data) {
     return value;
 }
 ebx::Value outside(std::int32_t import) { return value_of(ebx::PointerReference{ebx::PointerKind::external, import}); }
+ebx::Value boxed(std::string text) {
+    ebx::BoxedReference box;
+    box.content = std::make_shared<ebx::BoxedValue>();
+    box.content->value = value_of(std::move(text));
+    return value_of(std::move(box));
+}
 using Fields = std::vector<std::pair<std::string, ebx::Value>>;
 std::shared_ptr<ebx::Object> object(std::int32_t type, Fields fields) {
     auto result = std::make_shared<ebx::Object>();
@@ -257,14 +264,17 @@ std::map<fb::Guid, Record> records_in(const fb::BinaryBundle& bundle) {
     return records;
 }
 // layout.toc with one install chunk, `package`, whose archives are in Win32/pkg.
-Bytes layout_toc() {
+// `build`: the game build it says it is from, when it says one.
+Bytes layout_toc(const char* build = nullptr) {
     const auto low = static_cast<unsigned char>(package & 0xFF), high = static_cast<unsigned char>(package >> 8);
     db::Node files = number(19, "layeredInstallChunkFiles", 0, 0);
     files.owned = {1, 0, low, high, 0, 0, 0, 0};
+    std::vector<db::Node> manifest{container(1, "installChunks", {
+        container(2, "", {db::make_named_record("name", "pkg").children.front(), number(8, "persistentIndex", package, 4), container(1, "superbundles", {})})})};
+    if (build) manifest.push_back(db::make_named_record("pipelineCodeChangelists", build).children.front());
     const auto tree = db::write(container(2, "", {
         container(1, "superBundles", {db::make_named_record("name", "Win32/items")}),
-        container(2, "installManifest", {container(1, "installChunks", {
-            container(2, "", {db::make_named_record("name", "pkg").children.front(), number(8, "persistentIndex", package, 4), container(1, "superbundles", {})})})}),
+        container(2, "installManifest", std::move(manifest)),
         std::move(files)}));
     Bytes file(db::envelope_size + tree.size());
     std::memcpy(file.data(), db::magic, sizeof(db::magic));
@@ -350,7 +360,7 @@ const auto mesh_file = 0x12U, deck_file = 0x11U, item_file = 0x14U;
 Bundles made_up_game() {
     const auto mesh = document(mesh_file, "SkinnedMeshAsset", {{"Name", value_of(std::string("Characters/Skateboard/Deck_Mesh"))},
         {"NameHash", value_of(std::uint64_t{hash_of(deck_mesh)})}, {"MeshSetResource", value_of(ebx::ResourceReference{0x1111})}});
-    const auto blueprint = document(deck_file, "ObjectBlueprint", {{"Name", value_of(std::string(deck))}, {"Mesh", outside(0)}},
+    const auto blueprint = document(deck_file, "ObjectBlueprint", {{"Name", value_of(std::string(deck))}, {"Mesh", outside(0)}, {"Shown", boxed(deck_mesh)}},
                                     {{guid(mesh_file), root_of(guid(mesh_file))}});
     const auto variations = document(0x13, "MeshVariationDatabase", {{"Entries", value_of(ebx::Value::Array{value_of(object(1, {
         {"Mesh", outside(0)}, {"VariationAssetNameHash", value_of(std::uint64_t{0})}, {"SubVariationNameHash", value_of(std::uint64_t{0})}}))})}},
@@ -474,6 +484,8 @@ void made(const fs::path& folder) {
     expect(blueprint.imports.size() == 1 && blueprint.imports[0].fileGuid == mesh.fileGuid && blueprint.imports[0].classGuid == mesh.root()->instanceGuid,
            "the deck's copy does not name the mesh's");
     expect(field<std::uint64_t>(root(mesh), "NameHash") == hash_of(mesh_copy), "the mesh's copy has not the hash of its own name");
+    const auto box = field<ebx::BoxedReference>(root(blueprint), "Shown");
+    expect(box.content && box.rewritten && std::get<std::string>(box.content->value.data) == mesh_copy, "a name in a box is still the original's");
 
     const auto model = std::ranges::find(board.manifest.resources, mesh_copy, &fb::BundleAsset::name);
     expect(model != board.manifest.resources.end(), "the mesh set was not copied");
@@ -539,6 +551,49 @@ void made(const fs::path& folder) {
     write_layer(folder / "other", wide(shipped, 0x71), {}, &layer);
     expect(mods::make_board_shape(game, folder / "again", folder / "made-again", made_up).id == shape.id, "the same models have another id");
     expect(mods::make_board_shape(game, folder / "other", folder / "made-other", made_up).id != shape.id, "other models have the same id");
+    auto set_up = wide(shipped, 0x61);
+    asset(set_up, board_bundle, AssetKind::ebx, deck).payload = write_kept(
+        document(deck_file, "ObjectBlueprint", {{"Name", value_of(std::string(deck))}, {"Mesh", outside(0)}, {"Grip", value_of(2.0)}}, {{guid(mesh_file), root_of(guid(mesh_file))}}));
+    write_layer(folder / "set-up", set_up, {chunk(guid(0x61), deck_mesh, pixels(0x61, 48))}, &layer);
+    expect(mods::make_board_shape(game, folder / "set-up", folder / "made-set-up", made_up).id != shape.id, "the same models set up in another way have the same id");
+    write_layer(folder / "loose", wide(shipped, 0x61), {chunk(guid(0x61), deck_mesh, pixels(0x62, 48))}, &layer);
+    expect(mods::make_board_shape(game, folder / "loose", folder / "made-loose", made_up).id != shape.id, "another geometry of the same size has the same id");
+
+    // What a variant adds of its own goes along under its own name, and what names the deck names the copy. Which it is is
+    // told, with what each is.
+    expect(shape.added.empty(), "a variant that adds nothing has something of its own");
+    const auto graphic = [&](unsigned seed) {
+        auto own = wide(shipped, 0x61);
+        const auto look = document(0x21, "DeckLook", {{"Name", value_of(std::string("mods/pack/look"))}, {"Deck", outside(0)}}, {{guid(deck_file), root_of(guid(deck_file))}});
+        own.at(board_bundle).push_back(ebx_asset("mods/pack/look", look));
+        own.at(board_bundle).push_back(resource("mods/pack/graphic_c", fb::texture_resource_type, 0x7771, texture(guid(0x91), 1), texture_meta()));
+        own.at(board_bundle).push_back(chunk(guid(0x91), "mods/pack/graphic_c", pixels(seed)));
+        return own;
+    };
+    write_layer(folder / "graphic", graphic(0x91), {chunk(guid(0x92), "mods/pack/graphic_c", pixels(0x92))}, &layer);
+    const auto with_graphic = mods::make_board_shape(game, folder / "graphic", folder / "made-graphic", made_up);
+    std::set<std::string> names;
+    for (const auto& [name, hash] : with_graphic.added) names.insert(name);
+    expect(names == std::set<std::string>{"document mods/pack/look", "resource mods/pack/graphic_c", "chunk " + guid(0x91).string(), "listed chunk " + guid(0x92).string()},
+           "what a variant adds is not told");
+    const auto with = made_bundle(game, folder / "made-graphic", board_bundle);
+    expect(std::ranges::any_of(with.manifest.resources, [](const auto& one) { return one.name == "mods/pack/graphic_c" && one.resourceId == 0x7771; }) &&
+               std::ranges::any_of(with.manifest.chunks, [](const auto& one) { return one.guid == guid(0x91); }), "a graphic of the variant's own is gone");
+    const auto look = std::ranges::find(with.manifest.ebx, "mods/pack/look", &fb::BundleAsset::name);
+    expect(look != with.manifest.ebx.end(), "a document of the variant's own is gone");
+    if (look != with.manifest.ebx.end()) {
+        const auto place = static_cast<std::size_t>(look - with.manifest.ebx.begin());
+        const auto held = read_kept(mods::detail::read_asset(store, folder / "made-graphic", base, with, place, game));
+        const auto copy = std::ranges::find(with.manifest.ebx, folder_name + mods::board_shape_asset(with_graphic.id, "deck"), &fb::BundleAsset::name);
+        expect(copy != with.manifest.ebx.end() && held.fileGuid == guid(0x21) && held.imports.at(0).fileGuid ==
+                   read_kept(mods::detail::read_asset(store, folder / "made-graphic", base, with, static_cast<std::size_t>(copy - with.manifest.ebx.begin()), game)).fileGuid,
+               "what the variant adds for its deck names the game's deck");
+    }
+    write_layer(folder / "graphic-other", graphic(0x93), {chunk(guid(0x92), "mods/pack/graphic_c", pixels(0x92))}, &layer);
+    const auto other_graphic = mods::make_board_shape(game, folder / "graphic-other", folder / "made-graphic-other", made_up);
+    const auto same = [&](const std::string& name) { return other_graphic.added.at(name) == with_graphic.added.at(name); };
+    expect(other_graphic.id != with_graphic.id && !same("chunk " + guid(0x91).string()), "another graphic is told as the same");
+    expect(same("resource mods/pack/graphic_c") && same("listed chunk " + guid(0x92).string()), "the same additions are told as others");
 
     // A mesh that is changed but still reads the game's own geometry has that chunk's record, though the variant lists a
     // chunk of its own before it.
@@ -577,6 +632,107 @@ void made(const fs::path& folder) {
     expect(refusal(game, folder / "outfit", folder / "made-outfit").find("no part of a board") != std::string::npos, "a jacket's texture that comes with a deck is lost");
     write(folder / "plain" / "layout.toc", layout_toc());
     expect(mods::make_board_shape(game, folder / "plain", folder / "made-plain", made_up).id.empty(), "a variant with no data is a shape");
+}
+
+// ---- What is kept of it ----------------------------------------------------------------------------------------------
+// A file as another program has it open.
+class Held {
+public:
+    Held(const fs::path& path, DWORD shared) : file_(CreateFileW(path.wstring().c_str(), GENERIC_READ, shared, nullptr, OPEN_EXISTING, 0, nullptr)) {
+        expect(file_ != INVALID_HANDLE_VALUE, "a file of the test's cannot be opened");
+    }
+    ~Held() { CloseHandle(file_); }
+    Held(const Held&) = delete;
+    Held& operator=(const Held&) = delete;
+
+private:
+    HANDLE file_;
+};
+void remembered(const fs::path& root) {
+    const auto shipped = made_up_game();
+    const auto layer = write_layer(root / "Data", shipped, {chunk(guid(0x53), cutout, pixels(3))}, nullptr);
+    mods::Mod owner;
+    owner.name = "Pack";
+    std::vector<mods::Mod> variants;
+    const auto decks = root / "Mods" / "Pack" / "decks";
+    int puts{};
+    const auto put = [&](const std::string& name, const Bundles& bundles) {
+        write_layer(decks / name, bundles, {}, &layer);
+        // (A mod that changes has other sizes or other write times. Here the sizes are the same, and it is all in one moment.)
+        fs::last_write_time(decks / name / "layout.toc", fs::file_time_type::clock::now() + std::chrono::minutes(++puts));
+        if (std::ranges::any_of(variants, [&](const auto& mod) { return mod.name == "Pack#" + name; })) return;
+        mods::Mod mod;
+        mod.name = "Pack#" + name;
+        mod.directory = decks / name;
+        variants.push_back(std::move(mod));
+    };
+    std::vector<std::string> notes;
+    const auto shapes = [&] {
+        notes.clear();
+        return mods::make_board_shapes(root, owner, variants, notes, made_up);
+    };
+    const auto noted = [&](std::string_view text) { return std::ranges::any_of(notes, [&](const auto& note) { return note.find(text) != std::string::npos; }); };
+    const auto made_now = [&] { return std::ranges::count_if(notes, [](const auto& note) { return note.starts_with("Board shapes: made "); }); };
+
+    put("wide", wide(shipped, 0x61));
+    put("long", wide(shipped, 0x71));
+    expect(mods::kept_board_shapes(root, owner, variants).empty(), "there are shapes before any was made");
+    const auto first = shapes();
+    expect(first.size() == 2 && first[0].variant == "wide" && !first[0].id.empty() && first[0].id != first[1].id && made_now() == 2, "two decks are not two shapes");
+    if (first.size() != 2) return;
+    expect(shapes() == first && made_now() == 0, "what was made is made again");
+    expect(mods::kept_board_shapes(root, owner, variants) == std::vector<fs::path>{first[0].directory, first[1].directory}, "the shapes that are kept are not found");
+
+    // One of which a file is gone or cut short is made again.
+    fs::remove(first[0].directory / "Win32" / "items.toc");
+    expect(mods::kept_board_shapes(root, owner, variants).empty(), "a shape without its files is taken for a whole one");
+    expect(shapes() == first && made_now() == 1 && fs::exists(first[0].directory / "Win32" / "items.toc"), "a shape without its files is not made again");
+    fs::resize_file(first[1].directory / "Win32" / "pkg" / "cas_01.cas", 10);
+    expect(shapes() == first && made_now() == 1 && fs::file_size(first[1].directory / "Win32" / "pkg" / "cas_01.cas") > 10, "a shape that is cut short is not made again");
+
+    // The deck is another one now, and the game has what was made before open: the new one is there at once, and what was
+    // made before goes when it can.
+    {
+        const Held open(first[0].directory / "Win32" / "pkg" / "cas_01.cas", FILE_SHARE_READ);
+        put("wide", wide(shipped, 0x65));
+        const auto now = shapes();
+        expect(now.size() == 2 && now[0].id != first[0].id && now[0].directory != first[0].directory && now[1] == first[1] && made_now() == 1,
+               "a deck that has changed is not made again while the one before is in use");
+        mods::tidy_board_shapes(root, variants);
+        expect(shapes() == now && made_now() == 0, "tidying took a shape that is wanted");
+    }
+    mods::tidy_board_shapes(root, variants);
+    expect(!fs::exists(first[0].directory) && fs::exists(first[1].directory), "what was made of a deck before it changed stays");
+
+    // What can be over the next time is not held against a deck.
+    put("long", wide(shipped, 0x75));
+    {
+        const Held open(decks / "long" / "Win32" / "items.toc", 0);
+        expect(shapes().empty() && noted("could not be made this time"), "a deck that cannot be read is a shape");
+    }
+    expect(shapes().size() == 2, "a deck that could not be read once is no shape from then on");
+
+    // One that is more than a deck is: that is kept, and the others wait for it.
+    auto depot = wide(shipped, 0x61);
+    asset(depot, board_bundle, AssetKind::resource, "characters/skateboard/depot").payload = pixels(10);
+    put("depot", depot);
+    expect(shapes().empty() && noted("because of depot: it changes characters/skateboard/depot"), "a deck that changes more is a shape, or why it is not is not told");
+    expect(shapes().empty() && noted("because of depot: it changes characters/skateboard/depot") && made_now() == 0, "what was found of a deck is not kept");
+    variants.pop_back();
+
+    // Two that add something of their own under one name can be together when it is the same.
+    const auto graphic = [&](unsigned seed, unsigned pattern) {
+        auto own = wide(shipped, seed);
+        own.at(board_bundle).push_back(resource("mods/pack/graphic_c", fb::texture_resource_type, 0x7771, texture(guid(0x91), 1), texture_meta()));
+        own.at(board_bundle).push_back(chunk(guid(0x91), "mods/pack/graphic_c", pixels(pattern)));
+        return own;
+    };
+    put("wide", graphic(0x61, 1));
+    put("long", graphic(0x71, 1));
+    expect(shapes().size() == 2, "two decks with the same graphic of the mod's cannot be together");
+    put("long", graphic(0x71, 2));
+    expect(shapes().empty() && noted("because wide and long each have another chunk " + guid(0x91).string()), "two graphics under one name are both in the game");
+    expect(mods::kept_board_shapes(root, owner, variants).empty(), "shapes that cannot be together are taken for ones in the game");
 }
 
 // ---- The player's own ------------------------------------------------------------------------------------------------
@@ -618,6 +774,30 @@ void chosen() {
     expect(!mods::choose_board_shape("Pack", "long") && mods::choose_board_shape("Pack", "wide"), "a shape the merge left out can be chosen");
     mods::board_shapes_are({});
     expect(!mods::board_shapes_in_game() && !mods::board_shape_in_play("Pack"), "a shape outlives its mod");
+
+    // Two mods with decks: the board has the one chosen last, of whichever mod, and each mod keeps its own choice.
+    const std::string third = "00000000000000a3";
+    in_game.mods.resize(3);
+    in_game.mods[1].name = mods::board_shape_mod(second);
+    in_game.mods[2].name = mods::board_shape_mod(third);
+    in_game.board_shapes.push_back({"Other", "tall", third, "c"});
+    in_game.variants_in_play["Other"] = "tall";
+    in_game.variant_last_chosen = "other";
+    mods::board_shapes_are(in_game);
+    expect(mods::board_shape_to_wear() == mods::board_shape_item(third), "after a launch the board has not the deck of the mod chosen from last");
+    expect(mods::choose_board_shape("Pack", "wide") && mods::board_shape_to_wear() == mods::board_shape_item(first), "the deck of the other mod is not on the board");
+    expect(mods::choose_board_shape("Other", "tall") && mods::board_shape_to_wear() == mods::board_shape_item(third) &&
+               mods::board_shape_in_play("Pack") == "wide" && mods::board_shape_in_play("Other") == "tall", "a mod with one deck cannot have its turn again");
+    in_game.variant_last_chosen = "pack";
+    mods::board_shapes_are(in_game);
+    expect(mods::board_shape_to_wear() == mods::board_shape_item(third), "the board changed to another mod's deck because mods were applied");
+    // The one chosen before may not have made it into the merge: another of its mod's is there.
+    in_game.variants_in_play["Pack"] = "long";
+    std::erase_if(in_game.mods, [&](const auto& mod) { return mod.name == mods::board_shape_mod(second); });
+    mods::board_shapes_are({});
+    mods::board_shapes_are(in_game);
+    expect(mods::board_shape_in_play("Pack") == "standard" && !mods::choose_board_shape("Pack", "long"), "a deck the merge left out is in play");
+    mods::board_shapes_are({});
 }
 
 // ---- The list of mods ------------------------------------------------------------------------------------------------
@@ -628,11 +808,17 @@ void catalogue(const fs::path& root) {
     SetEnvironmentVariableW(L"LOCALAPPDATA", (root / "appdata").wstring().c_str());
     const auto folder = root / "Mods", kept_in = folder / fs::path(mods::board_shapes_folder);
     const auto stamp = "ReSkate Studio native Patch v1\nskate_sha256=" + std::string(supported_build::game_sha256) + "\n";
+    const auto pack = [&](const std::string& more = {}) {
+        write(folder / "Pack" / "reskate-plugin.json",
+              R"({"api":1,"entry":"plugin/main.lua","variants":{"folder":"decks","order":["wide"],"displaces":["deck_bundle"]})" + more + "}");
+    };
+    write(root / "Data" / "layout.toc", layout_toc("1"));
     write(folder / "Pack" / ".reskate-studio-patch", stamp);
-    write(folder / "Pack" / "reskate-plugin.json",
-          std::string(R"({"api":1,"entry":"plugin/main.lua","variants":{"folder":"decks","order":["wide"],"displaces":["deck_bundle"]}})"));
-    write(folder / "Pack" / "decks" / "standard" / "layout.toc", std::string("a"));
-    write(folder / "Pack" / "decks" / "wide" / "layout.toc", std::string("b"));
+    pack();
+    for (const auto* deck_name : {"standard", "wide"}) {
+        write(folder / "Pack" / "decks" / deck_name / "layout.toc", layout_toc("1"));
+        write(folder / "Pack" / "decks" / deck_name / "Win32" / "other.toc", std::string(deck_name));   // (more than a deck has)
+    }
     write(folder / "OtherDeck" / "layout.toc", std::string("superbundles deck_bundle"));
     write(folder / "OtherDeck" / ".reskate-studio-patch", stamp);
 
@@ -640,43 +826,90 @@ void catalogue(const fs::path& root) {
     auto catalog = mods::load_catalog(root, {}, false);
     expect(catalog.board_shapes.empty() && !catalog.mods.empty() && catalog.mods.front().name == "Pack#wide" && !listed(catalog.mods, "OtherDeck"),
            "variants that are no shapes are not merged in place");
-    expect(std::ranges::any_of(catalog.notes, [](const auto& note) { return note.starts_with("Board shapes: ") && note.find("wide") != std::string::npos; }),
+    expect(std::ranges::any_of(catalog.notes, [](const auto& note) { return note.starts_with("Board shapes: ") && note.find("Win32/other.toc") != std::string::npos; }),
            "why there is no shape is not told");
 
     // As if both had been made: each load tries the next one.
     unsigned made_ids{};
+    const auto as_if_made = [&](const fs::path& record, const std::string& from, unsigned id) {
+        write(record.parent_path() / "layout.toc", layout_toc());
+        write(record, from + "\nshape\n00000000000000b" + std::to_string(id) + "\nfile " + std::to_string(layout_toc().size()) + " layout.toc\n");
+    };
     for (int round = 0; round < 3 && catalog.board_shapes.empty(); ++round) {
         for (const auto& entry : fs::directory_iterator(kept_in)) {
             const auto record = entry.path() / "shape.txt";
             const auto lines = lines_of(record);
-            expect(lines.size() == 3, "a record is not three lines");
-            if (lines.size() != 3 || lines[1] != "refused") continue;
-            write(record, lines[0] + "\nshape\n00000000000000b" + std::to_string(++made_ids) + "\n");
+            expect(lines.size() >= 3, "a record has not its three lines");
+            if (lines.size() == 3 && lines[1] == "refused") as_if_made(record, lines[0], ++made_ids);
         }
         catalog = mods::load_catalog(root, {}, false);
     }
     expect(catalog.board_shapes.size() == 2 && made_ids == 2, "what was made is not used again");
     expect(!listed(catalog.mods, "Pack#wide") && !listed(catalog.mods, "Pack#standard") && listed(catalog.mods, "OtherDeck"),
            "a variant is still merged in place, or another mod is set aside for it");
-    expect(catalog.mods.size() >= 2 && mods::is_board_shape_mod(catalog.mods.back().name) && mods::is_board_shape_mod(catalog.mods[catalog.mods.size() - 2].name),
+    const auto shape_mods = [&] { return std::ranges::count_if(catalog.mods, [](const auto& mod) { return mods::is_board_shape_mod(mod.name); }); };
+    expect(shape_mods() == 2 && mods::is_board_shape_mod(catalog.mods.back().name) && mods::is_board_shape_mod(catalog.mods[catalog.mods.size() - 2].name),
            "the shapes are not mods of their own below the others");
     expect(std::ranges::find(catalog.set_aside, std::string("Pack#wide")) != catalog.set_aside.end(), "a variant that is a shape waits to be applied");
     expect(catalog.variants_in_play["Pack"] == "wide", "with nothing chosen, the board has not the first of the order");
     expect(mods::save_variant("Pack", "standard"), "a choice was not kept");
+    // The items a player left out of the mod are left out of its shapes.
+    expect(mods::save_items_left_out("Pack", {"own_pack_wheels"}), "what is left out was not kept");
     catalog = mods::load_catalog(root, {}, false);
     expect(catalog.variants_in_play["Pack"] == "standard" && catalog.board_shapes.size() == 2, "the choice is not the board's");
+    expect(shape_mods() == 2 && std::ranges::all_of(catalog.mods, [](const auto& mod) { return mod.items_off.empty() == (mod.name == "OtherDeck"); }),
+           "an item left out of a mod is still in its shapes, or is out of another mod");
 
-    // One the merge cannot take: from then on they are merged in place.
+    // A mod that takes what others add to its variants needs the one in play in place, and one made for another build of the
+    // game has nothing the merge can take.
+    pack(R"(,"variant_additions":{"accept":["win32/test/deck"]})");
+    expect(mods::load_catalog(root, {}, false).board_shapes.empty(), "a mod that takes additions to its variants has shapes");
+    pack();
+    const auto times = [&] {
+        std::map<fs::path, fs::file_time_type> all;
+        for (const auto& entry : fs::recursive_directory_iterator(folder / "Pack"))
+            if (entry.is_regular_file()) all.emplace(entry.path(), entry.last_write_time());
+        return all;
+    };
+    const auto before = times();
+    write(folder / "Pack" / "decks" / "wide" / "layout.toc", layout_toc("2"));
+    for (const auto& [path, time] : before) fs::last_write_time(path, time);   // (so that what is kept of it is still what is kept)
+    expect(mods::load_catalog(root, {}, false).board_shapes.empty(), "a deck for another build of the game is a shape");
+    write(root / "Data" / "layout.toc", layout_toc("1"));
+    write(folder / "Pack" / "decks" / "wide" / "layout.toc", layout_toc("1"));
+    for (const auto& [path, time] : before) fs::last_write_time(path, time);
+    catalog = mods::load_catalog(root, {}, false);
+    expect(catalog.board_shapes.size() == 2, "the same mod as before has no shapes");
+    if (catalog.board_shapes.size() != 2) return;
+
+    // One the merge cannot take: it is made again, and when that does not help its mod's variants are merged in place.
     mods::Catalog left;
-    expect(!mods::refuse_left_out_shapes(left), "nothing was left out");
+    std::vector<std::string> notes;
+    expect(!mods::settle_left_out_shapes(left, false, notes) && notes.empty(), "nothing was left out");
     left.excluded.push_back(catalog.mods.back());
     left.excluded.back().problems = {"a reason"};
-    expect(mods::refuse_left_out_shapes(left), "a shape that was left out is not noticed");
+    const auto record = left.excluded.back().directory / "shape.txt";
+    const auto from = lines_of(record).at(0);
+    expect(mods::settle_left_out_shapes(left, false, notes) && !fs::exists(record), "a shape that was left out is not made again");
+    expect(notes.size() == 1 && notes[0].find("a reason") != std::string::npos && notes[0].find("Pack (") != std::string::npos, "why a shape was left out is not told");
+    as_if_made(record, from, 1);
+    expect(mods::settle_left_out_shapes(left, true, notes), "a shape that was left out is not noticed");
     catalog = mods::load_catalog(root, {}, false);
     expect(catalog.board_shapes.empty() && !catalog.mods.empty() && catalog.mods.front().name == "Pack#standard", "a shape that cannot be merged is tried again");
+    unsigned reads{};
+    const auto read = [&] {
+        ++reads;
+        as_if_made(record, from, 1);
+        return left;
+    };
+    (void)mods::merged_with_shapes(read);
+    expect(reads == 3 && lines_of(record).at(1) == "shape", "the mods are not read once more for each way out, or without end");
 
     // What is kept goes with its variant.
-    mods::tidy_board_shapes(root, {"Pack#wide"});
+    mods::Mod wide_deck;
+    wide_deck.name = "Pack#wide";
+    wide_deck.directory = folder / "Pack" / "decks" / "wide";
+    mods::tidy_board_shapes(root, {wide_deck});
     expect(std::distance(fs::directory_iterator(kept_in), fs::directory_iterator{}) == 1, "what was made of a variant that is gone stays");
 }
 
@@ -774,6 +1007,7 @@ int main(int argc, char** argv) try {
     if (argc == 4) return real(argv[1], argv[2], argv[3]);
     const Folder folder;
     made(folder.path);
+    remembered(folder.path / "kept");
     chosen();
     catalogue(folder.path / "mods");
     if (failures) return 1;

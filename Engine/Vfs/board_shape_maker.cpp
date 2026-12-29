@@ -10,7 +10,7 @@
 // stay the game's: a copy's sections name the same ones, which is why a texture only a material names is not copied.
 //
 // The game's formats are read, never assumed: a field is changed when what it holds is known (a hash is made again from
-// the old name first), and what is not understood makes this throw, which leaves the variant to be merged in place.
+// the old name first), and what is not understood is refused (NoShape), which leaves the variant to be merged in place.
 #include "board_shape_maker.h"
 #include "board_shape_names.h"
 #include "mod_merge_internal.h"
@@ -178,7 +178,7 @@ private:
         const auto file = renames_.files.find(import.fileGuid);
         if (file == renames_.files.end()) return import;
         const auto named = renames_.objects.find({import.fileGuid, import.classGuid});
-        if (named == renames_.objects.end()) throw std::runtime_error("a document names an object that its own document does not have");
+        if (named == renames_.objects.end()) throw NoShape("a document names an object that its own document does not have");
         return {file->second, named->second};
     }
     bool rename(std::string& text, Renamed& renamed) const {
@@ -194,21 +194,26 @@ private:
                 if (hash(old) == held) return hash(fresh);
         return std::nullopt;
     }
-    // Both say whether anything was changed.
+    // All three say whether anything was changed.
     bool object(ebx::Object& target, Renamed renamed) const {
         bool changed{};
-        for (auto& field : target.fields)
-            if (auto* text = std::get_if<std::string>(&field.value.data)) changed |= rename(*text, renamed);
+        for (auto& field : target.fields) changed |= name(field.value, renamed);
         for (auto& field : target.fields) changed |= value(field.value, renamed);
         return changed;
+    }
+    // A name as it stands, or in a box.
+    bool name(ebx::Value& target, Renamed& renamed) const {
+        if (auto* text = std::get_if<std::string>(&target.data)) return rename(*text, renamed);
+        auto* box = std::get_if<ebx::BoxedReference>(&target.data);
+        if (!box || !box->content || !name(box->content->value, renamed)) return false;
+        return box->rewritten = true;
     }
     bool value(ebx::Value& target, const Renamed& renamed) const {
         bool changed{};
         if (auto* list = std::get_if<ebx::Value::Array>(&target.data)) {
             for (auto& element : *list) {
                 auto beside = renamed;
-                if (auto* text = std::get_if<std::string>(&element.data)) changed |= rename(*text, beside);
-                else changed |= value(element, renamed);
+                changed |= name(element, beside) || value(element, renamed);
             }
         } else if (auto* nested = std::get_if<std::shared_ptr<ebx::Object>>(&target.data)) {
             if (*nested) changed = object(**nested, renamed);
@@ -290,11 +295,15 @@ std::vector<fb::Guid> chunks_of(const fb::BundleAsset& asset, std::span<const st
     const auto add = [&](const fb::Guid& guid) {
         if (guid != fb::Guid{} && std::ranges::find(result, guid) == result.end()) result.push_back(guid);
     };
-    if (asset.resourceType == fb::texture_resource_type) {
-        add(fb::read_texture_header(bytes, asset.resourceMeta).chunk);
-    } else if (asset.resourceType == mesh_set_type) {
-        std::size_t lods = 1;
-        for (std::size_t lod = 0; lod < lods; ++lod) add(fb::any_mesh_lod_geometry(bytes, lod, &lods).chunk);
+    try {
+        if (asset.resourceType == fb::texture_resource_type) {
+            add(fb::read_texture_header(bytes, asset.resourceMeta).chunk);
+        } else if (asset.resourceType == mesh_set_type) {
+            std::size_t lods = 1;
+            for (std::size_t lod = 0; lod < lods; ++lod) add(fb::any_mesh_lod_geometry(bytes, lod, &lods).chunk);
+        }
+    } catch (const std::exception& failure) {
+        throw NoShape(asset.name + ": " + failure.what());
     }
     return result;
 }
@@ -308,7 +317,7 @@ void replace_guid(Bytes& bytes, const fb::Guid& old, const fb::Guid& fresh) {
         at += static_cast<std::ptrdiff_t>(fresh.bytes.size());
         found = true;
     }
-    if (!found) throw std::runtime_error("a chunk's guid is not where its resource should have it");
+    if (!found) throw NoShape("a chunk's guid is not where its resource should have it");
 }
 
 native_db::Node field_of(unsigned type, const char* name, std::vector<unsigned char> payload) {
@@ -439,7 +448,7 @@ public:
         const auto files = scan(source_);
         if (files.tocs.empty()) return {};
         for (const auto& toc : files.tocs)
-            if (ascii_lower(toc) != items_toc) throw std::runtime_error("it also changes " + toc);
+            if (ascii_lower(toc) != items_toc) throw NoShape("it also changes " + toc);
         own_toc_ = fb::read_toc(read_file(source_ / L"Win32" / L"items.toc"));
         game_toc_ = fb::read_toc(read_file(base_ / L"Win32" / L"items.toc"));
         for (const auto& bundle : game_toc_.bundles) game_bundles_.emplace(ascii_lower(bundle.name), &bundle);
@@ -450,8 +459,8 @@ public:
 
         for (const auto& bundle : own_toc_.bundles) compare(bundle);
         if (std::ranges::all_of(changes_, [](const Change& change) { return change.models.empty(); }))
-            throw std::runtime_error("it replaces no board model");
-        identities_.emplace(shape_id());
+            throw NoShape("it replaces no board model");
+        identities_.emplace(shape_id());   // (before what follows adds to the variant's own table and lists)
         read_table();
         read_documents();
         follow();
@@ -462,12 +471,12 @@ public:
         }
         for (const auto& mesh : meshes_)
             if (!described_.contains(renames_.files.at(mesh)))
-                throw std::runtime_error("no mesh variation database lists " + documents_.at(mesh).name);
+                throw NoShape("no mesh variation database lists " + documents_.at(mesh).name);
         carry_additions();
         make_item();
         write();
         check();
-        return {identities_->id(), std::move(notes_)};
+        return {identities_->id(), std::move(notes_), std::move(added_)};
     }
 
 private:
@@ -482,7 +491,7 @@ private:
         side->listing = std::move(*listing);
         const auto& manifest = side->listing.manifest;
         if (side->listing.files.size() != side->listing.first + side->place(AssetKind::chunk, manifest.chunks.size()))
-            throw std::runtime_error("the asset list of " + bundle.name + " does not fit its files");
+            throw NoShape("the asset list of " + bundle.name + " does not fit its files");
         for (std::size_t at = 0; at < manifest.ebx.size(); ++at) side->documents.emplace(ascii_lower(manifest.ebx[at].name), at);
         for (std::size_t at = 0; at < manifest.resources.size(); ++at) side->resources.emplace(ascii_lower(manifest.resources[at].name), at);
         for (std::size_t at = 0; at < manifest.chunks.size(); ++at) side->chunks.emplace(manifest.chunks[at].guid, at);
@@ -491,7 +500,7 @@ private:
     Side& game_side(const std::string& bundle) {
         if (const auto held = game_sides_.find(bundle); held != game_sides_.end()) return *held->second;
         const auto listed = game_bundles_.find(bundle);
-        if (listed == game_bundles_.end()) throw std::runtime_error("the game has no bundle " + bundle);
+        if (listed == game_bundles_.end()) throw NoShape("the game has no bundle " + bundle);
         return *game_sides_.emplace(bundle, read_side(base_, *listed->second)).first->second;
     }
     Bytes payload(const Side& side, AssetKind kind, std::size_t index) const {
@@ -530,7 +539,7 @@ private:
                 table_ = payload(*change.own, AssetKind::resource, at);
                 table_meta_ = own.resources[at].resourceMeta;
             } else {
-                throw std::runtime_error("it changes " + own.resources[at].name);
+                throw NoShape("it changes " + own.resources[at].name);
             }
         }
         for (std::size_t at = 0; at < own.chunks.size(); ++at)
@@ -540,19 +549,28 @@ private:
     // The documents mods only add lines to: the merge combines them, so the variant's own version goes along.
     static bool kept_list(const std::string& name) { return item_list_name(name) || ebx::variation_database_name(name); }
 
-    // The same models have the same id on every PC, whatever the mod's folder is called.
+    // The same variant has the same id on every PC, whatever the mod's folder is called. All it has of its own is in it, by
+    // name and content: two that share a mesh and differ in anything else are two shapes.
     std::string shape_id() const {
-        std::set<std::string> models;
+        std::set<std::string> parts;
+        const auto add = [&](std::string_view bundle, std::string_view name, const fb::Sha1& sum) {
+            parts.insert(std::string(bundle) + ' ' + ascii_lower(name) + ' ' + hex_digits(sum.bytes));
+        };
         for (const auto& change : changes_) {
             const auto& own = change.own->listing.manifest;
-            for (const auto at : change.models) models.insert(ascii_lower(own.resources[at].name) + ' ' + hex_digits(own.resources[at].sha1.bytes));
+            for (const auto* places : {&change.changed_documents, &change.added_documents})
+                for (const auto at : *places) add(change.bundle, own.ebx[at].name, own.ebx[at].sha1);
+            for (const auto* places : {&change.models, &change.added_resources})
+                for (const auto at : *places) add(change.bundle, own.resources[at].name, own.resources[at].sha1);
             for (std::size_t at = 0; at < own.chunks.size(); ++at)
-                if (change.own->file(AssetKind::chunk, at).location.patch)
-                    models.insert(own.chunks[at].guid.string() + ' ' + hex_digits(own.chunks[at].sha1.bytes));
+                if (change.own->file(AssetKind::chunk, at).location.patch) add(change.bundle, own.chunks[at].guid.string(), own.chunks[at].sha1);
         }
-        for (const auto& [guid, chunk] : own_chunks_) models.insert(guid.string() + ' ' + std::to_string(chunk->size));
+        for (const auto& [bundle, lists] : changed_)
+            for (const auto& [name, bytes] : lists) add(bundle, name, sha1_of(bytes));
+        if (!table_.empty()) add(shared_bundle, preset_table, sha1_of(table_));
+        for (const auto& [guid, chunk] : own_chunks_) add({}, guid.string(), stored_hash(*chunk));
         std::string text;
-        for (const auto& model : models) text += model + '\n';
+        for (const auto& part : parts) text += part + '\n';
         const auto sum = sha1_of(std::as_bytes(std::span(text)));
         return hex_digits(std::span<const std::byte>(sum.bytes).first(8));
     }
@@ -560,7 +578,7 @@ private:
     void read_table() {
         const auto& shared = game_side(std::string(shared_bundle));
         const auto held = shared.resources.find(preset_table);
-        if (held == shared.resources.end()) throw std::runtime_error("the game's table of presets is not where it was");
+        if (held == shared.resources.end()) throw NoShape("the game's table of presets is not where it was");
         if (table_.empty()) {
             table_ = payload(shared, AssetKind::resource, held->second);
             table_meta_ = shared.listing.manifest.resources[held->second].resourceMeta;
@@ -584,15 +602,16 @@ private:
             for (const auto at : needed) {
                 const auto name = ascii_lower(own.ebx[at].name);
                 if (kept_list(name) || name.ends_with(metrics_suffix)) continue;
+                const auto bytes = payload(*change.own, AssetKind::ebx, at);
                 try {
-                    auto document = documents_as_.read(payload(*change.own, AssetKind::ebx, at));
+                    auto document = documents_as_.read(bytes);
                     auto resources = resources_of(document);
                     const auto guid = document.fileGuid;
                     change.listed.emplace(at, guid);
                     documents_.try_emplace(guid, Known{own.ebx[at].name, std::move(document), std::move(resources), added.contains(at)});
                 } catch (const std::exception& failure) {
                     // (One of the game's own that cannot be read is no way to a model.)
-                    if (sure.contains(at)) throw std::runtime_error(own.ebx[at].name + ": " + failure.what());
+                    if (sure.contains(at)) throw NoShape(own.ebx[at].name + ": " + failure.what());
                 }
             }
         }
@@ -651,16 +670,16 @@ private:
                     if (model.resourceType == mesh_set_type) meshes_.insert(guid);
                 }
                 if (models_.contains(name)) continue;
-                if (!is_board_part(name)) throw std::runtime_error("it changes " + model.name + ", which is no part of a board");
-                if (model.resourceType == mesh_set_type) throw std::runtime_error("the game asks for " + model.name + " by no name this can give a copy");
+                if (!is_board_part(name)) throw NoShape("it changes " + model.name + ", which is no part of a board");
+                if (model.resourceType == mesh_set_type) throw NoShape("the game asks for " + model.name + " by no name this can give a copy");
                 left.insert(leaf_of(name));
             }
             for (const auto at : change.changed_documents) {
                 const auto listed = change.listed.find(at);
-                if (listed == change.listed.end() || !copies_.contains(listed->second)) throw std::runtime_error("it changes " + own.ebx[at].name);
+                if (listed == change.listed.end() || !copies_.contains(listed->second)) throw NoShape("it changes " + own.ebx[at].name);
             }
         }
-        if (models_.empty()) throw std::runtime_error("nothing it replaces can have a copy");
+        if (models_.empty()) throw NoShape("nothing it replaces can have a copy");
         for (const auto& name : left)
             notes_.push_back("its own " + name + " is not used: only the game's material names that texture, so the game's stays");
     }
@@ -671,7 +690,7 @@ private:
             const auto& known = documents_.at(guid);
             const auto name = ascii_lower(known.name);
             const auto [held, fresh] = leaves.emplace(leaf_of(name), name);
-            if (!fresh && held->second != name) throw std::runtime_error("two of the parts it changes are called " + held->first);
+            if (!fresh && held->second != name) throw NoShape("two of the parts it changes are called " + held->first);
             renames_.add(known.document, *identities_);
             renames_.add(name, identities_->name(name));
             if (const auto preset = presets_.find(name); preset != presets_.end())
@@ -713,7 +732,7 @@ private:
     // The game looks a mesh or an item up by the hash of its name: a copy with the original's would be the original.
     static void expect_new_hash(const ebx::Document& original, const ebx::Document& copy, std::string_view field, const std::string& name) {
         const auto held = root_number(original, field);
-        if (held && *held && root_number(copy, field) == held) throw std::runtime_error("how the game hashes the name of " + name + " is not known");
+        if (held && *held && root_number(copy, field) == held) throw NoShape("how the game hashes the name of " + name + " is not known");
     }
 
     // A chunk one of the copies reads, under a guid of its own: the same guid could name only one variant's bytes.
@@ -733,7 +752,7 @@ private:
             found = true;
             list_chunk(fresh, *shipped->second);
         }
-        if (!found) throw std::runtime_error("the chunk " + old.string() + " of " + owner + " is not there");
+        if (!found) throw NoShape("the chunk " + old.string() + " of " + owner + " is not there");
         return fresh;
     }
     // The record of a chunk a bundle lists. One of the game's has the game's, which are in the order of the guids; for what
@@ -750,11 +769,21 @@ private:
     void carry_chunk(Made& bundle, Side& from, const fb::Guid& guid, std::string_view owner = {}) {
         if (const auto held = from.chunks.find(guid); held != from.chunks.end() && !bundle.game->chunks.contains(guid)) {
             const auto* row = from.record(held->second);
-            add_chunk(bundle, from.listing.manifest.chunks[held->second], copied(from.root, from.file(AssetKind::chunk, held->second)),
+            const auto& asset = from.listing.manifest.chunks[held->second];
+            add_chunk(bundle, asset, copied(from.root, from.file(AssetKind::chunk, held->second)),
                       row && owner.empty() ? *row : record_for(row, owner));
+            keeps_name("chunk " + guid.string(), asset.sha1);
         }
-        if (const auto own = own_chunks_.find(guid); own != own_chunks_.end()) list_chunk(guid, *own->second);
+        if (const auto own = own_chunks_.find(guid); own != own_chunks_.end()) carry_listed_chunk(guid, *own->second);
     }
+    void carry_listed_chunk(const fb::Guid& guid, const fb::TocChunk& chunk) {
+        list_chunk(guid, chunk);
+        keeps_name("listed chunk " + guid.string(), stored_hash(chunk));
+    }
+    // What another shape has under this name has to be the same (BoardShapeMade::added).
+    void keeps_name(std::string name, const fb::Sha1& sha1) { added_.emplace(std::move(name), hex_digits(sha1.bytes)); }
+    // The hash of a chunk in the variant's own list, which has none: of the bytes as they are stored.
+    fb::Sha1 stored_hash(const fb::TocChunk& chunk) const { return sha1_of(store_.read(source_, chunk.location, chunk.offset, chunk.size)); }
 
     // A mesh the bundle's variation database does not list is not drawn: each copy gets the original's lines.
     void describe_meshes(Change& change) {
@@ -770,7 +799,7 @@ private:
             Rewriter(renames_).contents(of_copies);
             const std::array<const ebx::Document*, 1> copies{&of_copies};
             const auto both = ebx::merge_variation_databases(&database, copies);
-            if (!both.left.empty()) throw std::runtime_error(own.ebx[at].name + ": " + both.left.front().why);
+            if (!both.left.empty()) throw NoShape(own.ebx[at].name + ": " + both.left.front().why);
             if (!both.added) continue;
             for (const auto& import : both.document.imports) described_.insert(import.fileGuid);
             changed_[change.bundle][name] = documents_as_.write(both.document);
@@ -799,6 +828,7 @@ private:
                         carry_chunk(bundle, *change.own, chunk, asset.name);
                     }
                 }
+                keeps_name("resource " + ascii_lower(asset.name), patched ? sha1_of(bytes) : asset.sha1);
                 if (patched) add_resource(bundle, std::move(asset), bytes);
                 else if (bundle.added.insert("resource " + ascii_lower(asset.name)).second) {
                     bundle.manifest.resources.push_back(std::move(asset));
@@ -807,13 +837,18 @@ private:
             }
             for (const auto at : change.added_documents) {
                 auto& bundle = made(change.bundle);
+                const auto called = "document " + ascii_lower(own.ebx[at].name);
                 const auto listed = change.listed.find(at);
                 const auto* document = listed == change.listed.end() ? nullptr : &documents_.at(listed->second).document;
                 if (document && std::ranges::any_of(document->imports, [&](const auto& import) { return renames_.files.contains(import.fileGuid); })) {
                     auto changed = ebx::detail::clone_document(*document);
                     Rewriter(renames_).contents(changed);
-                    add_document(bundle, own.ebx[at].name, documents_as_.write(changed));
-                } else if (bundle.added.insert("document " + ascii_lower(own.ebx[at].name)).second) {
+                    const auto bytes = documents_as_.write(changed);
+                    add_document(bundle, own.ebx[at].name, bytes);
+                    keeps_name(called, sha1_of(bytes));
+                } else {
+                    keeps_name(called, own.ebx[at].sha1);
+                    if (!bundle.added.insert(called).second) continue;
                     bundle.manifest.ebx.push_back(own.ebx[at]);
                     bundle.documents.push_back(copied(change.own->root, change.own->file(AssetKind::ebx, at)));
                 }
@@ -829,13 +864,13 @@ private:
                 const auto held = change.game->chunks.find(guid);
                 if (held != change.game->chunks.end() && change.game->listing.manifest.chunks[held->second].sha1 != own.chunks[at].sha1 &&
                     !of_models.contains(guid) && !of_additions.contains(guid))
-                    throw std::runtime_error("it changes the game's chunk " + guid.string());
+                    throw NoShape("it changes the game's chunk " + guid.string());
             }
         }
         for (const auto& [guid, chunk] : own_chunks_) {
             if (of_models.contains(guid) || of_additions.contains(guid)) continue;
-            if (game_chunks_.contains(guid)) throw std::runtime_error("it changes the game's chunk " + guid.string());
-            list_chunk(guid, *chunk);
+            if (game_chunks_.contains(guid)) throw NoShape("it changes the game's chunk " + guid.string());
+            carry_listed_chunk(guid, *chunk);
         }
     }
     bool in_place_of_the_games(const Change& change, const fb::Guid& chunk) const {
@@ -853,7 +888,7 @@ private:
         const std::string key(shared_bundle);
         auto& shared = game_side(key);
         const auto held = std::ranges::find_if(shared.documents, [](const auto& entry) { return leaf_of(entry.first) == plain_cutout; });
-        if (held == shared.documents.end()) throw std::runtime_error("the game's plain grip cutout is not where it was");
+        if (held == shared.documents.end()) throw NoShape("the game's plain grip cutout is not where it was");
         const auto item = documents_as_.read(payload(shared, AssetKind::ebx, held->second));
         const auto& cutout = cutout_of(item);
 
@@ -861,7 +896,7 @@ private:
         const auto path = ascii_lower(cutout.path);
         auto& holder = game_side(bundle_of(cutout));
         const auto place = holder.documents.find(path);
-        if (place == holder.documents.end()) throw std::runtime_error(cutout.path + " is not in its bundle");
+        if (place == holder.documents.end()) throw NoShape(cutout.path + " is not in its bundle");
         const auto texture = documents_as_.read(payload(holder, AssetKind::ebx, place->second));
         const auto texture_name = std::string(board_shape_folder) + board_shape_cutout(identities_->id());
         const auto item_name = folder_of(held->first) + board_shape_item(identities_->id());
@@ -887,7 +922,7 @@ private:
             copied_pixels = true;
             break;
         }
-        if (!copied_pixels) throw std::runtime_error(cutout.path + " has no texture in its bundle");
+        if (!copied_pixels) throw NoShape(cutout.path + " has no texture in its bundle");
         auto texture_copy = ebx::detail::clone_document(texture);
         Rewriter(plain).copy(texture_copy);
         add_document(bundle, texture_name, documents_as_.write(texture_copy));
@@ -896,6 +931,7 @@ private:
         auto worn = ebx::detail::clone_document(item);
         Rewriter(plain).copy(worn);
         expect_new_hash(item, worn, "HashedAssetKey", held->first);
+        if (!worn.root()) throw NoShape("the game's plain grip cutout has no object to list");
         add_document(made(key), item_name, documents_as_.write(worn));
         list_item(shared, item.fileGuid, {worn.fileGuid, worn.root()->instanceGuid});
     }
@@ -912,7 +948,7 @@ private:
                 if (by_leaf != presets_.end()) found = &by_leaf->second;
             }
         });
-        if (!found) throw std::runtime_error("the texture of the game's plain grip cutout is in no table");
+        if (!found) throw NoShape("the texture of the game's plain grip cutout is in no table");
         return *found;
     }
     // The name the superbundle has for a preset's bundle.
@@ -920,7 +956,7 @@ private:
         const auto named = ascii_lower(preset.bundle), path = ascii_lower(preset.path);
         for (const auto& name : {named, "win32/" + named, "win32/" + path + "_cas_main_bundlereftable"})
             if (!name.empty() && game_bundles_.contains(name)) return name;
-        throw std::runtime_error("the bundle of " + preset.path + " is not in the game's items");
+        throw NoShape("the bundle of " + preset.path + " is not in the game's items");
     }
     // The game only knows an item one of its lists names: the shape's goes where the plain cutout is.
     void list_item(const Side& shared, const fb::Guid& like, const ebx::ImportReference& item) {
@@ -935,7 +971,7 @@ private:
             changed[name] = documents_as_.write(list);
             return;
         }
-        throw std::runtime_error("no item list of the game's has its plain grip cutout");
+        throw NoShape("no item list of the game's has its plain grip cutout");
     }
     static bool append(ebx::Document& list, const fb::Guid& like, const ebx::ImportReference& item) {
         if (list.instances.empty() || !list.instances.front().object) return false;
@@ -982,7 +1018,7 @@ private:
     }
     fb::BundleFileInfo stored(const Bytes& bytes, const fb::Sha1& sha1) {
         if (const auto held = stored_.find(sha1); held != stored_.end()) return held->second;
-        if (!install_chunk_) throw std::runtime_error("it has no archive of its own");
+        if (!install_chunk_) throw NoShape("it has no archive of its own");
         const auto fresh = store_.write(*install_chunk_, first_archive, fb::encode_cas(bytes, {.compression = fb::CasCompression::raw}));
         return stored_.emplace(sha1, fresh).first->second;
     }
@@ -1018,7 +1054,7 @@ private:
             }
             auto held = std::exchange(bundle.list->children, {});
             if (held.size() != bundle.manifest.chunks.size())
-                throw std::runtime_error("the game's list of the chunks in " + bundle.name + " has not one record for each");
+                throw NoShape("the game's list of the chunks in " + bundle.name + " has not one record for each");
             bundle.records.resize(held.size());
             const auto order = by_guid(bundle.manifest.chunks);
             for (std::size_t at = 0; at < order.size(); ++at) bundle.records[order[at]] = std::move(held[at]);
@@ -1062,7 +1098,7 @@ private:
             }
         const auto table = fb::bundle_ref::add({table_, table_meta_}, rows_);
         // (The board script asks for a copy by the last part of its name.)
-        if (!table.shadowed.empty()) throw std::runtime_error("the game already has something called " + leaf_of(table.shadowed.front().path));
+        if (!table.shadowed.empty()) throw NoShape("the game already has something called " + leaf_of(table.shadowed.front().path));
         {
             auto& bundle = made(shared_key());
             const auto at = bundle.game->resources.at(std::string(preset_table));
@@ -1105,7 +1141,7 @@ private:
             if (made_.at(ascii_lower(bundle.name)).list) {
                 const auto records = read_records(manifest.chunkMetadata);
                 const auto order = by_guid(manifest.chunks);
-                if (records.children.size() != order.size()) throw std::runtime_error("what was made of " + bundle.name + " has not one record for each chunk");
+                if (records.children.size() != order.size()) throw NoShape("what was made of " + bundle.name + " has not one record for each chunk");
                 for (std::size_t at = 0; at < order.size(); ++at) owners.emplace(manifest.chunks[order[at]].guid, owner_in(records.children[at]));
             }
             for (std::size_t at = 0; at < manifest.resources.size(); ++at) {
@@ -1115,7 +1151,7 @@ private:
                 const auto mesh = bytes_at(place);
                 for (const auto& chunk : chunks_of(asset, mesh))
                     if (const auto held = owners.find(chunk); asset.name.starts_with(board_shape_folder) && held != owners.end() && held->second != owner_hash(asset.name))
-                        throw std::runtime_error("the record of a chunk of " + asset.name + " is not where the game looks for it");
+                        throw NoShape("the record of a chunk of " + asset.name + " is not where the game looks for it");
                 if (asset.resourceType != mesh_set_type) continue;
                 std::size_t lods = 1;
                 for (std::size_t lod = 0; lod < lods; ++lod) {
@@ -1128,7 +1164,7 @@ private:
                     else
                         for (std::size_t chunk_at = 0; chunk_at < manifest.chunks.size() && geometry.empty(); ++chunk_at)
                             if (manifest.chunks[chunk_at].guid == guid) geometry = bytes_at(manifest.ebx.size() + manifest.resources.size() + chunk_at);
-                    if (geometry.empty()) throw std::runtime_error(manifest.resources[at].name + " has no geometry for level of detail " + std::to_string(lod));
+                    if (geometry.empty()) throw NoShape(manifest.resources[at].name + " has no geometry for level of detail " + std::to_string(lod));
                     if (const auto problems = fb::check_mesh_lod(mesh, lod, geometry); !problems.empty())
                         notes_.push_back(manifest.resources[at].name + ", level of detail " + std::to_string(lod) + ": " + problems.front());
                 }
@@ -1160,6 +1196,7 @@ private:
     std::map<fb::Guid, fb::TocChunk> listed_chunks_;
     std::map<std::tuple<std::uint32_t, std::uint16_t, std::uint32_t, std::uint32_t>, fb::BundleFileInfo> copied_;
     std::map<fb::Sha1, fb::BundleFileInfo> stored_;
+    std::map<std::string, std::string> added_;                             // what it adds under names of its own (BoardShapeMade::added)
     std::vector<std::string> notes_;
 };
 

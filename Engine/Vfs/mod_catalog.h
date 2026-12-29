@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -54,6 +55,9 @@ struct Catalog {
     // Of those mods, the ones whose variants are board shapes (board_shapes.h): every one of them is in
     // the game, each in a mod made for it, and variants_in_play has the one of the player's own board.
     std::vector<BoardShape> board_shapes;
+    // The mod a variant was last chosen of (last_chosen_from): of several with board shapes, the one
+    // whose shape the player's board has.
+    std::string variant_last_chosen;
 };
 
 // Retry rounds and live apply may remove a previously admitted donor or its
@@ -87,6 +91,8 @@ std::filesystem::path variant_folder(const Mod& mod, std::string_view variant);
 // are put together, at launch and at every live apply. Saving a choice makes it this run's at once.
 std::string chosen_variant(std::string_view mod) noexcept;
 bool save_variant(std::string_view mod, std::string_view variant) noexcept;
+// The mod the last saved choice was made of, by its folder's name in small letters; empty when there is none.
+std::string last_chosen_from() noexcept;
 
 // The items a player left out of a mod (Mod::items_off), chosen in the launcher's mod manager: a
 // pack of 200 decks of which a few are wanted. Kept beside the choices of variant, in
@@ -116,6 +122,9 @@ std::filesystem::path engine_data_root() noexcept;
 // `run_merge` false only reads the folder and mods.json, for a merge the caller runs itself (a live one).
 Catalog load_catalog(const std::filesystem::path& data_root, const MergeObserver& observe = {},
                      bool run_merge = true) noexcept;
+// What `read` gives, which reads the mods and merges them (the launch's merge, a live one). When that left a
+// board shape out, once more with the shape made anew, and then with its mod's variants merged in place.
+Catalog merged_with_shapes(const std::function<Catalog()>& read);
 
 // Process-wide catalogue, loaded once from engine_data_root() on first use.
 // Only that first call's `observe` is ever used.
