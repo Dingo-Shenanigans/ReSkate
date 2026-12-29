@@ -25,7 +25,7 @@ namespace fs = std::filesystem;
 constexpr std::string_view mod_prefix = "reskate-builtin-shape-";
 constexpr wchar_t record_name[] = L"shape.txt";
 // Goes up when what is written for a shape changes, so that the ones kept are made again.
-constexpr int record_version = 1;
+constexpr int record_version = 2;
 
 // What is known of a variant: a shape (and its id), plain (it changes nothing) or refused (and why).
 struct Record {

@@ -31,6 +31,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -354,6 +355,20 @@ native_db::Node read_records(std::span<const std::byte> data) {
     return native_db::read({reinterpret_cast<const unsigned char*>(data.data()), data.size()}, "chunk metadata", nullptr,
                            {.unique_fields = false, .max_entries = data.size()});
 }
+std::uint64_t owner_in(const native_db::Node& record) {
+    std::uint64_t owner{};
+    if (const auto* held = record.field("h64"); held && held->payload().size() == sizeof(owner))
+        std::memcpy(&owner, held->payload().data(), sizeof(owner));
+    return owner;
+}
+// The places of a bundle's chunks in the order of their guids. The game has their records in that order, wherever the
+// chunks themselves are listed.
+std::vector<std::size_t> by_guid(const std::vector<fb::BundleAsset>& chunks) {
+    std::vector<std::size_t> order(chunks.size());
+    std::iota(order.begin(), order.end(), std::size_t{});
+    std::ranges::stable_sort(order, {}, [&](std::size_t at) { return chunks[at].guid; });
+    return order;
+}
 
 // ---- Bundles ---------------------------------------------------------------------------------------------------------
 
@@ -409,7 +424,8 @@ struct Made {
     const Side* game{};
     fb::BinaryBundle manifest;
     std::vector<fb::BundleFileInfo> documents, resources, chunks;
-    std::optional<native_db::Node> records;                        // the chunk list, once a chunk was added
+    std::optional<native_db::Node> list;                           // the chunk list, once a chunk was added,
+    std::vector<native_db::Node> records;                          // and each chunk's record, as the chunks are in `manifest`
     std::set<std::string> added;                                   // what was, so that nothing is twice
 };
 
@@ -701,7 +717,7 @@ private:
     }
 
     // A chunk one of the copies reads, under a guid of its own: the same guid could name only one variant's bytes.
-    fb::Guid copy_chunk(Made& bundle, Side& from, const Side& game, const fb::Guid& old, const std::string& owner) {
+    fb::Guid copy_chunk(Made& bundle, Side& from, Side& game, const fb::Guid& old, const std::string& owner) {
         const auto fresh = identities_->chunk(old, owner);
         bool found{};
         if (const auto held = from.chunks.find(old); held != from.chunks.end()) {
@@ -720,21 +736,22 @@ private:
         if (!found) throw std::runtime_error("the chunk " + old.string() + " of " + owner + " is not there");
         return fresh;
     }
-    // The record of a chunk a bundle lists. The game's lists have theirs in the order of the guids, a mod's own list has
-    // the ones it wrote where it lists the chunk.
-    static const native_db::Node* record_of(Side& from, const Side& game, std::size_t index) {
+    // The record of a chunk a bundle lists. One of the game's has the game's, which are in the order of the guids; for what
+    // a mod has of its own, its list has the record where it lists the chunk.
+    static const native_db::Node* record_of(Side& from, Side& game, std::size_t index) {
         const auto& chunk = from.listing.manifest.chunks[index];
         const auto held = game.chunks.find(chunk.guid);
         if (held == game.chunks.end() || game.listing.manifest.chunks[held->second].sha1 != chunk.sha1) return from.record(index);
-        return from.record(static_cast<std::size_t>(std::ranges::count_if(
+        return game.record(static_cast<std::size_t>(std::ranges::count_if(
             game.listing.manifest.chunks, [&](const auto& other) { return other.guid < chunk.guid; })));
     }
-    // The same chunk under its own guid, for something the variant added.
-    void carry_chunk(Made& bundle, Side& from, const fb::Guid& guid) {
-        if (const auto held = from.chunks.find(guid); held != from.chunks.end()) {
+    // The same chunk under its own guid, for something the variant added: `owner`, when it is known. (One of the game's
+    // that the bundle has anyway stays as it is.)
+    void carry_chunk(Made& bundle, Side& from, const fb::Guid& guid, std::string_view owner = {}) {
+        if (const auto held = from.chunks.find(guid); held != from.chunks.end() && !bundle.game->chunks.contains(guid)) {
             const auto* row = from.record(held->second);
             add_chunk(bundle, from.listing.manifest.chunks[held->second], copied(from.root, from.file(AssetKind::chunk, held->second)),
-                      row ? *row : record_for(nullptr, {}));
+                      row && owner.empty() ? *row : record_for(row, owner));
         }
         if (const auto own = own_chunks_.find(guid); own != own_chunks_.end()) list_chunk(guid, *own->second);
     }
@@ -779,7 +796,7 @@ private:
                         replace_guid(bytes, chunk, copy_chunk(bundle, *change.own, *change.game, chunk, asset.name));
                         patched = true;
                     } else {
-                        carry_chunk(bundle, *change.own, chunk);
+                        carry_chunk(bundle, *change.own, chunk, asset.name);
                     }
                 }
                 if (patched) add_resource(bundle, std::move(asset), bytes);
@@ -988,23 +1005,44 @@ private:
     }
     void add_chunk(Made& bundle, fb::BundleAsset asset, const fb::BundleFileInfo& file, native_db::Node record) {
         if (!bundle.added.insert("chunk " + asset.guid.string()).second) return;
-        if (!bundle.records) {
+        if (!bundle.list) {
             const auto& list = bundle.game->listing.manifest.chunkMetadata;
             if (list.empty()) {
-                bundle.records.emplace();
-                bundle.records->type = 1;
-                bundle.records->named = true;
-                bundle.records->name = "chunkMeta";
-                bundle.records->terminated = true;
+                bundle.list.emplace();
+                bundle.list->type = 1;
+                bundle.list->named = true;
+                bundle.list->name = "chunkMeta";
+                bundle.list->terminated = true;
             } else {
-                bundle.records = read_records(list);
+                bundle.list = read_records(list);
             }
-            if (bundle.records->children.size() != bundle.manifest.chunks.size())
+            auto held = std::exchange(bundle.list->children, {});
+            if (held.size() != bundle.manifest.chunks.size())
                 throw std::runtime_error("the game's list of the chunks in " + bundle.name + " has not one record for each");
+            bundle.records.resize(held.size());
+            const auto order = by_guid(bundle.manifest.chunks);
+            for (std::size_t at = 0; at < order.size(); ++at) bundle.records[order[at]] = std::move(held[at]);
         }
-        bundle.records->children.push_back(std::move(record));
+        bundle.records.push_back(std::move(record));
         bundle.manifest.chunks.push_back(std::move(asset));
         bundle.chunks.push_back(file);
+    }
+    // The game finds a chunk's record by the place of its guid among the others', and the merge reads the one a mod's bundle
+    // has where it lists the chunk: with the chunks listed in that order too, both find the same. What no other mod has goes
+    // into the game as it is written here, and a model whose record is another's is never streamed in.
+    static void order_chunks(Made& bundle) {
+        std::vector<fb::BundleAsset> chunks;
+        std::vector<fb::BundleFileInfo> files;
+        for (const auto at : by_guid(bundle.manifest.chunks)) {
+            chunks.push_back(std::move(bundle.manifest.chunks[at]));
+            files.push_back(bundle.chunks[at]);
+            bundle.list->children.push_back(std::move(bundle.records[at]));
+        }
+        bundle.manifest.chunks = std::move(chunks);
+        bundle.chunks = std::move(files);
+        const auto list = native_db::write(*bundle.list);
+        const auto bytes = std::as_bytes(std::span(list));
+        bundle.manifest.chunkMetadata.assign(bytes.begin(), bytes.end());
     }
     // A chunk of the superbundle's own list: a mesh's finest level and a texture's large ones are only there.
     void list_chunk(const fb::Guid& guid, const fb::TocChunk& chunk) {
@@ -1036,11 +1074,7 @@ private:
         }
         std::vector<fb::TocBundle> bundles;
         for (auto& [key, bundle] : made_) {
-            if (bundle.records) {
-                const auto list = native_db::write(*bundle.records);
-                const auto bytes = std::as_bytes(std::span(list));
-                bundle.manifest.chunkMetadata.assign(bytes.begin(), bytes.end());
-            }
+            if (bundle.list) order_chunks(bundle);
             std::vector<fb::BundleFileInfo> files{store_.write(*install_chunk_, first_archive, fb::write_binary_bundle(bundle.manifest))};
             for (const auto* part : {&bundle.documents, &bundle.resources, &bundle.chunks}) files.insert(files.end(), part->begin(), part->end());
             bundles.push_back({bundle.name, fb::write_bundle_region(files), bundle.load_flag});
@@ -1052,7 +1086,7 @@ private:
         write_file(target_ / L"layout.toc", read_file(source_ / L"layout.toc"));
     }
 
-    // Reads back what was written the way the merge will.
+    // Reads back what was written the way the merge and the game will.
     void check() {
         const auto toc = fb::read_toc(read_file(target_ / L"Win32" / L"items.toc"));
         fb::verify_toc(toc);
@@ -1067,10 +1101,22 @@ private:
             const auto bytes_at = [&](std::size_t place) { return read_asset(store, target_, base_, *listing, place, game_); };
             for (std::size_t at = 0; at < manifest.ebx.size(); ++at)
                 if (own(at)) (void)documents_as_.read(bytes_at(at));
+            std::map<fb::Guid, std::uint64_t> owners;              // whose each chunk is, by the record at its guid's place
+            if (made_.at(ascii_lower(bundle.name)).list) {
+                const auto records = read_records(manifest.chunkMetadata);
+                const auto order = by_guid(manifest.chunks);
+                if (records.children.size() != order.size()) throw std::runtime_error("what was made of " + bundle.name + " has not one record for each chunk");
+                for (std::size_t at = 0; at < order.size(); ++at) owners.emplace(manifest.chunks[order[at]].guid, owner_in(records.children[at]));
+            }
             for (std::size_t at = 0; at < manifest.resources.size(); ++at) {
                 const auto place = manifest.ebx.size() + at;
-                if (!own(place) || manifest.resources[at].resourceType != mesh_set_type) continue;
+                const auto& asset = manifest.resources[at];
+                if (!own(place) || (asset.resourceType != mesh_set_type && asset.resourceType != fb::texture_resource_type)) continue;
                 const auto mesh = bytes_at(place);
+                for (const auto& chunk : chunks_of(asset, mesh))
+                    if (const auto held = owners.find(chunk); asset.name.starts_with(board_shape_folder) && held != owners.end() && held->second != owner_hash(asset.name))
+                        throw std::runtime_error("the record of a chunk of " + asset.name + " is not where the game looks for it");
+                if (asset.resourceType != mesh_set_type) continue;
                 std::size_t lods = 1;
                 for (std::size_t lod = 0; lod < lods; ++lod) {
                     const auto guid = fb::any_mesh_lod_geometry(mesh, lod, &lods).chunk;

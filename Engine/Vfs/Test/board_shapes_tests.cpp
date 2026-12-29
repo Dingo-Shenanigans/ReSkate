@@ -220,23 +220,41 @@ db::Node container(unsigned type, const char* name, std::vector<db::Node> childr
     node.children = std::move(children);
     return node;
 }
-Bytes chunk_list(const std::vector<std::string>& owners) {
+// The record a bundle has for a chunk: whose it is, and a texture's first level that is always there. (Here each chunk has
+// a level of its own, so that no record passes for another's.)
+struct Record {
+    std::uint64_t owner{};
+    std::uint32_t first_mip{};
+    bool operator==(const Record&) const = default;
+};
+std::uint32_t mip_of(const fb::Guid& chunk) { return std::to_integer<std::uint32_t>(chunk.bytes[0]); }
+// A bundle's list, by the guids of its chunks, which is the order the game has it in wherever it lists the chunks.
+Bytes chunk_list(const std::map<fb::Guid, std::string>& owners) {
     std::vector<db::Node> rows;
-    for (const auto& owner : owners)
-        rows.push_back(container(2, "", {number(9, "h64", mods::detail::owner_hash(owner), 8), container(2, "meta", {number(8, "firstMip", 0, 4)})}));
+    for (const auto& [chunk, owner] : owners)
+        rows.push_back(container(2, "", {number(9, "h64", mods::detail::owner_hash(owner), 8), container(2, "meta", {number(8, "firstMip", mip_of(chunk), 4)})}));
     const auto written = db::write(container(1, "chunkMeta", std::move(rows)));
     const auto* bytes = reinterpret_cast<const std::byte*>(written.data());
     return {bytes, bytes + written.size()};
 }
-std::vector<std::uint64_t> owners_in(std::span<const std::byte> list) {
-    std::vector<std::uint64_t> owners;
+// Each chunk's record the way the game finds it: at the place of the chunk's guid among the others'.
+std::map<fb::Guid, Record> records_in(const fb::BinaryBundle& bundle) {
+    const auto& list = bundle.chunkMetadata;
     const std::span<const unsigned char> bytes(reinterpret_cast<const unsigned char*>(list.data()), list.size());
-    for (const auto& row : db::read(bytes, "chunk metadata", nullptr, {.unique_fields = false, .max_entries = bytes.size()}).children) {
-        std::uint64_t owner{};
-        if (const auto* held = row.field("h64"); held && held->payload().size() == 8) std::memcpy(&owner, held->payload().data(), 8);
-        owners.push_back(owner);
+    const auto rows = db::read(bytes, "chunk metadata", nullptr, {.unique_fields = false, .max_entries = bytes.size()});
+    std::map<fb::Guid, Record> records;
+    for (const auto& chunk : bundle.chunks) records.emplace(chunk.guid, Record{});
+    if (rows.children.size() != records.size()) return {};
+    std::size_t at{};
+    for (auto& [chunk, record] : records) {
+        const auto& row = rows.children[at++];
+        if (const auto* held = row.field("h64"); held && held->payload().size() == sizeof(record.owner))
+            std::memcpy(&record.owner, held->payload().data(), sizeof(record.owner));
+        const auto* meta = row.field("meta");
+        if (const auto* held = meta ? meta->field("firstMip") : nullptr; held && held->payload().size() == sizeof(record.first_mip))
+            std::memcpy(&record.first_mip, held->payload().data(), sizeof(record.first_mip));
     }
-    return owners;
+    return records;
 }
 // layout.toc with one install chunk, `package`, whose archives are in Win32/pkg.
 Bytes layout_toc() {
@@ -279,10 +297,12 @@ Layer write_layer(const fs::path& directory, const Bundles& bundles, const std::
     Layer layer;
     layer.patch = game != nullptr;
     std::vector<fb::TocBundle> listed;
-    for (const auto& [name, assets] : bundles) {
+    for (auto [name, assets] : bundles) {
+        // ReSkate Studio lists a bundle's chunks by their guids as well, the game does not.
+        if (game) std::ranges::stable_sort(assets, {}, &Asset::guid);
         fb::BinaryBundle manifest;
         std::vector<fb::BundleFileInfo> files;
-        std::vector<std::string> owners;
+        std::map<fb::Guid, std::string> owners;
         for (const auto kind : {AssetKind::ebx, AssetKind::resource, AssetKind::chunk})
             for (const auto& asset : assets) {
                 if (asset.kind != kind) continue;
@@ -293,7 +313,7 @@ Layer write_layer(const fs::path& directory, const Bundles& bundles, const std::
                 entry.guid = asset.guid;
                 if (kind == AssetKind::chunk) {
                     entry.logicalSize = static_cast<std::uint32_t>(asset.payload.size());
-                    owners.push_back(asset.name);
+                    owners.emplace(asset.guid, asset.name);
                 } else {
                     entry.name = asset.name;
                 }
@@ -352,8 +372,8 @@ Bundles made_up_game() {
                             resource("characters/skateboard/depot", depot_type, 0x4441, pixels(9)),
                             ebx_asset(jacket, worn), ebx_asset(jacket_mesh, worn_mesh), resource(jacket_mesh, mesh_set_type, 0x6661, mesh_set(guid(0x57), 32)),
                             resource(jacket_color, fb::texture_resource_type, 0x6671, texture(guid(0x58), 1), texture_meta()),
-                            chunk(guid(0x51), deck_mesh, pixels(1)), chunk(guid(0x52), deck_mask, pixels(2)),
-                            chunk(guid(0x57), jacket_mesh, pixels(7)), chunk(guid(0x58), jacket_color, pixels(8))}},
+                            chunk(guid(0x58), jacket_color, pixels(8)), chunk(guid(0x51), deck_mesh, pixels(1)),
+                            chunk(guid(0x57), jacket_mesh, pixels(7)), chunk(guid(0x52), deck_mask, pixels(2))}},
             {shared_bundle, {ebx_asset(item_list, list), ebx_asset(plain_item, item), resource(preset_table, 0xb2c465f6, 0x5551, table.bytes, table.meta)}}};
 }
 // The variant: another mesh for the deck, the geometry in its bundle and in its own list of chunks, and another mask.
@@ -389,6 +409,14 @@ std::string refusal(const fs::path& game, const fs::path& source, const fs::path
         return failure.what();
     }
     return {};
+}
+// A bundle of a shape that was made.
+mods::detail::Listing made_bundle(const fs::path& game, const fs::path& made, std::string_view name) {
+    const mods::detail::CasStore store(game / "Data", made / "nothing", vfs::read_layout(made / "layout.toc").root);
+    const auto toc = fb::read_toc(mods::detail::read_file(made / "Win32" / "items.toc"));
+    const auto held = std::ranges::find(toc.bundles, name, &fb::TocBundle::name);
+    if (held == toc.bundles.end()) throw std::runtime_error("no bundle " + std::string(name) + " was made");
+    return mods::detail::list_bundle(store, made, game / "Data", *held, game).value();
 }
 
 void made(const fs::path& folder) {
@@ -458,10 +486,17 @@ void made(const fs::path& folder) {
     const auto listed = std::ranges::find(board.manifest.chunks, geometry.chunk, &fb::BundleAsset::guid);
     expect(listed != board.manifest.chunks.end() && std::ranges::any_of(toc.chunks, [&](const auto& one) { return one.guid == geometry.chunk; }),
            "the geometry is not in both lists the variant has it in");
-    const auto owners = owners_in(board.manifest.chunkMetadata);
-    expect(owners.size() == board.manifest.chunks.size(), "a chunk has no record");
-    if (listed != board.manifest.chunks.end() && owners.size() == board.manifest.chunks.size())
-        expect(owners[static_cast<std::size_t>(listed - board.manifest.chunks.begin())] == mods::detail::owner_hash(mesh_copy), "the geometry's record does not name the copy");
+    // Every chunk has its own record where the game looks for it, and is listed at the same place, where the merge does.
+    const auto records = records_in(board.manifest);
+    const auto recorded = [&](const fb::Guid& chunk, const std::string& owner, const fb::Guid& original) {
+        const auto held = records.find(chunk);
+        return held != records.end() && held->second == Record{mods::detail::owner_hash(owner), mip_of(original)};
+    };
+    expect(records.size() == board.manifest.chunks.size(), "a chunk has no record");
+    expect(std::ranges::is_sorted(board.manifest.chunks, {}, &fb::BundleAsset::guid), "the chunks are not listed in the order of their records");
+    for (const auto& one : theirs)
+        if (one.kind == AssetKind::chunk) expect(recorded(one.guid, one.name, one.guid), "the game's chunk of " + one.name + " has another's record");
+    expect(recorded(geometry.chunk, mesh_copy, guid(0x61)), "the geometry's record does not name the copy");
     expect(std::ranges::none_of(board.manifest.resources, [](const auto& one) { return one.name.ends_with("_deck_msk") && one.name != deck_mask; }),
            "a mask that nothing can name was copied");
 
@@ -504,6 +539,19 @@ void made(const fs::path& folder) {
     write_layer(folder / "other", wide(shipped, 0x71), {}, &layer);
     expect(mods::make_board_shape(game, folder / "again", folder / "made-again", made_up).id == shape.id, "the same models have another id");
     expect(mods::make_board_shape(game, folder / "other", folder / "made-other", made_up).id != shape.id, "other models have the same id");
+
+    // A mesh that is changed but still reads the game's own geometry has that chunk's record, though the variant lists a
+    // chunk of its own before it.
+    auto same_geometry = Bundles{{board_bundle, shipped.at(board_bundle)}};
+    asset(same_geometry, board_bundle, AssetKind::resource, deck_mesh).payload = mesh_set(guid(0x51), 16);
+    asset(same_geometry, board_bundle, AssetKind::resource, deck_mask).payload = texture(guid(0x41), 1);
+    same_geometry.at(board_bundle).push_back(chunk(guid(0x41), deck_mask, pixels(0x41)));
+    write_layer(folder / "same", same_geometry, {}, &layer);
+    const auto same_mesh = folder_name + mods::board_shape_asset(mods::make_board_shape(game, folder / "same", folder / "made-same", made_up).id, "deck_mesh");
+    const auto same_records = records_in(made_bundle(game, folder / "made-same", board_bundle).manifest);
+    expect(std::ranges::count_if(same_records, [&](const auto& one) {
+               return one.second == Record{mods::detail::owner_hash(same_mesh), mip_of(guid(0x51))};
+           }) == 1, "the game's geometry has another chunk's record in the copy");
 
     // What is more than a board's models is refused, and what is nothing is the game's board.
     auto depot = wide(shipped, 0x61);
