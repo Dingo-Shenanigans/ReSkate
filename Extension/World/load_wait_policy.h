@@ -14,13 +14,12 @@ inline constexpr float low_is_enough = 10.0f, textures_can_wait = 20.0f;
 // And until ground at the spot the skater goes to is enough: with loading at a stand still, and with the
 // rest still coming in.
 inline constexpr float ground_is_enough = 5.0f, ground_while_loading = 10.0f;
-// The longest limit, in seconds, of a wait that is shortened. The game gives more to what it knows to
-// be slow, such as the load of a map that asks for 180 s; those keep all of it. A wait with no limit
-// (0 or less) is shortened too: nothing else would end it.
+// Waits up to 60 s and waits with no limit use the teleport rules. Longer ones (up to 180 s
+// for some maps) use the separate limits for textures and stalled streaming below.
 inline constexpr float longest_limit = 60.0f;
 constexpr bool shortened(float limit) noexcept { return limit <= longest_limit; }
 
-// A wait with a longer limit keeps it for the map and its meshes: a slow PC can need all of it. Textures alone do not hold
+// A longer wait keeps its limit for the map and its meshes unless streaming stalls (stuck). Textures alone do not hold
 // the screen that long: with the video memory full, some never come in, and the screen stayed black over a map that was
 // there. `only_textures` as in quality_taken.
 inline constexpr float long_textures_can_wait = 30.0f;

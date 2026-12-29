@@ -174,6 +174,12 @@ int main() {
                 ended = ended || stuck(clock.still(), stuck_for, meshes, true, Ground::unknown);
             }
             check(!ended, "a slow PC that needs minutes for the meshes keeps its time");
+            clock.reset();
+            clock.step(0.1f, 1.0f, frame);
+            for (int i = 1; i <= 10; ++i) clock.step(0.1f + 0.0019f * static_cast<float>(i), 1.0f, 1.0f);
+            check(stuck(clock.still(), stuck_for, 0.119f, true, Ground::unknown), "less than two percentage points can count as a stall");
+            clock.step(0.121f, 1.0f, frame);
+            check(clock.still() == 0.0f, "more than two percentage points starts the clock again");
         }
         std::puts("load wait tests passed");
         return 0;
