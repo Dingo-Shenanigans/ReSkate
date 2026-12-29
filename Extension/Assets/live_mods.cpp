@@ -400,6 +400,15 @@ void apply_now() {
         merging = false;
         return;
     }
+    // Read both before publishing anything from this merge. A failed read leaves the last pair intact.
+    const auto patch = mods::engine_data_root() / L"Mods" / L".reskate";
+    std::string toc_problem;
+    auto tables = read_tables([&](const std::string &name) { return read_toc(patch / (name + ".toc"), toc_problem); });
+    if (!tables) {
+        set_status("could not apply: " + toc_problem, logging::Level::warning);
+        merging = false;
+        return;
+    }
     if (!left_out.empty())
         overlay::notify(overlay::NoticeLevel::warning, "Left out " + left_out,
                         "It could not be merged cleanly. The other mods were applied without it.");
@@ -447,22 +456,14 @@ void apply_now() {
     }
     known = screens;
     loading_screen::set_live_screens(std::move(screens));
-    // The game gets both between this level and the next one, not under the level it is playing (pending_tables.h).
-    // Kept before the reload is asked for below, so that load is the one that brings them in.
-    for (const auto *name : {"globals", "items"}) {
-        std::string toc_problem;
-        const auto file = mods::engine_data_root() / L"Mods" / L".reskate" / L"Win32" / (std::string(name) + ".toc");
-        PendingTable table{std::string("Win32/") + name, read_toc(file, toc_problem)};
-        if (table.bytes.empty()) {
-            toc_problem = std::string(name) + " was not refreshed: " + toc_problem;
-        } else if (!transitions_followed.load()) {
+    // Without the transition hook, hand over the complete pair here as before.
+    const bool defer = transitions_followed.load();
+    if (new_screen) tables->front().before = starting_server;
+    if (!defer) {
+        for (const auto &table : *tables) {
             toc_problem = hand_over(table);
-        } else {
-            if (new_screen && table.superbundle == "Win32/globals") table.before = starting_server;
-            std::lock_guard lock(state_mutex);
-            pending_tables.keep(std::move(table));
+            if (problem.empty()) problem = std::move(toc_problem);
         }
-        if (problem.empty()) problem = std::move(toc_problem);
     }
     // Only maps added or taken away: nothing in the level being played changed,
     // so it is not reloaded even when asked; the maps are there to load.
@@ -470,6 +471,7 @@ void apply_now() {
     bool needed = reload && changes_current_level(catalog, before);
     {
         std::lock_guard lock(state_mutex);
+        if (defer) pending_tables.keep(std::move(*tables));
         mods::variants_applied(catalog);
         needed = pending_levels.keep(mods::level_manifest_paths(catalog), needed);
         applied.emplace();

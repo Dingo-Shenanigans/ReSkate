@@ -1,5 +1,7 @@
 #pragma once
 #include <algorithm>
+#include <array>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -22,34 +24,44 @@ struct PendingTable {
     unsigned before{waiting_for_server};
 };
 
+// A live merge always produces both (mod_merge.cpp, launch_superbundles).
+using MergedTables = std::array<PendingTable, 2>;
+template <class Read> std::optional<MergedTables> read_tables(Read read) {
+    MergedTables tables{{{"Win32/globals", {}}, {"Win32/items", {}}}};
+    for (auto &table : tables) {
+        table.bytes = read(table.superbundle);
+        if (table.bytes.empty()) return std::nullopt;
+    }
+    return tables;
+}
+
 class PendingTables {
 public:
-    // Takes the place of an earlier merge's that the game never got: what could not wait in that one still cannot.
-    void keep(PendingTable table) {
-        const auto earlier = std::ranges::find(tables, table.superbundle, &PendingTable::superbundle);
-        if (earlier == tables.end()) {
-            tables.push_back(std::move(table));
-            return;
-        }
-        table.before = std::min(table.before, earlier->before);
-        *earlier = std::move(table);
+    // Replace only a whole merge. A loading screen the game has yet to see still needs globals early.
+    void keep(MergedTables tables) {
+        if (pending) tables.front().before = std::min(tables.front().before, pending->front().before);
+        pending = std::move(tables);
     }
-    // The ones to give the game now that the client is about to go to the state `next`, each once.
+    // Reserve the whole merge when the level starts, even if only globals goes in then.
+    // A merge published between the two states waits for the next level.
     std::vector<PendingTable> take(unsigned next) {
         std::vector<PendingTable> due;
         if (next != starting_server && next != waiting_for_server) return due;
-        for (auto at = tables.begin(); at != tables.end();) {
-            if (at->before > next) {
-                ++at;
-                continue;
-            }
-            due.push_back(std::move(*at));
-            at = tables.erase(at);
+        if (!current) current.swap(pending); // also handles a load first seen at Waiting for server
+        if (!current) return due;
+        auto &[globals, items] = *current;
+        if (!globals.bytes.empty() && globals.before <= next) {
+            due.push_back(std::move(globals));
+            globals = {};
+        }
+        if (next == waiting_for_server) {
+            due.push_back(std::move(items));
+            current.reset();
         }
         return due;
     }
 
 private:
-    std::vector<PendingTable> tables;
+    std::optional<MergedTables> pending, current;
 };
 }
