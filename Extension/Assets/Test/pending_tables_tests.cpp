@@ -1,6 +1,7 @@
 // When the game gets the tables of contents a live merge wrote (pending_tables.h): between two levels, never while
 // one is being played, loaded or left.
 #include "Extension/Assets/pending_tables.h"
+#include "Extension/Assets/pending_levels.h"
 #include <cstdio>
 #include <stdexcept>
 #include <string_view>
@@ -53,6 +54,23 @@ void a_new_loading_screen() {
     check(is(p.take(6), "Win32/globals", 'c'), "one that came late for it goes in with the rest");
 }
 
+void manifests() {
+    PendingLevels levels;
+    levels.keep({"first.json"}, true);
+    const auto first = levels.current();
+    check(first && first->reload && first->paths.front() == "first.json", "the manifest and reload go together");
+    // The read threw before finish: the next tick can try the same paths again.
+    check(levels.current() == first, "an interrupted update leaves the manifests pending");
+    levels.keep({"second.json"}, false);
+    check(!levels.finish(first), "a late read cannot take a newer apply's place");
+    const auto second = levels.current();
+    check(second && second->reload && second->paths.front() == "second.json", "the last paths keep the outstanding reload");
+    check(levels.finish(second) && !levels.current() && !levels.finish(second), "only one tick accepts the result");
+    levels.keep({}, false);
+    const auto empty = levels.current();
+    check(empty && empty->paths.empty() && !empty->reload && levels.finish(empty), "removing every map is an update too");
+}
+
 void applied_again() {
     PendingTables p;
     p.keep(table("Win32/globals", 'a', starting_server));
@@ -74,6 +92,7 @@ int main() {
         during_a_load();
         a_new_loading_screen();
         applied_again();
+        manifests();
         std::puts("pending tables tests passed");
         return 0;
     } catch (const std::exception& error) {

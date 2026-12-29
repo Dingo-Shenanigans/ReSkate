@@ -1,4 +1,5 @@
 #pragma once
+#include "pending_levels.h"
 #include "Engine/Vfs/mod_list.h"
 #include <filesystem>
 #include <optional>
@@ -26,12 +27,9 @@ namespace dingosdk::live_mods {
 // Re-reads mods.json and starts a merge of the enabled mods on a worker
 // thread. Returns what happened to the request; the outcome is logged.
 // With reload_level, the level being played is loaded again once the merge
-// finishes (see take_reload), so the change shows straight away; it is not
+// finishes (see level_manifests), so the change shows straight away; it is not
 // when only maps changed, which show up in the level list instead.
 std::string apply(bool reload_level = false);
-// True once per apply that asked to reload the level and needed to, after it
-// succeeded. Handed out together with take_level_manifests.
-bool take_reload();
 // The client is about to go to the state `next` (Engine/Game/World/client_state.h). Between two levels the game is
 // given the tables a live merge kept for it. On the client thread.
 void before_level_transition(unsigned next) noexcept;
@@ -68,9 +66,10 @@ bool placed_at_launch(const std::string& name);
 // Whether a mod folder holds maps and nothing else: level bundles and the two files maps
 // register themselves in (its layout and globals). Reads the folder; not cached.
 bool only_maps(const std::filesystem::path& directory);
-// reskate-levels.json of every mod a live apply left enabled, highest
-// priority first; handed out once per successful apply.
-std::optional<std::vector<std::filesystem::path>> take_level_manifests();
+// The latest apply's reskate-levels.json paths, highest priority first. Read them outside
+// the lock and accept the result only if no newer apply has taken its place.
+PendingLevels::Snapshot level_manifests();
+bool finish_level_manifests(const PendingLevels::Snapshot& read);
 // The folder of the mod in effect that registers the level `asset` (any case): the last live
 // apply's mods, else the launch's. Empty for a level no mod registers. Any thread.
 std::filesystem::path level_mod_directory(std::string_view asset);

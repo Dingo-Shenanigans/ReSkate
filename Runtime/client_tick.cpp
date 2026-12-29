@@ -1413,21 +1413,25 @@ void update_model(std::uintptr_t client, TickState& frame) {
     // A live mod apply hands over the destinations its mods declare. A map
     // being played that is no longer among them (its mod disabled or deleted)
     // cannot stay loaded: the player goes to San Van.
-    bool left_map{}, manifests_applied{};
-    if (auto manifests = dingosdk::live_mods::take_level_manifests()) {
-        manifests_applied = true;
-        auto next = read_custom_levels(*manifests);
+    bool left_map{}, manifests_applied{}, reload{};
+    if (const auto manifests = dingosdk::live_mods::level_manifests()) {
+        // An exception while reading leaves these paths available to the next update.
+        auto next = read_custom_levels(manifests->paths);
         const auto listed = [&](const dingosdk::CustomLevelManifest& set) {
             return std::ranges::any_of(set.levels, [&](const auto& level) { return equals(level.asset, description.lm_level); });
         };
-        left_map = !description.lm_level.empty() && listed(r.custom_levels) && !listed(next);
-        r.custom_levels = std::move(next);
-        dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::level,
-            "Custom-level destinations after the live mod apply: {}.", r.custom_levels.levels.size());
+        const bool removed = !description.lm_level.empty() && listed(r.custom_levels) && !listed(next);
+        if (dingosdk::live_mods::finish_level_manifests(manifests)) {
+            manifests_applied = true;
+            left_map = removed;
+            reload = manifests->reload;
+            r.custom_levels = std::move(next);
+            dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::level,
+                "Custom-level destinations after the live mod apply: {}.", r.custom_levels.levels.size());
+        }
     }
     // Handed out with the manifests: once the merge is in, load the level being
     // played again ("Apply and reload level"), or San Van when that map is gone.
-    const bool reload = dingosdk::live_mods::take_reload();
     // In a session the map is reloaded where the player is, as their own business: the session is
     // told first, so it neither ends (a guest) nor moves everyone (a host, or a server's admin, whose
     // "load" would change the server's map).

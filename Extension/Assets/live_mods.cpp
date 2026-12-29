@@ -36,11 +36,11 @@ using Attach = void *(*)(void *superbundle, unsigned kind, void *chunk, int mode
 using PrepareToc = void (*)(void *data);
 
 std::atomic<bool> merging{};
-std::atomic<bool> reload_after{}, reload_ready{};
+std::atomic<bool> reload_after{};
 std::mutex state_mutex;
 std::string last_status;
 Progress merge_progress; // under state_mutex, while merging
-std::optional<std::vector<std::filesystem::path>> pending_levels;
+PendingLevels pending_levels; // under state_mutex
 std::optional<std::vector<std::string>> applied; // set by a live apply; the launch's list before one
 // Each level the mods in effect register, and the folder of the mod that does: set by a live apply.
 std::optional<std::vector<std::pair<std::string, std::filesystem::path>>> applied_levels;
@@ -470,10 +470,8 @@ void apply_now() {
     const bool needed = reload && changes_current_level(catalog, before);
     {
         std::lock_guard lock(state_mutex);
-        // Set with the manifests, so the client tick sees both in one update.
-        if (needed) reload_ready = true;
         mods::variants_applied(catalog);
-        pending_levels = mods::level_manifest_paths(catalog);
+        pending_levels.keep(mods::level_manifest_paths(catalog), needed);
         applied.emplace();
         for (const auto &mod : catalog.mods) applied->push_back(mod.name);
         applied_levels.emplace();
@@ -523,7 +521,6 @@ std::string apply(bool reload_level) {
     return reload_level ? "Applying mods; the level reloads when they are ready, unless only maps changed."
                         : "Applying mods; they take effect at the next level load.";
 }
-bool take_reload() { return reload_ready.exchange(false); }
 void before_level_transition(unsigned next) noexcept {
     try {
         transitions_followed = true;
@@ -606,9 +603,13 @@ bool placed_at_launch(const std::string &name) {
     const auto named = [&](const mods::Mod &mod) { return _stricmp(mod.name.c_str(), name.c_str()) == 0; };
     return std::ranges::any_of(launch.mods, named);   // (a mod disabled at launch is in no part of the patch)
 }
-std::optional<std::vector<std::filesystem::path>> take_level_manifests() {
+PendingLevels::Snapshot level_manifests() {
     std::lock_guard lock(state_mutex);
-    return std::exchange(pending_levels, std::nullopt);
+    return pending_levels.current();
+}
+bool finish_level_manifests(const PendingLevels::Snapshot& read) {
+    std::lock_guard lock(state_mutex);
+    return pending_levels.finish(read);
 }
 std::filesystem::path level_mod_directory(std::string_view asset) {
     const auto same = [&](const std::string &level) {
