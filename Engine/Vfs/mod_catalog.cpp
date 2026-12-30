@@ -976,11 +976,13 @@ Catalog load_catalog(const std::filesystem::path& data_root, const MergeObserver
 }
 
 const Catalog& catalog(const MergeObserver& observe) noexcept {
-    static const Catalog value = [&] {
-        auto loaded = load_catalog(engine_data_root(), observe);
-        board_shapes_are(loaded);
-        return loaded;
+    static const Catalog value = load_catalog(engine_data_root(), observe);
+    // (Here, so that it is told however the catalogue was come by: without it no board has a deck of its own.)
+    static const bool told = [] {
+        board_shapes_are(value);
+        return true;
     }();
+    (void)told;
     return value;
 }
 
