@@ -324,6 +324,8 @@ struct SimulatedActors {
     bool refused{}; // the game does not make or keep it
     unsigned refusals{};
     unsigned boards{}; // made on their own, for a skater that was there already
+    bool board_refused{}, board_failed{}; // the game fails to make one; not tried again for this skater
+    unsigned board_tries{};
     SkaterModels models{45, 14, false, {}};
     unsigned looks{}, said{}; // looks at its models, and those that asked for names to say them
 };
@@ -360,9 +362,14 @@ bool show_remote(std::uintptr_t, std::uintptr_t, const NativeFrame &local, const
         actor.board = !pose.board.empty();
         actor.local = local.entity;
         ++actor.spawns;
-    } else if (!actor.board && !pose.board.empty() && mode == ActorMode::show) {
-        actor.board = true;
-        ++actor.boards;
+    } else if (!actor.board && !actor.board_failed && !pose.board.empty() && mode == ActorMode::show) {
+        ++actor.board_tries;
+        if (actor.board_refused) {
+            actor.board_failed = true;
+        } else {
+            actor.board = true;
+            ++actor.boards;
+        }
     }
     shown_root = pose.root.position[0];
     shown_at = now_us();
@@ -370,7 +377,7 @@ bool show_remote(std::uintptr_t, std::uintptr_t, const NativeFrame &local, const
 }
 void remove_remote(std::uintptr_t, const char *reason) noexcept {
     auto &actor = actors.current();
-    actor.skater = actor.board = false;
+    actor.skater = actor.board = actor.board_failed = false;
     actor.reason = reason;
     actor.removed_player = peer_player_id;
 }
@@ -380,6 +387,7 @@ std::uint64_t remote_board_pose_updates() noexcept { return 0; }
 NativeAnimationStats remote_animation_stats() noexcept { return {}; }
 std::uintptr_t remote_skater_entity() noexcept { return actors.current().skater ? 1u : 0u; }
 std::uintptr_t remote_board_entity() noexcept { return actors.current().board ? 2u : 0u; }
+std::uint64_t remote_board_tries() noexcept { return actors.current().board_tries; }
 std::uint64_t remote_skater_generation() noexcept { return 0; }
 void note_remote_distance(float) noexcept {}
 void update_native_party(std::uintptr_t, const PartyRoster &, unsigned, bool) noexcept {}
@@ -866,8 +874,9 @@ void skater_turn_checks() {
     outfit.appearance = {{skater_recipe_key, 2, {}, {{1, "Outfit", {}}}},
                          {board_recipe_key, 1, {}, {{2, "Deck", {}}}}};
     check(one.appearance.push(outfit) && two.appearance.push(outfit), "An outfit was rejected");
-    const auto made = [&] { return first.spawns + first.boards + other.spawns + other.boards; };
-    // A frame with fresh poses of both players: at most one creation, whatever happens.
+    // (A board that fails was a creation too.)
+    const auto made = [&] { return first.spawns + first.board_tries + other.spawns + other.board_tries; };
+    // A frame with fresh poses of both players: at most one creation begun, whatever happens.
     const auto frame = [&](std::uint64_t t) {
         ++at.sequence;
         at.time_us = start + t;
@@ -896,24 +905,6 @@ void skater_turn_checks() {
     for (std::uint64_t i = 2, wait = 3 * second; i < replaced.size(); ++i, wait *= 2)
         check(replaced[i] - replaced[i - 1] >= wait && replaced[i] - replaced[i - 1] <= wait + 3 * step,
               "Repeated losses were not made up for further and further apart");
-    // Left alone it comes back after its wait, and a loss much later is a first one again.
-    for (const auto until = t + 60 * second; t < until; t += step) frame(t);
-    check(one.visible && first.spawns == 6, "A skater left alone did not come back and stay");
-    first.skater = false;
-    frame(t += step);
-    check(one.visible && first.spawns == 7, "A loss after a long while had to wait");
-    // Another local skater ends the wait: it says nothing of how the next one will do.
-    first.skater = false;
-    frame(t += step);
-    frame(t += step);
-    check(!one.visible && one.next_spawn > start + t, "A second loss in a row had no wait");
-    ++tick_frame.entity;
-    frame(t += step);
-    frame(t += step);
-    check(one.visible && two.visible && first.spawns == 8 && other.spawns == 2, "A new local skater waited for the old one's losses");
-
-    // Out of range and back at 10 m/s, inside again 4.8 s after going, with the distance looked at
-    // every half second as in the game. Whatever the frame rate, nothing is taken down.
     const auto distance = s.player_distance;
     s.player_distance = 75.f;
     auto &metres = tick_frame.pose.root.position[0];
@@ -926,6 +917,35 @@ void skater_turn_checks() {
         metres = 200.f;
         while (!one.distance_remove_at || !two.distance_remove_at) frame(t += step);
     };
+    // Left alone it comes back after its wait and stays. After that long its losses are forgotten, for
+    // the skater made after a time out of range as well.
+    for (const auto until = t + 60 * second; t < until; t += step) frame(t);
+    check(one.visible && first.spawns == 6, "A skater left alone did not come back and stay");
+    leave();
+    while (one.distance_remove_at || two.distance_remove_at) frame(t += step);
+    check(!first.skater && !other.skater, "A skater out of range for five seconds was kept");
+    settle();
+    check(first.spawns == 7 && other.spawns == 2, "The players were not made once each after their time out of range");
+    first.skater = false;
+    frame(t += step);
+    check(one.visible && first.spawns == 8, "A loss after a time out of range brought back an old wait");
+    // And a loss of the very skater that was up that long is a first one again.
+    for (const auto until = t + 40 * second; t < until; t += step) frame(t);
+    first.skater = false;
+    frame(t += step);
+    check(one.visible && first.spawns == 9, "A loss after a long while had to wait");
+    // Another local skater ends the wait: it says nothing of how the next one will do.
+    first.skater = false;
+    frame(t += step);
+    frame(t += step);
+    check(!one.visible && one.next_spawn > start + t, "A second loss in a row had no wait");
+    ++tick_frame.entity;
+    frame(t += step);
+    frame(t += step);
+    check(one.visible && two.visible && first.spawns == 10 && other.spawns == 3, "A new local skater waited for the old one's losses");
+
+    // Out of range and back at 10 m/s, inside again 4.8 s after going, with the distance looked at
+    // every half second as in the game. Whatever the frame rate, nothing is taken down.
     for (const unsigned rate : {45u, 60u, 75u, 165u}) {
         settle();
         const auto spawns = made();
@@ -969,6 +989,22 @@ void skater_turn_checks() {
     check(first.boards + other.boards == boards + 1, "Not one board in the frame after the black screen");
     frame(t += step);
     check(first.board && other.board && first.boards + other.boards == boards + 2, "The second board was not made in the next frame");
+
+    // Boards the game fails to make take their turns too, and neither costs a player their skater.
+    first.board = other.board = false;
+    first.board_refused = other.board_refused = true;
+    const auto tries = first.board_tries + other.board_tries;
+    frame(t += step);
+    check(first.board_tries + other.board_tries == tries + 1, "A board that failed did not take the frame's turn");
+    check(one.visible && two.visible, "A board that failed cost a player their skater");
+    frame(t += step);
+    check(first.board_failed && other.board_failed && first.board_tries + other.board_tries == tries + 2,
+          "The second board was not tried in the next frame");
+    frame(t += step);
+    check(one.visible && two.visible && first.board_tries + other.board_tries == tries + 2 &&
+              first.spawns + other.spawns == skaters,
+          "A board that failed was tried again, or its skater made again");
+    first.board_refused = other.board_refused = first.board_failed = other.board_failed = false;
 
     // The colours an item had are kept with the kept skater, and go with it.
     settle();

@@ -113,7 +113,9 @@ struct Peer {
     // too often, given up), and since when it has been shown.
     unsigned render_failures{};
     std::uint64_t shown_since{};
-    unsigned losses{}; // how often in a row the game took it away within 30 s of making it
+    // How often in a row the game took it away within 30 s of making it, since one of theirs was last up
+    // for 30 s on end.
+    unsigned losses{};
     ModelWatch models; // whether it has anything to draw
     // An out-of-range skater is hidden until this time (microseconds), then released. Zero otherwise.
     std::uint64_t distance_remove_at{};

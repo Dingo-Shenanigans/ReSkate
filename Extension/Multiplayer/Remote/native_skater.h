@@ -35,6 +35,9 @@ std::uint64_t remote_board_pose_updates() noexcept;
 NativeAnimationStats remote_animation_stats() noexcept;
 std::uintptr_t remote_skater_entity() noexcept;
 std::uintptr_t remote_board_entity() noexcept;
+// How often the making of the current slot's board was begun, whatever came of it: from there on it is
+// a heavy native pass. Client thread.
+std::uint64_t remote_board_tries() noexcept;
 // Changes whenever the current slot's actor is created, removed or destroyed.
 std::uint64_t remote_skater_generation() noexcept;
 // Client thread. Installs the shared animation/destruction hooks without

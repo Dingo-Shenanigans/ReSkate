@@ -911,19 +911,22 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                     if (placed.skater.empty()) elsewhere.reset();
                 }
                 // A skater that is there is shown whatever else happens. A board it is missing is a
-                // heavy pass of its own, which waits as a new skater does.
-                const bool had_board = remote_board_entity() != 0;
+                // heavy pass of its own, which waits as a new skater does. One that fails has had its
+                // turn as well: the native work was done.
+                const auto board_tries = remote_board_tries();
                 const bool may_make = spawning || (!new_skaters_wait && !native_pass);
                 p.visible = show_remote(s.base, client, local,
                                         hidden ? out_of_sight(p.render_pose)
                                         : spot ? moved_by(p.render_pose, *spot)
                                         : elsewhere ? placed : p.render_pose,
                                         p.native_status, may_make ? ActorMode::show : ActorMode::show_existing);
-                if (!spawning && !had_board && remote_board_entity()) take_pass();
+                if (!spawning && remote_board_tries() != board_tries) take_pass();
                 if (p.visible) {
                     if (spawning) p.models.start(now);
                     if (!was_visible) p.shown_since = now;
-                    else if (now - p.shown_since >= steady_us) p.render_failures = 0;
+                    // (The losses here too, not only when the next one is counted: by then they may have
+                    // another skater, made after a time out of range, whose age says nothing of this one.)
+                    else if (now - p.shown_since >= steady_us) p.render_failures = p.losses = 0;
                 }
                 const auto distance = nearest_distance(p, local, view);
                 // (Placed, they are drawn every frame: the place may move every frame.)

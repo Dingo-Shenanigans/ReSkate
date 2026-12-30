@@ -109,6 +109,7 @@ struct Remote {
     // A skateboard that went away is not created again before this: one creation is a heavy
     // native pass, and a player's board may come and go with every pose.
     ULONGLONG next_board_create{};
+    std::uint64_t board_tries{}; // remote_board_tries()
     bool board_failed{};
     std::string board_issue;
     std::string board_status;

@@ -613,6 +613,9 @@ std::uintptr_t remote_skater_entity() noexcept {
 std::uintptr_t remote_board_entity() noexcept {
     return watched().board[peer_slot].load(std::memory_order_acquire);
 }
+std::uint64_t remote_board_tries() noexcept {
+    return remote().board_tries;
+}
 std::uint64_t remote_skater_generation() noexcept {
     return remote().generation.load(std::memory_order_acquire);
 }

@@ -343,6 +343,7 @@ std::string show_board(std::uintptr_t base, const NativeFrame &local, const Pose
             if (!local_board.entity || local_board.entity != local.board_entity)
                 return "Waiting for the local skateboard blueprint.";
             const auto blueprint = read_native_board_blueprint(readable, base, local_board.entity);
+            ++r.board_tries; // (Before the heavy part, so that one that fails counts too.)
             CreationScope creation(base);
             const auto entity = create_actor(base, r.parent, blueprint, pose.board.front(), &creation.list);
             require(entity && entity != local_board.entity && entity != r.entity,
