@@ -50,6 +50,14 @@ int main() {
         constexpr float frame = 0.125f;
         {
             WaitClock clock;
+            check(!wants_cover(clock.step(false, frame)), "no loading screen while nothing holds the picture");
+            float total{};
+            for (int i = 0; i < 15; ++i) total = clock.step(true, frame);
+            check(!wants_cover(total), "nor over a teleport that is done in a moment");
+            check(wants_cover(clock.step(true, frame)), "a black screen of 2 s gets one");
+        }
+        {
+            WaitClock clock;
             check(clock.step(false, frame) == 0.0f, "nothing waits");
             float total{};
             for (int i = 0; i < 64; ++i) total = clock.step(true, frame);

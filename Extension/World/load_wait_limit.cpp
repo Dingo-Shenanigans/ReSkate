@@ -7,6 +7,7 @@
 #include "Engine/Game/Build/20260929/load_waits.h"
 #include "Extension/Profile/local_profile_runtime.h"
 #include <Windows.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -43,6 +44,13 @@ std::array<Address, holders.size()> pending{}; // each holder's wait while it is
 bool lowered{};                                // this black screen's waits took less than they asked for
 
 std::atomic<Address> flow{}; // the manager, once its update ran; holding() asks it too
+
+// For covered(): the seconds the screen has been held, 0 while it is not, the share of the meshes loaded, and when the
+// update said so. The update runs every frame, so one that has said nothing for longer than `cover_fresh` holds no screen
+// any more (the level went); a frame that takes long in the middle of a load is no reason to take the screen down.
+std::atomic<float> cover_seconds{}, cover_meshes{};
+std::atomic<std::uint64_t> cover_at{};
+constexpr std::uint64_t cover_fresh = 3000; // ms
 
 std::mutex destination_mutex;
 Destination destination; // under destination_mutex
@@ -214,8 +222,8 @@ __declspec(noinline) void note(Address manager, float seconds, bool timed_out) n
 }
 
 // The waits with a longer limit, a map's load: they keep it, but for textures alone (long_quality_taken) and for
-// loading that gets no further (stuck).
-void update_longer(Address manager, float seconds) {
+// loading that gets no further (stuck). Returns the seconds such a wait has held the screen, 0 while none does.
+float update_longer(Address manager, float seconds) {
     static WaitClock held;
     static StallClock shares_held;
     static bool taken{};
@@ -234,12 +242,12 @@ void update_longer(Address manager, float seconds) {
         // (A wait can also be dropped before it is over: that is forgotten with its black screen, as in update.)
         taken = taken && !ended && total > 0.0f;
         shares_held.reset();
-        return;
+        return 0.0f;
     }
     const auto meshes = meshes_loaded();
     shares_held.step(meshes, textures_loaded(), seconds);
     const auto stopped = stuck(shares_held.still(), long_stuck_for, meshes, only_streaming_behind(manager), Ground::unknown);
-    if (total < long_textures_can_wait && !stopped) return;
+    if (total < long_textures_can_wait && !stopped) return total;
     const auto only_textures = only_textures_behind(manager);
     const Lock lock(manager);
     for (const auto& holder : holders) {
@@ -250,13 +258,14 @@ void update_longer(Address manager, float seconds) {
         taken = taken || now < quality;
         quality = now;
     }
+    return total;
 }
 
 void update(Address manager, float seconds) {
     original(manager, seconds);
     if (!manager) return;
     flow.store(manager, std::memory_order_release);
-    update_longer(manager, seconds);
+    const auto longer = update_longer(manager, seconds);
     bool waiting{}, ended{}, timed_out{};
     std::uint32_t begun{}; // a bit for each holder whose wait is new
     {
@@ -276,6 +285,10 @@ void update(Address manager, float seconds) {
         }
     }
     const auto total = waited.step(waiting, seconds);
+    const auto held = (std::max)(waiting ? total : 0.0f, longer);
+    if (held > 0.0f) cover_meshes.store(meshes_loaded(), std::memory_order_relaxed);
+    cover_seconds.store(held, std::memory_order_relaxed);
+    cover_at.store(GetTickCount64(), std::memory_order_release);
     std::optional<Destination::Point> going;
     {
         const std::lock_guard lock(destination_mutex);
@@ -332,6 +345,12 @@ std::string holding() {
     }
     const auto parts = behind(manager);
     return text + "; short of high: " + (parts.empty() ? std::string("nothing") : parts) + "; mesh streaming: " + mesh_state();
+}
+
+std::optional<Cover> covered() noexcept {
+    const auto said = cover_at.load(std::memory_order_acquire);
+    if (!said || GetTickCount64() - said > cover_fresh || !wants_cover(cover_seconds.load(std::memory_order_relaxed))) return std::nullopt;
+    return Cover{cover_meshes.load(std::memory_order_relaxed)};
 }
 
 void going_to(const std::array<float, 3>& spot) noexcept {

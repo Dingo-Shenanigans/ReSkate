@@ -2,6 +2,7 @@
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Profiling/profiler.h"
 #include "overlay_internal.h"
+#include "loading_cover.h"
 #include "Extension/Trainer/trainer_page.h"
 #include "Extension/UI/Overlay/game_images.h"
 #include "plugin_overlay.h"
@@ -814,6 +815,7 @@ void render(IDXGISwapChain* presented, UINT flags) {
     const bool mod_apply_frame = mod_apply_card_pending();
     const bool game_text_frame = game_text_pending();
     const bool skate_hud_frame = skate_hud_pending();
+    const bool loading_frame = loading_cover_pending();
     const bool nametag_frame = nametags_pending();
     const bool plugins_frame = plugins_pending();
     const bool item_browser_frame = item_browser_pending();
@@ -844,7 +846,7 @@ void render(IDXGISwapChain* presented, UINT flags) {
         }
         // Hidden, the overlay still draws while a notice or chat line is on screen.
         if (s.loaded_notice_posted && !notices_pending() && !chat_frame && !game_text_frame && !skate_hud_frame &&
-            !nametag_frame && !plugins_frame && !item_browser_frame && !perf_frame && !hub_frame && !map_download_frame && !mod_apply_frame && !look_frame &&
+            !loading_frame && !nametag_frame && !plugins_frame && !item_browser_frame && !perf_frame && !hub_frame && !map_download_frame && !mod_apply_frame && !look_frame &&
             !shader_frame && !viewmodel_frame && !grab_frame) return;
     } else if (!s.ui_was_interactive) {
         s.ui_was_interactive = true;
@@ -918,6 +920,8 @@ void render(IDXGISwapChain* presented, UINT flags) {
         draw_game_text();
         draw_skate_hud();
     }
+    // Over what is drawn on the world, which is not to be seen then, and under everything the player can open.
+    if (loading_frame) draw_loading_cover();
     draw_hub_page();
     draw_plugins();
     draw_perf_hud();

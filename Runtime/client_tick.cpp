@@ -2,6 +2,7 @@
 #include "Extension/Input/native_menu_observation.h"
 #include "Extension/UI/Overlay/gpu_diagnostics.h"
 #include "Extension/UI/Overlay/input_capture.h"
+#include "Extension/UI/Overlay/loading_cover.h"
 #include "Extension/Rendering/plugin_effects.h"
 #include "runtime_internal.h"
 #include "mesh_pool_policy.h"
@@ -1938,6 +1939,29 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
                 dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::level,
                                        "Loading screen or menu still up {:.0f} s after the map came in: {}.", static_cast<double>(now - level_since) / 1000.0,
                                        dingosdk::load_wait_limit::holding());
+            }
+        } catch (...) {}
+        // The picture is black for as long as the game holds it: past a moment, a loading screen goes over it.
+        try {
+            static dingosdk::overlay::LoadingCover cover;
+            static std::uint64_t next_look{};
+            if (const auto held = dingosdk::load_wait_limit::covered()) {
+                // (The session's model is a copy of everyone in it: once a second is often enough for the text.)
+                if (const auto now = GetTickCount64(); now >= next_look) {
+                    next_look = now + 1000;
+                    const auto mp = dingosdk::multiplayer::model();
+                    const bool session = mp.active && !mp.echo && (mp.hosting || mp.connected);
+                    {
+                        std::lock_guard lock(r.mutex); // (the name its mod gives the map, as the menus show it)
+                        cover.map = dingosdk::world_destination_name(session && !mp.map.empty() ? mp.map : r.multiplayer_map, r.model.levels);
+                    }
+                    cover.skaters = session ? static_cast<int>(std::ranges::count_if(mp.roster, [](const auto& player) { return player.visible; })) : 0;
+                }
+                cover.models = held->models;
+                dingosdk::overlay::set_loading_cover(cover);
+            } else if (next_look) {
+                next_look = 0;
+                dingosdk::overlay::set_loading_cover(std::nullopt);
             }
         } catch (...) {}
         dingosdk::spotify_station::set_music_screen(menu);

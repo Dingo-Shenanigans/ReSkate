@@ -199,4 +199,9 @@ inline constexpr float some_meshes = 0.1f;
 constexpr bool stuck(float still, float needed, float meshes, bool only_streaming, Ground ground) noexcept {
     return still >= needed && meshes >= some_meshes && only_streaming && ground != Ground::missing;
 }
+
+// Whether a black screen has been up long enough for ReSkate's loading screen to go over it (load_wait_limit.h, covered).
+// A teleport that is done in a moment shows none.
+inline constexpr float cover_after = 2.0f;
+constexpr bool wants_cover(float waited) noexcept { return waited >= cover_after; }
 }
