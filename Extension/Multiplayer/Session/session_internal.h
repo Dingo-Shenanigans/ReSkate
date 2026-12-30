@@ -110,6 +110,7 @@ struct Peer {
     std::uint64_t next_spawn{};
     // Near enough to be shown as a skater; and whether a pose has placed them yet.
     bool shown_wanted = true, placed{};
+    bool render_hidden{}; // Still has an actor, drawn out of sight.
     ReceiveBudget budget;
     PoseBuffer poses;
     Pose render_pose;
@@ -424,7 +425,7 @@ inline void trim_slots(Session &s) {
 // Runs fn(peer) for each slot below used_slots with that slot selected for the native adapters.
 template <class F> void each_active_peer(Session &s, F &&fn) {
     for (std::size_t slot = 0; slot < s.used_slots; ++slot) {
-        const PeerScope scope(slot);
+        const PeerScope scope(slot, s.peers[slot].member.id);
         fn(s.peers[slot]);
     }
 }

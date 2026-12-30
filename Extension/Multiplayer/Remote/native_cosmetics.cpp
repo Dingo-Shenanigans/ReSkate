@@ -1,5 +1,6 @@
 #include "native_cosmetics.h"
 #include "native_cosmetics_layout.h"
+#include "remote_timing.h"
 #include "stand_ins.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/memory.h"
@@ -230,8 +231,11 @@ void apply_cosmetic_recipe(std::uintptr_t base, std::uintptr_t entity, std::uint
                  "Native cosmetic copy function differs.");
     BorrowedCosmeticRecipe borrowed(usable);
     put(c + 0x134, std::uint32_t{0}); // Explicit recipe; native mode update unsubscribes the local model.
-    reinterpret_cast<void (*)(std::uintptr_t, const NativeCosmeticRecipe *)>(
-        base + addr::native_cosmetics::recipe_copy)(c, &borrowed.value);
+    {
+        const RemoteStep call(recipe.key == board_recipe_key ? "board recipe_copy" : "skater recipe_copy");
+        reinterpret_cast<void (*)(std::uintptr_t, const NativeCosmeticRecipe *)>(
+            base + addr::native_cosmetics::recipe_copy)(c, &borrowed.value);
+    }
     // The native copy owns strings and all arrays after this call. Its dirty
     // flags schedule the normal mesh/appearance update, including mode cleanup.
     memory.check(memory.get<std::uint32_t>(c, 0x13c) == 2 && memory.get<std::uint8_t>(c, 0x10a) == 1 &&

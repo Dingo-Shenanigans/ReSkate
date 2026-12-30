@@ -33,6 +33,7 @@
 #include "Extension/Skater/no_bail.h"
 #include "Extension/Skater/physics_tuning.h"
 #include "Extension/Multiplayer/Remote/remote_collision.h"
+#include "Extension/Multiplayer/Remote/remote_timing.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Text/word_filter.h"
 #include "Engine/Game/Multiplayer/session_tools.h"
@@ -77,9 +78,9 @@ unsigned player_count(const Session &s) {
 }
 void reset_peer(Session &s, std::size_t slot) {
     remove_remote_network_objects(s.peers[slot].member.id, s.peers[slot].member.epoch);
-    const PeerScope scope(slot);
+    const PeerScope scope(slot, s.peers[slot].member.id);
     update_player_ui(s.base, nullptr, {});
-    remove_remote(s.base);
+    remove_remote(s.base, "peer reset");
     s.peers[slot] = {};
 }
 void stop(Session &s, std::string reason) {
@@ -519,7 +520,7 @@ void tick_skater_copy(std::uintptr_t base, std::uintptr_t client, bool ready, bo
     }
     const PeerScope scope(copy_slot);
     const auto drop = [&] {
-        if (c.made) remove_remote(base);
+        if (c.made) remove_remote(base, "local copy stopped");
         c.made = false;
         c.dressed.reset();
         c.dressed_generation = 0;
@@ -600,6 +601,7 @@ std::uint64_t far_sample_interval(const Peer &p, float distance) {
 }
 void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::uint64_t now) {
     if (!world_playing(s, local)) return;
+    const auto started = now_us();
     const auto view = latest_game_view();
     // ReSkate's nametags and chat bubbles: every shown player, placed above their head
     // each frame.
@@ -744,6 +746,7 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
     // Hidden on this screen: by the running throwdown's match, by a plugin (reskate.session.hide), or
     // because the local player ignores them.
     const auto hidden_here = [&s](std::uint64_t id) { return throwdowns::kit::hidden(id) || plugin_feed::hidden(id) || ignored(s, id); };
+    const auto peers_at = now_us();
     each_active_peer(s, [&](Peer &p) {
         // A dedicated server has no skater to show.
         if (!p.member.id || (dedicated_host(s) && p.member.id == s.host_id))
@@ -822,6 +825,10 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                                         p.visible && !hidden && !elsewhere && s.mode != Mode::echo && s.local_player_collision &&
                                             p.player_collision && reach2 < 40.f * 40.f,
                                         now);
+                if (p.visible && hidden && (!was_visible || !p.render_hidden))
+                    logging::log(logging::Level::debug, logging::Channel::runtime,
+                                 "Multiplayer: remote skater hidden, player={}, slot={} (actor kept).", p.member.id, peer_slot);
+                p.render_hidden = p.visible && hidden;
                 if (p.visible && hidden) {
                     // Keeps the actor and its cosmetics; no sound, nametag or spectate position.
                     stop_remote_audio();
@@ -849,11 +856,11 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                     }
                 } else {
                     p.render_failed = true;
-                    remove_remote(s.base);
+                    remove_remote(s.base, "render failed");
                 }
             } else {
                 if (was_visible) {
-                    remove_remote(s.base);
+                    remove_remote(s.base, !sampled && !held ? "no pose data" : !p.appearance.value() ? "no outfit data" : "too far");
                     p.next_spawn = now + 3000000;
                 }
                 p.native_status = !p.shown_wanted ? "Further away than players are shown."
@@ -870,6 +877,7 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
         update_developer_board(s.base, p.visible ? remote_board_entity() : 0, developer_id(p),
                                remote_skater_generation(), p.developer_board, item_styles(s, p));
         if (!p.visible) {
+            p.render_hidden = false;
             stop_remote_audio();
             p.presented_audio.reset();
             p.next_audio_update = 0;
@@ -880,6 +888,7 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
             }
         }
     });
+    const auto publish_at = now_us();
     // The local player's own lines, above their own skater, when asked for. The typing
     // preview uses the same three-second window other players see, and shows even when
     // own chat lines are hidden.
@@ -986,6 +995,13 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                                 local.ready ? std::optional(local.pose.root.position) : std::nullopt,
                                 names, bubbles, s.chat_bubbles_distance, s.nametag_distance,
                                 s.nametag_dots);
+    // A crowd can cost a frame even when no single player's work reached the threshold.
+    const auto end = now_us();
+    if (end - started > slow_render_us)
+        logging::log(logging::Level::warning, logging::Channel::runtime,
+                     "Multiplayer render: total={:.2f} ms, setup={:.2f}, players={:.2f}, plugins and labels={:.2f} ms.",
+                     static_cast<double>(end - started) / 1000.0, static_cast<double>(peers_at - started) / 1000.0,
+                     static_cast<double>(publish_at - peers_at) / 1000.0, static_cast<double>(end - publish_at) / 1000.0);
 }
 } // namespace
 void note_player_input() noexcept { note_input(); }

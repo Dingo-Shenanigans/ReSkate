@@ -5,6 +5,7 @@
 #include "native_audio.h"
 #include "puppet_cost.h"
 #include "remote_collision.h"
+#include "remote_timing.h"
 #include "stand_ins.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Vfs/board_shapes.h"
@@ -216,13 +217,17 @@ std::uintptr_t create_actor(std::uintptr_t base, std::uintptr_t parent, std::uin
     std::memcpy(descriptor.data() + 0x158, &creation_list, sizeof(creation_list));
     std::array<std::uintptr_t, 3> result{};
     using Create = void *(*)(void *, void *, std::uintptr_t, std::uintptr_t, std::uintptr_t);
-    reinterpret_cast<Create>(base + entities::create_entity)(result.data(), descriptor.data(), blueprint, 0, 0);
+    {
+        const RemoteStep call(creation_list ? "board create_entity" : "skater create_entity");
+        reinterpret_cast<Create>(base + entities::create_entity)(result.data(), descriptor.data(), blueprint, 0, 0);
+    }
     // The result temporarily retains its sublevel, as in the original caller.
     if (result[1])
         reinterpret_cast<void (*)(std::uintptr_t)>(base + entities::release_reference)(result[1]);
     return result[0];
 }
 void spawn(std::uintptr_t base, const NativeFrame &local) {
+    const RemoteStep timing("create skater");
     auto &r = remote();
     install(base);
     require(GetCurrentThreadId() == shared().engine_thread, "Remote spawn must run on the client thread.");
@@ -237,8 +242,8 @@ void spawn(std::uintptr_t base, const NativeFrame &local) {
     const auto source = find_source(base, local.context, local.entity);
     logging::log(
         logging::Level::info, logging::Channel::runtime,
-        "Multiplayer: creating a remote skater; local entity={:#x}, parent={:#x}, captured bones={}.",
-        local.entity, source.parent, local.pose.skater.size());
+        "Multiplayer: creating a remote skater; local entity={:#x}, parent={:#x}, captured bones={}, slot={}.",
+        local.entity, source.parent, local.pose.skater.size(), peer_slot);
     const auto created = create_actor(base, source.parent, source.blueprint, local.pose.root);
     require(created && created != local.entity, "Engine did not create an independent remote skater.");
     puppet_cost::forget_skater();
@@ -272,7 +277,10 @@ void spawn(std::uintptr_t base, const NativeFrame &local) {
     // Disable physics above, before those callbacks can create simulation state.
     using InitializePlacement = void (*)(std::uintptr_t, const void *, std::uintptr_t, std::uint8_t);
     alignas(16) const auto matrix = to_matrix(local.pose.root);
-    reinterpret_cast<InitializePlacement>(base + entities::initialize_placement)(r.entity, matrix.data(), 0, 1);
+    {
+        const RemoteStep call("skater initialize_placement");
+        reinterpret_cast<InitializePlacement>(base + entities::initialize_placement)(r.entity, matrix.data(), 0, 1);
+    }
     require((read<std::uint32_t>(r.entity, 0x28) & 8) != 0 && ptr(r.entity, 0x628) == r.component,
             "Remote skater initialization did not finish.");
     require(!ptr(r.entity, 0xf8) && !ptr(r.component, 0x70) && read<std::uint8_t>(r.component, 0xc7) == 1 &&
@@ -309,9 +317,10 @@ void remove_board(std::uintptr_t base) {
     if (entity && shared().hooks && GetCurrentThreadId() == shared().engine_thread &&
         ptr(entity) == base + addr::engine::board_entity_vtable && ptr(entity, 0x20) == r.context &&
         ptr(entity, 0x40) == parent) {
-        if (std::string damage; destroy_reaches_code(base, entity, parent, damage))
+        if (std::string damage; destroy_reaches_code(base, entity, parent, damage)) {
+            const RemoteStep call("board original_destroy");
             shared().original_destroy(entity, parent);
-        else
+        } else
             note_damaged_destroy("board", entity, damage);
     }
 }
@@ -329,6 +338,7 @@ std::string show_board(std::uintptr_t base, const NativeFrame &local, const Pose
         }
         if (!r.board_entity) {
             if (GetTickCount64() < r.next_board_create) return "Waiting to show the skateboard again.";
+            const RemoteStep timing("create board");
             const auto local_board = read_native_board(readable, base, local.entity);
             if (!local_board.entity || local_board.entity != local.board_entity)
                 return "Waiting for the local skateboard blueprint.";
@@ -349,10 +359,16 @@ std::string show_board(std::uintptr_t base, const NativeFrame &local, const Pose
             // Set it before initialization; no live/local body is ever copied.
             const std::uint8_t disabled = 1;
             require(write(r.board_component + 0x7d, &disabled, 1), "Cannot disable skateboard physics.");
-            creation.initialize(entity, local.context, local.entity, local_board.entity);
+            {
+                const RemoteStep call("board creation.initialize");
+                creation.initialize(entity, local.context, local.entity, local_board.entity);
+            }
             alignas(16) const auto matrix = to_matrix(pose.board.front());
             using InitializePlacement = void (*)(std::uintptr_t, const void *, std::uintptr_t, std::uint8_t);
-            reinterpret_cast<InitializePlacement>(base + entities::initialize_placement)(entity, matrix.data(), 0, 1);
+            {
+                const RemoteStep call("board initialize_placement");
+                reinterpret_cast<InitializePlacement>(base + entities::initialize_placement)(entity, matrix.data(), 0, 1);
+            }
             require((read<std::uint32_t>(entity, 0x28) & 8) != 0 && !ptr(r.board_component, 0x40) &&
                         !ptr(r.board_component, 0x58) && read<std::uint8_t>(r.board_component, 0x7d) == 1,
                     "Remote skateboard initialization changed its physics state.");
@@ -425,7 +441,7 @@ bool show_remote(std::uintptr_t base, std::uintptr_t client, const NativeFrame &
                     pose.board.size() <= max_board_bones,
                 "Remote pose is unavailable.");
         if (r.entity && (r.context != local.context || r.local_entity != local.entity))
-            remove_remote(base);
+            remove_remote(base, "local skater or world changed");
         if (!r.entity)
             spawn(base, local);
         require(GetCurrentThreadId() == shared().engine_thread,
@@ -466,7 +482,7 @@ bool show_remote(std::uintptr_t base, std::uintptr_t client, const NativeFrame &
         return false;
     }
 }
-void remove_remote(std::uintptr_t base) noexcept {
+void remove_remote(std::uintptr_t base, const char *reason) noexcept {
     stop_remote_audio();
     clear_remote_collision(base);
     auto &r = remote();
@@ -502,13 +518,17 @@ void remove_remote(std::uintptr_t base) noexcept {
             ptr(entity) == base + addr::engine::skater_entity_vtable && ptr(entity, 0x20) == context &&
             ptr(entity, 0x40) == parent &&
             !ptr(entity, 0xf8)) {
-            if (std::string damage; destroy_reaches_code(base, entity, ptr(entity, 0x40), damage))
+            if (std::string damage; destroy_reaches_code(base, entity, ptr(entity, 0x40), damage)) {
+                const RemoteStep call("skater original_destroy");
                 shared().original_destroy(entity, ptr(entity, 0x40));
-            else
+            } else
                 note_damaged_destroy("skater", entity, damage);
         }
     } catch (...) { /* Level teardown may have already invalidated the entity. */
     }
+    if (entity)
+        logging::log(logging::Level::debug, logging::Channel::runtime,
+                     "Multiplayer: released remote skater, player={}, slot={}, reason={}.", peer_player_id, peer_slot, reason);
 }
 void update_remote_cosmetics(std::uintptr_t base, const NativeFrame &local, const Appearance &appearance,
                              std::uint64_t player, std::string &detail) {

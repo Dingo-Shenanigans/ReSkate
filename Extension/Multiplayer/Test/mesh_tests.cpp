@@ -315,7 +315,12 @@ bool show_remote(std::uintptr_t, std::uintptr_t, const NativeFrame &, const Pose
     shown_at = now_us();
     return true;
 }
-void remove_remote(std::uintptr_t) noexcept {}
+std::string_view removal_reason;
+std::uint64_t removed_player{};
+void remove_remote(std::uintptr_t, const char *reason) noexcept {
+    removal_reason = reason;
+    removed_player = peer_player_id;
+}
 void update_remote_cosmetics(std::uintptr_t, const NativeFrame &, const Appearance &, std::uint64_t, std::string &) {}
 std::uint64_t remote_pose_updates() noexcept { return 0; }
 std::uint64_t remote_board_pose_updates() noexcept { return 0; }
@@ -548,6 +553,44 @@ void skater_hold_checks() {
     frame(520);
     check(peer.visible, "A player who was shown went with a black screen");
     new_skaters_wait = false;
+
+    // Native callbacks can temporarily select a different peer.
+    {
+        const PeerScope outer(0, peer.member.id);
+        {
+            const PeerScope inner(1);
+            check(!peer_player_id && peer_slot == 1, "A callback attributed work to the wrong player");
+        }
+        check(peer_player_id == peer.member.id && !peer_slot, "Nested callback did not restore the peer");
+    }
+    // A plugin hides a player without removing the actor.
+    removal_reason = {};
+    plugin_feed::hide("test", peer.member.id, true);
+    frame(530);
+    check(peer.visible && peer.render_hidden && removal_reason.empty(), "Hiding removed a remote skater");
+    plugin_feed::release_hidden("test");
+    frame(540);
+    check(peer.visible && !peer.render_hidden && removal_reason.empty(), "Hidden skater did not return");
+
+    const auto distance = s.player_distance;
+    s.player_distance = 75.f;
+    tick_frame.pose.root.position[0] = 100.f;
+    s.next_shown_rank = 0;
+    frame(550);
+    check(!peer.visible && removed_player == peer.member.id && removal_reason == "too far" &&
+          peer.next_spawn == start + 3550000,
+          "Distance removal lost its reason or changed the respawn delay");
+    tick_frame.pose.root.position[0] = 0.f;
+    s.player_distance = distance;
+    s.next_shown_rank = 0;
+    peer.next_spawn = 0;
+    removal_reason = {};
+    frame(560);
+    frame(8000);
+    check(peer.visible && removal_reason.empty(), "A held pose caused an early removal");
+    frame(8001);
+    check(!peer.visible && removal_reason == "no pose data", "Expired poses lost their removal reason");
+    check(!peer_player_id, "Player ID leaked out of the render pass");
     stop(s, "Skater checks complete");
     tick_frame = {};
     std::cout << "Skaters: nobody new behind a black screen, and everyone after it passed.\n";
