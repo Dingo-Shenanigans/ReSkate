@@ -263,11 +263,13 @@ void from_one_map_to_the_next() {
                     }
 }
 
-// A game that does not always take the size: `fails` says which of the tries do not work, counted from 0.
+// A game that does not always take the size, and makes its pool of the setting as that is by then. `fails` says which of the
+// tries do not work, counted from 0.
 struct Game {
     std::vector<int> fails;
     std::uint32_t kb = stock_kb;            // the setting as it is
     std::vector<std::uint32_t> tried{};
+    std::uint32_t pool_kb = 0;              // the size of its new pool, once there is one
     bool operator()(std::uint32_t size) {
         const int at = static_cast<int>(tried.size());
         tried.push_back(size);
@@ -275,67 +277,292 @@ struct Game {
         kb = size;
         return true;
     }
+    void graphics_quality() { kb = stock_kb; }   // its script sets the game's own size whenever settings are applied
+    void make_pool() { pool_kb = kb; }
 };
+
+// The load of a custom map, one update at a time as the runtime does it (client_tick.cpp, apply_mesh_streaming_pool).
+struct Load {
+    std::uint64_t meshes{};
+    bool coarse{};            // coarser levels of detail from nearer
+    std::uint32_t floor_kb{};
+    PoolSize size{};
+    Stage stage = Stage::leaving;
+    Load(Game& game, std::uint64_t mesh_bytes, const Memory& now, bool was_coarse = false) : meshes(mesh_bytes), coarse(was_coarse) {
+        const auto first = first_size(meshes, now);
+        floor_kb = first.floor_kb;
+        size.wanted_kb = first.kb;
+        if (short_of_room(first.kb, meshes, false)) coarse = true;
+        size.put(game);
+    }
+    void update(Game& game, unsigned state, const Memory& now = {}) {
+        switch (step(stage, state)) {
+        case Step::measure: size.measured(next_size(floor_kb, size.wanted_kb, meshes, now), game); break;
+        case Step::settle:
+            stage = Stage::making;
+            size.put(game);
+            if (has_room(size, meshes, false)) coarse = false;
+            break;
+        case Step::look:
+            if (!game.pool_kb) break;
+            stage = Stage::none;
+            coarse = short_of_room(game.pool_kb, meshes, false);
+            break;
+        case Step::nothing: break;
+        }
+        if (set_again(stage, state)) size.put(game);
+    }
+};
+
+// Of an 8 GB card with RAM enough, `free` MB free and the last map's pool taking `pool_mb`.
+Memory card_with(std::uint64_t free, std::uint32_t pool_mb) {
+    constexpr std::uint64_t budget = 7200 * mb;
+    return {budget, budget - free * mb, budget, 18 * gb, pool_mb * 1024, false, false};
+}
 
 // Setting the size can fail and work the next time. What was measured last counts all the same: the size before it may be
 // more than there is room for, and once the last map's pool has gone there is no measuring again.
 void when_the_game_does_not_take_it() {
-    constexpr std::uint64_t budget = 7200 * mb, plenty = 18 * gb, small = 53 * mb;
-    const auto with = [](std::uint64_t free) { return Memory{budget, budget - free * mb, budget, plenty, 1600 * 1024, false, false}; };
+    constexpr std::uint64_t small = 53 * mb;
+    const auto with = [](std::uint64_t free) { return card_with(free, 1600); };
     const auto first = first_size(small, with(1500));
     const auto all = with_players_kb(map_kb(small, false), false);
     constexpr std::uint32_t fits = (900 - 128) * 1024;
     check(first.kb == all && next_size(first.floor_kb, all, small, with(900)) == fits, "1200 MB as asked for, 772 at the end");
 
-    // A load: the size asked for, a look for each of `free` while the last map goes, then settled, and the updates until
-    // the new pool is made of what the setting is by then.
+    // The size asked for, a look for each of `free` while the last map goes, then settled, and the new pool two updates later.
     const auto load = [&](Game& game, std::initializer_list<std::uint64_t> free) {
-        PoolSize size{first.kb, 0};
-        size.put(game);
-        for (const auto mb_free : free)
-            size.measured(next_size(first.floor_kb, size.wanted_kb, small, with(mb_free)), game);
-        size.put(game);
-        for (int update = 0; update < 3; ++update)
-            if (again_at_once(Stage::making, size)) size.put(game);
-        return size;
+        Load run(game, small, with(1500));
+        for (const auto mb_free : free) run.update(game, 14, with(mb_free));
+        for (const unsigned state : {6u, 7u, 7u}) run.update(game, state);
+        game.make_pool();
+        run.update(game, 8);
+        check(run.stage == Stage::none, "looked at");
+        return run;
+    };
+    // Whether every try but the first was for that size.
+    const auto then_only = [](const Game& game, std::uint32_t kb) {
+        return std::all_of(game.tried.begin() + 1, game.tried.end(), [&](std::uint32_t size) { return size == kb; });
     };
 
     Game fine{{}};
-    check(load(fine, {1500, 900}).taken() && fine.kb == fits && fine.tried == std::vector{all, fits, fits}, "nothing fails");
+    check(load(fine, {1500, 900}).size.taken() && fine.pool_kb == fits && fine.tried[0] == all && then_only(fine, fits), "nothing fails");
     // The last look's smaller size is not taken, the last map's pool goes, and the next try works.
     Game last_look{{1}};
-    check(load(last_look, {1500, 900}).taken() && last_look.kb == fits, "settled with the smaller size");
-    check(last_look.tried == std::vector{all, fits, fits}, "and the larger one is not set again");
-    // Not as it is settled either: again at the next update, not a while later.
-    Game settling{{1, 2}};
-    check(load(settling, {1500, 900}).taken() && settling.kb == fits && settling.tried.size() == 4, "in time for the new pool");
-    // At an earlier look: again at the next one, though that measures the same.
-    Game earlier{{1}};
-    check(load(earlier, {900, 900, 900}).taken() && earlier.tried == std::vector{all, fits, fits, fits}, "until it is taken");
-    // As the load is asked for, and an increase that is not taken and no longer fits by the next look.
-    Game asked{{0}};
-    check(load(asked, {1500}).taken() && asked.kb == all && asked.tried.size() == 3, "the first size");
-    PoolSize rising{fits, fits};
-    Game never{{0}};
-    rising.measured(next_size(first.floor_kb, rising.wanted_kb, small, with(1500)), never);
-    check(rising.wanted_kb == all && rising.set_kb == fits && !rising.taken(), "what is wanted and what is set are told apart");
-    rising.measured(next_size(first.floor_kb, rising.wanted_kb, small, with(900)), never);
-    check(rising.taken() && never.tried.size() == 1, "and what the game still has is what fits: nothing to set");
+    check(load(last_look, {1500, 900}).size.taken() && last_look.pool_kb == fits, "settled with the smaller size");
+    check(then_only(last_look, fits), "and the larger one is not set again");
+    // Nor is it taken as it is settled: again by the next update, not a while later.
+    for (const auto& fails : {std::vector{1, 2}, std::vector{1, 2, 3}, std::vector{1, 2, 3, 4}}) {
+        Game settling{fails};
+        check(load(settling, {1500, 900}).size.taken() && settling.pool_kb == fits, "in time for the new pool");
+    }
+    // As the load is asked for, and at an earlier look: again at the next one, though that measures the same.
+    Game asked{{0, 1}};
+    Load same(asked, small, with(900));
+    check(!same.size.taken(), "not as the load is asked for");
+    same.update(asked, 14, with(900));
+    check(!same.size.taken(), "nor at the first look");
+    same.update(asked, 14, with(900));
+    check(same.size.taken() && asked.kb == fits, "until it is");
+    // An increase that is not taken, and no longer fits by the next look.
+    Game rising{{1}};
+    Load up(rising, small, with(900));
+    up.update(rising, 14, with(1500));
+    check(up.size.wanted_kb == all && up.size.set_kb == fits && !up.size.taken(), "what is wanted and what is set are told apart");
+    up.update(rising, 14, with(900));
+    check(up.size.taken() && rising.kb == fits, "back to what fits");
 
-    // Whichever tries fail, one or two of them: what is set in the end is what the last look allowed.
-    for (int one = 0; one < 8; ++one)
-        for (int two = one; two < 8; ++two)
+    // Whichever tries fail, one or two of them: the pool is of the size that the last look allowed.
+    for (int one = 0; one < 10; ++one)
+        for (int two = one; two < 10; ++two)
             for (const std::uint64_t end : {200, 760, 900, 1100, 1500}) {
                 Game game{{one, two}};
-                const auto size = load(game, {1500, 1000, 2000, end});
+                const auto run = load(game, {1500, 1000, 2000, end});
                 const auto allowed = std::max<std::uint32_t>(first.floor_kb, end > 128 ? static_cast<std::uint32_t>(end - 128) * 1024 : 0);
-                check(size.taken() && game.kb == size.wanted_kb, "taken in the end");
-                check(game.kb <= allowed && game.kb >= first.floor_kb, "no more than there was room for at the last look");
+                check(game.pool_kb == run.size.wanted_kb, "taken in time");
+                check(game.pool_kb <= allowed && game.pool_kb >= first.floor_kb, "no more than there was room for at the last look");
             }
+}
 
-    // Only once it is settled is it set again at every update.
-    check(!again_at_once(Stage::none, {all, fits}) && !again_at_once(Stage::leaving, {all, fits}), "not on the map");
-    check(again_at_once(Stage::making, {all, fits}) && !again_at_once(Stage::making, {fits, fits}), "until the game has it");
+// The graphics quality script sets the game's own size again whenever settings are applied. That the game took a size
+// before says nothing then: a try to put it back that fails is made again before the new pool is.
+void when_something_else_sets_it() {
+    constexpr std::uint64_t small = 53 * mb;
+    constexpr std::uint32_t fits = (900 - 128) * 1024;
+    Game game{{2, 3}};
+    Load run(game, small, card_with(1500, 1600));
+    run.update(game, 14, card_with(900, 1600));
+    check(run.size.taken() && game.kb == fits, "the smaller size is taken");
+    game.graphics_quality();
+    run.update(game, 6);
+    check(run.size.set_kb == fits && run.size.wanted_kb == fits, "it was taken before");
+    check(!run.size.taken() && game.kb == stock_kb, "but the game does not have it now");
+    run.update(game, 7);
+    game.make_pool();
+    check(run.size.taken() && game.pool_kb == fits, "back in time for the new pool");
+
+    // Set once more after it was settled, with nothing that failed.
+    Game later{{}};
+    Load settled(later, small, card_with(900, 1600));
+    settled.update(later, 6);
+    check(settled.size.taken(), "settled");
+    later.graphics_quality();
+    settled.update(later, 7);
+    later.make_pool();
+    check(later.pool_kb == fits, "put back all the same");
+
+    // At any update of a load, with up to two tries in a row that fail after it. (The last updates have too few left.)
+    constexpr unsigned states[] = {14, 14, 5, 6, 7, 7, 7};
+    for (int at = 0; at <= 4; ++at)
+        for (int failing = 0; failing <= 2; ++failing) {
+            Game any{{}};
+            Load load(any, small, card_with(1500, 1600));
+            for (int i = 0; i < 7; ++i) {
+                if (i == at) {
+                    any.graphics_quality();
+                    for (int n = 0; n < failing; ++n) any.fails.push_back(static_cast<int>(any.tried.size()) + n);
+                }
+                load.update(any, states[i], card_with(i ? 900u : 1500u, 1600));
+            }
+            any.make_pool();
+            check(any.pool_kb == fits, "the pool is of the size wanted");
+        }
+
+    for (unsigned state = 0; state <= 26; ++state) {
+        check(!set_again(Stage::none, state) && !set_again(Stage::leaving, state), "not once the pool is there, nor on the map");
+        check(set_again(Stage::making, state) == (state >= 6 && state <= 13), "at every update from when it is settled");
+    }
+}
+
+// How detailed a map is goes by the pool the game made for it, not by a size that it did not take or took too late.
+void detail_goes_by_the_pool_there_is() {
+    constexpr std::uint64_t meshes = 700 * mb;
+    const auto low = card_with(1500, 544), high = card_with(3900, 544);
+    constexpr std::uint32_t first = 1022 * 1024;
+    const auto needs = map_kb(meshes, false), all = with_players_kb(needs, false);
+    check(first_size(meshes, low).kb == first && needs / 1024 == 1570, "too little for its meshes as it is asked for");
+    check(next_size(first, first, meshes, high) == all, "and enough, with room for others, once the last map left");
+
+    // Taken: the game's own detail is back as the size is settled, and stays.
+    Game fine{{}};
+    Load good(fine, meshes, low);
+    check(good.coarse, "coarser as it is asked for");
+    good.update(fine, 14, high);
+    check(good.coarse, "while the last map goes too");
+    good.update(fine, 6);
+    check(!good.coarse, "its own detail once the game has the size");
+    fine.make_pool();
+    good.update(fine, 8);
+    check(!good.coarse && fine.pool_kb == all && good.stage == Stage::none, "and with the pool it made");
+
+    // Not taken until the pool is there, which is of the first size then.
+    Game never{{1, 2, 3, 4}};
+    Load late(never, meshes, low);
+    late.update(never, 14, high);
+    late.update(never, 6);
+    check(late.coarse && !late.size.taken(), "still coarser: the game has only the first size");
+    late.update(never, 7);
+    never.make_pool();
+    late.update(never, 8);
+    check(late.coarse && never.pool_kb == first && late.stage == Stage::none, "and that is what its pool is of");
+    late.size.put(never);
+    for (const unsigned state : {9u, 12u, 13u, 13u}) late.update(never, state);
+    check(late.size.taken() && never.kb == all && late.coarse, "a setting taken after that changes nothing");
+
+    // Taken between the new pool and the look at it.
+    Game between{{1, 2, 3}};
+    Load unsure(between, meshes, low);
+    unsure.update(between, 14, high);
+    unsure.update(between, 6);
+    between.make_pool();
+    unsure.update(between, 7);
+    check(unsure.size.taken() && unsure.coarse, "too late, or not: that is not known yet");
+    unsure.update(between, 8);
+    check(unsure.coarse && between.pool_kb == first, "it was too late");
+
+    // Taken at a later try, but in time.
+    Game retried{{1, 2, 3}};
+    Load soon(retried, meshes, low);
+    soon.update(retried, 14, high);
+    soon.update(retried, 6);
+    soon.update(retried, 7);
+    check(soon.size.taken() && soon.coarse, "the same");
+    retried.make_pool();
+    soon.update(retried, 8);
+    check(!soon.coarse && retried.pool_kb == all, "it was in time");
+
+    // Taken as it is settled, and the game makes another one all the same: the level's own size, or the graphics quality's.
+    Game other{{}};
+    Load own(other, meshes, low);
+    own.update(other, 14, high);
+    own.update(other, 6);
+    check(!own.coarse, "its own detail");
+    other.graphics_quality();
+    other.make_pool();
+    own.update(other, 8);
+    check(own.coarse && other.pool_kb == stock_kb, "coarser again with a pool that is too small");
+
+    // From a map that was coarser to one with room: not before the game has its size, or has a pool that will do.
+    Game next{{0, 1, 2}, first};
+    Load small(next, 53 * mb, high, true);
+    check(small.coarse, "as it is asked for");
+    small.update(next, 6);
+    check(small.coarse, "nor as it is settled without the size");
+    next.make_pool();
+    small.update(next, 8);
+    check(!small.coarse && next.pool_kb == first, "the last size is more than its meshes need");
+}
+
+// The last map's pool cannot always be read from the game. What it was set to is a guess then: the game may have made another
+// one, and the other players' room must not come out of memory that is not given back.
+void the_last_pool_was_not_seen() {
+    constexpr std::uint64_t small = 53 * mb;
+    const auto alone = map_kb(small, false), all = with_players_kb(alone, false);
+    // The load before took 1200 MB, but the level it loaded names a size of its own: the game's 520 MB.
+    Game before{{}};
+    Load last(before, small, card_with(2750, 544));
+    last.update(before, 6);
+    before.pool_kb = stock_kb;
+    check(last.size.taken() && last.size.set_kb == all, "what the game took is not what it made");
+    // 2750 MB of the card are free now, and 2400 MB of RAM and page file.
+    auto now = card_with(2750, 0);
+    now.left = 2400 * mb;
+    const auto over = [&](std::uint32_t kb) { return now.left + whole(before.pool_kb) * 1024ull - whole(kb) * 1024ull; };
+    now.pool_kb = whole(before.pool_kb);
+    Game seen{{}};
+    const Load by_pool(seen, small, now);
+    check(by_pool.size.wanted_kb / 1024 == 872 && over(seen.kb) == kept_free, "seen: as much as leaves 2 GB");
+    now.pool_kb = last.size.set_kb;
+    now.pool_seen = false;
+    Game unseen{{}};
+    Load by_guess(unseen, small, now);
+    by_guess.update(unseen, 6);
+    unseen.make_pool();
+    check(unseen.pool_kb == alone && over(unseen.pool_kb) >= kept_free, "not seen: the map's own part, and 2 GB are left");
+    now.left = 18 * gb;
+    check(first_size(small, now).kb == all, "all of it where there is room without what the last one gives back");
+
+    // Whatever was guessed: the map's own part is what it was, and more is only given with 2 GB over if nothing comes back.
+    for (const bool limited : {false, true})
+        for (const bool integrated : {false, true})
+            for (const std::uint64_t meshes : {0ull, 53ull, 700ull, 1909ull, 5000ull})
+                for (const std::uint32_t guess_mb : {0u, 520u, 1200u, 2200u, 3584u})
+                    for (std::uint64_t free = 0; free <= 7200; free += 450)
+                        for (std::uint64_t left = 0; left < 9 * gb; left += 611 * mb) {
+                            auto memory = card_with(free, guess_mb);
+                            memory.left = left;
+                            memory.limited = limited;
+                            memory.integrated = integrated;
+                            if (integrated) memory.budget = memory.usage + free * mb / 2;
+                            const auto as_seen = first_size(meshes * mb, memory);
+                            memory.pool_seen = false;
+                            const auto [floor, kb] = first_size(meshes * mb, memory);
+                            check(floor == as_seen.floor_kb, "the map's own part does not change");
+                            check(kb >= floor && kb <= as_seen.kb, "never more than with a pool that was seen");
+                            check(meshes || kb == floor, "meshes not known: as ever");
+                            check(kb == floor || (kb * 1024ull + spare <= free * mb && whole(kb) * 1024ull + kept_free <= left),
+                                  "more than that only with room for it beside whatever is there");
+                        }
 }
 
 // When that is measured, by the states a client goes through (client_state.h).
@@ -377,6 +604,9 @@ int main() {
         their_room_has_to_fit();
         from_one_map_to_the_next();
         when_the_game_does_not_take_it();
+        when_something_else_sets_it();
+        detail_goes_by_the_pool_there_is();
+        the_last_pool_was_not_seen();
         when_it_is_measured();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "mesh pool policy: %s\n", error.what());

@@ -448,7 +448,8 @@ std::uint32_t size_kb(std::uint64_t memory) {
 // own value is left alone), then a custom map's size, the game's own for any other. And what the
 // game took of that last.
 mesh_pool::policy::PoolSize mesh_pool_size;
-// What the pool in use takes, for when the game's own numbers cannot be read (mesh_pool::in_use).
+// What the pool in use takes, for when the game's own numbers cannot be read (mesh_pool::in_use). By the setting it is only a
+// guess: the game may have made another one, so the other players' room does not count on it (mesh_pool_policy.h, first_size).
 std::uint32_t mesh_pool_made_kb = mesh_pool::stock_kb;
 // The load asked for last, as far as its pool goes.
 struct MeshPoolLoad {
@@ -566,10 +567,11 @@ void keep() {
     } catch (...) {}
 }
 }
-// The memory there is now, with a pool in use that takes `pool_kb`.
-mesh_pool::policy::Memory mesh_pool_memory(const mesh_pool::Card& card, const mesh_pool::Budget& budget, std::uint32_t pool_kb) {
-    return {budget.budget, budget.usage, budget.reported, mesh_pool::ram_and_page_file_left(), pool_kb,
-            mesh_pool::integrated(card), card.limited};
+// The memory there is now, with the pool in use as the game says, or what it was thought to take when that cannot be read.
+mesh_pool::policy::Memory mesh_pool_memory(const mesh_pool::Card& card, const mesh_pool::Budget& budget,
+                                           const std::optional<mesh_pool::Pool>& pool) {
+    return {budget.budget, budget.usage, budget.reported, mesh_pool::ram_and_page_file_left(),
+            pool ? pool->whole_kb : mesh_pool_made_kb, mesh_pool::integrated(card), card.limited, pool.has_value()};
 }
 // Just before a level load is submitted (the pools are re-created at its start, from the setting):
 // for a custom map, what its meshes need and as much of the room for other players' skaters as there
@@ -605,21 +607,24 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
         } else if (const auto budget = mesh_pool::budget_of(card)) {
             mesh_pool_load.by_budget = true;
             const auto pool = mesh_pool::in_use();
-            const auto now = mesh_pool_memory(card, *budget, pool ? pool->whole_kb : mesh_pool_made_kb);
+            const auto now = mesh_pool_memory(card, *budget, pool);
             const auto first = policy::first_size(bytes, now);
             kb = first.kb;
             mesh_pool_load.floor_kb = first.floor_kb;
             const auto whose_memory = now.integrated
                 ? std::format("integrated graphics with {} MB of RAM and page file left, ", now.left >> 20) : std::string();
-            how = std::format("{}{}{} MB free of a {} MB budget", needs, whose_memory,
-                              (budget->budget - (std::min)(budget->budget, budget->usage)) >> 20, budget->budget >> 20);
+            how = std::format("{}{}{} MB free of a {} MB budget{}", needs, whose_memory,
+                              (budget->budget - (std::min)(budget->budget, budget->usage)) >> 20, budget->budget >> 20,
+                              pool ? "" : ", the last map's pool not readable");
         } else {
             kb = policy::by_card_kb(mesh_pool::size_kb(card.memory), bytes, card.limited);
             how = needs + "no budget reported: by the card's size";
         }
     }
-    lod_scale::lower(mesh_pool_load.by_budget && policy::short_of_room(kb, mesh_pool_load.mesh_bytes, card.limited),
-                     "its meshes need more than the card has room for");
+    // (A map with room for its meshes gets the game's own detail back once the game has that size: mesh_pool_settled.)
+    const bool short_of_room = mesh_pool_load.by_budget && policy::short_of_room(kb, mesh_pool_load.mesh_bytes, card.limited);
+    if (short_of_room || !mesh_pool_load.by_budget)
+        lod_scale::lower(short_of_room, "its meshes need more than the card has room for");
     if (!kb) {
         if (const auto chosen = mesh_pool::player_kb()) {
             kb = chosen;
@@ -652,7 +657,7 @@ void mesh_pool_while_leaving() {
     const auto& card = mesh_pool_card();
     const auto budget = mesh_pool::budget_of(card);
     if (!budget) return;
-    const auto now = mesh_pool_memory(card, *budget, pool->whole_kb);
+    const auto now = mesh_pool_memory(card, *budget, pool);
     load.budget = now.allowed();
     load.free = now.unused();
     load.left = now.left;
@@ -666,8 +671,6 @@ void mesh_pool_settled() {
     load.stage = mesh_pool::policy::Stage::making;
     const auto wanted_kb = mesh_pool_size.wanted_kb;
     if (load.by_budget) {
-        if (!mesh_pool::policy::short_of_room(wanted_kb, load.mesh_bytes, mesh_pool_card().limited))
-            lod_scale::lower(false, {});
         const auto seen = load.budget
             ? std::format("{} MB free of a {} MB budget and {} MB in the last map's pool; {} MB of RAM and page file left",
                           load.free >> 20, load.budget >> 20, load.last_kb / 1024, load.left >> 20)
@@ -682,13 +685,16 @@ void mesh_pool_settled() {
     }
     if (!mesh_pool_size.taken())
         dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
-            "Mesh streaming pool: the game has not taken {} MB yet (it last took {} MB), so it is set again.",
+            "Mesh streaming pool: the last try to set {} MB failed (the game last took {} MB), so it is set again.",
             wanted_kb / 1024, mesh_pool_size.set_kb / 1024);
     // Again in any case: the graphics quality script may have set the game's own value since.
     mesh_pool_size.put([](std::uint32_t size) { return set_mesh_pool(size, true); });
+    if (load.by_budget && mesh_pool::policy::has_room(mesh_pool_size, load.mesh_bytes, mesh_pool_card().limited))
+        lod_scale::lower(false, {});
     if (mesh_pool_size.set_kb) mesh_pool_made_kb = mesh_pool_size.set_kb;
 }
-// The pool the game made for this load: what the next one gives back, and for the log whether the size set was in time.
+// The pool the game made for this load: what the next one gives back, whether the map's meshes have room in it, and for the
+// log whether the size set was in time.
 void mesh_pool_look() {
     const auto pool = mesh_pool::in_use();
     if (pool && !pool->size_kb) return;   // not there yet
@@ -706,6 +712,10 @@ void mesh_pool_look() {
             mesh_pool_size.taken() ? "set for this load" : "wanted for this load, which the game did not take"),
         budget ? std::format(", with {} MB of video memory in use of a {} MB budget", budget->usage >> 20, budget->reported >> 20)
                : std::string());
+    // It stays as it is until the next load, whatever the setting becomes, so it says how detailed the map can be.
+    if (mesh_pool_load.by_budget)
+        lod_scale::lower(mesh_pool::policy::short_of_room(pool->size_kb, mesh_pool_load.mesh_bytes, mesh_pool_card().limited),
+                         "its meshes need more than the pool the game made");
 }
 // Every tick: the graphics quality script sets the game's own value again whenever settings are
 // applied, so the wanted one is put back. `state` is the client state (client_state.h).
@@ -720,7 +730,7 @@ void apply_mesh_streaming_pool(DWORD state) {
     case Step::nothing: break;
     }
     const auto set = [](std::uint32_t size) { return set_mesh_pool(size, false); };
-    if (mesh_pool::policy::again_at_once(mesh_pool_load.stage, mesh_pool_size)) mesh_pool_size.put(set);
+    if (mesh_pool::policy::set_again(mesh_pool_load.stage, state)) mesh_pool_size.put(set);
     static ULONGLONG next_check = 0;
     const auto now = GetTickCount64();
     if (now < next_check) return;

@@ -110,15 +110,23 @@ constexpr std::uint32_t while_leaving_kb(std::uint32_t floor_kb, std::uint32_t c
 
 // The memory there is as a pool is sized, in bytes: what the card lets the game use (`budget`, and as Windows gives it
 // `reported`: client_tick.cpp, budget_of), what of it is in use, with the pool in use (`pool_kb`) in it, and what RAM and
-// page file have left. `integrated`: integrated graphics under Windows; `limited` as in map_kb.
+// page file have left. `integrated`: integrated graphics under Windows; `limited` as in map_kb. `pool_seen`: whether that
+// pool was read from the game. If not, `pool_kb` is a guess by the last setting, and the game may have made another one: a
+// level can name its own size, and a setting can come too late.
 struct Memory {
     std::uint64_t budget{}, usage{}, reported{}, left{};
     std::uint32_t pool_kb{};
-    bool integrated{}, limited{};
+    bool integrated{}, limited{}, pool_seen{true};
     // What the card has left now. (An integrated GPU's budget is limited to the RAM that is free. RAM that is full makes
     // room into the page file: for whether both pools fit, `left` stands for that.)
     constexpr std::uint64_t allowed() const noexcept { return integrated ? reported : budget; }
     constexpr std::uint64_t unused() const noexcept { return allowed() - std::min(allowed(), usage); }
+    // The same with nothing given back for a pool that was not seen.
+    constexpr Memory sure() const noexcept {
+        auto memory = *this;
+        if (!pool_seen) memory.pool_kb = 0;
+        return memory;
+    }
 };
 
 // What a custom map would get by that: what it needs, with room for other players, at most half of what is free once the
@@ -142,13 +150,16 @@ constexpr bool short_of_room(std::uint32_t kb, std::uint64_t mesh_bytes, bool li
 // The size set as the load is asked for. `floor_kb` is the map's own part of it, which it keeps however little is free
 // beside the last pool, as it did before there was room for other players. That room is an increase like the ones that come
 // while the last map goes: it has to fit beside the pool still in use (raised_kb), and is taken back when it no longer does.
+// It is not given on a guess of what that pool gives back; the map's own part is, as it always was.
 struct FirstSize { std::uint32_t floor_kb{}, kb{}; };
 constexpr FirstSize first_size(std::uint64_t mesh_bytes, const Memory& now) noexcept {
-    const auto fits = custom_kb(mesh_bytes, now);
-    const auto floor = mesh_bytes ? std::min(fits, map_kb(mesh_bytes, now.limited)) : fits;
-    return {floor, raised_kb(floor, fits, now.pool_kb, now.unused(), now.left)};
+    const auto by_guess = custom_kb(mesh_bytes, now);
+    const auto floor = mesh_bytes ? std::min(by_guess, map_kb(mesh_bytes, now.limited)) : by_guess;
+    const auto sure = now.sure();
+    return {floor, raised_kb(floor, custom_kb(mesh_bytes, sure), sure.pool_kb, sure.unused(), sure.left)};
 }
-// And the size at each look while the last map goes, from the one set now (`current_kb`).
+// And the size at each look while the last map goes, from the one set now (`current_kb`). There is no look without seeing
+// that map's pool.
 constexpr std::uint32_t next_size(std::uint32_t floor_kb, std::uint32_t current_kb, std::uint64_t mesh_bytes, const Memory& now) noexcept {
     return while_leaving_kb(floor_kb, current_kb, custom_kb(mesh_bytes, now), now.pool_kb, now.unused(), now.left);
 }
@@ -166,12 +177,18 @@ constexpr std::uint32_t by_card_kb(std::uint32_t card_kb, std::uint64_t mesh_byt
 // started. Nothing while the last map is still played, which is where most loads are asked for.
 enum class Stage { none, leaving, making };
 enum class Step { nothing, measure, settle, look };
+inline constexpr unsigned starting_server = 5, waiting_for_server = 6, starting_level_load = 8, level_active = 13, leaving_level = 14;
 constexpr Step step(Stage stage, unsigned state) noexcept {
-    constexpr unsigned starting_server = 5, waiting_for_server = 6, starting_level_load = 8, level_active = 13, leaving_level = 14;
     if (stage == Stage::leaving && (state == leaving_level || state == starting_server)) return Step::measure;
     if (stage == Stage::leaving && state >= waiting_for_server && state < level_active) return Step::settle;
     if (stage == Stage::making && state >= starting_level_load && state <= level_active) return Step::look;
     return Step::nothing;
+}
+// Whether the size is set again at this update, whatever became of the last try: from when it is settled until the new pool
+// is there, which takes the setting as it is by then, some 30 ms later. Setting it reads it first, so this also undoes what
+// the graphics quality script set in between.
+constexpr bool set_again(Stage stage, unsigned state) noexcept {
+    return stage == Stage::making && state >= waiting_for_server && state <= level_active;
 }
 
 // The size wanted for the load, and the last one the game took. They are not always the same: setting it can fail and work
@@ -181,12 +198,13 @@ constexpr Step step(Stage stage, unsigned state) noexcept {
 struct PoolSize {
     std::uint32_t wanted_kb{};   // 0 until a load asks
     std::uint32_t set_kb{};      // 0 until the game has taken one
-    constexpr bool taken() const noexcept { return set_kb == wanted_kb; }
-    // Sets the size wanted. `set` is given it, and says whether the game took it.
+    bool sure{};                 // whether the last try worked: after one that did not, the setting can be anything
+    constexpr bool taken() const noexcept { return sure && set_kb == wanted_kb; }
+    // Sets the size wanted. `set` is given it, and says whether the game has it now.
     template <class Set> constexpr bool put(Set&& set) {
-        if (!set(wanted_kb)) return false;
-        set_kb = wanted_kb;
-        return true;
+        sure = set(wanted_kb);
+        if (sure) set_kb = wanted_kb;
+        return sure;
     }
     // The size by a look while the last map goes: set when it is another one, and again at each look until the game takes it.
     template <class Set> constexpr void measured(std::uint32_t kb, Set&& set) {
@@ -194,7 +212,10 @@ struct PoolSize {
         if (!taken()) put(set);
     }
 };
-// Whether a size the game did not take is set again at the next update instead of a while later: once it is settled, since
-// the new pool is made some 30 ms after that.
-constexpr bool again_at_once(Stage stage, const PoolSize& size) noexcept { return stage == Stage::making && !size.taken(); }
+// Whether a map that had coarser levels of detail gets the game's own back as its size is settled: only with a size that the
+// game has taken, since the pool may be made before it takes one that is only wanted. By the pool that was made it is
+// decided once more (short_of_room), whatever the setting is by then.
+constexpr bool has_room(const PoolSize& size, std::uint64_t mesh_bytes, bool limited) noexcept {
+    return size.taken() && !short_of_room(size.wanted_kb, mesh_bytes, limited);
+}
 } // namespace dingosdk::mesh_pool_policy
