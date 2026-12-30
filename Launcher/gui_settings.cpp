@@ -479,7 +479,7 @@ void page_game(Launcher& launcher, Ui& ui, bool& open) {
             end_row();
         }
     }
-    if (begin_row("Custom map mesh memory", "Raise it if a big map loads slowly or never finishes.",
+    if (begin_row("Custom map mesh memory", "Raise it if a map loads slowly or other players appear without their skaters.",
             "Video memory kept for a custom map's meshes. Automatic takes what the map needs, with room for other players, at most "
             "half of what is free as it loads, and leaves San Vansterdam as it is; a big map on a card of 6 GB or less can need more "
             "than that. A size chosen here is used for San Vansterdam too. Too much leaves no room for textures, and the game can run "

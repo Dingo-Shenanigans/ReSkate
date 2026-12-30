@@ -113,6 +113,87 @@ void with_other_players() {
         }
 }
 
+// The size as the runtime decides it, as the load is asked for and while the last map goes: the map gets its own part
+// whatever is free beside the last pool, and other players only what still fits.
+void their_room_has_to_fit() {
+    constexpr std::uint64_t plenty = 18 * gb, budget = 7200 * mb, small = 53 * mb;
+    const auto with = [](std::uint64_t free, std::uint32_t pool_mb, std::uint64_t left) {
+        return Memory{budget, budget - free * mb, budget, left, pool_mb * 1024, false, false};
+    };
+    const auto alone = map_kb(small, false), all = with_players_kb(alone, false);
+    const auto fits_map = [&](std::uint32_t kb) { return !short_of_room(kb, small, false); };
+
+    // From the game's own pool, with room for all of it.
+    const auto roomy = first_size(small, with(2750, 544, plenty));
+    check(roomy.kb == all && roomy.floor_kb == alone, "all of their room");
+    // From a big custom map's pool of 1600 MB: half of what is free once that is gone would do, but it is not gone yet.
+    const auto tight = with(900, 1600, plenty);
+    check(custom_kb(small, tight) == all, "by half of what is free alone they would get all of it");
+    const auto part = first_size(small, tight);
+    check(part.kb == (900 - 128) * 1024 && part.floor_kb == alone && fits_map(part.kb), "a part of it, and the map is not short");
+    // Room that goes again while the last map does, and room that comes.
+    const auto before = first_size(small, with(1500, 1600, plenty));
+    check(before.kb == all, "room for all of it as the load is asked for");
+    const auto taken_back = next_size(before.floor_kb, before.kb, small, tight);
+    check(taken_back == part.kb && fits_map(taken_back), "taken back when it no longer fits");
+    check(next_size(before.floor_kb, taken_back, small, with(200, 1600, plenty)) == alone, "but never the map's own part");
+    check(next_size(part.floor_kb, part.kb, small, with(1500, 1600, plenty)) == all, "given once there is room");
+    // Video memory enough, RAM and page file not.
+    check(first_size(small, with(2750, 2000, 1024 * mb)).kb == (1024 - 128) * 1024, "a part, by what RAM and page file hold");
+    check(first_size(small, with(2750, 544, 1800 * mb)).kb == alone, "nothing where that would not leave 2 GB of them");
+    // No room at all beside the last pool: the map is all there, and keeps its levels of detail.
+    const auto none = first_size(small, with(300, 1600, plenty));
+    check(none.kb == alone && none.floor_kb == alone && fits_map(none.kb), "the map fits and they do not");
+    // A map that is short of room by itself has none for them, and is short.
+    const auto big = first_size(1909 * mb, with(900, 1600, plenty));
+    check(big.kb == 1250 * 1024 && big.floor_kb == big.kb && short_of_room(big.kb, 1909 * mb, false), "a big map comes first");
+    // Meshes not known: half of what is free, as ever, and nothing to be short of.
+    const auto unknown = first_size(0, with(900, 1600, plenty));
+    check(unknown.kb == 1250 * 1024 && unknown.floor_kb == unknown.kb && !short_of_room(unknown.kb, 0, false), "meshes not known");
+
+    // No budget reported: nothing tells what is free, so what the map needs at most, by the card's size.
+    check(by_card_kb(0, small, false) == stock_kb, "an 8 GB card: the game's own");
+    check(by_card_kb(2048 * 1024, small, false) == alone, "a larger one: the map's own part and no more");
+    check(by_card_kb(2048 * 1024, 0, false) == 2048 * 1024, "by the card alone when the meshes are not known");
+    check(by_card_kb(2048 * 1024, 53 * mb, true) == map_kb(53 * mb, true), "a limited card's part is smaller");
+
+    // On any PC: the map's own part is what it got before there was room for others, and more is only given where it fits.
+    for (const bool limited : {false, true})
+        for (const bool integrated : {false, true})
+            for (const std::uint64_t meshes : {0ull, 53ull, 270ull, 700ull, 1909ull, 5000ull})
+                for (const std::uint32_t pool_mb : {0u, 544u, 1600u, 2200u, 3608u})
+                    for (std::uint64_t free = 0; free <= 7200; free += 450)
+                        for (std::uint64_t left = 0; left < 9 * gb; left += 611 * mb) {
+                            auto now = with(free, pool_mb, left);
+                            now.limited = limited;
+                            // (An integrated GPU's budget goes by the RAM that is free: half of the rest here.)
+                            now.integrated = integrated;
+                            if (integrated) now.budget = now.usage + free * mb / 2;
+                            const auto bytes = meshes * mb;
+                            const auto map = map_kb(bytes, limited);
+                            auto was = std::min(half_free_kb(now.budget, now.usage, now.pool_kb), limited ? most_shared_kb : most_kb);
+                            if (bytes) was = std::min(was, map);
+                            if (integrated)
+                                was = std::max(was, integrated_kb(bytes, now.pool_kb, half_free_kb(now.reported, now.usage, now.pool_kb), left));
+                            const auto [floor, kb] = first_size(bytes, now);
+                            check(floor == was, "the map's own part is what it got before");
+                            check(kb >= floor && kb <= (limited ? most_shared_kb : most_kb), "within its bounds");
+                            check(!bytes || kb <= map + players_kb, "never more than the map and they need");
+                            const auto fits = [&](std::uint32_t size) {
+                                const auto whole_size = size * 1024ull;
+                                return whole_size + spare <= free * mb && whole_size + spare <= left &&
+                                       whole_size + kept_free <= left + now.pool_kb * 1024ull;
+                            };
+                            check(kb == floor || fits(kb), "more than that only with room beside the last pool");
+                            check(short_of_room(kb, bytes, limited) == short_of_room(floor, bytes, limited), "their room says nothing of the map's");
+                            for (const auto set : {floor, kb, most_kb}) {
+                                const auto next = next_size(floor, set, bytes, now);
+                                check(next == floor || fits(next), "nor kept without it");
+                                check(next >= floor, "and the map keeps its part");
+                            }
+                        }
+}
+
 // From one map to the next on an 8 GB card, from its logs: what was in use as the load was asked for, and while the last
 // map went. The one loaded is a big one, with 1909 MB of meshes.
 void from_one_map_to_the_next() {
@@ -210,6 +291,7 @@ int main() {
         what_a_map_gets();
         on_integrated_graphics();
         with_other_players();
+        their_room_has_to_fit();
         from_one_map_to_the_next();
         when_it_is_measured();
     } catch (const std::exception& error) {

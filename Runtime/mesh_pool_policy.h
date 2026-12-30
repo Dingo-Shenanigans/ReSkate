@@ -46,6 +46,9 @@ constexpr std::uint32_t map_kb(std::uint64_t mesh_bytes, bool limited) noexcept 
 // 20 of 64 skaters had a body, 14 at once at most; with 1200 MB 50 of 51 had, and 33 at once. What it takes between
 // those two was not measured, nor for more players than that. Outside a session too: the pool is only made as a map loads,
 // and hosting on the map being played, or joining a server that is on it, does not load it again.
+// A map loads without it, so unlike what the map needs it is only given as far as there is room for it (first_size). A
+// limited card has it within most_shared_kb: a map with 53 MB of meshes gets 1147 MB there, where it got 547, and one that
+// is at that limit already no more.
 inline constexpr std::uint32_t players_kb = 600u * 1024u;
 constexpr std::uint32_t with_players_kb(std::uint32_t map_kb, bool limited) noexcept {
     return std::min(map_kb + players_kb, limited ? most_shared_kb : most_kb);
@@ -86,21 +89,73 @@ constexpr std::uint32_t integrated_kb(std::uint64_t mesh_bytes, std::uint32_t po
 // - what the card has left now, the last pool still in it (`free`), holds the new one with `spare` over; and
 // - so does what RAM and page file have left (`left`), which Windows counts video memory against as well (a heap of 1 GB
 //   took 1 GB of it, measured 2026-12-28), and they keep kept_free over once the last pool is gone.
-// Never less than `first_kb`, the size set when the load was requested.
+// Never less than `floor_kb`, what the map got for its own meshes when the load was requested (first_size).
 inline constexpr std::uint64_t spare = 128ull << 20;   // (24 MB of it is the new pool's headroom.)
-constexpr std::uint32_t raised_kb(std::uint32_t first_kb, std::uint32_t fits_kb, std::uint32_t pool_kb, std::uint64_t free, std::uint64_t left) noexcept {
+constexpr std::uint32_t raised_kb(std::uint32_t floor_kb, std::uint32_t fits_kb, std::uint32_t pool_kb, std::uint64_t free, std::uint64_t left) noexcept {
     const auto over = [](std::uint64_t have, std::uint64_t keep) { return (have > keep ? have - keep : 0) / 1024; };
     const auto room = std::min({over(free, spare), over(left, spare), over(left + std::uint64_t{pool_kb} * 1024, kept_free)});
-    return std::max(first_kb, static_cast<std::uint32_t>(std::min<std::uint64_t>(fits_kb, room)));
+    return std::max(floor_kb, static_cast<std::uint32_t>(std::min<std::uint64_t>(fits_kb, room)));
 }
 
 // Ignore small increases to avoid changing the setting every frame. Take back even a small
 // increase as soon as there is no longer room for it beside the old pool.
-constexpr std::uint32_t while_leaving_kb(std::uint32_t first_kb, std::uint32_t current_kb, std::uint32_t fits_kb,
+constexpr std::uint32_t while_leaving_kb(std::uint32_t floor_kb, std::uint32_t current_kb, std::uint32_t fits_kb,
                                          std::uint32_t pool_kb, std::uint64_t free, std::uint64_t left) noexcept {
-    const auto kb = raised_kb(first_kb, fits_kb, pool_kb, free, left);
+    const auto kb = raised_kb(floor_kb, fits_kb, pool_kb, free, left);
     constexpr std::uint32_t worth_it = 16 * 1024;
     return kb < current_kb || kb >= current_kb + worth_it ? kb : current_kb;
+}
+
+// The memory there is as a pool is sized, in bytes: what the card lets the game use (`budget`, and as Windows gives it
+// `reported`: client_tick.cpp, budget_of), what of it is in use, with the pool in use (`pool_kb`) in it, and what RAM and
+// page file have left. `integrated`: integrated graphics under Windows; `limited` as in map_kb.
+struct Memory {
+    std::uint64_t budget{}, usage{}, reported{}, left{};
+    std::uint32_t pool_kb{};
+    bool integrated{}, limited{};
+    // What the card has left now. (An integrated GPU's budget is limited to the RAM that is free. RAM that is full makes
+    // room into the page file: for whether both pools fit, `left` stands for that.)
+    constexpr std::uint64_t allowed() const noexcept { return integrated ? reported : budget; }
+    constexpr std::uint64_t unused() const noexcept { return allowed() - std::min(allowed(), usage); }
+};
+
+// What a custom map would get by that: what it needs, with room for other players, at most half of what is free once the
+// pool in use has been given back. On integrated graphics at least integrated_kb, by what RAM and page file have left.
+// `mesh_bytes` here and below: what the map's meshes take, 0 when not known; then half of what is free is all there is to
+// go by.
+constexpr std::uint32_t custom_kb(std::uint64_t mesh_bytes, const Memory& now) noexcept {
+    // (A limited card's limit is also that of a map whose meshes are not known.)
+    auto kb = std::min(half_free_kb(now.budget, now.usage, now.pool_kb), now.limited ? most_shared_kb : most_kb);
+    if (mesh_bytes) kb = std::min(kb, with_players_kb(map_kb(mesh_bytes, now.limited), now.limited));
+    if (!now.integrated) return kb;
+    return std::max(kb, integrated_kb(mesh_bytes, now.pool_kb, half_free_kb(now.reported, now.usage, now.pool_kb), now.left));
+}
+
+// Whether a size leaves the map itself short of room, which brings the coarser levels of detail in sooner. The other
+// players' room does not count: a map without it is still all there.
+constexpr bool short_of_room(std::uint32_t kb, std::uint64_t mesh_bytes, bool limited) noexcept {
+    return mesh_bytes && kb < map_kb(mesh_bytes, limited);
+}
+
+// The size set as the load is asked for. `floor_kb` is the map's own part of it, which it keeps however little is free
+// beside the last pool, as it did before there was room for other players. That room is an increase like the ones that come
+// while the last map goes: it has to fit beside the pool still in use (raised_kb), and is taken back when it no longer does.
+struct FirstSize { std::uint32_t floor_kb{}, kb{}; };
+constexpr FirstSize first_size(std::uint64_t mesh_bytes, const Memory& now) noexcept {
+    const auto fits = custom_kb(mesh_bytes, now);
+    const auto floor = mesh_bytes ? std::min(fits, map_kb(mesh_bytes, now.limited)) : fits;
+    return {floor, raised_kb(floor, fits, now.pool_kb, now.unused(), now.left)};
+}
+// And the size at each look while the last map goes, from the one set now (`current_kb`).
+constexpr std::uint32_t next_size(std::uint32_t floor_kb, std::uint32_t current_kb, std::uint64_t mesh_bytes, const Memory& now) noexcept {
+    return while_leaving_kb(floor_kb, current_kb, custom_kb(mesh_bytes, now), now.pool_kb, now.unused(), now.left);
+}
+
+// The size where the driver reports no budget: by the card's (`card_kb`, 0 for the game's own), and no more than the map
+// needs. No room for other players: nothing tells whether it is free, and the size is not looked at again.
+constexpr std::uint32_t by_card_kb(std::uint32_t card_kb, std::uint64_t mesh_bytes, bool limited) noexcept {
+    const auto kb = std::max(card_kb, stock_kb);
+    return mesh_bytes ? std::min(kb, map_kb(mesh_bytes, limited)) : kb;
 }
 
 // What there is to do about the pool of a load that was asked for, by the client's state (client_state.h) after each of
