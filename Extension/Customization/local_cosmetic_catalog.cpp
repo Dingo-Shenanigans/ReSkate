@@ -7,6 +7,7 @@
 #include "Engine/Game/Build/20260929/engine.h"
 #include "Engine/Game/Build/20260929/local_cosmetic_catalog.h"
 #include "item_origins.h"
+#include "live_cosmetics.h"
 
 namespace dingosdk::profile_runtime {
 // Retail OwnableData catalog bridge; included after the installed-item reader.
@@ -177,6 +178,7 @@ CosmeticShared make_cosmetic_catalog(const profile::Snapshot& snapshot) {
                 "Cosmetic item {} left out of the catalog: {}.", key, why);
     };
     for (const auto& [key, info] : items) {
+        if (!info.build_kit && live_cosmetics::is_streamed_item(key)) continue;
         if (!hashes.insert(info.hash).second) {
             leave_out(key, "another item has the same identity hash");
             continue;
@@ -239,6 +241,7 @@ void publish_cosmetic_catalog() {
         if (!read(manager + 0x28, installed) || !installed || !read(installed + 12, count) || count != c.catalog_items)
             throw std::runtime_error("Cosmetic catalog republication did not complete");
         c.published_generation = c.items_generation;
+        c.published_inventory = 0;
         dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::customization,
             "Cosmetic catalog republished after a mod change: {} items.", count);
         return;
@@ -270,8 +273,10 @@ void publish_cosmetic_catalog() {
 
 std::vector<std::uint32_t> cosmetic_owned_ids(const profile::Snapshot& snapshot) {
     std::vector<std::uint32_t> ids;
-    for (const auto& [key, info] : cosmetic_runtime().items)
+    for (const auto& [key, info] : cosmetic_runtime().items) {
+        if (!info.build_kit && live_cosmetics::is_streamed_item(key)) continue;
         if (installed_item_owned(snapshot, key, info.hash, info.build_kit)) ids.push_back(info.hash);
+    }
     return ids;
 }
 

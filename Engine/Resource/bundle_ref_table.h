@@ -12,6 +12,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace dingosdk::frostbite::bundle_ref {
@@ -67,5 +69,24 @@ struct Addition {
     std::string like;
 };
 [[nodiscard]] MergedTable add(const Table& table, std::span<const Addition> additions);
+
+struct RewrittenTable {
+    std::vector<std::byte> resource;
+    std::vector<std::byte> resourceMeta;
+    std::size_t rewritten_bundles{};
+};
+
+// Rewrites bundle entries whose full lowercase TOC name ("win32/" + path + suffix)
+// matches a key in `bundle_renames` (lowercase) to the mapped TOC name, appending
+// new path descriptors to the pool and updating the bundle table + header offsets.
+[[nodiscard]] RewrittenTable rewrite_bundles(
+    const Table& table,
+    const std::unordered_map<std::string, std::string>& bundle_renames,
+    const std::unordered_set<std::string>* allowed_presets_lower = nullptr);
+
+// Returns full lowercase TOC bundle names ("win32/" + path + suffix) referenced by any
+// preset in `preset_names_lower` (matching full path or leaf name).
+[[nodiscard]] std::unordered_set<std::string> bundles_for_presets(
+    const Table& table, const std::unordered_set<std::string>& preset_names_lower);
 
 } // namespace dingosdk::frostbite::bundle_ref

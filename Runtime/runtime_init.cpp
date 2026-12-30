@@ -81,6 +81,7 @@
 #include "Extension/World/level_loading.h"
 #include "Extension/World/loading_screen.h"
 #include "Extension/Customization/preset_lookup_guard.h"
+#include "Extension/Customization/live_cosmetics.h"
 #include "Extension/Rendering/replay_export.h"
 #include "Extension/ReplayKeyframes/replay_keyframes.h"
 #include "Engine/Vfs/content_catalogs.h"
@@ -562,6 +563,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI DingoSDKDebugInitialize() {
         record("{\"event\":\"map_loading_screens_initialized\",\"active\":" + std::string(loading_screens ? "true" : "false") + "}");
         const bool preset_guard = dingosdk::preset_lookup_guard::start(r.base);
         record("{\"event\":\"preset_lookup_guard_initialized\",\"active\":" + std::string(preset_guard ? "true" : "false") + "}");
+        const bool live_cosmetics_active = dingosdk::live_cosmetics::install(r.base);
+        record("{\"event\":\"live_cosmetics_initialized\",\"active\":" + std::string(live_cosmetics_active ? "true" : "false") + "}");
         const bool replay_export = dingosdk::replay_export::start(r.base);
         record("{\"event\":\"replay_export_initialized\",\"active\":" + std::string(replay_export ? "true" : "false") + "}");
         const bool replay_keyframes = dingosdk::replay_keyframes::start(r.base);

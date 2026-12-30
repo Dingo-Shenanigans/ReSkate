@@ -37,6 +37,10 @@ struct Lookup {
 // `keys` together, one Fact each, in the order given. `ready` is false until the merge's item
 // file has been read and the content catalogues are available. Any thread.
 Lookup lookup(std::span<const std::string> keys);
+// Registers hot-loaded cosmetic items for a mod folder so Wardrobe search and cards
+// show the mod immediately without waiting for a full merge.
+void register_live_items(const std::string& mod_folder, const std::vector<std::string>& item_assets);
+
 // A mod's item's description: three empty lines (no-break spaces, in UTF-8; plain spaces could
 // be taken for no description), room at the bottom of the game's item card for the overlay to
 // show the mod (UI/Overlay/item_browser_overlay.cpp, draw_mod_card).
