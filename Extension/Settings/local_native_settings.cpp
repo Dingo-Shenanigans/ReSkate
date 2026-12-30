@@ -1,4 +1,5 @@
 #include "Engine/Core/Log/logging.h"
+#include "Engine/Core/Platform/splitscreen_paths.h"
 #include "Extension/Profile/runtime_internal.h"
 #include "local_native_settings.h"
 #include "Engine/Game/Build/addresses.h"
@@ -115,18 +116,37 @@ bool per_device_group(std::uintptr_t group) {
 }
 // Runs on every get of an option outside the cloud groups: the key is compared first, and
 // only a key from the table costs anything more.
-void apply_own_default(std::uintptr_t group, const char* key, const NativeSettingValue* result) {
+void apply_own_default(std::uintptr_t group, const char* key, const NativeSettingValue*& result) {
     char text[64];
     const auto length = memory::peek_cstring(reinterpret_cast<std::uintptr_t>(key), text, sizeof(text));
     if (length <= 0) return;
     const std::string_view name(text, static_cast<std::size_t>(length));
+    static const bool is_guest = splitscreen_paths::is_guest_process();
+    if (is_guest && name == "StoredGlobalAudioVO_V2" && per_device_group(group)) {
+        constexpr const char* guest_vo_applied = "default_applied_guest_vo_mute";
+        if (local_preference(guest_vo_applied).value_or(false)) return;
+        NativeSettingValue native{};
+        const auto current = native_setting_json(result);
+        if (!current || !current->is_number_integer() || !memory::peek(reinterpret_cast<std::uintptr_t>(result), native)) return;
+        if (current->get<std::int64_t>() != 0) {
+            if (!restore_native_setting(group, key, native.type, dingosdk::Json(std::int32_t{0}))) return;
+            result = native_settings().get(group, key);
+        }
+        set_local_preference(guest_vo_applied, true);
+        dingosdk::logging::event(dingosdk::logging::Channel::settings,
+            dingosdk::Json{{"event", "local_native_default_applied"}, {"key", std::string(name)}, {"value", 0}}.dump().c_str());
+        return;
+    }
     for (const auto& own : own_defaults) {
         if (name != own.key) continue;
         if (!per_device_group(group) || local_preference(own.applied).value_or(false)) return;
         NativeSettingValue native{};
         const auto current = native_setting_json(result);
         if (!current || !current->is_boolean() || !memory::peek(reinterpret_cast<std::uintptr_t>(result), native)) return;
-        if (current->get<bool>() != own.value && !restore_native_scalar<bool>(group, key, native.type, dingosdk::Json(own.value))) return;
+        if (current->get<bool>() != own.value) {
+            if (!restore_native_scalar<bool>(group, key, native.type, dingosdk::Json(own.value))) return;
+            result = native_settings().get(group, key);
+        }
         set_local_preference(own.applied, true);
         dingosdk::logging::event(dingosdk::logging::Channel::settings,
             dingosdk::Json{{"event", "local_native_default_applied"}, {"key", std::string(own.key)}, {"value", own.value}}.dump().c_str());

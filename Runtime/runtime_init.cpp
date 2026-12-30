@@ -8,6 +8,8 @@
 #include "Engine/Core/Hooks/hooks.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/game_instance.h"
+#include "Engine/Core/Platform/splitscreen_paths.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
 #include "Engine/Core/Profiling/profiler.h"
 #include "Extension/Settings/engine_tweaks.h"
 #include "Extension/Settings/replay_guard.h"
@@ -132,15 +134,27 @@ extern "C" __declspec(dllexport) BOOL WINAPI DingoSDKDebugInitialize() {
             dingosdk::logging::Channel::runtime, "File logging is unavailable; console and debugger output remain active.");
         if (!validate_image(r.base))
             return stop_startup(dingosdk::logging::Level::critical, dingosdk::logging::Channel::runtime, "Game image validation failed.");
+        const bool is_splitscreen_guest = dingosdk::splitscreen_paths::is_guest_process();
         // Before anything is merged or opened in the folder: one game in it at a time
         // (game_instance.h). The launcher checks first; this is two started at the same moment.
         {
             std::wstring game(32768, L'\0');
             game.resize(GetModuleFileNameW(nullptr, game.data(), static_cast<DWORD>(game.size())));
-            if (!game.empty() && !dingosdk::game_instance::claim(std::filesystem::path(game).parent_path()))
-                return stop_startup(dingosdk::logging::Level::critical, dingosdk::logging::Channel::runtime,
-                    "Another Skate is already running from this folder; this one does not start.");
+            if (!game.empty()) {
+                const auto game_dir = std::filesystem::path(game).parent_path();
+                if (!is_splitscreen_guest) {
+                    if (!dingosdk::game_instance::claim(game_dir))
+                        return stop_startup(dingosdk::logging::Level::critical, dingosdk::logging::Channel::runtime,
+                            "Another Skate is already running from this folder; this one does not start.");
+                } else {
+                    const auto slot = dingosdk::splitscreen_paths::current_guest_slot();
+                    if (!slot || !dingosdk::game_instance::claim_guest(game_dir, *slot))
+                        return stop_startup(dingosdk::logging::Level::critical, dingosdk::logging::Channel::runtime,
+                            "Another splitscreen guest is already running in this slot.");
+                }
+            }
         }
+        dingosdk::splitscreen::init(r.base);
         if (const auto& content = dingosdk::content_cache::catalogs(); content.available) {
             dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::assets,
                 "Game content cache: {} items, {} challenges, {} entitlements.",
@@ -169,15 +183,21 @@ extern "C" __declspec(dllexport) BOOL WINAPI DingoSDKDebugInitialize() {
         // The game shows nothing for several seconds yet; the startup window
         // covers that, and goes by itself once the game's window appears. A
         // startup that fails takes it down on the way out.
-        dingosdk::startup::open();
+        if (!is_splitscreen_guest) {
+            dingosdk::startup::open();
+        }
         struct StartupWindow {
             bool handed_over{};
-            ~StartupWindow() { if (!handed_over) dingosdk::startup::close(); }
+            bool active{false};
+            explicit StartupWindow(bool is_active) : active(is_active) {}
+            ~StartupWindow() { if (active && !handed_over) dingosdk::startup::close(); }
             void hand_over() {
-                handed_over = true;
-                dingosdk::startup::status("Starting Skate\xE2\x80\xA6");
+                if (active) {
+                    handed_over = true;
+                    dingosdk::startup::status("Starting Skate\xE2\x80\xA6");
+                }
             }
-        } startup_window;
+        } startup_window(!is_splitscreen_guest);
         dingosdk::initialize_client_source_spawn(r.base);
         std::string bootstrap_failure;
         if (!dingosdk::runtime::initialize_bootstrap(r.base, bootstrap_failure)) return startup_failed(bootstrap_failure);
@@ -423,11 +443,13 @@ extern "C" __declspec(dllexport) BOOL WINAPI DingoSDKDebugInitialize() {
         dingosdk::console::start_memory_trace_from_environment();
         (void)dingosdk::music_inject::install(r.base);
         (void)dingosdk::spotify_rows::install(r.base);
-        dingosdk::spotify_device::start(); // (the game as a device in the player's Spotify app)
-        dingosdk::spotify_web::start();
-        dingosdk::plex_web::start();
-        dingosdk::youtube_music::start(); // (the player's YouTube playlists, read before the music screen is built)
-        dingosdk::spotify_dashboard::start(); // (the page in the browser that sets Spotify up) // (the player's playlists, fetched before the music screen is built)
+        if (!is_splitscreen_guest) {
+            dingosdk::spotify_device::start(); // (the game as a device in the player's Spotify app)
+            dingosdk::spotify_web::start();
+            dingosdk::plex_web::start();
+            dingosdk::youtube_music::start(); // (the player's YouTube playlists, read before the music screen is built)
+            dingosdk::spotify_dashboard::start(); // (the page in the browser that sets Spotify up) // (the player's playlists, fetched before the music screen is built)
+        }
         const bool fixed_stop_provider = (global_offline_hook && progression_guard_armed) &&
             dingosdk::prepare_fixed_stop_entitlement_provider(r.base);
         record("{\"event\":\"fixed_stop_entitlement_provider_initialized\",\"prepared\":" +

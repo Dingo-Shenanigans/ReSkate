@@ -54,12 +54,13 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups);
 // file, and safe to use from any thread.
 class Approvals {
 public:
-    explicit Approvals(std::filesystem::path file);
+    explicit Approvals(std::filesystem::path file, bool read_only = false);
     // In developer mode a plugin with an answer keeps it when its files change, and the answer moves
     // to the new files. One with no answer at all always asks.
     Approval state(std::string_view id, std::string_view fingerprint);
-    void set_developer(bool on) { developer_ = on; }
+    void set_developer(bool on) { if (!read_only_) developer_ = on; }
     bool developer() const { return developer_; }
+    bool read_only() const { return read_only_; }
     void set(std::string_view id, std::string_view fingerprint, bool on);
 
 private:
@@ -68,6 +69,7 @@ private:
         bool on{};
     };
     std::mutex mutex_;
+    bool read_only_{};
     std::atomic<bool> developer_{};
     std::filesystem::path file_;
     std::map<std::string, Record, std::less<>> records_;

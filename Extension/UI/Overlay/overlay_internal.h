@@ -183,6 +183,10 @@ struct State {
     native_input_source::PublishedAtomic<bool> prompt_input_active{false}; // DingoSDKOverlaySetPromptInputCapture
     bool show_on_ready = false;
     bool force_windowed = false;
+    std::atomic<bool> swapchain_allows_tearing{false};
+    std::atomic<bool> swapchain_windowed{true};
+    std::atomic<bool> tearing_rejected{false};
+    std::atomic<bool> host_low_latency_applied{false};
     HANDLE stop_event = nullptr;
     HANDLE provider_event = nullptr;
     void* dll_notification_cookie = nullptr;

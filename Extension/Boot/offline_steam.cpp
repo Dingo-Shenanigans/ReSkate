@@ -1,4 +1,5 @@
 #include "offline_steam.h"
+#include "Engine/Core/Platform/splitscreen_paths.h"
 
 #include "Engine/Core/Hooks/hooks.h"
 #include "Engine/Core/Log/logging.h"
@@ -313,7 +314,17 @@ void detour(HMODULE module, const char* name, void* replacement) {
 
 } // namespace
 
-std::uint64_t steam_id() noexcept { return launcher::offline_steam_id(); }
+std::uint64_t guest_steam_id(std::uint32_t slot) noexcept {
+    if (slot == 0) slot = 1;
+    return 0x0110000100000000ull + 1 + static_cast<std::uint64_t>(slot);
+}
+
+std::uint64_t steam_id() noexcept {
+    if (const auto slot = splitscreen_paths::current_guest_slot()) {
+        return guest_steam_id(static_cast<std::uint32_t>(*slot));
+    }
+    return launcher::offline_steam_id();
+}
 
 bool install(HMODULE steam, std::string& error) noexcept {
     try {

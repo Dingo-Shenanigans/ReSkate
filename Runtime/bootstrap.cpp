@@ -6,6 +6,7 @@
 #include "Extension/Console/commands.h"
 #include "Extension/Boot/steam_restart_guard.h"
 #include "Extension/Boot/user_data_redirect.h"
+#include "Extension/Boot/instance_guard.h"
 #include "Extension/Boot/ea_app_block.h"
 #include "Extension/Boot/ea_service_block.h"
 #include "Extension/Boot/descriptor_heap_size.h"
@@ -122,6 +123,8 @@ bool initialize_bootstrap(std::uintptr_t base, std::string& failure) {
     }
     error.clear(); ready = start_user_data_redirect(error);
     if (!stage(Channel::runtime, "Separate game user data", ready, error)) return false;
+    error.clear(); ready = start_instance_guard(error);
+    if (!stage(Channel::runtime, "Splitscreen instance guard", ready, error)) return false;
     error.clear(); ready = start_ea_app_block(error);
     if (!stage(Channel::runtime, "EA app launch block", ready, error)) return false;
     error.clear(); ready = start_ea_service_block(error);

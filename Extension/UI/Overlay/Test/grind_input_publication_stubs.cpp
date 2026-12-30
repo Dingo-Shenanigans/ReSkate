@@ -55,3 +55,6 @@ Match match() noexcept {
     return {};
 }
 }
+namespace dingosdk::splitscreen {
+bool is_guest() noexcept { return false; }
+}

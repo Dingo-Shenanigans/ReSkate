@@ -85,6 +85,9 @@ void write(Level, Context, Channel, std::string_view) noexcept {}
 void write(Level, Channel, std::string_view) noexcept {}
 void printf(Level, Channel, const char*, ...) noexcept {}
 }
+namespace dingosdk::splitscreen {
+bool is_guest() noexcept { return false; }
+}
 
 namespace {
 using namespace dingosdk;

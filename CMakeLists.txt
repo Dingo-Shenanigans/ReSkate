@@ -397,6 +397,10 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS AND WIN32)
     target_include_directories(dingosdk_local_loopback_transport_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(dingosdk_local_loopback_transport_tests PRIVATE ws2_32 bcrypt)
     add_test(NAME local_loopback_transport COMMAND dingosdk_local_loopback_transport_tests)
+    add_executable(dingosdk_splitscreen_tests
+        Extension/Splitscreen/Test/splitscreen_tests.cpp)
+    target_include_directories(dingosdk_splitscreen_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME splitscreen COMMAND dingosdk_splitscreen_tests)
     add_executable(dingosdk_developer_identity_tests
         Extension/Multiplayer/Test/developer_identity_tests.cpp Extension/Multiplayer/developer_identity.cpp
         Extension/Multiplayer/developer_identity_fetch.cpp Extension/Multiplayer/word_lists.cpp)

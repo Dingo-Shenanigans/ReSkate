@@ -36,6 +36,7 @@
 #include "Extension/Customization/board_shape_worn.h"
 #include "Extension/Localization/text_overrides.h"
 #include "Engine/Vfs/mod_catalog.h"
+#include "Engine/Core/Platform/splitscreen_paths.h"
 #include "Engine/Core/Log/logging.h"
 #include <atomic>
 #include <mutex>
@@ -1067,6 +1068,7 @@ public:
         return VariantState{kept.installed, mods::chosen_variant(plugin), mods::variant_in_play(plugin), mods::board_shape_in_play(plugin).has_value()};
     }
     std::string choose_variant(std::string_view plugin, const std::filesystem::path& package, std::string_view variant, bool now) override {
+        if (splitscreen_paths::is_guest_process()) return "splitscreen guests cannot change mod variants";
         const auto state = variants(plugin, package);
         if (!state) return "its mod declares no variants";
         std::string name(variant);

@@ -2,6 +2,7 @@
 
 #include "Engine/Core/Hooks/hooks.h"
 #include "Engine/Core/Log/logging.h"
+#include "Engine/Core/Platform/splitscreen_paths.h"
 #include "Engine/Core/Platform/user_data_paths.h"
 
 #include <Windows.h>
@@ -40,6 +41,11 @@ bool from_game(const void* return_address) noexcept {
 // How logs name the redirect target: without the Windows user name (logs travel with crash
 // reports), and without path::string(), which throws on characters outside the ANSI code page.
 const char* shown_target() noexcept {
+    if (splitscreen_paths::is_guest_process()) {
+        return user_data::development_requested()
+            ? R"(%RESKATE_DATA_ROOT%\Splitscreen\GuestProfile_N\Game)"
+            : R"(%LOCALAPPDATA%\ReSkate\Splitscreen\GuestProfile_N\Game)";
+    }
     return user_data::development_requested() ? R"(%RESKATE_DATA_ROOT%\Game)" : R"(%LOCALAPPDATA%\ReSkate\Game)";
 }
 
@@ -118,7 +124,12 @@ void hook(HMODULE module, const char* name, void* replacement, std::atomic<Fn>& 
 
 fs::path redirected_local_app_data() {
     static const auto path = [] {
-        auto root = user_data::root() / L"Game";
+        auto root = user_data::root();
+        if (const auto slot = splitscreen_paths::current_guest_slot()) {
+            root = splitscreen_paths::guest_game_root(root, *slot);
+        } else {
+            root /= L"Game";
+        }
         fs::create_directories(root);
         return root;
     }();

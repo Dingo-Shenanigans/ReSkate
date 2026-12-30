@@ -4,6 +4,8 @@
 #include "cursor.h"
 #include "park_previews.h"
 #include "chat_emotes.h"
+#include "Extension/Splitscreen/splitscreen_service.h"
+#include <dxgi1_6.h>
 
 using namespace dingosdk::overlay::detail;
 namespace dingosdk::overlay::detail {
@@ -85,10 +87,103 @@ void request_stop() {
     request_stop_locked();
 }
 
+bool factory_supports_tearing(IUnknown* factory_unk) noexcept {
+    if (!factory_unk) return false;
+    ComPtr<IDXGIFactory5> factory5;
+    if (FAILED(factory_unk->QueryInterface(IID_PPV_ARGS(&factory5))) || !factory5) return false;
+    BOOL supported = FALSE;
+    return SUCCEEDED(factory5->CheckFeatureSupport(
+        DXGI_FEATURE_PRESENT_ALLOW_TEARING, &supported, sizeof(supported))) && supported == TRUE;
+}
+
+UINT compute_guest_tearing_creation_flags(UINT flags, UINT swap_effect, bool windowed, bool supported, bool& added) noexcept {
+    added = false;
+    if (!dingosdk::splitscreen::is_guest() || !windowed || !supported) return flags;
+    if (swap_effect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL && swap_effect != DXGI_SWAP_EFFECT_FLIP_DISCARD) return flags;
+    if ((flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0) return flags;
+    added = true;
+    return flags | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+}
+
+UINT prepare_present_tearing(UINT& interval, UINT flags, bool& added_tearing) noexcept {
+    added_tearing = false;
+    if (!dingosdk::splitscreen::is_unfocused_render_enabled()) return flags;
+    interval = 0;
+    auto& s = state();
+    if ((flags & DXGI_PRESENT_ALLOW_TEARING) != 0 || (flags & DXGI_PRESENT_TEST) != 0) return flags;
+    if (s.swapchain_allows_tearing.load(std::memory_order_relaxed) &&
+        s.swapchain_windowed.load(std::memory_order_relaxed) &&
+        !s.tearing_rejected.load(std::memory_order_relaxed) &&
+        !dingosdk::splitscreen::is_shared_monitor_tile()) {
+        added_tearing = true;
+        return flags | DXGI_PRESENT_ALLOW_TEARING;
+    }
+    return flags;
+}
+
+void sync_host_frame_latency(IDXGISwapChain* chain) noexcept {
+    if (!chain || dingosdk::splitscreen::is_guest()) return;
+    auto& s = state();
+    const bool want_low = dingosdk::splitscreen::is_unfocused_render_enabled();
+    const bool had_low = s.host_low_latency_applied.load(std::memory_order_relaxed);
+    if (want_low == had_low) return;
+    const UINT target_latency = want_low ? 1u : 3u;
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (SUCCEEDED(chain->GetDesc(&desc)) && (desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0) {
+        ComPtr<IDXGISwapChain2> sc2;
+        if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&sc2))) && sc2) {
+            (void)sc2->SetMaximumFrameLatency(target_latency);
+        }
+    }
+    ComPtr<IDXGIDevice1> dev1;
+    if (SUCCEEDED(chain->GetDevice(IID_PPV_ARGS(&dev1))) && dev1) {
+        (void)dev1->SetMaximumFrameLatency(target_latency);
+    }
+    s.host_low_latency_applied.store(want_low, std::memory_order_relaxed);
+}
+
+template<class CallFn>
+HRESULT call_present_with_tearing_fallback(CallFn&& fn, UINT flags, bool added_tearing) {
+    HRESULT result = fn(flags);
+    if (added_tearing && result == DXGI_ERROR_INVALID_CALL) {
+        state().tearing_rejected.store(true, std::memory_order_relaxed);
+        dingosdk::logging::write(dingosdk::logging::Level::warning, dingosdk::logging::Channel::graphics,
+            "[Splitscreen] DXGI_PRESENT_ALLOW_TEARING rejected on Present; falling back cleanly.");
+        result = fn(flags & ~static_cast<UINT>(DXGI_PRESENT_ALLOW_TEARING));
+    }
+    return result;
+}
+
+UINT prepare_resize_tearing_flags(IDXGISwapChain* chain, UINT flags, bool& added_tearing) noexcept {
+    added_tearing = false;
+    if (!chain || (flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0) return flags;
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (SUCCEEDED(chain->GetDesc(&desc)) && (desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0) {
+        added_tearing = true;
+        return flags | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    }
+    return flags;
+}
+
+void sync_swapchain_tearing_state(IDXGISwapChain* chain) noexcept {
+    if (!chain) return;
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (SUCCEEDED(chain->GetDesc(&desc))) {
+        auto& s = state();
+        s.swapchain_allows_tearing.store((desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0, std::memory_order_relaxed);
+        s.swapchain_windowed.store(desc.Windowed != FALSE, std::memory_order_relaxed);
+    }
+}
+
 HRESULT STDMETHODCALLTYPE present(IDXGISwapChain* chain, UINT interval, UINT flags) {
+    sync_host_frame_latency(chain);
+    bool added_tearing = false;
+    const UINT call_flags = prepare_present_tearing(interval, flags, added_tearing);
     PresentGuard guard;
-    if (guard.outermost) guarded_render(chain, flags);
-    const HRESULT result = original<PresentFn>(state().present)(chain, interval, flags);
+    if (guard.outermost) guarded_render(chain, call_flags);
+    const HRESULT result = call_present_with_tearing_fallback(
+        [&](UINT f) { return original<PresentFn>(state().present)(chain, interval, f); },
+        call_flags, added_tearing);
     if (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET) {
         ComPtr<ID3D12Device> device;
         chain->GetDevice(IID_PPV_ARGS(&device));
@@ -99,9 +194,14 @@ HRESULT STDMETHODCALLTYPE present(IDXGISwapChain* chain, UINT interval, UINT fla
 }
 HRESULT STDMETHODCALLTYPE present1(IDXGISwapChain1* chain, UINT interval, UINT flags,
     const DXGI_PRESENT_PARAMETERS* parameters) {
+    sync_host_frame_latency(chain);
+    bool added_tearing = false;
+    const UINT call_flags = prepare_present_tearing(interval, flags, added_tearing);
     PresentGuard guard;
-    if (guard.outermost) guarded_render(chain, flags);
-    const HRESULT result = original<Present1Fn>(state().present1)(chain, interval, flags, parameters);
+    if (guard.outermost) guarded_render(chain, call_flags);
+    const HRESULT result = call_present_with_tearing_fallback(
+        [&](UINT f) { return original<Present1Fn>(state().present1)(chain, interval, f, parameters); },
+        call_flags, added_tearing);
     if (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET) {
         ComPtr<ID3D12Device> device;
         chain->GetDevice(IID_PPV_ARGS(&device));
@@ -111,18 +211,47 @@ HRESULT STDMETHODCALLTYPE present1(IDXGISwapChain1* chain, UINT interval, UINT f
     return result;
 }
 
+void apply_swapchain_binding_state(IDXGISwapChain* chain, const DXGI_SWAP_CHAIN_DESC& description) noexcept {
+    auto& s = state();
+    s.swapchain_allows_tearing.store((description.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0, std::memory_order_relaxed);
+    s.swapchain_windowed.store(description.Windowed != FALSE, std::memory_order_relaxed);
+    s.tearing_rejected.store(false, std::memory_order_relaxed);
+    if (dingosdk::splitscreen::is_guest() && chain) {
+        if ((description.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0) {
+            ComPtr<IDXGISwapChain2> sc2;
+            if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&sc2))) && sc2) {
+                (void)sc2->SetMaximumFrameLatency(1);
+            }
+        }
+        ComPtr<IDXGIDevice1> dev1;
+        if (SUCCEEDED(chain->GetDevice(IID_PPV_ARGS(&dev1))) && dev1) {
+            (void)dev1->SetMaximumFrameLatency(1);
+        }
+    }
+}
+
 template<std::size_t I>
 HRESULT STDMETHODCALLTYPE present_more(IDXGISwapChain* chain, UINT interval, UINT flags) {
+    sync_host_frame_latency(chain);
+    bool added_tearing = false;
+    const UINT call_flags = prepare_present_tearing(interval, flags, added_tearing);
     PresentGuard guard;
-    if (guard.outermost) guarded_render(chain, flags);
-    return original<PresentFn>(state().present_more[I])(chain, interval, flags);
+    if (guard.outermost) guarded_render(chain, call_flags);
+    return call_present_with_tearing_fallback(
+        [&](UINT f) { return original<PresentFn>(state().present_more[I])(chain, interval, f); },
+        call_flags, added_tearing);
 }
 template<std::size_t I>
 HRESULT STDMETHODCALLTYPE present1_more(IDXGISwapChain1* chain, UINT interval, UINT flags,
     const DXGI_PRESENT_PARAMETERS* parameters) {
+    sync_host_frame_latency(chain);
+    bool added_tearing = false;
+    const UINT call_flags = prepare_present_tearing(interval, flags, added_tearing);
     PresentGuard guard;
-    if (guard.outermost) guarded_render(chain, flags);
-    return original<Present1Fn>(state().present1_more[I])(chain, interval, flags, parameters);
+    if (guard.outermost) guarded_render(chain, call_flags);
+    return call_present_with_tearing_fallback(
+        [&](UINT f) { return original<Present1Fn>(state().present1_more[I])(chain, interval, f, parameters); },
+        call_flags, added_tearing);
 }
 
 bool before_resize(IDXGISwapChain* chain) {
@@ -144,21 +273,42 @@ HRESULT STDMETHODCALLTYPE resize(IDXGISwapChain* chain, UINT count, UINT width, 
     DXGI_FORMAT format, UINT flags) {
     std::lock_guard lock(state().render_mutex);
     if (!before_resize(chain)) return DXGI_ERROR_WAS_STILL_DRAWING;
-    return original<ResizeFn>(state().resize)(chain, count, width, height, format, flags);
+    bool added_tearing = false;
+    const UINT call_flags = prepare_resize_tearing_flags(chain, flags, added_tearing);
+    HRESULT result = original<ResizeFn>(state().resize)(chain, count, width, height, format, call_flags);
+    if (result == DXGI_ERROR_INVALID_CALL && added_tearing) {
+        result = original<ResizeFn>(state().resize)(chain, count, width, height, format, flags);
+    }
+    if (SUCCEEDED(result)) sync_swapchain_tearing_state(chain);
+    return result;
 }
 template<std::size_t I>
 HRESULT STDMETHODCALLTYPE resize_more(IDXGISwapChain* chain, UINT count, UINT width, UINT height,
     DXGI_FORMAT format, UINT flags) {
     std::lock_guard lock(state().render_mutex);
     if (!before_resize(chain)) return DXGI_ERROR_WAS_STILL_DRAWING;
-    return original<ResizeFn>(state().resize_more[I])(chain, count, width, height, format, flags);
+    bool added_tearing = false;
+    const UINT call_flags = prepare_resize_tearing_flags(chain, flags, added_tearing);
+    HRESULT result = original<ResizeFn>(state().resize_more[I])(chain, count, width, height, format, call_flags);
+    if (result == DXGI_ERROR_INVALID_CALL && added_tearing) {
+        result = original<ResizeFn>(state().resize_more[I])(chain, count, width, height, format, flags);
+    }
+    if (SUCCEEDED(result)) sync_swapchain_tearing_state(chain);
+    return result;
 }
 template<std::size_t I>
 HRESULT STDMETHODCALLTYPE resize1_more(IDXGISwapChain3* chain, UINT count, UINT width, UINT height,
     DXGI_FORMAT format, UINT flags, const UINT* masks, IUnknown* const* queues) {
     std::lock_guard lock(state().render_mutex);
     if (!before_resize(chain)) return DXGI_ERROR_WAS_STILL_DRAWING;
-    return original<Resize1Fn>(state().resize1_more[I])(chain, count, width, height, format, flags, masks, queues);
+    bool added_tearing = false;
+    const UINT call_flags = prepare_resize_tearing_flags(chain, flags, added_tearing);
+    HRESULT result = original<Resize1Fn>(state().resize1_more[I])(chain, count, width, height, format, call_flags, masks, queues);
+    if (result == DXGI_ERROR_INVALID_CALL && added_tearing) {
+        result = original<Resize1Fn>(state().resize1_more[I])(chain, count, width, height, format, flags, masks, queues);
+    }
+    if (SUCCEEDED(result)) sync_swapchain_tearing_state(chain);
+    return result;
 }
 // The module an address is in, for the log.
 std::string module_of_address(void* address) {
@@ -255,8 +405,15 @@ HRESULT STDMETHODCALLTYPE resize1(IDXGISwapChain3* chain, UINT count, UINT width
             if (unsupported_queues) replacement_queue.Reset();
         }
     }
-    const auto result = original<Resize1Fn>(state().resize1)(
-        chain, count, width, height, format, flags, masks, queues);
+    bool added_tearing = false;
+    const UINT call_flags = prepare_resize_tearing_flags(chain, flags, added_tearing);
+    HRESULT result = original<Resize1Fn>(state().resize1)(
+        chain, count, width, height, format, call_flags, masks, queues);
+    if (result == DXGI_ERROR_INVALID_CALL && added_tearing) {
+        result = original<Resize1Fn>(state().resize1)(
+            chain, count, width, height, format, flags, masks, queues);
+    }
+    if (SUCCEEDED(result)) sync_swapchain_tearing_state(chain);
     // DXGI owns the queue transition. Commit the candidate only when the real
     // resize accepts it; a failed resize keeps the previous presentation queue.
     if (SUCCEEDED(result) && replacement_queue) {
@@ -274,14 +431,25 @@ HRESULT STDMETHODCALLTYPE resize1(IDXGISwapChain3* chain, UINT count, UINT width
 
 HRESULT STDMETHODCALLTYPE create(IDXGIFactory* factory, IUnknown* device,
     DXGI_SWAP_CHAIN_DESC* description, IDXGISwapChain** output) {
-    DXGI_SWAP_CHAIN_DESC windowed{};
-    if (state().force_windowed && description && !description->Windowed) {
-        windowed = *description;
-        windowed.Windowed = TRUE;
-        description = &windowed;
-        dingosdk::logging::printf(dingosdk::logging::Level::debug, dingosdk::logging::Channel::graphics, "Windowed startup: changed initial swapchain fullscreen request to windowed");
+    DXGI_SWAP_CHAIN_DESC modded{};
+    UINT orig_flags = description ? description->Flags : 0u;
+    bool added_tearing = false;
+    if (description) {
+        modded = *description;
+        if (state().force_windowed && !modded.Windowed) {
+            modded.Windowed = TRUE;
+            dingosdk::logging::printf(dingosdk::logging::Level::debug, dingosdk::logging::Channel::graphics, "Windowed startup: changed initial swapchain fullscreen request to windowed");
+        }
+        modded.Flags = compute_guest_tearing_creation_flags(
+            modded.Flags, static_cast<UINT>(modded.SwapEffect),
+            modded.Windowed != FALSE, factory_supports_tearing(factory), added_tearing);
+        description = &modded;
     }
-    const HRESULT result = original<CreateFn>(state().create)(factory, device, description, output);
+    HRESULT result = original<CreateFn>(state().create)(factory, device, description, output);
+    if (FAILED(result) && added_tearing && description) {
+        modded.Flags = orig_flags;
+        result = original<CreateFn>(state().create)(factory, device, &modded, output);
+    }
     if (SUCCEEDED(result) && output && *output && device) {
         ComPtr<ID3D12CommandQueue> queue;
         if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&queue)))) DingoSDKOverlayBindDx12(*output, queue.Get());
@@ -298,8 +466,24 @@ HRESULT STDMETHODCALLTYPE create_hwnd(IDXGIFactory2* factory, IUnknown* device, 
         fullscreen = &windowed;
         dingosdk::logging::printf(dingosdk::logging::Level::debug, dingosdk::logging::Channel::graphics, "Windowed startup: changed initial HWND swapchain fullscreen request to windowed");
     }
-    const HRESULT result = original<CreateHwndFn>(state().create_hwnd)(factory, device, window,
+    DXGI_SWAP_CHAIN_DESC1 modded_desc{};
+    UINT orig_flags = description ? description->Flags : 0u;
+    bool added_tearing = false;
+    if (description) {
+        modded_desc = *description;
+        const bool is_windowed = !fullscreen || fullscreen->Windowed != FALSE;
+        modded_desc.Flags = compute_guest_tearing_creation_flags(
+            modded_desc.Flags, static_cast<UINT>(modded_desc.SwapEffect),
+            is_windowed, factory_supports_tearing(factory), added_tearing);
+        description = &modded_desc;
+    }
+    HRESULT result = original<CreateHwndFn>(state().create_hwnd)(factory, device, window,
         description, fullscreen, restrict_output, output);
+    if (FAILED(result) && added_tearing && description) {
+        modded_desc.Flags = orig_flags;
+        result = original<CreateHwndFn>(state().create_hwnd)(factory, device, window,
+            &modded_desc, fullscreen, restrict_output, output);
+    }
     if (SUCCEEDED(result) && output && *output && device) {
         ComPtr<ID3D12CommandQueue> queue;
         if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&queue)))) DingoSDKOverlayBindDx12(*output, queue.Get());
@@ -313,7 +497,11 @@ HRESULT STDMETHODCALLTYPE set_fullscreen(IDXGISwapChain* chain, BOOL fullscreen,
         fullscreen = FALSE;
         output = nullptr;
     }
-    return original<FullscreenFn>(state().fullscreen)(chain, fullscreen, output);
+    const HRESULT result = original<FullscreenFn>(state().fullscreen)(chain, fullscreen, output);
+    if (SUCCEEDED(result)) {
+        state().swapchain_windowed.store(!fullscreen, std::memory_order_relaxed);
+    }
+    return result;
 }
 
 HRESULT WINAPI factory(REFIID iid, void** output) {
@@ -383,7 +571,9 @@ bool start_overlay(const dingosdk::overlay::CallbacksV3* callbacks) {
         const auto length = GetModuleFileNameW(nullptr, game, 32768);
         if (length && length < 32768)
         {
-            dingosdk::overlay::start_park_previews(std::filesystem::path(std::wstring(game, length)).parent_path());
+            if (!dingosdk::splitscreen::is_guest()) {
+                dingosdk::overlay::start_park_previews(std::filesystem::path(std::wstring(game, length)).parent_path());
+            }
             dingosdk::overlay::start_chat_emotes();
         }
     }
@@ -474,7 +664,7 @@ extern "C" bool DingoSDKOverlayBindDx12(IDXGISwapChain* chain, ID3D12CommandQueu
     auto** table = *reinterpret_cast<void***>(extended.Get());
     // COM method indices are the Windows SDK's IDXGISwapChain[1/3] ABI.
     if (!install(s.present, base[8], reinterpret_cast<void*>(present))
-        || (s.force_windowed && !install(s.fullscreen, base[10], reinterpret_cast<void*>(set_fullscreen)))
+        || !install(s.fullscreen, base[10], reinterpret_cast<void*>(set_fullscreen))
         || !install(s.resize, base[13], reinterpret_cast<void*>(resize))
         || !install(s.present1, table[22], reinterpret_cast<void*>(present1))
         || !install(s.resize1, table[39], reinterpret_cast<void*>(resize1))) {
@@ -493,6 +683,7 @@ extern "C" bool DingoSDKOverlayBindDx12(IDXGISwapChain* chain, ID3D12CommandQueu
         }
     }
 
+    apply_swapchain_binding_state(chain, description);
     if (auto* existing = find_binding(identity.Get())) {
         existing->queue = queue;
         existing->window = description.OutputWindow;

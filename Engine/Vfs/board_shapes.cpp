@@ -204,6 +204,19 @@ std::vector<BoardShape> make_board_shapes(const fs::path& data_root, const Mod& 
     return shapes;
 }
 
+std::vector<BoardShape> read_board_shapes(const fs::path& data_root, const Mod& owner, const std::vector<Mod>& variants,
+                                          std::vector<std::string>& notes) noexcept {
+    std::vector<BoardShape> shapes;
+    try {
+        std::string why;
+        shapes = together(data_root, owner, variants, why, [](const Mod&, const fs::path& directory, const std::string& from) {
+            return read_record(directory, from);
+        });
+        if (!why.empty()) notes.push_back("Board shapes: the variants of " + owner.name + " are merged in place, one at a time, because " + why);
+    } catch (...) {}
+    return shapes;
+}
+
 std::vector<fs::path> kept_board_shapes(const fs::path& data_root, const Mod& owner, const std::vector<Mod>& variants) noexcept {
     std::vector<fs::path> folders;
     try {

@@ -1,5 +1,7 @@
 #include "mod_catalog.h"
+#include "Engine/Core/Platform/game_instance.h"
 #include "Engine/Core/Platform/path_text.h"
+#include "Engine/Core/Platform/splitscreen_paths.h"
 #include "Engine/Core/Platform/user_data_paths.h"
 #include "board_shapes.h"
 #include "builtin_packs.h"
@@ -591,7 +593,9 @@ static Catalog read_catalog(const std::filesystem::path& data_root, const MergeO
             if (!holder || parts.empty() || !holder->outdated.empty() || !holder->variant_additions.accept.empty() ||
                 std::ranges::any_of(parts, [&](const Mod& part) { return layout_changelist(part.directory / L"layout.toc") != build; }))
                 continue;
-            const auto shapes = make_board_shapes(data_root, *holder, parts, result.notes);
+            const auto shapes = splitscreen_paths::is_guest_process()
+                                    ? read_board_shapes(data_root, *holder, parts, result.notes)
+                                    : make_board_shapes(data_root, *holder, parts, result.notes);
             if (shapes.empty()) continue;
             shaped.insert(owner);
             for (auto& entry : list.entries) {
@@ -976,7 +980,51 @@ Catalog load_catalog(const std::filesystem::path& data_root, const MergeObserver
 }
 
 const Catalog& catalog(const MergeObserver& observe) noexcept {
-    static const Catalog value = load_catalog(engine_data_root(), observe);
+    static const Catalog value = [&]() {
+        const auto data_root = engine_data_root();
+        // Host already owns and mounts Mods\.reskate\ (and a live merge deletes its stamp);
+        // guests must reuse it read-only instead of rebuilding while Host holds .cas files open.
+        if (splitscreen_paths::is_guest_process()) {
+            Catalog skipped;
+            skipped.data_root = data_root;
+            skipped.root = data_root / L"Mods";
+            std::filesystem::path game_dir;
+            std::array<wchar_t, 32768> module_path{};
+            const auto length = GetModuleFileNameW(nullptr, module_path.data(), static_cast<DWORD>(module_path.size()));
+            if (length && length < module_path.size()) {
+                game_dir = fs::path(std::wstring(module_path.data(), length)).parent_path();
+            }
+            if (game_dir.empty() || !game_instance::host_running(game_dir)) {
+                skipped.notes.push_back("Splitscreen guest skipped mod patch reuse: host instance is not running.");
+                return skipped;
+            }
+            game_instance::MergeGuard merge_guard(data_root, 10000);
+            if (!merge_guard) {
+                skipped.notes.push_back("Splitscreen guest skipped mod patch reuse: host mod merge is still in progress.");
+                return skipped;
+            }
+            if (!game_instance::mods_ready(data_root)) {
+                skipped.notes.push_back("Splitscreen guest skipped mod patch reuse: host has not published a ready merged patch.");
+                return skipped;
+            }
+            auto loaded = load_catalog(data_root, {}, false);
+            if (loaded.present && loaded.issue.empty()) {
+                std::error_code error;
+                if (fs::is_regular_file(loaded.root / generated_folder / L"layout.toc", error) && !error) {
+                    loaded.merged = true;
+                    loaded.notes.push_back(
+                        "Splitscreen guest reusing host's merged mod patch without rebuilding.");
+                }
+            }
+            return loaded;
+        }
+        game_instance::MergeGuard merge_guard(data_root);
+        auto loaded = load_catalog(data_root, observe);
+        if (loaded.merged) {
+            game_instance::mark_mods_ready(data_root);
+        }
+        return loaded;
+    }();
     // (Here, so that it is told however the catalogue was come by: without it no board has a deck of its own.)
     static const bool told = [] {
         board_shapes_are(value);
