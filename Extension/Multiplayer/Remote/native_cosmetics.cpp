@@ -252,10 +252,16 @@ void apply_cosmetic_recipe(std::uintptr_t base, std::uintptr_t entity, std::uint
         "Multiplayer: peer cosmetics queued; entity={:#x}, component={:#x}, template={:#x}, slots={}.",
         entity, c, usable.key, usable.items.size());
 }
-std::optional<SkaterModels> remote_models(std::uintptr_t base, bool names) noexcept {
+std::optional<SkaterModels> remote_models(std::uintptr_t base, bool names, std::string *why) noexcept {
     try {
-        if (const auto entity = remote_skater_entity()) return read_skater_models(readable, base, entity, names);
+        try {
+            if (const auto entity = remote_skater_entity()) return read_skater_models(readable, base, entity, names);
+            if (why) *why = "There is no skater.";
+        } catch (const std::exception &e) {
+            if (why) *why = e.what();
+        }
     } catch (...) {
+        // (No memory for the reason either.)
     }
     return {};
 }

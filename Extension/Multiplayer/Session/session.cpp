@@ -549,7 +549,8 @@ void tick_skater_copy(std::uintptr_t base, std::uintptr_t client, bool ready, bo
         auto look = capture_cosmetics(base, local, c.status);
         if (!look) return;
         if (generation == c.dressed_generation && c.dressed && *c.dressed == *look) return;
-        update_remote_cosmetics(base, local, *look, 2ULL, c.status);
+        // (Nobody else is shown while there is a copy, so it is always its turn.)
+        if (update_remote_cosmetics(base, local, *look, 2ULL, c.status, true) == Dressing::waits) return;
         c.dressed = std::move(look);
         c.dressed_generation = generation;
     } catch (const std::exception &error) {
@@ -660,8 +661,16 @@ void note_loss(Peer &p, std::uint64_t now) {
 void watch_models(Session &s, Peer &p, float distance, std::uint64_t now) {
     using Says = ModelWatch::Says;
     if (!p.models.due(now)) return;
-    auto models = remote_models(s.base, false);
-    if (!models) return;
+    std::string why;
+    auto models = remote_models(s.base, false, &why);
+    if (!models) {
+        if (p.models.unread(now))
+            logging::log(logging::Level::warning, logging::Channel::runtime,
+                         "Multiplayer: the models of player={}, slot={} cannot be read, {:.1f} s after their skater was made, "
+                         "{:.0f} m away, so whether there is anything to draw is not known: {}",
+                         p.member.id, peer_slot, static_cast<double>(now - p.models.made()) / 1'000'000., distance, why);
+        return;
+    }
     const auto says = p.models.step(*models, now);
     if (says == Says::nothing || (says == Says::settled && !logging::enabled(logging::Level::debug))) return;
     if (auto named = remote_models(s.base, true)) models = std::move(named);
@@ -753,26 +762,24 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
             if (auto hint = typing_bubble(p.typing_until); !hint.text.empty()) tag.bubbles.push_back(std::move(hint));
         nametags.push_back(std::move(tag));
     };
-    // Creating a player's actor (skater, skateboard and both recipes) or re-applying a
-    // changed outfit is one heavy native pass. When several players arrive together
-    // (joining a busy server) run one pass per frame; the others wait for later frames. Whoever
-    // had the last one is asked last for the next, or a skater the game takes away as soon as it
-    // is made would have every one of them.
-    bool native_pass{};
+    // Creating a player's actor (skater, skateboard and both recipes), making a board that is missing
+    // or putting a recipe on again, whatever the reason, is one heavy native pass. When several players
+    // need one together (joining a busy server) one player has it per frame, for all that is theirs;
+    // the others wait for later frames. Whoever had the last one is asked last for the next, or a skater
+    // the game takes away as soon as it is made would have every one of them.
+    std::optional<std::size_t> pass_of; // whose slot has this frame's
     const auto take_pass = [&] {
-        native_pass = true;
+        pass_of = peer_slot;
         s.next_turn = peer_slot + 1;
     };
-    const auto apply_cosmetics = [&](Peer &p, bool spawned) {
+    const auto may_pass = [&] { return !pass_of || *pass_of == peer_slot; };
+    const auto apply_cosmetics = [&](Peer &p) {
         if (now - p.last_cosmetic_apply < 500000) return;
-        // Plugins hiding other items puts every outfit on again, one player per frame too.
-        const auto hidden = plugin_feed::hidden_items_revision();
-        if ((p.applied_cosmetics != p.cosmetic_revision || p.applied_hidden != hidden) && !spawned) {
-            if (native_pass) return;
-            take_pass();
-        }
-        update_remote_cosmetics(s.base, local, *p.appearance.value(), p.member.id, p.cosmetic_status);
-        p.applied_hidden = hidden;
+        const auto dressing =
+            update_remote_cosmetics(s.base, local, *p.appearance.value(), p.member.id, p.cosmetic_status, may_pass());
+        // Something is still to be put on: asked again every frame until it is their turn.
+        if (dressing == Dressing::waits) return;
+        if (dressing == Dressing::tried) take_pass();
         // The effects their costume and board items come with follow the outfit.
         if (p.applied_cosmetics != p.cosmetic_revision && s.sync_effects) note_remote_outfit(now);
         p.last_cosmetic_apply = now;
@@ -889,7 +896,7 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                 p.native_status = "Waiting to show the player again.";
             } else if (spawning && new_skaters_wait) {
                 p.native_status = "Waiting for the map to finish loading.";
-            } else if (spawning && native_pass) {
+            } else if (spawning && !may_pass()) {
                 p.native_status = "Waiting for another player's skater to finish spawning.";
             } else if ((sampled || held) && p.shown_wanted && p.appearance.value()) {
                 p.distance_remove_at = 0;
@@ -914,16 +921,23 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                 // heavy pass of its own, which waits as a new skater does. One that fails has had its
                 // turn as well: the native work was done.
                 const auto board_tries = remote_board_tries();
-                const bool may_make = spawning || (!new_skaters_wait && !native_pass);
+                const bool may_make = spawning || (!new_skaters_wait && may_pass());
                 p.visible = show_remote(s.base, client, local,
                                         hidden ? out_of_sight(p.render_pose)
                                         : spot ? moved_by(p.render_pose, *spot)
                                         : elsewhere ? placed : p.render_pose,
                                         p.native_status, may_make ? ActorMode::show : ActorMode::show_existing);
-                if (!spawning && remote_board_tries() != board_tries) take_pass();
+                if (!spawning && remote_board_tries() != board_tries) {
+                    take_pass();
+                    p.last_cosmetic_apply = 0; // the new board is dressed in the same turn
+                }
                 if (p.visible) {
                     if (spawning) p.models.start(now);
-                    if (!was_visible) p.shown_since = now;
+                    // (Time hidden is not time shown: out of sight, a skater proves nothing.)
+                    if (hidden)
+                        p.shown_since = 0;
+                    else if (!was_visible || !p.shown_since)
+                        p.shown_since = now;
                     // (The losses here too, not only when the next one is counted: by then they may have
                     // another skater, made after a time out of range, whose age says nothing of this one.)
                     else if (now - p.shown_since >= steady_us) p.render_failures = p.losses = 0;
@@ -957,10 +971,10 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                         p.ui_visible = false;
                         p.next_ui_update = 0;
                     }
-                    apply_cosmetics(p, spawning);
+                    apply_cosmetics(p);
                 } else if (p.visible) {
                     present_audio(p);
-                    apply_cosmetics(p, spawning);
+                    apply_cosmetics(p);
                     watch_models(s, p, distance, now);
                     // The spectate camera follows this every frame; the map and
                     // indicators below only need network-rate updates.

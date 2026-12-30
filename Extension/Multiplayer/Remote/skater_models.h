@@ -28,14 +28,29 @@ public:
         made_ = now;
     }
     // Out of range, or hidden by a match: what is missing is waited for anew once they are back.
-    void away() noexcept { since_ = 0; }
+    void away() noexcept {
+        since_ = 0;
+        read();
+    }
     bool due(std::uint64_t now) noexcept {
         if (now < next_) return false;
         next_ = now + look_every;
         return true;
     }
+    // A look that could not read them, so whether there is anything to draw is not known. True when
+    // that has gone on for waiting_after: once, until they are read or the skater goes.
+    bool unread(std::uint64_t now) noexcept {
+        // (Time in which nobody looked is not counted here either.)
+        if (now - unread_last_ > 4 * look_every) unread_since_ = 0;
+        unread_last_ = now;
+        if (!unread_since_) unread_since_ = now;
+        if (unread_told_ || now - unread_since_ < waiting_after) return false;
+        unread_told_ = true;
+        return true;
+    }
     Says step(const SkaterModels &models, std::uint64_t now) noexcept {
-        // Nobody looked for a while (the game stood still, say): that time is not spent waiting.
+        read();
+        // Nobody looked, or could, for a while (the game stood still, say): that time is not spent waiting.
         if (now - last_ > 4 * look_every) since_ = 0;
         last_ = now;
         if (!models.loaded || models.dressing) {
@@ -63,8 +78,12 @@ public:
     std::uint64_t made() const noexcept { return made_; }
 
 private:
-    std::uint64_t made_{}, next_{}, last_{}, since_{}, changed_{};
+    void read() noexcept {
+        unread_since_ = 0;
+        unread_told_ = false;
+    }
+    std::uint64_t made_{}, next_{}, last_{}, since_{}, changed_{}, unread_last_{}, unread_since_{};
     std::uint32_t count_{};
-    bool told_{}, settled_{};
+    bool told_{}, settled_{}, unread_told_{};
 };
 } // namespace dingosdk::multiplayer

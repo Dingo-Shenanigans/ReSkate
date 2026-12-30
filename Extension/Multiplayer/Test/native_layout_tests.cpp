@@ -954,6 +954,26 @@ void skater_models_regression() {
     watch.start(begin);
     check(run(none, begin, begin + 4 * second).empty() && watch.step(none, begin + 60 * second) == Says::nothing,
           "Time out of range was counted as waiting");
+    // Models that cannot be read: said after five seconds too, once until they are read or the skater goes.
+    const auto failed = [&](std::uint64_t from, std::uint64_t to) {
+        unsigned said{};
+        for (auto now = from; now <= to; now += ModelWatch::look_every)
+            if (watch.unread(now)) ++said;
+        return said;
+    };
+    watch.start(begin);
+    check(!failed(begin, begin + second * 9 / 2) && failed(begin + 5 * second, begin + 20 * second) == 1,
+          "Models that cannot be read were not said once after five seconds");
+    check(watch.step(all, begin + second * 41 / 2) == Says::nothing && !failed(begin + 21 * second, begin + second * 51 / 2) &&
+              failed(begin + 26 * second, begin + 40 * second) == 1,
+          "Reading the models did not end what was said of them");
+    watch.away();
+    check(!failed(begin + second * 81 / 2, begin + 45 * second) && failed(begin + second * 91 / 2, begin + 50 * second) == 1,
+          "Time away was counted as failing to read the models");
+    watch.start(begin);
+    check(watch.step(none, begin) == Says::nothing && failed(begin + second / 2, begin + 10 * second) == 1 &&
+              watch.step(none, begin + second * 21 / 2) == Says::nothing,
+          "Models that could not be read were counted as missing");
 }
 void sound_binding_regression() {
     Memory m;

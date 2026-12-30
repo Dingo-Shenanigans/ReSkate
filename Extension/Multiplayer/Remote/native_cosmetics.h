@@ -12,6 +12,6 @@ void apply_cosmetic_recipe(std::uintptr_t base, std::uintptr_t entity, std::uint
                            const CosmeticRecipe &, const std::function<bool(const std::string &)> &hidden = {},
                            std::uint64_t player = 0);
 // What the current slot's skater has to draw now (skater_models.h), with the names of its loaded
-// parts when asked. Nothing without a skater, or when it cannot be read.
-std::optional<SkaterModels> remote_models(std::uintptr_t base, bool names) noexcept;
+// parts when asked. Nothing without a skater, or when it cannot be read; `why` is then the reason.
+std::optional<SkaterModels> remote_models(std::uintptr_t base, bool names, std::string *why = nullptr) noexcept;
 } // namespace dingosdk::multiplayer

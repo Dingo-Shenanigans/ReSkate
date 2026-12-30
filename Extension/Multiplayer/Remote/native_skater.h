@@ -1,5 +1,6 @@
 #pragma once
 #include "Extension/Multiplayer/Net/protocol.h"
+#include "worn_outfit.h"
 
 namespace dingosdk::multiplayer {
 struct NativeFrame {
@@ -27,9 +28,11 @@ bool show_remote(std::uintptr_t base, std::uintptr_t client, const NativeFrame &
                  std::string &detail, ActorMode mode = ActorMode::show);
 void remove_remote(std::uintptr_t base, const char *reason) noexcept;
 // `player` is whose outfit it is, for the items plugins hide on some players and for the seed of a
-// plugin's random stand-ins.
-void update_remote_cosmetics(std::uintptr_t base, const NativeFrame &, const Appearance &, std::uint64_t player,
-                             std::string &detail);
+// plugin's random stand-ins. Puts on what is missing of it only at `their_turn`: whatever the reason,
+// that is a heavy native pass (worn_outfit.h). Anything that stops it before one was begun, such as
+// actors that are not there yet, reads as worn, with the reason in `detail`.
+Dressing update_remote_cosmetics(std::uintptr_t base, const NativeFrame &, const Appearance &, std::uint64_t player,
+                                 std::string &detail, bool their_turn);
 std::uint64_t remote_pose_updates() noexcept;
 std::uint64_t remote_board_pose_updates() noexcept;
 NativeAnimationStats remote_animation_stats() noexcept;

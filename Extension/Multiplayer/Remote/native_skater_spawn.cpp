@@ -306,7 +306,7 @@ void remove_board(std::uintptr_t base) {
         std::lock_guard lock(r.mutex);
         parent = r.board_parent;
         r.board_entity = 0;
-        r.board_appearance.reset();
+        r.outfit.forget_board();
         r.board_component = 0;
         r.board_parent = 0;
         r.board_applied = 0;
@@ -512,9 +512,8 @@ void remove_remote(std::uintptr_t base, const char *reason) noexcept {
         parent = r.parent;
         r.entity = 0;
         r.component = 0;
-        r.skater_appearance.reset();
-        r.board_appearance.reset();
-        r.rejected_appearance.reset();
+        r.outfit.forget_skater();
+        r.outfit.forget_board();
         r.target = {};
         r.pose_driven.store(false, std::memory_order_release);
         r.next_native_animation = r.next_safety_audit = r.next_entity_audit = r.next_board_safety_audit =
@@ -541,72 +540,35 @@ void remove_remote(std::uintptr_t base, const char *reason) noexcept {
         logging::log(logging::Level::debug, logging::Channel::runtime,
                      "Multiplayer: released remote actors, player={}, slot={}, reason={}.", peer_player_id, peer_slot, reason);
 }
-void update_remote_cosmetics(std::uintptr_t base, const NativeFrame &local, const Appearance &appearance,
-                             std::uint64_t player, std::string &detail) {
+Dressing update_remote_cosmetics(std::uintptr_t base, const NativeFrame &local, const Appearance &appearance,
+                                 std::uint64_t player, std::string &detail, bool their_turn) {
     auto &r = remote();
+    auto dressing = Dressing::worn;
     try {
         require(valid_appearance(appearance), "Peer cosmetic recipe is invalid.");
         require(r.entity && r.context == local.context && r.local_entity == local.entity &&
                     GetCurrentThreadId() == shared().engine_thread,
                 "Waiting for the remote cosmetic actors.");
         std::lock_guard lock(r.mutex);
-        // Each attempt checks the whole outfit against the catalog. One that was
-        // rejected is retried at the next pass (a fresh actor may still be settling),
-        // then every 5 s until the peer sends another; the detail keeps the rejection.
-        const auto now = GetTickCount64();
-        if (r.rejected_appearance && *r.rejected_appearance == appearance && now < r.next_appearance_retry)
-            return;
-        // A plugin changed what stands in for missing items, or what it hides on other players: dress
-        // this player again. Dressing is a heavy native pass, so players already shown take turns,
-        // one every 100 ms, rather than the whole server in one frame.
-        const auto stand_ins_now = stand_ins::generation();
-        const auto hidden_now = plugin_feed::hidden_items_revision();
-        const bool stale_stand_ins = r.stand_ins_applied != stand_ins_now && r.skater_appearance;
-        const bool stale_hidden = (r.skater_appearance && r.skater_hidden != hidden_now) ||
-                                  (r.board_appearance && r.board_hidden != hidden_now);
-        bool turn{};
-        if (stale_stand_ins || stale_hidden) {
-            static ULONGLONG next_restyle{}; // client thread only
-            if (now >= next_restyle) {
-                next_restyle = now + 100;
-                turn = true;
-            }
-        }
-        if (stale_stand_ins && turn) {
-            r.skater_appearance.reset();
-            r.board_appearance.reset();
-        }
-        if (!r.skater_appearance) r.stand_ins_applied = stand_ins_now;
-        // What plugins hide on this player, as it is now, the same for both recipes of this pass.
+        const bool has_board = r.board_entity && local.board_entity;
+        // What plugins hide on this player, as it is now.
         const auto hidden = [player](const std::string &asset) {
             std::string name(asset);
             std::ranges::transform(name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             return plugin_feed::item_hidden(player, name);
         };
-        try {
-            if (!r.skater_appearance || *r.skater_appearance != appearance.skater || (r.skater_hidden != hidden_now && turn)) {
-                apply_cosmetic_recipe(base, r.entity, local.entity, appearance.skater, hidden, player);
-                r.skater_appearance = appearance.skater;
-                r.skater_hidden = hidden_now;
-            }
-            r.rejected_appearance.reset();
-            if (!r.board_entity || !local.board_entity) {
-                r.board_appearance.reset();
-                detail = "Cosmetics: skater recipe applied; waiting for the skateboard.";
-                return;
-            }
-            if (!r.board_appearance || *r.board_appearance != appearance.board || (r.board_hidden != hidden_now && turn)) {
-                apply_cosmetic_recipe(base, r.board_entity, local.board_entity, appearance.board, hidden, player);
-                r.board_appearance = appearance.board;
-                r.board_hidden = hidden_now;
-            }
-        } catch (...) {
-            const bool again = r.rejected_appearance && *r.rejected_appearance == appearance;
-            r.rejected_appearance = appearance;
-            r.next_appearance_retry = now + (again ? 5000 : 0);
-            throw;
-        }
-        detail = "Cosmetics: peer skater and skateboard recipes applied.";
+        static std::uint64_t next_restyle{}; // client thread only
+        const auto asked = r.outfit.dress(
+            appearance, {plugin_feed::hidden_items_revision(), stand_ins::generation()}, has_board, GetTickCount64(), their_turn,
+            next_restyle, [&](const CosmeticRecipe &recipe, bool board) {
+                dressing = Dressing::tried; // (Before the heavy part, so that one that is rejected counts too.)
+                apply_cosmetic_recipe(base, board ? r.board_entity : r.entity, board ? local.board_entity : local.entity, recipe,
+                                      hidden, player);
+            });
+        if (asked == Dressing::rejected || asked == Dressing::waits) return asked; // (The detail keeps a rejection.)
+        dressing = asked;
+        detail = has_board ? "Cosmetics: peer skater and skateboard recipes applied."
+                           : "Cosmetics: skater recipe applied; waiting for the skateboard.";
     } catch (const std::exception &e) {
         detail = std::string("Cosmetics: ") + e.what();
         // A player whose outfit cannot be put on is left looking like this one. Say why in the
@@ -626,5 +588,6 @@ void update_remote_cosmetics(std::uintptr_t base, const NativeFrame &local, cons
             }
         }
     }
+    return dressing;
 }
 } // namespace dingosdk::multiplayer

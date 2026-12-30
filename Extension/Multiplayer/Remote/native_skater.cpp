@@ -314,7 +314,7 @@ void observe_destruction(std::uintptr_t entity) {
         std::lock_guard lock(r.mutex);
         r.board_entity = 0;
         r.board_component = 0;
-        r.board_appearance.reset();
+        r.outfit.forget_board();
         r.board_render_pose.clear();
         r.board_status.clear();
         r.next_board_safety_audit = r.next_board_status = 0;
@@ -327,8 +327,7 @@ void observe_destruction(std::uintptr_t entity) {
         std::lock_guard lock(r.mutex);
         r.entity = 0;
         r.component = 0;
-        r.skater_appearance.reset();
-        r.rejected_appearance.reset();
+        r.outfit.forget_skater();
         r.target = {};
         ++r.target_revision;
         r.written_buffer = 0;

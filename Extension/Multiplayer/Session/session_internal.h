@@ -110,7 +110,8 @@ struct Peer {
     // spawn is a heavy native pass, and a player's poses may stop and start again and again.
     std::uint64_t next_spawn{};
     // How often their skater could not be shown since it was last up for 30 s on end (render_failed:
-    // too often, given up), and since when it has been shown.
+    // too often, given up), and since when it has been shown (0: it is not, or it is hidden here, which
+    // is not being shown).
     unsigned render_failures{};
     std::uint64_t shown_since{};
     // How often in a row the game took it away within 30 s of making it, since one of theirs was last up
@@ -129,10 +130,10 @@ struct Peer {
     // (0: every frame) and the skater keeps it in between.
     std::uint64_t far_interval{}, next_far_sample{};
     AppearanceBuffer appearance;
-    // Bumped per accepted outfit; render compares it with the one its actor wears
-    // (0 after a spawn) to spread native recipe applies over frames.
+    // Bumped per accepted outfit; render compares it with the one its actor was last dressed in
+    // (0 after a spawn), for the effects that come with it. What is still to be put on, and whose turn
+    // that is, does not rest on it (worn_outfit.h).
     std::uint64_t cosmetic_revision{}, applied_cosmetics{};
-    std::uint64_t applied_hidden{};   // plugin_feed::hidden_items_revision() it was last put on under
     std::uint64_t published_outfit{}; // the cosmetic_revision plugins were last told of
     DeveloperHoodieState developer_hoodie;
     DeveloperBoardState developer_board;
