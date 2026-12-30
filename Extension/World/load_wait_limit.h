@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 // Going back to a session marker, or leaving the replay editor, could leave the screen black for a
@@ -31,8 +32,15 @@ namespace dingosdk::load_wait_limit {
 // Checks this build's code and hooks the waits' update; once. False when the build differs (the
 // game's own limits stay).
 bool install(std::uintptr_t base) noexcept;
+// Whether a wait of the game's holds the picture now, whatever its limit. Any thread.
+bool holds_picture() noexcept;
 // A teleport to `spot` has just started: its black screen may end once there is ground there. Any thread.
 void going_to(const std::array<float, 3>& spot) noexcept;
 // What holds the screen now, and what of the world is not all there, for the log. Client thread.
 std::string holding();
+// A black screen that has been up for a while (load_wait_policy.h, cover_after): the share of the models the game has
+// loaded of those it wants now, 0 to 1, or no number when that is not known. The share falls when more is asked for.
+// Nothing while no screen is held. Any thread.
+struct Cover { float models{}; };
+std::optional<Cover> covered() noexcept;
 }

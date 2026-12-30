@@ -516,6 +516,42 @@ void join_tick_checks() {
     std::cout << "Join tick checks: queued code/browser joins, password admission, pending Steam calls, "
                  "real timeout and stale commands passed.\n";
 }
+// While the game holds a black screen for the models (skater_hold.h), whoever has a skater keeps it, and nobody new gets one
+// until it is over.
+void skater_hold_checks() {
+    auto &s = session();
+    tick_frame = {};
+    tick_frame.ready = true;
+    tick_frame.pose.skater.resize(395);
+    tick_frame.pose.board.resize(17);
+    command("echo", {}, {});
+    tick(0, 0, true, "Levels/Root/Root|Levels/Beach/Beach", nullptr);
+    check(s.mode == Mode::echo, "Local Echo did not start for the skater checks");
+    const auto start = now_us();
+    auto &peer = s.peers[0];
+    peer.poses.clear();
+    auto at = packet(s, PacketKind::pose, start);
+    at.pose = tick_frame.pose;
+    auto outfit = packet(s, PacketKind::cosmetics, start);
+    outfit.appearance = {{skater_recipe_key, 2, {}, {{1, "Outfit", {}}}},
+                         {board_recipe_key, 1, {}, {{2, "Deck", {}}}}};
+    check(peer.poses.push(at, start) && peer.appearance.push(outfit), "The waiting player's pose or outfit was rejected");
+    const auto frame = [&](std::uint64_t ms) { render(s, 0, tick_frame, start + ms * 1000); };
+    new_skaters_wait = true;
+    frame(10);
+    frame(500);
+    check(!peer.visible, "A new player's skater was made behind a black screen");
+    new_skaters_wait = false;
+    frame(510);
+    check(peer.visible, "A player who waited for the black screen was not shown after it");
+    new_skaters_wait = true;
+    frame(520);
+    check(peer.visible, "A player who was shown went with a black screen");
+    new_skaters_wait = false;
+    stop(s, "Skater checks complete");
+    tick_frame = {};
+    std::cout << "Skaters: nobody new behind a black screen, and everyone after it passed.\n";
+}
 void client_tick_checks() {
     auto &s = session();
     const std::string map = "Levels/Root/Root|Levels/Beach/Beach";
@@ -2618,6 +2654,7 @@ int main(int argc, char **argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--bandwidth-only") {
             dingosdk::multiplayer::distance_mesh_checks(); return 0;
         }
+        dingosdk::multiplayer::skater_hold_checks();
         dingosdk::multiplayer::map_checks();
         if (argc == 2 && std::string_view(argv[1]) == "--map-only") return 0;
         dingosdk::multiplayer::travel_checks();

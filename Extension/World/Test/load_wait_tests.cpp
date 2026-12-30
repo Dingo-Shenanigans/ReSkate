@@ -50,6 +50,14 @@ int main() {
         constexpr float frame = 0.125f;
         {
             WaitClock clock;
+            check(!wants_cover(clock.step(false, frame)), "no loading screen while nothing holds the picture");
+            float total{};
+            for (int i = 0; i < 15; ++i) total = clock.step(true, frame);
+            check(!wants_cover(total), "nor over a teleport that is done in a moment");
+            check(wants_cover(clock.step(true, frame)), "a black screen of 2 s gets one");
+        }
+        {
+            WaitClock clock;
             check(clock.step(false, frame) == 0.0f, "nothing waits");
             float total{};
             for (int i = 0; i < 64; ++i) total = clock.step(true, frame);
@@ -180,6 +188,30 @@ int main() {
             check(stuck(clock.still(), stuck_for, 0.119f, true, Ground::unknown), "less than two percentage points can count as a stall");
             clock.step(0.121f, 1.0f, frame);
             check(clock.still() == 0.0f, "more than two percentage points starts the clock again");
+        }
+        {
+            SkaterHold hold;
+            const auto run = [&](float seconds, bool held, bool menu) {
+                bool wait{};
+                for (float at = 0.0f; at < seconds; at += frame) wait = hold.step(true, held, menu, frame);
+                return wait;
+            };
+            check(hold.step(false, false, false, frame), "with no map in, nobody's skater is made");
+            check(run(0.5f, false, false) && run(3.5f, false, true), "nor before the game's wait for the picture has begun");
+            check(run(60.0f, true, true), "nor while it holds the picture");
+            check(run(0.25f, false, true) && run(10.0f, true, true), "the next wait of one black screen goes on from it");
+            check(!run(1.0f, false, false), "they are once the picture is back");
+            check(!run(300.0f, false, true), "and a menu opened later holds nobody");
+            check(hold.step(true, true, false, frame) && !run(1.0f, false, false), "a teleport's black screen does, while it lasts");
+            hold.step(false, false, false, frame);
+            check(run(3.0f, false, true) && !run(0.25f, false, false), "a loading screen that goes without a wait is the end of it");
+            hold.step(false, false, false, frame);
+            check(run(5.5f, false, true) && !run(1.0f, false, true), "and so are 6 s with a menu up and no wait");
+            hold.step(false, false, false, frame);
+            check(run(5.5f, false, false) && !run(1.0f, false, false), "or with nothing up at all");
+            hold.step(false, false, false, frame);
+            check(hold.step(true, false, true, 30.0f) && hold.step(true, true, true, frame), "one long frame of a slow load does not end it");
+            check(hold.step(true, true, true, -1.0f) && hold.step(true, false, true, std::nanf("")), "nor does a time that is none");
         }
         std::puts("load wait tests passed");
         return 0;
