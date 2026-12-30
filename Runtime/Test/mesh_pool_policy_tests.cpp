@@ -98,11 +98,11 @@ void on_integrated_graphics() {
 // What a pool takes: its size and the engine's headroom.
 constexpr std::uint32_t whole(std::uint32_t kb) { return kb + 24576; }
 
-// In a session: the map of the logs where most of the others were only boards, and the bounds a map has on its own.
+// With other players: the map of the logs where most of them were only boards, and the bounds a map has on its own.
 void with_other_players() {
     const auto alone = map_kb(53 * mb, false), with_others = with_players_kb(alone, false);
     check(alone / 1024 == 599 || alone / 1024 == 600, "what the map got, too little for them");
-    check(with_others / 1024 == 1199 || with_others / 1024 == 1200, "what they all had a body with");
+    check(with_others / 1024 == 1199 || with_others / 1024 == 1200, "the size they had their bodies with");
     // On that card, with what it had free as the load was asked for: all of it.
     check(half_free_kb(7256 * mb, (7256 - 2750) * mb, whole(stock_kb)) >= with_others, "an 8 GB card has room for it");
     for (const bool limited : {false, true})

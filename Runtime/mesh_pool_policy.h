@@ -40,11 +40,12 @@ constexpr std::uint32_t map_kb(std::uint64_t mesh_bytes, bool limited) noexcept 
     return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(stock_kb + extra, stock_kb, limited ? most_shared_kb : most_kb));
 }
 
-// And with room for the other players' skaters, for a load in a session. They come out of the same pool, and with too little
-// of it the game's models never finish loading: a skater made meanwhile gets no body, and most often only their board shows.
+// And with room for the other players' skaters. They come out of the same pool, and with too little of it the game's models
+// never finish loading: a skater made meanwhile gets no body, and most often only their board shows.
 // The same busy server twice, on a map with 53 MB of meshes (a player's logs, 2026-12-30): with the 600 MB the map got,
 // 20 of 64 skaters had a body, 14 at once at most; with 1200 MB 50 of 51 had, and 33 at once. What it takes between
-// those two was not measured, nor for more players than that.
+// those two was not measured, nor for more players than that. Outside a session too: the pool is only made as a map loads,
+// and hosting on the map being played, or joining a server that is on it, does not load it again.
 inline constexpr std::uint32_t players_kb = 600u * 1024u;
 constexpr std::uint32_t with_players_kb(std::uint32_t map_kb, bool limited) noexcept {
     return std::min(map_kb + players_kb, limited ? most_shared_kb : most_kb);
@@ -66,7 +67,7 @@ inline constexpr std::uint64_t kept_free = 2ull << 30;
 // Integrated graphics under Windows: the least a custom map gets there, however little RAM is free. Its pool goes by the
 // free RAM (client_tick.cpp, budget_of), and with less than 2.5 GB of that every map was left with the game's own 520 MB,
 // which a big one does not load with. But RAM that is full makes room, into the page file, as it does for the rest of the
-// game. So a map gets what it does on a limited card, as long as
+// game. So a map gets what its own meshes do on a limited card (no room for other players), as long as
 // - that is at most half of what Windows still lets the GPU use (`free_kb`), as on any card, and
 // - RAM and page file together (`left`, in bytes) keep kept_free over: it is with both full that the game ends
 //   (E_OUTOFMEMORY), and those are the PCs that a pool of 1.3 to 2.2 GB ended it on (budget_of).

@@ -465,7 +465,7 @@ MeshPoolLoad mesh_pool_load;
 // meshes take, every level of detail (the merge measures them: reskate-map-meshes.json). 0 when
 // that is not known, and half of what is free is all there is to go by.
 std::uint32_t mesh_pool_map_kb = 0;
-// The same, and in a session with room for the other players' skaters (mesh_pool_policy.h, with_players_kb): the most it gets.
+// The same with room for other players' skaters (mesh_pool_policy.h, with_players_kb): the most it gets.
 std::uint32_t mesh_pool_most_kb = 0;
 const mesh_pool::Card& mesh_pool_card() {
     static mesh_pool::Card card;
@@ -484,7 +484,7 @@ const mesh_pool::Card& mesh_pool_card() {
                 card.name.empty() ? std::string("an unknown card") : card.name, static_cast<double>(card.memory) / (1ull << 30));
         } else {
             dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
-                "Mesh streaming pool: the game's own 520 MB for San Van; for a custom map, what its meshes need, and in a session "
+                "Mesh streaming pool: the game's own 520 MB for San Van; for a custom map, what its meshes need, with room for "
                 "other players' skaters, at most half the video memory free as it loads{}, on {} ({:.1f} GB, {:.1f} GB shared, {:04x}:{:04x}).",
                 card.limited ? std::format(" and {} MB, its memory being the PC's RAM", mesh_pool::most_shared_kb / 1024) : std::string(),
                 card.name.empty() ? std::string("an unknown card") : card.name, static_cast<double>(card.memory) / (1ull << 30),
@@ -585,7 +585,7 @@ std::uint32_t custom_pool_kb(const mesh_pool::Card& card, const mesh_pool::Budge
 // Whether a size leaves the custom map short of room, which brings the coarser levels of detail in sooner.
 bool short_of_room(std::uint32_t kb) { return mesh_pool_map_kb && kb < mesh_pool_map_kb; }
 // Just before a level load is submitted (the pools are re-created at its start, from the setting):
-// for a custom map, what its meshes and in a session the other players' skaters need (mesh_pool_most_kb),
+// for a custom map, what its meshes and other players' skaters need (mesh_pool_most_kb),
 // at most half the video memory free now (or by the card's size when the driver reports no budget);
 // the game's own for any other.
 // RESKATE_MESH_POOL_MB sets it for every load, and the launcher's setting for every custom map.
@@ -610,13 +610,11 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
         // all-LOD mesh bytes (up to 1,280 MB instead of 3,584 MB) gives heavy custom maps more
         // than double the 520 MB base pool while saving 1.1 to 2.3 GB of unified RAM. A Steam Deck
         // is such a PC too, and gets the same.
-        const bool with_others = dingosdk::multiplayer::model().active;
         if (bytes) {
             mesh_pool_map_kb = mesh_pool::policy::map_kb(bytes, card.limited);
-            mesh_pool_most_kb = with_others ? mesh_pool::policy::with_players_kb(mesh_pool_map_kb, card.limited) : mesh_pool_map_kb;
+            mesh_pool_most_kb = mesh_pool::policy::with_players_kb(mesh_pool_map_kb, card.limited);
         }
-        const auto needs = bytes ? std::format("its meshes {} MB{}, ", bytes >> 20, with_others ? " and other players' skaters" : "")
-                                 : std::string();
+        const auto needs = bytes ? std::format("its meshes {} MB, ", bytes >> 20) : std::string();
         if (const auto chosen = mesh_pool::player_kb()) {
             kb = chosen;
             how = needs + "the size set in the launcher";
