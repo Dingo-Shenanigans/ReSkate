@@ -430,8 +430,12 @@ std::string show_board(std::uintptr_t base, const NativeFrame &local, const Pose
     }
 }
 } // namespace
+bool remote_skater_matches(const NativeFrame &local) noexcept {
+    const auto &r = remote();
+    return remote_skater_entity() && r.context == local.context && r.local_entity == local.entity;
+}
 bool show_remote(std::uintptr_t base, std::uintptr_t client, const NativeFrame &local, const Pose &pose,
-                 std::string &detail) {
+                 std::string &detail, ActorMode mode) {
     (void)client;
     auto &r = remote();
     try {
@@ -442,6 +446,7 @@ bool show_remote(std::uintptr_t base, std::uintptr_t client, const NativeFrame &
                 "Remote pose is unavailable.");
         if (r.entity && (r.context != local.context || r.local_entity != local.entity))
             remove_remote(base, "local skater or world changed");
+        if (!r.entity && mode == ActorMode::hide_existing) return false;
         if (!r.entity)
             spawn(base, local);
         require(GetCurrentThreadId() == shared().engine_thread,
@@ -463,8 +468,8 @@ bool show_remote(std::uintptr_t base, std::uintptr_t client, const NativeFrame &
         if (pose.skater.empty())
             place_actor(base, r.entity, pose.root);
         // The board refreshes at 4 Hz; between, its stored status is used without a copy.
-        const bool board_due =
-            !r.board_entity || pose.board.size() <= 1 || r.board_status.empty() || now >= r.next_board_status;
+        const bool board_due = (mode == ActorMode::show || r.board_entity) &&
+            (!r.board_entity || pose.board.size() <= 1 || r.board_status.empty() || now >= r.next_board_status);
         std::string board;
         if (board_due)
             board = show_board(base, local, pose);
@@ -486,6 +491,7 @@ void remove_remote(std::uintptr_t base, const char *reason) noexcept {
     stop_remote_audio();
     clear_remote_collision(base);
     auto &r = remote();
+    const auto board = remote_board_entity();
     try {
         remove_board(base);
     } catch (...) {
@@ -526,9 +532,9 @@ void remove_remote(std::uintptr_t base, const char *reason) noexcept {
         }
     } catch (...) { /* Level teardown may have already invalidated the entity. */
     }
-    if (entity)
+    if (entity || board)
         logging::log(logging::Level::debug, logging::Channel::runtime,
-                     "Multiplayer: released remote skater, player={}, slot={}, reason={}.", peer_player_id, peer_slot, reason);
+                     "Multiplayer: released remote actors, player={}, slot={}, reason={}.", peer_player_id, peer_slot, reason);
 }
 void update_remote_cosmetics(std::uintptr_t base, const NativeFrame &local, const Appearance &appearance,
                              std::uint64_t player, std::string &detail) {

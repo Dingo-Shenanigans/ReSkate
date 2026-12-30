@@ -63,6 +63,8 @@ std::set<std::pair<std::uint64_t, IdentityList>> simulated_identities;
 bool identity_listed(std::uint64_t id, IdentityList list) noexcept { return simulated_identities.contains({id, list}); }
 bool local_allows_player_collision(std::uintptr_t, std::uintptr_t) noexcept { return false; }
 void update_remote_collision(std::uintptr_t, std::uintptr_t, const Pose &, bool, std::uint64_t) noexcept {}
+unsigned collisions_cleared{};
+void clear_remote_collision(std::uintptr_t) noexcept { ++collisions_cleared; }
 void expire_remote_collision(std::uintptr_t, std::uint64_t) noexcept {}
 }
 namespace dingosdk::mods {
@@ -310,23 +312,48 @@ NativeFrame capture_local(std::uintptr_t base, std::uintptr_t client, bool full_
     captured_full_pose = full_pose;
     return capture_local(base, client);
 }
-bool show_remote(std::uintptr_t, std::uintptr_t, const NativeFrame &, const Pose &pose, std::string &) {
+// Keep the two native lifetimes independent: the game can destroy either one.
+struct SimulatedActors {
+    bool skater{}, board{};
+    std::uintptr_t local{};
+    unsigned spawns{}, hides{};
+    std::string_view reason;
+    std::uint64_t removed_player{};
+};
+PeerStorage<SimulatedActors> actors;
+bool remote_skater_matches(const NativeFrame &local) noexcept {
+    const auto &actor = actors.current();
+    return actor.skater && actor.local == local.entity;
+}
+bool show_remote(std::uintptr_t, std::uintptr_t, const NativeFrame &local, const Pose &pose, std::string &, ActorMode mode) {
+    auto &actor = actors.current();
+    if (mode == ActorMode::hide_existing) {
+        if (!actor.skater) return false;
+        if (pose.root.position[1] > -1000.f || pose.board.empty() || pose.board.front().position[1] > -1000.f)
+            throw std::runtime_error("A hidden skater or board was left in sight");
+        ++actor.hides;
+    } else if (!actor.skater) {
+        actor.skater = true;
+        actor.board = !pose.board.empty();
+        actor.local = local.entity;
+        ++actor.spawns;
+    }
     shown_root = pose.root.position[0];
     shown_at = now_us();
     return true;
 }
-std::string_view removal_reason;
-std::uint64_t removed_player{};
 void remove_remote(std::uintptr_t, const char *reason) noexcept {
-    removal_reason = reason;
-    removed_player = peer_player_id;
+    auto &actor = actors.current();
+    actor.skater = actor.board = false;
+    actor.reason = reason;
+    actor.removed_player = peer_player_id;
 }
 void update_remote_cosmetics(std::uintptr_t, const NativeFrame &, const Appearance &, std::uint64_t, std::string &) {}
 std::uint64_t remote_pose_updates() noexcept { return 0; }
 std::uint64_t remote_board_pose_updates() noexcept { return 0; }
 NativeAnimationStats remote_animation_stats() noexcept { return {}; }
-std::uintptr_t remote_skater_entity() noexcept { return 0; }
-std::uintptr_t remote_board_entity() noexcept { return 0; }
+std::uintptr_t remote_skater_entity() noexcept { return actors.current().skater ? 1u : 0u; }
+std::uintptr_t remote_board_entity() noexcept { return actors.current().board ? 2u : 0u; }
 std::uint64_t remote_skater_generation() noexcept { return 0; }
 void note_remote_distance(float) noexcept {}
 void update_native_party(std::uintptr_t, const PartyRoster &, unsigned, bool) noexcept {}
@@ -564,36 +591,109 @@ void skater_hold_checks() {
         check(peer_player_id == peer.member.id && !peer_slot, "Nested callback did not restore the peer");
     }
     // A plugin hides a player without removing the actor.
-    removal_reason = {};
+    auto &actor = actors.slots[0];
+    actor.reason = {};
+    peer.far_interval = 50000;
+    peer.next_far_sample = start + 550000;
     plugin_feed::hide("test", peer.member.id, true);
     frame(530);
-    check(peer.visible && peer.render_hidden && removal_reason.empty(), "Hiding removed a remote skater");
+    check(peer.visible && peer.render_hidden && actor.reason.empty(), "Hiding removed a remote skater");
     plugin_feed::release_hidden("test");
     frame(540);
-    check(peer.visible && !peer.render_hidden && removal_reason.empty(), "Hidden skater did not return");
+    check(peer.visible && !peer.render_hidden && actor.reason.empty(), "Hidden skater did not return");
 
     const auto distance = s.player_distance;
     s.player_distance = 75.f;
-    tick_frame.pose.root.position[0] = 100.f;
-    s.next_shown_rank = 0;
-    frame(550);
-    check(!peer.visible && removed_player == peer.member.id && removal_reason == "too far" &&
-          peer.next_spawn == start + 3550000,
-          "Distance removal lost its reason or changed the respawn delay");
+    const auto move = [&](std::uint64_t ms, float metres) {
+        tick_frame.pose.root.position[0] = metres;
+        s.next_shown_rank = 0;
+        frame(ms);
+    };
+    const auto fresh_pose = [&](std::uint64_t ms) {
+        peer.poses.clear();
+        ++at.sequence;
+        at.time_us = start + ms * 1000;
+        check(peer.poses.push(at, at.time_us), "Fresh pose rejected");
+    };
+    const auto spawns = actor.spawns;
+    actor.hides = collisions_cleared = 0;
+    move(550, 85.f);
+    check(peer.visible && !peer.distance_remove_at, "Lost the distance margin for a visible skater");
+    move(560, 100.f);
+    check(!peer.visible && !peer.ui_visible && actor.skater && actor.board && actor.hides == 1 && collisions_cleared == 1,
+          "Crossing the limit did not hide and keep the skater");
+    new_skaters_wait = true;
+    move(580, 0.f);
+    check(peer.visible && !peer.distance_remove_at && actor.spawns == spawns && actor.reason.empty(),
+          "A quick return rebuilt a skater or left it waiting");
+    new_skaters_wait = false;
+    move(600, 100.f);
+    frame(5599);
+    check(!peer.visible && actor.skater && actor.hides == 2 && actor.reason.empty(), "Lost the second grace period");
+    frame(5600);
+    check(!actor.skater && !actor.board && !peer.distance_remove_at && actor.removed_player == peer.member.id &&
+          actor.reason == "too far", "Distance expiry left an actor behind or lost its reason");
+    fresh_pose(5700);
+    move(5700, 0.f);
+    check(peer.visible && actor.spawns == spawns + 1, "A return after expiry had a second delay");
+
+    // A stale visible flag must not bypass the spawn budget, even between far samples.
+    peer.far_interval = 50000;
+    peer.next_far_sample = start + 5750000;
+    new_skaters_wait = true;
+    actor.skater = false;
+    frame(5710);
+    check(!peer.visible && !actor.board && !actor.skater, "A lost skater left a board or respawned behind the screen");
+    new_skaters_wait = false;
+    frame(5720);
+    check(peer.visible && actor.board && actor.spawns == spawns + 2, "A lost actor did not come back");
+    move(5800, 100.f);
+    actor.skater = false;
+    frame(5900);
+    check(!peer.visible && !actor.board && !peer.distance_remove_at, "A hidden skater left its board or timer");
+    move(6000, 0.f);
+    actor.reason = {};
+    frame(13700);
+    check(peer.visible && actor.reason.empty(), "A held pose caused an early removal");
+    frame(13701);
+    check(!peer.visible && actor.reason == "no pose data" && peer.next_spawn == start + 16701000,
+          "Missing data lost its removal reason or retry delay");
+    fresh_pose(16800);
+    move(16800, 0.f);
+    move(16900, 100.f);
+    peer.appearance.clear();
+    frame(17000);
+    check(!actor.skater && !peer.distance_remove_at && actor.reason == "no outfit data",
+          "An out-of-range actor outlived its outfit");
+    check(peer.appearance.push(outfit), "Could not restore the outfit");
+    fresh_pose(20100);
+    move(20100, 0.f);
+    auto &other = s.peers[1];
+    other.member.id = peer.member.id + 1;
+    note_slot(s, 1);
+    check(other.poses.push(at, at.time_us) && other.appearance.push(outfit), "Second player rejected");
+    frame(20110);
+    auto &second = actors.slots[1];
+    check(peer.visible && other.visible && second.board, "Missing second skater");
+    ++tick_frame.entity; // the local skater changed without a map change
+    frame(20120);
+    check(peer.visible && !other.visible && !second.skater && !second.board, "More than one replacement in a frame");
+    frame(20130);
+    check(other.visible && second.board, "The next frame did not admit the second replacement");
+    move(20200, 100.f);
+    check(other.distance_remove_at && second.board, "No hidden second actor");
+    reset_peer(s, 1);
+    check(!second.skater && !second.board && !other.distance_remove_at, "A departing player left hidden actors");
+    check(peer.distance_remove_at && actor.skater, "No actor to remove on a map change");
+    clear_world(s, start + 20300000);
+    check(!peer.distance_remove_at && !actor.skater && !actor.board && actor.reason == "peer reset",
+          "The map change kept an out-of-range actor");
     tick_frame.pose.root.position[0] = 0.f;
     s.player_distance = distance;
-    s.next_shown_rank = 0;
-    peer.next_spawn = 0;
-    removal_reason = {};
-    frame(560);
-    frame(8000);
-    check(peer.visible && removal_reason.empty(), "A held pose caused an early removal");
-    frame(8001);
-    check(!peer.visible && removal_reason == "no pose data", "Expired poses lost their removal reason");
     check(!peer_player_id, "Player ID leaked out of the render pass");
     stop(s, "Skater checks complete");
     tick_frame = {};
-    std::cout << "Skaters: nobody new behind a black screen, and everyone after it passed.\n";
+    std::cout << "Skater loading, distance, replacement and teardown checks passed.\n";
 }
 void client_tick_checks() {
     auto &s = session();

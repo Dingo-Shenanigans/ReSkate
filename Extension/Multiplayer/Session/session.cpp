@@ -599,6 +599,27 @@ std::uint64_t far_sample_interval(const Peer &p, float distance) {
     if (beyond(far_half_rate_start) || p.far_interval) return 50000;
     return 0;
 }
+// Crossing the distance limit hides both actors at once. One pose is enough while
+// they are out of sight. Missing poses or an outfit still use the usual retry delay.
+void hide_or_remove(Session &s, Peer &p, std::uintptr_t client, const NativeFrame &local, std::uint64_t now, bool has_pose) {
+    constexpr std::uint64_t distance_grace_us = 5'000'000;
+    p.far_interval = 0;
+    if (!has_pose || !p.appearance.value()) {
+        remove_remote(s.base, has_pose ? "no outfit data" : "no pose data");
+        p.next_spawn = now + 3'000'000;
+    } else if (p.distance_remove_at) {
+        if (now < p.distance_remove_at) return;
+        remove_remote(s.base, "too far");
+    } else if (show_remote(s.base, client, local, out_of_sight(p.render_pose), p.native_status,
+                           ActorMode::hide_existing)) {
+        clear_remote_collision(s.base);
+        p.distance_remove_at = now + distance_grace_us;
+        return;
+    } else {
+        remove_remote(s.base, "could not hide skater");
+    }
+    p.distance_remove_at = 0;
+}
 void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::uint64_t now) {
     if (!world_playing(s, local)) return;
     const auto started = now_us();
@@ -745,24 +766,35 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
     }
     // Hidden on this screen: by the running throwdown's match, by a plugin (reskate.session.hide), or
     // because the local player ignores them.
-    const auto hidden_here = [&s](std::uint64_t id) { return throwdowns::kit::hidden(id) || plugin_feed::hidden(id) || ignored(s, id); };
+    const auto hidden_here = [&s](std::uint64_t id) {
+        return throwdown_relay_hides(id) || throwdowns::kit::hidden(id) || plugin_feed::hidden(id) || ignored(s, id);
+    };
     const auto peers_at = now_us();
     each_active_peer(s, [&](Peer &p) {
         // A dedicated server has no skater to show.
         if (!p.member.id || (dedicated_host(s) && p.member.id == s.host_id))
             return;
+        // The game can destroy a skater independently of the board. Clear both
+        // before skipping a far sample or deciding if a new spawn is allowed.
+        if ((p.visible || p.distance_remove_at) && !remote_skater_matches(local)) {
+            remove_remote(s.base, "skater lost or local skater changed");
+            p.visible = false;
+            p.distance_remove_at = 0;
+            p.far_interval = 0;
+        }
         const bool was_visible = p.visible;
+        const bool had_actor = was_visible || p.distance_remove_at != 0;
+        const bool hidden = hidden_here(p.member.id);
         // A far player between samples: their skater keeps its pose; sound, the label and
         // the spectate position are still refreshed (sound events are released one per frame).
-        if (was_visible && local.ready && !p.render_failed && p.far_interval && now < p.next_far_sample) {
+        if (was_visible && p.shown_wanted && !p.render_failed && p.far_interval && now < p.next_far_sample && !hidden) {
             update_developer_hoodie(s.base, remote_skater_entity(), developer_id(p), remote_skater_generation(), p.developer_hoodie,
                                     item_styles(s, p));
             update_developer_board(s.base, remote_board_entity(), developer_id(p), remote_skater_generation(), p.developer_board,
                                    item_styles(s, p));
             present_audio(p);
-            update_party_position(hidden_here(p.member.id)?nullptr:&p.render_pose);
-            if(hidden_here(p.member.id)) {update_player_ui(s.base,nullptr,{});p.ui_visible=false;}
-            if (labels && !hidden_here(p.member.id)) label(p);
+            update_party_position(&p.render_pose);
+            if (labels) label(p);
             return;
         }
         p.visible = false;
@@ -774,14 +806,14 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
             // it again three seconds later is the most expensive thing a frame can do, and on
             // a busy server one slow frame made it happen to everyone at once, which made
             // the next frames slower still.
-            const bool held = !sampled && was_visible && p.poses.heard_within(now, 8000000);
+            const bool held = !sampled && had_actor && p.poses.heard_within(now, 8000000);
             // Showing a player without an actor spawns one (native_skater_spawn.cpp).
             // Before a pose placed them, shown_wanted stayed true so their status read "Waiting for
             // player poses."; check their distance now that render_pose is known.
             if (sampled && !std::exchange(p.placed, true))
                 p.shown_wanted = s.player_distance >= player_distance_unlimited ||
                                  nearest_distance(p, local, view) <= s.player_distance;
-            const bool spawning = sampled && p.shown_wanted && p.appearance.value() && !was_visible && !remote_skater_entity();
+            const bool spawning = sampled && p.shown_wanted && p.appearance.value() && !had_actor;
             if (spawning && now < p.next_spawn) {
                 p.native_status = "Waiting to show the player again.";
             } else if (spawning && new_skaters_wait) {
@@ -789,11 +821,13 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
             } else if (spawning && native_pass) {
                 p.native_status = "Waiting for another player's skater to finish spawning.";
             } else if ((sampled || held) && p.shown_wanted && p.appearance.value()) {
+                p.distance_remove_at = 0;
                 if (spawning) {
                     native_pass = true;
+                    p.next_spawn = 0;
+                    p.last_cosmetic_apply = 0;
                     p.applied_cosmetics = 0; // the new actor wears no recipe yet
                 }
-                const bool hidden = throwdown_relay_hides(p.member.id) || hidden_here(p.member.id);
                 const auto spot = hidden ? std::nullopt
                                          : throwdown_relay_celebration_offset(p.member.id, p.render_pose.root.position);
                 // Drawn where a plugin has them (reskate.session.place): the skater shown moves, and
@@ -831,6 +865,7 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                 p.render_hidden = p.visible && hidden;
                 if (p.visible && hidden) {
                     // Keeps the actor and its cosmetics; no sound, nametag or spectate position.
+                    update_party_position(nullptr);
                     stop_remote_audio();
                     p.presented_audio.reset();
                     if (p.ui_visible) {
@@ -845,11 +880,9 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                     // The spectate camera follows this every frame; the map and
                     // indicators below only need network-rate updates.
                     const Pose &drawn = elsewhere ? placed : p.render_pose;
-                    update_party_position(hidden_here(p.member.id)?nullptr:&drawn);
-                    if (labels && !hidden_here(p.member.id)) label(p, &drawn);
-                    if(hidden_here(p.member.id)) {
-                        update_player_ui(s.base,nullptr,{});p.ui_visible=false;
-                    } else if (!p.ui_visible || now >= p.next_ui_update) {
+                    update_party_position(&drawn);
+                    if (labels) label(p, &drawn);
+                    if (!p.ui_visible || now >= p.next_ui_update) {
                         update_player_ui(s.base, &drawn, p.member.name);
                         p.ui_visible = true;
                         p.next_ui_update = now + network_tick_us;
@@ -859,17 +892,16 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                     remove_remote(s.base, "render failed");
                 }
             } else {
-                if (was_visible) {
-                    remove_remote(s.base, !sampled && !held ? "no pose data" : !p.appearance.value() ? "no outfit data" : "too far");
-                    p.next_spawn = now + 3000000;
-                }
+                if (had_actor) hide_or_remove(s, p, client, local, now, sampled || held);
                 p.native_status = !p.shown_wanted ? "Further away than players are shown."
                                   : sampled       ? "Waiting for the player's cosmetic recipe."
                                                   : "Waiting for player poses.";
                 // No skater for them, but still their name or dot where they are, and where the
                 // Social menu's teleport and spectate find them.
-                if (!p.shown_wanted && sampled && !hidden_here(p.member.id)) update_party_position(&p.render_pose);
-                if (!p.shown_wanted && sampled && labels && !hidden_here(p.member.id)) label(p);
+                if (!p.shown_wanted && sampled && !hidden) {
+                    update_party_position(&p.render_pose);
+                    if (labels) label(p);
+                }
             }
         }
         update_developer_hoodie(s.base, p.visible ? remote_skater_entity() : 0, developer_id(p),

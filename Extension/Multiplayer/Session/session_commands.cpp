@@ -983,7 +983,8 @@ std::string command(std::string_view action, std::string_view argument, std::str
                 const PeerScope scope(slot, p.member.id);
                 update_player_ui(s.base, nullptr, {});
                 remove_remote(s.base, "retry");
-                p.render_failed = false;
+                p.visible = p.render_hidden = p.ui_visible = p.render_failed = false;
+                p.next_spawn = p.distance_remove_at = 0;
                 p.far_interval = 0;
                 p.last_cosmetic_apply = 0;
             }
