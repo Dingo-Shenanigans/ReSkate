@@ -836,6 +836,7 @@ void catalogue(const fs::path& root) {
     };
     write(root / "Data" / "layout.toc", layout_toc("1"));
     write(folder / "Pack" / ".reskate-studio-patch", stamp);
+    write(folder / "Pack" / "manifest.json", std::string(R"({"name":"Pack","author":"Someone","version_number":"1.2.3"})"));
     pack();
     for (const auto* deck_name : {"standard", "wide"}) {
         write(folder / "Pack" / "decks" / deck_name / "layout.toc", layout_toc("1"));
@@ -872,6 +873,8 @@ void catalogue(const fs::path& root) {
     const auto shape_mods = [&] { return std::ranges::count_if(catalog.mods, [](const auto& mod) { return mods::is_board_shape_mod(mod.name); }); };
     expect(shape_mods() == 2 && mods::is_board_shape_mod(catalog.mods.back().name) && mods::is_board_shape_mod(catalog.mods[catalog.mods.size() - 2].name),
            "the shapes are not mods of their own below the others");
+    expect(std::ranges::all_of(catalog.mods, [](const auto& mod) { return !mods::is_board_shape_mod(mod.name) || (mod.author == "Someone" && mod.version == "1.2.3"); }),
+           "a shape's items do not say whose they are and which version");
     expect(std::ranges::find(catalog.set_aside, std::string("Pack#wide")) != catalog.set_aside.end(), "a variant that is a shape waits to be applied");
     expect(catalog.variants_in_play["Pack"] == "wide", "with nothing chosen, the board has not the first of the order");
 

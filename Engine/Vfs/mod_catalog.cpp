@@ -435,6 +435,7 @@ static Mod shape_mod(const Mod& owner, const BoardShape& shape) {
     part.name = board_shape_mod(shape.id);
     part.title = owner.title + " (" + shape.variant + ")";
     part.author = owner.author;
+    part.version = owner.version;
     part.tool = "ReSkate";
     part.directory = shape.directory;
     part.provides_layout = true;
