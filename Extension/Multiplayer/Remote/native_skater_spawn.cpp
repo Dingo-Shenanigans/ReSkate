@@ -434,6 +434,10 @@ bool remote_skater_matches(const NativeFrame &local) noexcept {
     const auto &r = remote();
     return remote_skater_entity() && r.context == local.context && r.local_entity == local.entity;
 }
+bool remote_skater_lost(const NativeFrame &local) noexcept {
+    const auto &r = remote();
+    return !remote_skater_entity() && r.context == local.context && r.local_entity == local.entity;
+}
 bool show_remote(std::uintptr_t base, std::uintptr_t client, const NativeFrame &local, const Pose &pose,
                  std::string &detail, ActorMode mode) {
     (void)client;
@@ -446,7 +450,7 @@ bool show_remote(std::uintptr_t base, std::uintptr_t client, const NativeFrame &
                 "Remote pose is unavailable.");
         if (r.entity && (r.context != local.context || r.local_entity != local.entity))
             remove_remote(base, "local skater or world changed");
-        if (!r.entity && mode == ActorMode::hide_existing) return false;
+        if (!r.entity && mode != ActorMode::show) return false;
         if (!r.entity)
             spawn(base, local);
         require(GetCurrentThreadId() == shared().engine_thread,

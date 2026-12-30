@@ -27,13 +27,15 @@ public:
         *this = {};
         made_ = now;
     }
+    // Out of range, or hidden by a match: what is missing is waited for anew once they are back.
+    void away() noexcept { since_ = 0; }
     bool due(std::uint64_t now) noexcept {
         if (now < next_) return false;
         next_ = now + look_every;
         return true;
     }
     Says step(const SkaterModels &models, std::uint64_t now) noexcept {
-        // Out of range, or hidden by a match, nobody looks: that time is not spent waiting.
+        // Nobody looked for a while (the game stood still, say): that time is not spent waiting.
         if (now - last_ > 4 * look_every) since_ = 0;
         last_ = now;
         if (!models.loaded || models.dressing) {

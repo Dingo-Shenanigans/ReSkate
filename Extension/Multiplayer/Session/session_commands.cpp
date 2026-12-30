@@ -985,7 +985,7 @@ std::string command(std::string_view action, std::string_view argument, std::str
                 remove_remote(s.base, "retry");
                 p.visible = p.render_hidden = p.ui_visible = p.render_failed = false;
                 p.next_spawn = p.distance_remove_at = 0;
-                p.render_failures = 0;
+                p.render_failures = p.losses = 0;
                 p.far_interval = 0;
                 p.last_cosmetic_apply = 0;
             }

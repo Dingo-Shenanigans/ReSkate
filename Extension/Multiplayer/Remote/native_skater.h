@@ -18,8 +18,11 @@ NativeFrame capture_local(std::uintptr_t base, std::uintptr_t client, bool captu
 NativeFrame capture_local(std::uintptr_t base, std::uintptr_t client);
 // A native destruction or a new local skater invalidates the old skater and its board.
 bool remote_skater_matches(const NativeFrame &) noexcept;
-// A last pose to hide an out-of-range player must never create a skater or board.
-enum class ActorMode { show, hide_existing };
+// Whether the skater went while the local skater and the world it was made for are still there.
+bool remote_skater_lost(const NativeFrame &) noexcept;
+// show makes the skater or the board that is missing, each a heavy native pass. show_existing shows what
+// there is. A last pose to hide an out-of-range player must never create a skater or board either.
+enum class ActorMode { show, show_existing, hide_existing };
 bool show_remote(std::uintptr_t base, std::uintptr_t client, const NativeFrame &, const Pose &,
                  std::string &detail, ActorMode mode = ActorMode::show);
 void remove_remote(std::uintptr_t base, const char *reason) noexcept;

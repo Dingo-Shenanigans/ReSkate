@@ -106,13 +106,14 @@ struct Peer {
     // One entry per pose source relayed or sent to this recipient (at most max_players).
     std::vector<PoseDelivery> pose_delivery;
     std::uint64_t connected_at{}, last_packet{}, last_cosmetic_apply{};
-    // A skater removed for lack of poses is not spawned again before this: a spawn is a heavy
-    // native pass, and a player's poses may stop and start again and again.
+    // A skater removed for lack of poses, or that did not last, is not spawned again before this: a
+    // spawn is a heavy native pass, and a player's poses may stop and start again and again.
     std::uint64_t next_spawn{};
-    // How often in a row their skater could not be shown (render_failed: too often, given up), and
-    // since when it has been.
+    // How often their skater could not be shown since it was last up for 30 s on end (render_failed:
+    // too often, given up), and since when it has been shown.
     unsigned render_failures{};
     std::uint64_t shown_since{};
+    unsigned losses{}; // how often in a row the game took it away within 30 s of making it
     ModelWatch models; // whether it has anything to draw
     // An out-of-range skater is hidden until this time (microseconds), then released. Zero otherwise.
     std::uint64_t distance_remove_at{};
@@ -336,6 +337,7 @@ struct Session {
     std::uint64_t pose_dump_until{};
     std::size_t pose_dump_count{};
     std::uint64_t next_shown_rank{};
+    std::size_t next_turn{}; // the slot asked first for the frame's one heavy native pass (render)
     bool nametag_dots = true, nametags_friends{};
     bool chat_filter = true;     // bad words in chat show as **** (Engine/Core/Text/word_filter.h)
     // Chat bubbles above each skater's head (Hud/custom_nametags.h, nametag_overlay.cpp).
@@ -430,9 +432,11 @@ inline void note_slot(Session &s, std::size_t slot) { s.used_slots = std::max(s.
 inline void trim_slots(Session &s) {
     while (s.used_slots && !s.peers[s.used_slots - 1].member.id) --s.used_slots;
 }
-// Runs fn(peer) for each slot below used_slots with that slot selected for the native adapters.
-template <class F> void each_active_peer(Session &s, F &&fn) {
-    for (std::size_t slot = 0; slot < s.used_slots; ++slot) {
+// Runs fn(peer) for each slot below used_slots with that slot selected for the native adapters,
+// from slot `first` on and then those before it.
+template <class F> void each_active_peer(Session &s, F &&fn, std::size_t first = 0) {
+    for (std::size_t i = 0; i < s.used_slots; ++i) {
+        const auto slot = (first + i) % s.used_slots;
         const PeerScope scope(slot, s.peers[slot].member.id);
         fn(s.peers[slot]);
     }
