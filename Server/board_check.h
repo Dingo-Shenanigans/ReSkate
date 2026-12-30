@@ -8,13 +8,16 @@ namespace dingosdk::server {
 // Skateboard check for one player. A player's game says where its skateboard is, and one left
 // lying can be anywhere, so a hacked game can say its board is wherever another player is and
 // keep it on them. Nothing a real board does looks like that: one away from its skater lies
-// where it stopped. This flags a board that is away from its own skater and stays beside one
-// other player while that player travels.
+// where it stopped, or a plugin tows it along behind them (Extension/Skater/sent_board.h). This
+// flags a board that is away from its own skater and stays beside one other player while that
+// player travels.
 class BoardCheck {
   public:
     using Position = std::array<float, 3>;
     struct Other { std::uint64_t id{}; Position position{}; };
-    static constexpr float away = 3.f;          // further than this from its skater: not ridden, held or just dropped
+    // Further than this from its skater: not ridden, held, just dropped or towed. (A towed one trails up to about
+    // 3.5 m behind a sprint. Between board_solid_reach, 3 m, and here one kept on a player is seen and not felt.)
+    static constexpr float away = 4.f;
     static constexpr float beside = 1.5f;       // within this of another player
     static constexpr float travel = 8.f;        // that player has gone this far with it beside them...
     static constexpr std::uint64_t held_us = 3000000;   // ...for at least this long

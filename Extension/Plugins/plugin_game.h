@@ -1353,14 +1353,15 @@ public:
     virtual void board_clear(std::string_view /*plugin*/, int /*bone, -1: all*/) {}
     // A size held on a bone of the local board over its animation (board_pose.h scale); none: it ends.
     virtual std::string board_scale(std::string_view /*plugin*/, int /*bone*/, std::optional<Vec3>) { return unavailable; }
-    virtual void board_park(std::string_view /*plugin*/, std::vector<int>) {}
+    // `variant`: of the plugin's own mod; empty for the one in play (board_pose.h).
+    virtual void board_park(std::string_view /*plugin*/, std::vector<int>, std::string_view /*variant*/) {}
     virtual std::string board_toss(std::string_view /*plugin*/, std::vector<int>, const Vec3&, const Vec3&, float) { return unavailable; }
-    // How every board is fitted (board_pose.h fit); none: the plugin's fit ends.
+    // How the boards are fitted (board_pose.h fit), `variant` as for board_park; none: that fit ends.
     struct BoardFit {
         bool plates{};
         float axle = 1.0f;
     };
-    virtual std::string board_fit(std::string_view /*plugin*/, std::optional<BoardFit>) { return unavailable; }
+    virtual std::string board_fit(std::string_view /*plugin*/, std::optional<BoardFit>, std::string_view /*variant*/) { return unavailable; }
     // The shader parameters of a part of the local board (Extension/Customization/board_material.h):
     // part 0 the deck, 1 its grip, 2 the trucks, 3 the wheels. `type` is "colour", "number",
     // "integer", "switch" or "other"; `value` a colour's three channels or a number in [0], and
@@ -1386,6 +1387,7 @@ public:
         std::vector<std::string> installed; // its "order" first
         std::string chosen;                 // empty: none was
         std::string in_play;                // empty: none of them is in the game
+        bool together{};                    // all of them are, and `in_play` is the one of the player's board (board_shapes.h)
     };
     // Empty when the mod declares no variants.
     virtual std::optional<VariantState> variants(std::string_view /*plugin*/, const std::filesystem::path& /*package*/) { return std::nullopt; }

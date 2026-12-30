@@ -100,6 +100,7 @@ fixup repair), mesh sets, skeletons, textures, material grids, shader lookup.
 The virtual file system and modding pipeline:
 - `initfs`, `game_archives`, `game_bundles`, `game_textures`, `native_db` — reading the game's data.
 - `mod_list`, `mod_catalog`, `mod_item_sources`, `mod_items`, `mod_conflicts`, `mod_scoring` — the `Mods/` folder and `mods.json`, the items a mod adds and the ones a player leaves out of it.
+- `board_shapes`, `board_shape_maker`, `board_shape_names.h` — a mod's decks as board shapes, all in the game at once: the shapes, the maker that turns a variant's board models into one that only adds, and what a shape's parts are called.
 - `variant_additions_*` — explicit variant cooperation, native admission and private-asset projection planning.
 - `mod_merge*` — merging mods into the game's data (overrides, combine, grid, textures, loading screens, layout, CAS store, the scan of each mod and its cache, the items left out of a mod, build stamp).
 - `content_cache*`, `content_catalogs` — the merged-content cache and its install.
@@ -133,7 +134,7 @@ commands and a `Test/` folder.
 | `Boot/` | offline boot, offline Steam, blocking EA app/services, user-data redirect, startup interventions, Discord presence, fatal dumps |
 | `Assets/` | live mods (apply without restart), loose files, mod layers, multiplayer map download, map icons |
 | `Console/` | built-in console commands, perf commands, memory ledger |
-| `Customization/` | cosmetics catalog, item browser, local customization, player card |
+| `Customization/` | cosmetics catalog, item browser, local customization, player card, the board the player wears (the chosen shape put on their board) |
 | `Input/` | whether a game menu is open, published once a tick for the input hooks (`native_menu_observation`): what plugins hide from the game is given back while one is; the selected controller source for plugin leases and capture |
 | `Multiplayer/` | Steam lobbies, sessions, parties, voice and text chat (see below) |
 | `Localization/` | the game's text as plugins change it (`reskate.strings`): the string-override store |
@@ -147,7 +148,7 @@ commands and a `Test/` folder.
 | `ReplayKeyframes/` | replay keyframe curves and settings, and the replay editor's clock, timeline and camera keyframes as plugins read them (`replay_editor`, `replay_clock`) and put a copy of them back (`replay_restore`) |
 | `Scripting/` | Lua startup, native blocking |
 | `Settings/` | gameplay/native/user settings, input bindings, engine tweaks, replay drafts |
-| `Skater/` | first person, noclip, free flight, physics tuning, no-bail, AI skaters, x-ray, breakable deck, launches and pad hiding for plugins, trick watch, pose offsets on the drawn pose, rail target choice and movement reads for plugins |
+| `Skater/` | first person, noclip, free flight, physics tuning, no-bail, AI skaters, x-ray, breakable deck, launches and pad hiding for plugins, trick watch, pose offsets on the drawn pose, rail target choice and movement reads for plugins, a towed board sent to other players where it is drawn |
 | `Throwdowns/` | native throwdowns, custom (plugin) modes, relay and wire format |
 | `Trainer/` | trick trainer: waypoints, jumps, landings, presets |
 | `Travel/` | location travel |

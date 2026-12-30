@@ -97,6 +97,8 @@ public:
         }
     }
     Parsed out;
+    // The name of a bundle in the table's list; the first entry is a sentinel without one.
+    std::string bundle_name(std::uint32_t bundle) { return text(u32(data_, out.bundles + std::size_t{bundle} * 8), 0); }
 
 private:
     std::size_t pointer(std::size_t at) const {
@@ -257,6 +259,35 @@ MergedTable merge(const Table& base, std::span<const Table> edits) {
             added.emplace(path, bundle);
             ++result.added;
         }
+    }
+    builder.write(result.resource, result.resourceMeta);
+    return result;
+}
+
+std::vector<Preset> presets(const Table& table) {
+    Reader reader(table.resource, table.resourceMeta);
+    std::map<std::uint32_t, std::string> bundles;
+    std::vector<Preset> result;
+    result.reserve(reader.out.presets.size());
+    for (const auto& [path, bundle] : reader.out.presets) {
+        auto named = bundles.find(bundle);
+        if (named == bundles.end()) named = bundles.emplace(bundle, reader.bundle_name(bundle)).first;
+        result.push_back({path, named->second});
+    }
+    return result;
+}
+
+MergedTable add(const Table& table, std::span<const Addition> additions) {
+    const auto original = Reader(table.resource, table.resourceMeta).out;
+    MergedTable result{{table.resource.begin(), table.resource.end()}, {table.resourceMeta.begin(), table.resourceMeta.end()}};
+    Builder builder(table.resource, original);
+    for (std::size_t index = 0; index < additions.size(); ++index) {
+        const auto& addition = additions[index];
+        const auto beside = original.presets.find(addition.like);
+        if (beside == original.presets.end()) throw std::runtime_error("the bundle-reference table does not name " + addition.like);
+        if (auto holder = builder.insert(addition.path, beside->second); !holder.empty())
+            result.shadowed.push_back({index, addition.path, std::move(holder)});
+        ++result.added;
     }
     builder.write(result.resource, result.resourceMeta);
     return result;

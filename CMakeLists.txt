@@ -267,6 +267,12 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS)
     add_executable(dingosdk_multiplayer_prediction_tests
         Extension/Multiplayer/Test/prediction_tests.cpp Extension/Multiplayer/Net/protocol.cpp Extension/Multiplayer/Remote/playback_buffers.cpp)
     add_test(NAME multiplayer_prediction COMMAND dingosdk_multiplayer_prediction_tests)
+    # A board a plugin tows (reskate.board.set), as the others get it: past the reach limits, and played back.
+    add_executable(dingosdk_sent_board_tests Extension/Skater/Test/sent_board_tests.cpp Extension/AnimationStudio/anim_core.cpp
+        Extension/Multiplayer/Net/protocol.cpp Extension/Multiplayer/Remote/playback_buffers.cpp)
+    target_include_directories(dingosdk_sent_board_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(dingosdk_sent_board_tests PRIVATE dingosdk_json)
+    add_test(NAME sent_board COMMAND dingosdk_sent_board_tests)
     # The shader's allocators and the copies' in rings of their own (allocator_rings.h): the copies never leave the shader none.
     # Plain C++ with no D3D12, so it runs on Linux too, unlike the overlay's other tests.
     add_executable(dingosdk_allocator_rings_tests Extension/UI/Overlay/Test/allocator_rings_tests.cpp)
@@ -809,6 +815,13 @@ if(DINGOSDK_BUILD_PLUGIN_TESTS AND WIN32)
     add_executable(dingosdk_board_material_tests Extension/Customization/Test/board_material_tests.cpp)
     target_include_directories(dingosdk_board_material_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME board_material COMMAND dingosdk_board_material_tests)
+    # The game's board script asking for a board's shape (Extension/Customization/board_loader_script.h), run in the
+    # plugins' Lua, and a script's text read ahead of the game's compiler (Extension/Scripting/lua_script_input.h).
+    add_executable(dingosdk_board_loader_script_tests Extension/Customization/Test/board_loader_script_tests.cpp
+        Extension/Customization/board_loader_script.cpp)
+    target_include_directories(dingosdk_board_loader_script_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(dingosdk_board_loader_script_tests PRIVATE dingosdk_luau)
+    add_test(NAME board_loader_script COMMAND dingosdk_board_loader_script_tests)
     # What a catalog category is worn as (Extension/Customization/outfit_kind.h, reskate.outfit.worn).
     add_executable(dingosdk_outfit_kind_tests Extension/Customization/Test/outfit_kind_tests.cpp)
     target_include_directories(dingosdk_outfit_kind_tests PRIVATE "${PROJECT_SOURCE_DIR}")

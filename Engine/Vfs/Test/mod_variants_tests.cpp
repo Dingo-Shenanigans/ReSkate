@@ -1,4 +1,5 @@
 #include "Engine/Vfs/mod_catalog.h"
+#include "Engine/Vfs/board_shape_names.h"
 #include "Engine/Game/Build/supported_build.h"
 #include <Windows.h>
 #include <algorithm>
@@ -6,6 +7,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <process.h>
 #include <string>
 
 // Variants (Engine/Vfs/mod_list.h): a mod that brings several takes on the same game data, one of
@@ -30,13 +33,48 @@ bool aside(const mods::Catalog &catalog, std::string_view name) {
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     wchar_t temp[MAX_PATH]{};
     GetTempPathW(MAX_PATH, temp);
-    const auto root = fs::path(temp) / ("reskate-mod-variants-" + std::to_string(GetCurrentProcessId()));
-    fs::remove_all(root);
+    const bool restart = argc == 4 && std::string_view(argv[1]) == "--restart";
+    const std::string id = restart ? argv[2] : std::to_string(GetCurrentProcessId());
+    const auto root = fs::path(temp) / ("reskate-mod-variants-" + id);
     // The choices go to %LOCALAPPDATA%\ReSkate\variants.json: here, the test's own folder.
+    SetEnvironmentVariableW(L"RESKATE_DATA_ROOT", nullptr);
     SetEnvironmentVariableW(L"LOCALAPPDATA", (root / "appdata").wstring().c_str());
+    if (restart) {
+        mods::Catalog decks;
+        decks.board_shapes = {{"Pack", "wide", "0000000000000001", {}}, {"Other", "tall", "0000000000000002", {}},
+                              {"Other", "standard", "", {}}};
+        for (const auto* name : {"Pack", "Other"}) decks.mods.emplace_back().name = name;
+        for (const auto& shape : decks.board_shapes)
+            if (!shape.id.empty()) decks.mods.emplace_back().name = mods::board_shape_mod(shape.id);
+        decks.variants_in_play = {{"Pack", mods::chosen_variant("Pack")}, {"Other", mods::chosen_variant("Other")}};
+        decks.variant_last_chosen = mods::last_chosen_from(decks.board_shapes);
+        mods::board_shapes_are(decks);
+        check(mods::last_chosen_from() == "music" && decks.variant_last_chosen == "other", "A music choice replaced the last deck pack");
+        const bool plain = std::string_view(argv[3]) == "standard";
+        check(mods::board_shape_to_wear() == (plain ? std::string{} : mods::board_shape_item("0000000000000002")),
+              "A restart lost the player's last board");
+        const auto previous = mods::board_shape_to_wear();
+        decks.board_shapes.push_back({"Third", "long", "0000000000000003", {}});
+        decks.mods.emplace_back().name = mods::board_shape_mod(decks.board_shapes.back().id);
+        decks.mods.emplace_back().name = "Third";
+        decks.variants_in_play["Third"] = "long";
+        mods::variants_applied(decks);
+        check(mods::save_variant("Third", "long") && mods::choose_board_shape("Third", "long") &&
+                  mods::board_shape_to_wear() == mods::board_shape_item("0000000000000003"),
+              "A third pack's deck could not be worn");
+        decks.variant_last_chosen = mods::last_chosen_from(decks.board_shapes);
+        decks.excluded.push_back(decks.mods.back());
+        decks.mods.pop_back();
+        mods::reconcile_variant_additions(decks);
+        mods::variants_applied(decks);
+        check(decks.variant_last_chosen == "other" && mods::board_shape_to_wear() == previous,
+              "Removing the active pack live picked a different board than a restart");
+        return 0;
+    }
+    fs::remove_all(root);
     const auto mods_root = root / "Mods";
     const auto stamp = "ReSkate Studio native Patch v1\nskate_sha256=" + std::string(supported_build::game_sha256) + "\n";
     // A pack of two variants, "wide" listed first; its own layout brings the bundle they replace.
@@ -77,11 +115,29 @@ int main() {
     check(std::ranges::any_of(catalog.notes, [](const std::string &n) { return n.find("Odd") != std::string::npos && n.find("variants") != std::string::npos; }),
           "A malformed declaration made no note");
 
+    check(mods::last_chosen_from().empty(), "A mod was chosen from before any choice");
     check(mods::save_variant("Pack", "Standard") && mods::chosen_variant("pack") == "standard", "A choice was not kept");
     check(fs::is_regular_file(root / "appdata" / "ReSkate" / "variants.json"), "The choice was not saved");
+    check(mods::last_chosen_from() == "pack", "The mod last chosen from was not kept");
+    {
+        std::ifstream file(root / "appdata" / "ReSkate" / "variants.json", std::ios::binary);
+        const std::string saved{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        check(saved.find("\"pack\"") != std::string::npos && saved.find("\"standard\"") != std::string::npos &&
+                  saved.find("\"#last\"") != std::string::npos,
+              "The saved file does not hold the choice and the mod last chosen from");
+    }
+    check(mods::chosen_variant("#last").empty(), "The mod last chosen from is read as a choice");
     catalog = mods::load_catalog(root, {}, false);
     check(!catalog.mods.empty() && catalog.mods.front().name == "Pack#standard" && aside(catalog, "Pack#wide"),
           "The chosen variant does not load");
+    check(catalog.variant_last_chosen == "pack", "The catalog does not name the mod last chosen from");
+    // A fresh process reads the file without the in-memory choices of the previous run.
+    for (const auto* deck : {"tall", "standard"}) {
+        check(mods::save_variant("Pack", "wide") && mods::save_variant("Other", deck) && mods::save_variant("Music", "mix"),
+              "The choices could not be saved");
+        check(_spawnl(_P_WAIT, argv[0], "mod_variants_tests", "--restart", id.c_str(), deck, nullptr) == 0,
+              "A restart changed the board");
+    }
     // A choice that is not installed falls back to the order's first.
     check(mods::save_variant("Pack", "gone"), "A choice was not kept");
     catalog = mods::load_catalog(root, {}, false);

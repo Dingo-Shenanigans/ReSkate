@@ -33,6 +33,7 @@
 #include "Extension/Skater/outfit_overlay.h"
 #include "Extension/Skater/board_pose.h"
 #include "Extension/Customization/board_material.h"
+#include "Extension/Customization/board_shape_worn.h"
 #include "Extension/Localization/text_overrides.h"
 #include "Engine/Vfs/mod_catalog.h"
 #include "Engine/Core/Log/logging.h"
@@ -1000,13 +1001,13 @@ public:
     std::string board_hide(std::string_view plugin, int bone, bool everyone) override { return board_pose::hide(plugin, bone, everyone); }
     void board_clear(std::string_view plugin, int bone) override { board_pose::clear(plugin, bone); }
     std::string board_scale(std::string_view plugin, int bone, std::optional<Vec3> size) override { return board_pose::scale(plugin, bone, size); }
-    void board_park(std::string_view plugin, std::vector<int> bones) override { board_pose::park(plugin, std::move(bones)); }
+    void board_park(std::string_view plugin, std::vector<int> bones, std::string_view variant) override { board_pose::park(plugin, std::move(bones), variant); }
     std::string board_toss(std::string_view plugin, std::vector<int> bones, const Vec3& velocity, const Vec3& spin, float ground) override {
         return board_pose::toss(plugin, std::move(bones), velocity, spin, ground);
     }
-    std::string board_fit(std::string_view plugin, std::optional<BoardFit> fit) override {
-        if (!fit) return board_pose::fit(plugin, std::nullopt);
-        return board_pose::fit(plugin, board_pose::Fit{fit->plates, fit->axle});
+    std::string board_fit(std::string_view plugin, std::optional<BoardFit> fit, std::string_view variant) override {
+        if (!fit) return board_pose::fit(plugin, std::nullopt, variant);
+        return board_pose::fit(plugin, board_pose::Fit{fit->plates, fit->axle}, variant);
     }
     std::optional<std::vector<BoardParameter>> board_parameters(int part, bool preview = false) override {
         const auto found = board_material::read(static_cast<board_material::Part>(part), preview);
@@ -1039,7 +1040,7 @@ public:
             kept.at = now;
         }
         if (!kept.declared) return std::nullopt;
-        return VariantState{kept.installed, mods::chosen_variant(plugin), mods::variant_in_play(plugin)};
+        return VariantState{kept.installed, mods::chosen_variant(plugin), mods::variant_in_play(plugin), mods::board_shape_in_play(plugin).has_value()};
     }
     std::string choose_variant(std::string_view plugin, const std::filesystem::path& package, std::string_view variant, bool now) override {
         const auto state = variants(plugin, package);
@@ -1049,7 +1050,10 @@ public:
         if (std::find(state->installed.begin(), state->installed.end(), name) == state->installed.end()) return "its mod has no variant " + name;
         if (now && live_mods::busy()) return "the mods are being applied";
         if (!mods::save_variant(plugin, name)) return "the choice could not be saved";
-        if (now && name != state->in_play) (void)live_mods::apply(true);
+        // (A variant that is a board shape is in the game already: the board changes, and nothing is merged or loaded. That
+        // is asked first: the one in play for this mod is not on the board while the player has another mod's.)
+        if (now && !mods::choose_board_shape(plugin, name) && name != state->in_play)
+            return live_mods::apply_variant(plugin, name);
         return {};
     }
     // ---- outfit --------------------------------------------------------------------------------------
@@ -2404,6 +2408,7 @@ public:
         game_speed::tick();
         launches::tick(client);
         outfit_overlay::tick();
+        board_shape_worn::tick();
         board_pose::tick(base, local_skater_component(base, client));
         board_material::tick(base, client);
         const bool allowed = !multiplayer::local_throwdown_active();
@@ -3127,9 +3132,7 @@ public:
         item_browser::release_owner(plugin);
         (void)outfit_overlay::set_layers(std::string(plugin), {});
         multiplayer::stand_ins::clear(plugin);
-        board_pose::clear(plugin);
-        board_pose::park(plugin, {});
-        (void)board_pose::fit(plugin, std::nullopt);
+        board_pose::release(plugin);
         board_material::clear(plugin);
         cancel_throwdown(plugin);
         multiplayer::custom_throwdowns::remove_plugin(plugin);

@@ -153,6 +153,8 @@ add_library(dingosdk_runtime SHARED
     Extension/Assets/mod_store_view.cpp
     Extension/Assets/loose_files.cpp
     Extension/Scripting/lua_startup.cpp
+    Extension/Customization/board_loader_script.cpp
+    Extension/Customization/board_shape_worn.cpp
     Extension/Scripting/lua_native_block.cpp
     Extension/Plugins/plugin_runtime.cpp
     Extension/Plugins/plugin_commands.cpp

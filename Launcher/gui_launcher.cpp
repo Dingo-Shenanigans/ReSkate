@@ -608,12 +608,7 @@ bool Launcher::run_mod_merge() {
         logging::write(logging::Level::info, logging::Channel::launcher, note);
     for (const auto& warning : catalog.warnings)
         logging::write(logging::Level::warning, logging::Channel::launcher, warning);
-    {
-        std::vector<launcher_mods::DataMod> data;
-        for (const auto& mod : catalog.mods)
-            if (mod.provides_layout) data.push_back({mod.name, mod.directory});
-        clear_shader_cache_if_mods_changed(settings_, launcher_mods::game_data_signature(data, catalog.variants_in_play));
-    }
+    clear_shader_cache_if_mods_changed(settings_, launcher_mods::game_data_signature(catalog));
 
     std::vector<ModProblem> problems;
     if (!catalog.issue.empty())

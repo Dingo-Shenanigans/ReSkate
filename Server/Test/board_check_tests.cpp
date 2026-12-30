@@ -28,6 +28,16 @@ int main() {
         }
     }
     {
+        // Towed along behind its skater at a sprint, another player running beside it.
+        BoardCheck board;
+        for (unsigned i = 0; i < 400; ++i) {
+            const float x = i * 0.35f; // 7 m/s
+            const Position skater{x, 0, 0}, deck{x - 3.5f, 0, 0};
+            const std::vector<BoardCheck::Other> others{{2, {x - 3.5f, 0, 1}}};
+            check(!board.sample(i * step_us, skater, &deck, others), "A towed board was flagged");
+        }
+    }
+    {
         // Left lying: another player skates past it, and one stands on it for a minute.
         BoardCheck board;
         const Position skater{0, 0, 0}, deck{20, 0, 0};
@@ -90,6 +100,6 @@ int main() {
             check(!board.sample(i * step_us, skater, nullptr, others), "A player with no board out was flagged");
         }
     }
-    std::cout << "Board check: ridden, left lying, kept on a player, circling, clearing and no board passed.\n";
+    std::cout << "Board check: ridden, towed, left lying, kept on a player, circling, clearing and no board passed.\n";
     return 0;
 }

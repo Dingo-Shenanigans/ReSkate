@@ -2,6 +2,7 @@
 #include "text_encoding.h"
 #include "thunderstore.h"
 
+#include "Engine/Vfs/mod_catalog.h"
 #include "Engine/Vfs/mod_list.h"
 #include "Engine/Core/Json/json.h"
 #include "Engine/Core/Platform/launcher_support.h"
@@ -963,6 +964,15 @@ std::string game_data_signature(const std::vector<DataMod>& mods, const std::map
     for (const auto& mod : mods) text += mod.name + '=' + mods::mod_fingerprint(mod.directory) + ';';
     for (const auto& [mod, variant] : variants) text += "variant " + mod + '=' + variant + ';';
     return text;
+}
+
+std::string game_data_signature(const mods::Catalog& catalog) {
+    std::vector<DataMod> data;
+    for (const auto& mod : catalog.mods)
+        if (mod.provides_layout) data.push_back({mod.name, mod.directory});
+    auto variants = catalog.variants_in_play;
+    for (const auto& shape : catalog.board_shapes) variants.erase(shape.owner);
+    return game_data_signature(data, variants);
 }
 
 std::filesystem::path game_shader_cache() {
