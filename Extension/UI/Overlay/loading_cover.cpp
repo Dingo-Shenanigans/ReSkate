@@ -9,9 +9,9 @@
 #include <string>
 
 // The loading screen ReSkate draws over a black screen of the game's that stays up. Once a map is in, the game keeps the
-// picture black until the models round the skater are loaded, for up to 60 s. On a full server other players' skaters are
-// made meanwhile, and all of that minute went by with nothing on the screen (a player's log, 2026-12-30: the map was in
-// after 4 s, 46 skaters were made in the first 10 s, and 58 to 69% of the models were loaded for the rest).
+// picture black until the models round the skater are loaded, for up to 60 s, and all of that minute could go by with
+// nothing on the screen (a player's log of joining a full server, 2026-12-30: the map was in after 4 s, and 58 to 69% of
+// the models were loaded for the rest of it).
 // It says which map, for how many skaters, and how much of the models is loaded, and fades out when the game's wait ends.
 // It takes no input and changes nothing about the wait. On the background draw list, so the menus, the console, chat and
 // notices are over it. In the look of the pause menu's connecting card (hub_page.cpp).
