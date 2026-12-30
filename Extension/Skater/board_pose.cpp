@@ -1,19 +1,24 @@
 #include "board_pose.h"
 #include "Engine/Core/Hooks/hooks.h"
 #include "Engine/Core/Log/logging.h"
+#include "Engine/Vfs/board_shapes.h"
 #include "Extension/AnimationStudio/anim_core.h"
 #include "Extension/AnimationStudio/pose_math.h"
 #include "Extension/Multiplayer/Remote/native_pose_layout.h"
 #include "Extension/Multiplayer/Remote/native_skater.h"
+#include "Extension/Skater/sent_board.h"
 #include "Extension/Skater/skater_animation.h"
 #include <Windows.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <cstdint>
 #include <map>
 #include <mutex>
-#include <set>
+#include <optional>
+#include <string>
+#include <vector>
 
 namespace dingosdk::board_pose {
 namespace {
@@ -21,7 +26,7 @@ using anim_studio::conjugate;
 using anim_studio::multiply;
 using anim_studio::normalised;
 using anim_studio::rotate;
-constexpr int place_bone = 1;
+constexpr int place_bone = 1, mount_bone = 2;
 constexpr std::uintptr_t highest_user = 0x00007fffffffffffULL;
 bool peek(std::uintptr_t address, void* out, std::size_t size) noexcept {
     if (address < 0x10000 || address > highest_user - size) return false;
@@ -96,11 +101,31 @@ struct Shared {
     std::mutex mutex;
     std::string owner;
     std::map<int, Wanted> wanted;
-    std::set<int> parked;
-    std::map<std::string, std::vector<int>, std::less<>> park_by;
+    struct Parked {
+        std::vector<int> list;
+        mods::BoardsWith on;
+    };
+    std::vector<Parked> parked;   // what is out of sight now, and on which boards
+    struct Fitted {
+        std::string owner;
+        Fit fit;
+        mods::BoardsWith on;
+    };
+    std::vector<Fitted> fits;     // how the boards are fitted now, and which: those for every board first
+    template <class T> using ByVariant = std::map<std::string, std::map<std::string, T>, std::less<>>;   // by plugin, then by variant
+    ByVariant<std::vector<int>> park_by;
+    ByVariant<Fit> fit_by;
     std::optional<Piece> piece;
     std::optional<std::array<Bone, bones>> drawn;
     std::uintptr_t drawn_holder{}; // whose board `drawn` is: a map load or a new board leaves it behind
+    // The deck's mount as a plugin's was left in the pose, and the game's own under it. A pose that comes by again still
+    // holding it (the game does not set the board anew while it lies still) has not the game's mount to read there.
+    struct MountUnder {
+        std::uintptr_t holder{};
+        std::array<float, sizeof(Lane) / sizeof(float)> written{}; // (all of the bone's lane, as it was read back)
+        Bone game;
+    };
+    std::optional<MountUnder> mount_under;
     std::map<int, std::pair<std::string, Vec3>> sized; // a bone's size, and who holds it
 };
 Shared& shared() {
@@ -120,11 +145,14 @@ std::atomic<std::uint32_t> hidden_from_all{};
 // The bones sized (scale) the same way, and each one's size, so the others see them too.
 std::atomic<std::uint32_t> sized_bones{};
 std::array<std::array<std::atomic<float>, 3>, bones> sized_to{};
-// How every board is fitted (fit): the baseplates held on the deck, and the wheels' spread. Read by
-// the render hook without the lock; the owner is under it.
-std::atomic<bool> fitted{}, fit_plates{};
-std::atomic<float> fit_axle{1.0f};
-std::string fit_owner;
+// The deck's mount as a plugin has it drawn (set), and as the game had it then, so the others are sent the
+// board there (sent_board.h). On the client thread alone, as set, clear and the filter are: the render hook
+// leaves the plugins' board out of a frame when it finds the lock taken.
+struct SentMount {
+    Wanted drawn;
+    Bone own;
+};
+std::optional<SentMount> sent_mount;
 struct TruckRest {
     int truck, plate;
     Quat facing; // the truck's bone on the deck's, at rest
@@ -147,8 +175,30 @@ bool store_float(std::uintptr_t address, float value) noexcept {
         return false;
     }
 }
+// Which boards each list and each fit is for, now: it changes with the shapes in the game and with the one the player chose.
+void gather(Shared& s) {
+    using Which = mods::BoardsWith::Which;
+    s.parked.clear();
+    for (const auto& [who, lists] : s.park_by)
+        for (const auto& [variant, list] : lists)
+            if (const auto on = mods::boards_with(who, variant); on.which != Which::none) s.parked.push_back({list, on});
+    s.fits.clear();
+    for (const auto& [who, fits] : s.fit_by)
+        for (const auto& [variant, value] : fits)
+            if (const auto on = mods::boards_with(who, variant); on.which != Which::none) s.fits.push_back({who, value, on});
+    std::ranges::stable_partition(s.fits, [](const auto& each) { return each.on.which == Which::every; });
+}
+// What a plugin wants of the boards with a variant; no value: no more.
+template <class T> void keep(Shared::ByVariant<T>& by, std::string_view owner, std::string_view variant, std::optional<T> value) {
+    if (value) {
+        by[std::string(owner)].insert_or_assign(std::string(variant), std::move(*value));
+    } else if (const auto held = by.find(owner); held != by.end()) {
+        held->second.erase(std::string(variant));
+        if (held->second.empty()) by.erase(held);
+    }
+}
 void refresh_any(Shared& s) {
-    any.store(!s.wanted.empty() || !s.parked.empty() || s.piece.has_value() || !s.sized.empty(), std::memory_order_release);
+    any.store(!s.wanted.empty() || !s.parked.empty() || !s.fits.empty() || s.piece.has_value() || !s.sized.empty(), std::memory_order_release);
     std::uint32_t bits = 0;
     for (const auto& [b, want] : s.wanted)
         if (want.hidden && want.everyone) bits |= 1u << b;
@@ -159,12 +209,25 @@ void refresh_any(Shared& s) {
         sized |= 1u << b;
     }
     sized_bones.store(sized, std::memory_order_release);
+    if (const auto mount = s.wanted.find(mount_bone); mount != s.wanted.end() && !mount->second.hidden)
+        sent_mount = SentMount{mount->second, s.drawn ? (*s.drawn)[mount_bone] : Bone{}};
+    else sent_mount.reset();
 }
-// The local skater's pose as it is sent: the bones hidden from everyone out of sight in it too, and the
-// sized ones at their sizes, as they are drawn here (each player's game then holds the sizes to the
-// session's bone scale limit: limit_bone_scale, protocol.h). board[0] is the board entity's place in
-// the world, then its rig's bones from 0.
+// The local skater's pose as it is sent: the deck's mount where a plugin has it, the bones hidden from
+// everyone out of sight in it too, and the sized ones at their sizes, as they are drawn here (each player's
+// game then holds the sizes to the session's bone scale limit: limit_bone_scale, protocol.h). board[0] is
+// the board entity's place in the world, then its rig's bones from 0.
 void on_sent_pose(std::uintptr_t, multiplayer::Pose& pose) noexcept {
+    if (sent_mount && pose.board.size() > static_cast<std::size_t>(mount_bone + 1)) {
+        const auto& [want, own] = *sent_mount;
+        Mount drawn{want.position, want.rotation};
+        if (want.space == Space::world) {
+            const auto& place = pose.board[static_cast<std::size_t>(place_bone + 1)];
+            const auto back = conjugate(normalised(place.rotation));
+            drawn = {rotate(back, sub(want.position, place.position)), normalised(multiply(back, want.rotation))};
+        }
+        send_mount(pose, drawn, {own.position, own.rotation});
+    }
     const auto bits = hidden_from_all.load(std::memory_order_acquire);
     const auto sized = sized_bones.load(std::memory_order_acquire);
     if (!bits && !sized) return;
@@ -250,8 +313,7 @@ void clear(std::string_view owner, int bone) {
     std::lock_guard lock(s.mutex);
     if (const auto parked = s.park_by.find(owner); parked != s.park_by.end() && bone < 0) {
         s.park_by.erase(parked);
-        s.parked.clear();
-        for (const auto& [who, list] : s.park_by) s.parked.insert(list.begin(), list.end());
+        gather(s);
     }
     std::erase_if(s.sized, [&](const auto& entry) { return entry.second.first == owner && (bone < 0 || entry.first == bone); });
     if (s.owner == owner) {
@@ -276,32 +338,35 @@ std::string scale(std::string_view owner, int bone, std::optional<Vec3> value) {
     refresh_any(s);
     return {};
 }
-void park(std::string_view owner, std::vector<int> list) {
+void park(std::string_view owner, std::vector<int> list, std::string_view variant) {
     std::erase_if(list, [](int b) { return b < first_writable || b >= bones; });
     auto& s = used_by_plugin();
     std::lock_guard lock(s.mutex);
-    s.park_by[std::string(owner)] = std::move(list);
-    s.parked.clear();
-    for (const auto& [who, bones_of] : s.park_by) s.parked.insert(bones_of.begin(), bones_of.end());
+    keep(s.park_by, owner, variant, list.empty() ? std::nullopt : std::optional(std::move(list)));
+    gather(s);
     refresh_any(s);
 }
-std::string fit(std::string_view owner, std::optional<Fit> value) {
+std::string fit(std::string_view owner, std::optional<Fit> value, std::string_view variant) {
+    using Which = mods::BoardsWith::Which;
+    if (value && !(value->axle >= 0.8f && value->axle <= 1.6f)) return "a board's axle spread is 0.8 to 1.6 (1: the game's own)";
     auto& s = used_by_plugin();
     std::lock_guard lock(s.mutex);
-    if (!value) {
-        if (fit_owner == owner) {
-            fit_owner.clear();
-            fitted.store(false, std::memory_order_release);
-        }
-        return {};
-    }
-    if (!(value->axle >= 0.8f && value->axle <= 1.6f)) return "a board's axle spread is 0.8 to 1.6 (1: the game's own)";
-    if (!fit_owner.empty() && fit_owner != owner) return fit_owner + " fits the boards";
-    fit_owner = owner;
-    fit_plates.store(value->plates, std::memory_order_release);
-    fit_axle.store(value->axle, std::memory_order_release);
-    fitted.store(value->plates || value->axle != 1.0f, std::memory_order_release);
+    if (value && mods::boards_with(owner, variant).which == Which::every)
+        for (const auto& each : s.fits)
+            if (each.on.which == Which::every && each.owner != owner) return each.owner + " fits the boards";
+    keep(s.fit_by, owner, variant, value);
+    gather(s);
+    refresh_any(s);
     return {};
+}
+void release(std::string_view owner) {
+    {
+        auto& s = shared();
+        std::lock_guard lock(s.mutex);
+        if (const auto held = s.fit_by.find(owner); held != s.fit_by.end()) s.fit_by.erase(held);
+        gather(s);
+    }
+    clear(owner);
 }
 std::string toss(std::string_view owner, std::vector<int> list, Vec3 velocity, Vec3 spin, float ground) {
     std::erase_if(list, [](int b) { return b < first_writable || b >= bones; });
@@ -331,6 +396,15 @@ std::optional<std::array<Bone, bones>> read() {
 void tick(std::uintptr_t base, std::uintptr_t component) noexcept {
     std::uintptr_t holder{};
     try {
+        // (Another shape chosen, or other mods applied: a list or a fit can be for other boards now.)
+        static std::uint32_t shapes{};
+        if (const auto revision = mods::board_shapes_revision(); revision != shapes) {
+            shapes = revision;
+            auto& s = shared();
+            std::lock_guard lock(s.mutex);
+            gather(s);
+            refresh_any(s);
+        }
         if (component && base) {
             const auto collection = read_value<std::uintptr_t>(component + 0x18).value_or(0);
             const auto entity = collection ? read_value<std::uintptr_t>(collection).value_or(0) : 0;
@@ -371,8 +445,7 @@ void on_render_pose(std::uintptr_t animation_interface) noexcept {
         const auto base = base_now.load(std::memory_order_acquire);
         const auto holder = animation_interface - 0xc0;
         const bool local = holder == holder_now.load(std::memory_order_acquire) && holder;
-        const bool fitting = fitted.load(std::memory_order_acquire);
-        if (!local && !fitting && !any.load(std::memory_order_acquire)) {
+        if (!local && !any.load(std::memory_order_acquire)) {
             SetLastError(error);
             return;
         }
@@ -397,8 +470,20 @@ void on_render_pose(std::uintptr_t animation_interface) noexcept {
             const Vec3 at{lanes[b].position[0], lanes[b].position[1], lanes[b].position[2]};
             if (length(at) < 100.0f) (void)store(bone_at(buffer, b), Quat{lanes[b].rotation}, add(at, {0, -2000, 0}));
         };
-        for (const int b : s.parked) away(b);
-        if (fitting && fit_plates.load(std::memory_order_acquire)) {
+        std::optional<std::uint64_t> shape;   // the one this board has, looked up once a list or a fit asks for it
+        const auto on_this_board = [&](const mods::BoardsWith& on) {
+            if (on.which != mods::BoardsWith::Which::shape) return true;
+            constexpr auto offset = addr::native_skater::board_embedded_holder_offset;
+            if (!shape) shape = holder > offset ? mods::worn_board_shape(holder - offset) : 0;
+            return *shape == on.shape;
+        };
+        for (const auto& parked : s.parked)
+            if (on_this_board(parked.on))
+                for (const int b : parked.list) away(b);
+        Fit fit;
+        for (const auto& each : s.fits)
+            if (on_this_board(each.on)) fit = each.fit;
+        if (fit.plates) {
             // Each baseplate on the deck, from its truck's bone as the animation left it (not while
             // the truck is off its place: a plugin moved it).
             for (const auto& rest : truck_rests) {
@@ -410,18 +495,17 @@ void on_render_pose(std::uintptr_t animation_interface) noexcept {
                             rotate(back, sub(add(rest.at, rotate(rest.facing, rest.effector)), at)));
             }
         }
-        if (fitting) {
+        if (fit.axle != 1.0f) {
             // The deck's own trucks: the wheels' place along the axle is set rather than scaled, so a
             // pose that comes by twice is not moved twice.
-            if (const float axle = fit_axle.load(std::memory_order_acquire); axle != 1.0f)
-                for (const int b : wheel_bones) {
-                    int way = 0; // the axle, in the truck's axes: the largest part of where the wheel sits
-                    for (int i = 1; i < 3; ++i)
-                        if (std::abs(lanes[b].position[i]) > std::abs(lanes[b].position[way])) way = i;
-                    const float out = std::abs(lanes[b].position[way]);
-                    if (out > 0.05f && out < 0.16f)
-                        (void)store_float(bone_at(buffer, b) + (8 + way) * sizeof(float), std::copysign(wheel_offset * axle, lanes[b].position[way]));
-                }
+            for (const int b : wheel_bones) {
+                int way = 0; // the axle, in the truck's axes: the largest part of where the wheel sits
+                for (int i = 1; i < 3; ++i)
+                    if (std::abs(lanes[b].position[i]) > std::abs(lanes[b].position[way])) way = i;
+                const float out = std::abs(lanes[b].position[way]);
+                if (out > 0.05f && out < 0.16f)
+                    (void)store_float(bone_at(buffer, b) + (8 + way) * sizeof(float), std::copysign(wheel_offset * fit.axle, lanes[b].position[way]));
+            }
         }
         if (!local) {
             SetLastError(error);
@@ -437,6 +521,8 @@ void on_render_pose(std::uintptr_t animation_interface) noexcept {
             for (int b = 1; b < bones; ++b)
                 drawn[b] = {{before[b].position[0], before[b].position[1], before[b].position[2]}, before[b].rotation,
                             {before[b].scale[0], before[b].scale[1], before[b].scale[2]}};
+        if (s.mount_under && s.mount_under->holder == holder && std::memcmp(&s.mount_under->written, &lanes[mount_bone], sizeof(Lane)) == 0)
+            drawn[mount_bone] = s.mount_under->game;
         s.drawn = drawn;
         s.drawn_holder = holder;
         // Sizes are set rather than multiplied, so a pose that comes by twice is not sized twice.
@@ -454,6 +540,11 @@ void on_render_pose(std::uintptr_t animation_interface) noexcept {
                 const auto [rotation, at] = from_world(want.rotation, want.position);
                 (void)store(bone_at(buffer, b), rotation, at);
             }
+        }
+        s.mount_under.reset();
+        if (const auto mount = s.wanted.find(mount_bone); mount != s.wanted.end() && !mount->second.hidden) {
+            Shared::MountUnder under{holder, {}, drawn[mount_bone]};
+            if (peek(bone_at(buffer, mount_bone), under.written.data(), sizeof(Lane))) s.mount_under = under;
         }
         if (s.piece) {
             auto& p = *s.piece;

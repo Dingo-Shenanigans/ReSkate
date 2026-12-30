@@ -44,6 +44,15 @@ constexpr std::uint64_t name_hash(std::string_view name) noexcept {
     }
     return value;
 }
+// The hash a chunk's record names the resource it belongs to by: of that resource's lower-case name.
+constexpr std::uint64_t owner_hash(std::string_view name) noexcept {
+    std::uint64_t value = 5381;
+    for (char c : name) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+        value = value * 33U ^ static_cast<unsigned char>(c);
+    }
+    return value;
+}
 void write_file(const fs::path& path, std::span<const std::byte> bytes);
 using vfs::archive_file;
 void unshare(const fs::path& path);

@@ -27,6 +27,7 @@ enum class Space { local, world };
 inline constexpr int bones = 16, first_writable = 2;
 
 // Client thread. One owner holds the local board's bones at a time; empty when taken, else why not.
+// A board drawn elsewhere by its deck's mount (2), however far, is there for the other players too (sent_board.h).
 std::string set(std::string_view owner, int bone, const Bone& value, Space space);
 // `everyone`: hidden from the other players too (the board as you are sent: Extension/Multiplayer/
 // Remote/native_skater.h's sent pose filter), not only on this screen.
@@ -40,17 +41,23 @@ void clear(std::string_view owner, int bone = -1);
 std::string scale(std::string_view owner, int bone, std::optional<Vec3> value);
 // These bones go out of sight on every board, other players' included (a breakable deck's
 // stretches, which the game would draw as cracks).
-void park(std::string_view owner, std::vector<int> list);
-// How every board in the game is fitted, other players' included, for a deck model that is not the
-// game's own (a breakable deck pack's): `plates` holds each truck's baseplate (its effector, bones 5
-// and 9) on the deck as the truck steers, and `axle` sets the wheels as far apart as the deck's
-// trucks have them (1 the game's own, 0.8 to 1.6). One owner at a time; empty: fitted, else why not.
-// No value: that owner's fit ends.
+//
+// Boards with models of their own are not all alike (Engine/Vfs/board_shapes.h): when the variants of the owner's mod
+// are such shapes, a list is for the boards that have `variant` of them, or the one in play when none is named. Each has
+// a list of its own; an empty one ends it.
+void park(std::string_view owner, std::vector<int> list, std::string_view variant = {});
+// How the boards are fitted, other players' included, for a deck model that is not the game's own (a
+// breakable deck pack's): `plates` holds each truck's baseplate (its effector, bones 5 and 9) on the
+// deck as the truck steers, and `axle` sets the wheels as far apart as the deck's trucks have them (1
+// the game's own, 0.8 to 1.6). For the same boards as a list of park's with that `variant`, and one for
+// each. Only one owner can fit every board; empty: fitted, else why not. No value: that fit ends.
 struct Fit {
     bool plates{};
     float axle = 1.0f;
 };
-std::string fit(std::string_view owner, std::optional<Fit> value);
+std::string fit(std::string_view owner, std::optional<Fit> value, std::string_view variant = {});
+// All of an owner's ends: what clear does for every bone, and its fits.
+void release(std::string_view owner);
 // A piece comes off the local board: these bones (hanging on bone 1) leave as one, from where they
 // are, at `velocity` (m/s, world) turning at `spin` (rad/s, world), fall, land on `ground` (a world
 // height) and lie there, until cleared.

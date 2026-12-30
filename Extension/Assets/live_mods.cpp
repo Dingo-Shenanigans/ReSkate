@@ -25,7 +25,9 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <system_error>
 #include <thread>
+#include <utility>
 
 namespace dingosdk::live_mods {
 namespace {
@@ -354,20 +356,14 @@ void set_status(std::string text, logging::Level level = logging::Level::info) {
     last_status = std::move(text);
 }
 
-void apply_now() {
-    const auto started = GetTickCount64();
-    const auto before = applied_mods();
+// The mods as they are on disk now, merged. As at launch (mods::load_catalog): a mod that cannot be merged
+// cleanly is left out and the others merged again without it, so applying mods now never loads one a restart
+// would not.
+mods::Catalog merge_installed(const std::vector<std::string> &before, mods::MergeReport &report, std::string &left_out) {
     auto catalog = mods::load_catalog(mods::engine_data_root(), {}, false);
-    if (!catalog.issue.empty()) {
-        set_status("mods.json could not be read: " + catalog.issue, logging::Level::warning);
-        merging = false;
-        return;
-    }
-    // As at launch (mods::load_catalog): a mod that cannot be merged cleanly is left out and the
-    // others merged again without it, so applying mods now never loads one a restart would not.
-    mods::MergeReport report;
-    std::string left_out;
-    for (int round = 0;; ++round) {
+    report = {};
+    left_out.clear();
+    for (int round = 0; catalog.issue.empty(); ++round) {
         mods::reconcile_variant_additions(catalog);
         // The mods in the game now were checked against the store when they went in.
         report = mods::merge_mods(catalog, [](const mods::MergeProgress &now) {
@@ -379,14 +375,16 @@ void apply_now() {
         for (std::size_t i = catalog.mods.size(); i-- > 0;) {
             const auto found = report.problems.find(catalog.mods[i].name);
             if (found == report.problems.end() || found->second.empty()) continue;
+            // (A board shape's name is a number: its title says whose it is.)
+            const auto name = mods::is_board_shape_mod(catalog.mods[i].name) ? catalog.mods[i].title : catalog.mods[i].name;
             if (round == 3) {
-                report.issue = catalog.mods[i].name + " still could not be merged cleanly; restart the game to load the others";
+                report.issue = name + " still could not be merged cleanly; restart the game to load the others";
                 break;
             }
             logging::log(logging::Level::warning, logging::Channel::assets,
                          "Live mods: leaving out {}: it could not be merged cleanly ({} problem(s), first: {})",
-                         catalog.mods[i].name, found->second.size(), found->second.front());
-            left_out += (left_out.empty() ? "" : ", ") + catalog.mods[i].name;
+                         name, found->second.size(), found->second.front());
+            left_out += (left_out.empty() ? "" : ", ") + name;
             auto mod = std::move(catalog.mods[i]);
             catalog.mods.erase(catalog.mods.begin() + static_cast<std::ptrdiff_t>(i));
             mod.problems = found->second;
@@ -394,6 +392,21 @@ void apply_now() {
             removed = true;
         }
         if (!report.issue.empty() || !removed) break;
+    }
+    return catalog;
+}
+
+void apply_now(mods::VariantChoice requested) {
+    const auto started = GetTickCount64();
+    const auto before = applied_mods();
+    mods::MergeReport report;
+    std::string left_out;
+    auto catalog = mods::merged_with_shapes([&] { return merge_installed(before, report, left_out); });
+    catalog.requested_variant = std::move(requested);
+    if (!catalog.issue.empty()) {
+        set_status("mods.json could not be read: " + catalog.issue, logging::Level::warning);
+        merging = false;
+        return;
     }
     if (!report.issue.empty()) {
         set_status("could not apply: " + report.issue, logging::Level::warning);
@@ -486,9 +499,10 @@ void apply_now() {
     for (const auto &note : report.notes)
         if (note.starts_with("Merge times:")) logging::log(logging::Level::info, logging::Channel::assets, "Live mods: {}", note);
     // And which variant of each mod is in the game now, as the launch's merge says it: a variant chosen
-    // while the game ran left no trace of whether it went in (2026-11-11).
+    // while the game ran left no trace of whether it went in (2026-11-11). And why a mod's are not all in.
     for (const auto &note : catalog.notes)
-        if (note.starts_with("Variants:")) logging::log(logging::Level::info, logging::Channel::assets, "Live mods: {}", note);
+        if (note.starts_with("Variants:") || note.starts_with("Board shapes:"))
+            logging::log(logging::Level::info, logging::Channel::assets, "Live mods: {}", note);
     const auto elapsed = static_cast<double>(GetTickCount64() - started) / 1000.0;
     set_status("applied " + std::to_string(catalog.mods.size()) + " mod(s) in " + std::to_string(elapsed).substr(0, 4) + "s; " +
                    (needed ? "reloading the level"
@@ -499,9 +513,9 @@ void apply_now() {
     merging = false;
 }
 // The worker thread: anything a mod's files make the merge throw is a status, not the end of the game.
-void run() {
+void run(mods::VariantChoice requested) {
     try {
-        apply_now();
+        apply_now(std::move(requested));
     } catch (const std::exception &failure) {
         set_status(std::string("could not apply: ") + failure.what(), logging::Level::warning);
         merging = false;
@@ -510,9 +524,7 @@ void run() {
         merging = false;
     }
 }
-} // namespace
-
-std::string apply(bool reload_level) {
+std::string start_apply(bool reload_level, mods::VariantChoice requested) {
     if (!layout_objects().manager) return "No merged mod patch was mounted at launch; restart the game to load mods.";
     if (merging.exchange(true)) return "Mods are already being applied.";
     {
@@ -520,7 +532,21 @@ std::string apply(bool reload_level) {
         merge_progress = {};
     }
     reload_after = reload_level;
-    std::thread(run).detach();
+    try {
+        std::thread(run, std::move(requested)).detach();
+    } catch (const std::system_error &) {
+        merging = false;
+        return "Could not start the mod merge.";
+    }
+    return {};
+}
+} // namespace
+
+std::string apply_variant(std::string_view owner, std::string_view variant) {
+    return start_apply(true, {std::string(owner), std::string(variant)});
+}
+std::string apply(bool reload_level) {
+    if (auto problem = start_apply(reload_level, {}); !problem.empty()) return problem;
     return reload_level ? "Applying mods; the level reloads when they are ready, unless only maps changed."
                         : "Applying mods; they take effect at the next level load.";
 }

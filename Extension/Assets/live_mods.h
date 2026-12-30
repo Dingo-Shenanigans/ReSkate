@@ -51,6 +51,8 @@ inline const char* apply_label(ApplyEffect effect) {
 void set_current_level(std::string level);
 // True while a live merge runs.
 bool busy() noexcept;
+// Apply a newly installed variant now. Empty on success, otherwise why the merge could not start.
+std::string apply_variant(std::string_view owner, std::string_view variant);
 // How far it is: steps done of all, and the step in hand ("Merging items from 12 mods").
 struct Progress {
     std::size_t done{}, total{};

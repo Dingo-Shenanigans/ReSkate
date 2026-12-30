@@ -7,6 +7,7 @@
 #include "Extension/Skater/board_pose.h"
 #include "Engine/Core/Hooks/hooks.h"
 #include "Engine/Core/Log/logging.h"
+#include "Engine/Vfs/board_shapes.h"
 #include "Engine/Game/Build/20260929/engine.h"
 #include <algorithm>
 #include <cstring>
@@ -418,6 +419,7 @@ void destroy_hook(std::uintptr_t entity, std::uintptr_t owner) {
         slot < max_remote_players) {
         const PeerScope scope(slot);
         observe_destruction(entity);
+        mods::board_wears(entity, {}); // (Another board can be made in the same place.)
     }
     shared().original_destroy(entity, owner);
 }

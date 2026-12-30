@@ -3,6 +3,7 @@
 
 #include "Engine/Vfs/builtin_pack_format.h"
 #include "Engine/Vfs/builtin_packs.h"
+#include "Engine/Vfs/mod_catalog.h"
 #include <zstd.h>
 #include "Engine/Vfs/mod_list.h"
 
@@ -646,6 +647,19 @@ int main() {
         check(before != launcher_mods::game_data_signature(both, {{"Skin", "red"}}), "Another variant is another");
         write(skin / L"Win32" / L"skin.sb", "bundle");
         check(before != launcher_mods::game_data_signature(both, {}), "A mod's files changing is another");
+        mods::Catalog catalog;
+        catalog.mods = {{.name = "Park", .directory = park, .provides_layout = true}};
+        catalog.variants_in_play = {{"Decks", "red"}};
+        catalog.board_shapes = {{.owner = "Decks", .variant = "red"}, {.owner = "Decks", .variant = "blue"}};
+        const auto red = launcher_mods::game_data_signature(catalog);
+        catalog.variants_in_play["Decks"] = "blue";
+        check(red == launcher_mods::game_data_signature(catalog), "Another board shape chosen gives the same signature");
+        catalog.mods.push_back({.name = "Shape", .directory = skin, .provides_layout = true});
+        check(red != launcher_mods::game_data_signature(catalog), "An added shape mod is another");
+        catalog.board_shapes.clear();
+        const auto blue = launcher_mods::game_data_signature(catalog);
+        catalog.variants_in_play["Decks"] = "red";
+        check(blue != launcher_mods::game_data_signature(catalog), "Without board shapes, another variant is another");
         // Emptying the cache: everything in it goes, the folder stays.
         const auto cache = root / L"cache";
         write(cache / L"6803938.PcDx12", "shaders");

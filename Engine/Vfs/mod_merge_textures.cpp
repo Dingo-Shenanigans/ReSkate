@@ -15,13 +15,6 @@ namespace {
 constexpr std::uint16_t texture_streams = 0x1;   // the flag the game's own streamed world textures carry
 constexpr std::uint32_t texture_2d = 0;
 
-// The hash a chunk record names its texture by: of the texture's lower-case name.
-std::uint64_t owner_hash(std::string_view name) {
-    std::uint64_t value = 5381;
-    for (const auto c : name) value = value * 33U ^ static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(c)));
-    return value;
-}
-
 // Where, in the encoded chunk, the block that decodes to `logical` onwards starts; nothing when
 // no block starts there. Each block: a byte, its decoded size (24 bits, big-endian), a byte of
 // compression, its encoded size (the low 20 bits), then that many bytes.

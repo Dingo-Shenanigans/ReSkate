@@ -7,6 +7,7 @@
 #include "remote_collision.h"
 #include "stand_ins.h"
 #include "Engine/Core/Log/logging.h"
+#include "Engine/Vfs/board_shapes.h"
 #include "Engine/Game/Build/supported_build.h"
 #include "Engine/Game/Build/20260929/engine.h"
 #include "Extension/Plugins/plugin_session_feed.h"
@@ -290,6 +291,7 @@ void remove_board(std::uintptr_t base) {
     r.board_ready.store(false, std::memory_order_release);
     watch(watched().board_holder, 0);
     const auto entity = watched().board[peer_slot].exchange(0, std::memory_order_acq_rel);
+    mods::board_wears(entity, {}); // (Another board can be made in the same place.)
     puppet_cost::forget_board();
     std::uintptr_t parent{};
     {
