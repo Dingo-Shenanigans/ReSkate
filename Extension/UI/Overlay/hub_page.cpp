@@ -2299,7 +2299,9 @@ void hub_frame(Hub &h, ImDrawList *draw, float u, ImVec2 a, ImVec2 z, float tabs
         mods_page.leaving = false;
         mods_page.declined = true;
         mods_page.visited = false; // (asked already)
-        const bool reloads = answer == 1 && mods_page.mods && mods_page.mods->effect != live_mods::ApplyEffect::maps_only;
+        const bool reloads = answer == 1 && mods_page.mods &&
+                             mods_page.mods->effect != live_mods::ApplyEffect::maps_only &&
+                             mods_page.mods->effect != live_mods::ApplyEffect::hotload_cosmetics;
         if (!reloads) mods_page.close_at = GetTickCount64() + 250;
     }
     if (mods_page.close_at && GetTickCount64() >= mods_page.close_at) {

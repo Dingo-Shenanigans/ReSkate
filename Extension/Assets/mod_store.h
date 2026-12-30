@@ -62,6 +62,7 @@ struct Mods {
 // Any thread. Read on a thread of its own: again every 1.5 s while asked for, and at once after a
 // change made here. Null until the first read is done.
 std::shared_ptr<const Mods> installed();
+void rescan();
 
 // Switches a mod on or off in mods.json (on a thread of its own). Takes effect when applied.
 void set_enabled(const std::string& folder, bool on);

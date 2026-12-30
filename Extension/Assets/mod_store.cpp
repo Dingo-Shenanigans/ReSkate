@@ -1,4 +1,5 @@
 #include "mod_store.h"
+#include "Extension/Customization/live_cosmetics.h"
 #include "Engine/Core/Platform/user_data_paths.h"
 #include "map_download.h"
 #include "Engine/Core/Log/logging.h"
@@ -310,7 +311,9 @@ void start_scan() {
     } catch (...) { scanning.store(false); }
 }
 // After a change made here: read again at once (or as soon as the read under way ends).
+} // namespace
 void rescan() { next_scan.store(0); }
+namespace {
 
 // ---------------------------------------------------------------- the queue
 
@@ -433,8 +436,20 @@ std::string install_one(const ts::Package& wanted, std::size_t at, std::size_t o
     try {
         launcher_mods::install(root, archive, true, meter_install, stop, options);
         if (update) {
+            const auto mod_dir = root / utf8_to_wide(options.folder);
+            const auto applied = live_mods::applied_mods();
+            const bool already_hotloaded = live_cosmetics::ready() && live_mods::only_cosmetics(mod_dir) &&
+                std::ranges::any_of(applied, [&](const std::string& m) { return same(m, options.folder); });
+            if (already_hotloaded) return "hotloaded";
             std::lock_guard lock(updated_mutex);
             updated_since_apply.insert(options.folder);
+        } else if (live_cosmetics::ready()) {
+            const auto mod_dir = root / utf8_to_wide(options.folder);
+            if (live_mods::only_cosmetics(mod_dir)) {
+                live_cosmetics::request_load_mod(options.folder);
+                live_mods::note_hotloaded(options.folder);
+                return "hotloaded";
+            }
         }
         return {};
     } catch (const launcher_mods::OtherPackageInstalled&) {
@@ -562,7 +577,7 @@ std::pair<std::string, bool> install_job(const std::vector<std::string>& wanted)
     for (const auto& package : packages) have.erase(ts::folder_for(package.full_name));
     const auto plan = mod_store::plan(packages, shown->packages, have);
     if (plan.packages.empty()) return {"Nothing to install.", false};
-    std::size_t now_in{}, later{};
+    std::size_t now_in{}, later{}, hotloaded{};
     std::vector<std::string> failed;
     for (std::size_t i = 0; i < plan.packages.size(); ++i) {
         if (stop.load()) break;
@@ -571,8 +586,18 @@ std::pair<std::string, bool> install_job(const std::vector<std::string>& wanted)
             std::vector<std::string> rest;
             for (std::size_t j = i + 1; j < plan.packages.size(); ++j) rest.push_back(plan.packages[j].full_name);
             const auto how = install_one(package, i, plan.packages.size(), std::move(rest));
-            (how.empty() ? now_in : later) += 1;
-            log(logging::Level::info, package.full_name + " v" + package.latest().number + (how.empty() ? " installed." : " waits for the next start."));
+            if (how == "later") {
+                later += 1;
+                log(logging::Level::info, package.full_name + " v" + package.latest().number + " waits for the next start.");
+            } else {
+                now_in += 1;
+                if (how == "hotloaded") {
+                    hotloaded += 1;
+                    log(logging::Level::info, package.full_name + " v" + package.latest().number + " installed and hot-loaded live.");
+                } else {
+                    log(logging::Level::info, package.full_name + " v" + package.latest().number + " installed.");
+                }
+            }
         } catch (const std::exception& failure) {
             if (stop.load()) break;
             failed.push_back(package.title() + ": " + failure.what());
@@ -581,6 +606,10 @@ std::pair<std::string, bool> install_job(const std::vector<std::string>& wanted)
     std::string result;
     const auto title = plan.packages.back().title();
     if (stop.load()) result = "Cancelled. " + std::to_string(now_in) + " of " + std::to_string(plan.packages.size()) + " installed.";
+    else if (failed.empty() && later == 0 && hotloaded == now_in && now_in > 0)
+        result = plan.packages.size() == 1
+                     ? title + " is installed and loaded live (no reload needed)."
+                     : std::to_string(now_in) + " mods installed and loaded live (no reload needed).";
     else if (failed.empty() && later == 0)
         result = plan.packages.size() == 1 ? title + " is installed." : std::to_string(now_in) + " mods installed (" + title + " and what it needs).";
     else if (failed.empty())
