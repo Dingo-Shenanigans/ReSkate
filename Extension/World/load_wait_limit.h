@@ -9,16 +9,17 @@
 // multiplayer kept ticking at 60 Hz (2026-12-30). The map's menu timer no longer
 // reported what was waiting by then.
 //
-// A wait of up to 60 s ends once the whole map is there at low quality and loading
-// has stood still for 3 s, wherever the skater is going. Markers and the replay
-// editor ask for high, and textures can stop short of that for good.
+// A wait of up to 60 s ends once the whole map has been there at low quality, with
+// loading at a stand still, for 3 s, wherever the skater is going. Markers and the
+// replay editor ask for high, and textures can stop short of that for good.
 //
 // Otherwise, after 5 s, a teleport with ground can continue if both model and texture
 // progress have stalled for 3 s. After 30 s the screen can clear with ground,
 // or, where the destination is unknown, once the map is ready apart from
 // streaming. A failed ground check keeps the game's own wait until the map is there
 // at low. Missing detail can appear later. Only the two waits holding the picture
-// are affected.
+// are affected, and each for its own teleport: ground under a marker says nothing of
+// an earlier picture that is still to come back.
 namespace dingosdk::load_wait_limit {
 // Checks this build's code and hooks the waits' update; once. False when the build differs (the
 // game's own limits stay).

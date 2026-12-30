@@ -30,8 +30,9 @@ inline constexpr float all_meshes = 0.995f, most_textures = 0.75f;
 constexpr bool meshes_there(std::uint32_t quality, float share) noexcept { return quality >= low || share >= all_meshes; }
 constexpr bool textures_there(std::uint32_t quality, float share) noexcept { return quality >= low || share > most_textures; }
 
-// Waits up to 60 s and waits with no limit may end as soon as the map is there at low and loading stands
-// still (Fallback::loaded_at_low). A longer limit is the game allowing for a slow load, whose pauses say little.
+// Waits up to 60 s and waits with no limit may end once the map has been there at low, and loading has stood
+// still, for StallClock::still_for (Fallback::loaded_at_low). A longer limit is the game allowing for a slow load,
+// whose pauses say little.
 inline constexpr float longest_limit = 60.0f;
 constexpr bool shortened(float limit) noexcept { return limit <= longest_limit; }
 
@@ -44,24 +45,31 @@ public:
     void say(const Point& at, std::uint64_t now) noexcept {
         said_ = at;
         said_at_ = now;
+        ++sequence_;
     }
-    // A request may arrive while the preceding picture is still up. Only a
-    // newly started wait can claim it, even if that picture lasts another frame.
-    std::optional<Point> take(std::uint32_t begun, std::uint64_t now) noexcept {
-        if (!begun || now < said_at_) return std::nullopt;
+    // Which request is the latest. Read it before looking at the waits: those found
+    // then cannot be for a request that comes after, even in the same clock tick.
+    std::uint64_t latest() const noexcept { return sequence_; }
+    // A request may arrive while the preceding picture is still up. Only a newly
+    // started wait can claim it, and only if it was the latest, `request`, before that
+    // wait was found. A later one is left for the wait that starts with it.
+    std::optional<Point> take(std::uint32_t begun, std::uint64_t request, std::uint64_t now) noexcept {
+        if (!begun || request != sequence_) return std::nullopt;
         const auto spot = said_;
         said_.reset();
-        return now - said_at_ <= fresh_for ? spot : std::nullopt;
+        return now <= said_at_ + fresh_for ? spot : std::nullopt;
     }
 
 private:
     std::optional<Point> said_;
-    std::uint64_t said_at_{};
+    std::uint64_t said_at_{}, sequence_{};
 };
 
 // The teleport and the picture coming back share one wall-clock deadline, even
 // when simulation time is paused. Only a move followed by its picture can share
 // time. A new move, replacement wait or new destination starts another trip.
+// A picture that was up before the move is not this trip's, and the move's own is
+// still to come (load_wait_screen.h).
 // The time between the two is counted in frames of a second at most: moving the
 // skater can freeze the game for longer than the gap, and it is the same trip.
 class WaitClock {
@@ -75,31 +83,31 @@ public:
     bool step(std::uint32_t active, std::uint32_t begun, std::uint64_t now,
               const std::optional<Destination::Point>& spot = std::nullopt) noexcept {
         const auto frame = (std::min)(now - stepped_, longest_step_ms);
-        const bool gone = now - last_ >= gone_ms;
+        const bool gone = now - last_ >= gone_ms, next_stage = second_stage(active, begun, now);
         stepped_ = now;
         if (!active) {
             if (tracking() && ((idle_ += frame) >= gap_ms || gone)) *this = {};
             return false;
         }
-        const bool second_stage = seen_ == move && begun == picture && (active != begun || !gone);
-        const bool fresh = !tracking() || spot || (begun && !second_stage);
+        const bool fresh = !tracking() || spot || (begun && !next_stage);
         if (fresh) {
             *this = {};
             start_ = now;
             spot_ = spot;
         }
-        seen_ |= active;
+        seen_ |= begun;
         last_ = stepped_ = now;
         idle_ = 0;
         return fresh;
+    }
+    // Whether the wait that begins is the picture of the move this trip began with.
+    bool second_stage(std::uint32_t active, std::uint32_t begun, std::uint64_t now) const noexcept {
+        return seen_ == move && begun == picture && (active != begun || now - last_ < gone_ms);
     }
     bool tracking() const noexcept { return seen_ != 0; }
     const std::optional<Destination::Point>& spot() const noexcept { return spot_; }
     float elapsed(std::uint64_t now) const noexcept {
         return tracking() ? static_cast<float>(now - start_) / 1000.0f : 0.0f;
-    }
-    float since_sample(std::uint64_t now) const noexcept {
-        return tracking() ? static_cast<float>(now - last_) / 1000.0f : 0.0f;
     }
     // A long frame can cross several thresholds. Print just the current state.
     bool report_due() noexcept {
@@ -111,7 +119,7 @@ public:
 
 private:
     std::optional<Destination::Point> spot_;
-    std::uint32_t seen_{};
+    std::uint32_t seen_{}; // the waits that began on this trip
     std::uint64_t start_{}, last_{}, next_report_{5000};
     std::uint64_t stepped_{}, idle_{}; // the last step, waiting or not, and the time since one that was
 };
@@ -192,6 +200,9 @@ inline constexpr float ground_above = 1.0f, ground_below = 4.0f;
 
 // Whether loading stands still: the shares loaded, 0 to 1, stay where they are for `still_for`
 // seconds. A share also falls when more is asked for, so a move either way is loading.
+// A trip has two: one for the shares alone, and one that runs only while the map is there
+// at low. The shares can stand still while the map's sections are still to come, and the
+// last of them asks for more a moment after it is in.
 class StallClock {
 public:
     static constexpr float still_for = 3.0f, moved = 0.02f;
@@ -217,10 +228,10 @@ private:
     float meshes_{}, textures_{}, still_{};
 };
 
-// `at_low`: the map's sections are in and nothing but models and textures is short of high, those there at low
-// or as good as that (meshes_there, textures_there). With loading at a stand still nothing more is on its way
-// then, ground included, and the wait ends whatever the destination. Textures often stop short of the high that
-// a marker or the replay editor asks for.
+// `still`: the shares have stood still for their time. `settled`: they have since the map was there at low, that is
+// since its sections were in and nothing but models and textures was short of high, those there at low or as good as
+// that (meshes_there, textures_there). Nothing more is on its way then, ground included, and the wait ends whatever
+// the destination. Textures often stop short of the high that a marker or the replay editor asks for.
 // While anything of that is missing, a failed ground check is never overridden. Without a known destination the
 // map must have its sections, at least a tenth of the models and every provider except models and textures at
 // low. Otherwise a slow load could end over a void.
@@ -229,8 +240,8 @@ inline constexpr float teleport_after = 5.0f, screen_limit = 30.0f, some_meshes 
 constexpr bool map_loaded(std::uint32_t sections, float meshes) noexcept {
     return sections == high && meshes >= some_meshes && meshes <= 1.0f;
 }
-constexpr Fallback fallback(float elapsed, Ground ground, bool still, bool ready, bool at_low = false) noexcept {
-    if (still && at_low) return Fallback::loaded_at_low;
+constexpr Fallback fallback(float elapsed, Ground ground, bool still, bool ready, bool settled = false) noexcept {
+    if (settled) return Fallback::loaded_at_low;
     if (ground == Ground::missing) return Fallback::none_needed;
     if (elapsed >= screen_limit && (ground == Ground::there || ready)) return Fallback::screen_limit;
     if (elapsed >= teleport_after && ground == Ground::there && still) return Fallback::grounded_teleport;
