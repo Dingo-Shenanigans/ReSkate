@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 
 // What the pool for a custom map's meshes (client_tick.cpp, mesh_pool) goes by that can be told without the card at
 // hand: whether a card's memory is really the PC's RAM, how much of it a map gets, and when that is measured.
@@ -158,10 +159,12 @@ constexpr FirstSize first_size(std::uint64_t mesh_bytes, const Memory& now) noex
     const auto sure = now.sure();
     return {floor, raised_kb(floor, custom_kb(mesh_bytes, sure), sure.pool_kb, sure.unused(), sure.left)};
 }
-// And the size at each look while the last map goes, from the one set now (`current_kb`). There is no look without seeing
-// that map's pool.
+// And the size at each look while the last map goes, from the one set now (`current_kb`). A look that does not see that map's
+// pool counts as well: what is free may have become less since the other players' room was given. Then nothing is counted on
+// from that pool, whether it is still there or already gone.
 constexpr std::uint32_t next_size(std::uint32_t floor_kb, std::uint32_t current_kb, std::uint64_t mesh_bytes, const Memory& now) noexcept {
-    return while_leaving_kb(floor_kb, current_kb, custom_kb(mesh_bytes, now), now.pool_kb, now.unused(), now.left);
+    const auto sure = now.sure();
+    return while_leaving_kb(floor_kb, current_kb, custom_kb(mesh_bytes, sure), sure.pool_kb, sure.unused(), sure.left);
 }
 
 // The size where the driver reports no budget: by the card's (`card_kb`, 0 for the game's own), and no more than the map
@@ -189,6 +192,33 @@ constexpr Step step(Stage stage, unsigned state) noexcept {
 // the graphics quality script set in between.
 constexpr bool set_again(Stage stage, unsigned state) noexcept {
     return stage == Stage::making && state >= waiting_for_server && state <= level_active;
+}
+
+// The looks at the new pool, at each update until it is there. That it cannot be read at one of them says nothing about it:
+// it is looked at again, and given up only when it could not be read for `look_for_ms` on end.
+class PoolLook {
+public:
+    static constexpr std::uint64_t look_for_ms = 10'000;
+    enum class Found { not_yet, unreadable, made, given_up };
+    // `size_kb`: what was read, 0 while there is no pool.
+    constexpr Found look(std::optional<std::uint32_t> size_kb, std::uint64_t now_ms) noexcept {
+        if (size_kb) {
+            unreadable_ = false;
+            return *size_kb ? Found::made : Found::not_yet;
+        }
+        if (!unreadable_) since_ms_ = now_ms;
+        unreadable_ = true;
+        return now_ms - since_ms_ >= look_for_ms ? Found::given_up : Found::unreadable;
+    }
+
+private:
+    std::uint64_t since_ms_{};
+    bool unreadable_{};
+};
+// The size a map's detail goes by then: that of the pool that was made, and of one that was not seen no more than the
+// game's own, whatever was set.
+constexpr std::uint32_t detail_kb(PoolLook::Found found, std::uint32_t size_kb) noexcept {
+    return found == PoolLook::Found::made ? size_kb : stock_kb;
 }
 
 // The size wanted for the load, and the last one the game took. They are not always the same: setting it can fail and work
