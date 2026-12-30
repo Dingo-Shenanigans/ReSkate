@@ -9,57 +9,11 @@
 namespace dingosdk::load_wait_limit {
 // The game's qualities: 0 none, 1 low, 2 medium, 3 high.
 inline constexpr std::uint32_t none = 0, low = 1, high = 3;
-// Seconds in front of the black screen until low is enough, and until textures are not waited for.
-inline constexpr float low_is_enough = 10.0f, textures_can_wait = 20.0f;
-// And until ground at the spot the skater goes to is enough: with loading at a stand still, and with the
-// rest still coming in.
-inline constexpr float ground_is_enough = 5.0f, ground_while_loading = 10.0f;
-// Waits up to 60 s and waits with no limit use the teleport rules. Longer ones (up to 180 s
-// for some maps) use the separate limits for textures and stalled streaming below.
-inline constexpr float longest_limit = 60.0f;
-constexpr bool shortened(float limit) noexcept { return limit <= longest_limit; }
 
-// A longer wait keeps its limit for the map and its meshes unless streaming stalls (stuck). Textures alone do not hold
-// the screen that long: with the video memory full, some never come in, and the screen stayed black over a map that was
-// there. `only_textures` as in quality_taken.
-inline constexpr float long_textures_can_wait = 30.0f;
-constexpr std::uint32_t long_quality_taken(std::uint32_t asked, float waited, bool only_textures) noexcept {
-    return only_textures && waited >= long_textures_can_wait ? none : asked;
-}
-
-// A frame longer than this is a stall of the game itself, with little loaded meanwhile.
+// Count at most one second of unchanged streaming per update. A long frame by itself is
+// not evidence that the streaming providers are stuck.
 inline constexpr float longest_frame = 1.0f;
 constexpr float frame_time(float seconds) noexcept { return seconds > 0.0f ? (std::min)(seconds, longest_frame) : 0.0f; }
-
-// The quality a wait that asks for `asked` takes after `waited` seconds. `stalled`: the world is there
-// at low, or as good as that, and loading stands still (StallClock), so waiting on brings nothing and
-// the wait ends, whatever the game answers. `only_textures`: the map's sections round the skater
-// are in and nothing but textures is short of low (meshes: meshes_there). Until then there may be no
-// ground or nothing to see there, and the wait goes on for low, up to the game's own limit.
-// `grounded`: there is ground at the spot the skater goes to (Destination), so they have something to
-// stand on, a section of the map the game still calls missing included. `still`: the shares loaded stand
-// still, whatever the game answers. A teleport that is still loading keeps its wait for as long as any
-// other waits for more than low, and no longer: a log says how far a stuck one had got when its limit
-// ended it, not whether its shares crept on the way there.
-constexpr std::uint32_t quality_taken(std::uint32_t asked, float waited, bool stalled, bool only_textures,
-                                      bool grounded, bool still) noexcept {
-    if (stalled || (waited >= textures_can_wait && only_textures)) return none;
-    if (grounded && waited >= (still ? ground_is_enough : ground_while_loading)) return none;
-    if (waited >= low_is_enough) return (std::min)(asked, low);
-    return asked;
-}
-
-// Whether the meshes are there to be seen: at low or better, or as good as all of them loaded. The game
-// can answer none with every one of them in: a wait ran its whole minute with "MeshStreaming (none, 100%
-// loaded)" and nothing else but textures behind (a player's log, 2026-12-21). `share` is the share
-// loaded, 0 to 1; one that is no number is not all of them.
-inline constexpr float all_meshes = 0.995f;
-constexpr bool meshes_there(std::uint32_t quality, float share) noexcept { return quality >= low || share >= all_meshes; }
-// The same for the textures, which that wait had as "none, 90% loaded". Their provider's own rule for high
-// is over 75% (load_wait_limit.h; the share it reads is at texture_share_use, load_waits.h). Why it
-// answered none at 90% is not known.
-inline constexpr float most_textures = 0.75f;
-constexpr bool textures_there(std::uint32_t quality, float share) noexcept { return quality >= low || share > most_textures; }
 
 // The share of the textures loaded, 0 to 1. The game's counts can go below zero for a moment and read
 // as about 4 billion then, so they are added as floats: as whole numbers the sum would wrap round.
@@ -68,25 +22,106 @@ constexpr float texture_share(std::uint32_t wanted, std::uint32_t loaded, std::u
     return wanted && all > 0.0f ? there / all : 1.0f;
 }
 
-// The seconds one black screen has waited. A teleport can wait twice, before the skater is moved and
-// before the picture comes back, so a wait that follows another within `gap` goes on from its count.
-class WaitClock {
+// Whether the models and textures are there to be seen: at low or better, or as good as all of the models and
+// most of the textures loaded. The game can answer none with every model in: a wait ran its whole minute with
+// "MeshStreaming (none, 100% loaded)" and the textures at "none, 90% loaded" (a player's log, 2026-12-21).
+// A share that is no number is neither.
+inline constexpr float all_meshes = 0.995f, most_textures = 0.75f;
+constexpr bool meshes_there(std::uint32_t quality, float share) noexcept { return quality >= low || share >= all_meshes; }
+constexpr bool textures_there(std::uint32_t quality, float share) noexcept { return quality >= low || share > most_textures; }
+
+// Waits up to 60 s and waits with no limit may end once the map has been there at low, and loading has stood
+// still, for StallClock::still_for (Fallback::loaded_at_low). A longer limit is the game allowing for a slow load,
+// whose pauses say little.
+inline constexpr float longest_limit = 60.0f;
+constexpr bool shortened(float limit) noexcept { return limit <= longest_limit; }
+
+// A return to a marker or a teleport can tell us where the skater is going a
+// frame or two before its wait begins. Keep only the latest request, and use it once.
+class Destination {
 public:
-    static constexpr float gap = 2.0f;
-    // Once a frame; the count so far.
-    float step(bool waiting, float seconds) noexcept {
-        const auto frame = frame_time(seconds);
-        if (waiting) {
-            idle_ = 0.0f;
-            waited_ += frame;
-        } else if (waited_ > 0.0f && (idle_ += frame) >= gap) {
-            waited_ = idle_ = 0.0f;
-        }
-        return waited_;
+    using Point = std::array<float, 3>;
+    static constexpr std::uint64_t fresh_for = 2000; // ms
+    void say(const Point& at, std::uint64_t now) noexcept {
+        said_ = at;
+        said_at_ = now;
+        ++sequence_;
+    }
+    // Which request is the latest. Read it before looking at the waits: those found
+    // then cannot be for a request that comes after, even in the same clock tick.
+    std::uint64_t latest() const noexcept { return sequence_; }
+    // A request may arrive while the preceding picture is still up. Only a newly
+    // started wait can claim it, and only if it was the latest, `request`, before that
+    // wait was found. A later one is left for the wait that starts with it.
+    std::optional<Point> take(std::uint32_t begun, std::uint64_t request, std::uint64_t now) noexcept {
+        if (!begun || request != sequence_) return std::nullopt;
+        const auto spot = said_;
+        said_.reset();
+        return now <= said_at_ + fresh_for ? spot : std::nullopt;
     }
 
 private:
-    float waited_{}, idle_{};
+    std::optional<Point> said_;
+    std::uint64_t said_at_{}, sequence_{};
+};
+
+// The teleport and the picture coming back share one wall-clock deadline, even
+// when simulation time is paused. Only a move followed by its picture can share
+// time. A new move, replacement wait or new destination starts another trip.
+// A picture that was up before the move is not this trip's, and the move's own is
+// still to come (load_wait_screen.h).
+// The time between the two is counted in frames of a second at most: moving the
+// skater can freeze the game for longer than the gap, and it is the same trip.
+class WaitClock {
+public:
+    static constexpr std::uint32_t move = 1, picture = 2; // bits in holders order
+    static constexpr std::uint64_t gap_ms = 2000;
+    static constexpr std::uint64_t longest_step_ms = 1000;
+    // Longer than a freeze: the map went, and the wait that follows is another's.
+    static constexpr std::uint64_t gone_ms = 10'000;
+
+    bool step(std::uint32_t active, std::uint32_t begun, std::uint64_t now,
+              const std::optional<Destination::Point>& spot = std::nullopt) noexcept {
+        const auto frame = (std::min)(now - stepped_, longest_step_ms);
+        const bool gone = now - last_ >= gone_ms, next_stage = second_stage(active, begun, now);
+        stepped_ = now;
+        if (!active) {
+            if (tracking() && ((idle_ += frame) >= gap_ms || gone)) *this = {};
+            return false;
+        }
+        const bool fresh = !tracking() || spot || (begun && !next_stage);
+        if (fresh) {
+            *this = {};
+            start_ = now;
+            spot_ = spot;
+        }
+        seen_ |= begun;
+        last_ = stepped_ = now;
+        idle_ = 0;
+        return fresh;
+    }
+    // Whether the wait that begins is the picture of the move this trip began with.
+    bool second_stage(std::uint32_t active, std::uint32_t begun, std::uint64_t now) const noexcept {
+        return seen_ == move && begun == picture && (active != begun || now - last_ < gone_ms);
+    }
+    bool tracking() const noexcept { return seen_ != 0; }
+    const std::optional<Destination::Point>& spot() const noexcept { return spot_; }
+    float elapsed(std::uint64_t now) const noexcept {
+        return tracking() ? static_cast<float>(now - start_) / 1000.0f : 0.0f;
+    }
+    // A long frame can cross several thresholds. Print just the current state.
+    bool report_due() noexcept {
+        const auto ms = last_ - start_;
+        if (ms < next_report_) return false;
+        next_report_ = (ms / 10'000 + 1) * 10'000;
+        return true;
+    }
+
+private:
+    std::optional<Destination::Point> spot_;
+    std::uint32_t seen_{}; // the waits that began on this trip
+    std::uint64_t start_{}, last_{}, next_report_{5000};
+    std::uint64_t stepped_{}, idle_{}; // the last step, waiting or not, and the time since one that was
 };
 
 // Whether other players who have no skater yet wait for theirs (Multiplayer/Session/skater_hold.h). The game holds the
@@ -132,43 +167,6 @@ private:
     bool menu_{};
 };
 
-// Where the skater goes behind the black screen, when that is known: what a session marker's return and
-// ReSkate's own teleports say as they start (load_wait_limit.h, going_to). The wait begins within a frame
-// or two of that, so what was said longer than `fresh_for` before a wait was for a teleport that never
-// came, and the wait is another's, whose spot is not known. A teleport waits at most once with each of
-// the managers that hold the screen, so when one of them begins a second wait that is another teleport
-// too, even within the moment the black screen's count is kept (WaitClock).
-class Destination {
-public:
-    using Point = std::array<float, 3>;
-    static constexpr std::uint64_t fresh_for = 2000; // ms
-    void say(const Point& at, std::uint64_t now) noexcept {
-        said_ = at;
-        said_at_ = now;
-    }
-    // Once a frame. `begun`: a bit for each manager whose wait began in it; `over`: the black screen is
-    // over, and its spot with it.
-    std::optional<Point> step(std::uint32_t begun, bool waiting, bool over, std::uint64_t now) noexcept {
-        if (said_ && now - said_at_ > fresh_for) said_.reset();
-        if (waiting && said_) {
-            going_ = said_;
-            said_.reset();
-            seen_ = begun;
-        } else if (over || (begun & seen_)) {
-            going_.reset();
-            seen_ = 0;
-        } else {
-            seen_ |= begun;
-        }
-        return going_;
-    }
-
-private:
-    std::optional<Point> said_, going_;
-    std::uint64_t said_at_{};
-    std::uint32_t seen_{}; // the managers that have waited for going_
-};
-
 // What is known of the ground at that spot, looked for again every `look_every` ms.
 enum class Ground { unknown, missing, there };
 class GroundWatch {
@@ -202,6 +200,9 @@ inline constexpr float ground_above = 1.0f, ground_below = 4.0f;
 
 // Whether loading stands still: the shares loaded, 0 to 1, stay where they are for `still_for`
 // seconds. A share also falls when more is asked for, so a move either way is loading.
+// A trip has two: one for the shares alone, and one that runs only while the map is there
+// at low. The shares can stand still while the map's sections are still to come, and the
+// last of them asks for more a moment after it is in.
 class StallClock {
 public:
     static constexpr float still_for = 3.0f, moved = 0.02f;
@@ -227,20 +228,24 @@ private:
     float meshes_{}, textures_{}, still_{};
 };
 
-// Whether loading gets no further, though the world is not there at low: the shares have stood still for `needed`
-// seconds, and nothing but the meshes and textures they are of is behind (`only_streaming`: the map's sections round
-// the skater are in, so there is ground, and every other part is at low). What is missing then is not on its way, and
-// the screen stayed black for the game's whole limit over a map that was there: a join stood at "MeshStreaming (none,
-// 50% loaded), TextureStreaming (none, 100% loaded)" from 12 s on until the player gave up (a player's log,
-// 2026-12-29). It is given longer than a world that is there at low (StallClock's 3 s), since the loading of a slow PC
-// can pause, and longer still where the game itself allows for a slow load (a limit over longest_limit). A teleport to
-// a spot with no ground yet waits on.
-inline constexpr float stuck_for = 10.0f, long_stuck_for = 20.0f;
-// The least share of the meshes (`meshes`, 0 to 1) for that. With hardly any of them in there is next to nothing of the map
-// to see, and a slow disk, or a PC short of memory, may just not have got to them yet.
-inline constexpr float some_meshes = 0.1f;
-constexpr bool stuck(float still, float needed, float meshes, bool only_streaming, Ground ground) noexcept {
-    return still >= needed && meshes >= some_meshes && only_streaming && ground != Ground::missing;
+// `still`: the shares have stood still for their time. `settled`: they have since the map was there at low, that is
+// since its sections were in and nothing but models and textures was short of high, those there at low or as good as
+// that (meshes_there, textures_there). Nothing more is on its way then, ground included, and the wait ends whatever
+// the destination. Textures often stop short of the high that a marker or the replay editor asks for.
+// While anything of that is missing, a failed ground check is never overridden. Without a known destination the
+// map must have its sections, at least a tenth of the models and every provider except models and textures at
+// low. Otherwise a slow load could end over a void.
+enum class Fallback { none_needed, loaded_at_low, grounded_teleport, screen_limit };
+inline constexpr float teleport_after = 5.0f, screen_limit = 30.0f, some_meshes = 0.1f;
+constexpr bool map_loaded(std::uint32_t sections, float meshes) noexcept {
+    return sections == high && meshes >= some_meshes && meshes <= 1.0f;
+}
+constexpr Fallback fallback(float elapsed, Ground ground, bool still, bool ready, bool settled = false) noexcept {
+    if (settled) return Fallback::loaded_at_low;
+    if (ground == Ground::missing) return Fallback::none_needed;
+    if (elapsed >= screen_limit && (ground == Ground::there || ready)) return Fallback::screen_limit;
+    if (elapsed >= teleport_after && ground == Ground::there && still) return Fallback::grounded_teleport;
+    return Fallback::none_needed;
 }
 
 // Whether a black screen has been up long enough for ReSkate's loading screen to go over it (load_wait_limit.h, covered).
