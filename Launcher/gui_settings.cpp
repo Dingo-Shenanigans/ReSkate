@@ -3,6 +3,7 @@
 
 #include "Engine/Game/World/world_names.h"
 #include "Engine/Core/Log/logging.h"
+#include "Engine/Vfs/cosmetic_cache.h"
 #include "Engine/Vfs/initfs.h"
 
 #include <cctype>
@@ -499,6 +500,108 @@ void page_game(Launcher& launcher, Ui& ui, bool& open) {
                "Off, the game does not talk to Discord at all.");
     row_switch("Loose files", "Export the game's scripts and config beside Skate.exe.", settings.loose_files,
                "Export the game's scripts/ and config/ beside Skate.exe so you can edit them.");
+    end_group();
+
+    begin_group("COSMETIC STREAMING");
+    {
+        static double last_cc_refresh = -10.0;
+        static cosmetic_cache::Settings cc_settings;
+        static cosmetic_cache::CacheStats cc_stats;
+        const double now = ImGui::GetTime();
+        if (now - last_cc_refresh >= 10.0) {
+            last_cc_refresh = now;
+            cc_settings = cosmetic_cache::load_settings();
+            cc_stats = cosmetic_cache::cache_stats();
+        }
+        bool streaming = cc_settings.enabled;
+        row_switch("Live cosmetic streaming",
+                   "Stream other players' unseen cosmetics over Steam relay (meshes and textures only, never plugins or scripts) without reloading.",
+                   streaming,
+                   "When enabled, unseen cosmetics worn by other players are streamed directly over Steam relay as meshes and textures only, verified, and cached.");
+        if (streaming != cc_settings.enabled) {
+            cc_settings.enabled = streaming;
+            cosmetic_cache::save_settings(cc_settings);
+        }
+        ImGui::BeginDisabled(!cc_settings.enabled);
+        bool friends_only = cc_settings.friends_only;
+        row_switch("Friends' cosmetics only",
+                   "Only download and show live cosmetics for your Steam friends.",
+                   friends_only);
+        if (friends_only != cc_settings.friends_only) {
+            cc_settings.friends_only = friends_only;
+            cosmetic_cache::save_settings(cc_settings);
+        }
+        bool show_bar = cc_settings.show_download_bar;
+        row_switch("Show download bar",
+                   "Show a progress bar under a player's nametag while their cosmetics are downloading.",
+                   show_bar);
+        if (show_bar != cc_settings.show_download_bar) {
+            cc_settings.show_download_bar = show_bar;
+            cosmetic_cache::save_settings(cc_settings);
+        }
+        ImGui::EndDisabled();
+        static constexpr std::array<std::pair<std::uint32_t, const char*>, 11> cap_options{{
+            {256, "256 MB"}, {512, "512 MB"}, {1024, "1 GB"}, {2048, "2 GB"}, {4096, "4 GB"},
+            {6144, "6 GB"}, {8192, "8 GB"}, {10240, "10 GB"}, {12288, "12 GB"}, {16384, "16 GB"},
+            {0, "Unlimited"}}};
+        const auto cap_label = [&](std::uint32_t mb) -> const char* {
+            for (const auto& opt : cap_options)
+                if (opt.first == mb) return opt.second;
+            return "6 GB";
+        };
+        if (begin_row("Cache size limit", "Oldest unused cosmetic packs are removed automatically when exceeded.")) {
+            ImGui::SetNextItemWidth(S(row_control));
+            if (ImGui::BeginCombo("##cosmetic_cache_limit", cap_label(cc_settings.max_cache_mb))) {
+                for (const auto& [mb, label] : cap_options) {
+                    const bool selected = cc_settings.max_cache_mb == mb;
+                    if (ImGui::Selectable(label, selected) && !selected) {
+                        cc_settings.max_cache_mb = mb;
+                        cosmetic_cache::save_settings(cc_settings);
+                        if (mb > 0) cosmetic_cache::evict_to_cap(static_cast<std::uint64_t>(mb) * 1024ULL * 1024ULL);
+                        cc_stats = cosmetic_cache::cache_stats();
+                    }
+                    if (selected) ImGui::SetItemDefaultFocus();
+                }
+                ImGui::EndCombo();
+            }
+            end_row();
+        }
+        const auto mb_used = static_cast<double>(cc_stats.bytes) / (1024.0 * 1024.0);
+        const auto usage_note = std::format("{:.1f} MB used across {} cached pack(s).", mb_used, cc_stats.pack_count);
+        if (begin_row("Cosmetic cache", usage_note.c_str(), nullptr, S(250))) {
+            if (ImGui::Button("Clear cache", ImVec2(S(146), 0))) {
+                cosmetic_cache::clear_cache();
+                cc_stats = cosmetic_cache::cache_stats();
+            }
+            ImGui::SameLine(0, S(8));
+            if (ImGui::Button("Open", ImVec2(S(96), 0))) {
+                std::error_code ec;
+                fs::create_directories(cosmetic_cache::cache_root(), ec);
+                open_path(cosmetic_cache::cache_root());
+            }
+            end_row();
+        }
+        auto uint_row = [&](const char* label, const char* note, const char* id, std::uint32_t& val,
+                            std::uint32_t max_val) {
+            if (begin_row(label, note)) {
+                int tmp = static_cast<int>(val);
+                ImGui::SetNextItemWidth(S(row_control));
+                if (ImGui::InputInt(id, &tmp, 0, 0)) {
+                    tmp = std::clamp(tmp, 0, static_cast<int>(max_val));
+                    if (static_cast<std::uint32_t>(tmp) != val) {
+                        val = static_cast<std::uint32_t>(tmp);
+                        cosmetic_cache::save_settings(cc_settings);
+                    }
+                }
+                end_row();
+            }
+        };
+        uint_row("Max cosmetic size (MB, 0 = Unlimited)", "Skip streamed cosmetics larger than this size in MB (0 = Unlimited).",
+                 "##cosmetic_max_item_mb", cc_settings.max_item_mb, 4096u);
+        uint_row("Max cosmetic range (m, 0 = Unlimited)",
+                 "Only stream cosmetics from skaters within this distance in meters (0 = Unlimited); closest skaters download first.",
+                 "##cosmetic_max_distance_m", cc_settings.max_distance_m, 2000u);
+    }
     end_group();
 
     begin_group("FOR MOD MAKERS");

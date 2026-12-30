@@ -604,6 +604,7 @@ struct Nametag {
     std::vector<NametagBubble> bubbles;
     bool self{};                      // the local player: bubbles only, never a name or dot
     bool nameless{};                  // another player whose name is not shown: bubbles only too
+    float cosmetic_progress{-1.0f};   // 0..1 while streaming a cosmetic for this player, <0 when idle
 };
 struct Nametags {
     std::array<float, 16> camera{}; // world matrix: right, up, back, position rows

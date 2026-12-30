@@ -302,17 +302,29 @@ void draw_nametags() {
                 const float detail = size * 0.72f;
                 const auto distance_size = font->CalcTextSizeA(detail, FLT_MAX, 0.0f, distance.c_str());
                 // The name sits above the head point, the distance under it, and the role badge (as in
-                // chat) before the name, the two centred together.
+                // chat) before the name, the two centred together. When a download bar is shown, lift
+                // the text stack above the bar so the bar sits cleanly below the distance label.
+                const bool has_bar = tag.cosmetic_progress >= 0.0f;
+                const float frac = has_bar ? std::clamp(tag.cosmetic_progress, 0.0f, 1.0f) : 0.0f;
+                const float bar_w = std::max(56.0f, 76.0f * k);
+                const float bar_h = std::max(3.5f, 5.0f * k);
+                const float pct_font_size = std::max(9.0f, detail * 0.9f);
+                char pct_text[16]{};
+                if (has_bar) std::snprintf(pct_text, sizeof pct_text, "%d%%", static_cast<int>(std::round(frac * 100.0f)));
+                const ImVec2 pct_size = has_bar ? font->CalcTextSizeA(pct_font_size, FLT_MAX, 0.0f, pct_text) : ImVec2(0.0f, 0.0f);
+                const float bar_lift = has_bar ? (std::max(bar_h, pct_size.y) + 4.0f * k) : 0.0f;
+                const float text_bottom = at.y - bar_lift;
+
                 const float badge = role_badge_width(font, size, tag.tag);
                 const float badge_gap = badge > 0.0f ? size * 0.3f : 0.0f;
                 const float left = at.x - (badge + badge_gap + name_size.x) * 0.5f;
-                const ImVec2 name_at(left + badge + badge_gap, at.y - name_size.y - distance_size.y);
+                const ImVec2 name_at(left + badge + badge_gap, text_bottom - name_size.y - distance_size.y);
                 draw_role_badge(draw, font, size, ImVec2(left, name_at.y), name_size.y, tag.tag, tag.color, alpha);
                 draw->AddText(font, size, ImVec2(name_at.x + offset, name_at.y + offset), shadow, tag.name.c_str());
                 const int name_vertices = draw->VtxBuffer.Size;
                 draw->AddText(font, size, name_at, colour, tag.name.c_str());
                 shade_nametag_gradient(draw, name_vertices, name_at.x, name_size.x, tag.color, animation_time);
-                const ImVec2 distance_at(at.x - distance_size.x * 0.5f, at.y - distance_size.y);
+                const ImVec2 distance_at(at.x - distance_size.x * 0.5f, text_bottom - distance_size.y);
                 const auto dim = with_alpha(IM_COL32(230, 230, 230, 255), 0.85f * alpha);
                 draw->AddText(font, detail, ImVec2(distance_at.x + offset, distance_at.y + offset), shadow, distance.c_str());
                 draw->AddText(font, detail, distance_at, dim, distance.c_str());
@@ -327,6 +339,25 @@ void draw_nametags() {
                 }
                 if (tag.talking) speaker(draw, ImVec2(left - size * 1.05f, name_at.y + name_size.y * 0.5f), size * 0.8f,
                                          with_alpha(animated_colour, alpha));
+                if (has_bar) {
+                    const float pct_gap = 4.0f * k;
+                    const float row_w = bar_w + pct_gap + pct_size.x;
+                    const float row_x = at.x - row_w * 0.5f;
+                    const float row_top = text_bottom + 3.0f * k;
+                    const float row_h = std::max(bar_h, pct_size.y);
+                    const float bar_y = row_top + (row_h - bar_h) * 0.5f;
+                    const ImVec2 bmin(row_x, bar_y);
+                    const ImVec2 bmax(bmin.x + bar_w, bmin.y + bar_h);
+                    draw->AddRectFilled(bmin, bmax, with_alpha(IM_COL32(15, 18, 24, 210), alpha), bar_h * 0.5f);
+                    if (frac > 0.005f) {
+                        const ImVec2 fmax(bmin.x + bar_w * frac, bmax.y);
+                        draw->AddRectFilled(bmin, fmax, with_alpha(IM_COL32(72, 168, 255, 245), alpha), bar_h * 0.5f);
+                    }
+                    draw->AddRect(bmin, bmax, with_alpha(IM_COL32(255, 255, 255, 65), alpha), bar_h * 0.5f);
+                    const ImVec2 pct_at(bmax.x + pct_gap, row_top + (row_h - pct_size.y) * 0.5f);
+                    draw->AddText(font, pct_font_size, ImVec2(pct_at.x + offset, pct_at.y + offset), shadow, pct_text);
+                    draw->AddText(font, pct_font_size, pct_at, dim, pct_text);
+                }
                 bubble_bottom = std::min(bubble_bottom, name_at.y); // above the name, or the plugin's tag over it
             }
         }
