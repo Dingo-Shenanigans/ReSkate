@@ -7,6 +7,7 @@
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 using namespace dingosdk::mesh_pool_policy;
@@ -141,6 +142,13 @@ void their_room_has_to_fit() {
     // Video memory enough, RAM and page file not.
     check(first_size(small, with(2750, 2000, 1024 * mb)).kb == (1024 - 128) * 1024, "a part, by what RAM and page file hold");
     check(first_size(small, with(2750, 544, 1800 * mb)).kb == alone, "nothing where that would not leave 2 GB of them");
+    // Those 2 GB are left with the new pool's headroom taken too, as the load is asked for and while the last map goes.
+    const auto over = [](std::uint32_t kb, const Memory& now) { return now.left + now.pool_kb * 1024ull - whole(kb) * 1024ull; };
+    const auto low = with(2750, 544, 2400 * mb);
+    const auto kept = first_size(small, low);
+    check(kept.kb == 872 * 1024 && over(kept.kb, low) == kept_free, "2 GB left to the byte");
+    const auto lowered = next_size(roomy.floor_kb, roomy.kb, small, low);
+    check(roomy.kb > lowered && lowered == kept.kb && over(lowered, low) == kept_free, "and when a larger size is reduced");
     // No room at all beside the last pool: the map is all there, and keeps its levels of detail.
     const auto none = first_size(small, with(300, 1600, plenty));
     check(none.kb == alone && none.floor_kb == alone && fits_map(none.kb), "the map fits and they do not");
@@ -180,9 +188,9 @@ void their_room_has_to_fit() {
                             check(kb >= floor && kb <= (limited ? most_shared_kb : most_kb), "within its bounds");
                             check(!bytes || kb <= map + players_kb, "never more than the map and they need");
                             const auto fits = [&](std::uint32_t size) {
-                                const auto whole_size = size * 1024ull;
-                                return whole_size + spare <= free * mb && whole_size + spare <= left &&
-                                       whole_size + kept_free <= left + now.pool_kb * 1024ull;
+                                const auto bytes_set = size * 1024ull;   // (spare has the headroom in it)
+                                return bytes_set + spare <= free * mb && bytes_set + spare <= left &&
+                                       whole(size) * 1024ull + kept_free <= left + now.pool_kb * 1024ull;
                             };
                             check(kb == floor || fits(kb), "more than that only with room beside the last pool");
                             check(short_of_room(kb, bytes, limited) == short_of_room(floor, bytes, limited), "their room says nothing of the map's");
@@ -229,7 +237,7 @@ void from_one_map_to_the_next() {
     check(beside / 1024 == 1687 && then(beside, 7200, 5182, whole(pool), plenty) / 1024 == 1890, "room for both pools");
     // RAM and page file: enough of them for both, and 2 GB over once the last one has gone.
     const auto with = [&](std::uint64_t left) { return then(from_san_van, 7256, 3356, whole(stock_kb), left * mb) / 1024; };
-    check(with(3727) == 2222 && with(3500) == 1996, "all of it, or a part");
+    check(with(3751) == 2222 && with(3500) == 1972, "all of it, or a part");
     for (const std::uint64_t left : {3200, 2048, 1000, 0}) check(with(left) == 1720, "never less than the first size");
     check(raised_kb(1000 * 1024, most_kb, whole(most_kb), 8 * gb, 3000 * mb) / 1024 == 2872, "a large pool given back is not free yet");
     // A map that has all it needs gets no more.
@@ -249,10 +257,85 @@ void from_one_map_to_the_next() {
                         const auto bytes = kb * 1024ull;
                         check(kb == first_kb || bytes + spare <= free, "raised only with room beside the last pool");
                         check(kb == first_kb || bytes + spare <= left, "in RAM and page file too");
-                        check(kb == first_kb || bytes + kept_free <= left + pool_kb * 1024ull, "and with 2 GB over");
+                        check(kb == first_kb || whole(kb) * 1024ull + kept_free <= left + pool_kb * 1024ull, "and with 2 GB over");
                         check(kb <= raised_kb(first_kb, fits_kb, pool_kb, free + mb, left), "more free, more room");
                         check(kb <= raised_kb(first_kb, fits_kb, pool_kb, free, left + mb), "more left, more room");
                     }
+}
+
+// A game that does not always take the size: `fails` says which of the tries do not work, counted from 0.
+struct Game {
+    std::vector<int> fails;
+    std::uint32_t kb = stock_kb;            // the setting as it is
+    std::vector<std::uint32_t> tried{};
+    bool operator()(std::uint32_t size) {
+        const int at = static_cast<int>(tried.size());
+        tried.push_back(size);
+        if (std::find(fails.begin(), fails.end(), at) != fails.end()) return false;
+        kb = size;
+        return true;
+    }
+};
+
+// Setting the size can fail and work the next time. What was measured last counts all the same: the size before it may be
+// more than there is room for, and once the last map's pool has gone there is no measuring again.
+void when_the_game_does_not_take_it() {
+    constexpr std::uint64_t budget = 7200 * mb, plenty = 18 * gb, small = 53 * mb;
+    const auto with = [](std::uint64_t free) { return Memory{budget, budget - free * mb, budget, plenty, 1600 * 1024, false, false}; };
+    const auto first = first_size(small, with(1500));
+    const auto all = with_players_kb(map_kb(small, false), false);
+    constexpr std::uint32_t fits = (900 - 128) * 1024;
+    check(first.kb == all && next_size(first.floor_kb, all, small, with(900)) == fits, "1200 MB as asked for, 772 at the end");
+
+    // A load: the size asked for, a look for each of `free` while the last map goes, then settled, and the updates until
+    // the new pool is made of what the setting is by then.
+    const auto load = [&](Game& game, std::initializer_list<std::uint64_t> free) {
+        PoolSize size{first.kb, 0};
+        size.put(game);
+        for (const auto mb_free : free)
+            size.measured(next_size(first.floor_kb, size.wanted_kb, small, with(mb_free)), game);
+        size.put(game);
+        for (int update = 0; update < 3; ++update)
+            if (again_at_once(Stage::making, size)) size.put(game);
+        return size;
+    };
+
+    Game fine{{}};
+    check(load(fine, {1500, 900}).taken() && fine.kb == fits && fine.tried == std::vector{all, fits, fits}, "nothing fails");
+    // The last look's smaller size is not taken, the last map's pool goes, and the next try works.
+    Game last_look{{1}};
+    check(load(last_look, {1500, 900}).taken() && last_look.kb == fits, "settled with the smaller size");
+    check(last_look.tried == std::vector{all, fits, fits}, "and the larger one is not set again");
+    // Not as it is settled either: again at the next update, not a while later.
+    Game settling{{1, 2}};
+    check(load(settling, {1500, 900}).taken() && settling.kb == fits && settling.tried.size() == 4, "in time for the new pool");
+    // At an earlier look: again at the next one, though that measures the same.
+    Game earlier{{1}};
+    check(load(earlier, {900, 900, 900}).taken() && earlier.tried == std::vector{all, fits, fits, fits}, "until it is taken");
+    // As the load is asked for, and an increase that is not taken and no longer fits by the next look.
+    Game asked{{0}};
+    check(load(asked, {1500}).taken() && asked.kb == all && asked.tried.size() == 3, "the first size");
+    PoolSize rising{fits, fits};
+    Game never{{0}};
+    rising.measured(next_size(first.floor_kb, rising.wanted_kb, small, with(1500)), never);
+    check(rising.wanted_kb == all && rising.set_kb == fits && !rising.taken(), "what is wanted and what is set are told apart");
+    rising.measured(next_size(first.floor_kb, rising.wanted_kb, small, with(900)), never);
+    check(rising.taken() && never.tried.size() == 1, "and what the game still has is what fits: nothing to set");
+
+    // Whichever tries fail, one or two of them: what is set in the end is what the last look allowed.
+    for (int one = 0; one < 8; ++one)
+        for (int two = one; two < 8; ++two)
+            for (const std::uint64_t end : {200, 760, 900, 1100, 1500}) {
+                Game game{{one, two}};
+                const auto size = load(game, {1500, 1000, 2000, end});
+                const auto allowed = std::max<std::uint32_t>(first.floor_kb, end > 128 ? static_cast<std::uint32_t>(end - 128) * 1024 : 0);
+                check(size.taken() && game.kb == size.wanted_kb, "taken in the end");
+                check(game.kb <= allowed && game.kb >= first.floor_kb, "no more than there was room for at the last look");
+            }
+
+    // Only once it is settled is it set again at every update.
+    check(!again_at_once(Stage::none, {all, fits}) && !again_at_once(Stage::leaving, {all, fits}), "not on the map");
+    check(again_at_once(Stage::making, {all, fits}) && !again_at_once(Stage::making, {fits, fits}), "until the game has it");
 }
 
 // When that is measured, by the states a client goes through (client_state.h).
@@ -293,6 +376,7 @@ int main() {
         with_other_players();
         their_room_has_to_fit();
         from_one_map_to_the_next();
+        when_the_game_does_not_take_it();
         when_it_is_measured();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "mesh pool policy: %s\n", error.what());

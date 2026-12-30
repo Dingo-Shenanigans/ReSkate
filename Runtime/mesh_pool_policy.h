@@ -88,12 +88,14 @@ constexpr std::uint32_t integrated_kb(std::uint64_t mesh_bytes, std::uint32_t po
 // CreateHeap, client_tick.cpp). So, in bytes,
 // - what the card has left now, the last pool still in it (`free`), holds the new one with `spare` over; and
 // - so does what RAM and page file have left (`left`), which Windows counts video memory against as well (a heap of 1 GB
-//   took 1 GB of it, measured 2026-12-28), and they keep kept_free over once the last pool is gone.
+//   took 1 GB of it, measured 2026-12-28), and they keep kept_free over once the last pool is gone and the new one is
+//   there, which takes its headroom besides its size.
 // Never less than `floor_kb`, what the map got for its own meshes when the load was requested (first_size).
-inline constexpr std::uint64_t spare = 128ull << 20;   // (24 MB of it is the new pool's headroom.)
+inline constexpr std::uint64_t headroom = 24ull << 20;   // what the engine takes for a pool besides its size
+inline constexpr std::uint64_t spare = 128ull << 20;     // (the new pool's headroom is in it)
 constexpr std::uint32_t raised_kb(std::uint32_t floor_kb, std::uint32_t fits_kb, std::uint32_t pool_kb, std::uint64_t free, std::uint64_t left) noexcept {
     const auto over = [](std::uint64_t have, std::uint64_t keep) { return (have > keep ? have - keep : 0) / 1024; };
-    const auto room = std::min({over(free, spare), over(left, spare), over(left + std::uint64_t{pool_kb} * 1024, kept_free)});
+    const auto room = std::min({over(free, spare), over(left, spare), over(left + std::uint64_t{pool_kb} * 1024, kept_free + headroom)});
     return std::max(floor_kb, static_cast<std::uint32_t>(std::min<std::uint64_t>(fits_kb, room)));
 }
 
@@ -171,4 +173,28 @@ constexpr Step step(Stage stage, unsigned state) noexcept {
     if (stage == Stage::making && state >= starting_level_load && state <= level_active) return Step::look;
     return Step::nothing;
 }
+
+// The size wanted for the load, and the last one the game took. They are not always the same: setting it can fail and work
+// the next time (named_settings.cpp). What was measured last is wanted whether or not the game took it. It may be less than
+// before, and from the last look there was: with the size before it kept instead, that one was set again once the last
+// map's pool had gone, more than there was room for while the GPU still holds that pool.
+struct PoolSize {
+    std::uint32_t wanted_kb{};   // 0 until a load asks
+    std::uint32_t set_kb{};      // 0 until the game has taken one
+    constexpr bool taken() const noexcept { return set_kb == wanted_kb; }
+    // Sets the size wanted. `set` is given it, and says whether the game took it.
+    template <class Set> constexpr bool put(Set&& set) {
+        if (!set(wanted_kb)) return false;
+        set_kb = wanted_kb;
+        return true;
+    }
+    // The size by a look while the last map goes: set when it is another one, and again at each look until the game takes it.
+    template <class Set> constexpr void measured(std::uint32_t kb, Set&& set) {
+        wanted_kb = kb;
+        if (!taken()) put(set);
+    }
+};
+// Whether a size the game did not take is set again at the next update instead of a while later: once it is settled, since
+// the new pool is made some 30 ms after that.
+constexpr bool again_at_once(Stage stage, const PoolSize& size) noexcept { return stage == Stage::making && !size.taken(); }
 } // namespace dingosdk::mesh_pool_policy

@@ -445,8 +445,9 @@ std::uint32_t size_kb(std::uint64_t memory) {
 }
 }
 // What the pool should be for the level loading or loaded now: 0 until a load asks (the game's
-// own value is left alone), then a custom map's size, the game's own for any other.
-std::uint32_t mesh_pool_wanted_kb = 0;
+// own value is left alone), then a custom map's size, the game's own for any other. And what the
+// game took of that last.
+mesh_pool::policy::PoolSize mesh_pool_size;
 // What the pool in use takes, for when the game's own numbers cannot be read (mesh_pool::in_use).
 std::uint32_t mesh_pool_made_kb = mesh_pool::stock_kb;
 // The load asked for last, as far as its pool goes.
@@ -625,23 +626,24 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
             how = "the size set in the launcher";
         } else {
             // San Van and the game's other maps: its own, once a custom map has raised it.
-            if (!mesh_pool_wanted_kb) return;
+            if (!mesh_pool_size.wanted_kb) return;
             kb = mesh_pool::stock_kb;
             how = "not a custom map";
         }
     }
-    mesh_pool_wanted_kb = mesh_pool_load.first_kb = kb;
+    mesh_pool_size.wanted_kb = mesh_pool_load.first_kb = kb;
     mesh_pool_load.stage = mesh_pool::policy::Stage::leaving;
     dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
         "Mesh streaming pool for this load: {} MB ({}).", kb / 1024, how);
-    set_mesh_pool(kb, true);
+    mesh_pool_size.put([](std::uint32_t size) { return set_mesh_pool(size, true); });
 }
 // The custom map's pool again, at each update while the last map goes: never below the map's own part of the first size
 // (floor_kb), and never more than it needs with other players.
 // The last map's pool is still in use then, and the game knows its size, so what is left over once it is
 // gone is known too. That ends as the game gives it up, late in Starting server: from then on there is no telling whether
 // it still counts (Engine/Game/Build/20260929/mesh_pool.h). By that time the rest of the last map has gone: in the logs
-// looked at, on an 8 GB card, 0.1 to 0.2 s before that state ended.
+// looked at, on an 8 GB card, 0.1 to 0.2 s before that state ended. A size the game does not take is kept all the same, and
+// set again at the next look or as it is settled (PoolSize).
 void mesh_pool_while_leaving() {
     auto& load = mesh_pool_load;
     if (!load.by_budget) return;
@@ -655,44 +657,53 @@ void mesh_pool_while_leaving() {
     load.free = now.unused();
     load.left = now.left;
     load.last_kb = now.pool_kb;
-    const auto kb = mesh_pool::policy::next_size(load.floor_kb, mesh_pool_wanted_kb, load.mesh_bytes, now);
-    if (kb != mesh_pool_wanted_kb && set_mesh_pool(kb, false, true)) mesh_pool_wanted_kb = kb;
+    mesh_pool_size.measured(mesh_pool::policy::next_size(load.floor_kb, mesh_pool_size.wanted_kb, load.mesh_bytes, now),
+                            [](std::uint32_t size) { return set_mesh_pool(size, false, true); });
 }
 // The last map has gone, and the new pool is made in the next frames.
 void mesh_pool_settled() {
     auto& load = mesh_pool_load;
     load.stage = mesh_pool::policy::Stage::making;
-    mesh_pool_made_kb = mesh_pool_wanted_kb;
+    const auto wanted_kb = mesh_pool_size.wanted_kb;
     if (load.by_budget) {
-        if (!mesh_pool::policy::short_of_room(mesh_pool_wanted_kb, load.mesh_bytes, mesh_pool_card().limited))
+        if (!mesh_pool::policy::short_of_room(wanted_kb, load.mesh_bytes, mesh_pool_card().limited))
             lod_scale::lower(false, {});
         const auto seen = load.budget
             ? std::format("{} MB free of a {} MB budget and {} MB in the last map's pool; {} MB of RAM and page file left",
                           load.free >> 20, load.budget >> 20, load.last_kb / 1024, load.left >> 20)
             : std::string("not measured while it left");
         // (Less than at first too: the other players' room is taken back when it no longer fits.)
-        if (mesh_pool_wanted_kb != load.first_kb)
+        if (wanted_kb != load.first_kb)
             dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
-                "Mesh streaming pool for this load: {} MB once the last map left ({}).", mesh_pool_wanted_kb / 1024, seen);
+                "Mesh streaming pool for this load: {} MB once the last map left ({}).", wanted_kb / 1024, seen);
         else
             dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
-                "Mesh streaming pool stays {} MB after the last map left ({}).", mesh_pool_wanted_kb / 1024, seen);
+                "Mesh streaming pool stays {} MB after the last map left ({}).", wanted_kb / 1024, seen);
     }
-    // Again, in case the graphics quality script has set the game's own value since.
-    set_mesh_pool(mesh_pool_wanted_kb, true);
+    if (!mesh_pool_size.taken())
+        dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
+            "Mesh streaming pool: the game has not taken {} MB yet (it last took {} MB), so it is set again.",
+            wanted_kb / 1024, mesh_pool_size.set_kb / 1024);
+    // Again in any case: the graphics quality script may have set the game's own value since.
+    mesh_pool_size.put([](std::uint32_t size) { return set_mesh_pool(size, true); });
+    if (mesh_pool_size.set_kb) mesh_pool_made_kb = mesh_pool_size.set_kb;
 }
 // The pool the game made for this load: what the next one gives back, and for the log whether the size set was in time.
 void mesh_pool_look() {
     const auto pool = mesh_pool::in_use();
     if (pool && !pool->size_kb) return;   // not there yet
     mesh_pool_load.stage = mesh_pool::policy::Stage::none;
-    if (!pool) return;
+    if (!pool) {
+        if (mesh_pool_size.set_kb) mesh_pool_made_kb = mesh_pool_size.set_kb;
+        return;
+    }
     mesh_pool_made_kb = pool->whole_kb;
-    const bool as_set = pool->size_kb == mesh_pool_wanted_kb;
+    const bool as_wanted = pool->size_kb == mesh_pool_size.wanted_kb;
     const auto budget = mesh_pool::budget_of(mesh_pool_card());
-    dingosdk::logging::log(as_set ? dingosdk::logging::Level::info : dingosdk::logging::Level::warning,
+    dingosdk::logging::log(as_wanted ? dingosdk::logging::Level::info : dingosdk::logging::Level::warning,
         dingosdk::logging::Channel::runtime, "Mesh streaming pool in use: {} MB{}{}.", pool->size_kb / 1024,
-        as_set ? std::string() : std::format(", not the {} MB set for this load", mesh_pool_wanted_kb / 1024),
+        as_wanted ? std::string() : std::format(", not the {} MB {}", mesh_pool_size.wanted_kb / 1024,
+            mesh_pool_size.taken() ? "set for this load" : "wanted for this load, which the game did not take"),
         budget ? std::format(", with {} MB of video memory in use of a {} MB budget", budget->usage >> 20, budget->reported >> 20)
                : std::string());
 }
@@ -700,7 +711,7 @@ void mesh_pool_look() {
 // applied, so the wanted one is put back. `state` is the client state (client_state.h).
 void apply_mesh_streaming_pool(DWORD state) {
     (void)mesh_pool_card();
-    if (!mesh_pool_wanted_kb) return;
+    if (!mesh_pool_size.wanted_kb) return;
     using mesh_pool::policy::Step;
     switch (mesh_pool::policy::step(mesh_pool_load.stage, state)) {
     case Step::measure: mesh_pool_while_leaving(); break;
@@ -708,11 +719,13 @@ void apply_mesh_streaming_pool(DWORD state) {
     case Step::look: mesh_pool_look(); break;
     case Step::nothing: break;
     }
+    const auto set = [](std::uint32_t size) { return set_mesh_pool(size, false); };
+    if (mesh_pool::policy::again_at_once(mesh_pool_load.stage, mesh_pool_size)) mesh_pool_size.put(set);
     static ULONGLONG next_check = 0;
     const auto now = GetTickCount64();
     if (now < next_check) return;
     next_check = now + 2000;
-    set_mesh_pool(mesh_pool_wanted_kb, false);
+    mesh_pool_size.put(set);
     lod_scale::keep();
 }
 void apply_throwdown_modes() {
