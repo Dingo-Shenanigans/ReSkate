@@ -1951,9 +1951,13 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
                     next_look = now + 1000;
                     const auto mp = dingosdk::multiplayer::model();
                     const bool session = mp.active && !mp.echo && (mp.hosting || mp.connected);
-                    {
+                    const auto& where = session && !mp.map.empty() ? mp.map : r.multiplayer_map;
+                    // (With no map in it yet, only the level every map is loaded into, a destination's name is "Load a map" or "Root".)
+                    const std::string level(dingosdk::world_destination_asset(where));
+                    if (level.empty() || _stricmp(level.c_str(), "Levels/Game/DingoLevel_Root/DingoLevel_Root") == 0) cover.map.clear();
+                    else {
                         std::lock_guard lock(r.mutex); // (the name its mod gives the map, as the menus show it)
-                        cover.map = dingosdk::world_destination_name(session && !mp.map.empty() ? mp.map : r.multiplayer_map, r.model.levels);
+                        cover.map = dingosdk::world_destination_name(where, r.model.levels);
                     }
                     cover.skaters = session ? static_cast<int>(std::ranges::count_if(mp.roster, [](const auto& player) { return player.visible; })) : 0;
                 }
