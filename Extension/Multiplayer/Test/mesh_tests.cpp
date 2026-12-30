@@ -332,6 +332,7 @@ struct SimulatedActors {
     WornOutfit outfit;
     unsigned skater_recipes{}, board_recipes{};  // put on, or tried
     bool outfit_refused{}, board_outfit_refused{}; // the game rejects the one or the other
+    unsigned put_on{}, refreshes{};                // recipes the game took, and its effects asked for again
 };
 PeerStorage<SimulatedActors> actors;
 std::optional<SkaterModels> remote_models(std::uintptr_t, bool names, std::string *why) noexcept {
@@ -398,21 +399,18 @@ Dressing update_remote_cosmetics(std::uintptr_t, const NativeFrame &local, const
                                  std::string &detail, bool their_turn) {
     static std::uint64_t next_restyle{};
     auto &actor = actors.current();
-    auto dressing = Dressing::worn;
-    if (!actor.skater) return dressing;
-    try {
-        return actor.outfit.dress(appearance, {plugin_feed::hidden_items_revision(), simulated_stand_ins},
-                                  actor.board && local.board_entity, outfit_clock_ms ? outfit_clock_ms : now_us() / 1000,
-                                  their_turn, next_restyle, [&](const CosmeticRecipe &, bool board) {
-                                      dressing = Dressing::tried;
-                                      ++(board ? actor.board_recipes : actor.skater_recipes);
-                                      if (board ? actor.board_outfit_refused : actor.outfit_refused)
-                                          throw std::runtime_error("Rejected by the test.");
-                                  });
-    } catch (const std::exception &e) {
-        detail = e.what();
-    }
-    return dressing;
+    if (!actor.skater) return {};
+    return actor.outfit.dress(appearance, {plugin_feed::hidden_items_revision(), simulated_stand_ins},
+                              actor.board && local.board_entity, outfit_clock_ms ? outfit_clock_ms : now_us() / 1000, their_turn,
+                              next_restyle, [&](const CosmeticRecipe &, bool board) {
+                                  ++(board ? actor.board_recipes : actor.skater_recipes);
+                                  if (board ? actor.board_outfit_refused : actor.outfit_refused) {
+                                      detail = "Rejected by the test.";
+                                      return false;
+                                  }
+                                  ++actor.put_on;
+                                  return true;
+                              });
 }
 std::uint64_t remote_pose_updates() noexcept { return 0; }
 std::uint64_t remote_board_pose_updates() noexcept { return 0; }
@@ -434,7 +432,7 @@ void prepare_remote_audio(std::uintptr_t) noexcept {}
 void prepare_effects(std::uintptr_t) noexcept {}
 std::vector<Impact> drain_impacts() { return {}; }
 void play_impact(const Impact &) noexcept {}
-void note_remote_outfit(std::uint64_t) noexcept {}
+void note_remote_outfit(std::uint64_t) noexcept { ++actors.current().refreshes; }
 void tick_remote_effects(std::uint64_t) noexcept {}
 void reset_effects() noexcept {}
 bool install_entity_hooks(std::uintptr_t, std::string &) noexcept { return true; }
@@ -717,6 +715,10 @@ void skater_hold_checks() {
     actor.skater = false;
     frame(5900);
     check(!peer.visible && !actor.board && !peer.distance_remove_at, "A hidden skater left its board or timer");
+    // The second in a row, so the next one waits. (skater_turn_checks sits those waits out.)
+    check(peer.losses == 2 && peer.next_spawn == start + 8900000, "A skater lost out of range was not counted");
+    peer.losses = 0;
+    peer.next_spawn = 0;
     move(6000, 0.f);
     actor.reason = {};
     frame(13700);
@@ -1098,6 +1100,42 @@ void skater_turn_checks() {
           "A board that failed was tried again, or its skater made again");
     first.board_refused = other.board_refused = first.board_failed = other.board_failed = false;
 
+    // The game takes the first skater away while its player is out of range, every time: as with one in
+    // sight, the first comes back at once and the next ones further and further apart.
+    settle();
+    constexpr std::uint64_t tenth = second / 10;
+    const auto come_back = [&] {
+        metres = 0.f;
+        s.next_shown_rank = 0;
+        frame(t += tenth);
+    };
+    one.losses = 0;
+    for (const std::uint64_t wait : {0U, 3U, 6U, 12U, 24U, 24U}) {
+        leave();
+        const auto before = first.spawns;
+        first.skater = false;
+        frame(t += tenth);
+        const auto lost = t;
+        check(!first.board && !one.distance_remove_at, "A skater lost out of range left its board or its timer");
+        while (first.spawns == before) come_back();
+        check(one.visible && t - lost >= wait * second && t - lost <= wait * second + 3 * tenth,
+              "Skaters lost out of range did not come back further and further apart");
+    }
+    // One that goes because its time out of range is over was not lost, nor one of another local skater.
+    const auto losses = one.losses;
+    leave();
+    while (one.distance_remove_at || two.distance_remove_at) frame(t += tenth);
+    check(!first.skater && first.reason == "too far" && one.losses == losses && one.next_spawn <= start + t,
+          "The end of the time out of range was counted as a loss");
+    come_back();
+    come_back();
+    check(one.visible && two.visible, "Players had to wait after an ordinary time out of range");
+    leave();
+    ++tick_frame.entity;
+    frame(t += tenth);
+    check(!first.skater && first.reason == "local skater changed" && !one.losses && one.next_spawn <= start + t,
+          "Another local skater was counted as a loss out of range");
+
     // The colours an item had are kept with the kept skater, and go with it.
     settle();
     hoodie_colours_forgotten = board_colours_forgotten = 0;
@@ -1133,7 +1171,8 @@ void skater_turn_checks() {
 }
 // Twenty-five players dressed for every reason there is: new actors, a new board, an outfit changed or
 // rejected, the local board back, plugins changing what is worn. One player has native work in a frame,
-// whatever comes together, and nobody's is forgotten.
+// whatever comes together, and nobody's is forgotten. Their effects are asked for again when something
+// went on, and only then.
 void outfit_turn_checks() {
     auto &s = session();
     tick_frame = {};
@@ -1178,15 +1217,22 @@ void outfit_turn_checks() {
         ++at.sequence;
         at.time_us = start + t;
         outfit_clock_ms = at.time_us / 1000;
-        std::array<unsigned, count> before{};
+        std::array<unsigned, count> before{}, put_on{}, refreshes{};
         for (std::size_t i = 0; i < count; ++i) {
             before[i] = work(i);
+            put_on[i] = actors.slots[i].put_on;
+            refreshes[i] = actors.slots[i].refreshes;
             s.peers[i].poses.clear();
             check(s.peers[i].poses.push(at, at.time_us), "A pose was rejected");
         }
         render(s, 0, tick_frame, at.time_us);
         unsigned busy{};
-        for (std::size_t i = 0; i < count; ++i) busy += work(i) != before[i] ? 1U : 0U;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto &actor = actors.slots[i];
+            busy += work(i) != before[i] ? 1U : 0U;
+            check(actor.refreshes - refreshes[i] == (actor.put_on != put_on[i] ? 1U : 0U),
+                  "The effects were not asked for again as an outfit went on, or without one");
+        }
         check(busy <= 1, "More than one player had heavy native work in a frame");
         return busy;
     };
@@ -1194,7 +1240,8 @@ void outfit_turn_checks() {
         for (const auto until = t + time; t < until;) frame();
     };
     const auto recount = [&] {
-        for (std::size_t i = 0; i < count; ++i) actors.slots[i].skater_recipes = actors.slots[i].board_recipes = 0;
+        for (std::size_t i = 0; i < count; ++i)
+            actors.slots[i].skater_recipes = actors.slots[i].board_recipes = actors.slots[i].refreshes = 0;
     };
     // Whether everyone had this many recipes of each put on, or tried, since the last recount.
     const auto each_had = [&](unsigned skater, unsigned board) {
@@ -1233,6 +1280,7 @@ void outfit_turn_checks() {
         check(frame() == 1 && first.board_recipes + other.skater_recipes == 1, "Neither the new board nor the outfit was put on");
         check(frame() == 1 && first.board && first.board_recipes == 1 && other.skater_recipes == 1,
               "The new board or the outfit was forgotten");
+        check(first.refreshes == 1 && other.refreshes == 1, "A new board in the same outfit did not get its effects");
         check(!frame(), "Something was put on again");
     }
 
@@ -1245,9 +1293,11 @@ void outfit_turn_checks() {
     all_due();
     run(4 * second);
     check(each_had(2, 0), "Rejected outfits were not tried twice and then left for five seconds");
+    check(!first.refreshes, "The effects were asked for again for an outfit that was rejected");
     for (std::size_t i = 0; i < count; ++i) actors.slots[i].outfit_refused = false;
     run(3 * second);
     check(each_had(3, 0), "Rejected outfits were not tried again after five seconds");
+    check(first.refreshes == 1, "An outfit that went on at a later try did not get its effects");
     // A board's outfit as well, with nothing wrong with the skater's.
     recount();
     first.board_outfit_refused = true;
@@ -1255,9 +1305,53 @@ void outfit_turn_checks() {
     due(0);
     run(4 * second);
     check(first.skater_recipes == 1 && first.board_recipes == 2, "A rejected board was not tried twice and then left for five seconds");
+    check(first.refreshes == 1, "The skater's half of an outfit did not get its effects when the board's was rejected");
     first.board_outfit_refused = false;
     run(3 * second);
     check(first.skater_recipes == 1 && first.board_recipes == 3, "A rejected board was not tried again after five seconds");
+    check(first.refreshes == 2, "The board's half of an outfit did not get its effects when it went on");
+
+    // What was rejected on one board says nothing of the next: that one is dressed as it is made.
+    recount();
+    first.board_outfit_refused = true;
+    wear(0, "Fourth outfit", "Second rejected deck");
+    due(0);
+    run(second);
+    check(!first.skater_recipes && first.board_recipes == 2, "The rejected board was not left alone after two tries");
+    first.board_outfit_refused = false;
+    first.board = false;
+    check(frame() == 1 && first.board && first.board_recipes == 3 && first.refreshes == 1,
+          "A new board waited for what was rejected on the last one");
+    // A rejected skater's outfit does not keep a board from its own, one that was there or a new one.
+    recount();
+    first.outfit_refused = true;
+    wear(0, "Second rejected outfit", "Fourth deck");
+    due(0);
+    check(frame() == 1 && first.skater_recipes == 1 && first.board_recipes == 1 && first.refreshes == 1,
+          "A rejected skater's outfit kept the board from its own");
+    run(second);
+    first.board = false;
+    check(frame() == 1 && first.skater_recipes == 2 && first.board_recipes == 2 && first.refreshes == 2,
+          "A new board waited for what was rejected on the skater");
+    first.outfit_refused = false;
+    run(6 * second);
+    check(first.skater_recipes == 3 && first.board_recipes == 2 && first.refreshes == 3,
+          "The skater's rejected outfit was forgotten, or its board dressed again");
+    // Nor does a rejected board's keep the skater from what a plugin hides.
+    recount();
+    first.board_outfit_refused = true;
+    wear(0, "Second rejected outfit", "Third rejected deck");
+    due(0);
+    run(second);
+    check(!first.skater_recipes && first.board_recipes == 2, "The board's outfit was not rejected twice");
+    plugin_feed::hide_items("test", plugin_feed::HiddenItems{{"shoes"}, {}});
+    due(0);
+    s.next_turn = 0;
+    check(frame() == 1 && first.skater_recipes == 1 && first.board_recipes == 2 && first.refreshes == 1,
+          "What a plugin hides on a skater waited for a rejected board");
+    first.board_outfit_refused = false;
+    run(6 * second);
+    check(first.skater_recipes == 1 && first.board_recipes == 3 && first.refreshes == 2, "The rejected board was forgotten");
 
     // Plugins change what stands in for missing items, then what is hidden: everyone is dressed again, ten
     // a second at most, and somebody's new outfit does not wait for that.

@@ -550,7 +550,7 @@ void tick_skater_copy(std::uintptr_t base, std::uintptr_t client, bool ready, bo
         if (!look) return;
         if (generation == c.dressed_generation && c.dressed && *c.dressed == *look) return;
         // (Nobody else is shown while there is a copy, so it is always its turn.)
-        if (update_remote_cosmetics(base, local, *look, 2ULL, c.status, true) == Dressing::waits) return;
+        if (update_remote_cosmetics(base, local, *look, 2ULL, c.status, true).waits) return;
         c.dressed = std::move(look);
         c.dressed_generation = generation;
     } catch (const std::exception &error) {
@@ -646,8 +646,9 @@ void render_failure(Session &s, Peer &p, std::uint64_t now) {
                  p.render_failed ? std::string("and is not tried again") : std::format("next try in {} s", wait / 1'000'000),
                  p.native_status);
 }
-// The game took a skater away, with the local skater and the world as they were. It is made again at
-// once, but when the new one goes the same way the next waits, longer each time.
+// The game took a skater away, with the local skater and the world as they were: one in sight, or one
+// kept out of range. It is made again as soon as it is wanted, but when the new one goes the same way
+// the next waits, longer each time.
 void note_loss(Peer &p, std::uint64_t now) {
     if (now - p.models.made() >= steady_us) p.losses = 0;
     if (++p.losses < 2) return;
@@ -775,15 +776,14 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
     const auto may_pass = [&] { return !pass_of || *pass_of == peer_slot; };
     const auto apply_cosmetics = [&](Peer &p) {
         if (now - p.last_cosmetic_apply < 500000) return;
-        const auto dressing =
+        const auto done =
             update_remote_cosmetics(s.base, local, *p.appearance.value(), p.member.id, p.cosmetic_status, may_pass());
         // Something is still to be put on: asked again every frame until it is their turn.
-        if (dressing == Dressing::waits) return;
-        if (dressing == Dressing::tried) take_pass();
-        // The effects their costume and board items come with follow the outfit.
-        if (p.applied_cosmetics != p.cosmetic_revision && s.sync_effects) note_remote_outfit(now);
+        if (done.waits) return;
+        if (done.tried) take_pass();
+        // The effects their costume and board items come with follow what went on, not what was tried.
+        if (done.put_on && s.sync_effects) note_remote_outfit(now);
         p.last_cosmetic_apply = now;
-        p.applied_cosmetics = p.cosmetic_revision;
     };
     // The player's sound for this frame, every frame they are shown, and the effects of their
     // skater's contacts that are due.
@@ -851,7 +851,7 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
             const bool lost = remote_skater_lost(local);
             if (p.visible || p.distance_remove_at) {
                 remove_remote(s.base, lost ? "skater lost" : "local skater changed");
-                if (lost && p.visible) note_loss(p, now);
+                if (lost) note_loss(p, now);
                 p.visible = false;
                 p.distance_remove_at = 0;
                 p.far_interval = 0;
@@ -903,8 +903,7 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                 if (spawning) {
                     take_pass();
                     p.next_spawn = 0;
-                    p.last_cosmetic_apply = 0;
-                    p.applied_cosmetics = 0; // the new actor wears no recipe yet
+                    p.last_cosmetic_apply = 0; // the new actor wears no recipe yet
                 }
                 const auto spot = hidden ? std::nullopt
                                          : throwdown_relay_celebration_offset(p.member.id, p.render_pose.root.position);

@@ -114,8 +114,8 @@ struct Peer {
     // is not being shown).
     unsigned render_failures{};
     std::uint64_t shown_since{};
-    // How often in a row the game took it away within 30 s of making it, since one of theirs was last up
-    // for 30 s on end.
+    // How often in a row the game took it away within 30 s of making it, in sight or kept out of range,
+    // since one of theirs was last up for 30 s on end.
     unsigned losses{};
     ModelWatch models; // whether it has anything to draw
     // An out-of-range skater is hidden until this time (microseconds), then released. Zero otherwise.
@@ -130,11 +130,9 @@ struct Peer {
     // (0: every frame) and the skater keeps it in between.
     std::uint64_t far_interval{}, next_far_sample{};
     AppearanceBuffer appearance;
-    // Bumped per accepted outfit; render compares it with the one its actor was last dressed in
-    // (0 after a spawn), for the effects that come with it. What is still to be put on, and whose turn
-    // that is, does not rest on it (worn_outfit.h).
-    std::uint64_t cosmetic_revision{}, applied_cosmetics{};
-    std::uint64_t published_outfit{}; // the cosmetic_revision plugins were last told of
+    // Bumped per accepted outfit, and the one plugins were last told of. (What their actors still have to
+    // put on does not rest on it: worn_outfit.h.)
+    std::uint64_t cosmetic_revision{}, published_outfit{};
     DeveloperHoodieState developer_hoodie;
     DeveloperBoardState developer_board;
     AudioBuffer audio;

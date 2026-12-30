@@ -30,7 +30,7 @@ void remove_remote(std::uintptr_t base, const char *reason) noexcept;
 // `player` is whose outfit it is, for the items plugins hide on some players and for the seed of a
 // plugin's random stand-ins. Puts on what is missing of it only at `their_turn`: whatever the reason,
 // that is a heavy native pass (worn_outfit.h). Anything that stops it before one was begun, such as
-// actors that are not there yet, reads as worn, with the reason in `detail`.
+// actors that are not there yet, is only in `detail`.
 Dressing update_remote_cosmetics(std::uintptr_t base, const NativeFrame &, const Appearance &, std::uint64_t player,
                                  std::string &detail, bool their_turn);
 std::uint64_t remote_pose_updates() noexcept;

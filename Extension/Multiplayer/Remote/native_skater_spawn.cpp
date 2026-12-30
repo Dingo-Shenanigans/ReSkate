@@ -540,10 +540,26 @@ void remove_remote(std::uintptr_t base, const char *reason) noexcept {
         logging::log(logging::Level::debug, logging::Channel::runtime,
                      "Multiplayer: released remote actors, player={}, slot={}, reason={}.", peer_player_id, peer_slot, reason);
 }
+namespace {
+// A player whose outfit cannot be put on is left looking like this one. Says why in the log, a few
+// times per reason: one that goes on would otherwise fill it.
+void say_not_dressed(std::string_view why) {
+    static std::mutex mutex;
+    static std::map<std::string, unsigned, std::less<>> seen;
+    std::lock_guard lock(mutex);
+    if (const auto found = seen.find(why); found != seen.end() || seen.size() < 32) {
+        auto &count = found != seen.end() ? found->second : seen.emplace(why, 0U).first->second;
+        if (++count <= 3 || count % 200 == 0)
+            logging::log(logging::Level::warning, logging::Channel::runtime,
+                         "Multiplayer: a player's outfit could not be shown, so they look like you ({} so far): {}",
+                         count, why);
+    }
+}
+} // namespace
 Dressing update_remote_cosmetics(std::uintptr_t base, const NativeFrame &local, const Appearance &appearance,
                                  std::uint64_t player, std::string &detail, bool their_turn) {
     auto &r = remote();
-    auto dressing = Dressing::worn;
+    Dressing out;
     try {
         require(valid_appearance(appearance), "Peer cosmetic recipe is invalid.");
         require(r.entity && r.context == local.context && r.local_entity == local.entity &&
@@ -558,36 +574,32 @@ Dressing update_remote_cosmetics(std::uintptr_t base, const NativeFrame &local, 
             return plugin_feed::item_hidden(player, name);
         };
         static std::uint64_t next_restyle{}; // client thread only
-        const auto asked = r.outfit.dress(
+        std::string reasons;                 // why the game rejected what it did in this pass
+        out = r.outfit.dress(
             appearance, {plugin_feed::hidden_items_revision(), stand_ins::generation()}, has_board, GetTickCount64(), their_turn,
             next_restyle, [&](const CosmeticRecipe &recipe, bool board) {
-                dressing = Dressing::tried; // (Before the heavy part, so that one that is rejected counts too.)
-                apply_cosmetic_recipe(base, board ? r.board_entity : r.entity, board ? local.board_entity : local.entity, recipe,
-                                      hidden, player);
+                try {
+                    apply_cosmetic_recipe(base, board ? r.board_entity : r.entity, board ? local.board_entity : local.entity,
+                                          recipe, hidden, player);
+                    return true;
+                } catch (const std::exception &e) {
+                    if (!reasons.empty()) reasons += ' ';
+                    reasons += e.what();
+                    say_not_dressed(e.what());
+                    return false;
+                }
             });
-        if (asked == Dressing::rejected || asked == Dressing::waits) return asked; // (The detail keeps a rejection.)
-        dressing = asked;
-        detail = has_board ? "Cosmetics: peer skater and skateboard recipes applied."
-                           : "Cosmetics: skater recipe applied; waiting for the skateboard.";
+        // (Otherwise the detail keeps the reason of an earlier rejection.)
+        if (!reasons.empty())
+            detail = "Cosmetics: " + reasons;
+        else if (!out.waits && !out.rejected)
+            detail = has_board ? "Cosmetics: peer skater and skateboard recipes applied."
+                               : "Cosmetics: skater recipe applied; waiting for the skateboard.";
     } catch (const std::exception &e) {
         detail = std::string("Cosmetics: ") + e.what();
-        // A player whose outfit cannot be put on is left looking like this one. Say why in the
-        // log, a few times per reason: waiting for their actors is the ordinary start of every
-        // player, and a reason that goes on would otherwise fill it.
-        const std::string_view why = e.what();
-        if (why != "Waiting for the remote cosmetic actors.") {
-            static std::mutex mutex;
-            static std::map<std::string, unsigned, std::less<>> seen;
-            std::lock_guard lock(mutex);
-            if (const auto found = seen.find(why); found != seen.end() || seen.size() < 32) {
-                auto &count = found != seen.end() ? found->second : seen.emplace(why, 0U).first->second;
-                if (++count <= 3 || count % 200 == 0)
-                    logging::log(logging::Level::warning, logging::Channel::runtime,
-                                 "Multiplayer: a player's outfit could not be shown, so they look like you ({} so far): {}",
-                                 count, why);
-            }
-        }
+        // (Waiting for their actors is the ordinary start of every player.)
+        if (const std::string_view why = e.what(); why != "Waiting for the remote cosmetic actors.") say_not_dressed(why);
     }
-    return dressing;
+    return out;
 }
 } // namespace dingosdk::multiplayer
