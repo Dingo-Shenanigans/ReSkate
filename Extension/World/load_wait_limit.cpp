@@ -56,6 +56,11 @@ std::mutex destination_mutex;
 Destination destination; // under destination_mutex
 GroundWatch ground;
 
+// For holds_picture(): when the update last found a wait that is not over, 0 when it found none. It runs every frame, so
+// what it said longer ago than `held_fresh` is of a level that went.
+std::atomic<std::uint64_t> held_at{};
+constexpr std::uint64_t held_fresh = 3000; // ms
+
 template <class T> T& at(Address address) noexcept { return *reinterpret_cast<T*>(address); }
 
 class Lock {
@@ -82,6 +87,16 @@ bool listed(Address manager, Address wait) noexcept {
     const auto end = at<Address>(manager + lw::waits_end);
     for (auto entry = at<Address>(manager + lw::waits_begin); entry != end; entry += sizeof(Address))
         if (at<Address>(entry) == wait) return true;
+    return false;
+}
+
+// Whether one of the holders' waits is not over yet.
+bool any_wait(Address manager) noexcept {
+    const Lock lock(manager);
+    for (const auto& holder : holders) {
+        const auto wait = wait_of(holder);
+        if (wait && listed(manager, wait) && !at<std::uint8_t>(wait + lw::wait_over)) return true;
+    }
     return false;
 }
 
@@ -318,6 +333,7 @@ void update(Address manager, float seconds) {
             quality = taken;
         }
     }
+    held_at.store(any_wait(manager) ? GetTickCount64() : 0, std::memory_order_relaxed);
 }
 
 template <class Bytes> bool same(Address base, Address rva, const Bytes& expected) noexcept {
@@ -325,6 +341,11 @@ template <class Bytes> bool same(Address base, Address rva, const Bytes& expecte
     return memory::peek(base + rva, found) && found == expected;
 }
 } // namespace
+
+bool holds_picture() noexcept {
+    const auto said = held_at.load(std::memory_order_relaxed);
+    return said && GetTickCount64() - said <= held_fresh;
+}
 
 std::string holding() {
     const auto manager = flow.load(std::memory_order_acquire);

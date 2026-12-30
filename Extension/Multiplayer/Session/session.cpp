@@ -22,6 +22,7 @@
 #include "Extension/Throwdowns/throwdown_relay.h"
 #include "Extension/Progression/script_natives.h"
 #include "Extension/Multiplayer/Steam/steam_social.h"
+#include "skater_hold.h"
 #include "Extension/Profile/local_profile_runtime.h"
 #include "Extension/Customization/local_customization_runtime.h"
 #include "Extension/Objects/network_object_runtime.h"
@@ -780,6 +781,8 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
             const bool spawning = sampled && p.shown_wanted && p.appearance.value() && !was_visible && !remote_skater_entity();
             if (spawning && now < p.next_spawn) {
                 p.native_status = "Waiting to show the player again.";
+            } else if (spawning && new_skaters_wait) {
+                p.native_status = "Waiting for the map to finish loading.";
             } else if (spawning && native_pass) {
                 p.native_status = "Waiting for another player's skater to finish spawning.";
             } else if ((sampled || held) && p.shown_wanted && p.appearance.value()) {

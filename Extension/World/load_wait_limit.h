@@ -32,6 +32,8 @@ namespace dingosdk::load_wait_limit {
 // Checks this build's code and hooks the waits' update; once. False when the build differs (the
 // game's own limits stay).
 bool install(std::uintptr_t base) noexcept;
+// Whether a wait of the game's holds the picture now, whatever its limit. Any thread.
+bool holds_picture() noexcept;
 // A teleport to `spot` has just started: its black screen may end once there is ground there. Any thread.
 void going_to(const std::array<float, 3>& spot) noexcept;
 // What holds the screen now, and what of the world is not all there, for the log. Client thread.

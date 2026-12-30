@@ -89,6 +89,49 @@ private:
     float waited_{}, idle_{};
 };
 
+// Whether other players who have no skater yet wait for theirs (Multiplayer/Session/skater_hold.h). The game holds the
+// picture until the models round the skater are loaded, those of the other players' skaters too. Joining a busy server,
+// 34 and 50 of them were made from 2 s after the map was in, and the screen stayed black for 54 and 60 s with half to two
+// thirds of the models there, over a map with 19 MB of its own (a player's logs, 2026-12-30). So they are made once the
+// picture is back. The wait for it begins a moment after the map is in (up to 4 s in those logs), after the local skater is
+// there, so they wait from the start. Nobody waits for good: a wait of the game's has an end, and where none begins, or the
+// game's loading screen goes without one, there is nothing to wait for.
+class SkaterHold {
+public:
+    // Seconds a wait may take to begin once the map is in, and those between two waits of one black screen.
+    static constexpr float begins_within = 6.0f, over_after = 0.5f;
+    // A frame longer than this is the load itself, and says nothing of whether a wait is still to begin.
+    static constexpr float longest_step = 0.25f;
+    // Once a tick. `in_level`: a map is in; `held`: a wait of the game's holds the picture; `menu`: the game has a menu up,
+    // its loading screen among them.
+    bool step(bool in_level, bool held, bool menu, float seconds) noexcept {
+        const auto frame = seconds > 0.0f ? (std::min)(seconds, longest_step) : 0.0f;
+        if (!in_level) {
+            *this = {};
+            return true;
+        }
+        if (held) {
+            stage_ = Stage::held;
+            clock_ = 0.0f;
+            return true;
+        }
+        clock_ += frame;
+        if (stage_ == Stage::coming) {
+            if (clock_ >= begins_within || (menu_ && !menu)) stage_ = Stage::over;
+            menu_ = menu;
+        } else if (stage_ == Stage::held && clock_ >= over_after) {
+            stage_ = Stage::over;
+        }
+        return stage_ != Stage::over;
+    }
+
+private:
+    enum class Stage { coming, held, over };
+    Stage stage_{};
+    float clock_{};
+    bool menu_{};
+};
+
 // Where the skater goes behind the black screen, when that is known: what a session marker's return and
 // ReSkate's own teleports say as they start (load_wait_limit.h, going_to). The wait begins within a frame
 // or two of that, so what was said longer than `fresh_for` before a wait was for a teleport that never

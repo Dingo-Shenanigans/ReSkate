@@ -38,6 +38,7 @@
 #include "Extension/UI/NativeMenu/native_menu.h"
 #include "Extension/Multiplayer/Hud/native_party.h"
 #include "Extension/Multiplayer/Session/session.h"
+#include "Extension/Multiplayer/Session/skater_hold.h"
 #include "Extension/Boot/discord_presence.h"
 #include "Engine/Game/World/world_names.h"
 #include "Extension/Multiplayer/Hud/custom_nametags.h"
@@ -67,6 +68,7 @@
 #include "Extension/Trainer/trainer.h"
 #include "Extension/World/level_loading.h"
 #include "Extension/World/load_wait_limit.h"
+#include "Extension/World/load_wait_policy.h"
 #include "Extension/World/loading_screen.h"
 #include "Extension/Rendering/graphics_labels.h"
 #include <Windows.h>
@@ -1922,6 +1924,27 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
             try {
                 dingosdk::logging::log(dingosdk::logging::Level::debug, dingosdk::logging::Channel::music, "Trace: a menu of the game's is {}.", menu ? "up" : "no longer up");
             } catch (...) {}
+        }
+        // Other players' skaters are made once the picture is there, for the next tick's session (skater_hold.h).
+        {
+            static dingosdk::load_wait_limit::SkaterHold hold;
+            static std::uint64_t last{}, since{}; // (since: when they began to wait in this map)
+            const auto now = GetTickCount64();
+            const bool in_level = r.named_context_ready;
+            const bool wait = hold.step(in_level, dingosdk::load_wait_limit::holds_picture(), menu,
+                                        last ? static_cast<float>(now - last) / 1000.0f : 0.0f);
+            last = now;
+            dingosdk::multiplayer::new_skaters_wait = wait;
+            if (!in_level) since = 0;
+            else if (wait && !since) since = now;
+            else if (!wait && since) {
+                try {
+                    dingosdk::logging::log(dingosdk::logging::Level::debug, dingosdk::logging::Channel::level,
+                                           "Other players' skaters are made from now on: they waited {:.1f} s for the picture.",
+                                           static_cast<double>(now - since) / 1000.0);
+                } catch (...) {}
+                since = 0;
+            }
         }
         // A map's loading screen counts as a menu too. One that stays up says what it waits for: a player closes the game
         // long before the game's own limit ends it. (Once it went down, a menu is the player's own.)
