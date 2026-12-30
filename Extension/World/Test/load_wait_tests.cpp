@@ -75,13 +75,14 @@ int main() {
             const Destination::Point spot{1.0f, 2.0f, 3.0f}, other{4.0f, 5.0f, 6.0f};
             Destination going;
             going.say(spot, 1000);
-            check(!going.take(999) && going.take(1032) == spot, "a concurrent marker request survives an older clock reading");
-            check(!going.take(1033), "a destination belongs to just one wait");
+            check(!going.take(WaitClock::move, 999) && going.take(WaitClock::move, 1032) == spot,
+                  "a concurrent marker request survives an older clock reading");
+            check(!going.take(WaitClock::move, 1033), "a destination belongs to just one wait");
             going.say(spot, 70000);
-            check(!going.take(72001), "a teleport that never came says nothing of a later wait");
+            check(!going.take(WaitClock::move, 72001), "a teleport that never came says nothing of a later wait");
             going.say(spot, 80000);
             going.say(other, 80010);
-            check(going.take(80020) == other, "the latest destination counts");
+            check(going.take(WaitClock::move, 80020) == other, "the latest destination counts");
 
             WaitClock clock;
             check(clock.step(1, 1, 1000, spot) && clock.spot() == spot, "start a marker return");
@@ -90,12 +91,18 @@ int main() {
             check(!clock.step(2, 2, 25100) && clock.spot() == spot, "a second stage keeps the destination");
             check(clock.step(3, 1, 25200) && !clock.spot() && clock.elapsed(25200) == 0.f,
                   "a new teleport overlapping an old picture cannot inherit ground or time");
-            check(clock.step(3, 0, 25300, other) && clock.spot() == other, "new destination during a wait");
             clock.step(3, 0, 55000);
             clock.step(0, 0, 55001);
             check(clock.step(1, 1, 55100) && !clock.spot(), "a second trip has no stale destination");
             clock.step(0, 0, 57100);
             check(!clock.spot() && !clock.tracking(), "idle resets the trip");
+
+            clock.step(WaitClock::picture, WaitClock::picture, 60000);
+            going.say(other, 61000);
+            check(!clock.step(WaitClock::picture, 0, 61016, going.take(0, 61016)) && !clock.spot(),
+                  "the old picture cannot consume a new marker request");
+            check(clock.step(WaitClock::move, WaitClock::move, 61032, going.take(WaitClock::move, 61032)) &&
+                  clock.spot() == other && clock.elapsed(61032) == 0.f, "the new move keeps its own ground check");
         }
         {
             const Destination::Point spot{1.0f, 2.0f, 3.0f}, other{4.0f, 5.0f, 6.0f};

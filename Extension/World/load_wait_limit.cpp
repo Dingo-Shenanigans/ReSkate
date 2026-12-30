@@ -155,7 +155,9 @@ struct Providers {
 };
 Providers providers(Address manager) {
     Providers result;
-    result.only_streaming = at<Address>(manager + lw::providers_begin) != at<Address>(manager + lw::providers_end);
+    if (at<Address>(manager + lw::providers_begin) == at<Address>(manager + lw::providers_end))
+        return {"no providers", false};
+    result.only_streaming = true;
     each_behind(manager, [&](std::string_view name, std::uint32_t quality) {
         std::string share;
         if (name == lw::mesh_provider) share = share_text(meshes_loaded());
@@ -194,13 +196,11 @@ std::string percent(float share) {
 
 // Only while a wait actually holds the picture. The map's menu timer is no longer
 // watching by the time the player returns to a marker or teleports elsewhere.
-void progress(float total, Fallback why, float meshes, float textures, std::string_view details) noexcept {
-    try {
-        const auto at_spot = ground.ground() == Ground::there ? "yes" : ground.ground() == Ground::missing ? "no" : "unknown";
-        logging::log(logging::Level::info, logging::Channel::level,
-                     "Loading wait: {:.1f} s, models {}, textures {}, steady {:.1f} s, ground {}, fallback {}. Wait state: {}.",
-                     total, percent(meshes), percent(textures), shares.still(), at_spot, reason(why), details);
-    } catch (...) {}
+void progress(float total, Fallback why, float meshes, float textures, std::string_view details) {
+    const auto at_spot = ground.ground() == Ground::there ? "yes" : ground.ground() == Ground::missing ? "no" : "unknown";
+    logging::log(logging::Level::info, logging::Channel::level,
+                 "Loading wait: {:.1f} s, models {}, textures {}, steady {:.1f} s, ground {}, fallback {}. Wait state: {}.",
+                 total, percent(meshes), percent(textures), shares.still(), at_spot, reason(why), details);
 }
 
 // Capture the original requirements under the lock. Provider calls, the
@@ -244,8 +244,10 @@ std::string describe(const ScreenWaits& screen, const Providers& parts) {
                             wait.over ? " (over)" : "");
     }
     if (text.empty()) text = "neither the teleport nor the picture waits";
+    const std::string_view shortfall = parts.behind.empty() ? (parts.only_streaming ? "nothing" : "unknown")
+                                                          : std::string_view(parts.behind);
     return std::format("{}; {} wait(s) in all; the map's sections: {}; short of high: {}; mesh streaming: {}",
-                       text, screen.count, quality_name(screen.sections), parts.behind.empty() ? "nothing" : parts.behind, mesh_state());
+                       text, screen.count, quality_name(screen.sections), shortfall, mesh_state());
 }
 
 // Recheck both holders before changing either. A provider or ground check
@@ -256,8 +258,10 @@ bool release_screen(Address manager, const ScreenWaits& screen) noexcept {
         const auto wait = wait_of(holders[i]);
         const auto current = wait && listed(manager, wait) && !at<std::uint8_t>(wait + lw::wait_over) ? wait : 0;
         if (current != screen.waits[i].active()) return false;
-        if (current && at<std::uint32_t>(current + lw::wait_quality) != screen.waits[i].quality) return false;
+        if (current && (at<std::uint32_t>(current + lw::wait_quality) != screen.waits[i].quality ||
+                        at<float>(current + lw::wait_limit) != screen.waits[i].limit)) return false;
     }
+    if (answer(manager, lw::part_sections) != screen.sections) return false;
     // The game completes the wait on its next update.
     for (const auto& wait : screen.waits)
         if (wait.active() && wait.quality != none) at<std::uint32_t>(wait.address + lw::wait_quality) = none;
@@ -291,9 +295,9 @@ void update(Address manager, float seconds) {
     const bool waiting = active != 0;
     const auto now = GetTickCount64();
     std::optional<Destination::Point> spot;
-    if (waiting) {
+    if (begun) {
         const std::lock_guard lock(destination_mutex);
-        spot = destination.take(now);
+        spot = destination.take(begun, GetTickCount64());
     }
     const auto previous = waited.elapsed(now);
     const auto sample_time = waited.since_sample(now);
@@ -332,7 +336,7 @@ void update(Address manager, float seconds) {
     // Read each provider once per report, or once a second after the deadline
     // if something besides streaming is still holding up the map.
     Providers parts;
-    try { parts = providers(manager); } catch (...) { parts.only_streaming = false; }
+    try { parts = providers(manager); } catch (...) {}
     if (check_map) {
         next_provider_check = now + 1000;
         if (!parts.only_streaming) action = Fallback::none_needed;
@@ -341,7 +345,9 @@ void update(Address manager, float seconds) {
     const bool changed = release && requested != action;
     if (release) requested = action;
     if (report || changed) {
-        try { progress(total, requested, meshes, textures, describe(screen, parts)); } catch (...) {}
+        try {
+            progress(total, requested, meshes, textures, describe(screen, parts));
+        } catch (...) {}
     }
 }
 

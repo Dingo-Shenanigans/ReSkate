@@ -32,8 +32,10 @@ public:
         said_ = at;
         said_at_ = now;
     }
-    std::optional<Point> take(std::uint64_t now) noexcept {
-        if (now < said_at_) return std::nullopt;
+    // A request may arrive while the preceding picture is still up. Only a
+    // newly started wait can claim it, even if that picture lasts another frame.
+    std::optional<Point> take(std::uint32_t begun, std::uint64_t now) noexcept {
+        if (!begun || now < said_at_) return std::nullopt;
         const auto spot = said_;
         said_.reset();
         return now - said_at_ <= fresh_for ? spot : std::nullopt;
