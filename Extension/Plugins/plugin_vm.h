@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <set>
@@ -162,6 +163,11 @@ struct HttpRequest {
     // to another host.
     bool follow{};
     std::vector<std::string> domains;
+    // The body from a file of the plugin's own folders instead (as the game placed it): `body_length`
+    // bytes from `body_offset`, read where the request is made. `content_md5`: with its Content-MD5.
+    std::filesystem::path body_file;
+    std::uint64_t body_offset{}, body_length{};
+    bool content_md5{};
 };
 struct HttpResponse {
     std::uint64_t id{};
@@ -229,11 +235,21 @@ public:
     // answer then says so.
     virtual std::optional<HttpProgress> http_progress(std::string_view /*plugin*/, std::uint64_t /*id*/) { return std::nullopt; }
     virtual void http_cancel(std::string_view /*plugin*/, std::uint64_t /*id*/) {}
+    // The number of the plugin's next web request: new across its reloads, so the answer to a request
+    // an earlier copy of it made never reaches the next copy as one of its own.
+    std::uint64_t next_http_id(std::string_view plugin) {
+        auto found = http_ids_.find(plugin);
+        if (found == http_ids_.end()) found = http_ids_.emplace(std::string(plugin), 0).first;
+        return ++found->second;
+    }
     // The wider set's game (plugin_game.h).
     virtual Game& game() = 0;
     // Whether this is the session's authority: plugins' server copies, on the lobby's host or the
     // dedicated server.
     virtual bool authority() = 0;
+
+private:
+    std::map<std::string, std::uint64_t, std::less<>> http_ids_;
 };
 
 enum class State { loading, running, stopped };
@@ -374,6 +390,7 @@ private:
     friend struct ViewmodelApi;
     friend struct InputLeaseApi;
     friend struct FilesApi;
+    friend struct SystemApi;
     friend struct PictureApi;
     friend struct ReplayApi;
     friend Game& game_of(Plugin& plugin); // plugin_api.h
@@ -602,6 +619,16 @@ private:
     std::uint64_t emit_tick_{}, tick_number_{}; // the tick events were emitted in; ticks so far
     std::size_t emitted_{};
     std::map<std::uint64_t, int> http_pending_; // request id: its callback
+    // net.upload: the last few answers from the plugin's own sites, one of which may name where a
+    // file is sent (issued_by); one that has been used is kept until the plugin goes. And the
+    // requests that were sent to such an address, whose answers name nothing.
+    std::deque<std::pair<std::uint64_t, std::string>> upload_answers_;
+    std::map<std::uint64_t, std::pair<std::string, double>> upload_used_; // its answer, when it was first used
+    std::set<std::uint64_t> upload_requests_;
+    double opened_url_ms_{-1e9}; // ui.open_url: when it last opened one
+    bool pressed_{};          // links: the build going on has a press of one of this plugin's buttons in it
+    double muted_ms_{-1e9};   // audio.game_mute: when it last changed
+    bool muting_{};           // ...and whether it asks for it now
     double control_second_{}, edit_second_{}, environment_second_{}, voice_second_{}, music_second_{};
     int controls_{}, edits_{}, environments_{}, voices_{}, musics_{};
     // What the control calls share a second (noclip, boost, freeze, camera.follow, animation.play,
@@ -618,7 +645,6 @@ private:
     std::vector<PanelEntry> screens_;
     std::string open_screen_;
     std::vector<double> http_sent_;
-    std::uint64_t next_http_{1};
 
     std::map<std::string, std::vector<int>, std::less<>> handlers_;
     std::map<int, Timer> timers_;

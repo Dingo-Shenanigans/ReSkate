@@ -199,6 +199,9 @@ struct Action {
     std::string text;
     std::array<float, 3> colour{};
     std::string target; // empty for plugin pages/panels; canonical target for reskate.menu.tab
+    // The kind of widget the player used: a widget hears only actions of its own kind, so a section the
+    // plugin folds by itself, or a toggle, never reads as a button's press (links: a press opens a page).
+    Widget::Kind kind{Widget::Kind::label};
 };
 
 namespace detail {

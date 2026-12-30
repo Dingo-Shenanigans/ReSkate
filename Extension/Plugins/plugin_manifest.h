@@ -30,6 +30,9 @@ struct Manifest {
     std::set<std::string, std::less<>> permissions;
     // net.http: the exact host names its web requests may go to ("api.example.com"), lowercase.
     std::vector<std::string> domains;
+    // net.upload: the storage hosts a file may be sent to where one of its domains says (exact names, or
+    // "*.example.com" for any name under it), lowercase.
+    std::vector<std::string> upload_hosts;
     std::set<std::string, std::less<>> effects; // exact private particle/material asset names
     // files.folders: folders beside the game it keeps files in ("My Routes": <game>/My Routes/...), as
     // granted_folder_name allows them. Its file calls name one as "<folder>:<path>".
@@ -52,6 +55,13 @@ std::vector<std::string_view> known_permissions();
 // digits, space, . _ -), not hidden, not a name Windows keeps, and none of the game's or ReSkate's own
 // folders (Data, Mods, logs ...), in any case.
 bool granted_folder_name(std::string_view name) noexcept;
+// Whether `host` is a DNS name as a url gives one, lower case: labels of 1 to 63 of a to z, 0 to 9
+// and - (not first or last), at least two of them, the last a top-level domain: two or more letters,
+// or xn-- (so never an IP address, as 127.0.0.1 or 127.0x1), 253 characters at most. No port, user, path or anything a url would
+// have past its host (? # \\).
+bool host_name(std::string_view host) noexcept;
+// Whether `host` is one of a manifest's upload_hosts (and a host_name).
+bool upload_host_allowed(const Manifest& manifest, std::string_view host) noexcept;
 // Throws std::runtime_error with a message a modder can act on.
 Manifest parse_manifest(std::string_view text);
 // A path a plugin names (its entry, a require, a package read) in generic form, or empty when

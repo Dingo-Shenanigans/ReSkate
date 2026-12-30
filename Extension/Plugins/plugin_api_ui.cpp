@@ -107,11 +107,15 @@ plugin_ui::Style style_of(lua_State* L, int index) {
     lua_pop(L, 1);
     return style;
 }
+// What the player last did to `widget` on `panel` (of `target`: a menu tab's, or empty), taken so it is
+// heard once. Only an action from a widget of the same kind: one the plugin made happen by itself (a
+// section it folds) or a toggle sharing a button's id is never a press.
 const plugin_ui::Action* pending(Plugin& plugin, std::vector<plugin_ui::Action>& actions, const std::string& target,
-                                 const std::string& panel, const std::string& widget) {
+                                 const std::string& panel, const plugin_ui::Widget& widget) {
     (void)plugin;
-    const auto found = std::find_if(actions.rbegin(), actions.rend(),
-        [&](const auto& action) { return action.target == target && action.panel == panel && action.widget == widget; });
+    const auto found = std::find_if(actions.rbegin(), actions.rend(), [&](const auto& action) {
+        return action.target == target && action.panel == panel && action.widget == widget.id && action.kind == widget.kind;
+    });
     if (found == actions.rend()) return nullptr;
     thread_local plugin_ui::Action consumed;
     consumed = *found;
@@ -748,7 +752,7 @@ struct UiApi {
             lua_pop(L, 1);
         }
         widget.chosen = static_cast<int>(luaL_optinteger(L, 4, 1));
-        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget.id)) widget.chosen = action->chosen;
+        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget)) widget.chosen = action->chosen;
         widget.chosen = std::clamp(widget.chosen, 1, count);
         const int chosen = widget.chosen;
         plugin.building_->widgets.push_back(std::move(widget));
@@ -794,7 +798,8 @@ struct UiApi {
         auto& plugin = building(L);
         plugin_ui::Widget widget{plugin_ui::Widget::Kind::button, widget_id(L, plugin, 2), checked_text(L, 3, 60, "a button's text")};
         widget.on = lua_toboolean(L, 4) != 0; // the card's main action
-        const bool pressed = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget.id) != nullptr;
+        const bool pressed = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget) != nullptr;
+        if (pressed) plugin.pressed_ = true; // (links: the player's own press, whichever way they made it)
         plugin.building_->widgets.push_back(std::move(widget));
         lua_pushboolean(L, pressed);
         return 1;
@@ -814,10 +819,14 @@ struct UiApi {
         }
         const int lit = static_cast<int>(luaL_optinteger(L, 4, 0));
         widget.chosen = lit >= 1 && lit <= count ? lit : 0;
-        const auto* action = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget.id);
+        const auto* action = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget);
         plugin.building_->widgets.push_back(std::move(widget));
-        if (action && action->chosen >= 1 && action->chosen <= count) lua_pushinteger(L, action->chosen);
-        else lua_pushnil(L);
+        if (action && action->chosen >= 1 && action->chosen <= count) {
+            plugin.pressed_ = true;
+            lua_pushinteger(L, action->chosen);
+        } else {
+            lua_pushnil(L);
+        }
         return 1;
     }
     // text(id, label, value, hint): a line to type in; what it holds now (at most 200 characters).
@@ -826,7 +835,7 @@ struct UiApi {
         plugin_ui::Widget widget{plugin_ui::Widget::Kind::text, widget_id(L, plugin, 2), checked_text(L, 3, 60, "a text field's label")};
         widget.input = lua_isnoneornil(L, 4) ? std::string{} : checked_text(L, 4, 200, "a text field's text");
         if (!lua_isnoneornil(L, 5)) widget.help = checked_text(L, 5, 120, "a text field's hint");
-        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget.id)) widget.input = action->text.substr(0, 200);
+        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget)) widget.input = action->text.substr(0, 200);
         const auto now = widget.input;
         plugin.building_->widgets.push_back(std::move(widget));
         lua_pushlstring(L, now.data(), now.size());
@@ -863,7 +872,7 @@ struct UiApi {
         auto& plugin = building(L);
         plugin_ui::Widget widget{plugin_ui::Widget::Kind::colour, widget_id(L, plugin, 2), checked_text(L, 3, 60, "a colour's label")};
         widget.colour = colour_at(L, 4);
-        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget.id))
+        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget))
             for (std::size_t i = 0; i < 3; ++i) widget.colour[i] = std::clamp(action->colour[i], 0.0f, 1.0f);
         const auto now = widget.colour;
         plugin.building_->widgets.push_back(std::move(widget));
@@ -885,7 +894,7 @@ struct UiApi {
             widget.format = slider_format(L, 8);
             if (const auto at = widget.format.find("%d"); at != std::string::npos) widget.format.replace(at, 2, "%.0f");
         }
-        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget.id)) widget.value = action->value;
+        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget)) widget.value = action->value;
         const float steps = std::round((std::clamp(widget.value, widget.minimum, widget.maximum) - widget.minimum) / widget.step);
         widget.value = std::clamp(widget.minimum + steps * widget.step, widget.minimum, widget.maximum);
         const float value = widget.value;
@@ -901,7 +910,7 @@ struct UiApi {
         plugin_ui::Widget widget{plugin_ui::Widget::Kind::section, widget_id(L, plugin, 2), checked_text(L, 3, 60, "a section's title")};
         if (!lua_isnoneornil(L, 4)) widget.help = checked_text(L, 4, 120, "a section's subtitle");
         widget.on = lua_isnoneornil(L, 5) ? true : lua_toboolean(L, 5) != 0;
-        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget.id)) widget.on = action->on;
+        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget)) widget.on = action->on;
         const bool open = widget.on;
         plugin.building_->widgets.push_back(std::move(widget));
         lua_pushboolean(L, open);
@@ -923,7 +932,7 @@ struct UiApi {
         widget.chosen = static_cast<int>(luaL_optinteger(L, 5, 0));
         widget.rows = static_cast<int>(luaL_optinteger(L, 6, 6));
         if (widget.rows < 3 || widget.rows > 12) luaL_argerror(L, 6, "a list shows 3 to 12 rows");
-        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget.id)) widget.chosen = action->chosen;
+        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget)) widget.chosen = action->chosen;
         widget.chosen = widget.chosen >= 1 && widget.chosen <= count ? widget.chosen : 0;
         const int chosen = widget.chosen;
         plugin.building_->widgets.push_back(std::move(widget));
@@ -935,7 +944,7 @@ struct UiApi {
         plugin_ui::Widget widget{plugin_ui::Widget::Kind::toggle, widget_id(L, plugin, 2), checked_text(L, 3, 60, "a toggle's text")};
         widget.on = lua_toboolean(L, 4) != 0;
         if (!lua_isnoneornil(L, 5)) widget.help = checked_text(L, 5, 300, "a toggle's help");
-        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget.id)) widget.on = action->on;
+        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget)) widget.on = action->on;
         const bool on = widget.on;
         plugin.building_->widgets.push_back(std::move(widget));
         lua_pushboolean(L, on);
@@ -953,7 +962,7 @@ struct UiApi {
             // The integer form shows the value rounded: ImGui's float slider takes "%.0f".
             if (const auto at = widget.format.find("%d"); at != std::string::npos) widget.format.replace(at, 2, "%.0f");
         }
-        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget.id)) widget.value = action->value;
+        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget)) widget.value = action->value;
         widget.value = std::clamp(widget.value, widget.minimum, widget.maximum);
         const float value = widget.value;
         plugin.building_->widgets.push_back(std::move(widget));
@@ -973,7 +982,7 @@ struct UiApi {
         }
         widget.chosen = static_cast<int>(luaL_optinteger(L, 5, 1));
         if (!lua_isnoneornil(L, 6)) widget.help = checked_text(L, 6, 300, "a dropdown's help");
-        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget.id)) widget.chosen = action->chosen;
+        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->target, plugin.building_->title, widget)) widget.chosen = action->chosen;
         widget.chosen = std::clamp(widget.chosen, 1, count);
         const int chosen = widget.chosen;
         plugin.building_->widgets.push_back(std::move(widget));

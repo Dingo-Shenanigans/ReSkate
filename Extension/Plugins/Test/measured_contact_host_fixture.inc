@@ -121,7 +121,7 @@ void show(Host& host, TestEnvironment& environment, const std::string& id) {
 
 void start(Host& host, TestEnvironment& environment, const std::string& id) {
     check(has_start(environment), "The actual measured-contact start widget is required");
-    environment.actions = {plugin_ui::Action{id, "Measured contacts", "start", false}};
+    environment.actions = {of(plugin_ui::Action{id, "Measured contacts", "start", false}, plugin_ui::Widget::Kind::button)};
     frame(host, environment);
     running(host, id, environment);
     check(panel_info(environment, "Phase") == "armed" && environment.logged("armed; explicit page action"),
@@ -320,7 +320,7 @@ void measured_contact_host_fixture_v1() {
         environment.panels_open = true;
         environment.fake.focus_now.interface_open = true;
         f::show(host, environment, id);
-        environment.actions = {plugin_ui::Action{id, "Measured contacts", "wrong-start-key", false}};
+        environment.actions = {of(plugin_ui::Action{id, "Measured contacts", "wrong-start-key", false}, plugin_ui::Widget::Kind::button)};
         f::frame(host, environment);
         f::no_body_work(environment);
         check(f::panel_info(environment, "Phase") == "idle" && !environment.logged("armed; explicit page action") &&
@@ -395,7 +395,7 @@ void measured_contact_host_fixture_v1() {
         f::show(host, environment, id);
         check(f::panel_info(environment, "Phase") == "previous trial" && !f::has_start(environment),
               "Exact source did not reread its persisted completed ledger");
-        environment.actions = {plugin_ui::Action{id, "Measured contacts", "start", false}};
+        environment.actions = {of(plugin_ui::Action{id, "Measured contacts", "start", false}, plugin_ui::Widget::Kind::button)};
         f::frame(host, environment);
         f::close_menu(host, environment, id);
         f::only_cleanup(environment, id, 1);
@@ -420,7 +420,7 @@ void measured_contact_host_fixture_v1() {
         f::show(host, environment, id);
         check(f::panel_info(environment, "Phase") == "previous trial" && !f::has_start(environment),
               "An actual preseeded ledger did not prevent another trial");
-        environment.actions = {plugin_ui::Action{id, "Measured contacts", "start", false}};
+        environment.actions = {of(plugin_ui::Action{id, "Measured contacts", "start", false}, plugin_ui::Widget::Kind::button)};
         f::frame(host, environment);
         f::close_menu(host, environment, id);
         f::no_body_work(environment);
@@ -514,7 +514,7 @@ void measured_contact_host_fixture_v1() {
         game.focus_now.interface_open = true;
         f::show(host, environment, id);
         check(!f::has_start(environment), "The exact source offered more than one readiness retry");
-        environment.actions = {plugin_ui::Action{id, "Measured contacts", "start", false}};
+        environment.actions = {of(plugin_ui::Action{id, "Measured contacts", "start", false}, plugin_ui::Widget::Kind::button)};
         f::frame(host, environment);
         f::close_menu(host, environment, id);
         f::no_authority(environment);

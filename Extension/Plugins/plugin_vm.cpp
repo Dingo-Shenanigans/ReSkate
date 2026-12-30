@@ -397,7 +397,12 @@ void Plugin::close() {
     draw_table_ = ui_table_ = 0;
     exposed_.clear();
     listeners_.clear();
+    // Its web requests still going are given up (an upload stops sending), and their answers reach nobody.
+    for (const auto& going : http_pending_) services_.http_cancel(id_, going.first);
     http_pending_.clear();
+    upload_requests_.clear();
+    upload_answers_.clear();
+    upload_used_.clear();
     preloads_.clear(); // (a read still going hands its result to nobody)
     pictures_.clear(); // (and a picture still being drawn is written all the same)
     // (A zip still being unpacked is told to stop: it removes what it wrote, and calls nobody.)
@@ -694,10 +699,12 @@ std::vector<plugin_ui::Panel> Plugin::build_panels(const std::vector<plugin_ui::
         panel.page = page;
         panel.columns = entry.columns;
         building_ = &panel;
+        pressed_ = false;
         lua_getref(L_, entry.function);
         lua_getref(L_, ui_table_);
         call(1, (page ? "the page " : "the panel ") + entry.title, limits_.call_ms);
         building_ = nullptr;
+        pressed_ = false;
         result.push_back(std::move(panel));
     }
     struct Guard {
@@ -718,10 +725,12 @@ std::vector<plugin_ui::Panel> Plugin::build_panels(const std::vector<plugin_ui::
         panel.order = tab.order;
         panel.after = tab.after;
         building_ = &panel;
+        pressed_ = false; // (a press in one tab is never another's, nor a later tick's)
         lua_getref(L_, tab.function);
         lua_getref(L_, ui_table_);
         call(1, "the tab " + tab.title, limits_.call_ms);
         building_ = nullptr;
+        pressed_ = false;
         result.push_back(std::move(panel));
     }
     pending_.clear();
@@ -817,15 +826,25 @@ void Plugin::http_done(const HttpResponse& response) {
     if (found == http_pending_.end()) return;
     const int function = found->second;
     http_pending_.erase(found);
+    // An upload's answer goes back as its status and its ETag alone: what a storage host says is not
+    // the plugin's to read. Any other answer of its own sites is kept for issued_by.
+    const bool upload = upload_requests_.erase(response.id) > 0;
+    if (!upload && has("net.upload") && response.error.empty() && (response.status == 200 || response.status == 201) &&
+        response.body.size() <= (256u << 10)) {
+        upload_answers_.emplace_back(response.id, response.body);
+        if (upload_answers_.size() > 8) upload_answers_.pop_front();
+    }
     lua_getref(L_, function);
     lua_unref(L_, function);
     lua_pushinteger(L_, response.status);
-    lua_pushlstring(L_, response.body.data(), response.body.size());
+    if (upload) lua_pushliteral(L_, "");
+    else lua_pushlstring(L_, response.body.data(), response.body.size());
     if (response.error.empty()) lua_pushnil(L_);
     else lua_pushlstring(L_, response.error.data(), response.error.size());
     // The answer's headers by their names in lower case (the last of a name that came twice).
     lua_createtable(L_, 0, static_cast<int>(response.headers.size()));
     for (const auto& [name, value] : response.headers) {
+        if (upload && name != "etag") continue;
         lua_pushlstring(L_, value.data(), value.size());
         lua_setfield(L_, -2, name.c_str());
     }
@@ -1065,10 +1084,12 @@ std::optional<plugin_ui::Panel> Plugin::build_screen(const std::vector<plugin_ui
     panel.covers = entry.covers;
     pending_ = actions;
     building_ = &panel;
+    pressed_ = false;
     lua_getref(L_, entry.function);
     lua_getref(L_, ui_table_);
     call(1, "the screen " + entry.title, limits_.call_ms);
     building_ = nullptr;
+    pressed_ = false;
     pending_.clear();
     if (state_ != State::running || open_screen_ != entry.title) return std::nullopt;
     return panel;

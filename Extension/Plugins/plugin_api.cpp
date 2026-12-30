@@ -982,6 +982,7 @@ void Api::install(Plugin& plugin, lua_State* L) {
     install_files_api(plugin, L);
     install_picture_api(plugin, L);
     install_replay_api(plugin, L);
+    install_system_api(plugin, L);
     install_graphics_api(plugin, L);
     readonly();
     lua_setglobal(L, "reskate");

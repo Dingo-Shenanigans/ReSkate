@@ -194,6 +194,11 @@ The Luau plugin host. A plugin is a folder in `Mods/` with a `reskate-plugin.jso
   manifest's `fonts`), read by DirectWrite alone (Windows only): the loader `reskate.picture`'s texts share, a font's metrics for
   `d:measure`, and its glyphs as coverage for the texts drawn in it. `Extension/UI/Overlay/plugin_fonts` keeps those glyphs on
   pages (`glyph_pages.h`: their sizes, places and budget) that go to the GPU as plugins' pictures do, and draws the text.
+- `plugin_api_system`, `plugin_secrets`, `plugin_upload` — what reaches outside the game, each behind its own permission:
+  `reskate.ui.open_url` (`links`: a page of its `domains` in the player's browser, only from a press of one of its own buttons),
+  `reskate.secrets` (sign-ins sealed with DPAPI beside its storage, sent only in a sign-in header to their hosts, never read back),
+  `reskate.audio.game_mute` (`Extension/Music/game_mute`) and a web request's `body_file` and `issued_by` (`net.upload`: part of a
+  file streamed, a megabyte at a time, to one of the manifest's `upload_hosts` that an answer named).
 - `plugin_server_scope` — the plugins a dedicated server brought here, which run only on servers that require them.
 - `plugin_commands` — the `plugin` console command.
 - `plugin_effects`, `plugin_api_effects` — the permission, asset declarations and Lua calls for

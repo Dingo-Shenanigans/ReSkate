@@ -53,6 +53,9 @@ void install_files_api(Plugin& plugin, lua_State* L);
 void install_picture_api(Plugin& plugin, lua_State* L);
 // The replay editor's time, timeline, camera keyframes and skater (reskate.replay, plugin_api_replay.cpp).
 void install_replay_api(Plugin& plugin, lua_State* L);
+
+// A web page in the player's browser, the game's sound muted and kept sign-ins (plugin_api_system.cpp).
+void install_system_api(Plugin& plugin, lua_State* L);
 // Live TierManager graphics settings, rebuild requests, and per-monitor Windows HDR queries
 // (reskate.graphics, plugin_api_graphics.cpp).
 void install_graphics_api(Plugin& plugin, lua_State* L);
