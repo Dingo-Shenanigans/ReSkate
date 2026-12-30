@@ -480,9 +480,10 @@ void page_game(Launcher& launcher, Ui& ui, bool& open) {
         }
     }
     if (begin_row("Custom map mesh memory", "Raise it if a big map loads slowly or never finishes.",
-            "Video memory kept for a custom map's meshes. Automatic takes what the map needs, at most half of what is free as it "
-            "loads, and leaves San Vansterdam as it is; a big map on a card of 6 GB or less can need more than that. A size chosen "
-            "here is used for San Vansterdam too. Too much leaves no room for textures, and the game can run out of video memory.")) {
+            "Video memory kept for a custom map's meshes. Automatic takes what the map needs, with room for other players in a "
+            "session, at most half of what is free as it loads, and leaves San Vansterdam as it is; a big map on a card of 6 GB or "
+            "less can need more than that. A size chosen here is used for San Vansterdam too. Too much leaves no room for textures, "
+            "and the game can run out of video memory.")) {
         const auto name = [](int mb) { return mb ? std::format("{} MB", mb) : std::string("Automatic"); };
         if (ImGui::BeginCombo("##map_mesh_pool", name(settings.map_mesh_pool_mb).c_str())) {
             for (const int mb : map_mesh_pools)

@@ -98,6 +98,21 @@ void on_integrated_graphics() {
 // What a pool takes: its size and the engine's headroom.
 constexpr std::uint32_t whole(std::uint32_t kb) { return kb + 24576; }
 
+// In a session: the map of the logs where most of the others were only boards, and the bounds a map has on its own.
+void with_other_players() {
+    const auto alone = map_kb(53 * mb, false), with_others = with_players_kb(alone, false);
+    check(alone / 1024 == 599 || alone / 1024 == 600, "what the map got, too little for them");
+    check(with_others / 1024 == 1199 || with_others / 1024 == 1200, "what they all had a body with");
+    // On that card, with what it had free as the load was asked for: all of it.
+    check(half_free_kb(7256 * mb, (7256 - 2750) * mb, whole(stock_kb)) >= with_others, "an 8 GB card has room for it");
+    for (const bool limited : {false, true})
+        for (std::uint64_t meshes = 0; meshes < 8 * gb; meshes += 97 * mb) {
+            const auto map = map_kb(meshes, limited), kb = with_players_kb(map, limited);
+            check(kb >= map && kb <= (limited ? most_shared_kb : most_kb), "never less than the map alone, nor over its limit");
+            check(kb == map + players_kb || kb == (limited ? most_shared_kb : most_kb), "all of their room, or up to the limit");
+        }
+}
+
 // From one map to the next on an 8 GB card, from its logs: what was in use as the load was asked for, and while the last
 // map went. The one loaded is a big one, with 1909 MB of meshes.
 void from_one_map_to_the_next() {
@@ -194,6 +209,7 @@ int main() {
         whose_memory_it_is();
         what_a_map_gets();
         on_integrated_graphics();
+        with_other_players();
         from_one_map_to_the_next();
         when_it_is_measured();
     } catch (const std::exception& error) {

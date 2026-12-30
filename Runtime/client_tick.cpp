@@ -465,6 +465,8 @@ MeshPoolLoad mesh_pool_load;
 // meshes take, every level of detail (the merge measures them: reskate-map-meshes.json). 0 when
 // that is not known, and half of what is free is all there is to go by.
 std::uint32_t mesh_pool_map_kb = 0;
+// The same, and in a session with room for the other players' skaters (mesh_pool_policy.h, with_players_kb): the most it gets.
+std::uint32_t mesh_pool_most_kb = 0;
 const mesh_pool::Card& mesh_pool_card() {
     static mesh_pool::Card card;
     static LUID last_render{};
@@ -482,8 +484,8 @@ const mesh_pool::Card& mesh_pool_card() {
                 card.name.empty() ? std::string("an unknown card") : card.name, static_cast<double>(card.memory) / (1ull << 30));
         } else {
             dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
-                "Mesh streaming pool: the game's own 520 MB for San Van; for a custom map, what its meshes need, "
-                "at most half the video memory free as it loads{}, on {} ({:.1f} GB, {:.1f} GB shared, {:04x}:{:04x}).",
+                "Mesh streaming pool: the game's own 520 MB for San Van; for a custom map, what its meshes need, and in a session "
+                "other players' skaters, at most half the video memory free as it loads{}, on {} ({:.1f} GB, {:.1f} GB shared, {:04x}:{:04x}).",
                 card.limited ? std::format(" and {} MB, its memory being the PC's RAM", mesh_pool::most_shared_kb / 1024) : std::string(),
                 card.name.empty() ? std::string("an unknown card") : card.name, static_cast<double>(card.memory) / (1ull << 30),
                 static_cast<double>(card.facts.shared) / (1ull << 30), card.facts.vendor, card.facts.device);
@@ -568,14 +570,14 @@ void keep() {
     } catch (...) {}
 }
 }
-// For a custom map with a budget: what it needs, at most half of what is free once the pool in use, which takes
-// `current_kb`, has been given back. On integrated graphics at least integrated_kb, by what RAM and page file have left.
+// For a custom map with a budget: what it needs (mesh_pool_most_kb), at most half of what is free once the pool in use, which
+// takes `current_kb`, has been given back. On integrated graphics at least integrated_kb, by what RAM and page file have left.
 std::uint32_t custom_pool_kb(const mesh_pool::Card& card, const mesh_pool::Budget& budget, std::uint32_t current_kb, std::uint64_t left) {
     namespace policy = mesh_pool::policy;
     // (A limited card's limit is also that of a map whose meshes are not known.)
     const auto free = (std::min)(policy::half_free_kb(budget.budget, budget.usage, current_kb),
                                  card.limited ? mesh_pool::most_shared_kb : mesh_pool::most_kb);
-    const auto kb = mesh_pool_map_kb ? (std::min)(free, mesh_pool_map_kb) : free;
+    const auto kb = mesh_pool_most_kb ? (std::min)(free, mesh_pool_most_kb) : free;
     if (!mesh_pool::integrated(card)) return kb;
     return (std::max)(kb, policy::integrated_kb(mesh_pool_load.mesh_bytes, current_kb,
                                                 policy::half_free_kb(budget.reported, budget.usage, current_kb), left));
@@ -583,8 +585,9 @@ std::uint32_t custom_pool_kb(const mesh_pool::Card& card, const mesh_pool::Budge
 // Whether a size leaves the custom map short of room, which brings the coarser levels of detail in sooner.
 bool short_of_room(std::uint32_t kb) { return mesh_pool_map_kb && kb < mesh_pool_map_kb; }
 // Just before a level load is submitted (the pools are re-created at its start, from the setting):
-// for a custom map, what its meshes need (mesh_pool_map_kb), at most half the video memory free
-// now (or by the card's size when the driver reports no budget); the game's own for any other.
+// for a custom map, what its meshes and in a session the other players' skaters need (mesh_pool_most_kb),
+// at most half the video memory free now (or by the card's size when the driver reports no budget);
+// the game's own for any other.
 // RESKATE_MESH_POOL_MB sets it for every load, and the launcher's setting for every custom map.
 // Measured here, the map being left still holds its textures and meshes: from one custom map to the
 // next the pool came out smaller each time (1846 MB down to 1253 MB over five maps on an 8 GB
@@ -595,7 +598,7 @@ bool short_of_room(std::uint32_t kb) { return mesh_pool_map_kb && kb < mesh_pool
 // measured had 25 to 70 MB of meshes, and reserved 1 to 2 GB of the card for them.
 void mesh_pool_for_load(bool custom, std::string_view level) {
     mesh_pool_load = {};
-    mesh_pool_map_kb = 0;
+    mesh_pool_map_kb = mesh_pool_most_kb = 0;
     const auto& card = mesh_pool_card();
     std::uint32_t kb = mesh_pool::override_kb();
     std::string how = "RESKATE_MESH_POOL_MB";
@@ -607,8 +610,13 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
         // all-LOD mesh bytes (up to 1,280 MB instead of 3,584 MB) gives heavy custom maps more
         // than double the 520 MB base pool while saving 1.1 to 2.3 GB of unified RAM. A Steam Deck
         // is such a PC too, and gets the same.
-        if (bytes) mesh_pool_map_kb = mesh_pool::policy::map_kb(bytes, card.limited);
-        const auto needs = bytes ? std::format("its meshes {} MB, ", bytes >> 20) : std::string();
+        const bool with_others = dingosdk::multiplayer::model().active;
+        if (bytes) {
+            mesh_pool_map_kb = mesh_pool::policy::map_kb(bytes, card.limited);
+            mesh_pool_most_kb = with_others ? mesh_pool::policy::with_players_kb(mesh_pool_map_kb, card.limited) : mesh_pool_map_kb;
+        }
+        const auto needs = bytes ? std::format("its meshes {} MB{}, ", bytes >> 20, with_others ? " and other players' skaters" : "")
+                                 : std::string();
         if (const auto chosen = mesh_pool::player_kb()) {
             kb = chosen;
             how = needs + "the size set in the launcher";
@@ -623,7 +631,7 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
                               (budget->budget - (std::min)(budget->budget, budget->usage)) >> 20, budget->budget >> 20);
         } else {
             kb = (std::max)(mesh_pool::size_kb(card.memory), mesh_pool::stock_kb);
-            if (mesh_pool_map_kb) kb = (std::min)(kb, mesh_pool_map_kb);
+            if (mesh_pool_most_kb) kb = (std::min)(kb, mesh_pool_most_kb);
             how = needs + "no budget reported: by the card's size";
         }
     }

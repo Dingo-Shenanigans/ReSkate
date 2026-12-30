@@ -40,6 +40,16 @@ constexpr std::uint32_t map_kb(std::uint64_t mesh_bytes, bool limited) noexcept 
     return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(stock_kb + extra, stock_kb, limited ? most_shared_kb : most_kb));
 }
 
+// And with room for the other players' skaters, for a load in a session. They come out of the same pool, and with too little
+// of it the game's models never finish loading: a skater made meanwhile gets no body, and most often only their board shows.
+// The same busy server twice, on a map with 53 MB of meshes (a player's logs, 2026-12-30): with the 600 MB the map got,
+// 20 of 64 skaters had a body, 14 at once at most; with 1200 MB 50 of 51 had, and 33 at once. What it takes between
+// those two was not measured, nor for more players than that.
+inline constexpr std::uint32_t players_kb = 600u * 1024u;
+constexpr std::uint32_t with_players_kb(std::uint32_t map_kb, bool limited) noexcept {
+    return std::min(map_kb + players_kb, limited ? most_shared_kb : most_kb);
+}
+
 // Half of what is free, once the pool in use has been given back: the other half is for the map's textures and whatever
 // else loads with it. In bytes, what the card lets the game use (`budget`) and what of it is in use (`usage`), with the
 // pool in use (`pool_kb`) in it. Never under the game's own size nor over the engine's limit.
