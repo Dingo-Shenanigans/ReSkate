@@ -80,13 +80,13 @@ void parse_chunk(void* state, void* parser) {
             lua_script_input::read_ahead(state, parser, saved, [](lua_script_input::Reader reader) {
                 const auto at = reinterpret_cast<std::uintptr_t>(reader);
                 return at >= installed_base && at < installed_base + supported_build::game_image_size;
-            }, [parser](std::string_view first) {
+            }, [parser](std::string_view prefix) {
                 const char* name{};
                 std::array<char, 512> path;
                 if (memory::peek(reinterpret_cast<std::uintptr_t>(parser) + lua::parser_name_offset, name) && name &&
                     memory::peek_cstring(reinterpret_cast<std::uintptr_t>(name), path.data(), path.size()) >= 0)
-                    return board_loader_script::candidate(first, path.data());
-                return board_loader_script::candidate(first, {});
+                    return board_loader_script::probe(prefix, path.data());
+                return board_loader_script::probe(prefix, {});
             }, board_script);
     }
     original_parse.load(std::memory_order_acquire)(state, parser);

@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -10,8 +11,8 @@
 // gets that shape's own copy of each model and look, where the shape has one, and the game's where it has none. The
 // script itself stays as it is, whoever wrote it: it is run as before, and only what it is asked to load is changed.
 namespace dingosdk::board_loader_script {
-// Whether it is worth reading on. A named SkateboardLoader may start with even a one-byte piece.
-[[nodiscard]] bool candidate(std::string_view first, std::string_view name) noexcept;
+// Whether to read the whole script. No decision yet asks for a bounded prefix of a possible loader.
+[[nodiscard]] std::optional<bool> probe(std::string_view prefix, std::string_view name) noexcept;
 // Whether a script is the one that builds boards, by its text (a mod may bring its own version of it).
 [[nodiscard]] bool recognise(std::string_view text) noexcept;
 // The text with shapes: what the script returns, with its loadAsset asking for the board's shape first.

@@ -4,6 +4,7 @@
 #include "Engine/Game/Build/20260929/lua_natives.h"
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -58,9 +59,9 @@ struct Buffer {
 
 inline void append_text(std::string &text, std::string_view piece) { text.append(piece); }
 
-// Probe only the first piece of unrelated scripts. For a candidate, decide whether to rewrite
-// from the complete text. Our failures leave the original bytes for Lua. The game's reader runs
-// outside our exception handlers so its own Lua errors still reach Lua.
+// A probe can reject the first piece, ask for the whole script or defer the decision
+// until 4 KiB are available. Only a complete script can be rewritten. The game's reader
+// runs outside our exception handlers so its own Lua errors still reach Lua.
 template <class Trusted, class Candidate, class Rewrite, class Append = decltype(&append_text)>
 bool read_ahead(void *state, void *parser, Buffer &saved, const Trusted &trusted, const Candidate &candidate,
                 const Rewrite &rewrite, const Append &append = &append_text) {
@@ -79,13 +80,29 @@ bool read_ahead(void *state, void *parser, Buffer &saved, const Trusted &trusted
     input->text = piece;
     input->left = static_cast<std::uint32_t>(size);
     auto &whole = saved.original;
+    constexpr std::size_t probe_bytes = 4096;
+    bool probing{};
     try {
         const std::string_view first(piece, input->left);
-        if (!candidate(first)) return false;
+        const std::optional<bool> decision = candidate(first);
+        probing = !decision.has_value();
+        if (decision == false || (probing && first.size() >= probe_bytes)) return false;
         append(whole, first);
     } catch (...) {
         return false; // The first piece is still valid and the original reader is in place.
     }
+    const auto keep = [&](std::string_view next) {
+        if (probing && whole.size() + next.size() >= probe_bytes) {
+            // This piece could be much larger than the prefix. Keep it intact for replay
+            // until we know whether the rest of the script is wanted.
+            auto prefix = whole;
+            prefix.append(next.substr(0, probe_bytes - whole.size()));
+            if (candidate(prefix) != true) return false;
+            probing = false;
+        }
+        append(whole, next);
+        return true;
+    };
     for (;;) {
         size = 0;
         piece = now.reader(state, now.data, &size);
@@ -93,11 +110,10 @@ bool read_ahead(void *state, void *parser, Buffer &saved, const Trusted &trusted
         const std::string_view next(piece, static_cast<std::size_t>(size));
         if (size <= longest_text - whole.size()) {
             try {
-                append(whole, next);
-                continue;
+                if (keep(next)) continue;
             } catch (...) {}
         }
-        // The reader advanced, but the append did not. Give Lua the prefix followed by this
+        // The probe stopped or the append failed. Give Lua the prefix followed by this
         // piece and the rest, even when the whole script will not fit in one 32-bit count.
         saved.input = input;
         saved.reader = now.reader;

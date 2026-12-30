@@ -294,7 +294,8 @@ void split_loader() {
     int lua{};
     const std::string script = board_script;
     const auto trust = [](lua_script_input::Reader reader) { return reader == &read_piece; };
-    const auto read = [&](std::vector<std::string> parts, std::string_view name, std::size_t fail_at, bool wrapped) {
+    const auto read = [&](std::vector<std::string> parts, std::string_view name, std::size_t fail_at, bool wrapped,
+                          std::size_t expected_calls = 0) {
         Pieces pieces{std::move(parts)};
         lua_script_input::Input input{0, 0, nullptr, &read_piece, &pieces, &lua};
         Parser parser{&input, {}};
@@ -302,7 +303,7 @@ void split_loader() {
         std::string rewritten;
         const bool taken = lua_script_input::read_ahead(
             &lua, &parser, saved, trust,
-            [&](std::string_view first) { return board_loader_script::candidate(first, name); },
+            [&](std::string_view prefix) { return board_loader_script::probe(prefix, name); },
             [&](const std::string &text) -> std::string_view {
                 if (!board_loader_script::recognise(text)) return {};
                 return rewritten = board_loader_script::with_shapes(text);
@@ -314,17 +315,28 @@ void split_loader() {
         check(taken == wrapped, "only a complete board loader is wrapped");
         if (fail_at) check(pieces.calls == fail_at, "a failed append stops before the reader can overwrite its piece");
         if (name == "@menu.lua") check(pieces.calls == 1, "an unrelated script is still read lazily");
+        if (expected_calls) check(pieces.calls == expected_calls, "an ambiguous script is only probed up to the limit");
         const auto result = compiled(input);
         check(pieces.calls == pieces.pieces.size() + 1, "every piece and EOF are read once");
         return result;
     };
     const std::string ask = "known['rs_0123456789abcdef_deck_gen_popsicle'] = true return build(board('reskate_shape_0123456789abcdef'))";
-    for (const auto split : {script.find("CommonWheel"), script.find("loadAsset"), script.find("CommonDeck") + 3, script.find("local Common")}) {
-        const auto result = read({script.substr(0, split), script.substr(split)}, {}, 0, true);
-        check(run(result, ask).starts_with("rs_0123456789abcdef_deck_gen_popsicle "), "the split loader asks for the shape's deck");
+    for (const auto* name : {"", "@mods/Boards.lua", "@assets/SkateboardLoader.lua"}) {
+        for (const auto split : {std::size_t{1}, script.find("CommonWheel"), script.find("loadAsset"),
+                                 script.find("CommonDeck") + 3, script.find("local Common")}) {
+            const auto result = read({script.substr(0, split), script.substr(split)}, name, 0, true);
+            check(run(result, ask).starts_with("rs_0123456789abcdef_deck_gen_popsicle "), "the split loader asks for the shape's deck");
+        }
+        std::vector<std::string> bytes;
+        for (const char c : script) bytes.emplace_back(1, c);
+        same(read(std::move(bytes), name, 0, true), board_loader_script::with_shapes(script), "one-byte reads lost the board loader");
     }
-    same(read({script.substr(0, 1), script.substr(1)}, "@assets/SkateboardLoader.lua", 0, true),
-         board_loader_script::with_shapes(script), "the first piece of a named loader may contain no markers");
+    const std::string long_comment = "--" + std::string(8192, 'x') + "\n";
+    same(read({"-", long_comment.substr(1), "return 42"}, "@mods/Other.lua", 0, false, 2),
+         long_comment + "return 42", "a probe that stops in a piece returns it in full and leaves the rest for Lua");
+    same(read({"-", script.substr(1), long_comment}, "@mods/Boards.lua", 0, true),
+         board_loader_script::with_shapes(script + long_comment), "a loader recognised in the prefix can exceed the probe limit");
+    same(read({"-", script.substr(1, 5), script.substr(6)}, {}, 2, false), script, "a failed probe replays the piece it could not keep");
     same(read({"return ", "123"}, "@menu.lua", 0, false), "return 123", "an unrelated script is unchanged");
     same(read({"function loader.loadAsset()", " end"}, "@menu.lua", 0, false),
          "function loader.loadAsset() end", "another named loader stays lazy");
