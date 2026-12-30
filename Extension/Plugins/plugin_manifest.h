@@ -56,8 +56,8 @@ std::vector<std::string_view> known_permissions();
 // folders (Data, Mods, logs ...), in any case.
 bool granted_folder_name(std::string_view name) noexcept;
 // Whether `host` is a DNS name as a url gives one, lower case: labels of 1 to 63 of a to z, 0 to 9
-// and - (not first or last), at least two of them, the last with a letter in it (so never an IP
-// address such as 127.0.0.1), 253 characters at most. No port, user, path or anything a url would
+// and - (not first or last), at least two of them, the last a top-level domain: two or more letters,
+// or xn-- (so never an IP address, as 127.0.0.1 or 127.0x1), 253 characters at most. No port, user, path or anything a url would
 // have past its host (? # \\).
 bool host_name(std::string_view host) noexcept;
 // Whether `host` is one of a manifest's upload_hosts (and a host_name).

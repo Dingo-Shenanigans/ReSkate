@@ -705,10 +705,12 @@ std::vector<plugin_ui::Panel> Plugin::build_panels(const std::vector<plugin_ui::
         panel.order = tab.order;
         panel.after = tab.after;
         building_ = &panel;
+        pressed_ = false; // (a press in one tab is never another's, nor a later tick's)
         lua_getref(L_, tab.function);
         lua_getref(L_, ui_table_);
         call(1, "the tab " + tab.title, limits_.call_ms);
         building_ = nullptr;
+        pressed_ = false;
         result.push_back(std::move(panel));
     }
     pending_.clear();

@@ -139,19 +139,21 @@ bool granted_folder_name(std::string_view name) noexcept {
 bool host_name(std::string_view host) noexcept {
     if (host.empty() || host.size() > 253) return false;
     int labels = 0;
-    bool lettered = false; // the last label (a top-level domain) has a letter: never an IP address
+    std::string_view last;
     for (std::size_t start = 0; start <= host.size(); ++labels) {
         const auto dot = std::min(host.find('.', start), host.size());
         const auto label = host.substr(start, dot - start);
         if (label.empty() || label.size() > 63 || label.front() == '-' || label.back() == '-') return false;
-        lettered = false;
-        for (const char c : label) {
+        for (const char c : label)
             if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
-            lettered = lettered || (c >= 'a' && c <= 'z');
-        }
+        last = label;
         start = dot + 1;
     }
-    return labels >= 2 && lettered;
+    // The last label is a top-level domain: letters only (com, net), or an xn-- one. Never a number, which
+    // a url parser reads as part of an IP address, in decimal, octal or hex (127.1, 0177.0.0.1, 127.0x1).
+    const bool letters = last.size() >= 2 && std::all_of(last.begin(), last.end(), [](char c) { return c >= 'a' && c <= 'z'; });
+    const bool punycode = last.size() > 4 && last.starts_with("xn--");
+    return labels >= 2 && (letters || punycode);
 }
 
 bool upload_host_allowed(const Manifest& manifest, std::string_view host) noexcept {

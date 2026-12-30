@@ -278,6 +278,7 @@ struct MoreApi {
     static std::string secret_header(lua_State* L, Plugin& plugin, const std::string& host) {
         const int table = lua_gettop(L);
         need(L, plugin, "secrets", "a header that is a kept sign-in");
+        if (plugin.services_.authority()) luaL_error(L, "a header that is a kept sign-in is for a player's game, not a server copy");
         const auto name = text_field(L, table, "secret", 32);
         const auto prefix = text_field(L, table, "prefix", 64);
         if (name.empty()) luaL_error(L, "a header's value is text, or {secret = name}");

@@ -44,7 +44,7 @@ inline std::optional<std::set<std::wstring>> read_note(const std::filesystem::pa
     return ids;
 }
 // Whole or not at all, beside it and then moved into place; the note goes when `ids` is empty.
-inline bool write_note(const std::filesystem::path& note, const std::set<std::wstring>& ids) {
+inline bool write_note(const std::filesystem::path& note, const std::set<std::wstring>& ids) noexcept try {
     std::error_code error;
     if (ids.empty()) {
         std::filesystem::remove(note, error);
@@ -72,6 +72,8 @@ inline bool write_note(const std::filesystem::path& note, const std::set<std::ws
         return false;
     }
     return true;
+} catch (...) {
+    return false;
 }
 
 // Which plugins ask for the mute: the game's sound is muted while any one of them does.

@@ -90,16 +90,31 @@ template <typename Each> void our_sessions(Each&& each) {
 bool note_writable(const std::filesystem::path& note) {
     std::error_code error;
     std::filesystem::create_directories(note.parent_path(), error);
-    auto probe = note;
-    probe += ".tmp";
+    auto probe = note; // (not the worker's .tmp, which it may be writing just now)
+    probe += ".probe";
     const bool ok = static_cast<bool>(std::ofstream(probe, std::ios::binary | std::ios::trunc));
     std::filesystem::remove(probe, error);
     return ok;
 }
 
-void worker() {
+void work(Sound& s);
+void worker() noexcept {
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     auto& s = sound();
+    try {
+        work(s);
+    } catch (...) {
+        // (A thread of its own: an exception out of it would end the game.) The next set() starts another.
+        try {
+            logging::log(Level::warning, Channel::plugins, "Plugins: the game's sound could not be changed.");
+            std::lock_guard lock(s.mutex);
+            s.worker = false;
+        } catch (...) {
+        }
+    }
+    if (SUCCEEDED(com)) CoUninitialize();
+}
+void work(Sound& s) {
     for (;;) {
         bool wanted{};
         std::filesystem::path note;
@@ -156,7 +171,6 @@ void worker() {
         // asked is done at once.
         s.wake.wait_for(lock, std::chrono::milliseconds(wanted ? 1500 : 3000), [&] { return s.wanted != wanted; });
     }
-    if (SUCCEEDED(com)) CoUninitialize();
 }
 
 // With the lock held: the worker started when there is something for it to do.
@@ -203,10 +217,11 @@ std::string set(bool muted) noexcept {
         auto& s = sound();
         std::lock_guard lock(s.mutex);
         if (under_wine()) return muted ? "the game's sound cannot be muted under Wine" : std::string{};
+        if (s.wanted == muted) return {};
         if (muted && (s.note.empty() || !note_writable(s.note)))
             return "the game's sound cannot be muted: ReSkate cannot write down what it mutes";
-        if (s.wanted == muted) return {};
         s.wanted = muted;
+        s.misses = 0; // (a running worker looks for what is owed afresh)
         wake(s);
         return {};
     } catch (...) {

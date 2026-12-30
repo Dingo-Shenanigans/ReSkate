@@ -11776,6 +11776,37 @@ void a_plugin_opens_its_own_pages_in_the_browser() {
     check(game.opened_urls.size() == 1, "A press opens one page only, not one in each build after it\n" + environment.all());
 }
 
+// A press in one of a plugin's menu tabs is that tab's, in that build: never another tab's, nor a later
+// tick's, for a plugin with tabs alone.
+void a_press_in_one_tab_opens_no_page_in_another() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    host.apply({package("tabber", {{manifest_file, R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["links", "menu", "console"],
+                                                     "domains": ["thunderstore.io"]})"}, {"plugin/main.lua", R"lua(
+        reskate.menu.tab("pause.social", "Quiet", function(ui)
+            if ui:button("go", "Go") then reskate.log("quiet pressed") end
+        end)
+        reskate.menu.tab("pause.social", "Links", function(ui)
+            local ok, why = reskate.ui.open_url("https://thunderstore.io/leak")
+            if ok then reskate.log("leaked") end
+            if ui:button("open", "Open") then reskate.log("open " .. tostring(reskate.ui.open_url("https://thunderstore.io/own"))) end
+        end)
+    )lua"}})});
+    running(host, "tabber", environment);
+    environment.shown = "tabber";
+    environment.panels_open = true;
+    ticks(host, environment, 3);
+    environment.actions.push_back(of({"tabber", "Quiet", "go", false, 0.f, 0, {}, {}, "pause.social"}, plugin_ui::Widget::Kind::button));
+    ticks(host, environment, 8);
+    check(environment.logged("quiet pressed") && !environment.logged("leaked") && game.opened_urls.empty(),
+          "A press in one tab opens no page in the next, nor later\n" + environment.all());
+    environment.actions.push_back(of({"tabber", "Links", "open", false, 0.f, 0, {}, {}, "pause.social"}, plugin_ui::Widget::Kind::button));
+    ticks(host, environment, 8);
+    check(game.opened_urls == std::vector<std::string>{"https://thunderstore.io/own"} && !environment.logged("leaked"),
+          "A tab's own button opens its page\n" + environment.all());
+}
+
 // audio.game_mute: asked and let go, and let go for it when the plugin goes.
 void a_plugin_mutes_the_game() {
     TestEnvironment environment;
@@ -12012,10 +12043,14 @@ void a_plugin_uploads_a_file_where_its_site_says() {
     for (const std::string_view good : {"storage.example.net", "a-b.example.net", "x1.y2.example.net"}) check(host_name(good), "A host name");
     for (const std::string_view bad : {"", "example", "evil.com?.example.net", "evil.com#.example.net", "evil.com\\.example.net", "a..example.net",
                                        ".example.net", "example.net.", "-a.example.net", "a-.example.net", "evil_host.example.net", "Example.net",
-                                       "example.net:443", "user@example.net", "127.0.0.1", "192.168.1.1", "10.0.0.1", "1.2.3.4"})
+                                       "example.net:443", "user@example.net", "127.0.0.1", "192.168.1.1", "10.0.0.1", "1.2.3.4",
+                                       // (IPv4 as a url parser also reads it: hex, octal and short forms)
+                                       "127.0x1", "127.0.0.0x1", "0x7f.1", "0177.0.0.01", "127.1", "example.co1", "example.n", "example.xn--"})
         check(!host_name(bad), "Not a host name: " + std::string(bad));
-    check(host_name("1.example.net") && host_name("example.co1"), "Digits are fine where the last label has a letter");
-    for (const auto* ip : {R"("domains": ["127.0.0.1"])", R"("domains": ["thunderstore.io"], "upload_hosts": ["*.0.1"])",
+    check(host_name("1.example.net") && host_name("0x1.example.net") && host_name("example.xn--p1ai"),
+          "Digits are fine before the last label, which is a top-level domain");
+    for (const auto* ip : {R"("domains": ["127.0.0.1"])", R"("domains": ["127.0x1"])", R"("domains": ["thunderstore.io"], "upload_hosts": ["*.0.1"])",
+                           R"("domains": ["thunderstore.io"], "upload_hosts": ["*.0.0x1"])",
                            R"("domains": ["thunderstore.io"], "upload_hosts": ["192.168.1.1"])"}) {
         bool refused = false;
         try {
@@ -12108,7 +12143,10 @@ void the_server_copy_never_reaches_the_players_pc() {
         for name, call in {open_url = function() return reskate.ui.open_url("https://thunderstore.io/") end,
                            game_mute = function() return reskate.audio.game_mute(true) end,
                            set = function() return reskate.secrets.set("token", "abc", {"thunderstore.io"}) end,
-                           has = function() return reskate.secrets.has("token") end} do
+                           has = function() return reskate.secrets.has("token") end,
+                           header = function()
+                               return reskate.http.request({url = "https://thunderstore.io/x", headers = {Authorization = {secret = "token"}}}, function() end)
+                           end} do
             local ok, why = pcall(call)
             assert(not ok and tostring(why):find("server copy"), name .. ": " .. tostring(why))
         end
@@ -12746,6 +12784,7 @@ int main() {
         run(a_plugin_holds_a_trainer_preset);
         run(a_plugin_reads_the_replay_time);
         run(a_plugin_opens_its_own_pages_in_the_browser);
+        run(a_press_in_one_tab_opens_no_page_in_another);
         run(a_plugin_mutes_the_game);
         run(two_plugins_mute_the_game_and_stop);
 #ifdef _WIN32 // (sign-ins are kept with DPAPI)
