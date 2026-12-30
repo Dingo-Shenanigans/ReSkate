@@ -399,14 +399,11 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM wparam, LPAR
     case WM_GETMINMAXINFO:
         if (g_min_size.x) reinterpret_cast<MINMAXINFO*>(lparam)->ptMinTrackSize = g_min_size;
         return 0;
-    case WM_ENTERSIZEMOVE:
-        if (g_resize_pacer) g_resize_pacer->begin_size_move();
-        return 0;
     case WM_SIZE:
         if (wparam != SIZE_MINIMIZED && g_paint && !g_painting) {
             if (g_pacer && g_resize_pacer) {
                 FramePacer::Duration delay{};
-                if (g_resize_pacer->on_size(*g_pacer, monotonic_now(), LOWORD(lparam), HIWORD(lparam), delay)) {
+                if (g_resize_pacer->on_size(*g_pacer, monotonic_now(), delay)) {
                     KillTimer(window, resize_timer_id);
                     g_paint();
                 } else {
@@ -940,33 +937,20 @@ int run(const launcher_app::Session& session, const std::vector<std::wstring>& a
                 mods_panel.removal.busy || !mods_panel.drag_name.empty() || pad_active ||
                 ImGui::IsAnyMouseDown();
             auto wait = pacer.wait_duration(now, foreground, animating);
-            const bool idle_pacing = pacer.target_interval(now, foreground, animating) > FramePacer::active_interval;
-            // Only sample the controller via sample_idle() while actually in idle pacing and at most
-            // once per active_interval, so active 60 Hz steering/scrolling keeps true DeltaTime and
-            // high-frequency mouse messages do not spin XInputGetState.
-            if (wait.count() > 0 && foreground && pad_connected && idle_pacing) {
-                const bool pad_due = pad_last_sample.count() <= 0 ||
-                    now >= pad_last_sample + FramePacer::active_interval;
-                if (pad_due) {
-                    const float sample_dt = pad_last_sample.count() > 0 && now > pad_last_sample
-                        ? std::chrono::duration<float>(now - pad_last_sample).count()
-                        : PadFeed::active_sample_dt;
-                    pad_last_sample = now;
-                    const PadState pad = read_pad();
-                    pad_connected = pad.connected;
-                    if (pad_feed.sample_idle(pad, sample_dt)) {
-                        pacer.note_input(now);
-                        wait = pacer.wait_duration(now, foreground, animating);
-                    }
+            if (pacer.should_sample_idle_pad(now, foreground, animating, pad_connected, pad_last_sample)) {
+                const float sample_dt = pad_last_sample.count() > 0 && now > pad_last_sample
+                    ? std::chrono::duration<float>(now - pad_last_sample).count()
+                    : PadFeed::active_sample_dt;
+                pad_last_sample = now;
+                const PadState pad = read_pad();
+                pad_connected = pad.connected;
+                if (pad_feed.sample_idle(pad, sample_dt)) {
+                    pacer.note_input(now);
+                    wait = pacer.wait_duration(now, foreground, animating);
                 }
             }
             if (wait.count() > 0) {
-                auto sleep_for = pacer.loop_wait(now, foreground, animating, pad_connected);
-                if (foreground && pad_connected && idle_pacing && pad_last_sample.count() > 0) {
-                    const auto next_pad = pad_last_sample + FramePacer::active_interval;
-                    const auto pad_wait = next_pad > now ? (next_pad - now) : std::chrono::microseconds(0);
-                    if (pad_wait < sleep_for) sleep_for = pad_wait;
-                }
+                const auto sleep_for = pacer.loop_wait(now, foreground, animating, pad_connected, pad_last_sample);
                 const bool woken_by_input = frame_timer.wait(sleep_for, !empty_wake);
                 empty_wake = woken_by_input;
                 continue;

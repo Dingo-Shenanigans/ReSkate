@@ -145,21 +145,33 @@ void short_controller_press_after_idle_reaches_imgui_once() {
     paint_frame(idle_frame_at, idle_pad, 1.0f / 15.0f);
     expect(!pacer.input_recent(idle_frame_at), "input_hold has expired");
 
-    // Simulate B held from 10 ms to 50 ms after the idle frame, driving the exact loop_wait + sample_idle flow.
+    // Simulate B held from 10 ms to 50 ms after the idle frame, driving FramePacer's real
+    // should_sample_idle_pad() + loop_wait() + sample_idle() flow.
     int escapes = 0;
     int idle_paints_before_press = 0;
     now = idle_frame_at;
     Duration last_paint = idle_frame_at;
     Duration last_sample = idle_frame_at;
+
+    // Verify should_sample_idle_pad() refuses while active or before active_interval elapses.
+    expect(!pacer.should_sample_idle_pad(idle_frame_at + Duration{4'000}, true, false, true, last_sample),
+        "high-rate wake inside active_interval must not spin controller reads");
+    expect(!pacer.should_sample_idle_pad(idle_frame_at + Duration{20'000}, true, true, true, last_sample),
+        "active animating cadence must not call sample_idle()");
+    expect(!pacer.should_sample_idle_pad(idle_frame_at + Duration{20'000}, false, false, true, last_sample),
+        "unfocused window must not call sample_idle()");
+    expect(pacer.should_sample_idle_pad(idle_frame_at + Duration{16'000}, true, false, true, last_sample),
+        "idle pacing allows sample_idle() once active_interval has elapsed");
+
     for (int step = 0; step < 12; ++step) {
-        const auto wait = pacer.loop_wait(now, true, false, true);
+        const auto wait = pacer.loop_wait(now, true, false, true, last_sample);
         if (wait.count() > 0) now += wait;
         const auto rel_ms = (now - idle_frame_at).count() / 1000;
         PadState current = idle_pad;
         if (rel_ms >= 10 && rel_ms <= 50) current.buttons = button_b;
 
         auto frame_wait = pacer.wait_duration(now, true, false);
-        if (frame_wait.count() > 0) {
+        if (pacer.should_sample_idle_pad(now, true, false, true, last_sample)) {
             const float sdt = static_cast<float>((now - last_sample).count()) * 1e-6f;
             last_sample = now;
             if (feed.sample_idle(current, sdt)) {
@@ -193,7 +205,7 @@ void short_controller_press_after_idle_reaches_imgui_once() {
 
 // Checklist #2: First stick movement, trackpad swipe, and scroll after idle don't inherit full idle DeltaTime.
 void first_movement_and_scroll_after_idle_are_bounded() {
-    auto measure_pointer_step = [](bool trackpad) {
+    auto measure_pointer_step = [](bool trackpad, bool via_sample_idle) {
         ImGuiScope imgui;
         PadFeed feed(trackpad);
         auto& io = ImGui::GetIO();
@@ -209,10 +221,16 @@ void first_movement_and_scroll_after_idle_are_bounded() {
             feed.after_new_frame();
             ImGui::EndFrame();
         }
-        // Now simulate a 66.667 ms idle frame where full right tilt begins near the end of the interval.
+        // Simulate either a direct idle-frame tilt or an idle wake caught by sample_idle().
         PadState tilted = rest;
         tilted.right_x = 32767;
-        io.DeltaTime = 1.0f / 15.0f;
+        if (via_sample_idle) {
+            expect(feed.sample_idle(tilted, PadFeed::active_sample_dt),
+                "sample_idle detects first stick deflection");
+            io.DeltaTime = 1.0f / 15.0f;
+        } else {
+            io.DeltaTime = 1.0f / 15.0f;
+        }
         feed.update(io, tilted, 1.0f);
         ImGui::NewFrame();
         feed.after_new_frame();
@@ -221,12 +239,14 @@ void first_movement_and_scroll_after_idle_are_bounded() {
         return moved;
     };
 
-    const float stick_px = measure_pointer_step(false);
-    const float trackpad_px = measure_pointer_step(true);
-    expect(stick_px > 18.0f && stick_px <= 25.0f,
-        "first right-stick move after idle must match ~23 px active step, not ~93 px idle jump");
-    expect(trackpad_px > 38.0f && trackpad_px <= 45.0f,
-        "first trackpad swipe after idle must match ~43 px active step, not ~173 px idle jump");
+    for (bool via_sample_idle : {false, true}) {
+        const float stick_px = measure_pointer_step(false, via_sample_idle);
+        const float trackpad_px = measure_pointer_step(true, via_sample_idle);
+        expect(stick_px > 18.0f && stick_px <= 25.0f,
+            "first right-stick move after idle must match ~23 px active step, not ~93 px idle jump");
+        expect(trackpad_px > 38.0f && trackpad_px <= 45.0f,
+            "first trackpad swipe after idle must match ~43 px active step, not ~173 px idle jump");
+    }
 
     // Left stick scrolling after idle.
     {
@@ -308,7 +328,6 @@ void focused_search_field_returns_to_idle_and_wakes_on_key() {
 void interactive_resizing_respects_ceiling_and_paints_final_size() {
     FramePacer pacer;
     ResizePacer resize;
-    resize.begin_size_move();
 
     int paints = 0;
     std::uint32_t painted_w = 0, painted_h = 0;
@@ -336,7 +355,7 @@ void interactive_resizing_respects_ceiling_and_paints_final_size() {
         latest_w = 1000u + static_cast<std::uint32_t>(i);
         latest_h = 700u + static_cast<std::uint32_t>(i);
         FramePacer::Duration delay{};
-        if (resize.on_size(pacer, now, latest_w, latest_h, delay)) {
+        if (resize.on_size(pacer, now, delay)) {
             do_paint(now);
         } else {
             timer_due = now + delay;
@@ -351,7 +370,7 @@ void interactive_resizing_respects_ceiling_and_paints_final_size() {
     latest_w = 1555;
     latest_h = 888;
     FramePacer::Duration delay{};
-    expect(!resize.on_size(pacer, final_size_at, latest_w, latest_h, delay),
+    expect(!resize.on_size(pacer, final_size_at, delay),
         "WM_SIZE inside active_interval defers paint");
     expect(painted_w != 1555, "deferred final size has not painted yet");
     expect(resize.end_size_move(), "WM_EXITSIZEMOVE requests final paint for coalesced size");

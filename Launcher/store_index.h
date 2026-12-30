@@ -32,12 +32,14 @@ inline bool package_is_nsfw(const thunderstore::Package& package) {
 
 // True when `candidate` should supersede an earlier `existing` listing entry sharing the same
 // full_name: non-NSFW beats NSFW (so a hidden duplicate never shadows a visible package), then
-// newer version, then later entry.
+// non-deprecated beats deprecated (so a deprecated newer entry never hides an active release),
+// then newer version, then later entry.
 inline bool supersedes_duplicate_package(const thunderstore::Package& candidate,
                                          const thunderstore::Package& existing) {
     const bool cand_nsfw = package_is_nsfw(candidate);
     const bool cur_nsfw = package_is_nsfw(existing);
     if (cand_nsfw != cur_nsfw) return !cand_nsfw;
+    if (candidate.deprecated != existing.deprecated) return !candidate.deprecated;
     const auto cand_ver = candidate.versions.empty() ? std::string_view{} : std::string_view(candidate.latest().number);
     const auto cur_ver = existing.versions.empty() ? std::string_view{} : std::string_view(existing.latest().number);
     return thunderstore::compare_versions(cand_ver, cur_ver) >= 0;

@@ -64,36 +64,52 @@ struct FramePacer {
         return elapsed >= target ? Duration{0} : target - elapsed;
     }
 
+    // True when the launcher is currently throttled below active_interval.
+    bool idle_pacing(Duration now, bool foreground, bool animating) const noexcept {
+        return target_interval(now, foreground, animating) > active_interval;
+    }
+
+    // True when the message loop should poll a connected controller between idle frames.
+    // Gated to idle pacing and at most once per active_interval so active 60 Hz steering/scrolling
+    // keeps real frame DeltaTime and high-rate mouse moves do not spin controller reads.
+    bool should_sample_idle_pad(Duration now, bool foreground, bool animating,
+                                bool pad_connected, Duration last_pad_sample) const noexcept {
+        if (!foreground || !pad_connected) return false;
+        if (!idle_pacing(now, foreground, animating)) return false;
+        if (wait_duration(now, foreground, animating).count() <= 0) return false;
+        return last_pad_sample.count() <= 0 || now >= last_pad_sample + active_interval;
+    }
+
     // How long the message loop may sleep before checking again: matches wait_duration(), except
-    // while focused with a connected controller, where sleeps are capped to active_interval so
-    // short controller presses can be polled without redrawing idle frames.
-    Duration loop_wait(Duration now, bool foreground, bool animating, bool pad_connected) const noexcept {
+    // while focused with a connected controller, where sleeps are capped to active_interval (and
+    // to the next idle pad sample time when one has already been taken) so short controller presses
+    // can be polled without redrawing idle frames.
+    Duration loop_wait(Duration now, bool foreground, bool animating, bool pad_connected,
+                       Duration last_pad_sample = Duration{0}) const noexcept {
         const auto frame_wait = wait_duration(now, foreground, animating);
         if (frame_wait.count() <= 0 || !foreground || !pad_connected) return frame_wait;
-        return std::min(frame_wait, active_interval);
+        auto wait = std::min(frame_wait, active_interval);
+        if (idle_pacing(now, foreground, animating) && last_pad_sample.count() > 0) {
+            const auto next_pad = last_pad_sample + active_interval;
+            const auto pad_wait = next_pad > now ? (next_pad - now) : Duration{0};
+            if (pad_wait < wait) wait = pad_wait;
+        }
+        return wait;
     }
 };
 
 // Enforces FramePacer::active_interval during Windows' modal WM_SIZE resize loop while ensuring
 // the latest client size is always painted when the drag ends or the ceiling elapses.
 struct ResizePacer {
-    bool in_size_move{};
     bool pending{};
-    std::uint32_t pending_width{};
-    std::uint32_t pending_height{};
-
-    void begin_size_move() noexcept { in_size_move = true; }
 
     void clear_pending() noexcept { pending = false; }
 
     // Records a non-minimized WM_SIZE. Returns true if the caller should paint now; otherwise
     // `delay_out` receives the remaining delay until the next allowed paint.
-    bool on_size(FramePacer& pacer, FramePacer::Duration now, std::uint32_t width, std::uint32_t height,
-                 FramePacer::Duration& delay_out) noexcept {
+    bool on_size(FramePacer& pacer, FramePacer::Duration now, FramePacer::Duration& delay_out) noexcept {
         pacer.note_input(now);
         pending = true;
-        pending_width = width;
-        pending_height = height;
         const auto wait = pacer.wait_duration(now, true, true);
         if (wait.count() <= 0) {
             pending = false;
@@ -122,7 +138,6 @@ struct ResizePacer {
 
     // Called on WM_EXITSIZEMOVE. Returns true if a deferred final size still needs to be painted.
     bool end_size_move() noexcept {
-        in_size_move = false;
         if (!pending) return false;
         pending = false;
         return true;

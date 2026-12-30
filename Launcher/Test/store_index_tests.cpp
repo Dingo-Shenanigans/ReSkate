@@ -219,6 +219,27 @@ void duplicate_full_names_stay_consistent_across_row_overview_and_install() {
         expect(snap.categories_by_folder.contains("Team-Deck") && snap.categories_by_folder["Team-Deck"].size() == 2,
             "categories_by_folder reflects the winning 2.0.0 entry");
     }
+
+    // Case C: A newer deprecated duplicate must not hide an active entry in either listing order.
+    {
+        auto active_v1 = make_package("Team", "Deck", "1.0.0", {"Mods", "Decks"}, 20, 2, "2026-12-01T00:00:00Z");
+        active_v1.deprecated = false;
+        auto deprecated_v2 = make_package("Team", "Deck", "2.0.0", {"Mods", "Decks"}, 40, 4, "2026-12-05T00:00:00Z");
+        deprecated_v2.deprecated = true;
+
+        ts::Installed installed;
+        ts::CategoryFilter none;
+        for (const auto& order : {std::vector<ts::Package>{active_v1, deprecated_v2},
+                                  std::vector<ts::Package>{deprecated_v2, active_v1}}) {
+            auto snap = StoreSnapshot::build(order);
+            expect(snap.packages.size() == 1 && !snap.packages[0].deprecated &&
+                       snap.packages[0].latest().number == "1.0.0",
+                   "non-deprecated 1.0.0 beats deprecated 2.0.0 regardless of listing order");
+            const auto rows = snap.index.visible_indices(snap.packages, installed, none, "", 0);
+            expect(rows.size() == 1 && snap.packages[rows[0]].latest().number == "1.0.0",
+                   "non-deprecated 1.0.0 remains visible when a newer duplicate is deprecated");
+        }
+    }
 }
 
 // Checklist #8: A failed refresh retains a consistent previous listing, index, and category map.
