@@ -40,7 +40,8 @@ WaitClock waited;
 StallClock shares;
 std::array<Address, holders.size()> pending{};
 Fallback requested{};
-std::uint64_t next_provider_check{};
+std::uint64_t next_provider_check{}, next_low_check{};
+constexpr std::uint64_t check_every = 1000; // ms
 
 std::atomic<Address> flow{}; // the manager, once its update ran; holding() asks it too
 
@@ -151,18 +152,28 @@ std::string share_text(float share) {
 // The parts short of high, with the share loaded where it is known.
 struct Providers {
     std::string behind;
-    bool only_streaming{};
+    bool only_streaming{}; // nothing but models and textures is short of low
+    bool at_low{};         // nothing but those is short of high, and they are there at low (load_wait_policy.h)
 };
 Providers providers(Address manager) {
     Providers result;
     if (at<Address>(manager + lw::providers_begin) == at<Address>(manager + lw::providers_end))
-        return {"no providers", false};
-    result.only_streaming = true;
+        return {"no providers", false, false};
+    result.only_streaming = result.at_low = true;
     each_behind(manager, [&](std::string_view name, std::uint32_t quality) {
         std::string share;
-        if (name == lw::mesh_provider) share = share_text(meshes_loaded());
-        else if (name == lw::texture_provider) share = share_text(textures_loaded());
-        else if (quality < low) result.only_streaming = false;
+        if (name == lw::mesh_provider) {
+            const auto loaded = meshes_loaded();
+            share = share_text(loaded);
+            result.at_low = result.at_low && meshes_there(quality, loaded);
+        } else if (name == lw::texture_provider) {
+            const auto loaded = textures_loaded();
+            share = share_text(loaded);
+            result.at_low = result.at_low && textures_there(quality, loaded);
+        } else {
+            result.at_low = false;
+            if (quality < low) result.only_streaming = false;
+        }
         constexpr std::string_view suffix = "LoadStateProvider";
         if (name.ends_with(suffix)) name.remove_suffix(suffix.size());
         result.behind += std::format("{}{} ({}{})", result.behind.empty() ? "" : ", ", name, quality_name(quality), share);
@@ -184,6 +195,7 @@ std::string mesh_state() {
 
 std::string_view reason(Fallback why) noexcept {
     switch (why) {
+        case Fallback::loaded_at_low: return "map there at low quality, loading stopped";
         case Fallback::grounded_teleport: return "stalled teleport with ground";
         case Fallback::screen_limit: return "30 s screen limit";
         default: return "none";
@@ -280,7 +292,7 @@ void update(Address manager, float seconds) {
 
     const auto screen = observe(manager);
     std::uint32_t active{}, begun{};
-    bool was_waiting{}, timed_out{}, asks_for_quality{};
+    bool was_waiting{}, timed_out{}, asks_for_quality{}, may_shorten{true};
     for (std::size_t i = 0; i < screen.waits.size(); ++i) {
         const auto& wait = screen.waits[i];
         if (pending[i]) was_waiting = true;
@@ -289,6 +301,7 @@ void update(Address manager, float seconds) {
             active |= 1u << i;
             if (wait.address != pending[i]) begun |= 1u << i;
             if (wait.quality != none) asks_for_quality = true;
+            if (!shortened(wait.limit)) may_shorten = false;
         }
         pending[i] = wait.active();
     }
@@ -322,7 +335,7 @@ void update(Address manager, float seconds) {
     if (fresh || begun) {
         shares.reset();
         ground = {};
-        next_provider_check = 0;
+        next_provider_check = next_low_check = 0;
     }
     const auto textures = textures_loaded();
     const bool still = shares.step(meshes, textures, sample_time);
@@ -331,15 +344,22 @@ void update(Address manager, float seconds) {
     const bool check_map = asks_for_quality && total >= screen_limit && !waited.spot() &&
                            map_loaded(screen.sections, meshes) && now >= next_provider_check;
     auto action = fallback(total, ground.ground(), still, check_map);
-    if (!report && (!asks_for_quality || action == Fallback::none_needed)) return;
+    const bool check_low = asks_for_quality && may_shorten && still && action == Fallback::none_needed &&
+                           screen.sections == high && now >= next_low_check;
+    if (!report && !check_low && (!asks_for_quality || action == Fallback::none_needed)) return;
 
     // Read each provider once per report, or once a second after the deadline
-    // if something besides streaming is still holding up the map.
+    // if something besides streaming is still holding up the map, or while
+    // loading stands still and the map may be there at low.
     Providers parts;
     try { parts = providers(manager); } catch (...) {}
     if (check_map) {
-        next_provider_check = now + 1000;
+        next_provider_check = now + check_every;
         if (!parts.only_streaming) action = Fallback::none_needed;
+    }
+    if (check_low) {
+        next_low_check = now + check_every;
+        action = fallback(total, ground.ground(), still, false, parts.at_low);
     }
     const bool release = asks_for_quality && action != Fallback::none_needed && release_screen(manager, screen);
     const bool changed = release && requested != action;
@@ -404,8 +424,9 @@ bool install(std::uintptr_t base) noexcept {
         return false;
     }
     logging::log(logging::Level::info, logging::Channel::level,
-                 "Loading wait: stalled teleport fallback after {:.0f} s with ground and {:.0f} s steady. "
-                 "General fallback after {:.0f} s with ground or map ready.", teleport_after, StallClock::still_for, screen_limit);
+                 "Loading wait: a map there at low quality ends it after {:.0f} s steady. "
+                 "Stalled teleport fallback after {:.0f} s with ground and {:.0f} s steady. General fallback after {:.0f} s "
+                 "with ground or map ready.", StallClock::still_for, teleport_after, StallClock::still_for, screen_limit);
     return true;
 }
 } // namespace dingosdk::load_wait_limit
