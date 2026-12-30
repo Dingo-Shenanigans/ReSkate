@@ -103,7 +103,7 @@ public:
         const auto event = watch_.poll_event(watch_now);
         if (event != WatchEvent::none) {
             mark_disk_dirty(input.time, event == WatchEvent::root_changed);
-            if (issue_retry_active_) {
+            if (issue_retry_active_ && event == WatchEvent::root_changed) {
                 issue_retry_count_ = 0;
                 next_issue_retry_at_ = -1e9;
             }
@@ -113,7 +113,10 @@ public:
         // does not repeatedly scan the Mods tree; finished_busy triggers one immediate scan once done.
         if (!input.mods_busy) {
             const bool initial_due = !summary_ready_;
-            const bool watch_fallback = !watch_.active() && (input.time - last_scan_at_ >= fallback_interval_);
+            // Keep a slow 30 s safety scan even when the directory watch reports active: under
+            // Wine/Proton/macOS (where inotify may be absent or omit pre-existing subdirectories)
+            // and on network shares, ReadDirectoryChangesW can stay open without delivering edits.
+            const bool watch_fallback = !issue_retry_active_ && (input.time - last_scan_at_ >= fallback_interval_);
             const bool issue_retry_due = issue_retry_active_ && (input.time >= next_issue_retry_at_);
             bool dirty_due = false;
             if (disk_dirty_) {
@@ -129,17 +132,19 @@ public:
             }
 
             if (initial_due || watch_fallback || issue_retry_due || dirty_due) {
-                const bool watch_triggered = !initial_due && !disk_immediate_ && !watch_fallback && !issue_retry_due;
+                const bool rate_counted = !initial_due && !disk_immediate_;
                 const auto list = scan_mods_fn(mods_root_dir_.parent_path());
                 last_scan_at_ = input.time;
-                if (watch_triggered) last_watch_scan_at_ = input.time;
+                if (rate_counted) last_watch_scan_at_ = input.time;
                 disk_dirty_ = false;
                 disk_immediate_ = false;
                 summary_ready_ = true;
 
                 if (!list.issue.empty()) {
-                    // Preserve the last good summary when available. When there is no previous good
-                    // summary yet, do not present scan_mods()'s recovery list as confirmed enabled mods.
+                    // Preserve the last good summary when available, while surfacing CHECK MODS so
+                    // stale counts are visibly flagged while retries are outstanding. When there is
+                    // no previous good summary yet, never present scan_mods()'s recovery list as
+                    // confirmed enabled mods.
                     if (!has_good_summary_) {
                         cached_enabled_installed_.clear();
                         cached_installed_ = 0;
@@ -149,11 +154,11 @@ public:
                         view_.enabled = 0;
                         view_.installed = 0;
                         view_.pending = 0;
-                        view_.mark_bad = true;
-                        view_.mark = "CHECK MODS";
-                        view_.detail = "mods.json could not be read";
+                        view_.detail = "Could not read Mods or mods.json";
                         store_dirty_ = false;
                     }
+                    view_.mark_bad = true;
+                    view_.mark = "CHECK MODS";
                     constexpr std::array<double, 5> backoffs{1.0, 2.0, 5.0, 10.0, 30.0};
                     const double delay = backoffs[std::min(issue_retry_count_, backoffs.size() - 1)];
                     ++issue_retry_count_;
@@ -221,8 +226,9 @@ private:
         view_.pending = pending;
         view_.enabled = cached_enabled_;
         view_.installed = cached_installed_;
-        view_.mark_bad = cached_dropped_count_ > 0;
-        view_.mark = cached_dropped_count_ > 0 ? std::string("NOT LOADED")
+        view_.mark_bad = issue_retry_active_ || cached_dropped_count_ > 0;
+        view_.mark = issue_retry_active_ ? std::string("CHECK MODS")
+                   : cached_dropped_count_ > 0 ? std::string("NOT LOADED")
                    : pending == 1 ? std::string("1 UPDATE")
                    : pending ? std::format("{} UPDATES", pending)
                    : std::string();

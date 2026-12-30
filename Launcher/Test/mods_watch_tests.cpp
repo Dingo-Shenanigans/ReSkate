@@ -853,25 +853,29 @@ void temporary_and_persistent_mods_json_read_failures() {
         step_at(1.0);
         step_at(1.4);
         expect(scans == 2 && summary.issue_retry_active(), "failed rescan should schedule retry");
-        expect(summary.view().enabled == 1 && summary.view().pending == 1 && !summary.view().mark_bad,
-               "failed rescan should preserve last good summary rather than accepting recovery list");
+        expect(summary.view().enabled == 1 && summary.view().pending == 1 &&
+                   summary.view().mark_bad && summary.view().mark == "CHECK MODS",
+               "failed rescan should preserve last good count while surfacing CHECK MODS");
 
         // Restore read access without emitting another watch notification.
         unreadable = false;
         step_at(2.5);
-        expect(scans == 3 && !summary.issue_retry_active(), "bounded retry should recover cleanly");
+        expect(scans == 3 && !summary.issue_retry_active() && !summary.view().mark_bad,
+               "bounded retry should recover cleanly and clear CHECK MODS");
         expect(summary.view().enabled == 0 && summary.view().pending == 0,
                "recovered summary should reflect disabled Team-Deck");
     }
 
-    // Case C: Persistent malformed mods.json must back off and NEVER retry every frame.
+    // Case C: Persistent malformed mods.json must back off and NEVER bypass debounce/rate-limit,
+    // even when relevant watch notifications fire on every single step.
     {
         write_text(mods_dir / "mods.json", "{ broken json");
         FakeSummary summary;
         const auto t0 = FakeSummary::Clock::now();
         int scans = 0;
-        for (int f = 0; f < 600; ++f) {
-            const double sec = f / 60.0;
+        for (int step = 0; step <= 300; ++step) {
+            const double sec = step * 0.2; // 60 s at 200 ms cadence
+            if (step > 0) summary.watch().backend_for_test().next_mods_poll = WatchPollStatus::relevant_change;
             summary.step(
                 HomeModsSummaryInput{sec, root.path, false, false, 1},
                 t0 + std::chrono::milliseconds(static_cast<long long>(sec * 1000.0)),
@@ -882,9 +886,45 @@ void temporary_and_persistent_mods_json_read_failures() {
                 },
                 [&](const ts::Installed& inst) { return count_store_updates(store_pkgs, inst); });
         }
-        expect(scans <= 5, "persistent malformed mods.json over 600 frames (10 s) must back off, not retry per frame");
-        expect(summary.view().enabled == 0 && summary.view().pending == 0 && summary.view().mark_bad,
+        expect(scans <= 14,
+               "malformed mods.json with 200 ms watch events over 60 s must stay within healthy rate limit (<=14 scans)");
+        expect(summary.view().enabled == 0 && summary.view().pending == 0 &&
+                   summary.view().mark_bad && summary.view().mark == "CHECK MODS",
                "persistent malformed mods.json must not report recovery list as enabled");
+    }
+
+    // Case D: Active watch that silently misses external edits (Wine/Proton/macOS or network share)
+    // still picks up changes via the 30 s safety fallback without requiring Mod Manager to open.
+    {
+        std::error_code ec;
+        fs::remove(mods_dir / "mods.json", ec);
+        expect(mods::set_mod_enabled(mods_dir, "Team-Deck", true), "restore readable mods.json");
+        FakeSummary summary;
+        const auto t0 = FakeSummary::Clock::now();
+        int scans = 0;
+        const auto step_at = [&](double sec) {
+            summary.step(
+                HomeModsSummaryInput{sec, root.path, false, false, 1},
+                t0 + std::chrono::milliseconds(static_cast<long long>(sec * 1000.0)),
+                [&](const fs::path&) { return mods_dir; },
+                [&](const fs::path& d) {
+                    ++scans;
+                    return mods::scan_mods(d);
+                },
+                [&](const ts::Installed& inst) { return count_store_updates(store_pkgs, inst); });
+        };
+
+        step_at(0.0);
+        expect(summary.watch().active() && summary.view().enabled == 1 && scans == 1,
+               "active watch starts with 1 enabled mod");
+
+        // Edit mods.json without delivering any watch notification (simulating Wine/macOS/SMB).
+        expect(mods::set_mod_enabled(mods_dir, "Team-Deck", false), "disable mod silently");
+        step_at(10.0);
+        expect(scans == 1, "active watch should not rescan within 10 s when silent");
+        step_at(30.1);
+        expect(scans == 2 && summary.view().enabled == 0,
+               "30 s safety fallback should catch missed edits even when watch reports active");
     }
 }
 
