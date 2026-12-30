@@ -67,8 +67,8 @@ struct Catalog {
     VariantChoice requested_variant;
 };
 
-// Retry rounds and live apply may remove a previously admitted donor or its
-// selected variant. Withdraw orphan donors and rebuild authority from survivors.
+// Retry rounds and live apply can remove a pack, donor or selected variant.
+// Withdraw orphan shapes and donors and rebuild authority from survivors.
 void reconcile_variant_additions(Catalog& catalog);
 
 struct ModSource {

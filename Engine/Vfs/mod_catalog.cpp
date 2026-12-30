@@ -430,6 +430,49 @@ std::filesystem::path engine_data_root() noexcept {
     }
 }
 
+static Mod shape_mod(const Mod& owner, const BoardShape& shape) {
+    Mod part;
+    part.name = board_shape_mod(shape.id);
+    part.title = owner.title + " (" + shape.variant + ")";
+    part.author = owner.author;
+    part.tool = "ReSkate";
+    part.directory = shape.directory;
+    part.provides_layout = true;
+    part.studio_marker = owner.studio_marker;
+    part.skate_sha256 = owner.skate_sha256;
+    part.items_off = owner.items_off;
+    return part;
+}
+
+// A shape's generated name has no owner in it. Remove the choices of absent packs,
+// including the plain board, but keep each generated mod until its last owner goes.
+static void reconcile_board_shapes(Catalog& catalog) {
+    if (catalog.board_shapes.empty()) return;
+    std::map<std::string, Mod*> active;
+    for (auto& mod : catalog.mods) active.emplace(mod.name, &mod);
+    std::set<std::string> lost;
+    const auto removed = std::erase_if(catalog.board_shapes, [&](const BoardShape& shape) {
+        if (active.contains(shape.owner)) return false;
+        catalog.variants_in_play.erase(shape.owner);
+        if (!shape.id.empty()) lost.insert(board_shape_mod(shape.id));
+        return true;
+    });
+    if (!removed) return;
+    catalog.variant_last_chosen = last_chosen_from(catalog.board_shapes);
+    for (const auto& shape : catalog.board_shapes) {
+        if (shape.id.empty()) continue;
+        const auto name = board_shape_mod(shape.id);
+        // The surviving pack has its own copy, build stamp and list of items to leave out.
+        if (lost.erase(name) && active.contains(name)) *active.at(name) = shape_mod(*active.at(shape.owner), shape);
+    }
+    for (const auto& name : lost) {
+        if (!active.contains(name)) continue;
+        catalog.notes.push_back("Variants: " + name + " is set aside because all its packs were left out");
+        catalog.set_aside.push_back(name);
+    }
+    std::erase_if(catalog.mods, [&](const Mod& mod) { return lost.contains(mod.name); });
+}
+
 void reconcile_variant_additions(Catalog& catalog) {
     for (bool changed = true; changed;) {
         changed = false;
@@ -460,6 +503,7 @@ void reconcile_variant_additions(Catalog& catalog) {
             changed = true;
         }
     }
+    reconcile_board_shapes(catalog);
     for (auto& mod : catalog.mods) mod.variant_authority.clear();
     for (const auto& donor : catalog.mods) for (const auto& [bundle, keys] : donor.variant_projection) {
         (void)keys;
@@ -561,17 +605,7 @@ static Catalog read_catalog(const std::filesystem::path& data_root, const MergeO
                 result.board_shapes.push_back(shape);
                 const auto name = board_shape_mod(shape.id);
                 if (shape.id.empty() || std::ranges::any_of(shape_mods, [&](const ModEntry& entry) { return entry.mod.name == name; })) continue;
-                ModEntry part;
-                part.enabled = true;
-                part.mod.name = name;
-                part.mod.title = holder->title + " (" + shape.variant + ")";
-                part.mod.author = holder->author;
-                part.mod.tool = "ReSkate";
-                part.mod.directory = shape.directory;
-                part.mod.provides_layout = true;
-                part.mod.studio_marker = holder->studio_marker;
-                part.mod.skate_sha256 = holder->skate_sha256;
-                shape_mods.push_back(std::move(part));
+                shape_mods.push_back({shape_mod(*holder, shape), true});
             }
             result.notes.push_back("Variants: " + owner + "'s are board shapes, all of them in the game; the player's board has " +
                                    result.variants_in_play.at(owner));
@@ -766,8 +800,14 @@ static Catalog read_catalog(const std::filesystem::path& data_root, const MergeO
         if (const auto chosen = items_left_out(); !chosen.empty()) {
             const auto apply = [&](Mod& mod) {
                 auto owner = variant_owner(mod.name);
-                for (const auto& shape : result.board_shapes)
-                    if (mod.name == board_shape_mod(shape.id)) owner = shape.owner;
+                if (is_board_shape_mod(mod.name)) {
+                    // A shared shape uses the first pack's copy and its item choices.
+                    for (const auto& shape : result.board_shapes)
+                        if (mod.name == board_shape_mod(shape.id)) {
+                            owner = shape.owner;
+                            break;
+                        }
+                }
                 if (const auto found = chosen.find(ascii_lower(owner.empty() ? mod.name : owner)); found != chosen.end())
                     mod.items_off = found->second;
             };

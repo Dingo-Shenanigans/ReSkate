@@ -874,6 +874,17 @@ void catalogue(const fs::path& root) {
            "the shapes are not mods of their own below the others");
     expect(std::ranges::find(catalog.set_aside, std::string("Pack#wide")) != catalog.set_aside.end(), "a variant that is a shape waits to be applied");
     expect(catalog.variants_in_play["Pack"] == "wide", "with nothing chosen, the board has not the first of the order");
+
+    // A pack can be left out after its decks have been made. Its own layout is for another
+    // build here, even though both variants are for the installed game.
+    write(folder / "Pack" / "layout.toc", layout_toc("2"));
+    catalog = mods::load_catalog(root, {}, false);
+    mods::variants_applied(catalog);
+    expect(listed(catalog.excluded, "Pack") && !listed(catalog.mods, "Pack") && shape_mods() == 0 &&
+               catalog.board_shapes.empty() && mods::variant_in_play("Pack").empty() && mods::board_shape_to_wear().empty(),
+           "the decks of a pack for another build still load");
+    fs::remove(folder / "Pack" / "layout.toc");
+
     expect(mods::save_variant("Pack", "standard"), "a choice was not kept");
     // The items a player left out of the mod are left out of its shapes.
     expect(mods::save_items_left_out("Pack", {"own_pack_wheels"}), "what is left out was not kept");
@@ -891,6 +902,25 @@ void catalogue(const fs::path& root) {
     const auto alias = catalog.board_shapes[1].directory / "shape.txt";
     const auto original = lines_of(alias);
     const auto first_id = catalog.board_shapes[0].id;
+    // A live merge can lose the owner on a retry. One shape also belongs to another pack.
+    {
+        auto retry = catalog;
+        retry.board_shapes.push_back({"Pack", "plain", "", {}});
+        retry.board_shapes.push_back({"OtherDeck", "shared", first_id, "other"});
+        retry.variants_in_play["OtherDeck"] = "shared";
+        retry.excluded.push_back(owner);
+        std::erase_if(retry.mods, [](const auto& mod) { return mod.name == "Pack"; });
+        mods::reconcile_variant_additions(retry);
+        mods::variants_applied(retry);
+        const auto shared = std::ranges::find(retry.mods, mods::board_shape_mod(first_id), &mods::Mod::name);
+        expect(shared != retry.mods.end() && shared->directory == "other" && shared->items_off.empty() &&
+                   !listed(retry.mods, mods::board_shape_mod(catalog.board_shapes[1].id)) &&
+                   retry.board_shapes.size() == 1 && retry.board_shapes.front().owner == "OtherDeck" &&
+                   mods::variant_in_play("Pack").empty() && !mods::choose_board_shape("Pack", "plain") &&
+                   mods::choose_board_shape("OtherDeck", "shared") && mods::board_shape_to_wear() == mods::board_shape_item(first_id),
+               "a retry lost a shared deck or kept a left-out pack's choices");
+        mods::variants_applied({});
+    }
     write(alias, original.at(0) + "\nshape\n" + first_id + "\n" + original.at(3) + "\n");
     catalog = mods::load_catalog(root, {}, false);
     expect(catalog.board_shapes.size() == 2 && shape_mods() == 1 && mods::kept_board_shapes(root, owner, parts).size() == 1,

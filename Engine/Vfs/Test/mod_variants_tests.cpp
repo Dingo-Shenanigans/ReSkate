@@ -46,6 +46,7 @@ int main(int argc, char** argv) {
         mods::Catalog decks;
         decks.board_shapes = {{"Pack", "wide", "0000000000000001", {}}, {"Other", "tall", "0000000000000002", {}},
                               {"Other", "standard", "", {}}};
+        for (const auto* name : {"Pack", "Other"}) decks.mods.emplace_back().name = name;
         for (const auto& shape : decks.board_shapes)
             if (!shape.id.empty()) decks.mods.emplace_back().name = mods::board_shape_mod(shape.id);
         decks.variants_in_play = {{"Pack", mods::chosen_variant("Pack")}, {"Other", mods::chosen_variant("Other")}};
@@ -55,6 +56,22 @@ int main(int argc, char** argv) {
         const bool plain = std::string_view(argv[3]) == "standard";
         check(mods::board_shape_to_wear() == (plain ? std::string{} : mods::board_shape_item("0000000000000002")),
               "A restart lost the player's last board");
+        const auto previous = mods::board_shape_to_wear();
+        decks.board_shapes.push_back({"Third", "long", "0000000000000003", {}});
+        decks.mods.emplace_back().name = mods::board_shape_mod(decks.board_shapes.back().id);
+        decks.mods.emplace_back().name = "Third";
+        decks.variants_in_play["Third"] = "long";
+        mods::variants_applied(decks);
+        check(mods::save_variant("Third", "long") && mods::choose_board_shape("Third", "long") &&
+                  mods::board_shape_to_wear() == mods::board_shape_item("0000000000000003"),
+              "A third pack's deck could not be worn");
+        decks.variant_last_chosen = mods::last_chosen_from(decks.board_shapes);
+        decks.excluded.push_back(decks.mods.back());
+        decks.mods.pop_back();
+        mods::reconcile_variant_additions(decks);
+        mods::variants_applied(decks);
+        check(decks.variant_last_chosen == "other" && mods::board_shape_to_wear() == previous,
+              "Removing the active pack live picked a different board than a restart");
         return 0;
     }
     fs::remove_all(root);

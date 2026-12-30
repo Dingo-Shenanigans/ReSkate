@@ -279,7 +279,10 @@ void board_shapes_are(const Catalog& catalog) noexcept {
                                       : saved != catalog.variants_in_play.end() && there(saved->second) ? saved->second
                                                                                                         : each.variant);
         }
-        if (before.empty() && now.last.empty()) now.last = catalog.variant_last_chosen;
+        // At launch, or when the pack we were wearing is gone, use the most recent
+        // surviving choice. A choice saved for later must not switch a board still here.
+        const bool lost_pack = !now.last.empty() && !now.chosen.contains(now.last);
+        if (lost_pack || (before.empty() && now.last.empty())) now.last = catalog.variant_last_chosen;
         if (!now.chosen.contains(now.last)) now.last.clear();
         any.store(std::ranges::any_of(now.shapes, [](const BoardShape& each) { return !each.id.empty(); }), std::memory_order_release);
         revision.fetch_add(1, std::memory_order_release);
