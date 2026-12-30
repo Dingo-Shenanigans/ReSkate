@@ -7,6 +7,7 @@
 #include "Extension/Customization/developer_hoodie.h"
 #include "Extension/Customization/developer_board.h"
 #include "Extension/Multiplayer/Remote/native_skater.h"
+#include "Extension/Multiplayer/Remote/skater_models.h"
 #include "Extension/Multiplayer/Voice/voice_chat.h"
 #include "Extension/Multiplayer/Steam/steam_transport.h"
 #include "Extension/Throwdowns/throwdown_relay.h"
@@ -108,6 +109,11 @@ struct Peer {
     // A skater removed for lack of poses is not spawned again before this: a spawn is a heavy
     // native pass, and a player's poses may stop and start again and again.
     std::uint64_t next_spawn{};
+    // How often in a row their skater could not be shown (render_failed: too often, given up), and
+    // since when it has been.
+    unsigned render_failures{};
+    std::uint64_t shown_since{};
+    ModelWatch models; // whether it has anything to draw
     // An out-of-range skater is hidden until this time (microseconds), then released. Zero otherwise.
     std::uint64_t distance_remove_at{};
     // Near enough to be shown as a skater; and whether a pose has placed them yet.

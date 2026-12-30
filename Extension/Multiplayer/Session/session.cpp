@@ -42,6 +42,7 @@
 #include <bcrypt.h>
 #include <algorithm>
 #include <cmath>
+#include <format>
 #include <limits>
 #include <stdexcept>
 #include <tuple>
@@ -620,6 +621,44 @@ void hide_or_remove(Session &s, Peer &p, std::uintptr_t client, const NativeFram
     }
     p.distance_remove_at = 0;
 }
+// A skater that could not be made or kept up is tried again: some of what stops one passes (the
+// game's client job is not there yet, say). Each try is a heavy native pass, so they get further
+// apart, and after the last one the player has no skater until they or the map come again, or `retry`.
+void render_failure(Session &s, Peer &p, std::uint64_t now) {
+    constexpr unsigned tries = 5;
+    constexpr std::uint64_t first_wait = 3'000'000;
+    remove_remote(s.base, "render failed");
+    p.render_failed = ++p.render_failures >= tries;
+    const auto wait = first_wait << (p.render_failures - 1);
+    p.next_spawn = now + wait;
+    // (Said here: remove_remote says nothing of a skater that was never made.)
+    logging::log(logging::Level::warning, logging::Channel::runtime,
+                 "Multiplayer: the skater of player={}, slot={} could not be shown, {}: {}", p.member.id, peer_slot,
+                 p.render_failed ? std::string("and is not tried again") : std::format("next try in {} s", wait / 1'000'000),
+                 p.native_status);
+}
+// Says when a shown player has nothing to draw, and once what they have.
+void watch_models(Session &s, Peer &p, float distance, std::uint64_t now) {
+    using Says = ModelWatch::Says;
+    if (!p.models.due(now)) return;
+    auto models = remote_models(s.base, false);
+    if (!models) return;
+    const auto says = p.models.step(*models, now);
+    if (says == Says::nothing || (says == Says::settled && !logging::enabled(logging::Level::debug))) return;
+    if (auto named = remote_models(s.base, true)) models = std::move(named);
+    logging::log(says == Says::waiting  ? logging::Level::warning
+                 : says == Says::loaded ? logging::Level::info
+                                        : logging::Level::debug,
+                 logging::Channel::runtime,
+                 "Multiplayer: the models of player={}, slot={} {} {:.1f} s after their skater was made, {:.0f} m away; "
+                 "{} of {} parts loaded{}: {}.",
+                 p.member.id, peer_slot,
+                 says == Says::waiting  ? "are still missing"
+                 : says == Says::loaded ? "have come"
+                                        : "are in",
+                 static_cast<double>(now - p.models.made()) / 1'000'000., distance, models->loaded, models->parts,
+                 models->dressing ? ", the outfit still to be taken up" : "", models->names.empty() ? "none" : models->names);
+}
 void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::uint64_t now) {
     if (!world_playing(s, local)) return;
     const auto started = now_us();
@@ -844,6 +883,11 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                                         : spot ? moved_by(p.render_pose, *spot)
                                         : elsewhere ? placed : p.render_pose,
                                         p.native_status);
+                if (p.visible) {
+                    if (spawning) p.models.start(now);
+                    if (!was_visible) p.shown_since = now;
+                    else if (now - p.shown_since >= 30'000'000) p.render_failures = 0;
+                }
                 const auto distance = nearest_distance(p, local, view);
                 // (Placed, they are drawn every frame: the place may move every frame.)
                 p.far_interval = p.visible && !hidden && !elsewhere ? far_sample_interval(p, distance) : 0;
@@ -877,6 +921,7 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                 } else if (p.visible) {
                     present_audio(p);
                     apply_cosmetics(p, spawning);
+                    watch_models(s, p, distance, now);
                     // The spectate camera follows this every frame; the map and
                     // indicators below only need network-rate updates.
                     const Pose &drawn = elsewhere ? placed : p.render_pose;
@@ -888,8 +933,7 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                         p.next_ui_update = now + network_tick_us;
                     }
                 } else {
-                    p.render_failed = true;
-                    remove_remote(s.base, "render failed");
+                    render_failure(s, p, now);
                 }
             } else {
                 if (had_actor) hide_or_remove(s, p, client, local, now, sampled || held);

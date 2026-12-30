@@ -319,14 +319,29 @@ struct SimulatedActors {
     unsigned spawns{}, hides{};
     std::string_view reason;
     std::uint64_t removed_player{};
+    bool refused{}; // the game does not make or keep it
+    unsigned refusals{};
+    SkaterModels models{45, 14, false, {}};
+    unsigned looks{}, said{}; // looks at its models, and those that asked for names to say them
 };
 PeerStorage<SimulatedActors> actors;
+std::optional<SkaterModels> remote_models(std::uintptr_t, bool names) noexcept {
+    auto &actor = actors.current();
+    if (!actor.skater) return {};
+    ++(names ? actor.said : actor.looks);
+    return actor.models;
+}
 bool remote_skater_matches(const NativeFrame &local) noexcept {
     const auto &actor = actors.current();
     return actor.skater && actor.local == local.entity;
 }
-bool show_remote(std::uintptr_t, std::uintptr_t, const NativeFrame &local, const Pose &pose, std::string &, ActorMode mode) {
+bool show_remote(std::uintptr_t, std::uintptr_t, const NativeFrame &local, const Pose &pose, std::string &detail, ActorMode mode) {
     auto &actor = actors.current();
+    if (actor.refused) {
+        ++actor.refusals;
+        detail = "Refused by the test.";
+        return false;
+    }
     if (mode == ActorMode::hide_existing) {
         if (!actor.skater) return false;
         if (pose.root.position[1] > -1000.f || pose.board.empty() || pose.board.front().position[1] > -1000.f)
@@ -694,6 +709,91 @@ void skater_hold_checks() {
     stop(s, "Skater checks complete");
     tick_frame = {};
     std::cout << "Skater loading, distance, replacement and teardown checks passed.\n";
+}
+// A skater the game would not make comes back, a few tries further and further apart; and a shown
+// one with nothing to draw is said.
+void skater_retry_checks() {
+    auto &s = session();
+    tick_frame = {};
+    tick_frame.ready = true;
+    tick_frame.pose.skater.resize(395);
+    tick_frame.pose.board.resize(17);
+    command("echo", {}, {});
+    tick(0, 0, true, "Levels/Root/Root|Levels/Beach/Beach", nullptr);
+    check(s.mode == Mode::echo, "Local Echo did not start for the retry checks");
+    const auto start = now_us();
+    auto &peer = s.peers[0];
+    auto &actor = actors.slots[0];
+    actor = {};
+    auto at = packet(s, PacketKind::pose, start);
+    at.pose = tick_frame.pose;
+    auto outfit = packet(s, PacketKind::cosmetics, start);
+    outfit.appearance = {{skater_recipe_key, 2, {}, {{1, "Outfit", {}}}},
+                         {board_recipe_key, 1, {}, {{2, "Deck", {}}}}};
+    check(peer.appearance.push(outfit), "The refused player's outfit was rejected");
+    const auto frame = [&](std::uint64_t ms) {
+        peer.poses.clear();
+        ++at.sequence;
+        at.time_us = start + ms * 1000;
+        check(peer.poses.push(at, at.time_us), "The refused player's pose was rejected");
+        render(s, 0, tick_frame, at.time_us);
+    };
+    actor.refused = true;
+    frame(10);
+    check(!peer.visible && !peer.render_failed && actor.refusals == 1, "One failure gave a player up");
+    frame(3009);
+    check(actor.refusals == 1, "A refused skater was tried again too soon");
+    actor.refused = false;
+    frame(3010);
+    check(peer.visible && actor.spawns == 1, "A refused skater did not come back");
+    // It fails while shown, and the tries get further apart until there are no more.
+    actor.refused = true;
+    frame(4000);
+    check(!peer.visible && !actor.skater && actor.reason == "render failed" && peer.render_failures == 2,
+          "A shown skater that failed was left behind, or a short return started the count again");
+    std::uint64_t ms = 4000, wait = 6000;
+    for (unsigned failures = 3; failures <= 5; ++failures, wait *= 2) {
+        const auto before = actor.refusals;
+        frame(ms + wait - 1);
+        check(actor.refusals == before, "A try came before its wait was over");
+        ms += wait;
+        frame(ms);
+        check(actor.refusals == before + 1 && peer.render_failures == failures, "A try did not come after its wait");
+    }
+    check(peer.render_failed, "A skater the game never makes is tried for ever");
+    actor.refused = false;
+    frame(ms + 600000);
+    check(!peer.visible && actor.spawns == 1, "A player given up was tried again");
+    command("retry", {}, {});
+    ms += 600100;
+    frame(ms);
+    check(peer.visible && actor.spawns == 2 && !peer.render_failures, "Retry did not bring a given up player back");
+    // Shown for long enough, the next failure is a first one again.
+    peer.render_failures = 3;
+    frame(ms + 29999);
+    check(peer.render_failures == 3, "The failures were forgotten too soon");
+    frame(ms + 30000);
+    check(!peer.render_failures && peer.visible, "The failures were never forgotten");
+    // Nothing to draw: said once, after five seconds of looks, and once more when it has come.
+    ms += 40000;
+    frame(ms);
+    actor.models.loaded = 0;
+    actor.looks = actor.said = 0;
+    for (unsigned i = 1; i <= 10; ++i) frame(ms + i * 500);
+    check(actor.looks == 10 && !actor.said, "Missing models were said too soon, or looked for every frame");
+    frame(ms + 5500);
+    check(actor.said == 1, "Missing models were not said");
+    frame(ms + 5501);
+    check(actor.looks == 11, "The models were looked at again within half a second");
+    for (unsigned i = 12; i <= 30; ++i) frame(ms + i * 500);
+    check(actor.said == 1 && peer.visible && actor.spawns == 2, "Missing models were said twice, or cost the player their skater");
+    actor.models.loaded = 14;
+    frame(ms + 15500);
+    check(actor.said == 2, "Models that came late were not said");
+    stop(s, "Retry checks complete");
+    actor = {};
+    tick_frame = {};
+    std::cout << "Skater retry and missing model checks passed.\n";
 }
 void client_tick_checks() {
     auto &s = session();
@@ -2798,6 +2898,7 @@ int main(int argc, char **argv) {
             dingosdk::multiplayer::distance_mesh_checks(); return 0;
         }
         dingosdk::multiplayer::skater_hold_checks();
+        dingosdk::multiplayer::skater_retry_checks();
         dingosdk::multiplayer::map_checks();
         if (argc == 2 && std::string_view(argv[1]) == "--map-only") return 0;
         dingosdk::multiplayer::travel_checks();

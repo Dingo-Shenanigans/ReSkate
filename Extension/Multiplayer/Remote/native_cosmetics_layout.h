@@ -1,6 +1,7 @@
 #pragma once
 #include "cosmetics.h"
 #include "native_pose_layout.h"
+#include "skater_models.h"
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/engine.h"
 #include "Engine/Game/Build/20260929/native_cosmetics.h"
@@ -311,4 +312,33 @@ template <class Read> struct CosmeticMemory {
         }
     }
 };
+// The models of a skater's parts, as the game holds them now (skater_models.h).
+template <class Read>
+SkaterModels read_skater_models(Read &&read, std::uintptr_t base, std::uintptr_t entity, bool names) {
+    namespace layout = addr::native_cosmetics;
+    const CosmeticMemory<Read &> m{read, base};
+    m.check(m.ptr(entity) == base + addr::engine::skater_entity_vtable, "Skater actor type differs.");
+    const auto component = m.component(entity);
+    SkaterModels out;
+    out.dressing = m.template get<std::uint8_t>(component, layout::outfit_changed) ||
+                   m.template get<std::uint8_t>(component, layout::look_changed);
+    const auto appearance = read_native_component(read, entity, base + addr::engine::skater_appearance_vtable);
+    const auto begin = m.ptr(appearance, layout::appearance_items), end = m.ptr(appearance, layout::appearance_items + 8),
+               capacity = m.ptr(appearance, layout::appearance_items + 16);
+    m.check(begin <= end && end <= capacity && (end - begin) % 8 == 0 && (capacity - begin) % 8 == 0 &&
+                (capacity - begin) / 8 <= layout::appearance_items_most && (begin || !capacity),
+            "Skater part array exceeds bounds.");
+    for (auto entry = begin; entry < end; entry += 8) {
+        const auto item = m.ptr(entry);
+        if (!item || m.ptr(item, layout::item_owner) != appearance + layout::appearance_item_owner) continue;
+        ++out.parts;
+        if (!(m.template get<std::uint32_t>(item, layout::item_state) & layout::item_loaded)) continue;
+        ++out.loaded;
+        if (!names) continue;
+        auto name = m.text(m.ptr(item, layout::item_name));
+        name.erase(0, name.rfind('/') + 1);
+        out.names += (out.names.empty() ? "" : ", ") + name;
+    }
+    return out;
+}
 } // namespace dingosdk::multiplayer
