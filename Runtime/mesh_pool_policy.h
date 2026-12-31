@@ -114,15 +114,6 @@ constexpr std::uint32_t raised_kb(std::uint32_t floor_kb, std::uint32_t fits_kb,
     return std::min(wanted, overlap_kb(std::min(free, left)));
 }
 
-// Ignore small increases to avoid changing the setting every frame. Take back even a small
-// increase as soon as there is no longer room for it beside the old pool.
-constexpr std::uint32_t while_leaving_kb(std::uint32_t floor_kb, std::uint32_t current_kb, std::uint32_t fits_kb,
-                                         std::uint32_t pool_kb, std::uint64_t free, std::uint64_t left) noexcept {
-    const auto kb = raised_kb(floor_kb, fits_kb, pool_kb, free, left);
-    constexpr std::uint32_t worth_it = 16 * 1024;
-    return kb < current_kb || kb >= current_kb + worth_it ? kb : current_kb;
-}
-
 // The memory there is as a pool is sized, in bytes: what the card lets the game use (`budget`, and as Windows gives it
 // `reported`: client_tick.cpp, budget_of), what of it is in use, with the pool in use (`pool_kb`) in it, and what RAM and
 // page file have left. `integrated`: integrated graphics under Windows; `limited` as in map_kb. `pool_seen`: whether that
@@ -195,8 +186,14 @@ constexpr std::uint32_t next_size(std::uint32_t floor_kb, std::uint32_t current_
     // If the driver stops answering, keep at most the map's part and respect the last reduction.
     if (!now.reported) return std::min({floor_kb, current_kb, overlap_kb(now.left)});
     const auto sure = now.sure();
-    const auto kb = while_leaving_kb(floor_kb, current_kb, custom_kb(mesh_bytes, sure), sure.pool_kb, sure.unused(), sure.left);
-    return now.pool_seen && !now.pool_kb ? std::min(current_kb, kb) : kb;
+    const auto kb = raised_kb(floor_kb, custom_kb(mesh_bytes, sure), sure.pool_kb, sure.unused(), sure.left);
+    if (kb <= current_kb) return kb;
+    if (now.pool_seen && !now.pool_kb) return current_kb;
+    // Ignore small increases to avoid changing the setting every frame, unless the map can now keep full detail.
+    constexpr std::uint32_t worth_it = 16 * 1024;
+    if (kb - current_kb >= worth_it) return kb;
+    const bool restores_detail = short_of_room(current_kb, mesh_bytes, now.limited) && !short_of_room(kb, mesh_bytes, now.limited);
+    return restores_detail ? kb : current_kb;
 }
 
 // Without a driver budget, use the card's size for the map alone. RAM and page file still have to hold both heaps.

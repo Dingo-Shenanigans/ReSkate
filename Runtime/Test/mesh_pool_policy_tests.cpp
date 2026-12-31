@@ -239,7 +239,7 @@ void from_one_map_to_the_next() {
     const auto initial = first(7200, 5600, old);
     auto current = initial;
     const auto measure = [&](std::uint64_t free) {
-        current = while_leaving_kb(initial, current, first(7200, 7200 - free, old), old, free * mb, plenty);
+        current = next_size(initial, current, 1909 * mb, {7200 * mb, (7200 - free) * mb, 7200 * mb, plenty, old});
         return current / 1024;
     };
     check(initial == old && measure(2800) == 2200 && measure(1950) == 1775, "give back an increase that no longer fits");
@@ -509,6 +509,38 @@ void when_something_else_sets_it() {
     for (unsigned state = 0; state <= 26; ++state) {
         check(!set_again(Stage::none, state) && !set_again(Stage::leaving, state), "not once the pool is there, nor on the map");
         check(set_again(Stage::making, state) == ((state >= 6 && state <= 13) || (state >= 16 && state <= 21)), "at every update from then on");
+    }
+}
+
+// The map needs just over 1570 MB. An extra 8 MB falls short and 12 MB lets it keep full detail.
+void a_small_increase_can_restore_detail() {
+    constexpr auto meshes = 700 * mb;
+    const auto before = card_with(1690, 1600);
+    Game game{{}};
+    Load load(game, meshes, before);
+    check(game.kb == 1562 * 1024, "the old heap leaves the map short");
+    load.update(game, leaving_level, card_with(1698, 1600));
+    check(game.kb == 1562 * 1024 && game.tried.size() == 1, "ignore a small increase that still falls short");
+    load.update(game, starting_server, card_with(1702, 1600));
+    check(game.kb == 1574 * 1024, "take a small increase that lets the map fit");
+    load.update(game, starting_server, card_with(1705, 1600));
+    check(game.tried.size() == 2, "ignore small increases again once the map fits");
+    load.update(game, waiting_for_server, card_with(3305, 0));
+    game.make_pool();
+    load.update(game, starting_level_load);
+    check(game.pool_kb == 1574 * 1024 && game.lod == "1.5", "the game keeps full detail");
+
+    for (const bool limited : {false, true}) {
+        const auto target = map_kb(meshes, limited);
+        auto exact = card_with(3500, 1600);
+        exact.limited = limited;
+        exact.usage = exact.budget - (target * 1024ull + spare);
+        check(next_size(stock_kb, target - 1, meshes, exact) == target, "even the last KiB counts");
+        exact.usage += 1024;
+        check(next_size(stock_kb, target, meshes, exact) == target - 1, "give it back as soon as it no longer fits");
+        exact.pool_kb = 0;
+        exact.usage = exact.budget - target * 2048ull;
+        check(next_size(stock_kb, target - 1, meshes, exact) == target - 1, "no growth after release");
     }
 }
 
@@ -1254,6 +1286,7 @@ int main() {
         from_one_map_to_the_next();
         when_the_game_does_not_take_it();
         when_something_else_sets_it();
+        a_small_increase_can_restore_detail();
         detail_goes_by_the_pool_there_is();
         detail_whoever_chose_the_size();
         a_load_that_does_not_come();
