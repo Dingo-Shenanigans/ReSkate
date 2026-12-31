@@ -690,12 +690,29 @@ void detail_whoever_chose_the_size() {
     later.make_pool();
     found.update(later, 8);
     check(!later.coarse() && later.pool_kb == all, "all of it, in full detail");
-    // And not known again at the last look.
-    Game lost{{}};
-    Load gone(lost, meshes, unknown);
-    gone.update(lost, 14, high);
-    gone.update(lost, 5, unknown);
-    check(lost.kb == stock_kb, "no more than the card's size without it");
+    // The driver answers just once before settlement. Keep the part that fit for the map,
+    // even if that was only half of 1500 + 544 MB. Give up any extra room for players.
+    const auto one_budget = [&](const Memory& budget, std::uint32_t measured, std::uint32_t part) {
+        Game lost{{}};
+        Load gone(lost, meshes, unknown);
+        gone.update(lost, leaving_level, budget);
+        check(lost.kb == measured, "what the one budget allows");
+        gone.update(lost, starting_server, unknown);
+        check(lost.kb == part, "only the map's measured share without another budget");
+        gone.update(lost, waiting_for_server, unknown);
+        check(lost.kb == part && lost.coarse() == (part < map_kb(meshes, false)), "detail by the share that fit");
+    };
+    one_budget(high, all, map_kb(meshes, false));
+    one_budget(card_with(4600, 0), all, map_kb(meshes, false));   // the first budget comes after the old pool goes
+    const auto low = card_with(1500, 544);
+    one_budget(low, 1022u * 1024, 1022u * 1024);
+    Game short_on_ram{{}};
+    Load limited_by_ram(short_on_ram, meshes, unknown);
+    limited_by_ram.update(short_on_ram, leaving_level, high);
+    auto tight = unknown;
+    tight.left = 1024 * mb;
+    limited_by_ram.update(short_on_ram, waiting_for_server, tight);
+    check(short_on_ram.kb == 896 * 1024 && short_on_ram.coarse(), "the measured share still has to fit in RAM and page file");
     // A card whose size gives the map all it needs, and little of it free: no more than with the budget all along.
     constexpr std::uint32_t by_size = 3584u * 1024u;
     auto no_budget = unknown;
@@ -706,7 +723,6 @@ void detail_whoever_chose_the_size() {
     no_budget.left = 900 * mb;
     fallback.update(constrained, waiting_for_server, no_budget);
     check(constrained.kb == 772 * 1024 && constrained.coarse(), "check that again at settlement");
-    const auto low = card_with(1500, 544);
     // Waiting for server is the last chance to catch a budget, even within the 200 ms between retries.
     for (const unsigned delay : {16u, 100u, 199u, 200u}) {
         Game quick{{}};
@@ -1155,7 +1171,7 @@ void a_size_that_was_short_for_a_reason_that_ended() {
         run.update(game, starting_server, still);
         check(game.kb == 2072 * 1024, "with what that heap gives back");
         run.update(game, starting_server, held);
-        check(game.kb / 1024 == 1499 && short_of_room(game.kb, meshes, false), "not counted on once it is given up");
+        check(game.kb == needs, "only the map's own part of it once it is given up");
         return run;
     };
     for (const int updates : {0, 1, 4}) {   // more in which it is still held, before the size is settled and after
@@ -1163,12 +1179,23 @@ void a_size_that_was_short_for_a_reason_that_ended() {
         auto run = load(game);
         for (int i = 0; i < updates; ++i) run.update(game, i < 2 ? starting_server : waiting_for_server, held);
         run.update(game, waiting_for_server, with(4144, 0));
-        check(game.kb == needs && !game.coarse(), "the map has its own part back, and no more");
+        check(game.kb == needs && !game.coarse(), "the other players' room does not come back");
         run.update(game, waiting_for_server, with(4144, 0));
         run.update(game, 7);
         game.make_pool();
         run.update(game, starting_level_load);
         check(game.pool_kb == needs && game.lod == "1.5", "in full detail");
+    }
+    // From a big custom map, whose heap leaves too little beside it.
+    for (const int updates : {1, 4}) {
+        Game game{{}};
+        Load run(game, meshes, with(1500, whole(1872 * 1024)));
+        check(game.kb == 1372 * 1024, "what fits beside that heap");
+        for (int i = 0; i < updates; ++i) run.update(game, i < 2 ? starting_server : waiting_for_server, with(1500, 0));
+        run.update(game, waiting_for_server, with(1500, 0));
+        check(game.kb == 1372 * 1024 && game.coarse(), "no less while the GPU still holds it");
+        run.update(game, waiting_for_server, with(3396, 0));
+        check(game.kb == needs && !game.coarse(), "the map's own part once it has let go");
     }
     // Something else takes memory meanwhile. It stays lowered when that comes back.
     auto low_commit = held;
@@ -1215,6 +1242,127 @@ void a_size_that_was_short_for_a_reason_that_ended() {
                                         kb = next;
                                     }
                                 }
+}
+
+// A big map after one of the game's own, by a player's log (2026-12-31, an 8 GB card): 501 MB of meshes, 288 MB free as it was
+// asked for and 1202 MB at the last look at the last map's pool. The map got 866 MB of the 1272 it needs, and there was room.
+void the_map_keeps_its_part_as_the_heap_goes() {
+    constexpr std::uint64_t meshes = 501 * mb;
+    const auto with = [](std::uint64_t free, std::uint32_t pool_mb) {
+        constexpr std::uint64_t budget = 7256 * mb;
+        return Memory{budget, budget - free * mb, budget, 18907 * mb, pool_mb * 1024};
+    };
+    const auto needs = map_kb(meshes, false);
+    check(needs / 1024 == 1271, "what it needs");
+    constexpr std::uint32_t part = 873 * 1024;   // half of what is free with the last pool gone
+    // For a map needing 820 MB, the difference between 873 and 601 MB decides the level of detail.
+    constexpr auto smaller = 200 * mb;
+    const auto full_detail = map_kb(smaller, false);
+    Game game_with_room{{}};
+    Load medium(game_with_room, smaller, with(288, 544));
+    medium.update(game_with_room, leaving_level, with(1202, 544));
+    check(game_with_room.kb == part && full_detail / 1024 == 820, "room for the map and some players");
+    medium.update(game_with_room, starting_server, with(1202, 0));
+    medium.update(game_with_room, waiting_for_server);
+    check(game_with_room.kb == full_detail && !game_with_room.coarse(), "give up just the extra room for players");
+    game_with_room.make_pool();
+    medium.update(game_with_room, starting_level_load);
+    check(game_with_room.pool_kb == full_detail && !game_with_room.coarse(), "the map still has full detail");
+
+    for (const bool known : {true, false})   // its meshes
+        for (const int held : {1, 3, 8}) {   // updates in which the GPU still holds the heap the game has given up
+            Game game{{}};
+            Load run(game, known ? meshes : 0, with(288, 544));
+            check(game.kb == stock_kb, "a full card as it is asked for");
+            run.update(game, leaving_level, with(1202, 544));
+            check(game.kb == part, "what there is room for as the last map goes");
+            for (int i = 0; i < held; ++i) run.update(game, i < 2 ? starting_server : waiting_for_server, with(1202, 0));
+            for (const unsigned state : {6u, 6u, 7u}) run.update(game, state);
+            game.make_pool();
+            run.update(game, starting_level_load);
+            check(game.pool_kb == part && game.coarse() == known, "not less for the heap that is about to go");
+
+            // What takes memory meanwhile still counts, and it stays so.
+            Game less{{}};
+            Load tight(less, known ? meshes : 0, with(288, 544));
+            tight.update(less, starting_server, with(1202, 544));
+            tight.update(less, starting_server, with(1202, 0));
+            tight.update(less, waiting_for_server, with(700, 0));
+            check(less.kb == 572 * 1024, "it has to fit beside what is there");
+            tight.update(less, waiting_for_server, with(1746, 0));
+            check(less.kb == 572 * 1024, "and does not come back");
+            // Nor does a look without an answer from the driver take it.
+            Game silent{{}};
+            Load missed(silent, known ? meshes : 0, with(288, 544));
+            missed.update(silent, starting_server, with(1202, 544));
+            missed.update(silent, starting_server, Memory{0, 0, 0, 18907 * mb, 0});
+            check(silent.kb == part, "kept without a budget");
+            missed.update(silent, waiting_for_server, with(1202, 0));
+            check(silent.kb == part, "and with the next one");
+        }
+
+    // With room for others besides, only that is taken back.
+    Game roomy{{}};
+    Load all(roomy, meshes, with(2796, 544));
+    all.update(roomy, starting_server, with(3727, 544));
+    check(roomy.kb == with_players_kb(needs, false), "room for everyone");
+    all.update(roomy, starting_server, with(2600, 0));
+    check(roomy.kb == 1300 * 1024, "nothing counted on for the others");
+    all.update(roomy, waiting_for_server, with(2000, 0));
+    check(roomy.kb == needs && !roomy.coarse(), "but the map has all it needs");
+
+    // The last map was one of the game's own with room for others: that pool is in the way for longer than the size is measured.
+    Game after{{}};
+    Load beside(after, meshes, with(0, 1144));
+    beside.update(after, leaving_level, with(602, 1144));
+    beside.update(after, waiting_for_server, with(602, 0));
+    check(after.kb == stock_kb && after.coarse(), "the game's own size on a full card");
+}
+
+// A Mac with 16 GB, of whose RAM Wine gives only the free pages as left. The map gets what it did before those counted, and
+// only the other players' room goes by them.
+void a_mac_has_more_ram_than_wine_says() {
+    const auto mac = [](std::uint64_t free, std::uint64_t left, std::uint32_t pool_mb, bool reported = true) {
+        constexpr std::uint64_t budget = 11800 * mb;
+        Memory now{0, 0, 0, left * mb, pool_mb * 1024, false, true, true, true};
+        if (reported) now.budget = now.reported = budget, now.usage = budget - free * mb;
+        return now;
+    };
+    // The card only has room for the full map later in the load. Wine still reports 1 GB of free pages.
+    for (const std::uint32_t pool : {1600u, 0u}) {
+        Game late{{}};
+        Load run(late, 1909 * mb, mac(1024, 1024, 1600));
+        check(late.kb == 896 * 1024, "limited by video memory at first");
+        run.update(late, starting_server, mac(4096, 1024, pool));
+        run.update(late, waiting_for_server, mac(4096, 1024, 0));
+        check(late.kb == most_shared_kb && !late.coarse(), "the map can grow as video memory comes back");
+    }
+    for (const std::uint64_t meshes : {own_map, 53 * mb, 700 * mb, 1909 * mb}) {
+        const auto needs = map_kb(meshes, true);
+        for (const std::uint64_t left : {0, 300, 1024, 1400, 1800})
+            for (const bool reported : {true, false}) {
+                Game game{{}};
+                Load run(game, meshes, mac(4000, left, 544, reported), {}, 0, 2048 * 1024);
+                check(game.kb == needs, "all the map needs as it is asked for");
+                run.update(game, leaving_level, mac(4000, left, 544, reported));
+                run.update(game, starting_server, mac(4000, left, 0, reported));
+                for (const unsigned state : {6u, 6u, 6u, 7u}) run.update(game, state);
+                game.make_pool();
+                run.update(game, starting_level_load);
+                check(game.pool_kb == needs && !game.coarse(), "and to the end");
+            }
+        // Room for others only by what Wine gives as left, 2 GB kept.
+        const auto roomy = first_size(meshes, mac(4000, 6000, 544));
+        check(roomy.kb == with_players_kb(needs, true) && roomy.floor_kb == needs, "all of their room");
+        check(next_size(roomy.floor_kb, roomy.kb, meshes, mac(4000, 1800, 0)) == needs, "taken back, and nothing of the map's part");
+        // Video memory counts as on any card.
+        const auto tight = first_size(meshes, mac(900, 300, 1600));
+        check(tight.kb == std::min(needs, 772u * 1024), "what fits beside the last pool");
+        // A Steam Deck's RAM is what it says.
+        auto deck = mac(4000, 700, 544);
+        deck.free_pages_only = false;
+        check(first_size(meshes, deck).kb == std::min(needs, 572u * 1024), "it has to fit there");
+    }
 }
 
 // A card whose memory is the PC's RAM, and nothing known of the map, of the budget, or of either.
@@ -1580,6 +1728,8 @@ int main() {
         memory_that_goes_while_waiting_for_the_server();
         ram_counts_between_two_tries_of_the_driver();
         a_size_that_was_short_for_a_reason_that_ended();
+        the_map_keeps_its_part_as_the_heap_goes();
+        a_mac_has_more_ram_than_wine_says();
         the_shared_memory_limit_without_a_budget();
         the_new_pool_is_looked_for();
         a_change_of_detail_that_fails();
