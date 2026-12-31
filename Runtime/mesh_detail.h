@@ -5,12 +5,14 @@
 #include <string>
 
 // Mesh.GlobalLodScale, which the graphics quality sets (1 to 1.5) and multiplies the distances a mesh changes to a coarser
-// level of detail at. It is lowered to 1 while a custom map's meshes do not fit the pool there is for them, so coarser
+// level of detail at. It is lowered to about 1 while a custom map's meshes do not fit the pool there is for them, so coarser
 // levels take over sooner and less of the map has to be in the pool at once (client_tick.cpp, lod_scale). The game's value
 // is put back for the next map that fits.
 namespace dingosdk::mesh_detail {
-inline constexpr float lowered = 1.0F;
-inline constexpr char lowered_text[] = "1";
+// Not 1 itself, which a graphics quality has as its own: one that was chosen while ours was set could not be told from ours,
+// and the next map put back the value of the quality before it.
+inline constexpr float lowered = 1.001F;
+inline constexpr char lowered_text[] = "1.001";
 // 0 when there is no number in it.
 inline float value_of(const std::string& text) {
     const auto at = text.find_first_of("0123456789.");
@@ -41,7 +43,7 @@ struct Detail {
                 ours = set(std::string(lowered_text));
                 return {!ours ? Did::failed : before ? Did::nothing : Did::lowered, *own};
             }
-            if (value < lowered) {   // coarser than ours already
+            if (value < lowered) {   // as coarse as ours by itself, or coarser
                 own.reset();
                 ours = false;
             } else if (own && !ours) {

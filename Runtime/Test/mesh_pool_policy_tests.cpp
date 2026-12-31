@@ -13,7 +13,7 @@
 
 namespace {
 using namespace dingosdk::mesh_pool_policy;
-using dingosdk::mesh_detail::Detail;
+using dingosdk::mesh_detail::Detail, dingosdk::mesh_detail::lowered_text;
 void check(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
 
 constexpr std::uint64_t mb = 1ull << 20, gb = 1ull << 30;
@@ -293,7 +293,7 @@ struct Game {
         if (unreadable > 0) { --unreadable; return std::nullopt; }
         return pool_kb;
     }
-    bool coarse() const { return lod == "1"; }   // coarser levels of detail from nearer
+    bool coarse() const { return lod == lowered_text; }   // coarser levels of detail from nearer
     void graphics_quality() { kb = stock_kb; }   // its script sets the game's own size whenever settings are applied
     void make_pool() { pool_kb = kb; }
 };
@@ -308,15 +308,17 @@ struct Load {
     PoolSize size{};
     PoolLook new_pool{};
     Stage stage = Stage::leaving;
-    // `last`: the detail as the map before left it. `chosen_kb`: the size set in the launcher.
-    Load(Game& game, std::uint64_t mesh_bytes, const Memory& now, const Detail& last = {}, std::uint32_t chosen_kb = 0)
+    // `last`: the detail as the map before left it. `chosen_kb`: the size set in the launcher. `card_kb`: the size by the
+    // card's, for when no budget is reported (0: a card of 8 GB or less).
+    Load(Game& game, std::uint64_t mesh_bytes, const Memory& now, const Detail& last = {}, std::uint32_t chosen_kb = 0,
+         std::uint32_t card_kb = 0)
         : meshes(mesh_bytes), detail(last), automatic(!chosen_kb), by_budget(automatic && now.reported) {
         if (by_budget) {
             const auto first = first_size(meshes, now);
             floor_kb = first.floor_kb;
             size.wanted_kb = first.kb;
         } else {
-            floor_kb = automatic ? by_card_kb(0, meshes, false) : 0;   // (an 8 GB card)
+            floor_kb = automatic ? by_card_kb(card_kb, meshes, false) : 0;
             size.wanted_kb = automatic ? floor_kb : chosen_kb;
         }
         size.put(game);
@@ -340,7 +342,10 @@ struct Load {
         game.ms += 16;
         switch (step(stage, state)) {
         case Step::measure:
-            if (automatic && now.reported) by_budget = true;
+            if (automatic && now.reported && !by_budget) {
+                by_budget = true;
+                floor_kb = late_floor_kb(floor_kb, meshes, now);
+            }
             if (by_budget) size.measured(next_size(floor_kb, size.wanted_kb, meshes, now), game);
             break;
         case Step::settle:
@@ -494,7 +499,7 @@ void detail_goes_by_the_pool_there_is() {
 
     // Taken: the game's own detail is back as the size is settled, and stays.
     Game fine{{}};
-    fine.lod = "1";
+    fine.lod = lowered_text;
     Load good(fine, meshes, low, lowered);
     good.update(fine, 14, high);
     check(fine.coarse(), "that of the last map while it goes");
@@ -564,7 +569,7 @@ void detail_goes_by_the_pool_there_is() {
 
     // From a map that was coarser to one with room: not before the game has its size, or has a pool that will do.
     Game next{{0, 1, 2}, first};
-    next.lod = "1";
+    next.lod = lowered_text;
     Load small(next, 53 * mb, high, lowered);
     check(next.coarse(), "as it is asked for");
     small.update(next, 6);
@@ -625,6 +630,35 @@ void detail_whoever_chose_the_size() {
     gone.update(lost, 14, high);
     gone.update(lost, 5, unknown);
     check(lost.kb == stock_kb, "no more than the card's size without it");
+    // A card whose size gives the map all it needs, and little of it free: no more than with the budget all along.
+    constexpr std::uint32_t by_size = 3584u * 1024u;
+    const auto low = card_with(1500, 544);
+    for (const auto& then : {low, unknown}) {
+        Game big{{}};
+        Load full(big, meshes, unknown, {}, 0, by_size);
+        check(big.kb == map_kb(meshes, false), "all it needs, as far as that is known");
+        full.update(big, 14, unknown);
+        check(big.kb == map_kb(meshes, false), "still");
+        full.update(big, 14, low);
+        full.update(big, 5, then);
+        check(big.kb == first_size(meshes, low).floor_kb && big.kb < map_kb(meshes, false), "half of what is free");
+        full.update(big, 6);
+        big.make_pool();
+        full.update(big, 8);
+        check(big.coarse() && big.pool_kb == big.kb, "and the detail that goes with it");
+    }
+    Game roomy{{}};
+    Load more(roomy, meshes, unknown, {}, 0, by_size);
+    more.update(roomy, 14, low);
+    more.update(roomy, 5, high);
+    check(roomy.kb == all, "all of it once there is room");
+    for (const std::uint64_t of : {0ull, 53ull, 700ull, 5000ull})
+        for (std::uint64_t free = 0; free <= 7200; free += 450)
+            for (const std::uint32_t card : {0u, 2048u * 1024u, by_size}) {
+                const auto now = card_with(free, 544);
+                const auto by_card_size = by_card_kb(card, of * mb, false), late = late_floor_kb(by_card_size, of * mb, now);
+                check(late >= stock_kb && late <= by_card_size && late <= first_size(of * mb, now).floor_kb, "never more than either");
+            }
 }
 
 // A load that was asked for and does not come changes nothing of the map that is played on.
@@ -635,7 +669,7 @@ void a_load_that_does_not_come() {
         for (const std::uint64_t meshes : {0ull, 53ull, 700ull, 5000ull})
             for (const auto& now : {low, high, Memory{}}) {
                 Game game{{}};
-                if (was_coarse) game.lod = "1";
+                if (was_coarse) game.lod = lowered_text;
                 Load load(game, meshes * mb, now, was_coarse ? Detail{true, "1.5", true} : Detail{});
                 for (int i = 0; i < 5; ++i) {
                     for (const unsigned state : {13u, 13u, 21u, 13u}) load.update(game, state, now);
@@ -883,7 +917,7 @@ void a_change_of_detail_that_fails() {
 
         // Put back once there is room.
         Game roomy{{}};
-        roomy.lod = "1";
+        roomy.lod = lowered_text;
         Load restore(roomy, meshes, low, Detail{true, "1.5", true});
         restore.update(roomy, 14, high);
         roomy.lod_fails = failing;
@@ -916,6 +950,26 @@ void a_change_of_detail_that_fails() {
     run.every_2_seconds(quality);
     check(quality.lod == "1.4", "and left alone from then on");
 
+    // One whose own value is 1 is chosen while ours is set: that is the one that stays, not the one before it.
+    {
+        using namespace dingosdk::mesh_detail;
+        check(value_of(lowered_text) == lowered && lowered > value_of("1") && lowered < 1.01F, "as good as 1, and told from it");
+    }
+    for (const bool seen : {false, true}) {
+        Game weaker{{}};
+        Load on(weaker, meshes, low);
+        on.update(weaker, 6);
+        check(weaker.coarse() && on.detail.own == "1.5", "lowered");
+        weaker.lod = "1";
+        if (seen) {
+            on.every_2_seconds(weaker);
+            check(weaker.lod == "1" && !on.detail.own, "as coarse by itself");
+        }
+        on.want(weaker, false);
+        on.every_2_seconds(weaker);
+        check(weaker.lod == "1" && !on.detail.own, "nor is the last one's put back for the next map");
+    }
+
     // As low by itself: nothing to do, until the graphics quality raises it.
     Game plain{{}};
     plain.lod = "1";
@@ -937,12 +991,12 @@ void a_change_of_detail_that_fails() {
     const auto apply = [&] {
         return detail.apply([&] { return value; }, [&](const std::string& to) { value = to; return honest; }).did;
     };
-    check(apply() == Did::failed && value == "1" && detail.own == "1.5", "the game's value is kept all the same");
+    check(apply() == Did::failed && value == lowered_text && detail.own == "1.5", "the game's value is kept all the same");
     check(apply() == Did::lowered && apply() == Did::nothing, "found to be lowered");
     value.reset();
     detail.coarser = false;
     check(apply() == Did::failed && !value && detail.own == "1.5", "not touched while it cannot be read");
-    value = "1";
+    value = lowered_text;
     check(apply() == Did::failed && value == "1.5" && detail.own == "1.5", "put back, but said to have failed");
     check(apply() == Did::restored && value == "1.5" && !detail.own, "found to be back");
     honest = true;

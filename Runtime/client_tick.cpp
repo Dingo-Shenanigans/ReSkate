@@ -457,7 +457,8 @@ struct MeshPoolLoad {
     mesh_pool::policy::Stage stage{};
     bool automatic{};              // a custom map's, of no size that was chosen: measured again while the last map goes
     bool by_budget{};              // and the budget was reported for it, by which it is sized from what is free
-    std::uint64_t next_budget{};   // while it was not, when to ask for it again
+    bool no_budget{};              // it was not when it was last asked for
+    std::uint64_t next_budget{};   // and when to ask for it again then
     std::uint64_t mesh_bytes{};    // the map's own meshes, every level of detail (reskate-map-meshes.json), 0 when not known
     std::uint32_t first_kb{};      // the size set as it was asked for
     std::uint32_t floor_kb{};      // and the map's own part of that, which it keeps (mesh_pool_policy.h, first_size)
@@ -547,7 +548,8 @@ void apply() {
             [](const std::string& to) { return !dingosdk::change_named_setting(setting, to, false).starts_with("error: "); });
         if (did == Did::lowered)
             dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
-                "Mesh detail: coarser levels from nearer for this map ({} {} -> 1): {}.", setting, value, reason);
+                "Mesh detail: coarser levels from nearer for this map ({} {} -> {}): {}.", setting, value,
+                dingosdk::mesh_detail::lowered_text, reason);
         else if (did == Did::restored)
             dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
                 "Mesh detail: {} back to {}.", setting, value);
@@ -651,16 +653,20 @@ void mesh_pool_while_leaving() {
     const auto pool = mesh_pool::in_use();
     if (pool && !pool->whole_kb) return;   // given up
     const auto& card = mesh_pool_card();
-    // A budget that was not reported as the load was asked for may be by now. Asking again takes a new DXGI factory
-    // (budget_of), so that is not done at every update.
+    // A budget that was not reported, as the load was asked for or at the last look, may be by now. Asking again takes a new
+    // DXGI factory (budget_of), so that is not done at every update.
     const auto now_ms = GetTickCount64();
-    if (!load.by_budget && now_ms < load.next_budget) return;
-    load.next_budget = now_ms + 200;
+    if (load.no_budget && now_ms < load.next_budget) return;
     const auto budget = mesh_pool::budget_of(card);
-    if (budget) load.by_budget = true;
-    if (!load.by_budget) return;
+    load.no_budget = !budget;
+    load.next_budget = now_ms + 200;
+    if (!budget && !load.by_budget) return;
     // (With none any more there is nothing to say that more than the map's own part still fits.)
     const auto now = mesh_pool_memory(card, budget.value_or(mesh_pool::Budget{}), pool);
+    if (!load.by_budget) {
+        load.by_budget = true;
+        load.floor_kb = mesh_pool::policy::late_floor_kb(load.floor_kb, load.mesh_bytes, now);
+    }
     load.looked = true;
     load.last_seen = pool.has_value();
     load.budget = now.allowed();
@@ -677,8 +683,9 @@ void mesh_pool_settled() {
     const auto wanted_kb = mesh_pool_size.wanted_kb;
     if (load.by_budget) {
         const auto seen = load.looked
-            ? std::format("{} MB free of a {} MB budget and {} in the last map's pool; {} MB of RAM and page file left",
-                          load.free >> 20, load.budget >> 20,
+            ? std::format("{} and {} in the last map's pool; {} MB of RAM and page file left",
+                          load.no_budget ? std::string("no budget reported any more")
+                                         : std::format("{} MB free of a {} MB budget", load.free >> 20, load.budget >> 20),
                           load.last_seen ? std::format("{} MB", load.last_kb / 1024) : std::string("an unknown size"), load.left >> 20)
             : std::string("not measured while it left");
         // (Less than at first too: the other players' room is taken back when it no longer fits.)

@@ -174,6 +174,12 @@ constexpr std::uint32_t by_card_kb(std::uint32_t card_kb, std::uint64_t mesh_byt
     const auto kb = std::max(card_kb, stock_kb);
     return mesh_bytes ? std::min(kb, map_kb(mesh_bytes, limited)) : kb;
 }
+// The map's own part from then on. By the card's size (`floor_kb`) it says nothing of what is free, so it is no more than it
+// would have been with the budget as the load was asked for. Nor is it raised: with part of the last map gone, half of what
+// is free can be more than there is room for beside its pool, and what does fit there comes with next_size.
+constexpr std::uint32_t late_floor_kb(std::uint32_t floor_kb, std::uint64_t mesh_bytes, const Memory& now) noexcept {
+    return std::min(floor_kb, first_size(mesh_bytes, now).floor_kb);
+}
 
 // What there is to do about the pool of a load that was asked for, by the client's state (client_state.h) after each of
 // its updates: measure again while the last map goes (Leaving level, Starting server), have the size settled from Waiting
