@@ -48,8 +48,9 @@ constexpr std::uint32_t map_kb(std::uint64_t mesh_bytes, bool limited) noexcept 
 // those two was not measured, nor for more players than that. Outside a session too: the pool is only made as a map loads,
 // and hosting on the map being played, or joining a server that is on it, does not load it again.
 // A map loads without it, so unlike what the map needs it is only given as far as there is room for it (first_size). A
-// limited card has it within most_shared_kb: a map with 53 MB of meshes gets 1147 MB there, where it got 547, and one that
-// is at that limit already no more.
+// limited card has it within most_shared_kb: a map with 53 MB of meshes gets up to 1147 MB there, where it got 547, and one
+// that is at that limit already no more. On a Mac there is seldom room for it by what is counted here: of its RAM Wine may
+// give only the free pages as left, 1 to 1.8 GB on one with 16 GB (client_tick.cpp, budget_of).
 inline constexpr std::uint32_t players_kb = 600u * 1024u;
 constexpr std::uint32_t with_players_kb(std::uint32_t map_kb, bool limited) noexcept {
     return std::min(map_kb + players_kb, limited ? most_shared_kb : most_kb);
@@ -198,6 +199,12 @@ constexpr Step step(Stage stage, unsigned state) noexcept {
     if (stage == Stage::leaving && state >= waiting_for_server && state < level_active) return Step::settle;
     if (stage == Stage::making && in_level(state)) return Step::look;
     return Step::nothing;
+}
+// The stage once the load has ended. One that did not come has no pool to be measured or looked at: the next one made is
+// another map's. One that came without an update in which its size was settled is looked at all the same.
+constexpr Stage ended(Stage stage, bool came) noexcept {
+    if (!came) return Stage::none;
+    return stage == Stage::leaving ? Stage::making : stage;
 }
 // Whether the size is set again at this update, whatever became of the last try: from when it is settled until the new pool
 // is there, which takes the setting as it is by then, some 30 ms later. Setting it reads it first, so this also undoes what

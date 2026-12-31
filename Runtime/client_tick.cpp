@@ -1759,11 +1759,7 @@ void update_model(std::uintptr_t client, TickState& frame) {
                         : (timed_out ? "Level load timed out: " : "Level load did not complete: ") + r.last_request,
                     matched ? dingosdk::ConsoleSeverity::success : dingosdk::ConsoleSeverity::warning);
                 r.requests.finish_load();
-                // (A load that does not come has no pool to be measured or looked at: the next one made is another map's.
-                // One that came without an update in which its size was settled is looked at all the same.)
-                if (!settled) mesh_pool_load.stage = mesh_pool::policy::Stage::none;
-                else if (mesh_pool_load.stage == mesh_pool::policy::Stage::leaving)
-                    mesh_pool_load.stage = mesh_pool::policy::Stage::making;
+                mesh_pool_load.stage = mesh_pool::policy::ended(mesh_pool_load.stage, settled);
                 dingosdk::loading_screen::cancel();
             }
         }

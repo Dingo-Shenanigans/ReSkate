@@ -152,6 +152,14 @@ void their_room_has_to_fit() {
     check(kept.kb == 872 * 1024 && over(kept.kb, low) == kept_free, "2 GB left to the byte");
     const auto lowered = next_size(roomy.floor_kb, roomy.kb, small, low);
     check(roomy.kb > lowered && lowered == kept.kb && over(lowered, low) == kept_free, "and when a larger size is reduced");
+    // A Steam Deck with 4 GB of RAM and swap left, and a Mac with the 1.8 GB that Wine gives as left on one of 16 GB.
+    const auto on_limited = [&](std::uint64_t left) {
+        auto now = with(2750, 544, left);
+        now.limited = true;
+        return first_size(small, now).kb;
+    };
+    check(on_limited(4 * gb) == with_players_kb(map_kb(small, true), true), "all of their room on the one");
+    check(on_limited(1800 * mb) == map_kb(small, true), "and on the other the map's own part, as before");
     // No room at all beside the last pool: the map is all there, and keeps its levels of detail.
     const auto none = first_size(small, with(300, 1600, plenty));
     check(none.kb == alone && none.floor_kb == alone && fits_map(none.kb), "the map fits and they do not");
@@ -332,6 +340,7 @@ struct Load {
                                          [&](const std::string& value) { return game.set_lod(value); });
         if (result.did != Detail::Did::nothing) said.push_back(result.did);
     }
+    void end(bool came) { stage = ended(stage, came); }
     // What is done every 2 seconds besides, wherever the client is.
     void every_2_seconds(Game& game) {
         game.ms += 2000;
@@ -480,6 +489,9 @@ void when_something_else_sets_it() {
             check(any.pool_kb == fits, "the pool is of the size wanted");
         }
 
+    for (const auto stage : {Stage::none, Stage::leaving, Stage::making}) check(ended(stage, false) == Stage::none, "no load, no pool");
+    check(ended(Stage::none, true) == Stage::none && ended(Stage::leaving, true) == Stage::making && ended(Stage::making, true) == Stage::making,
+          "looked at until its pool was seen");
     for (unsigned state = 0; state <= 26; ++state) {
         check(!set_again(Stage::none, state) && !set_again(Stage::leaving, state), "not once the pool is there, nor on the map");
         check(set_again(Stage::making, state) == ((state >= 6 && state <= 13) || (state >= 16 && state <= 21)), "at every update from then on");
@@ -518,6 +530,17 @@ void detail_goes_by_the_pool_there_is() {
     tight.make_pool();
     less.update(tight, 8);
     check(tight.coarse() && tight.pool_kb == first && less.stage == Stage::none, "and with the pool it made");
+
+    // There before any update in which its size was settled.
+    Game at_once{{}};
+    Load jumped(at_once, meshes, low);
+    jumped.update(at_once, 14, low);
+    at_once.make_pool();
+    jumped.update(at_once, 13);
+    check(!at_once.coarse() && jumped.stage == Stage::leaving, "not known to be there yet");
+    jumped.end(true);
+    jumped.update(at_once, 13);
+    check(at_once.coarse() && jumped.stage == Stage::none, "by the pool it made all the same");
 
     // Not taken until the pool is there, which is of the first size then.
     Game never{{1, 2, 3, 4}};
@@ -677,7 +700,7 @@ void a_load_that_does_not_come() {
                 }
                 check(load.said.empty() && game.coarse() == was_coarse, "as detailed as it was");
                 check(load.detail.own.has_value() == was_coarse, "with the game's own value kept");
-                load.stage = Stage::none;   // the load is given up
+                load.end(false);   // given up
                 for (const unsigned state : {13u, 21u, 14u, 5u, 6u, 8u, 13u}) load.update(game, state, now);
                 check(load.said.empty() && game.coarse() == was_coarse, "nor by whatever comes after");
             }
