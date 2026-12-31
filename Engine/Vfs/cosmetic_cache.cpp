@@ -274,7 +274,8 @@ bool decode_item_blob(std::span<const std::byte> blob,
 bool save_item_blob(const std::string& item_lower,
                     std::span<const std::byte> blob,
                     fs::path& out_path,
-                    std::string& error) {
+                    std::string& error,
+                    std::string_view mod_folder) {
     const std::string key = sanitize_key(ascii_lower(item_lower));
     std::error_code ec;
     const fs::path root = items_root();
@@ -301,8 +302,24 @@ bool save_item_blob(const std::string& item_lower,
             return false;
         }
     }
+    const fs::path mod_path = root / (key + ".mod");
+    if (!mod_folder.empty()) {
+        write_file_text(mod_path, std::string(mod_folder));
+    } else {
+        fs::remove(mod_path, ec);
+    }
     out_path = final_path;
     return true;
+}
+
+std::string find_cached_item_mod(const std::string& item_lower) {
+    if (item_lower.empty()) return {};
+    const std::string key = sanitize_key(ascii_lower(item_lower));
+    std::string raw;
+    if (!read_file_text(items_root() / (key + ".mod"), raw)) return {};
+    while (!raw.empty() && (raw.back() == '\r' || raw.back() == '\n' || raw.back() == ' ' || raw.back() == '\t'))
+        raw.pop_back();
+    return raw;
 }
 
 std::optional<fs::path> find_cached_item(const std::string& item_lower) {
@@ -320,6 +337,7 @@ std::optional<fs::path> find_cached_item(const std::string& item_lower) {
         std::ifstream in(file, std::ios::binary);
         if (!in || !in.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()))) {
             fs::remove(file, ec);
+            fs::remove(items_root() / (key + ".mod"), ec);
             return std::nullopt;
         }
     }
@@ -327,6 +345,7 @@ std::optional<fs::path> find_cached_item(const std::string& item_lower) {
     std::memcpy(&ver, hdr.data() + 4, 4);
     if (std::memcmp(hdr.data(), "RCOS", 4) != 0 || (ver != 9 && ver != 10)) {
         fs::remove(file, ec);
+        fs::remove(items_root() / (key + ".mod"), ec);
         return std::nullopt;
     }
     fs::last_write_time(file, fs::file_time_type::clock::now(), ec);
@@ -388,6 +407,9 @@ std::size_t evict_to_cap(std::uint64_t max_bytes) {
         if (total <= max_bytes) break;
         fs::remove(f.path, ec);
         if (!ec) {
+            fs::path mod_path = f.path;
+            mod_path.replace_extension(".mod");
+            fs::remove(mod_path, ec);
             total = total >= f.size ? (total - f.size) : 0;
             ++removed;
         }
@@ -409,6 +431,8 @@ std::size_t clear_cache(std::uint64_t* freed_bytes) {
                 ++removed;
                 if (freed_bytes) *freed_bytes += sz;
             }
+        } else if (entry.is_regular_file(ec) && entry.path().extension() == ".mod") {
+            fs::remove(entry.path(), ec);
         } else if (entry.is_directory(ec)) {
             const auto sz = directory_bytes(entry.path());
             fs::remove_all(entry.path(), ec);

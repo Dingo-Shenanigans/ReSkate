@@ -124,6 +124,8 @@ struct PendingLoad {
     std::string label;
     fs::path dir; // empty -> Mods/<label>
     bool is_cached{};
+    int retry_count{};
+    std::uint64_t retry_after_ms{};
 };
 std::mutex queue_mutex;
 std::vector<PendingLoad> pending_loads;
@@ -131,7 +133,9 @@ std::vector<std::string> pending_wears;
 
 struct PendingMount {
     std::string mod_folder;
+    fs::path explicit_dir;
     bool is_cached{};
+    int retry_count{};
     std::string sb_name;
     void* streamer_mgr{};
     std::array<std::uint64_t, 4> handle_out{};
@@ -141,6 +145,7 @@ struct PendingMount {
     std::vector<std::string> collection_names;
     std::vector<std::string> bundle_ref_names;
     std::uint64_t start_tick_ms{};
+    std::uint64_t last_kick_ms{};
 };
 std::vector<PendingMount> pending_mounts;
 
@@ -512,7 +517,7 @@ fb::Sha1 compute_sha1(std::span<const std::byte> data) noexcept {
     return out;
 }
 
-std::string load_mod_from_dir(const std::string& mod_folder, const fs::path& explicit_dir, bool is_cached) {
+std::string load_mod_from_dir(const std::string& mod_folder, const fs::path& explicit_dir, bool is_cached, int retry_count = 0) {
     if (!hooked.load(std::memory_order_acquire) || !original_load.load(std::memory_order_acquire))
         return "error: collection loader hook is not active.";
     CapturedLoader snap;
@@ -1199,13 +1204,17 @@ std::string load_mod_from_dir(const std::string& mod_folder, const fs::path& exp
         }
 
         alignas(16) std::array<std::byte, 0x80> req_buf{};
-        init_req(req_buf.data(), pinned_bname->c_str(), 0, 0);
+        init_req(req_buf.data(), pinned_bname->c_str(), 0xFFFFu, 0);
         const std::uint32_t alloc_fresh_comp = 2;
         std::memcpy(req_buf.data() + 0x2c, &alloc_fresh_comp, sizeof(alloc_fresh_comp));
+        const std::uint8_t high_prio = 0xFEu;
+        std::memcpy(req_buf.data() + 0x35, &high_prio, sizeof(high_prio));
 
         PendingMount pm;
         pm.mod_folder = mod_folder;
+        pm.explicit_dir = explicit_dir;
         pm.is_cached = is_cached;
+        pm.retry_count = retry_count;
         pm.sb_name = sb_name;
         pm.streamer_mgr = streamer_mgr;
         pm.cosmetics_mgr = cosmetics_mgr;
@@ -1214,9 +1223,20 @@ std::string load_mod_from_dir(const std::string& mod_folder, const fs::path& exp
         pm.collection_names = spec.collection_names;
         pm.bundle_ref_names = spec.bundle_ref_names;
         pm.start_tick_ms = GetTickCount64();
+        pm.last_kick_ms = pm.start_tick_ms;
 
         req_mount(streamer_mgr, pm.handle_out.data(), req_buf.data());
         destroy_str(req_buf.data() + 0x48);
+
+        if (pm.handle_out[0] == 0) {
+            logging::log(logging::Level::warning, logging::Channel::customization,
+                         "Live cosmetics: streamer rejected mount '{}' (null handle).", spec.name);
+            if (is_cached && retry_count < 1 && !explicit_dir.empty()) {
+                std::lock_guard qlock(queue_mutex);
+                pending_loads.push_back({mod_folder, explicit_dir, true, retry_count + 1, GetTickCount64() + 2000});
+            }
+            continue;
+        }
 
         logging::log(logging::Level::info, logging::Channel::customization,
                      "Live cosmetics: requested streamer mount '{}' ({} collection(s), {} ref table(s)).",
@@ -1247,17 +1267,37 @@ void poll_pending_mounts() {
     using RegisterNamedFn = void (*)(void*, void**, std::uint8_t);
     using IsMountedFn = std::uint64_t (*)(const void* handle);
     using GetCompartmentFn = std::uint16_t (*)(void* mgr, const void* handle);
+    using ReleaseHandleFn = int (*)(void* handle, int force);
+    using KickBundleMgrFn = void (*)(void* bundle_mgr);
     const auto register_named_fn = reinterpret_cast<RegisterNamedFn>(installed_base + native::register_named);
     const auto is_mounted_fn = reinterpret_cast<IsMountedFn>(installed_base + native::is_bundle_mounted);
     const auto get_comp_fn = reinterpret_cast<GetCompartmentFn>(installed_base + native::get_bundle_compartment);
+    const auto release_handle_fn = reinterpret_cast<ReleaseHandleFn>(installed_base + native::release_bundle_handle);
+    const auto kick_bundle_mgr_fn = reinterpret_cast<KickBundleMgrFn>(installed_base + native::kick_bundle_manager);
     const std::uint64_t now_ms = GetTickCount64();
 
     std::vector<PendingMount> still_waiting;
     for (auto& pm : active) {
         const std::uint64_t elapsed_ms = now_ms >= pm.start_tick_ms ? (now_ms - pm.start_tick_ms) : 0;
         const bool ready = (is_mounted_fn(pm.handle_out.data()) & 0xFFu) != 0;
-        const bool timed_out = (elapsed_ms >= 10000);
+        std::int32_t cur_state = -1;
+        std::uint16_t cur_ncomp = 0xbbf;
+        if (!ready && pm.handle_out[0] != 0) {
+            memory::peek(pm.handle_out[0] + 0x10, cur_state);
+            memory::peek(pm.handle_out[0] + 0x94, cur_ncomp);
+        }
+        const std::uint64_t timeout_ms = (cur_state == 1 && cur_ncomp != 0xbbf) ? 60000ULL : 10000ULL;
+        const bool timed_out = (elapsed_ms >= timeout_ms);
         if (!ready && !timed_out) {
+            if (cur_state == 1 && cur_ncomp != 0xbbf && pm.streamer_mgr != nullptr &&
+                now_ms >= pm.last_kick_ms + 500) {
+                void* bundle_mgr{};
+                if (memory::peek(reinterpret_cast<std::uintptr_t>(pm.streamer_mgr) + 0x22f0, bundle_mgr) &&
+                    bundle_mgr != nullptr) {
+                    kick_bundle_mgr_fn(bundle_mgr);
+                }
+                pm.last_kick_ms = now_ms;
+            }
             still_waiting.push_back(std::move(pm));
             continue;
         }
@@ -1317,10 +1357,35 @@ void poll_pending_mounts() {
             preview += (preview.empty() ? "" : ", ") + added_items[i];
         if (added_items.size() > 6) preview += ", ...";
 
+        std::string timeout_diag;
+        if (timed_out && !ready) {
+            std::uint8_t node_flags = 0;
+            std::uint8_t streamer_active = 0;
+            std::int32_t streamer_pending = -1;
+            if (pm.handle_out[0] != 0) {
+                memory::peek(pm.handle_out[0] + 0x78, node_flags);
+            }
+            if (pm.streamer_mgr != nullptr) {
+                const auto sm = reinterpret_cast<std::uintptr_t>(pm.streamer_mgr);
+                memory::peek(sm + 0x7c84, streamer_active);
+                memory::peek(sm + 0x7c64, streamer_pending);
+            }
+            timeout_diag = std::format(", timeout (state={}, flags={:#x}, ncomp={}, sact={}, spend={})",
+                                       cur_state, node_flags, cur_ncomp, streamer_active, streamer_pending);
+            if (pm.handle_out[0] != 0) {
+                release_handle_fn(pm.handle_out.data(), 0);
+            }
+            if (pm.is_cached && pm.retry_count < 1 && !pm.explicit_dir.empty()) {
+                std::lock_guard qlock(queue_mutex);
+                pending_loads.push_back(
+                    {pm.mod_folder, pm.explicit_dir, true, pm.retry_count + 1, GetTickCount64() + 2000});
+            }
+        }
+
         const auto msg = std::format(
             "Live-loaded '{}' ({}, {} ms, comp={}, resolved {}/{} col(s), {}/{} ref(s){}): catalog {} -> {} (+{} item(s){}).",
             pm.mod_folder, pm.sb_name, elapsed_ms, comp, arr.count, pm.collection_names.size(),
-            ref_ok, pm.bundle_ref_names.size(), timed_out && !ready ? ", timeout" : "",
+            ref_ok, pm.bundle_ref_names.size(), timeout_diag,
             pm.before_total, after_total, added_items.size(),
             preview.empty() ? "" : ": " + preview);
 
@@ -1452,16 +1517,24 @@ void tick() noexcept {
     } catch (...) {}
     std::vector<PendingLoad> loads;
     std::vector<std::string> wears;
+    const std::uint64_t now_ms = GetTickCount64();
     {
         std::lock_guard lock(queue_mutex);
         if (pending_loads.empty() && pending_wears.empty()) return;
-        loads.swap(pending_loads);
+        for (auto it = pending_loads.begin(); it != pending_loads.end();) {
+            if (it->retry_after_ms == 0 || now_ms >= it->retry_after_ms) {
+                loads.push_back(std::move(*it));
+                it = pending_loads.erase(it);
+            } else {
+                ++it;
+            }
+        }
         wears.swap(pending_wears);
     }
     for (const auto& item : loads) {
         std::string result;
         try {
-            result = load_mod_from_dir(item.label, item.dir, item.is_cached);
+            result = load_mod_from_dir(item.label, item.dir, item.is_cached, item.retry_count);
         } catch (const std::exception& e) {
             result = std::string("error: ") + e.what();
         } catch (...) {

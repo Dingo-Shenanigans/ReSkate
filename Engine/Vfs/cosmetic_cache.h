@@ -41,8 +41,10 @@ bool decode_item_blob(std::span<const std::byte> blob,
 bool save_item_blob(const std::string& item_lower,
                     std::span<const std::byte> blob,
                     std::filesystem::path& out_path,
-                    std::string& error);
+                    std::string& error,
+                    std::string_view mod_folder = {});
 std::optional<std::filesystem::path> find_cached_item(const std::string& item_lower);
+std::string find_cached_item_mod(const std::string& item_lower);
 
 CacheStats cache_stats();
 

@@ -1262,6 +1262,7 @@ void networking(Session &s, const NativeFrame &local, std::uint64_t now) {
                     send_packet(s, via, cancel, true, false);
                     continue;
                 }
+                sender->cosmetic_dl.mod_folder = p.transfer_mod;
                 sender->cosmetic_dl.total = p.transfer_offset;
                 sender->cosmetic_dl.received = 0;
                 sender->cosmetic_dl.acked_sent = 0;
@@ -1327,18 +1328,20 @@ void networking(Session &s, const NativeFrame &local, std::uint64_t now) {
 
                     sender->cosmetic_requested[dl.item_lower] = std::numeric_limits<std::uint64_t>::max();
                     std::string item_lower = std::move(dl.item_lower);
+                    std::string mod_folder = std::move(dl.mod_folder);
                     std::vector<std::byte> blob = std::move(dl.buffer);
                     dl = {};
                     sender->cosmetic_download_progress = -1.0f;
 
-                    std::thread([item_lower = std::move(item_lower), blob = std::move(blob)]() {
+                    std::thread([item_lower = std::move(item_lower), mod_folder = std::move(mod_folder),
+                                 blob = std::move(blob)]() {
                         try {
                             std::vector<std::byte> toc_bytes, cas_bytes;
                             std::filesystem::path saved_path;
                             std::string err;
                             if (cosmetic_cache::decode_item_blob(blob, toc_bytes, cas_bytes, err) &&
                                 live_cosmetics::validate_decoded_item(toc_bytes, cas_bytes, err) &&
-                                cosmetic_cache::save_item_blob(item_lower, blob, saved_path, err)) {
+                                cosmetic_cache::save_item_blob(item_lower, blob, saved_path, err, mod_folder)) {
                                 const auto cc = cosmetic_cache::cached_settings();
                                 if (cc.max_cache_mb > 0) {
                                     cosmetic_cache::evict_to_cap(

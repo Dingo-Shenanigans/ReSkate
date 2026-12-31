@@ -179,6 +179,7 @@ struct Peer {
     struct CosmeticDownload {
         std::uint32_t id{};
         std::string item_lower;
+        std::string mod_folder;
         std::uint32_t total{};
         std::uint32_t received{};
         std::uint32_t acked_sent{};

@@ -29,4 +29,6 @@ inline constexpr std::uintptr_t destroy_request_string = 0x1586050;
 inline constexpr std::uintptr_t request_bundle_mount = 0x2b60220;
 inline constexpr std::uintptr_t is_bundle_mounted = 0x2b60080;
 inline constexpr std::uintptr_t get_bundle_compartment = 0x2b5b520;
+inline constexpr std::uintptr_t release_bundle_handle = 0x2b61220;
+inline constexpr std::uintptr_t kick_bundle_manager = 0x41ef0d0;
 } // namespace dingosdk::game::build::v20260929::live_cosmetics

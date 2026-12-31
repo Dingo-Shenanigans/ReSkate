@@ -859,6 +859,18 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                         }
                         if (downloading_elsewhere) continue;
                         if (auto cached = cosmetic_cache::find_cached_item(lower)) {
+                            const auto cached_mod = cosmetic_cache::find_cached_item_mod(lower);
+                            const auto safety = mod_store::package_safety(cached_mod);
+                            if (safety == mod_store::PackageSafety::loading &&
+                                !(cc.allow_nsfw && cc.allow_unlisted)) {
+                                p.cosmetic_requested[lower] = now + 1000000;
+                                continue;
+                            }
+                            if ((safety == mod_store::PackageSafety::nsfw && !cc.allow_nsfw) ||
+                                (safety == mod_store::PackageSafety::unlisted && !cc.allow_unlisted)) {
+                                p.cosmetic_requested[lower] = std::numeric_limits<std::uint64_t>::max();
+                                continue;
+                            }
                             p.cosmetic_requested[lower] = std::numeric_limits<std::uint64_t>::max();
                             live_cosmetics::request_load_cached_item(lower, path_utf8(*cached));
                             continue;
