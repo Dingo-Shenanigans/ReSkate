@@ -9,6 +9,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -319,12 +320,12 @@ struct Game {
 struct Load {
     std::uint64_t meshes{};
     Detail detail{};
-    bool automatic{}, by_budget{};
+    bool automatic{}, limited{};
     BudgetRetry retry{};
-    LastPool last_pool{};
+    Sizing sizing{};
     Memory previous{};
     std::vector<Detail::Did> said{};   // what became of the detail each time, for the log
-    std::uint32_t floor_kb{};
+    int asked = 0;                     // how often the driver was asked for its budget
     PoolSize size{};
     PoolLook new_pool{};
     Stage stage = Stage::leaving;
@@ -332,16 +333,9 @@ struct Load {
     // card's, for when no budget is reported (0: a card of 8 GB or less).
     Load(Game& game, std::uint64_t mesh_bytes, const Memory& now, const Detail& last = {}, std::uint32_t chosen_kb = 0,
          std::uint32_t card_kb = 0)
-        : meshes(mesh_bytes), detail(last), automatic(!chosen_kb), by_budget(automatic && now.reported), previous(now) {
-        if (by_budget) {
-            const auto first = first_size(meshes, last_pool.observe(now));
-            floor_kb = first.floor_kb;
-            size.wanted_kb = first.kb;
-        } else {
-            retry.missing = automatic;
-            floor_kb = automatic ? by_card_kb(card_kb, meshes, false, now.left) : 0;
-            size.wanted_kb = automatic ? floor_kb : chosen_kb;
-        }
+        : meshes(mesh_bytes), detail(last), automatic(!chosen_kb), limited(now.limited), sizing{mesh_bytes}, previous(now) {
+        retry.missing = automatic && !now.reported;
+        size.wanted_kb = automatic ? sizing.first(now, card_kb) : chosen_kb;
         size.put(game);
     }
     void want(Game& game, bool coarser) {
@@ -366,27 +360,29 @@ struct Load {
         previous = reading;
         game.ms += 16;
         const auto action = step(stage, state);
-        if (automatic && retry.due(action, state, game.ms)) {
-            const auto now = last_pool.observe(reading);
-            retry.checked(now.reported != 0, game.ms);
-            if (now.reported && !by_budget) {
-                by_budget = true;
-                floor_kb = late_floor_kb(floor_kb, meshes, now);
+        if (automatic && measures(action, state)) {
+            if (retry.due(action, game.ms)) {
+                ++asked;
+                retry.checked(reading.reported != 0, game.ms);
+            } else {
+                reading.budget = reading.usage = reading.reported = 0;
             }
-            size.measured(next_size(floor_kb, size.wanted_kb, meshes, now), action, game);
+            size.measured(sizing.next(size.wanted_kb, reading, action == Step::recheck), action, game);
         }
         if (action == Step::settle) {
             stage = Stage::making;
             size.put(game);
-            want(game, coarser_as_settled(size, meshes, false));
+            want(game, coarser_as_settled(size, meshes, limited));
         } else if (action == Step::look) {
             const auto found = new_pool.look(game.read_pool(), game.ms, state);
             if (found == PoolLook::Found::made || found == PoolLook::Found::given_up) {
                 stage = Stage::none;
-                want(game, short_of_room(detail_kb(found, game.pool_kb), meshes, false));
+                want(game, short_of_room(detail_kb(found, game.pool_kb), meshes, limited));
             }
         }
         if (set_again(stage, state)) size.put(game);
+        if (action == Step::recheck)
+            if (const bool coarser = coarser_as_settled(size, meshes, limited); coarser != detail.coarser) want(game, coarser);
     }
 };
 
@@ -928,9 +924,16 @@ void the_last_budget_before_the_new_pool() {
         check_overlap(game.kb, last.unused(), last.left);
         check(game.kb < 601 * 1024 && !game.coarse(), "a late drop leaves enough for the map");
         const auto settled = game.kb;
+        for (int i = 0; i < 3; ++i) run.update(game, waiting_for_server, last);
+        check(game.kb == settled && !game.coarse(), "the same memory, the same size");
         run.update(game, waiting_for_server, card_with(400, 0));
+        check(game.kb == stock_kb && game.coarse(), "still checked while waiting for the server");
+        run.update(game, waiting_for_server, card_with(3900, 0));
+        // Only the last heap was in the way of the map's own part, or RAM and page file were short besides.
+        const auto end = last.left < gb + mb ? stock_kb : map_kb(53 * mb, false);
+        check(game.kb == end, "its own part comes back in the one case, and nothing in the other");
         run.update(game, 7, card_with(400, 0));
-        check(game.kb == settled, "settled once");
+        check(game.kb == end, "nothing is measured once the new pool can be there");
 
         Game manual{{}};
         Load chosen(manual, 53 * mb, before, {}, 1600 * 1024);
@@ -968,6 +971,280 @@ void when_the_heap_is_gone() {
             check(game.kb == initial, "a heap already empty at the request stays empty");
         }
     }
+}
+
+// The size is settled at the first update in Waiting for server, and the pool is made only after the last.
+void memory_that_goes_while_waiting_for_the_server() {
+    constexpr std::uint64_t small = 53 * mb;
+    const auto start = [&](Game& game, std::uint64_t meshes) {
+        Load run(game, meshes, card_with(3900, 544));
+        run.update(game, starting_server, card_with(3900, 0));
+        run.update(game, waiting_for_server);
+        return run;
+    };
+    const auto commit = [](std::uint64_t left) {
+        auto now = card_with(3900, 0);
+        now.left = left * mb;
+        return now;
+    };
+    // San Van: 1120 MB, which takes 1144.
+    const struct { Memory now; std::uint32_t kb; } drops[] = {
+        {card_with(750, 0), stock_kb}, {commit(800), stock_kb}, {commit(3000), 928 * 1024}, {card_with(2050, 0), 1025 * 1024}};
+    for (const auto& [now, kb] : drops)
+        for (const int stable : {0, 1, 5}) {
+            Game game{{}};
+            auto run = start(game, own_map);
+            for (int i = 0; i < stable; ++i) run.update(game, waiting_for_server);
+            check(game.kb == stock_kb + players_kb, "all of it for as long as it fits");
+            run.update(game, waiting_for_server, now);
+            check(game.kb == kb && !game.coarse(), "less as soon as it does not");
+            check_overlap(game.kb, now.unused(), now.left);
+            run.update(game, waiting_for_server, card_with(3900, 0));
+            check(game.kb == kb, "and the other players' room does not come back");
+            run.update(game, 7);
+            game.make_pool();
+            run.update(game, starting_level_load);
+            check(game.pool_kb == kb, "the pool is made of that");
+        }
+    // Nothing is measured any more once the pool can be there.
+    Game late{{}};
+    auto past = start(late, own_map);
+    past.update(late, 7, card_with(400, 0));
+    check(late.kb == stock_kb + players_kb, "not resized in Waiting for level");
+
+    // A drop that takes of the map's own part, and tries to set it that fail.
+    for (int failing = 0; failing <= 3; ++failing) {
+        Game game{{}};
+        auto run = start(game, 700 * mb);
+        check(!game.coarse(), "in full detail");
+        for (int i = 0; i < failing; ++i) game.fails.push_back(static_cast<int>(game.tried.size()) + i);
+        run.update(game, waiting_for_server, card_with(1000, 0));
+        for (int i = 0; i < failing; ++i) {
+            check(!run.size.taken() && game.coarse(), "not taken: coarser all the same");
+            run.update(game, waiting_for_server);
+        }
+        check(run.size.taken() && game.kb == 872 * 1024 && game.coarse(), "taken in the end");
+    }
+    // A size that is taken late, while there is still time: the detail is back at once.
+    Game retried{{2, 3}};
+    Load soon(retried, 700 * mb, card_with(1500, 544));
+    soon.update(retried, starting_server, card_with(1500, 544));
+    check(retried.tried.size() == 1, "nothing new to set");
+    soon.update(retried, starting_server, card_with(3900, 544));
+    retried.graphics_quality();
+    soon.update(retried, waiting_for_server);
+    check(!soon.size.taken() && retried.coarse(), "the game does not have it");
+    soon.update(retried, waiting_for_server);
+    check(soon.size.taken() && !retried.coarse(), "now it does");
+
+    // The driver stops answering: that is no drop. RAM and page file still count.
+    for (const std::uint64_t meshes : {own_map, small}) {
+        Game game{{}};
+        auto run = start(game, meshes);
+        const auto settled = game.kb;
+        const Memory gone{0, 0, 0, 18 * gb, 0};
+        run.update(game, waiting_for_server, gone);
+        check(game.kb == settled, "kept without an answer");
+        auto low = gone;
+        low.left = 3000 * mb;
+        run.update(game, waiting_for_server, low);
+        check(game.kb == 928 * 1024, "with 2 GB over");
+        low.left = 700 * mb;
+        run.update(game, waiting_for_server, low);
+        check_overlap(game.kb, ~0ull, low.left);
+    }
+    // Whoever chose a size keeps it.
+    Game manual{{}};
+    Load chosen(manual, own_map, card_with(3900, 544), {}, 1600 * 1024);
+    for (const unsigned state : {5u, 6u, 6u, 6u}) chosen.update(manual, state, card_with(300, 0));
+    check(manual.kb == 1600 * 1024 && chosen.asked == 0, "the launcher's and the environment's size are left alone");
+}
+
+// Asking the driver again is what takes time, so RAM and page file count at every update without it.
+void ram_counts_between_two_tries_of_the_driver() {
+    constexpr std::uint64_t meshes = 700 * mb;
+    const auto unknown = [](std::uint64_t left, std::uint32_t pool_mb = 544) { return Memory{0, 0, 0, left * mb, pool_mb * 1024}; };
+    // A card with 12 GB. No update sees Waiting for server.
+    Game game{{}};
+    Load run(game, meshes, unknown(5000), {}, 0, 2048 * 1024);
+    check(game.kb == map_kb(meshes, false), "what the map needs");
+    run.update(game, leaving_level, unknown(5000));
+    check(run.asked == 1, "the driver is asked");
+    for (int i = 0; i < 10; ++i) run.update(game, starting_server, unknown(800));
+    check(run.asked == 1 && game.kb == 672 * 1024, "not again within 200 ms, and it has to fit all the same");
+    run.update(game, 7, unknown(800));
+    game.make_pool();
+    run.update(game, starting_level_load);
+    check(game.pool_kb == 672 * 1024 && game.coarse(), "straight on to Waiting for level");
+
+    // How often it is asked: every 200 ms, and as the size is settled.
+    Game slow{{}};
+    Load often(slow, meshes, unknown(5000), {}, 0, 2048 * 1024);
+    for (int i = 0; i < 125; ++i) often.update(slow, starting_server, unknown(5000));   // 2 seconds
+    check(often.asked >= 9 && often.asked <= 11, "every 200 ms");
+    const int before = often.asked;
+    often.update(slow, waiting_for_server);
+    check(often.asked == before + 1, "once as it is settled");
+    for (int i = 0; i < 12; ++i) often.update(slow, waiting_for_server);
+    check(often.asked == before + 1, "and not at every update after that");
+    // That the game gives up the old heap in between is seen too.
+    Game between{{}};
+    Load seen(between, meshes, unknown(5000), {}, 0, 0);
+    seen.update(between, leaving_level, unknown(5000));
+    seen.update(between, starting_server, unknown(5000, 0));
+    check(seen.asked == 1 && seen.sizing.last_pool.released && seen.sizing.last_pool.held_kb == 544 * 1024, "given up, and what it took");
+}
+
+// The game gives up the last heap before the first budget comes, or while only that heap is in the way.
+void a_size_that_was_short_for_a_reason_that_ended() {
+    constexpr std::uint64_t meshes = 700 * mb;
+    const auto needs = map_kb(meshes, false), all = with_players_kb(needs, false);
+    const Memory unknown{0, 0, 0, 18 * gb, 544 * 1024};
+    // The first budget, whatever is known of the last heap by then: an 8 GB card, 4600 MB free.
+    for (const bool settled : {false, true})
+        for (const int heap : {0, 1, 2}) {
+            auto now = card_with(4600, heap == 2 ? 544 : 0);
+            now.pool_seen = heap != 1;
+            Game game{{}};
+            Load run(game, meshes, unknown);
+            check(game.kb == stock_kb, "the card's size gives it the game's own");
+            auto none = unknown;
+            none.pool_kb = now.pool_kb;
+            none.pool_seen = now.pool_seen;
+            run.update(game, starting_server, none);
+            if (settled) run.update(game, waiting_for_server, none);
+            check(game.kb == stock_kb && game.coarse() == settled, "nothing to go by yet");
+            game.ms += 200;
+            run.update(game, waiting_for_server, now);
+            check(game.kb == all && !game.coarse(), "as if it had been known as the load was asked for");
+            check_overlap(game.kb, now.unused(), now.left);
+            run.update(game, waiting_for_server, card_with(1000, 0));
+            check(game.kb < needs && game.coarse(), "lowered for want of memory");
+            run.update(game, waiting_for_server, now);
+            check(game.kb < needs, "that is not the first budget any more");
+        }
+    // RAM and page file had it lowered before: that stays.
+    {
+        Game game{{}};
+        auto low = unknown;
+        low.left = 800 * mb;
+        low.pool_kb = 0;
+        Load run(game, meshes, unknown, {}, 0, 2048 * 1024);
+        run.update(game, starting_server, low);
+        check(game.kb == 672 * 1024, "by RAM and page file");
+        run.update(game, waiting_for_server, card_with(4600, 0));
+        check(game.kb == 672 * 1024 && game.coarse(), "a budget does not undo that");
+        Load full(game, meshes, low, {}, 0, 2048 * 1024);
+        full.update(game, waiting_for_server, card_with(4600, 0));
+        check(game.kb == 672 * 1024, "nor as the load was asked for");
+    }
+
+    // From San Van, with the other players' room, to a custom map. The GPU keeps the heap for one update longer.
+    const auto last = whole(stock_kb + players_kb);
+    const auto with = [&](std::uint64_t free, std::uint32_t pool_kb) {
+        auto now = card_with(free, 0);
+        now.pool_kb = pool_kb;
+        return now;
+    };
+    auto held = with(4144, 0);
+    held.usage += last * 1024ull;   // given up by the game, and still in use
+    auto still = held;
+    still.pool_kb = last;
+    const auto load = [&](Game& game) {
+        Load run(game, meshes, {0, 0, 0, 18 * gb, last});
+        run.update(game, starting_server, still);
+        check(game.kb == 2072 * 1024, "with what that heap gives back");
+        run.update(game, starting_server, held);
+        check(game.kb / 1024 == 1499 && short_of_room(game.kb, meshes, false), "not counted on once it is given up");
+        return run;
+    };
+    for (const int updates : {0, 1, 4}) {   // more in which it is still held, before the size is settled and after
+        Game game{{}};
+        auto run = load(game);
+        for (int i = 0; i < updates; ++i) run.update(game, i < 2 ? starting_server : waiting_for_server, held);
+        run.update(game, waiting_for_server, with(4144, 0));
+        check(game.kb == needs && !game.coarse(), "the map has its own part back, and no more");
+        run.update(game, waiting_for_server, with(4144, 0));
+        run.update(game, 7);
+        game.make_pool();
+        run.update(game, starting_level_load);
+        check(game.pool_kb == needs && game.lod == "1.5", "in full detail");
+    }
+    // Something else takes memory meanwhile. It stays lowered when that comes back.
+    auto low_commit = held;
+    low_commit.left = 1000 * mb;
+    for (const auto& pressure : {with(300, 0), low_commit}) {
+        Game game{{}};
+        auto run = load(game);
+        run.update(game, starting_server, pressure);
+        const auto lowered = game.kb;
+        check(lowered < needs, "lowered");
+        run.update(game, starting_server, with(4144, 0));
+        run.update(game, waiting_for_server, with(6000, 0));
+        check(game.kb == lowered && game.coarse(), "and it stays so");
+    }
+
+    // Whatever the readings: a size that grows after the heap was given up keeps every limit without it.
+    const std::uint64_t frees[] = {300, 900, 1700, 3000, 4144, 6000}, lefts[] = {900, 2500, 3500, 6000, 18000};
+    for (const bool limited : {false, true})
+        for (const std::uint64_t of : {0ull, 53ull, 700ull, 1909ull})
+            for (const bool budget_at_first : {false, true})
+                for (const auto a : frees)
+                    for (const auto b : frees)
+                        for (const auto c : frees)
+                            for (const auto left_b : lefts)
+                                for (const auto left_c : lefts) {
+                                    Sizing sizing{of * mb};
+                                    auto now = with(a, last);
+                                    now.limited = limited;
+                                    if (!budget_at_first) now.budget = now.usage = now.reported = 0;
+                                    auto kb = sizing.first(now, 0);
+                                    for (const auto& [free, left] : {std::pair{b, left_b}, std::pair{c, left_c}}) {
+                                        now = with(free, 0);
+                                        now.limited = limited;
+                                        now.left = left * mb;
+                                        const bool first_budget = !sizing.by_budget;
+                                        const auto next = sizing.next(kb, now, false);
+                                        check_overlap(next, now.unused(), now.left);
+                                        check(next <= (limited ? most_shared_kb : most_kb), "within its bounds");
+                                        if (next > kb) {
+                                            check(next <= half_free_kb(now.budget, now.usage, 0), "half of what is free");
+                                            check(whole(next) * 1024ull + kept_free <= now.left, "2 GB over");
+                                            check(first_budget || next <= map_kb(of * mb, limited), "only the map's own part");
+                                        }
+                                        kb = next;
+                                    }
+                                }
+}
+
+// A card whose memory is the PC's RAM, and nothing known of the map, of the budget, or of either.
+void the_shared_memory_limit_without_a_budget() {
+    const auto reading = [](std::uint64_t left, bool reported) {
+        constexpr std::uint64_t budget = 11800 * mb;
+        return Memory{reported ? budget : 0, 0, reported ? budget : 0, left, 0, false, true};
+    };
+    constexpr std::uint32_t by_size = 2048 * 1024;   // what a card with 11800 MB gets
+    for (const std::uint64_t meshes : {0ull, 53ull, 700ull, 5000ull}) {
+        const auto kb = by_card_kb(by_size, meshes * mb, true, 18 * gb);
+        check(kb <= most_shared_kb && kb == (meshes ? map_kb(meshes * mb, true) : most_shared_kb), "never over its limit");
+        Game game{{}};
+        Load run(game, meshes * mb, reading(3000 * mb, false), {}, 0, by_size);
+        check(game.kb == kb, "as the load is asked for");
+        for (const unsigned state : {5u, 5u, 6u, 6u}) run.update(game, state);
+        check(game.kb == kb && !game.coarse(), "and without a budget to the end");
+        for (const std::uint64_t left : {3000 * mb, 18 * gb}) {
+            Game late{{}};
+            Load found(late, meshes * mb, reading(left, false), {}, 0, by_size);
+            found.update(late, starting_server, reading(left, false));
+            found.update(late, waiting_for_server, reading(left, true));
+            check(late.kb <= most_shared_kb && late.kb >= kb && !late.coarse(), "nor with one that comes late");
+        }
+    }
+    check(by_card_kb(by_size, 0, false, 18 * gb) == by_size, "any other card is as before");
+    Game manual{{}};
+    Load chosen(manual, 0, reading(3000 * mb, false), {}, 2000 * 1024, by_size);
+    for (const unsigned state : {5u, 6u, 6u}) chosen.update(manual, state);
+    check(manual.kb == 2000 * 1024, "a size that was chosen can be over it");
 }
 
 // That the new pool cannot be read at one look does not end the looks at it.
@@ -1255,6 +1532,9 @@ void when_it_is_measured() {
         check(leaving != Step::look && making != Step::measure && making != Step::settle, "one after the other");
         check((making == Step::look) == ((state >= 8 && state <= 13) || (state >= 16 && state <= 21)),
               "the new pool is there once the level's load has started, and in a sublevel");
+        check((making == Step::recheck) == (state == 6), "checked again only before the new pool can be there");
+        check(measures(leaving, state) == (state == 14 || state == 5 || state == 6) && measures(making, state) == (state == 6),
+              "nothing is measured from Waiting for level on");
     }
     // Whole loads: what is done at each update, in order (m: measured, s: settled, l: looked at).
     const auto load = [](std::initializer_list<unsigned> states) {
@@ -1263,12 +1543,14 @@ void when_it_is_measured() {
         for (const auto state : states) switch (step(stage, state)) {
             case Step::measure: done += 'm'; break;
             case Step::settle: done += 's'; stage = Stage::making; break;
+            case Step::recheck: done += 'c'; break;
             case Step::look: done += 'l'; stage = Stage::none; break;
             case Step::nothing: done += '.'; break;
         }
         return done;
     };
     check(load({13, 13, 14, 14, 5, 5, 5, 6, 7, 7, 8, 8, 9, 10, 11, 12, 13, 13}) == "..mmmmms..l.......", "from a map");
+    check(load({13, 14, 5, 6, 6, 6, 7, 8}) == ".mmscc.l", "checked again for as long as it waits for the server");
     check(load({13, 5, 7, 8, 9, 13}) == ".msl..", "with states that no update ended in");
     check(load({13, 14, 9, 9, 13}) == ".msl.", "even most of them");
     check(load({4, 5, 6, 7, 8, 13}) == ".ms.l.", "from the title screen");
@@ -1295,6 +1577,10 @@ int main() {
         two_maps_share_the_card();
         the_last_budget_before_the_new_pool();
         when_the_heap_is_gone();
+        memory_that_goes_while_waiting_for_the_server();
+        ram_counts_between_two_tries_of_the_driver();
+        a_size_that_was_short_for_a_reason_that_ended();
+        the_shared_memory_limit_without_a_budget();
         the_new_pool_is_looked_for();
         a_change_of_detail_that_fails();
         on_the_games_own_maps();
