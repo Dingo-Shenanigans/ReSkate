@@ -635,21 +635,25 @@ bool hide_or_remove(Session &s, Peer &p, std::uintptr_t client, const NativeFram
 constexpr std::uint64_t steady_us = 30'000'000;
 // How long the nth wait in a row for another try is: 3, 6, 12, then 24 s.
 constexpr std::uint64_t retry_wait(unsigned nth) { return 3'000'000ULL << std::min(nth - 1, 3U); }
-// A skater that could not be made or kept up is tried again: some of what stops one passes (the
-// game's client job is not there yet, say). Each try is a heavy native pass, so they get further
-// apart, and after the last one the player has no skater until they or the map come again, or `retry`.
-void render_failure(Session &s, Peer &p, std::uint64_t now) {
-    constexpr unsigned tries = 5;
-    remove_remote(s.base, "render failed");
-    p.render_failed = ++p.render_failures >= tries;
-    const auto wait = retry_wait(p.render_failures);
-    p.next_spawn = now + wait;
-    p.losses = 0; // (This wait is not one for skaters lost.)
-    // (Said here: remove_remote says nothing of a skater that was never made.)
+// A skater, or a skater's board, that could not be made or kept up is tried again: some of what stops one
+// passes (the game's client job is not there yet, say). Each try is a heavy native pass, so they get
+// further apart, and there is no other after the last. Returns when the next one may be.
+constexpr unsigned most_failures = 5;
+std::uint64_t wait_after_failure(const Peer &p, const char *what, unsigned &failures, std::string_view why, std::uint64_t now) {
+    const auto wait = retry_wait(++failures);
     logging::log(logging::Level::warning, logging::Channel::runtime,
-                 "Multiplayer: the skater of player={}, slot={} could not be shown, {}: {}", p.member.id, peer_slot,
-                 p.render_failed ? std::string("and is not tried again") : std::format("next try in {} s", wait / 1'000'000),
-                 p.native_status);
+                 "Multiplayer: the {} of player={}, slot={} could not be shown, {}: {}", what, p.member.id, peer_slot,
+                 failures >= most_failures ? std::string("and is not tried again")
+                                           : std::format("next try in {} s", wait / 1'000'000),
+                 why);
+    return now + wait;
+}
+// After the last try the player has no skater until they or the map come again, or `retry`.
+void render_failure(Session &s, Peer &p, std::uint64_t now) {
+    remove_remote(s.base, "render failed");
+    p.next_spawn = wait_after_failure(p, "skater", p.render_failures, p.native_status, now);
+    p.render_failed = p.render_failures >= most_failures;
+    p.losses = 0; // (This wait is not one for skaters lost.)
 }
 // The game took something of a player's away that was made at `made`: their skater, in sight or kept out
 // of range, with the local skater and the world as they were; or that skater's board alone. It is made
@@ -918,7 +922,7 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                     take_pass();
                     p.next_spawn = p.next_board = 0;
                     p.board_up = false;
-                    p.board_losses = 0; // (Those were of another skater's boards.)
+                    p.board_losses = p.board_failures = 0; // (Those were of another skater's boards.)
                     p.last_cosmetic_apply = 0; // the new actor wears no recipe yet
                 }
                 const auto spot = hidden ? std::nullopt
@@ -936,7 +940,8 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                 // heavy pass of its own, which waits as a new skater does. One that fails has had its
                 // turn as well: the native work was done.
                 const auto board_tries = remote_board_tries();
-                const bool may_make = spawning || (!new_skaters_wait && now >= p.next_board && may_pass());
+                const bool may_make = spawning || (!new_skaters_wait && p.board_failures < most_failures &&
+                                                   now >= p.next_board && may_pass());
                 p.visible = show_remote(s.base, client, local,
                                         hidden ? out_of_sight(p.render_pose)
                                         : spot ? moved_by(p.render_pose, *spot)
@@ -959,6 +964,10 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                     // (The losses here too, not only when the next one is counted: by then they may have
                     // another skater, made after a time out of range, whose age says nothing of this one.)
                     else if (now - p.shown_since >= steady_us) p.render_failures = p.losses = 0;
+                    if (const auto why = take_remote_board_failure())
+                        p.next_board = wait_after_failure(p, "skateboard", p.board_failures, *why, now);
+                    else if (board && p.shown_since && now - std::max(p.board_made, p.shown_since) >= steady_us)
+                        p.board_failures = p.board_losses = 0;
                 }
                 const auto distance = nearest_distance(p, local, view);
                 // (Placed, they are drawn every frame: the place may move every frame.)
@@ -1151,11 +1160,18 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                                 s.nametag_dots);
     // A crowd can cost a frame even when no single player's work reached the threshold.
     const auto end = now_us();
-    if (end - started > slow_render_us)
-        logging::log(logging::Level::warning, logging::Channel::runtime,
-                     "Multiplayer render: total={:.2f} ms, setup={:.2f}, players={:.2f}, plugins and labels={:.2f} ms.",
-                     static_cast<double>(end - started) / 1000.0, static_cast<double>(peers_at - started) / 1000.0,
-                     static_cast<double>(publish_at - peers_at) / 1000.0, static_cast<double>(end - publish_at) / 1000.0);
+    if (const auto line = s.slow_frames.frame(end - started, now)) {
+        const auto ms = [](std::uint64_t us) { return static_cast<double>(us) / 1000.0; };
+        const auto more = line->skipped ? std::format(" Slow frames left out since the last of these lines: {}, the slowest {:.2f} ms.",
+                                                      line->skipped, ms(line->slowest))
+                                        : std::string();
+        if (line->slow)
+            logging::log(logging::Level::warning, logging::Channel::runtime,
+                         "Multiplayer render: total={:.2f} ms, setup={:.2f}, players={:.2f}, plugins and labels={:.2f} ms.{}",
+                         ms(end - started), ms(peers_at - started), ms(publish_at - peers_at), ms(end - publish_at), more);
+        else
+            logging::log(logging::Level::warning, logging::Channel::runtime, "Multiplayer render:{}", more);
+    }
 }
 } // namespace
 void note_player_input() noexcept { note_input(); }

@@ -324,7 +324,7 @@ struct SimulatedActors {
     bool refused{}; // the game does not make or keep it
     unsigned refusals{};
     unsigned boards{}; // made on their own, for a skater that was there already
-    bool board_refused{}, board_failed{}; // the game fails to make one; not tried again for this skater
+    bool board_refused{}, board_failed{}; // the game fails to make one; that it did, until the session has asked
     unsigned board_tries{};
     SkaterModels models{45, 14, false, {}};
     unsigned looks{}, said{}; // looks at its models, and those that asked for names to say them
@@ -335,6 +335,7 @@ struct SimulatedActors {
     unsigned put_on{}, refreshes{};                // recipes the game took, and its effects asked for again
 };
 PeerStorage<SimulatedActors> actors;
+DWORD simulated_work_ms{}; // how long showing a player takes
 std::optional<SkaterModels> remote_models(std::uintptr_t, bool names, std::string *why) noexcept {
     auto &actor = actors.current();
     if (!actor.skater) return {};
@@ -355,6 +356,7 @@ bool remote_skater_lost(const NativeFrame &local) noexcept {
 }
 bool show_remote(std::uintptr_t, std::uintptr_t, const NativeFrame &local, const Pose &pose, std::string &detail, ActorMode mode) {
     auto &actor = actors.current();
+    if (simulated_work_ms) Sleep(simulated_work_ms);
     if (actor.refused) {
         ++actor.refusals;
         detail = "Refused by the test.";
@@ -420,6 +422,11 @@ NativeAnimationStats remote_animation_stats() noexcept { return {}; }
 std::uintptr_t remote_skater_entity() noexcept { return actors.current().skater ? 1u : 0u; }
 std::uintptr_t remote_board_entity() noexcept { return actors.current().board ? 2u : 0u; }
 std::uint64_t remote_board_tries() noexcept { return actors.current().board_tries; }
+std::optional<std::string> take_remote_board_failure() {
+    auto &actor = actors.current();
+    if (actor.board || !std::exchange(actor.board_failed, false)) return {};
+    return "Refused by the test.";
+}
 std::uint64_t remote_skater_generation() noexcept { return 0; }
 void note_remote_distance(float) noexcept {}
 void update_native_party(std::uintptr_t, const PartyRoster &, unsigned, bool) noexcept {}
@@ -1086,22 +1093,64 @@ void skater_turn_checks() {
     frame(t += step);
     check(first.board && other.board && first.boards + other.boards == boards + 2, "The second board was not made in the next frame");
 
-    // Boards the game fails to make take their turns too, and neither costs a player their skater.
+    // Boards the game fails to make take their turns too, and neither costs a player their skater. They are
+    // tried again further and further apart, five times in all.
+    const auto run = [&](std::uint64_t time) {
+        for (const auto until = t + time; t < until;) frame(t += step);
+    };
     first.board = other.board = false;
     one.board_losses = two.board_losses = 0; // (Taken again so soon they would wait.)
     first.board_refused = other.board_refused = true;
-    const auto tries = first.board_tries + other.board_tries;
+    const auto tries = first.board_tries, others = other.board_tries;
+    const auto said_of_first = [&, since = logging::latest_sequence()](std::string_view what) {
+        const auto of_first = std::format("the skateboard of player={}, slot=0 could not be shown", one.member.id);
+        return std::ranges::count_if(logging::snapshot_after(since), [&](const ConsoleLogLine &said) {
+            return said.text.find(of_first) != std::string::npos && said.text.find(what) != std::string::npos;
+        });
+    };
     frame(t += step);
-    check(first.board_tries + other.board_tries == tries + 1, "A board that failed did not take the frame's turn");
+    check(first.board_tries + other.board_tries == tries + others + 1, "A board that failed did not take the frame's turn");
     check(one.visible && two.visible, "A board that failed cost a player their skater");
     frame(t += step);
-    check(first.board_failed && other.board_failed && first.board_tries + other.board_tries == tries + 2,
-          "The second board was not tried in the next frame");
+    check(first.board_tries == tries + 1 && other.board_tries == others + 1, "The second board was not tried in the next frame");
+    check(said_of_first("next try in 3 s: Refused by the test.") == 1, "A board that failed was not logged with its reason");
+    auto last = t;
+    for (const std::uint64_t wait : {3U, 6U, 12U, 24U}) {
+        const auto before = first.board_tries;
+        while (first.board_tries == before && t < last + 30 * second) frame(t += step);
+        check(t - last + step >= wait * second && t - last <= wait * second + 3 * step,
+              "A board that failed was not tried again further and further apart");
+        last = t;
+    }
+    run(30 * second);
+    first.board_refused = other.board_refused = false;
+    run(30 * second);
+    check(first.board_tries == tries + 5 && other.board_tries == others + 5 && !first.board && !other.board,
+          "A board that failed five times was tried again");
+    check(said_of_first("") == 5 && said_of_first("and is not tried again") == 1, "The tries of a board were not logged once each");
+    check(one.visible && two.visible && first.spawns + other.spawns == skaters, "Boards that failed had a skater made again");
+    // Given up for that skater only: the next one has its board.
+    leave();
+    while (one.distance_remove_at || two.distance_remove_at) frame(t += step);
+    settle();
+    check(first.board && other.board && !one.board_failures, "A new skater went without a board for the last one's failures");
+    // One failure is made up for, and forgotten once the board has been up, in sight, for long.
+    first.board = false;
+    first.board_refused = true;
     frame(t += step);
-    check(one.visible && two.visible && first.board_tries + other.board_tries == tries + 2 &&
-              first.spawns + other.spawns == skaters,
-          "A board that failed was tried again, or its skater made again");
-    first.board_refused = other.board_refused = first.board_failed = other.board_failed = false;
+    first.board_refused = false;
+    run(2 * second);
+    check(!first.board && one.board_failures == 1, "A board that failed was tried again at once");
+    run(2 * second);
+    check(first.board && one.board_failures == 1, "A board that failed once did not come back");
+    plugin_feed::hide("test", one.member.id, true);
+    run(40 * second);
+    check(first.board && one.board_failures == 1, "Time hidden was counted as time a board was shown");
+    plugin_feed::release_hidden("test");
+    run(25 * second);
+    check(one.board_failures == 1, "A board's failure was forgotten too soon");
+    run(10 * second);
+    check(first.board && !one.board_failures, "A board's failure was never forgotten");
 
     // The game takes the first skater away while its player is out of range, every time: as with one in
     // sight, the first comes back at once and the next ones further and further apart.
@@ -1304,15 +1353,26 @@ void outfit_turn_checks() {
     run(second);
     check(each_had(1, 1), "An outfit that was on was put on again");
 
-    // The local board goes, which they need to have theirs dressed, and comes back.
-    tick_frame.board_entity = 0;
-    run(second);
-    check(each_had(1, 1), "Boards were dressed without the local one");
+    // The local board goes, which they need to have theirs dressed, and comes back. What was on stays on: only
+    // the decks that came in meanwhile are put on then.
     recount();
+    constexpr std::size_t waiting = 5;
+    tick_frame.board_entity = 0;
+    for (std::size_t i = 0; i < waiting; ++i) wear(i, "Outfit", "Late deck");
+    all_due();
+    run(second);
+    check(each_had(0, 0), "Boards were dressed without the local one");
     all_due();
     tick_frame.board_entity = 1;
-    for (std::size_t i = 0; i < count; ++i) check(frame() == 1, "A frame dressed nobody while boards waited");
-    check(each_had(0, 1), "A board was not dressed when the local one came back");
+    for (std::size_t i = 0; i < waiting; ++i) check(frame() == 1, "A frame dressed nobody while boards waited");
+    for (std::size_t i = 0; i < count; ++i)
+        check(actors.slots[i].board_recipes == (i < waiting ? 1U : 0U) && !actors.slots[i].skater_recipes,
+              "The local board's return dressed another board than those with a new deck");
+    run(second);
+    recount();
+    check(!frame() && each_had(0, 0), "A board was dressed again after the local one came back");
+    for (std::size_t i = 0; i < waiting; ++i) wear(i, "Outfit", "Deck");
+    run(second);
 
     // One player's board is made again as another's outfit comes in, whoever is asked first. The board is
     // dressed as it is made, however lately that player was looked at.
@@ -1469,6 +1529,55 @@ void outfit_turn_checks() {
     outfit_clock_ms = 0;
     tick_frame = {};
     std::cout << "Outfits, boards, rejections, plugins' changes and leaving of 25 players took turns.\n";
+}
+// Slow frames are logged once a second at most, with what was left out.
+void slow_frame_checks() {
+    constexpr std::uint64_t second = 1'000'000, start = 5 * second;
+    SlowFrames slow;
+    check(!slow.frame(slow_render_us, start), "An ordinary frame was logged as a slow one");
+    auto line = slow.frame(60'000, start);
+    check(line && line->slow && !line->skipped, "The first slow frame was not logged at once");
+    check(!slow.frame(70'000, start + 1) && !slow.frame(900'000, start + 2) && !slow.frame(1'000, start + second - 1),
+          "There was more than a line a second for slow frames");
+    line = slow.frame(1'000, start + second);
+    check(line && !line->slow && line->skipped == 2 && line->slowest == 900'000, "Slow frames left out were not said");
+    check(!slow.frame(80'000, start + second + 1) && !slow.frame(1'000, start + 2 * second - 1), "Two lines came within a second");
+    line = slow.frame(90'000, start + 2 * second);
+    check(line && line->slow && line->skipped == 1 && line->slowest == 80'000, "A slow frame did not say what was left out before it");
+    check(!slow.frame(1'000, start + 9 * second), "Slow frames were said twice");
+
+    // The same in a session. (Other frames can be slow on a busy computer, so only what holds anyway is asked.)
+    auto &s = session();
+    tick_frame = {};
+    tick_frame.ready = true;
+    tick_frame.pose.skater.resize(395);
+    tick_frame.pose.board.resize(17);
+    command("echo", {}, {});
+    tick(0, 0, true, "Levels/Root/Root|Levels/Beach/Beach", nullptr);
+    check(s.mode == Mode::echo, "Local Echo did not start for the slow frame checks");
+    s.slow_frames = {};
+    actors.slots[0] = {};
+    const auto now = now_us();
+    auto at = packet(s, PacketKind::pose, now);
+    at.pose = tick_frame.pose;
+    auto outfit = packet(s, PacketKind::cosmetics, now);
+    outfit.appearance = {{skater_recipe_key, 2, {}, {{1, "Outfit", {}}}}, {board_recipe_key, 1, {}, {{2, "Deck", {}}}}};
+    s.peers[0].poses.clear();
+    check(s.peers[0].poses.push(at, now) && s.peers[0].appearance.push(outfit), "The slow player's pose or outfit was rejected");
+    const auto lines = [since = logging::latest_sequence()](std::string_view what) {
+        return std::ranges::count_if(logging::snapshot_after(since),
+                                     [&](const ConsoleLogLine &said) { return said.text.find(what) != std::string::npos; });
+    };
+    simulated_work_ms = 90;
+    for (unsigned i = 0; i < 4; ++i) render(s, 0, tick_frame, now + i * 100'000);
+    simulated_work_ms = 0;
+    check(lines("Multiplayer render: total=") == 1, "Four slow frames within a second did not have one line");
+    render(s, 0, tick_frame, now + 3 * second / 2);
+    check(lines("left out since the last of these lines: 3,") == 1, "The slow frames without a line were not counted in the next");
+    stop(s, "Slow frame checks complete");
+    actors.slots[0] = {};
+    tick_frame = {};
+    std::cout << "Slow frame log checks passed.\n";
 }
 void client_tick_checks() {
     auto &s = session();
@@ -3576,6 +3685,7 @@ int main(int argc, char **argv) {
         dingosdk::multiplayer::skater_retry_checks();
         dingosdk::multiplayer::skater_turn_checks();
         dingosdk::multiplayer::outfit_turn_checks();
+        dingosdk::multiplayer::slow_frame_checks();
         dingosdk::multiplayer::map_checks();
         if (argc == 2 && std::string_view(argv[1]) == "--map-only") return 0;
         dingosdk::multiplayer::travel_checks();

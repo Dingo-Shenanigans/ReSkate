@@ -41,6 +41,9 @@ std::uintptr_t remote_board_entity() noexcept;
 // How often the making of the current slot's board was begun, whatever came of it: from there on it is
 // a heavy native pass. Client thread.
 std::uint64_t remote_board_tries() noexcept;
+// Why the current slot's board could not be made or kept, once each time that happens. It is gone then, and
+// is made again when show_remote is next asked for what is missing. Client thread.
+std::optional<std::string> take_remote_board_failure();
 // Changes whenever the current slot's actor is created, removed or destroyed.
 std::uint64_t remote_skater_generation() noexcept;
 // Client thread. Installs the shared animation/destruction hooks without

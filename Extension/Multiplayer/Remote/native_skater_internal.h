@@ -110,7 +110,7 @@ struct Remote {
     // native pass, and a player's board may come and go with every pose.
     ULONGLONG next_board_create{};
     std::uint64_t board_tries{}; // remote_board_tries()
-    bool board_failed{}, board_failure_said{};
+    bool board_failed{}; // until take_remote_board_failure()
     std::string board_issue;
     std::string board_status;
     std::string issue;

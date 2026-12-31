@@ -418,25 +418,20 @@ std::string show_board(std::uintptr_t base, const NativeFrame &local, const Pose
         }
         return r.board_status;
     } catch (const std::exception &e) {
-        bool said{};
+        const auto status = std::string("Skateboard: ") + e.what();
         {
             std::lock_guard lock(r.mutex);
             r.board_failed = true;
             r.board_issue = e.what();
-            said = r.board_failure_said;
-            r.board_failure_said = true;
         }
-        // (One that failed in the animation hooks comes by here too, and those say nothing.)
-        if (!said)
-            logging::log(logging::Level::warning, logging::Channel::runtime,
-                         "Multiplayer: the skateboard of player={}, slot={} could not be shown and is not tried again for "
-                         "this skater: {}",
-                         peer_player_id, peer_slot, e.what());
         try {
             remove_board(base);
         } catch (...) {
         }
-        return std::string("Skateboard: ") + e.what();
+        // (Said until there is a board again: it is not tried every frame.)
+        std::lock_guard lock(r.mutex);
+        r.board_status = status;
+        return status;
     }
 }
 } // namespace
@@ -529,7 +524,7 @@ void remove_remote(std::uintptr_t base, const char *reason) noexcept {
             r.next_board_status = r.next_status = r.next_board_create = 0;
         r.failed = false;
         r.issue.clear();
-        r.board_failed = r.board_failure_said = false;
+        r.board_failed = false;
         r.board_issue.clear();
     }
     try {

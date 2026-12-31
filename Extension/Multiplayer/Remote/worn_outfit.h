@@ -27,11 +27,11 @@ public:
     void forget_board() noexcept { board_ = {}; }
     // Puts on what is missing of `wanted` with put_on(recipe, board), which says whether the game took
     // it. The skater and the skateboard do not wait for each other. `has_board`: there is a skateboard
-    // to dress. `next_restyle` is shared by all players. Times are milliseconds.
+    // that can be dressed now. What it has on stays on while it cannot: forget_board says when it is gone.
+    // `next_restyle` is shared by all players. Times are milliseconds.
     template <class PutOn>
     Dressing dress(const Appearance &wanted, const OutfitRules &rules, bool has_board, std::uint64_t now, bool their_turn,
                    std::uint64_t &next_restyle, PutOn &&put_on) {
-        if (!has_board) board_.recipe.reset();
         const bool skater = skater_.due(wanted.skater, rules, now), board = has_board && board_.due(wanted.board, rules, now);
         Dressing out;
         if (skater || board) {

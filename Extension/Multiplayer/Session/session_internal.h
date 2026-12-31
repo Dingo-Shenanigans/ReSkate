@@ -7,6 +7,7 @@
 #include "Extension/Customization/developer_hoodie.h"
 #include "Extension/Customization/developer_board.h"
 #include "Extension/Multiplayer/Remote/native_skater.h"
+#include "Extension/Multiplayer/Remote/remote_timing.h"
 #include "Extension/Multiplayer/Remote/skater_models.h"
 #include "Extension/Multiplayer/Voice/voice_chat.h"
 #include "Extension/Multiplayer/Steam/steam_transport.h"
@@ -118,10 +119,11 @@ struct Peer {
     // since one of theirs was last up for 30 s on end.
     unsigned losses{};
     ModelWatch models; // whether it has anything to draw
-    // The same for the board of the skater they have, which the game can take alone: whether it was there
-    // when last shown, how often in a row it was taken, when it was made and when the next may be.
+    // The same for the board of the skater they have, which can fail or be taken by the game alone: whether
+    // it was there when last shown, how often in a row it was taken, how often it failed (too often: given
+    // up for this skater), when it was made and when the next may be.
     bool board_up{};
-    unsigned board_losses{};
+    unsigned board_losses{}, board_failures{};
     std::uint64_t board_made{}, next_board{};
     // An out-of-range skater is hidden until this time (microseconds), then released. Zero otherwise.
     std::uint64_t distance_remove_at{};
@@ -344,6 +346,7 @@ struct Session {
     std::size_t pose_dump_count{};
     std::uint64_t next_shown_rank{};
     std::size_t next_turn{}; // the slot asked first for the frame's one heavy native pass (render)
+    SlowFrames slow_frames;
     bool nametag_dots = true, nametags_friends{};
     bool chat_filter = true;     // bad words in chat show as **** (Engine/Core/Text/word_filter.h)
     // Chat bubbles above each skater's head (Hud/custom_nametags.h, nametag_overlay.cpp).

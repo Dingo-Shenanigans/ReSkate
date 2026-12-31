@@ -615,6 +615,14 @@ std::uintptr_t remote_board_entity() noexcept {
 std::uint64_t remote_board_tries() noexcept {
     return remote().board_tries;
 }
+std::optional<std::string> take_remote_board_failure() {
+    auto &r = remote();
+    std::lock_guard lock(r.mutex);
+    // (One that failed in the animation hooks is still there until show_board has taken it down.)
+    if (r.board_entity || !r.board_failed) return {};
+    r.board_failed = false;
+    return std::exchange(r.board_issue, {});
+}
 std::uint64_t remote_skater_generation() noexcept {
     return remote().generation.load(std::memory_order_acquire);
 }
