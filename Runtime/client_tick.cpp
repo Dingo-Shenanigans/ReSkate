@@ -644,7 +644,7 @@ void mesh_pool_measure(mesh_pool::policy::Step action, std::uint64_t now_ms) {
         load.retry.checked(budget.has_value(), now_ms);
     }
     const auto now = mesh_pool_memory(card, budget.value_or(mesh_pool::Budget{}), pool);
-    const auto kb = load.sizing.next(mesh_pool_size.wanted_kb, now, action == mesh_pool::policy::Step::recheck);
+    const auto kb = load.sizing.next(mesh_pool_size.wanted_kb, now, action);
     load.looked = true;
     load.last_seen = pool.has_value();
     load.budget = now.allowed();

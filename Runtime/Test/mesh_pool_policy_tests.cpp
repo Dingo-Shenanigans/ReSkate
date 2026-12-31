@@ -367,7 +367,7 @@ struct Load {
             } else {
                 reading.budget = reading.usage = reading.reported = 0;
             }
-            size.measured(sizing.next(size.wanted_kb, reading, action == Step::recheck), action, game);
+            size.measured(sizing.next(size.wanted_kb, reading, action), action, game);
         }
         if (action == Step::settle) {
             stage = Stage::making;
@@ -1076,32 +1076,48 @@ void memory_that_goes_while_waiting_for_the_server() {
     check(manual.kb == 1600 * 1024 && chosen.asked == 0, "the launcher's and the environment's size are left alone");
 }
 
-// The last pool was readable at settlement. The next read can fail before we ever see it reach zero.
-void the_last_pool_becomes_unreadable_while_waiting() {
+// A read can fail before we ever see the last pool reach zero, including while the size is being settled.
+void the_last_pool_becomes_unreadable() {
     for (const bool empty : {true, false}) {
         const auto after = [empty](std::uint64_t free) {
             auto now = card_with(free, empty ? 0 : 544);   // 544 is only a guess if the read failed
             now.pool_seen = empty;
             return now;
         };
-        for (const auto meshes : {700 * mb, own_map}) {
+        const auto check_drop = [&](std::uint64_t meshes, unsigned drop, unsigned recovery, std::uint32_t read_back) {
             Game game{{}};
             Load run(game, meshes, card_with(4500, 544));
-            run.update(game, waiting_for_server);
-            check(game.kb == with_players_kb(map_kb(meshes, false), false), "all the room for players at settlement");
-            run.update(game, waiting_for_server, after(700));
+            run.update(game, leaving_level);
+            if (drop == waiting_for_server) run.update(game, waiting_for_server);
+            check(game.kb == with_players_kb(map_kb(meshes, false), false), "all the room for players before the drop");
+            run.update(game, drop, after(700));
             const auto reduced = meshes == own_map ? stock_kb : 572u * 1024;
-            check(game.kb == reduced, "only what still fits while waiting");
-            for (const auto free : {1700, 4500}) {
-                run.update(game, waiting_for_server, after(free));
-                check(game.kb == reduced, "a failed read cannot undo a cut made while waiting");
+            check(game.kb == reduced, "only what still fits");
+            run.update(game, recovery, after(1700));
+            check(game.kb == reduced, "a failed read cannot undo a cut as memory comes back");
+            if (recovery == starting_server || drop == waiting_for_server) {
+                run.update(game, waiting_for_server, after(4500));
+                check(game.kb == reduced, "the reduction holds even when all the memory comes back");
             }
-            run.update(game, waiting_for_server, card_with(4500, 544));
-            check(game.kb == reduced, "reading a pool again does not restore the lost room");
+            run.update(game, waiting_for_server, card_with(4500, read_back));
+            check(game.kb == reduced, "the first successful read keeps the reduction");
             game.make_pool();
             run.update(game, starting_level_load);
             check(game.pool_kb == reduced && game.coarse() == (meshes != own_map), "the smaller pool and its detail");
-        }
+        };
+        for (const auto meshes : {700 * mb, own_map})
+            for (const auto read_back : {0u, 544u}) {
+                check_drop(meshes, starting_server, starting_server, read_back);
+                check_drop(meshes, starting_server, waiting_for_server, read_back);
+                check_drop(meshes, waiting_for_server, waiting_for_server, read_back);
+            }
+        // Even a permitted increase may use only half the free memory. A guess of 544 MB gives nothing back.
+        check(next_size(stock_kb, stock_kb, 700 * mb, after(1700), most_kb) == 850 * 1024, "no credit for an unreadable pool");
+        // A late budget also has to lower a size chosen from the card's capacity alone.
+        Game late{{}};
+        Load fallback(late, 700 * mb, {0, 0, 0, 18 * gb, 544 * 1024}, {}, 0, 2048 * 1024);
+        fallback.update(late, starting_server, after(1700));
+        check(late.kb == 850 * 1024, "the first budget counts only the memory known to be free");
         // When the old heap alone was in the way, the map can still regain full detail.
         Game tight{{}};
         Load run(tight, 700 * mb, card_with(1500, 1896));
@@ -1267,7 +1283,7 @@ void a_size_that_was_short_for_a_reason_that_ended() {
                                         now.limited = limited;
                                         now.left = left * mb;
                                         const bool first_budget = !sizing.by_budget;
-                                        const auto next = sizing.next(kb, now, false);
+                                        const auto next = sizing.next(kb, now, Step::measure);
                                         check_overlap(next, now.unused(), now.left);
                                         check(next <= (limited ? most_shared_kb : most_kb), "within its bounds");
                                         if (next > kb) {
@@ -1762,7 +1778,7 @@ int main() {
         the_last_budget_before_the_new_pool();
         when_the_heap_is_gone();
         memory_that_goes_while_waiting_for_the_server();
-        the_last_pool_becomes_unreadable_while_waiting();
+        the_last_pool_becomes_unreadable();
         ram_counts_between_two_tries_of_the_driver();
         a_size_that_was_short_for_a_reason_that_ended();
         the_map_keeps_its_part_as_the_heap_goes();

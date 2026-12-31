@@ -144,15 +144,14 @@ struct Memory {
     }
 };
 
-// Once the game gives up the old heap there is no more to count on from it for this load.
-// After settlement a failed read can hide that handoff. Treat it as an empty pool from then on
-// so a later reading cannot undo a reduction made while waiting for the server.
+// A failed read may be temporary while leaving the last map. At settlement or later the game may
+// already have given up that heap, so treat a failed read as an empty pool for the rest of the load.
 struct LastPool {
     bool released{};
     std::uint32_t held_kb{};   // what it took when it was last seen, 0 when it never was
-    constexpr Memory observe(Memory now, bool settled = false) noexcept {
+    constexpr Memory observe(Memory now, bool settling_or_later = false) noexcept {
         if (!released && now.pool_seen && now.pool_kb) held_kb = now.pool_kb;
-        if (now.pool_seen ? !now.pool_kb : settled) released = true;
+        if (now.pool_seen ? !now.pool_kb : settling_or_later) released = true;
         if (released) {
             now.pool_seen = true;
             now.pool_kb = 0;
@@ -212,11 +211,12 @@ constexpr std::uint32_t next_size(std::uint32_t floor_kb, std::uint32_t current_
                                   std::uint32_t regrow_kb = 0) noexcept {
     // If the driver stops answering, keep at most the map's part and respect the last reduction.
     if (!now.reported) return std::min({floor_kb, current_kb, overlap_kb(now.left_for_map())});
-    auto kb = beside_kb(floor_kb, mesh_bytes, now.sure());
+    const auto sure = now.sure();
+    auto kb = beside_kb(floor_kb, mesh_bytes, sure);
     if (kb <= current_kb) return kb;
-    if (now.pool_seen && !now.pool_kb) {
-        // (Without the priority that floor_kb has over the 2 GB kept for the rest of the game.)
-        kb = std::min(regrow_kb, beside_kb(stock_kb, mesh_bytes, now));
+    if (!sure.pool_kb) {
+        // An unreadable pool may already be gone. Even an allowed increase has to fit without it.
+        kb = std::min(regrow_kb, beside_kb(stock_kb, mesh_bytes, sure));
         if (kb <= current_kb) return current_kb;
     }
     // Ignore small increases to avoid changing the setting every frame, unless the map can now keep full detail.
@@ -236,8 +236,10 @@ constexpr std::uint32_t by_card_kb(std::uint32_t card_kb, std::uint64_t mesh_byt
 // would have been with the budget as the load was asked for. Nor is it raised: with part of the last map gone, half of what
 // is free can be more than there is room for beside its pool, and what does fit there comes with next_size.
 constexpr std::uint32_t late_floor_kb(std::uint32_t floor_kb, std::uint64_t mesh_bytes, const Memory& now) noexcept {
-    return std::min(floor_kb, first_size(mesh_bytes, now).floor_kb);
+    return std::min(floor_kb, first_size(mesh_bytes, now.sure()).floor_kb);
 }
+
+enum class Step { nothing, measure, settle, recheck, look };
 
 // The size of one load from look to look, and why it is what it is.
 // Once the game has given up the last heap, or it cannot be read, nothing is counted on from it for the other players' room.
@@ -272,15 +274,15 @@ struct Sizing {
         pressed = by_card(now.left_for_map() + held()) < by_card(~std::uint64_t{});
         return floor_kb = by_card(now.left_for_map());
     }
-    // At each look from then on. `settled`: the size has been settled, and this only checks that it still fits.
-    constexpr std::uint32_t next(std::uint32_t current_kb, Memory now, bool settled) noexcept {
-        now = last_pool.observe(now, settled);
+    // At each look from then on, including the last measurement as the size settles.
+    constexpr std::uint32_t next(std::uint32_t current_kb, Memory now, Step action) noexcept {
+        now = last_pool.observe(now, action == Step::settle || action == Step::recheck);
         const auto needs = map_kb(mesh_bytes, now.limited);
         const auto own_kb = map_part_kb(current_kb, mesh_bytes, now.limited);
         if (!now.reported) {
             // (RAM and page file are all there is to go by.)
             if (overlap_kb(now.left_for_map() + held()) < own_kb) pressed = true;
-            if (!settled) return next_size(own_kb, current_kb, mesh_bytes, now);
+            if (action != Step::recheck) return next_size(own_kb, current_kb, mesh_bytes, now);
             // An answer that is missing now does not take back what the last one allowed. The room for other players still has
             // to leave 2 GB.
             const auto sure = now.sure();
@@ -288,15 +290,16 @@ struct Sizing {
                             std::min(own_kb, overlap_kb(now.left_for_map())));
         }
         // Only a size backed by a previous budget can be kept. A guess by the card's size gives way to the first budget.
-        const bool keep = by_budget && (!now.pool_seen || !now.pool_kb);
+        const bool have_pool = now.pool_seen && now.pool_kb;
+        const bool keep = by_budget && !have_pool;
         std::uint32_t regrow_kb{};
         if (!by_budget) {
             by_budget = true;
             floor_kb = late_floor_kb(floor_kb, mesh_bytes, now);
             if (!pressed) regrow_kb = most_kb;
         }
-        // While the last heap is still there the size can grow again, so only the last look at it counts.
-        pressed = (last_pool.released && pressed) || !fits_without_last(now);
+        // Only a confirmed live pool lets us reconsider earlier memory pressure.
+        pressed = (!have_pool && pressed) || !fits_without_last(now);
         if (!pressed) regrow_kb = std::max(regrow_kb, needs);
         return next_size(keep ? std::max(floor_kb, own_kb) : floor_kb, current_kb, mesh_bytes, now, regrow_kb);
     }
@@ -319,7 +322,6 @@ private:
 // at the one that was made, once the level's own load has started. The new pool is made in Waiting for level, so from there on
 // the size is not measured any more. Nothing while the last map is still played, which is where most loads are asked for.
 enum class Stage { none, leaving, making };
-enum class Step { nothing, measure, settle, recheck, look };
 inline constexpr unsigned starting_server = 5, waiting_for_server = 6, starting_level_load = 8, level_active = 13, leaving_level = 14,
     starting_sublevel_server = 16, sublevel_active = 21;
 // A level or its sublevel being loaded or played.
