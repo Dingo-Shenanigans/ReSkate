@@ -33,6 +33,7 @@
 #include "Extension/Skater/no_bail.h"
 #include "Extension/Skater/physics_tuning.h"
 #include "Extension/Multiplayer/Remote/remote_collision.h"
+#include "Extension/Multiplayer/Remote/remote_timing.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Text/word_filter.h"
 #include "Engine/Game/Multiplayer/session_tools.h"
@@ -41,6 +42,7 @@
 #include <bcrypt.h>
 #include <algorithm>
 #include <cmath>
+#include <format>
 #include <limits>
 #include <stdexcept>
 #include <tuple>
@@ -77,9 +79,9 @@ unsigned player_count(const Session &s) {
 }
 void reset_peer(Session &s, std::size_t slot) {
     remove_remote_network_objects(s.peers[slot].member.id, s.peers[slot].member.epoch);
-    const PeerScope scope(slot);
+    const PeerScope scope(slot, s.peers[slot].member.id);
     update_player_ui(s.base, nullptr, {});
-    remove_remote(s.base);
+    remove_remote(s.base, "peer reset");
     s.peers[slot] = {};
 }
 void stop(Session &s, std::string reason) {
@@ -519,7 +521,7 @@ void tick_skater_copy(std::uintptr_t base, std::uintptr_t client, bool ready, bo
     }
     const PeerScope scope(copy_slot);
     const auto drop = [&] {
-        if (c.made) remove_remote(base);
+        if (c.made) remove_remote(base, "local copy stopped");
         c.made = false;
         c.dressed.reset();
         c.dressed_generation = 0;
@@ -547,7 +549,8 @@ void tick_skater_copy(std::uintptr_t base, std::uintptr_t client, bool ready, bo
         auto look = capture_cosmetics(base, local, c.status);
         if (!look) return;
         if (generation == c.dressed_generation && c.dressed && *c.dressed == *look) return;
-        update_remote_cosmetics(base, local, *look, 2ULL, c.status);
+        // (Nobody else is shown while there is a copy, so it is always its turn.)
+        if (update_remote_cosmetics(base, local, *look, 2ULL, c.status, true).waits) return;
         c.dressed = std::move(look);
         c.dressed_generation = generation;
     } catch (const std::exception &error) {
@@ -598,8 +601,106 @@ std::uint64_t far_sample_interval(const Peer &p, float distance) {
     if (beyond(far_half_rate_start) || p.far_interval) return 50000;
     return 0;
 }
+// Crossing the distance limit hides both actors at once. One pose is enough while
+// they are out of sight. Missing poses or an outfit still use the usual retry delay.
+// Returns whether the actors were taken down, which is native work too: those whose time is
+// over wait for `their_turn`, as everyone who went out of range together is due together.
+bool hide_or_remove(Session &s, Peer &p, std::uintptr_t client, const NativeFrame &local, std::uint64_t now, bool has_pose,
+                    bool their_turn) {
+    constexpr std::uint64_t distance_grace_us = 5'000'000;
+    p.far_interval = 0;
+    if (!has_pose || !p.appearance.value()) {
+        remove_remote(s.base, has_pose ? "no outfit data" : "no pose data");
+        p.next_spawn = now + 3'000'000;
+    } else if (p.distance_remove_at) {
+        if (now < p.distance_remove_at || !their_turn) return false;
+        remove_remote(s.base, "too far");
+    } else if (show_remote(s.base, client, local, out_of_sight(p.render_pose), p.native_status,
+                           ActorMode::hide_existing)) {
+        clear_remote_collision(s.base);
+        p.distance_remove_at = now + distance_grace_us;
+        p.board_up = remote_board_entity() != 0;
+        return false;
+    } else {
+        // (Said here: the status is about to say that they are too far away.)
+        logging::log(logging::Level::warning, logging::Channel::runtime,
+                     "Multiplayer: the skater of player={}, slot={} could not be hidden out of range and is removed: {}",
+                     p.member.id, peer_slot, p.native_status);
+        remove_remote(s.base, "could not hide skater");
+    }
+    p.distance_remove_at = 0;
+    return true;
+}
+// A skater up for this long is there to stay: what went wrong before it is forgotten.
+constexpr std::uint64_t steady_us = 30'000'000;
+// How long the nth wait in a row for another try is: 3, 6, 12, then 24 s.
+constexpr std::uint64_t retry_wait(unsigned nth) { return 3'000'000ULL << std::min(nth - 1, 3U); }
+// A skater, or a skater's board, that could not be made or kept up is tried again: some of what stops one
+// passes (the game's client job is not there yet, say). Each try is a heavy native pass, so they get
+// further apart, and there is no other after the last. Returns when the next one may be.
+constexpr unsigned most_failures = 5;
+std::uint64_t wait_after_failure(const Peer &p, const char *what, unsigned &failures, std::string_view why, std::uint64_t now) {
+    const auto wait = retry_wait(++failures);
+    logging::log(logging::Level::warning, logging::Channel::runtime,
+                 "Multiplayer: the {} of player={}, slot={} could not be shown, {}: {}", what, p.member.id, peer_slot,
+                 failures >= most_failures ? std::string("and is not tried again")
+                                           : std::format("next try in {} s", wait / 1'000'000),
+                 why);
+    return now + wait;
+}
+// After the last try the player has no skater until they or the map come again, or `retry`.
+void render_failure(Session &s, Peer &p, std::uint64_t now) {
+    remove_remote(s.base, "render failed");
+    p.next_spawn = wait_after_failure(p, "skater", p.render_failures, p.native_status, now);
+    p.render_failed = p.render_failures >= most_failures;
+    p.losses = 0; // (This wait is not one for skaters lost.)
+}
+// The game took something of a player's away that was made at `made`: their skater, in sight or kept out
+// of range, with the local skater and the world as they were; or that skater's board alone. It is made
+// again as soon as it is wanted, but when the new one goes the same way the next waits, longer each time.
+// Returns until when, or 0 for no wait.
+std::uint64_t wait_after_loss(const Peer &p, const char *what, unsigned &losses, std::uint64_t made, std::uint64_t now) {
+    if (now - made >= steady_us) losses = 0;
+    if (++losses < 2) return 0;
+    const auto wait = retry_wait(losses - 1);
+    logging::log(logging::Level::warning, logging::Channel::runtime,
+                 "Multiplayer: the game took the {} of player={}, slot={} away {} times in a row; next try in {} s.",
+                 what, p.member.id, peer_slot, losses, wait / 1'000'000);
+    return now + wait;
+}
+// Says when a shown player has nothing to draw, and once what they have.
+void watch_models(Session &s, Peer &p, float distance, std::uint64_t now) {
+    using Says = ModelWatch::Says;
+    if (!p.models.due(now)) return;
+    std::string why;
+    auto models = remote_models(s.base, false, &why);
+    if (!models) {
+        if (p.models.unread(now))
+            logging::log(logging::Level::warning, logging::Channel::runtime,
+                         "Multiplayer: the models of player={}, slot={} cannot be read, {:.1f} s after their skater was made, "
+                         "{:.0f} m away, so whether there is anything to draw is not known: {}",
+                         p.member.id, peer_slot, static_cast<double>(now - p.models.made()) / 1'000'000., distance, why);
+        return;
+    }
+    const auto says = p.models.step(*models, now);
+    if (says == Says::nothing || (says == Says::settled && !logging::enabled(logging::Level::debug))) return;
+    if (auto named = remote_models(s.base, true)) models = std::move(named);
+    logging::log(says == Says::waiting  ? logging::Level::warning
+                 : says == Says::loaded ? logging::Level::info
+                                        : logging::Level::debug,
+                 logging::Channel::runtime,
+                 "Multiplayer: the models of player={}, slot={} {} {:.1f} s after their skater was made, {:.0f} m away; "
+                 "{} of {} parts loaded{}: {}.",
+                 p.member.id, peer_slot,
+                 says == Says::waiting  ? "are still missing"
+                 : says == Says::loaded ? "have come"
+                                        : "are in",
+                 static_cast<double>(now - p.models.made()) / 1'000'000., distance, models->loaded, models->parts,
+                 models->dressing ? ", the outfit still to be taken up" : "", models->names.empty() ? "none" : models->names);
+}
 void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::uint64_t now) {
     if (!world_playing(s, local)) return;
+    const auto started = now_us();
     const auto view = latest_game_view();
     // ReSkate's nametags and chat bubbles: every shown player, placed above their head
     // each frame.
@@ -672,24 +773,28 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
             if (auto hint = typing_bubble(p.typing_until); !hint.text.empty()) tag.bubbles.push_back(std::move(hint));
         nametags.push_back(std::move(tag));
     };
-    // Creating a player's actor (skater, skateboard and both recipes) or re-applying a
-    // changed outfit is one heavy native pass. When several players arrive together
-    // (joining a busy server) run one pass per frame; the others wait for later frames.
-    bool native_pass{};
-    const auto apply_cosmetics = [&](Peer &p, bool spawned) {
+    // Creating a player's actor (skater, skateboard and both recipes), making a board that is missing,
+    // putting a recipe on again, whatever the reason, or taking down a skater that is no longer wanted is
+    // one heavy native pass. When several players need one together (joining a busy server, or leaving a
+    // crowd behind) one player has it per frame, for all that is theirs; the others wait for later frames.
+    // Whoever had the last one is asked last for the next, or a skater the game takes away as soon as it is
+    // made would have every one of them.
+    std::optional<std::size_t> pass_of; // whose slot has this frame's
+    const auto take_pass = [&] {
+        pass_of = peer_slot;
+        s.next_turn = peer_slot + 1;
+    };
+    const auto may_pass = [&] { return !pass_of || *pass_of == peer_slot; };
+    const auto apply_cosmetics = [&](Peer &p) {
         if (now - p.last_cosmetic_apply < 500000) return;
-        // Plugins hiding other items puts every outfit on again, one player per frame too.
-        const auto hidden = plugin_feed::hidden_items_revision();
-        if ((p.applied_cosmetics != p.cosmetic_revision || p.applied_hidden != hidden) && !spawned) {
-            if (native_pass) return;
-            native_pass = true;
-        }
-        update_remote_cosmetics(s.base, local, *p.appearance.value(), p.member.id, p.cosmetic_status);
-        p.applied_hidden = hidden;
-        // The effects their costume and board items come with follow the outfit.
-        if (p.applied_cosmetics != p.cosmetic_revision && s.sync_effects) note_remote_outfit(now);
+        const auto done =
+            update_remote_cosmetics(s.base, local, *p.appearance.value(), p.member.id, p.cosmetic_status, may_pass());
+        // Something is still to be put on: asked again every frame until it is their turn.
+        if (done.waits) return;
+        if (done.tried) take_pass();
+        // The effects their costume and board items come with follow what went on, not what was tried.
+        if (done.put_on && s.sync_effects) note_remote_outfit(now);
         p.last_cosmetic_apply = now;
-        p.applied_cosmetics = p.cosmetic_revision;
     };
     // The player's sound for this frame, every frame they are shown, and the effects of their
     // skater's contacts that are due.
@@ -731,35 +836,59 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
     // to see. Checked twice a second; a player already shown stays until a little further
     // out, so one skating along the edge is not built and taken down over and over (building
     // a skater is the expensive part). Before a pose has placed them, nobody is too far.
+    // (One a plugin draws somewhere else is drawn there, however far off they stand.)
+    const auto near_enough = [&](const Peer &p) {
+        return s.player_distance >= player_distance_unlimited || !p.placed || plugin_feed::placement_of(p.member.id) ||
+               nearest_distance(p, local, view) <= s.player_distance * (p.visible ? 1.15f : 1.f);
+    };
     if (now >= s.next_shown_rank) {
         s.next_shown_rank = now + 500000;
-        const bool everyone = s.player_distance >= player_distance_unlimited;
-        for (auto &p : active_peers(s)) {
-            if (!p.member.id || (dedicated_host(s) && p.member.id == s.host_id)) continue;
-            // (One a plugin draws somewhere else is drawn there, however far off they stand.)
-            p.shown_wanted = everyone || !p.placed || plugin_feed::placement_of(p.member.id) ||
-                             nearest_distance(p, local, view) <= s.player_distance * (p.visible ? 1.15f : 1.f);
-        }
+        for (auto &p : active_peers(s))
+            if (p.member.id && !(dedicated_host(s) && p.member.id == s.host_id)) p.shown_wanted = near_enough(p);
     }
     // Hidden on this screen: by the running throwdown's match, by a plugin (reskate.session.hide), or
     // because the local player ignores them.
-    const auto hidden_here = [&s](std::uint64_t id) { return throwdowns::kit::hidden(id) || plugin_feed::hidden(id) || ignored(s, id); };
+    const auto hidden_here = [&s](std::uint64_t id) {
+        return throwdown_relay_hides(id) || throwdowns::kit::hidden(id) || plugin_feed::hidden(id) || ignored(s, id);
+    };
+    const auto peers_at = now_us();
     each_active_peer(s, [&](Peer &p) {
         // A dedicated server has no skater to show.
         if (!p.member.id || (dedicated_host(s) && p.member.id == s.host_id))
             return;
+        // The game can destroy a skater independently of the board. Clear both
+        // before skipping a far sample or deciding if a new spawn is allowed.
+        if (!remote_skater_matches(local)) {
+            const bool lost = remote_skater_lost(local);
+            if (p.visible || p.distance_remove_at) {
+                remove_remote(s.base, lost ? "skater lost" : "local skater changed");
+                if (lost)
+                    if (const auto until = wait_after_loss(p, "skater", p.losses, p.models.made(), now)) p.next_spawn = until;
+                p.visible = false;
+                p.distance_remove_at = 0;
+                p.far_interval = 0;
+            }
+            // What became of a skater made for another local skater says nothing of the next one.
+            if (!lost && std::exchange(p.losses, 0) > 1) p.next_spawn = 0;
+        }
         const bool was_visible = p.visible;
+        const bool had_actor = was_visible || p.distance_remove_at != 0;
+        // The board it had when last shown is gone, and its skater is not: only the game does that.
+        if (had_actor && p.board_up && !remote_board_entity()) {
+            p.board_up = false;
+            p.next_board = wait_after_loss(p, "skateboard", p.board_losses, p.board_made, now);
+        }
+        const bool hidden = hidden_here(p.member.id);
         // A far player between samples: their skater keeps its pose; sound, the label and
         // the spectate position are still refreshed (sound events are released one per frame).
-        if (was_visible && local.ready && !p.render_failed && p.far_interval && now < p.next_far_sample) {
+        if (was_visible && p.shown_wanted && !p.render_failed && p.far_interval && now < p.next_far_sample && !hidden) {
             update_developer_hoodie(s.base, remote_skater_entity(), developer_id(p), remote_skater_generation(), p.developer_hoodie,
                                     item_styles(s, p));
             update_developer_board(s.base, remote_board_entity(), developer_id(p), remote_skater_generation(), p.developer_board,
                                    item_styles(s, p));
             present_audio(p);
-            update_party_position(hidden_here(p.member.id)?nullptr:&p.render_pose);
-            if(hidden_here(p.member.id)) {update_player_ui(s.base,nullptr,{});p.ui_visible=false;}
-            if (labels && !hidden_here(p.member.id)) label(p);
+            update_party_position(&p.render_pose);
+            if (labels) label(p);
             return;
         }
         p.visible = false;
@@ -770,27 +899,32 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
             // their skater stays where it was for a while longer. Taking it down and building
             // it again three seconds later is the most expensive thing a frame can do, and on
             // a busy server one slow frame made it happen to everyone at once, which made
-            // the next frames slower still.
-            const bool held = !sampled && was_visible && p.poses.heard_within(now, 8000000);
+            // the next frames slower still. (A server that falls silent does so for everyone at once:
+            // whoever's time is over then still waits for a turn to go.)
+            const bool held = !sampled && had_actor && (p.poses.heard_within(now, 8000000) || !may_pass());
             // Showing a player without an actor spawns one (native_skater_spawn.cpp).
             // Before a pose placed them, shown_wanted stayed true so their status read "Waiting for
-            // player poses."; check their distance now that render_pose is known.
-            if (sampled && !std::exchange(p.placed, true))
-                p.shown_wanted = s.player_distance >= player_distance_unlimited ||
-                                 nearest_distance(p, local, view) <= s.player_distance;
-            const bool spawning = sampled && p.shown_wanted && p.appearance.value() && !was_visible && !remote_skater_entity();
+            // player poses."; check their distance now that render_pose is known. Check it too before
+            // a kept skater is removed: they may have come back since the last look, up to half a second ago.
+            const bool first_pose = sampled && !std::exchange(p.placed, true);
+            if (first_pose || (p.distance_remove_at && now >= p.distance_remove_at && (sampled || held)))
+                p.shown_wanted = near_enough(p);
+            const bool spawning = sampled && p.shown_wanted && p.appearance.value() && !had_actor;
             if (spawning && now < p.next_spawn) {
                 p.native_status = "Waiting to show the player again.";
             } else if (spawning && new_skaters_wait) {
                 p.native_status = "Waiting for the map to finish loading.";
-            } else if (spawning && native_pass) {
+            } else if (spawning && !may_pass()) {
                 p.native_status = "Waiting for another player's skater to finish spawning.";
             } else if ((sampled || held) && p.shown_wanted && p.appearance.value()) {
+                p.distance_remove_at = 0;
                 if (spawning) {
-                    native_pass = true;
-                    p.applied_cosmetics = 0; // the new actor wears no recipe yet
+                    take_pass();
+                    p.next_spawn = p.next_board = 0;
+                    p.board_up = false;
+                    p.board_losses = p.board_failures = 0; // (Those were of another skater's boards.)
+                    p.last_cosmetic_apply = 0; // the new actor wears no recipe yet
                 }
-                const bool hidden = throwdown_relay_hides(p.member.id) || hidden_here(p.member.id);
                 const auto spot = hidden ? std::nullopt
                                          : throwdown_relay_celebration_offset(p.member.id, p.render_pose.root.position);
                 // Drawn where a plugin has them (reskate.session.place): the skater shown moves, and
@@ -802,11 +936,39 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                     placed = placed_by(p.render_pose, *elsewhere);
                     if (placed.skater.empty()) elsewhere.reset();
                 }
+                // A skater that is there is shown whatever else happens. A board it is missing is a
+                // heavy pass of its own, which waits as a new skater does. One that fails has had its
+                // turn as well: the native work was done.
+                const auto board_tries = remote_board_tries();
+                const bool may_make = spawning || (!new_skaters_wait && p.board_failures < most_failures &&
+                                                   now >= p.next_board && may_pass());
                 p.visible = show_remote(s.base, client, local,
                                         hidden ? out_of_sight(p.render_pose)
                                         : spot ? moved_by(p.render_pose, *spot)
                                         : elsewhere ? placed : p.render_pose,
-                                        p.native_status);
+                                        p.native_status, may_make ? ActorMode::show : ActorMode::show_existing);
+                if (!spawning && remote_board_tries() != board_tries) {
+                    take_pass();
+                    p.last_cosmetic_apply = 0; // the new board is dressed in the same turn
+                }
+                const bool board = remote_board_entity() != 0;
+                if (board && !p.board_up) p.board_made = now;
+                p.board_up = board;
+                if (p.visible) {
+                    if (spawning) p.models.start(now);
+                    // (Time hidden is not time shown: out of sight, a skater proves nothing.)
+                    if (hidden)
+                        p.shown_since = 0;
+                    else if (!was_visible || !p.shown_since)
+                        p.shown_since = now;
+                    // (The losses here too, not only when the next one is counted: by then they may have
+                    // another skater, made after a time out of range, whose age says nothing of this one.)
+                    else if (now - p.shown_since >= steady_us) p.render_failures = p.losses = 0;
+                    if (const auto why = take_remote_board_failure())
+                        p.next_board = wait_after_failure(p, "skateboard", p.board_failures, *why, now);
+                    else if (board && p.shown_since && now - std::max(p.board_made, p.shown_since) >= steady_us)
+                        p.board_failures = p.board_losses = 0;
+                }
                 const auto distance = nearest_distance(p, local, view);
                 // (Placed, they are drawn every frame: the place may move every frame.)
                 p.far_interval = p.visible && !hidden && !elsewhere ? far_sample_interval(p, distance) : 0;
@@ -822,8 +984,13 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                                         p.visible && !hidden && !elsewhere && s.mode != Mode::echo && s.local_player_collision &&
                                             p.player_collision && reach2 < 40.f * 40.f,
                                         now);
+                if (p.visible && hidden && (!was_visible || !p.render_hidden))
+                    logging::log(logging::Level::debug, logging::Channel::runtime,
+                                 "Multiplayer: remote skater hidden, player={}, slot={} (actor kept).", p.member.id, peer_slot);
+                p.render_hidden = p.visible && hidden;
                 if (p.visible && hidden) {
                     // Keeps the actor and its cosmetics; no sound, nametag or spectate position.
+                    update_party_position(nullptr);
                     stop_remote_audio();
                     p.presented_audio.reset();
                     if (p.ui_visible) {
@@ -831,45 +998,49 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                         p.ui_visible = false;
                         p.next_ui_update = 0;
                     }
-                    apply_cosmetics(p, spawning);
+                    apply_cosmetics(p);
                 } else if (p.visible) {
                     present_audio(p);
-                    apply_cosmetics(p, spawning);
+                    apply_cosmetics(p);
+                    watch_models(s, p, distance, now);
                     // The spectate camera follows this every frame; the map and
                     // indicators below only need network-rate updates.
                     const Pose &drawn = elsewhere ? placed : p.render_pose;
-                    update_party_position(hidden_here(p.member.id)?nullptr:&drawn);
-                    if (labels && !hidden_here(p.member.id)) label(p, &drawn);
-                    if(hidden_here(p.member.id)) {
-                        update_player_ui(s.base,nullptr,{});p.ui_visible=false;
-                    } else if (!p.ui_visible || now >= p.next_ui_update) {
+                    update_party_position(&drawn);
+                    if (labels) label(p, &drawn);
+                    if (!p.ui_visible || now >= p.next_ui_update) {
                         update_player_ui(s.base, &drawn, p.member.name);
                         p.ui_visible = true;
                         p.next_ui_update = now + network_tick_us;
                     }
                 } else {
-                    p.render_failed = true;
-                    remove_remote(s.base);
+                    render_failure(s, p, now);
                 }
             } else {
-                if (was_visible) {
-                    remove_remote(s.base);
-                    p.next_spawn = now + 3000000;
-                }
+                if (had_actor && hide_or_remove(s, p, client, local, now, sampled || held, may_pass())) take_pass();
                 p.native_status = !p.shown_wanted ? "Further away than players are shown."
                                   : sampled       ? "Waiting for the player's cosmetic recipe."
                                                   : "Waiting for player poses.";
                 // No skater for them, but still their name or dot where they are, and where the
                 // Social menu's teleport and spectate find them.
-                if (!p.shown_wanted && sampled && !hidden_here(p.member.id)) update_party_position(&p.render_pose);
-                if (!p.shown_wanted && sampled && labels && !hidden_here(p.member.id)) label(p);
+                if (!p.shown_wanted && sampled && !hidden) {
+                    update_party_position(&p.render_pose);
+                    if (labels) label(p);
+                }
             }
         }
-        update_developer_hoodie(s.base, p.visible ? remote_skater_entity() : 0, developer_id(p),
-                                 remote_skater_generation(), p.developer_hoodie, item_styles(s, p));
-        update_developer_board(s.base, p.visible ? remote_board_entity() : 0, developer_id(p),
-                               remote_skater_generation(), p.developer_board, item_styles(s, p));
+        // A skater kept out of range keeps its materials as they are, coloured or not, so the colours
+        // of their own that were saved are kept with it. Without them the colour put on would be
+        // taken for the item's own when they come back.
+        if (!p.distance_remove_at) {
+            update_developer_hoodie(s.base, p.visible ? remote_skater_entity() : 0, developer_id(p),
+                                     remote_skater_generation(), p.developer_hoodie, item_styles(s, p));
+            update_developer_board(s.base, p.visible ? remote_board_entity() : 0, developer_id(p),
+                                   remote_skater_generation(), p.developer_board, item_styles(s, p));
+        }
+        if (!p.visible || hidden) p.models.away();
         if (!p.visible) {
+            p.render_hidden = false;
             stop_remote_audio();
             p.presented_audio.reset();
             p.next_audio_update = 0;
@@ -879,7 +1050,8 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                 p.next_ui_update = 0;
             }
         }
-    });
+    }, s.next_turn);
+    const auto publish_at = now_us();
     // The local player's own lines, above their own skater, when asked for. The typing
     // preview uses the same three-second window other players see, and shows even when
     // own chat lines are hidden.
@@ -986,6 +1158,20 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                                 local.ready ? std::optional(local.pose.root.position) : std::nullopt,
                                 names, bubbles, s.chat_bubbles_distance, s.nametag_distance,
                                 s.nametag_dots);
+    // A crowd can cost a frame even when no single player's work reached the threshold.
+    const auto end = now_us();
+    if (const auto line = s.slow_frames.frame(end - started, now)) {
+        const auto ms = [](std::uint64_t us) { return static_cast<double>(us) / 1000.0; };
+        const auto more = line->skipped ? std::format(" Slow frames left out since the last of these lines: {}, the slowest {:.2f} ms.",
+                                                      line->skipped, ms(line->slowest))
+                                        : std::string();
+        if (line->slow)
+            logging::log(logging::Level::warning, logging::Channel::runtime,
+                         "Multiplayer render: total={:.2f} ms, setup={:.2f}, players={:.2f}, plugins and labels={:.2f} ms.{}",
+                         ms(end - started), ms(peers_at - started), ms(publish_at - peers_at), ms(end - publish_at), more);
+        else
+            logging::log(logging::Level::warning, logging::Channel::runtime, "Multiplayer render:{}", more);
+    }
 }
 } // namespace
 void note_player_input() noexcept { note_input(); }

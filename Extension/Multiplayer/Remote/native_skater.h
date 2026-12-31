@@ -1,5 +1,6 @@
 #pragma once
 #include "Extension/Multiplayer/Net/protocol.h"
+#include "worn_outfit.h"
 
 namespace dingosdk::multiplayer {
 struct NativeFrame {
@@ -16,18 +17,33 @@ struct NativeAnimationStats {
 // needed when the network send deadline is due.
 NativeFrame capture_local(std::uintptr_t base, std::uintptr_t client, bool capture_pose);
 NativeFrame capture_local(std::uintptr_t base, std::uintptr_t client);
+// A native destruction or a new local skater invalidates the old skater and its board.
+bool remote_skater_matches(const NativeFrame &) noexcept;
+// Whether the skater went while the local skater and the world it was made for are still there.
+bool remote_skater_lost(const NativeFrame &) noexcept;
+// show makes the skater or the board that is missing, each a heavy native pass. show_existing shows what
+// there is. A last pose to hide an out-of-range player must never create a skater or board either.
+enum class ActorMode { show, show_existing, hide_existing };
 bool show_remote(std::uintptr_t base, std::uintptr_t client, const NativeFrame &, const Pose &,
-                 std::string &detail);
-void remove_remote(std::uintptr_t base) noexcept;
+                 std::string &detail, ActorMode mode = ActorMode::show);
+void remove_remote(std::uintptr_t base, const char *reason) noexcept;
 // `player` is whose outfit it is, for the items plugins hide on some players and for the seed of a
-// plugin's random stand-ins.
-void update_remote_cosmetics(std::uintptr_t base, const NativeFrame &, const Appearance &, std::uint64_t player,
-                             std::string &detail);
+// plugin's random stand-ins. Puts on what is missing of it only at `their_turn`: whatever the reason,
+// that is a heavy native pass (worn_outfit.h). Anything that stops it before one was begun, such as
+// actors that are not there yet, is only in `detail`.
+Dressing update_remote_cosmetics(std::uintptr_t base, const NativeFrame &, const Appearance &, std::uint64_t player,
+                                 std::string &detail, bool their_turn);
 std::uint64_t remote_pose_updates() noexcept;
 std::uint64_t remote_board_pose_updates() noexcept;
 NativeAnimationStats remote_animation_stats() noexcept;
 std::uintptr_t remote_skater_entity() noexcept;
 std::uintptr_t remote_board_entity() noexcept;
+// How often the making of the current slot's board was begun, whatever came of it: from there on it is
+// a heavy native pass. Client thread.
+std::uint64_t remote_board_tries() noexcept;
+// Why the current slot's board could not be made or kept, once each time that happens. It is gone then, and
+// is made again when show_remote is next asked for what is missing. Client thread.
+std::optional<std::string> take_remote_board_failure();
 // Changes whenever the current slot's actor is created, removed or destroyed.
 std::uint64_t remote_skater_generation() noexcept;
 // Client thread. Installs the shared animation/destruction hooks without

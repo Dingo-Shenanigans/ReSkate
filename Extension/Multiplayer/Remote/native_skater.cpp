@@ -314,7 +314,7 @@ void observe_destruction(std::uintptr_t entity) {
         std::lock_guard lock(r.mutex);
         r.board_entity = 0;
         r.board_component = 0;
-        r.board_appearance.reset();
+        r.outfit.forget_board();
         r.board_render_pose.clear();
         r.board_status.clear();
         r.next_board_safety_audit = r.next_board_status = 0;
@@ -327,8 +327,7 @@ void observe_destruction(std::uintptr_t entity) {
         std::lock_guard lock(r.mutex);
         r.entity = 0;
         r.component = 0;
-        r.skater_appearance.reset();
-        r.rejected_appearance.reset();
+        r.outfit.forget_skater();
         r.target = {};
         ++r.target_revision;
         r.written_buffer = 0;
@@ -612,6 +611,17 @@ std::uintptr_t remote_skater_entity() noexcept {
 }
 std::uintptr_t remote_board_entity() noexcept {
     return watched().board[peer_slot].load(std::memory_order_acquire);
+}
+std::uint64_t remote_board_tries() noexcept {
+    return remote().board_tries;
+}
+std::optional<std::string> take_remote_board_failure() {
+    auto &r = remote();
+    std::lock_guard lock(r.mutex);
+    // (One that failed in the animation hooks is still there until show_board has taken it down.)
+    if (r.board_entity || !r.board_failed) return {};
+    r.board_failed = false;
+    return std::exchange(r.board_issue, {});
 }
 std::uint64_t remote_skater_generation() noexcept {
     return remote().generation.load(std::memory_order_acquire);

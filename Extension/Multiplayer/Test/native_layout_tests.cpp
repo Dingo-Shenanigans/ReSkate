@@ -868,6 +868,113 @@ void cosmetic_layout_regression() {
     bad.put(slots - 4, std::uint32_t{0x7fffffff});
     check(reject(bad, one), "Native cosmetic arrays must be bounded");
 }
+// What a skater has to draw, read from its parts, and what is said of it (skater_models.h).
+void skater_models_regression() {
+    namespace layout = dingosdk::addr::native_cosmetics;
+    constexpr std::uintptr_t entity = 0x300000, collection = 0x310000, cosmetic = 0x320000, appearance = 0x330000,
+                             list = 0x340000, items = 0x350000, names = 0x360000;
+    Memory m;
+    m.put(entity, fixture_base + engine::skater_entity_vtable);
+    m.put(entity + 0x70, collection);
+    m.put(collection, entity);
+    m.put(collection + 8, std::uint8_t{2});
+    m.put(collection + 0x20, cosmetic);
+    m.put(collection + 0x40, appearance);
+    m.put(cosmetic, fixture_base + layout::cosmetic_component_vtable);
+    m.put(cosmetic + 0x18, collection);
+    m.put(cosmetic + layout::outfit_changed, std::uint8_t{});
+    m.put(cosmetic + layout::look_changed, std::uint8_t{});
+    m.put(appearance, fixture_base + engine::skater_appearance_vtable);
+    m.put(appearance + 0x18, collection);
+    const auto item = [&](std::size_t i, const std::string &slot, std::uint32_t state) {
+        const auto at = items + i * 0x1000, name = names + i * 0x1000;
+        m.put(list + i * 8, at);
+        m.put(at + layout::item_owner, appearance + layout::appearance_item_owner);
+        m.put(at + layout::item_name, name);
+        m.put(at + layout::item_state, state);
+        for (std::size_t c = 0; c <= slot.size(); ++c) m.put(name + c, slot.c_str()[c]);
+    };
+    item(0, "Characters/Slots/Top_Slot", 3);
+    item(1, "Characters/Slots/Hat_Slot", 1);
+    item(2, "Shoes_Slot", 2);
+    m.put(appearance + layout::appearance_items, list);
+    m.put(appearance + layout::appearance_items + 8, list + 24);
+    m.put(appearance + layout::appearance_items + 16, list + 32);
+    const auto look = [&](bool named) { return read_skater_models(m, fixture_base, entity, named); };
+    auto found = look(true);
+    check(found.parts == 3 && found.loaded == 2 && !found.dressing && found.names == "Top_Slot, Shoes_Slot",
+          "A skater's loaded parts differ");
+    check(look(false).names.empty() && look(false).loaded == 2, "Names were read without being asked for");
+    m.put(cosmetic + layout::look_changed, std::uint8_t{1});
+    check(look(false).dressing, "An outfit not taken up yet was missed");
+    m.put(items + 0x1000 + layout::item_owner, appearance); // another component's
+    check(look(false).parts == 2, "Another component's part was counted");
+    m.put(appearance + layout::appearance_items + 8, list + 4);
+    bool rejected{};
+    try {
+        (void)look(false);
+    } catch (const std::exception &) {
+        rejected = true;
+    }
+    check(rejected, "A torn part array was read");
+    m.put(appearance + layout::appearance_items, std::uintptr_t{});
+    m.put(appearance + layout::appearance_items + 8, std::uintptr_t{});
+    m.put(appearance + layout::appearance_items + 16, std::uintptr_t{});
+    check(!look(true).parts, "A skater without parts yet was not read as one");
+
+    using Says = ModelWatch::Says;
+    constexpr std::uint64_t second = 1'000'000, begin = 100 * second;
+    const SkaterModels none{45, 0, false, {}}, some{45, 9, false, {}}, all{45, 14, false, {}}, changing{45, 14, true, {}};
+    ModelWatch watch;
+    watch.start(begin);
+    check(watch.due(begin) && !watch.due(begin + ModelWatch::look_every - 1) && watch.due(begin + ModelWatch::look_every),
+          "The models are not looked at twice a second");
+    // Steps every half second from `from` up to and including `to`: what was said, in order.
+    const auto run = [&](const SkaterModels &models, std::uint64_t from, std::uint64_t to) {
+        std::vector<Says> said;
+        for (auto now = from; now <= to; now += ModelWatch::look_every)
+            if (const auto says = watch.step(models, now); says != Says::nothing) said.push_back(says);
+        return said;
+    };
+    // The ordinary case: a second of nothing, parts coming in, then no change for two seconds.
+    check(run(none, begin, begin + second).empty() && run(some, begin + second * 3 / 2, begin + 3 * second).empty(),
+          "A skater still loading was said");
+    check(run(all, begin + second * 7 / 2, begin + 20 * second) == std::vector{Says::settled}, "Loaded models are not said once");
+    // Gone again for five seconds, then back.
+    check(run(none, begin + second * 41 / 2, begin + 25 * second).empty(), "Missing models were said before five seconds");
+    check(run(none, begin + second * 51 / 2, begin + 60 * second) == std::vector{Says::waiting}, "Missing models are not said once");
+    check(run(all, begin + second * 121 / 2, begin + 70 * second) == std::vector{Says::loaded, Says::settled},
+          "Models that came late are not said");
+    // An outfit the game never takes up counts as missing; one changed now and then does not.
+    check(run(changing, begin + second * 141 / 2, begin + 80 * second) == std::vector{Says::waiting}, "An outfit never taken up was not said");
+    watch.start(begin);
+    for (unsigned i = 0; i < 40; ++i)
+        check(watch.step(i % 4 ? all : changing, begin + i * ModelWatch::look_every) == Says::nothing, "Changing outfits were said");
+    // Out of range nobody looks, and that is not waiting.
+    watch.start(begin);
+    check(run(none, begin, begin + 4 * second).empty() && watch.step(none, begin + 60 * second) == Says::nothing,
+          "Time out of range was counted as waiting");
+    // Models that cannot be read: said after five seconds too, once until they are read or the skater goes.
+    const auto failed = [&](std::uint64_t from, std::uint64_t to) {
+        unsigned said{};
+        for (auto now = from; now <= to; now += ModelWatch::look_every)
+            if (watch.unread(now)) ++said;
+        return said;
+    };
+    watch.start(begin);
+    check(!failed(begin, begin + second * 9 / 2) && failed(begin + 5 * second, begin + 20 * second) == 1,
+          "Models that cannot be read were not said once after five seconds");
+    check(watch.step(all, begin + second * 41 / 2) == Says::nothing && !failed(begin + 21 * second, begin + second * 51 / 2) &&
+              failed(begin + 26 * second, begin + 40 * second) == 1,
+          "Reading the models did not end what was said of them");
+    watch.away();
+    check(!failed(begin + second * 81 / 2, begin + 45 * second) && failed(begin + second * 91 / 2, begin + 50 * second) == 1,
+          "Time away was counted as failing to read the models");
+    watch.start(begin);
+    check(watch.step(none, begin) == Says::nothing && failed(begin + second / 2, begin + 10 * second) == 1 &&
+              watch.step(none, begin + second * 21 / 2) == Says::nothing,
+          "Models that could not be read were counted as missing");
+}
 void sound_binding_regression() {
     Memory m;
     constexpr std::uintptr_t local = 0x100000, remote = 0x110000, local_collection = 0x200000,
@@ -1004,6 +1111,7 @@ int main(int argc, char **argv) {
         indicator_asset_argument_regression();
         nametag_context_regression();
         cosmetic_layout_regression();
+        skater_models_regression();
         sound_layout_regression();
         sound_binding_regression();
         if (argc == 4 && std::string_view(argv[1]) == "--probe")

@@ -5,6 +5,7 @@
 #include "native_audio.h"
 #include "puppet_cost.h"
 #include "remote_collision.h"
+#include "remote_timing.h"
 #include "stand_ins.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Vfs/board_shapes.h"
@@ -216,13 +217,17 @@ std::uintptr_t create_actor(std::uintptr_t base, std::uintptr_t parent, std::uin
     std::memcpy(descriptor.data() + 0x158, &creation_list, sizeof(creation_list));
     std::array<std::uintptr_t, 3> result{};
     using Create = void *(*)(void *, void *, std::uintptr_t, std::uintptr_t, std::uintptr_t);
-    reinterpret_cast<Create>(base + entities::create_entity)(result.data(), descriptor.data(), blueprint, 0, 0);
+    {
+        const RemoteStep call(creation_list ? "board create_entity" : "skater create_entity");
+        reinterpret_cast<Create>(base + entities::create_entity)(result.data(), descriptor.data(), blueprint, 0, 0);
+    }
     // The result temporarily retains its sublevel, as in the original caller.
     if (result[1])
         reinterpret_cast<void (*)(std::uintptr_t)>(base + entities::release_reference)(result[1]);
     return result[0];
 }
 void spawn(std::uintptr_t base, const NativeFrame &local) {
+    const RemoteStep timing("create skater");
     auto &r = remote();
     install(base);
     require(GetCurrentThreadId() == shared().engine_thread, "Remote spawn must run on the client thread.");
@@ -237,8 +242,8 @@ void spawn(std::uintptr_t base, const NativeFrame &local) {
     const auto source = find_source(base, local.context, local.entity);
     logging::log(
         logging::Level::info, logging::Channel::runtime,
-        "Multiplayer: creating a remote skater; local entity={:#x}, parent={:#x}, captured bones={}.",
-        local.entity, source.parent, local.pose.skater.size());
+        "Multiplayer: creating a remote skater; local entity={:#x}, parent={:#x}, captured bones={}, slot={}.",
+        local.entity, source.parent, local.pose.skater.size(), peer_slot);
     const auto created = create_actor(base, source.parent, source.blueprint, local.pose.root);
     require(created && created != local.entity, "Engine did not create an independent remote skater.");
     puppet_cost::forget_skater();
@@ -272,7 +277,10 @@ void spawn(std::uintptr_t base, const NativeFrame &local) {
     // Disable physics above, before those callbacks can create simulation state.
     using InitializePlacement = void (*)(std::uintptr_t, const void *, std::uintptr_t, std::uint8_t);
     alignas(16) const auto matrix = to_matrix(local.pose.root);
-    reinterpret_cast<InitializePlacement>(base + entities::initialize_placement)(r.entity, matrix.data(), 0, 1);
+    {
+        const RemoteStep call("skater initialize_placement");
+        reinterpret_cast<InitializePlacement>(base + entities::initialize_placement)(r.entity, matrix.data(), 0, 1);
+    }
     require((read<std::uint32_t>(r.entity, 0x28) & 8) != 0 && ptr(r.entity, 0x628) == r.component,
             "Remote skater initialization did not finish.");
     require(!ptr(r.entity, 0xf8) && !ptr(r.component, 0x70) && read<std::uint8_t>(r.component, 0xc7) == 1 &&
@@ -298,7 +306,7 @@ void remove_board(std::uintptr_t base) {
         std::lock_guard lock(r.mutex);
         parent = r.board_parent;
         r.board_entity = 0;
-        r.board_appearance.reset();
+        r.outfit.forget_board();
         r.board_component = 0;
         r.board_parent = 0;
         r.board_applied = 0;
@@ -309,9 +317,10 @@ void remove_board(std::uintptr_t base) {
     if (entity && shared().hooks && GetCurrentThreadId() == shared().engine_thread &&
         ptr(entity) == base + addr::engine::board_entity_vtable && ptr(entity, 0x20) == r.context &&
         ptr(entity, 0x40) == parent) {
-        if (std::string damage; destroy_reaches_code(base, entity, parent, damage))
+        if (std::string damage; destroy_reaches_code(base, entity, parent, damage)) {
+            const RemoteStep call("board original_destroy");
             shared().original_destroy(entity, parent);
-        else
+        } else
             note_damaged_destroy("board", entity, damage);
     }
 }
@@ -329,10 +338,12 @@ std::string show_board(std::uintptr_t base, const NativeFrame &local, const Pose
         }
         if (!r.board_entity) {
             if (GetTickCount64() < r.next_board_create) return "Waiting to show the skateboard again.";
+            const RemoteStep timing("create board");
             const auto local_board = read_native_board(readable, base, local.entity);
             if (!local_board.entity || local_board.entity != local.board_entity)
                 return "Waiting for the local skateboard blueprint.";
             const auto blueprint = read_native_board_blueprint(readable, base, local_board.entity);
+            ++r.board_tries; // (Before the heavy part, so that one that fails counts too.)
             CreationScope creation(base);
             const auto entity = create_actor(base, r.parent, blueprint, pose.board.front(), &creation.list);
             require(entity && entity != local_board.entity && entity != r.entity,
@@ -349,10 +360,16 @@ std::string show_board(std::uintptr_t base, const NativeFrame &local, const Pose
             // Set it before initialization; no live/local body is ever copied.
             const std::uint8_t disabled = 1;
             require(write(r.board_component + 0x7d, &disabled, 1), "Cannot disable skateboard physics.");
-            creation.initialize(entity, local.context, local.entity, local_board.entity);
+            {
+                const RemoteStep call("board creation.initialize");
+                creation.initialize(entity, local.context, local.entity, local_board.entity);
+            }
             alignas(16) const auto matrix = to_matrix(pose.board.front());
             using InitializePlacement = void (*)(std::uintptr_t, const void *, std::uintptr_t, std::uint8_t);
-            reinterpret_cast<InitializePlacement>(base + entities::initialize_placement)(entity, matrix.data(), 0, 1);
+            {
+                const RemoteStep call("board initialize_placement");
+                reinterpret_cast<InitializePlacement>(base + entities::initialize_placement)(entity, matrix.data(), 0, 1);
+            }
             require((read<std::uint32_t>(entity, 0x28) & 8) != 0 && !ptr(r.board_component, 0x40) &&
                         !ptr(r.board_component, 0x58) && read<std::uint8_t>(r.board_component, 0x7d) == 1,
                     "Remote skateboard initialization changed its physics state.");
@@ -401,6 +418,7 @@ std::string show_board(std::uintptr_t base, const NativeFrame &local, const Pose
         }
         return r.board_status;
     } catch (const std::exception &e) {
+        const auto status = std::string("Skateboard: ") + e.what();
         {
             std::lock_guard lock(r.mutex);
             r.board_failed = true;
@@ -410,12 +428,23 @@ std::string show_board(std::uintptr_t base, const NativeFrame &local, const Pose
             remove_board(base);
         } catch (...) {
         }
-        return std::string("Skateboard: ") + e.what();
+        // (Said until there is a board again: it is not tried every frame.)
+        std::lock_guard lock(r.mutex);
+        r.board_status = status;
+        return status;
     }
 }
 } // namespace
+bool remote_skater_matches(const NativeFrame &local) noexcept {
+    const auto &r = remote();
+    return remote_skater_entity() && r.context == local.context && r.local_entity == local.entity;
+}
+bool remote_skater_lost(const NativeFrame &local) noexcept {
+    const auto &r = remote();
+    return !remote_skater_entity() && r.context == local.context && r.local_entity == local.entity;
+}
 bool show_remote(std::uintptr_t base, std::uintptr_t client, const NativeFrame &local, const Pose &pose,
-                 std::string &detail) {
+                 std::string &detail, ActorMode mode) {
     (void)client;
     auto &r = remote();
     try {
@@ -425,7 +454,8 @@ bool show_remote(std::uintptr_t base, std::uintptr_t client, const NativeFrame &
                     pose.board.size() <= max_board_bones,
                 "Remote pose is unavailable.");
         if (r.entity && (r.context != local.context || r.local_entity != local.entity))
-            remove_remote(base);
+            remove_remote(base, "local skater or world changed");
+        if (!r.entity && mode != ActorMode::show) return false;
         if (!r.entity)
             spawn(base, local);
         require(GetCurrentThreadId() == shared().engine_thread,
@@ -447,8 +477,8 @@ bool show_remote(std::uintptr_t base, std::uintptr_t client, const NativeFrame &
         if (pose.skater.empty())
             place_actor(base, r.entity, pose.root);
         // The board refreshes at 4 Hz; between, its stored status is used without a copy.
-        const bool board_due =
-            !r.board_entity || pose.board.size() <= 1 || r.board_status.empty() || now >= r.next_board_status;
+        const bool board_due = (mode == ActorMode::show || r.board_entity) &&
+            (!r.board_entity || pose.board.size() <= 1 || r.board_status.empty() || now >= r.next_board_status);
         std::string board;
         if (board_due)
             board = show_board(base, local, pose);
@@ -466,10 +496,11 @@ bool show_remote(std::uintptr_t base, std::uintptr_t client, const NativeFrame &
         return false;
     }
 }
-void remove_remote(std::uintptr_t base) noexcept {
+void remove_remote(std::uintptr_t base, const char *reason) noexcept {
     stop_remote_audio();
     clear_remote_collision(base);
     auto &r = remote();
+    const auto board = remote_board_entity();
     try {
         remove_board(base);
     } catch (...) {
@@ -485,9 +516,8 @@ void remove_remote(std::uintptr_t base) noexcept {
         parent = r.parent;
         r.entity = 0;
         r.component = 0;
-        r.skater_appearance.reset();
-        r.board_appearance.reset();
-        r.rejected_appearance.reset();
+        r.outfit.forget_skater();
+        r.outfit.forget_board();
         r.target = {};
         r.pose_driven.store(false, std::memory_order_release);
         r.next_native_animation = r.next_safety_audit = r.next_entity_audit = r.next_board_safety_audit =
@@ -502,98 +532,78 @@ void remove_remote(std::uintptr_t base) noexcept {
             ptr(entity) == base + addr::engine::skater_entity_vtable && ptr(entity, 0x20) == context &&
             ptr(entity, 0x40) == parent &&
             !ptr(entity, 0xf8)) {
-            if (std::string damage; destroy_reaches_code(base, entity, ptr(entity, 0x40), damage))
+            if (std::string damage; destroy_reaches_code(base, entity, ptr(entity, 0x40), damage)) {
+                const RemoteStep call("skater original_destroy");
                 shared().original_destroy(entity, ptr(entity, 0x40));
-            else
+            } else
                 note_damaged_destroy("skater", entity, damage);
         }
     } catch (...) { /* Level teardown may have already invalidated the entity. */
     }
+    if (entity || board)
+        logging::log(logging::Level::debug, logging::Channel::runtime,
+                     "Multiplayer: released remote actors, player={}, slot={}, reason={}.", peer_player_id, peer_slot, reason);
 }
-void update_remote_cosmetics(std::uintptr_t base, const NativeFrame &local, const Appearance &appearance,
-                             std::uint64_t player, std::string &detail) {
+namespace {
+// A player whose outfit cannot be put on is left looking like this one. Says why in the log, a few
+// times per reason: one that goes on would otherwise fill it.
+void say_not_dressed(std::string_view why) {
+    static std::mutex mutex;
+    static std::map<std::string, unsigned, std::less<>> seen;
+    std::lock_guard lock(mutex);
+    if (const auto found = seen.find(why); found != seen.end() || seen.size() < 32) {
+        auto &count = found != seen.end() ? found->second : seen.emplace(why, 0U).first->second;
+        if (++count <= 3 || count % 200 == 0)
+            logging::log(logging::Level::warning, logging::Channel::runtime,
+                         "Multiplayer: a player's outfit could not be shown, so they look like you ({} so far): {}",
+                         count, why);
+    }
+}
+} // namespace
+Dressing update_remote_cosmetics(std::uintptr_t base, const NativeFrame &local, const Appearance &appearance,
+                                 std::uint64_t player, std::string &detail, bool their_turn) {
     auto &r = remote();
+    Dressing out;
     try {
         require(valid_appearance(appearance), "Peer cosmetic recipe is invalid.");
         require(r.entity && r.context == local.context && r.local_entity == local.entity &&
                     GetCurrentThreadId() == shared().engine_thread,
                 "Waiting for the remote cosmetic actors.");
         std::lock_guard lock(r.mutex);
-        // Each attempt checks the whole outfit against the catalog. One that was
-        // rejected is retried at the next pass (a fresh actor may still be settling),
-        // then every 5 s until the peer sends another; the detail keeps the rejection.
-        const auto now = GetTickCount64();
-        if (r.rejected_appearance && *r.rejected_appearance == appearance && now < r.next_appearance_retry)
-            return;
-        // A plugin changed what stands in for missing items, or what it hides on other players: dress
-        // this player again. Dressing is a heavy native pass, so players already shown take turns,
-        // one every 100 ms, rather than the whole server in one frame.
-        const auto stand_ins_now = stand_ins::generation();
-        const auto hidden_now = plugin_feed::hidden_items_revision();
-        const bool stale_stand_ins = r.stand_ins_applied != stand_ins_now && r.skater_appearance;
-        const bool stale_hidden = (r.skater_appearance && r.skater_hidden != hidden_now) ||
-                                  (r.board_appearance && r.board_hidden != hidden_now);
-        bool turn{};
-        if (stale_stand_ins || stale_hidden) {
-            static ULONGLONG next_restyle{}; // client thread only
-            if (now >= next_restyle) {
-                next_restyle = now + 100;
-                turn = true;
-            }
-        }
-        if (stale_stand_ins && turn) {
-            r.skater_appearance.reset();
-            r.board_appearance.reset();
-        }
-        if (!r.skater_appearance) r.stand_ins_applied = stand_ins_now;
-        // What plugins hide on this player, as it is now, the same for both recipes of this pass.
+        const bool has_board = r.board_entity && local.board_entity;
+        // What plugins hide on this player, as it is now.
         const auto hidden = [player](const std::string &asset) {
             std::string name(asset);
             std::ranges::transform(name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             return plugin_feed::item_hidden(player, name);
         };
-        try {
-            if (!r.skater_appearance || *r.skater_appearance != appearance.skater || (r.skater_hidden != hidden_now && turn)) {
-                apply_cosmetic_recipe(base, r.entity, local.entity, appearance.skater, hidden, player);
-                r.skater_appearance = appearance.skater;
-                r.skater_hidden = hidden_now;
-            }
-            r.rejected_appearance.reset();
-            if (!r.board_entity || !local.board_entity) {
-                r.board_appearance.reset();
-                detail = "Cosmetics: skater recipe applied; waiting for the skateboard.";
-                return;
-            }
-            if (!r.board_appearance || *r.board_appearance != appearance.board || (r.board_hidden != hidden_now && turn)) {
-                apply_cosmetic_recipe(base, r.board_entity, local.board_entity, appearance.board, hidden, player);
-                r.board_appearance = appearance.board;
-                r.board_hidden = hidden_now;
-            }
-        } catch (...) {
-            const bool again = r.rejected_appearance && *r.rejected_appearance == appearance;
-            r.rejected_appearance = appearance;
-            r.next_appearance_retry = now + (again ? 5000 : 0);
-            throw;
-        }
-        detail = "Cosmetics: peer skater and skateboard recipes applied.";
+        static std::uint64_t next_restyle{}; // client thread only
+        std::string reasons;                 // why the game rejected what it did in this pass
+        out = r.outfit.dress(
+            appearance, {plugin_feed::hidden_items_revision(), stand_ins::generation()}, has_board, GetTickCount64(), their_turn,
+            next_restyle, [&](const CosmeticRecipe &recipe, bool board) {
+                try {
+                    apply_cosmetic_recipe(base, board ? r.board_entity : r.entity, board ? local.board_entity : local.entity,
+                                          recipe, hidden, player);
+                    return true;
+                } catch (const std::exception &e) {
+                    if (!reasons.empty()) reasons += ' ';
+                    reasons += e.what();
+                    say_not_dressed(e.what());
+                    return false;
+                }
+            });
+        // (Otherwise the detail keeps the reason of an earlier rejection.)
+        if (!reasons.empty())
+            detail = "Cosmetics: " + reasons;
+        else if (!out.waits && !out.rejected)
+            detail = has_board ? "Cosmetics: peer skater and skateboard recipes applied."
+                               : "Cosmetics: skater recipe applied; waiting for the skateboard.";
     } catch (const std::exception &e) {
         detail = std::string("Cosmetics: ") + e.what();
-        // A player whose outfit cannot be put on is left looking like this one. Say why in the
-        // log, a few times per reason: waiting for their actors is the ordinary start of every
-        // player, and a reason that goes on would otherwise fill it.
-        const std::string_view why = e.what();
-        if (why != "Waiting for the remote cosmetic actors.") {
-            static std::mutex mutex;
-            static std::map<std::string, unsigned, std::less<>> seen;
-            std::lock_guard lock(mutex);
-            if (const auto found = seen.find(why); found != seen.end() || seen.size() < 32) {
-                auto &count = found != seen.end() ? found->second : seen.emplace(why, 0U).first->second;
-                if (++count <= 3 || count % 200 == 0)
-                    logging::log(logging::Level::warning, logging::Channel::runtime,
-                                 "Multiplayer: a player's outfit could not be shown, so they look like you ({} so far): {}",
-                                 count, why);
-            }
-        }
+        // (Waiting for their actors is the ordinary start of every player.)
+        if (const std::string_view why = e.what(); why != "Waiting for the remote cosmetic actors.") say_not_dressed(why);
     }
+    return out;
 }
 } // namespace dingosdk::multiplayer

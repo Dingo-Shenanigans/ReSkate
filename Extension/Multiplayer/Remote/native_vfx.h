@@ -19,7 +19,7 @@ struct LocalImpact {
 std::vector<LocalImpact> recent_local_impacts(std::uint64_t within_ms);
 // For the current PeerScope slot's skater: the game's effect for one of that player's contacts.
 void play_impact(const Impact &impact) noexcept;
-// For the current PeerScope slot's skater, after its outfit changed: the effects its costume
+// For the current PeerScope slot's skater, after a recipe was put on it or its board: the effects its costume
 // and skateboard come with (trails, fire) are built again, as the game built them before the
 // outfit was on (tick_remote_effects asks for it, every frame the player is shown).
 void note_remote_outfit(std::uint64_t now) noexcept;

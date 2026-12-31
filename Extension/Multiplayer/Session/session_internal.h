@@ -7,6 +7,8 @@
 #include "Extension/Customization/developer_hoodie.h"
 #include "Extension/Customization/developer_board.h"
 #include "Extension/Multiplayer/Remote/native_skater.h"
+#include "Extension/Multiplayer/Remote/remote_timing.h"
+#include "Extension/Multiplayer/Remote/skater_models.h"
 #include "Extension/Multiplayer/Voice/voice_chat.h"
 #include "Extension/Multiplayer/Steam/steam_transport.h"
 #include "Extension/Throwdowns/throwdown_relay.h"
@@ -105,11 +107,29 @@ struct Peer {
     // One entry per pose source relayed or sent to this recipient (at most max_players).
     std::vector<PoseDelivery> pose_delivery;
     std::uint64_t connected_at{}, last_packet{}, last_cosmetic_apply{};
-    // A skater removed for lack of poses is not spawned again before this: a spawn is a heavy
-    // native pass, and a player's poses may stop and start again and again.
+    // A skater removed for lack of poses, or that did not last, is not spawned again before this: a
+    // spawn is a heavy native pass, and a player's poses may stop and start again and again.
     std::uint64_t next_spawn{};
+    // How often their skater could not be shown since it was last up for 30 s on end (render_failed:
+    // too often, given up), and since when it has been shown (0: it is not, or it is hidden here, which
+    // is not being shown).
+    unsigned render_failures{};
+    std::uint64_t shown_since{};
+    // How often in a row the game took it away within 30 s of making it, in sight or kept out of range,
+    // since one of theirs was last up for 30 s on end.
+    unsigned losses{};
+    ModelWatch models; // whether it has anything to draw
+    // The same for the board of the skater they have, which can fail or be taken by the game alone: whether
+    // it was there when last shown, how often in a row it was taken, how often it failed (too often: given
+    // up for this skater), when it was made and when the next may be.
+    bool board_up{};
+    unsigned board_losses{}, board_failures{};
+    std::uint64_t board_made{}, next_board{};
+    // An out-of-range skater is hidden until this time (microseconds), then released. Zero otherwise.
+    std::uint64_t distance_remove_at{};
     // Near enough to be shown as a skater; and whether a pose has placed them yet.
     bool shown_wanted = true, placed{};
+    bool render_hidden{}; // Still has an actor, drawn out of sight.
     ReceiveBudget budget;
     PoseBuffer poses;
     Pose render_pose;
@@ -117,11 +137,9 @@ struct Peer {
     // (0: every frame) and the skater keeps it in between.
     std::uint64_t far_interval{}, next_far_sample{};
     AppearanceBuffer appearance;
-    // Bumped per accepted outfit; render compares it with the one its actor wears
-    // (0 after a spawn) to spread native recipe applies over frames.
-    std::uint64_t cosmetic_revision{}, applied_cosmetics{};
-    std::uint64_t applied_hidden{};   // plugin_feed::hidden_items_revision() it was last put on under
-    std::uint64_t published_outfit{}; // the cosmetic_revision plugins were last told of
+    // Bumped per accepted outfit, and the one plugins were last told of. (What their actors still have to
+    // put on does not rest on it: worn_outfit.h.)
+    std::uint64_t cosmetic_revision{}, published_outfit{};
     DeveloperHoodieState developer_hoodie;
     DeveloperBoardState developer_board;
     AudioBuffer audio;
@@ -327,6 +345,8 @@ struct Session {
     std::uint64_t pose_dump_until{};
     std::size_t pose_dump_count{};
     std::uint64_t next_shown_rank{};
+    std::size_t next_turn{}; // the slot asked first for the frame's one heavy native pass (render)
+    SlowFrames slow_frames;
     bool nametag_dots = true, nametags_friends{};
     bool chat_filter = true;     // bad words in chat show as **** (Engine/Core/Text/word_filter.h)
     // Chat bubbles above each skater's head (Hud/custom_nametags.h, nametag_overlay.cpp).
@@ -421,10 +441,12 @@ inline void note_slot(Session &s, std::size_t slot) { s.used_slots = std::max(s.
 inline void trim_slots(Session &s) {
     while (s.used_slots && !s.peers[s.used_slots - 1].member.id) --s.used_slots;
 }
-// Runs fn(peer) for each slot below used_slots with that slot selected for the native adapters.
-template <class F> void each_active_peer(Session &s, F &&fn) {
-    for (std::size_t slot = 0; slot < s.used_slots; ++slot) {
-        const PeerScope scope(slot);
+// Runs fn(peer) for each slot below used_slots with that slot selected for the native adapters,
+// from slot `first` on and then those before it.
+template <class F> void each_active_peer(Session &s, F &&fn, std::size_t first = 0) {
+    for (std::size_t i = 0; i < s.used_slots; ++i) {
+        const auto slot = (first + i) % s.used_slots;
+        const PeerScope scope(slot, s.peers[slot].member.id);
         fn(s.peers[slot]);
     }
 }

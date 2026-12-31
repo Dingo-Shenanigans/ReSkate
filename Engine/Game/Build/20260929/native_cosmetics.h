@@ -12,6 +12,15 @@ inline constexpr std::uintptr_t recipe_copy = 0x5230b0;
 inline constexpr std::array<unsigned char, 24> recipe_copy_prefix{
     0x48,0x89,0x5c,0x24,0x08,0x57,0x48,0x83,0xec,0x20,0x48,0x8b,0x41,0x08,0x48,0x8b,
     0xf9,0x48,0x8b,0x98,0x90,0x00,0x00,0x00};
+// The customization component's flags for an outfit it has still to take up. recipe_copy sets both.
+inline constexpr std::size_t outfit_changed = 0x10a, look_changed = 0x10d;
+// The skater's (or board's) appearance component keeps an AppearanceItem for each slot: an array of
+// pointers, its begin, end and capacity in a row. Each item points back at the component
+// (item_owner -> component + appearance_item_owner) and names its slot. item_loaded is set in its
+// state once it holds something it can draw: not in an empty slot, nor while its item is on its way.
+inline constexpr std::size_t appearance_items = 0x90, appearance_item_owner = 0x40, appearance_items_most = 64;
+inline constexpr std::size_t item_name = 0x30, item_owner = 0x48, item_state = 0xb0;
+inline constexpr std::uint32_t item_loaded = 2;
 // Publishes this AppearanceItem's per-instance named material map to its render meshes.
 // (item, map_index), with map_index 0 for addMaterial("Top_mat").
 inline constexpr std::uintptr_t publish_materials = 0x1331420;

@@ -109,20 +109,12 @@ struct Remote {
     // A skateboard that went away is not created again before this: one creation is a heavy
     // native pass, and a player's board may come and go with every pose.
     ULONGLONG next_board_create{};
-    bool board_failed{};
+    std::uint64_t board_tries{}; // remote_board_tries()
+    bool board_failed{}; // until take_remote_board_failure()
     std::string board_issue;
     std::string board_status;
     std::string issue;
-    std::optional<CosmeticRecipe> skater_appearance, board_appearance;
-    // plugin_feed::hidden_items_revision() each recipe was put on under: a plugin hiding other
-    // items puts the same recipe on again.
-    std::uint64_t skater_hidden{}, board_hidden{};
-    // The last appearance the native copy or catalog check rejected, retried at
-    // next_appearance_retry instead of on every cosmetics pass. Client thread.
-    std::optional<Appearance> rejected_appearance;
-    ULONGLONG next_appearance_retry{};
-    // The stand-in policy (stand_ins.h) the outfit shown was dressed with. Client thread.
-    std::uint64_t stand_ins_applied{};
+    WornOutfit outfit;
 };
 HookState &shared();
 Remote &remote();
