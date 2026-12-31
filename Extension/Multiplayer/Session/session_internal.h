@@ -118,6 +118,11 @@ struct Peer {
     // since one of theirs was last up for 30 s on end.
     unsigned losses{};
     ModelWatch models; // whether it has anything to draw
+    // The same for the board of the skater they have, which the game can take alone: whether it was there
+    // when last shown, how often in a row it was taken, when it was made and when the next may be.
+    bool board_up{};
+    unsigned board_losses{};
+    std::uint64_t board_made{}, next_board{};
     // An out-of-range skater is hidden until this time (microseconds), then released. Zero otherwise.
     std::uint64_t distance_remove_at{};
     // Near enough to be shown as a skater; and whether a pose has placed them yet.

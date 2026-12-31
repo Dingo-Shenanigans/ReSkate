@@ -381,6 +381,8 @@ bool show_remote(std::uintptr_t, std::uintptr_t, const NativeFrame &local, const
             actor.outfit.forget_board();
             ++actor.boards;
         }
+    } else if (pose.board.empty()) {
+        actor.board = false; // the player has none now
     }
     shown_root = pose.root.position[0];
     shown_at = now_us();
@@ -1086,6 +1088,7 @@ void skater_turn_checks() {
 
     // Boards the game fails to make take their turns too, and neither costs a player their skater.
     first.board = other.board = false;
+    one.board_losses = two.board_losses = 0; // (Taken again so soon they would wait.)
     first.board_refused = other.board_refused = true;
     const auto tries = first.board_tries + other.board_tries;
     frame(t += step);
@@ -1136,6 +1139,43 @@ void skater_turn_checks() {
     check(!first.skater && first.reason == "local skater changed" && !one.losses && one.next_spawn <= start + t,
           "Another local skater was counted as a loss out of range");
 
+    // The game takes the first skater's board alone, after every frame. The skater stays, and the boards
+    // come further and further apart.
+    settle();
+    const auto same = first.spawns;
+    replaced.clear();
+    for (const auto until = t + 40 * second; t < until; t += step) {
+        const auto before = first.boards;
+        first.board = false;
+        frame(t);
+        if (first.boards != before) replaced.push_back(t);
+    }
+    check(one.visible && first.spawns == same, "A board the game keeps taking away cost the player their skater");
+    check(replaced.size() == 4, "A board the game keeps taking away was made again and again");
+    for (std::uint64_t i = 1, wait = 3 * second; i < replaced.size(); ++i, wait *= 2)
+        check(replaced[i] - replaced[i - 1] >= wait && replaced[i] - replaced[i - 1] <= wait + 3 * step,
+              "Boards taken away again and again did not come back further and further apart");
+    // The other player's is a first loss, and so is one of a board that was there for long.
+    other.board = false;
+    frame(t += step);
+    check(!first.board && other.board, "A lost board had to wait for another player's");
+    for (const auto until = t + 60 * second; t < until; t += step) frame(t);
+    check(first.board && first.spawns == same, "A board left alone did not come back and stay");
+    first.board = false;
+    frame(t += step);
+    check(first.board, "A board lost after a long while had to wait");
+    // One that goes because the player has none was not lost.
+    const auto taken = one.board_losses;
+    for (unsigned i = 0; i < 4; ++i) {
+        at.pose.board.clear();
+        frame(t += step);
+        check(one.visible && two.visible && !first.board && !other.board, "A player without a board kept it");
+        at.pose.board = tick_frame.pose.board;
+        frame(t += step);
+        frame(t += step);
+        check(first.board && other.board && one.board_losses == taken, "A board put away was counted as lost");
+    }
+
     // The colours an item had are kept with the kept skater, and go with it.
     settle();
     hoodie_colours_forgotten = board_colours_forgotten = 0;
@@ -1147,6 +1187,7 @@ void skater_turn_checks() {
     check(one.visible && !hoodie_colours_forgotten && !board_colours_forgotten, "A quick return lost the items' own colours");
     leave();
     frame(t += 5 * second);
+    frame(t += step); // (They go one a frame.)
     check(!first.skater && hoodie_colours_forgotten && board_colours_forgotten, "A removed skater kept its items' colours");
 
     // Why a skater could not be hidden is logged before the status says that they are too far away.
@@ -1167,10 +1208,11 @@ void skater_turn_checks() {
     stop(s, "Turn checks complete");
     first = other = {};
     tick_frame = {};
-    std::cout << "Skater turns, repeated losses, late returns, boards and colours passed.\n";
+    std::cout << "Skater turns, repeated losses of skaters and boards, late returns and colours passed.\n";
 }
 // Twenty-five players dressed for every reason there is: new actors, a new board, an outfit changed or
-// rejected, the local board back, plugins changing what is worn. One player has native work in a frame,
+// rejected, the local board back, plugins changing what is worn; and their skaters taken down when they
+// go out of range or fall silent, all at once. One player has native work in a frame,
 // whatever comes together, and nobody's is forgotten. Their effects are asked for again when something
 // went on, and only then.
 void outfit_turn_checks() {
@@ -1210,18 +1252,23 @@ void outfit_turn_checks() {
         const auto &actor = actors.slots[i];
         return actor.spawns + actor.board_tries + actor.skater_recipes + actor.board_recipes;
     };
-    // The next frame, with fresh poses of everyone. Returns how many players had native work in it.
+    // The next frame, with fresh poses of everyone unless they are silent. Returns how many players had
+    // native work in it.
     std::uint64_t t = 0;
+    bool silent{};
     const auto frame = [&] {
         t += step;
         ++at.sequence;
         at.time_us = start + t;
         outfit_clock_ms = at.time_us / 1000;
         std::array<unsigned, count> before{}, put_on{}, refreshes{};
+        std::array<bool, count> had{};
         for (std::size_t i = 0; i < count; ++i) {
             before[i] = work(i);
+            had[i] = actors.slots[i].skater;
             put_on[i] = actors.slots[i].put_on;
             refreshes[i] = actors.slots[i].refreshes;
+            if (silent) continue;
             s.peers[i].poses.clear();
             check(s.peers[i].poses.push(at, at.time_us), "A pose was rejected");
         }
@@ -1229,7 +1276,7 @@ void outfit_turn_checks() {
         unsigned busy{};
         for (std::size_t i = 0; i < count; ++i) {
             const auto &actor = actors.slots[i];
-            busy += work(i) != before[i] ? 1U : 0U;
+            busy += work(i) != before[i] || (had[i] && !actor.skater) ? 1U : 0U;
             check(actor.refreshes - refreshes[i] == (actor.put_on != put_on[i] ? 1U : 0U),
                   "The effects were not asked for again as an outfit went on, or without one");
         }
@@ -1270,10 +1317,15 @@ void outfit_turn_checks() {
     // One player's board is made again as another's outfit comes in, whoever is asked first. The board is
     // dressed as it is made, however lately that player was looked at.
     auto &first = actors.slots[0], &other = actors.slots[1];
+    // (A first loss each time: skater_turn_checks sits the waits of repeated ones out.)
+    const auto take_board = [&] {
+        first.board = false;
+        s.peers[0].board_losses = 0;
+    };
     for (const std::size_t turn : {std::size_t{0}, std::size_t{1}}) {
         recount();
         s.next_turn = turn;
-        first.board = false;
+        take_board();
         s.peers[0].last_cosmetic_apply = start + t;
         wear(1, turn ? "Second outfit" : "Third outfit", "Deck");
         due(1);
@@ -1319,7 +1371,7 @@ void outfit_turn_checks() {
     run(second);
     check(!first.skater_recipes && first.board_recipes == 2, "The rejected board was not left alone after two tries");
     first.board_outfit_refused = false;
-    first.board = false;
+    take_board();
     check(frame() == 1 && first.board && first.board_recipes == 3 && first.refreshes == 1,
           "A new board waited for what was rejected on the last one");
     // A rejected skater's outfit does not keep a board from its own, one that was there or a new one.
@@ -1330,7 +1382,7 @@ void outfit_turn_checks() {
     check(frame() == 1 && first.skater_recipes == 1 && first.board_recipes == 1 && first.refreshes == 1,
           "A rejected skater's outfit kept the board from its own");
     run(second);
-    first.board = false;
+    take_board();
     check(frame() == 1 && first.skater_recipes == 2 && first.board_recipes == 2 && first.refreshes == 2,
           "A new board waited for what was rejected on the skater");
     first.outfit_refused = false;
@@ -1370,11 +1422,53 @@ void outfit_turn_checks() {
         check(each_had(1, 1), "A plugin's change did not dress everyone once");
     }
     plugin_feed::release_hidden_items("test");
+
+    // Everyone is out of range at once. Five seconds later their skaters go, one a frame, and whoever is
+    // back before their turn keeps theirs.
+    run(4 * second);
+    const auto distance = s.player_distance;
+    s.player_distance = 75.f;
+    const auto there = [&] {
+        return static_cast<std::size_t>(
+            std::count_if(actors.slots.begin(), actors.slots.begin() + count, [](const SimulatedActors &actor) { return actor.skater; }));
+    };
+    const auto spawns = [&] {
+        unsigned all{};
+        for (std::size_t i = 0; i < count; ++i) all += actors.slots[i].spawns;
+        return all;
+    };
+    const auto move = [&](float metres) {
+        tick_frame.pose.root.position[0] = metres;
+        s.next_shown_rank = 0;
+    };
+    const auto left_at = t;
+    move(200.f);
+    while (there() == count && t < left_at + 6 * second) frame();
+    check(there() == count - 1 && t >= left_at + 5 * second, "The first skater out of range did not go after five seconds");
+    for (std::size_t left = count - 1; left > 5; --left)
+        check(frame() == 1 && there() == left - 1, "Skaters out of range did not go one a frame");
+    const auto made = spawns();
+    move(0.f);
+    check(frame() == 1 && there() == 6, "A skater was taken down though its player was back");
+    run(second);
+    check(there() == count && spawns() == made + count - 5, "The players who came back were not made once each");
+    // The server falls silent for them all. Eight seconds later they go one a frame too, and come back.
+    const auto silent_at = t;
+    silent = true;
+    while (there() == count && t < silent_at + 9 * second) frame();
+    check(there() == count - 1 && t >= silent_at + 8 * second, "The first silent player's skater did not go after eight seconds");
+    for (std::size_t left = count - 1; left; --left)
+        check(frame() == 1 && there() == left - 1, "Silent players' skaters did not go one a frame");
+    check(first.reason == "no pose data" && other.reason == "no pose data", "Silent players' skaters went for another reason");
+    silent = false;
+    run(5 * second);
+    check(there() == count, "Players who were silent did not come back");
+    s.player_distance = distance;
     stop(s, "Outfit checks complete");
     for (std::size_t i = 0; i < count; ++i) actors.slots[i] = {};
     outfit_clock_ms = 0;
     tick_frame = {};
-    std::cout << "Outfits, boards, rejections and plugins' changes of 25 players took turns.\n";
+    std::cout << "Outfits, boards, rejections, plugins' changes and leaving of 25 players took turns.\n";
 }
 void client_tick_checks() {
     auto &s = session();
