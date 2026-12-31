@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <unordered_set>
 #include <unordered_map>
 #include <memory>
 #include <mutex>
@@ -174,6 +175,21 @@ struct Peer {
     std::uint64_t next_audio_update{}, next_ui_update{};
     bool ui_visible{};
     std::vector<std::uint8_t> cosmetic_packet;
+    float cosmetic_download_progress{-1.0f}; // 0..1 while downloading a cosmetic for this peer, <0 when idle
+    struct CosmeticDownload {
+        std::uint32_t id{};
+        std::string item_lower;
+        std::uint32_t total{};
+        std::uint32_t received{};
+        std::uint32_t acked_sent{};
+        std::vector<std::byte> buffer;
+        std::uint64_t next_ack_us{};
+        std::uint64_t last_activity_us{};
+        bool active{};
+    } cosmetic_dl;
+    std::uint64_t last_cosmetic_req_us{};
+    std::unordered_map<std::string, std::uint64_t> cosmetic_requested;
+    std::unordered_map<std::string, int> cosmetic_attempts;
     std::string native_status, cosmetic_status;
 };
 struct PrivateRequest {
@@ -391,6 +407,30 @@ struct Session {
     std::optional<Appearance> sent_appearance;
     std::optional<Transform> local_root;
     std::vector<std::uint8_t> cosmetic_packet;
+    std::uint64_t last_cosmetic_stream_poll{};
+    struct CosmeticExtractJob {
+        std::mutex mutex;
+        bool done{};
+        bool ok{};
+        std::uint64_t target{};
+        std::uint32_t id{};
+        std::string item;
+        std::string item_lower;
+        std::vector<std::byte> blob;
+    };
+    std::shared_ptr<CosmeticExtractJob> cosmetic_extract;
+    struct CosmeticUpload {
+        std::uint64_t target{};
+        std::uint32_t id{};
+        std::string item_lower;
+        std::vector<std::byte> blob;
+        std::uint32_t offset{};
+        std::uint32_t acked{};
+        std::uint64_t last_activity_us{};
+        bool meta_acked{};
+        bool active{};
+    } cosmetic_ul;
+    std::uint32_t next_transfer_id{1};
     std::string available_map, cosmetic_capture_status, map_name, invite, status = "Multiplayer is off.",
                                                                           native_status;
     MultiplayerModel view;
@@ -461,6 +501,14 @@ inline bool dedicated_host(const Session &s) { return s.mode == Mode::join && ga
 // connected directly to only the few nearest, and the rest would show no tag.
 inline bool steam_vouched(const Session &s, const Peer &peer) {
     return s.mode != Mode::join || peer.member.id == s.host_id || peer.direct_ready || official_server(s.host_id);
+}
+inline std::uint64_t cosmetic_peer_route(const Session &s, const Peer &p) noexcept {
+    if (s.mode == Mode::host) return p.member.id;
+    if (s.mode == Mode::join) {
+        if (!dedicated_host(s) && p.member.id == s.host_id) return s.host_id;
+        if (p.direct_ready) return p.member.id;
+    }
+    return 0;
 }
 // Whether a player shows the tag the backend gives them, and whether their items are coloured:
 // not until their appearance has arrived, and not when it says they turned that off

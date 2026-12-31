@@ -156,6 +156,8 @@ enum class PacketKind : std::uint16_t {
     // lately, though their skater may stand still (flying a plugin's drone). The server counts
     // it as activity for its away limit. Nothing but the header; never relayed.
     present = 37,
+    // Direct peer-to-peer per-item cosmetic transfer (0=request, 1=meta, 2=chunk, 3=ack, 4=cancel, 5=busy).
+    cosmetic_transfer = 39,
 };
 // How often a game says it is present (PacketKind::present) while its player works the controls,
 // and the least time a server lets pass between two it counts.
@@ -380,6 +382,12 @@ struct Packet {
     std::string map_label;                    // map_offer, world_state: the map's name for people (may be empty)
     std::string map_package;                  // map_offer, world_state: valid_map_package (may be empty)
     std::vector<std::string> required_plugins; // map_offer: valid_required_plugins (a player's lobby: none)
+    std::uint64_t transfer_target{};
+    std::uint32_t transfer_id{};
+    std::uint8_t transfer_op{};     // 0=request, 1=meta, 2=chunk, 3=ack, 4=cancel, 5=busy
+    std::uint32_t transfer_offset{}; // total bytes (meta) or byte offset (chunk/ack)
+    std::string transfer_item;
+    std::vector<std::uint8_t> transfer_data;
     std::vector<std::uint8_t> throwdown;      // throwdown: one encoded message (1..max_throwdown_message bytes)
     std::array<float, 3> teleport{};          // teleport: where the receiver goes (world position)
     std::vector<std::uint8_t> tuning;         // physics_tuning: 0..max_physics_tuning bytes

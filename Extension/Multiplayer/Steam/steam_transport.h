@@ -7,7 +7,8 @@ enum class TrafficLane : std::uint16_t { gameplay = 0, control = 1, cosmetics = 
 constexpr TrafficLane traffic_lane(PacketKind kind) {
     return kind == PacketKind::voice ? TrafficLane::voice
         : kind == PacketKind::pose || kind == PacketKind::audio || kind == PacketKind::effects ? TrafficLane::gameplay
-        : kind == PacketKind::cosmetics ? TrafficLane::cosmetics : TrafficLane::control;
+        : (kind == PacketKind::cosmetics || kind == PacketKind::cosmetic_transfer) ? TrafficLane::cosmetics
+                                                                                 : TrafficLane::control;
 }
 struct TransportPeer {
     std::uint64_t id{};
@@ -58,8 +59,8 @@ struct TransportStatus {
     std::uint64_t queue_us{}, skipped{}, send_failures{}, invalid_messages{}, sent_bytes{}, received_bytes{},
         raw_sent_bytes{};
 };
-// What each connection may send a second (bytes): a crowded server's players, mostly.
-inline constexpr int connection_send_rate = 900 * 1024, min_send_rate = 128 * 1024, max_send_rate = 16 * 1024 * 1024;
+// What each connection may send a second (bytes): safe relay rate for poses, audio, and cosmetics.
+inline constexpr int connection_send_rate = 2 * 1024 * 1024, min_send_rate = 128 * 1024, max_send_rate = 16 * 1024 * 1024;
 class SteamTransport {
   public:
     SteamTransport();
