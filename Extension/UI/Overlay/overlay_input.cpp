@@ -669,6 +669,26 @@ static bool raw_mouse_live(const State& s) {
     return time && GetTickCount64() < time + 10000;
 }
 
+// With no raw packets coming, the pointer's own movement is all there is, and it must be free to
+// move. Skate keeps the pointer in a rectangle a pixel or so across while it takes the mouse raw;
+// the overlay remembers that rectangle when its console or menu takes the pointer and puts it
+// back when they close, by when Skate may have let the raw mouse go and will not set another
+// (seen 2026-11-16: after the console or the Insert menu a plugin's view could not be turned with
+// the mouse again). Reopen a tiny clip box to the game's client rect once raw packets have stopped.
+// (Seldom: ClipCursor takes Windows' input lock.)
+static void open_tiny_cursor_clip(const State& s, HWND window) {
+    const auto time = s.raw_mouse_time.load();
+    if (time && GetTickCount64() <= time + 300) return;
+    RECT clip{};
+    RECT client{};
+    POINT corner{};
+    if (GetClipCursor(&clip) && (clip.right - clip.left < 64 || clip.bottom - clip.top < 64) &&
+        GetClientRect(window, &client) && ClientToScreen(window, &corner)) {
+        OffsetRect(&client, corner.x, corner.y);
+        ClipCursor(&client);
+    }
+}
+
 namespace dingosdk::overlay {
 bool read_mouse_look(MouseLook& output, bool hold) noexcept {
     struct PreserveError { DWORD value = GetLastError(); ~PreserveError() { SetLastError(value); } } preserve_error;
@@ -691,26 +711,10 @@ bool read_mouse_look(MouseLook& output, bool hold) noexcept {
     thread_local bool holding = false;
     POINT current{};
     if (hold && GetCursorPos(&current)) {
-        const auto time = s.raw_mouse_time.load();
-        // (Whenever no raw movement came this read: waiting 150 ms after the last raw packet, as it
-        // did, lost the pointer's movement each time Skate changed how it takes the mouse.)
         // With no raw packets coming, the pointer's own movement is all there is, and it must be free to
         // move. Skate keeps the pointer in a rectangle a pixel or so across while it takes the mouse raw;
-        // the overlay remembers that rectangle when its console or menu takes the pointer and puts it
-        // back when they close, by when Skate may have let the raw mouse go and will not set another
-        // (seen 2026-11-16: after the console or the Insert menu a plugin's view could not be turned with
-        // the mouse again). So a rectangle too small to move in is opened to the game's window, once
-        // raw packets have stopped. (Seldom: ClipCursor takes Windows' input lock.)
-        if (!time || GetTickCount64() > time + 300) {
-            RECT clip{};
-            RECT client{};
-            POINT corner{};
-            if (GetClipCursor(&clip) && (clip.right - clip.left < 64 || clip.bottom - clip.top < 64) && GetClientRect(window, &client) &&
-                ClientToScreen(window, &corner)) {
-                OffsetRect(&client, corner.x, corner.y);
-                ClipCursor(&client);
-            }
-        }
+        // open a tiny clip box to the game's window once raw packets have stopped.
+        open_tiny_cursor_clip(s, window);
         if (holding && x == 0 && y == 0) {
             output.x = current.x - previous.x;
             output.y = current.y - previous.y;
@@ -787,18 +791,26 @@ extern "C" void DingoSDKOverlayReadFlightInput(dingosdk::overlay::FlightInput* o
     POINT current{};
     const long raw_x = state().raw_mouse_x.exchange(0), raw_y = state().raw_mouse_y.exchange(0);
     if (look_button && GetCursorPos(&current)) {
+        open_tiny_cursor_clip(s, window);
         if (looking) {
-            // Raw deltas when the game window receives raw input: they keep
-            // working whatever Skate does with the Windows cursor.
-            output->look_x = static_cast<float>(raw ? raw_x : current.x - previous.x);
-            output->look_y = static_cast<float>(raw ? raw_y : current.y - previous.y);
+            // Raw deltas when raw packets are arriving; otherwise fall back immediately
+            // to cursor deltas so look never stalls if raw mouse input stops.
+            if (raw_x != 0 || raw_y != 0) {
+                output->look_x = static_cast<float>(raw_x);
+                output->look_y = static_cast<float>(raw_y);
+            } else {
+                output->look_x = static_cast<float>(current.x - previous.x);
+                output->look_y = static_cast<float>(current.y - previous.y);
+            }
         }
         previous = current;
         looking = true;
         RECT bounds{};
         if (GetClientRect(window, &bounds)) {
             POINT center{(bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2};
-            if (ClientToScreen(window, &center) && SetCursorPos(center.x, center.y)) previous = center;
+            POINT landed{};
+            if (ClientToScreen(window, &center) && SetCursorPos(center.x, center.y))
+                previous = GetCursorPos(&landed) ? landed : center;
         }
     } else looking = false;
 }

@@ -123,9 +123,12 @@ bool begin(profile::ObjectLayout target, int history) {
     for (const auto &object : target) {
         if (object.id == UINT64_MAX)
             throw std::runtime_error("Park object identity is out of range.");
-        const auto item = cosmetic_runtime().items.find(object.item);
-        if (item == cosmetic_runtime().items.end() || !item->second.build_kit)
-            throw std::runtime_error("This park needs an object that is not installed: " + object.item);
+        const auto *old = find_object(before, object.id);
+        if (!old || old->item != object.item) {
+            const auto item = cosmetic_runtime().items.find(object.item);
+            if (item == cosmetic_runtime().items.end() || !item->second.build_kit)
+                throw std::runtime_error("This park needs an object that is not installed: " + object.item);
+        }
     }
     Transaction tx;
     tx.change = {before, std::move(target)};

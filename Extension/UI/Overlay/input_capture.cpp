@@ -976,9 +976,20 @@ BOOL WINAPI captured_register_raw(PCRAWINPUTDEVICE devices, UINT count, UINT siz
         result = register_raw(requested.data(), count, size);
         if (result)
             for (const auto& device : requested)
-                if (is_mouse(device))
+                if (is_mouse(device)) {
                     state().mouse_legacy_blocked.store(!(device.dwFlags & RIDEV_REMOVE) &&
                         (device.dwFlags & RIDEV_NOLEGACY) == RIDEV_NOLEGACY);
+                    if (device.dwFlags & RIDEV_REMOVE) {
+                        auto& s = state();
+                        s.raw_mouse_time.store(0);
+                        s.raw_mouse_buttons.store(0);
+                        s.raw_mouse_x.store(0);
+                        s.raw_mouse_y.store(0);
+                        s.look_mouse_x.store(0);
+                        s.look_mouse_y.store(0);
+                        s.look_wheel_raw.store(0);
+                    }
+                }
         // Skate re-registers the mouse whenever it switches between controller and
         // mouse/keyboard: the one trace of which input it thinks the player uses.
         static DWORD last_mode = ~0ul;

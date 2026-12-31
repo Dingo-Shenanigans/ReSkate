@@ -563,6 +563,26 @@ int main() {
         }
         require(rejected && fixture::deletes == deletes && !e.transaction,
                 "Invalid replacement deleted existing objects before validation");
+        // An unrelated uninstalled object already in the saved park must not block
+        // moving, rotating, or scaling installed objects.
+        {
+            const profile::PlacedObject missing{99, "own_bk_missing", {10, 0, 10}, {0, 0, 0, 1}};
+            r.document.maps[r.map].push_back(missing);
+            auto moved = r.document.maps[r.map];
+            moved[0].position = {4, 5, 6};
+            moved[0].rotation = {0, 0.70710677f, 0, 0.70710677f};
+            moved[0].scale = 2.0f;
+            require(begin(moved, 0), "Move with unrelated uninstalled object was rejected");
+            finish();
+            const auto live_entity = fixture::world.begin()->first;
+            require(r.document.maps[r.map].size() == 2 && r.document.maps[r.map][1].item == "own_bk_missing" &&
+                        fixture::world[live_entity].position == moved[0].position &&
+                        fixture::world[live_entity].rotation == moved[0].rotation &&
+                        fixture::world[live_entity].scale == 2.0f,
+                    "Move with unrelated uninstalled object did not update installed object");
+            require(begin(before, 0), "Failed to restore layout after uninstalled object test");
+            finish();
+        }
         // Live transforms remain outside the saved layout/history until release.
         const auto live_saved = fixture::saves;
         const auto live_history = e.undo.size();
