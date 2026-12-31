@@ -189,8 +189,12 @@ struct Peer {
         bool active{};
     } cosmetic_dl;
     std::uint64_t last_cosmetic_req_us{};
+    bool cosmetic_transfer_capable{};
+    CosmeticReceiveBudget cosmetic_budget;
+    std::uint32_t last_max_item_mb{}, last_max_cache_mb{};
     std::unordered_map<std::string, std::uint64_t> cosmetic_requested;
     std::unordered_map<std::string, int> cosmetic_attempts;
+    std::unordered_set<std::string> cosmetic_size_refused;
     std::string native_status, cosmetic_status;
 };
 struct PrivateRequest {
@@ -414,6 +418,7 @@ struct Session {
         std::mutex mutex;
         bool done{};
         bool ok{};
+        bool cancelled{};
         std::uint64_t target{};
         std::uint32_t id{};
         std::string item;
@@ -422,6 +427,18 @@ struct Session {
         std::vector<std::byte> blob;
     };
     std::shared_ptr<CosmeticExtractJob> cosmetic_extract;
+    struct ReadyCosmeticMount {
+        std::uint64_t epoch{};
+        std::uint64_t map{};
+        std::uint64_t source_id{};
+        std::string item_lower;
+        std::filesystem::path saved_path;
+    };
+    struct ReadyMountQueue {
+        std::mutex mutex;
+        std::vector<ReadyCosmeticMount> items;
+    };
+    std::shared_ptr<ReadyMountQueue> cosmetic_ready_queue = std::make_shared<ReadyMountQueue>();
     struct CosmeticUpload {
         std::uint64_t target{};
         std::uint32_t id{};
@@ -512,6 +529,13 @@ inline std::uint64_t cosmetic_peer_route(const Session &s, const Peer &p) noexce
         if (p.direct_ready) return p.member.id;
     }
     return 0;
+}
+inline bool cosmetic_peer_eligible(const Session &s, const Peer &p, bool enabled, bool friends_only) noexcept {
+    if (!enabled || !p.handshaken) return false;
+    if (dedicated_host(s) && p.member.id == s.host_id) return false;
+    if (s.ignored_players.contains(p.member.id)) return false;
+    if (friends_only && !std::binary_search(s.friend_ids.begin(), s.friend_ids.end(), p.member.id)) return false;
+    return true;
 }
 // Whether a player shows the tag the backend gives them, and whether their items are coloured:
 // not until their appearance has arrived, and not when it says they turned that off

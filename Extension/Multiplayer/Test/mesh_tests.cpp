@@ -140,6 +140,95 @@ namespace dingosdk::plugins {
 void receive_message(std::uint64_t, const std::vector<std::uint8_t>&, bool) noexcept {}
 std::vector<std::vector<std::uint8_t>> take_outgoing() noexcept { return {}; }
 }
+namespace dingosdk::cosmetic_cache {
+Settings simulated_cc_settings{};
+Settings cached_settings() { return simulated_cc_settings; }
+std::map<std::string, std::filesystem::path> simulated_cached_items;
+std::map<std::string, std::string> simulated_cached_mods;
+std::optional<std::filesystem::path> find_cached_item(const std::string& item_lower, std::uint64_t) {
+    const auto it = simulated_cached_items.find(item_lower);
+    return it != simulated_cached_items.end() ? std::optional{it->second} : std::nullopt;
+}
+std::string find_cached_item_mod(const std::string& item_lower) {
+    const auto it = simulated_cached_mods.find(item_lower);
+    return it != simulated_cached_mods.end() ? it->second : std::string{};
+}
+bool decode_item_blob(std::span<const std::byte> blob, std::vector<std::byte>& out_toc,
+                      std::vector<std::byte>& out_cas, std::string& error) {
+    if (blob.empty()) { error = "empty"; return false; }
+    out_toc.assign(blob.begin(), blob.end());
+    out_cas.assign(blob.begin(), blob.end());
+    return true;
+}
+bool save_item_blob(const std::string& item_lower, std::span<const std::byte>,
+                    std::filesystem::path& out_path, std::string&, std::string_view mod_folder) {
+    out_path = std::filesystem::path("mem_cache") / (item_lower + ".rcos");
+    simulated_cached_items[item_lower] = out_path;
+    if (!mod_folder.empty()) simulated_cached_mods[item_lower] = std::string(mod_folder);
+    return true;
+}
+std::size_t evict_to_cap(std::uint64_t, const std::filesystem::path&) { return 0; }
+}
+namespace dingosdk::live_cosmetics {
+std::set<std::string> simulated_installed_items;
+std::set<std::string> simulated_streamed_items;
+std::vector<std::pair<std::string, std::filesystem::path>> simulated_mount_requests;
+std::map<std::string, std::vector<std::byte>> simulated_blobs;
+bool simulated_index_ready = true;
+bool simulated_policy_enabled{};
+bool simulated_policy_friends{};
+std::vector<std::uint64_t> simulated_policy_friends_ids;
+std::vector<std::uint64_t> simulated_policy_ignored_ids;
+std::atomic<std::uint64_t> simulated_policy_rev{1};
+
+std::uint64_t catalog_revision() noexcept { return 1; }
+void warm_item_packages() noexcept {}
+bool item_index_is_ready() noexcept { return simulated_index_ready; }
+void request_load_cached_item(std::string item_lower, std::filesystem::path file_path) {
+    simulated_mount_requests.emplace_back(std::move(item_lower), std::move(file_path));
+}
+bool is_catalog_item_installed(std::string_view item_name) {
+    return simulated_installed_items.contains(std::string(item_name));
+}
+bool is_streamed_item(std::string_view item_name) noexcept {
+    return simulated_streamed_items.contains(std::string(item_name));
+}
+bool extract_item_blob(const std::string& item_name, std::vector<std::byte>& out_blob,
+                       std::string& error, std::string* out_mod_folder) {
+    const auto it = simulated_blobs.find(item_name);
+    if (it == simulated_blobs.end()) { error = "missing"; return false; }
+    out_blob = it->second;
+    if (out_mod_folder) *out_mod_folder = "Test-Mod";
+    return true;
+}
+bool validate_decoded_item(std::span<const std::byte>, std::span<const std::byte>, std::string&) { return true; }
+void update_streamed_cosmetics_policy(bool enabled, bool friends_only,
+                                      std::vector<std::uint64_t> friend_ids,
+                                      std::vector<std::uint64_t> ignored_ids) {
+    simulated_policy_enabled = enabled;
+    simulated_policy_friends = friends_only;
+    simulated_policy_friends_ids = std::move(friend_ids);
+    simulated_policy_ignored_ids = std::move(ignored_ids);
+    simulated_policy_rev.fetch_add(1, std::memory_order_relaxed);
+}
+bool streamed_cosmetics_allowed_for(std::uint64_t player) noexcept {
+    if (!simulated_policy_enabled) return false;
+    if (std::ranges::find(simulated_policy_ignored_ids, player) != simulated_policy_ignored_ids.end()) return false;
+    if (simulated_policy_friends &&
+        std::ranges::find(simulated_policy_friends_ids, player) == simulated_policy_friends_ids.end())
+        return false;
+    return true;
+}
+std::uint64_t streamed_cosmetics_policy_revision() noexcept { return simulated_policy_rev.load(std::memory_order_relaxed); }
+}
+namespace dingosdk::mod_store {
+std::shared_ptr<const Listing> listing() { return {}; }
+PackageSafety package_safety(std::string_view) { return PackageSafety::safe_listed; }
+}
+namespace dingosdk::item_origins {
+std::set<std::string> simulated_game_items;
+bool game_item(std::string_view key) { return simulated_game_items.contains(std::string(key)); }
+}
 
 namespace dingosdk::multiplayer {
 struct SimulatedNetwork {
@@ -230,6 +319,7 @@ void SteamTransport::disconnect(std::uint64_t id, const char *reason) {
     if (auto it = Impl::bus.find(id); it != Impl::bus.end())
         std::erase_if(it->second->state.peers, [&](const auto &p) { return p.id == impl_->state.local_id; });
 }
+std::int64_t SteamTransport::pending(std::uint64_t) const { return 0; }
 void SteamTransport::stop() {
     auto peers = impl_->state.peers;
     for (const auto &p : peers)
@@ -3636,6 +3726,125 @@ void ignore_checks() {
     check(heard(second, "and now"), "A player no longer ignored is still not heard");
     std::cout << "Ignoring: chat, typing, roster and unignore on one PC only passed.\n";
 }
+
+void cosmetic_streaming_checks() {
+    cosmetic_cache::simulated_cc_settings = {};
+    cosmetic_cache::simulated_cached_items.clear();
+    cosmetic_cache::simulated_cached_mods.clear();
+    live_cosmetics::simulated_installed_items.clear();
+    live_cosmetics::simulated_streamed_items.clear();
+    live_cosmetics::simulated_mount_requests.clear();
+    live_cosmetics::simulated_blobs.clear();
+    item_origins::simulated_game_items.clear();
+
+    const auto id = [](const Session &s) { return s.transport.status().local_id; };
+
+    // 1. Mixed-version capability negotiation: an older peer without cosmetic_transfer_capable
+    //    must decode cleanly and never be sent PacketKind::cosmetic_transfer (kind 39).
+    {
+        Packet legacy_cos;
+        legacy_cos.kind = PacketKind::cosmetics;
+        legacy_cos.session = 0x1122334455667788ULL;
+        legacy_cos.map = 1;
+        legacy_cos.epoch = 1;
+        legacy_cos.source = 76561198000000002ULL;
+        legacy_cos.appearance = {{skater_recipe_key, 2, {}, {{1, "Outfit", {}}}},
+                                 {board_recipe_key, 1, {}, {{2, "Deck", {}}}}};
+        legacy_cos.cosmetic_transfer_capable = false;
+        const auto wire_legacy = encode(legacy_cos);
+        const auto decoded_legacy = decode(wire_legacy);
+        check(decoded_legacy && !decoded_legacy->cosmetic_transfer_capable,
+              "Legacy cosmetics packet unexpectedly advertised cosmetic_transfer_capable");
+
+        Packet modern_cos = legacy_cos;
+        modern_cos.cosmetic_transfer_capable = true;
+        const auto wire_modern = encode(modern_cos);
+        const auto decoded_modern = decode(wire_modern);
+        check(decoded_modern && decoded_modern->cosmetic_transfer_capable,
+              "Modern cosmetics packet lost cosmetic_transfer_capable");
+    }
+
+    // 2. Real mesh test: mixed-version peer capability tracking, bidirectional cancel isolation,
+    //    eligibility enforcement, and separate packet budgets.
+    {
+        Simulation sim;
+        for (unsigned i = 0; i < 3; ++i) sim.add();
+        sim.run(60);
+        sim.fresh(3);
+        auto &host = *sim.nodes[0], &modern = *sim.nodes[1], &legacy = *sim.nodes[2];
+        auto *p_modern = find_peer(host, id(modern));
+        auto *p_legacy = find_peer(host, id(legacy));
+        check(p_modern && p_legacy && p_modern->handshaken && p_legacy->handshaken,
+              "Cosmetic mesh peers did not handshake");
+
+        const Appearance app{{skater_recipe_key, 2, {}, {{1, "own_custom_hat", {}}}},
+                             {board_recipe_key, 1, {}, {{2, "Deck", {}}}}};
+        Packet p_mod = packet(modern, PacketKind::cosmetics, sim.now);
+        p_mod.appearance = app;
+        p_mod.cosmetic_transfer_capable = true;
+        Packet p_leg = packet(legacy, PacketKind::cosmetics, sim.now);
+        p_leg.appearance = app;
+        p_leg.cosmetic_transfer_capable = false;
+        accept_data(*p_modern, p_mod, sim.now);
+        accept_data(*p_legacy, p_leg, sim.now);
+        check(p_modern->cosmetic_transfer_capable && !p_legacy->cosmetic_transfer_capable,
+              "Peer capability flags did not match received cosmetics packets");
+
+        cosmetic_cache::simulated_cc_settings.enabled = true;
+        cosmetic_cache::simulated_cc_settings.friends_only = false;
+
+        // Bidirectional cancel isolation: matching transfer_id=1 in both directions.
+        p_modern->cosmetic_dl = {};
+        p_modern->cosmetic_dl.active = true;
+        p_modern->cosmetic_dl.id = 1;
+        p_modern->cosmetic_dl.item_lower = "own_custom_hat";
+        p_modern->cosmetic_dl.last_activity_us = sim.now;
+        host.cosmetic_ul = {};
+        host.cosmetic_ul.active = true;
+        host.cosmetic_ul.target = id(modern);
+        host.cosmetic_ul.id = 1;
+        host.cosmetic_ul.item_lower = "own_custom_shirt";
+        host.cosmetic_ul.last_activity_us = sim.now;
+
+        // Downloader cancel (offset=0) from modern -> host must cancel host.cosmetic_ul ONLY.
+        Packet cancel_ul = packet(modern, PacketKind::cosmetic_transfer, sim.now);
+        cancel_ul.transfer_target = id(host);
+        cancel_ul.transfer_id = 1;
+        cancel_ul.transfer_op = 4;
+        cancel_ul.transfer_offset = 0;
+        send_packet(modern, id(host), cancel_ul, true, false);
+        sim.run(2);
+        check(!host.cosmetic_ul.active && p_modern->cosmetic_dl.active,
+              "Downloader cancel (offset=0) cleared opposite-direction download");
+
+        // Uploader cancel (offset=1) from modern -> host must cancel p_modern->cosmetic_dl ONLY.
+        host.cosmetic_ul.active = true;
+        host.cosmetic_ul.target = id(modern);
+        host.cosmetic_ul.id = 1;
+        Packet cancel_dl = cancel_ul;
+        cancel_dl.transfer_offset = 1;
+        send_packet(modern, id(host), cancel_dl, true, false);
+        sim.run(2);
+        check(!p_modern->cosmetic_dl.active && host.cosmetic_ul.active,
+              "Uploader cancel (offset=1) cleared opposite-direction upload");
+
+        // Ordinary packet budget remains enforced separately from cosmetic_budget.
+        ReceiveBudget test_budget;
+        CosmeticReceiveBudget test_cos_budget;
+        bool ordinary_ok = true;
+        for (int i = 0; i < 400; ++i)
+            ordinary_ok &= test_budget.accept(1000000ULL, 16384, 1);
+        check(!ordinary_ok && test_cos_budget.accept(1000000ULL, 16384),
+              "Packet budget did not enforce limits separately");
+
+        // Eligibility check: non-friend peer under friends_only must be ineligible.
+        cosmetic_cache::simulated_cc_settings.friends_only = true;
+        check(!cosmetic_peer_eligible(host, *p_modern, true, true),
+              "Non-friend peer was considered eligible under friends_only");
+        cosmetic_cache::simulated_cc_settings = {};
+    }
+    std::cout << "Cosmetic streaming protocol, directional cancel, eligibility and budget checks passed.\n";
+}
 } // namespace
 } // namespace dingosdk::multiplayer
 int main(int argc, char **argv) {
@@ -3695,6 +3904,7 @@ int main(int argc, char **argv) {
         dingosdk::multiplayer::typing_checks();
         dingosdk::multiplayer::plugin_chat_command_checks();
         dingosdk::multiplayer::ignore_checks();
+        dingosdk::multiplayer::cosmetic_streaming_checks();
         dingosdk::multiplayer::party_checks();
         dingosdk::multiplayer::role_checks();
         dingosdk::multiplayer::global_ban_checks();

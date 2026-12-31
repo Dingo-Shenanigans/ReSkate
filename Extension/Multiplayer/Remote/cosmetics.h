@@ -88,6 +88,31 @@ inline std::uint8_t carried_tag(MarkStyles &styles) noexcept {
         }
     return usual_tag;
 }
+// Direct P2P cosmetic transfer capability rides in the next free style slot, ignored by older builds.
+inline constexpr std::array<std::uint8_t, 3> cosmetic_stream_marker{0x43, 0x53, 0x01}; // "CS\x01"
+inline bool carries_cosmetic_transfer(const MarkStyle &style) noexcept {
+    return style.mode != MarkMode::gradient && !rainbow_style(style) && !carries_tag(style) &&
+           style.to == cosmetic_stream_marker;
+}
+inline MarkStyles carry_cosmetic_transfer(MarkStyles styles, bool capable) noexcept {
+    for (auto &style : styles)
+        if (carries_cosmetic_transfer(style)) style.to[2] ^= 1;
+    if (!capable) return styles;
+    for (auto style = styles.rbegin(); style != styles.rend(); ++style)
+        if (style->mode != MarkMode::gradient && !rainbow_style(*style) && !carries_tag(*style)) {
+            style->to = cosmetic_stream_marker;
+            break;
+        }
+    return styles;
+}
+inline bool carried_cosmetic_transfer(MarkStyles &styles) noexcept {
+    for (auto &style : styles)
+        if (carries_cosmetic_transfer(style)) {
+            style.to = {};
+            return true;
+        }
+    return false;
+}
 struct Appearance {
     CosmeticRecipe skater, board;
     PlayerCard card;

@@ -791,6 +791,43 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
     if (now - s.last_cosmetic_stream_poll >= 50000) {
         s.last_cosmetic_stream_poll = now;
         const auto cc = cosmetic_cache::cached_settings();
+        if (cc.friends_only) refresh_friends(s);
+        {
+            std::vector<std::uint64_t> ignored_ids;
+            ignored_ids.reserve(s.ignored_players.size());
+            for (const auto &[id, _] : s.ignored_players) ignored_ids.push_back(id);
+            live_cosmetics::update_streamed_cosmetics_policy(cc.enabled, cc.friends_only, s.friend_ids,
+                                                             std::move(ignored_ids));
+        }
+        {
+            std::vector<Session::ReadyCosmeticMount> ready_items;
+            {
+                std::lock_guard lock(s.cosmetic_ready_queue->mutex);
+                ready_items.swap(s.cosmetic_ready_queue->items);
+            }
+            for (auto &entry : ready_items) {
+                if (s.mode == Mode::off || entry.epoch != s.epoch || entry.map != s.map) continue;
+                auto *peer = find_peer(s, entry.source_id);
+                if (!peer || !cosmetic_peer_eligible(s, *peer, cc.enabled, cc.friends_only)) continue;
+                peer->cosmetic_requested[entry.item_lower] = std::numeric_limits<std::uint64_t>::max();
+                live_cosmetics::request_load_cached_item(entry.item_lower, std::move(entry.saved_path));
+            }
+        }
+        for (auto &p : active_peers(s)) {
+            if (p.cosmetic_dl.active && !cosmetic_peer_eligible(s, p, cc.enabled, cc.friends_only)) {
+                if (const std::uint64_t via = cosmetic_peer_route(s, p); via != 0) {
+                    auto cancel = packet(s, PacketKind::cosmetic_transfer, now);
+                    cancel.transfer_target = p.member.id;
+                    cancel.transfer_id = p.cosmetic_dl.id;
+                    cancel.transfer_op = 4;
+                    cancel.transfer_offset = 0; // downloader -> uploader cancel
+                    cancel.transfer_item = p.cosmetic_dl.item_lower;
+                    send_packet(s, via, cancel, true, false);
+                }
+                p.cosmetic_dl = {};
+                p.cosmetic_download_progress = -1.0f;
+            }
+        }
         if (cc.enabled) {
             (void)mod_store::listing();
             if ((cc.allow_nsfw && !s.cosmetic_allow_nsfw) || (cc.allow_unlisted && !s.cosmetic_allow_unlisted)) {
@@ -801,7 +838,6 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
             }
             s.cosmetic_allow_nsfw = cc.allow_nsfw;
             s.cosmetic_allow_unlisted = cc.allow_unlisted;
-            if (cc.friends_only) refresh_friends(s);
             struct PeerDist {
                 Peer *peer{};
                 float dist_sq{};
@@ -813,16 +849,28 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                 cc.max_distance_m > 0 ? static_cast<float>(cc.max_distance_m) * static_cast<float>(cc.max_distance_m)
                                       : 0.0f;
             for (auto &p : active_peers(s)) {
+                if (p.last_max_item_mb != cc.max_item_mb || p.last_max_cache_mb != cc.max_cache_mb) {
+                    const bool item_increased =
+                        (cc.max_item_mb == 0 && p.last_max_item_mb != 0) ||
+                        (cc.max_item_mb > p.last_max_item_mb && p.last_max_item_mb != 0);
+                    const bool cache_increased =
+                        (cc.max_cache_mb == 0 && p.last_max_cache_mb != 0) ||
+                        (cc.max_cache_mb > p.last_max_cache_mb && p.last_max_cache_mb != 0);
+                    if (item_increased || cache_increased) {
+                        for (const auto &refused_item : p.cosmetic_size_refused) {
+                            p.cosmetic_requested.erase(refused_item);
+                            p.cosmetic_attempts.erase(refused_item);
+                        }
+                        p.cosmetic_size_refused.clear();
+                    }
+                    p.last_max_item_mb = cc.max_item_mb;
+                    p.last_max_cache_mb = cc.max_cache_mb;
+                }
                 if (p.cosmetic_dl.active) {
                     ++active_downloads;
                     continue;
                 }
-                if (!p.handshaken || !p.appearance.value()) continue;
-                if (dedicated_host(s) && p.member.id == s.host_id) continue;
-                if (ignored(s, p.member.id)) continue;
-                if (cc.friends_only &&
-                    !std::binary_search(s.friend_ids.begin(), s.friend_ids.end(), p.member.id))
-                    continue;
+                if (!p.appearance.value() || !cosmetic_peer_eligible(s, p, cc.enabled, cc.friends_only)) continue;
                 const float dx = p.render_pose.root.position[0] - local.pose.root.position[0];
                 const float dy = p.render_pose.root.position[1] - local.pose.root.position[1];
                 const float dz = p.render_pose.root.position[2] - local.pose.root.position[2];
@@ -872,9 +920,10 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
                                 continue;
                             }
                             p.cosmetic_requested[lower] = std::numeric_limits<std::uint64_t>::max();
-                            live_cosmetics::request_load_cached_item(lower, path_utf8(*cached));
+                            live_cosmetics::request_load_cached_item(lower, *cached);
                             continue;
                         }
+                        if (!p.cosmetic_transfer_capable) continue;
                         if (active_downloads >= kMaxConcurrentDownloads) break;
                         const std::uint64_t via = cosmetic_peer_route(s, p);
                         if (via == 0) {

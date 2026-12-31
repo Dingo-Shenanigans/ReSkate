@@ -284,8 +284,9 @@ void multiplayer_display_settings(SkateMenu &menu, const Model &model) {
                 }
             }
         };
-        uint_box("##cosmetic-max-item-mb", "Max cosmetic size (MB, 0 = Unlimited)", "Skip streamed cosmetics larger than this size in MB (0 = Unlimited).",
-                 cc_settings.max_item_mb, 4096u);
+        uint_box("##cosmetic-max-item-mb", "Max cosmetic size (MB, 0 = 512 MB max)",
+                 "Skip streamed cosmetics larger than this size in MB (0 = 512 MB max).",
+                 cc_settings.max_item_mb, cosmetic_cache::max_item_mb_hard_limit);
         uint_box("##cosmetic-max-distance-m", "Max cosmetic range (m, 0 = Unlimited)",
                  "Only stream cosmetics from skaters within this distance in meters (0 = Unlimited); closest skaters download first.",
                  cc_settings.max_distance_m, 2000u);

@@ -27,18 +27,34 @@ std::string ascii_lower(std::string_view text) {
     return out;
 }
 
+std::uint64_t fnv1a64(std::span<const std::byte> data, std::uint64_t seed = 14695981039346656037ULL) noexcept {
+    std::uint64_t h = seed;
+    for (const auto b : data) {
+        h ^= static_cast<std::uint8_t>(b);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 std::string sanitize_key(std::string_view item_lower) {
-    std::string out;
-    out.reserve(item_lower.size());
+    std::string hint;
+    hint.reserve(std::min<std::size_t>(item_lower.size(), 48));
     for (char c : item_lower) {
+        if (hint.size() >= 48) break;
         const unsigned char u = static_cast<unsigned char>(c);
         if ((u >= 'a' && u <= 'z') || (u >= '0' && u <= '9') || u == '_' || u == '-')
-            out.push_back(c);
+            hint.push_back(c);
         else
-            out.push_back('_');
+            hint.push_back('_');
     }
-    if (out.size() > 120) out.resize(120);
-    return out;
+    if (hint.empty()) hint = "item";
+    const auto h1 = fnv1a64({reinterpret_cast<const std::byte*>(item_lower.data()), item_lower.size()});
+    const auto h2 = fnv1a64({reinterpret_cast<const std::byte*>(item_lower.data()), item_lower.size()},
+                            0x9e3779b97f4a7c15ULL);
+    char suffix[34]{};
+    std::snprintf(suffix, sizeof(suffix), "_%016llx%016llx",
+                  static_cast<unsigned long long>(h1), static_cast<unsigned long long>(h2));
+    return hint + suffix;
 }
 
 std::uint64_t unix_now() noexcept {
@@ -145,7 +161,7 @@ Settings load_settings() {
         }
         if (j.contains("max_item_mb") && j.at("max_item_mb").is_number()) {
             const auto v = j.at("max_item_mb").get<std::uint64_t>();
-            s.max_item_mb = static_cast<std::uint32_t>(std::min<std::uint64_t>(v, 4096ULL));
+            s.max_item_mb = static_cast<std::uint32_t>(std::min<std::uint64_t>(v, max_item_mb_hard_limit));
         }
         if (j.contains("max_distance_m") && j.at("max_distance_m").is_number()) {
             const auto v = j.at("max_distance_m").get<std::uint64_t>();
@@ -271,12 +287,17 @@ bool decode_item_blob(std::span<const std::byte> blob,
     return true;
 }
 
+std::uint64_t blob_content_hash(std::span<const std::byte> data) noexcept {
+    return fnv1a64(data);
+}
+
 bool save_item_blob(const std::string& item_lower,
                     std::span<const std::byte> blob,
                     fs::path& out_path,
                     std::string& error,
                     std::string_view mod_folder) {
-    const std::string key = sanitize_key(ascii_lower(item_lower));
+    const std::string canonical = ascii_lower(item_lower);
+    const std::string key = sanitize_key(canonical);
     std::error_code ec;
     const fs::path root = items_root();
     fs::create_directories(root, ec);
@@ -308,13 +329,34 @@ bool save_item_blob(const std::string& item_lower,
     } else {
         fs::remove(mod_path, ec);
     }
+    Json meta = Json::object();
+    meta["item"] = canonical;
+    meta["mod"] = std::string(mod_folder);
+    meta["hash"] = blob_content_hash(blob);
+    if (!write_file_text(root / (key + ".meta"), meta.dump())) {
+        fs::remove(final_path, ec);
+        fs::remove(mod_path, ec);
+        error = "failed to write cached cosmetic metadata";
+        return false;
+    }
     out_path = final_path;
     return true;
 }
 
 std::string find_cached_item_mod(const std::string& item_lower) {
     if (item_lower.empty()) return {};
-    const std::string key = sanitize_key(ascii_lower(item_lower));
+    const std::string canonical = ascii_lower(item_lower);
+    const std::string key = sanitize_key(canonical);
+    std::string meta_raw;
+    if (read_file_text(items_root() / (key + ".meta"), meta_raw)) {
+        try {
+            const auto j = Json::parse(meta_raw);
+            if (!j.is_object() || j.value("item", std::string{}) != canonical) return {};
+            if (j.contains("mod") && j.at("mod").is_string()) return j.at("mod").get<std::string>();
+        } catch (...) {
+            return {};
+        }
+    }
     std::string raw;
     if (!read_file_text(items_root() / (key + ".mod"), raw)) return {};
     while (!raw.empty() && (raw.back() == '\r' || raw.back() == '\n' || raw.back() == ' ' || raw.back() == '\t'))
@@ -322,21 +364,43 @@ std::string find_cached_item_mod(const std::string& item_lower) {
     return raw;
 }
 
-std::optional<fs::path> find_cached_item(const std::string& item_lower) {
+std::optional<fs::path> find_cached_item(const std::string& item_lower, std::uint64_t expected_hash) {
     if (item_lower.empty()) return std::nullopt;
     std::error_code ec;
-    const std::string key = sanitize_key(ascii_lower(item_lower));
+    const std::string canonical = ascii_lower(item_lower);
+    const std::string key = sanitize_key(canonical);
     const fs::path legacy_dir = items_root() / key;
     if (fs::is_directory(legacy_dir, ec)) fs::remove_all(legacy_dir, ec);
 
     const fs::path file = items_root() / (key + ".rcos");
+    const fs::path meta_path = items_root() / (key + ".meta");
     if (!fs::is_regular_file(file, ec)) return std::nullopt;
+
+    std::string meta_raw;
+    bool meta_ok = false;
+    std::uint64_t stored_hash = 0;
+    if (read_file_text(meta_path, meta_raw)) {
+        try {
+            const auto j = Json::parse(meta_raw);
+            if (j.is_object() && j.value("item", std::string{}) == canonical) {
+                stored_hash = j.value("hash", std::uint64_t{0});
+                meta_ok = true;
+            }
+        } catch (...) {}
+    }
+    if (!meta_ok || (expected_hash != 0 && stored_hash != expected_hash)) {
+        fs::remove(file, ec);
+        fs::remove(meta_path, ec);
+        fs::remove(items_root() / (key + ".mod"), ec);
+        return std::nullopt;
+    }
 
     std::array<std::byte, 8> hdr{};
     {
         std::ifstream in(file, std::ios::binary);
         if (!in || !in.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()))) {
             fs::remove(file, ec);
+            fs::remove(meta_path, ec);
             fs::remove(items_root() / (key + ".mod"), ec);
             return std::nullopt;
         }
@@ -345,6 +409,7 @@ std::optional<fs::path> find_cached_item(const std::string& item_lower) {
     std::memcpy(&ver, hdr.data() + 4, 4);
     if (std::memcmp(hdr.data(), "RCOS", 4) != 0 || (ver != 9 && ver != 10)) {
         fs::remove(file, ec);
+        fs::remove(meta_path, ec);
         fs::remove(items_root() / (key + ".mod"), ec);
         return std::nullopt;
     }
@@ -370,7 +435,7 @@ CacheStats cache_stats() {
     return stats;
 }
 
-std::size_t evict_to_cap(std::uint64_t max_bytes) {
+std::size_t evict_to_cap(std::uint64_t max_bytes, const fs::path& protect_path) {
     if (max_bytes == 0) return 0;
     std::error_code ec;
     const auto root = items_root();
@@ -405,11 +470,15 @@ std::size_t evict_to_cap(std::uint64_t max_bytes) {
     std::ranges::sort(files, {}, &CachedFile::mtime);
     for (const auto& f : files) {
         if (total <= max_bytes) break;
+        if (!protect_path.empty() && f.path == protect_path) continue;
         fs::remove(f.path, ec);
         if (!ec) {
             fs::path mod_path = f.path;
             mod_path.replace_extension(".mod");
             fs::remove(mod_path, ec);
+            fs::path meta_path = f.path;
+            meta_path.replace_extension(".meta");
+            fs::remove(meta_path, ec);
             total = total >= f.size ? (total - f.size) : 0;
             ++removed;
         }
@@ -431,7 +500,8 @@ std::size_t clear_cache(std::uint64_t* freed_bytes) {
                 ++removed;
                 if (freed_bytes) *freed_bytes += sz;
             }
-        } else if (entry.is_regular_file(ec) && entry.path().extension() == ".mod") {
+        } else if (entry.is_regular_file(ec) &&
+                   (entry.path().extension() == ".mod" || entry.path().extension() == ".meta")) {
             fs::remove(entry.path(), ec);
         } else if (entry.is_directory(ec)) {
             const auto sz = directory_bytes(entry.path());

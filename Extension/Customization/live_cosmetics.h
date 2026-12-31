@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <filesystem>
 #include <span>
 #include <string>
 #include <vector>
@@ -35,7 +36,17 @@ void warm_item_packages() noexcept;
 bool item_index_is_ready() noexcept;
 
 // Queues live-loading a cached single-item .rcos file (from P2P transfer).
-void request_load_cached_item(std::string item_lower, std::string dir_utf8);
+void request_load_cached_item(std::string item_lower, std::filesystem::path file_path);
+
+// Total bytes written to transient streamed CAS/TOC/SB files this session.
+std::uint64_t transient_bytes() noexcept;
+
+// Visibility policy for streamed cosmetics when dressing remote skaters.
+void update_streamed_cosmetics_policy(bool enabled, bool friends_only,
+                                      std::vector<std::uint64_t> friend_ids,
+                                      std::vector<std::uint64_t> ignored_ids);
+bool streamed_cosmetics_allowed_for(std::uint64_t player) noexcept;
+std::uint64_t streamed_cosmetics_policy_revision() noexcept;
 
 // Checks whether an item (leaf or full name, case-insensitive) is in cosmetics_manager's catalog.
 bool is_catalog_item_installed(std::string_view item_name);

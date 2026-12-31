@@ -612,8 +612,8 @@ void page_game(Launcher& launcher, Ui& ui, bool& open) {
                 end_row();
             }
         };
-        uint_row("Max cosmetic size (MB, 0 = Unlimited)", "Skip streamed cosmetics larger than this size in MB (0 = Unlimited).",
-                 "##cosmetic_max_item_mb", cc_settings.max_item_mb, 4096u);
+        uint_row("Max cosmetic size (MB, 0 = 512 MB max)", "Skip streamed cosmetics larger than this size in MB (0 = 512 MB max).",
+                 "##cosmetic_max_item_mb", cc_settings.max_item_mb, cosmetic_cache::max_item_mb_hard_limit);
         uint_row("Max cosmetic range (m, 0 = Unlimited)",
                  "Only stream cosmetics from skaters within this distance in meters (0 = Unlimited); closest skaters download first.",
                  "##cosmetic_max_distance_m", cc_settings.max_distance_m, 2000u);

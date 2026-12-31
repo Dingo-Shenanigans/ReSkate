@@ -743,6 +743,7 @@ void send_local(Session &s, const NativeFrame &local, std::uint64_t now, std::ui
         if (appearance && (!s.sent_appearance || *appearance != *s.sent_appearance)) {
             auto p = packet(s, PacketKind::cosmetics, now);
             p.appearance = *appearance;
+            p.cosmetic_transfer_capable = true;
             s.cosmetic_packet = deliver(p, true, false);
             s.sent_appearance = appearance;
         }
@@ -750,11 +751,13 @@ void send_local(Session &s, const NativeFrame &local, std::uint64_t now, std::ui
     if (s.cosmetic_extract) {
         bool done = false;
         bool ok = false;
+        bool cancelled = false;
         std::string mod_folder;
         std::vector<std::byte> blob;
         {
             std::lock_guard lock(s.cosmetic_extract->mutex);
             done = s.cosmetic_extract->done;
+            cancelled = s.cosmetic_extract->cancelled;
             if (done) {
                 ok = s.cosmetic_extract->ok;
                 mod_folder = std::move(s.cosmetic_extract->mod_folder);
@@ -766,12 +769,16 @@ void send_local(Session &s, const NativeFrame &local, std::uint64_t now, std::ui
             const auto *target_peer = find_peer(s, job->target);
             const std::uint64_t via = target_peer ? cosmetic_peer_route(s, *target_peer) : 0;
             if (via != 0) {
-                const bool streaming_enabled = cosmetic_cache::cached_settings().enabled;
-                if (!streaming_enabled || !ok || blob.empty() || blob.size() > 0xFFFFFFFFULL) {
+                const auto cc = cosmetic_cache::cached_settings();
+                if (cc.friends_only) refresh_friends(s);
+                const bool eligible = !cancelled && target_peer &&
+                                      cosmetic_peer_eligible(s, *target_peer, cc.enabled, cc.friends_only);
+                if (!eligible || !ok || blob.empty() || blob.size() > 0xFFFFFFFFULL) {
                     auto cancel = packet(s, PacketKind::cosmetic_transfer, now);
                     cancel.transfer_target = job->target;
                     cancel.transfer_id = job->id;
                     cancel.transfer_op = 4;
+                    cancel.transfer_offset = 1; // uploader -> downloader cancel
                     cancel.transfer_item = job->item;
                     send_packet(s, via, cancel, true, false);
                 } else {
@@ -803,13 +810,16 @@ void send_local(Session &s, const NativeFrame &local, std::uint64_t now, std::ui
     if (s.cosmetic_ul.active && s.cosmetic_ul.meta_acked && s.cosmetic_ul.offset < s.cosmetic_ul.blob.size()) {
         const auto *target_peer = find_peer(s, s.cosmetic_ul.target);
         const std::uint64_t via = target_peer ? cosmetic_peer_route(s, *target_peer) : 0;
-        if (via == 0) {
+        const auto cc = cosmetic_cache::cached_settings();
+        if (cc.friends_only) refresh_friends(s);
+        if (via == 0 || !target_peer) {
             s.cosmetic_ul = {};
-        } else if (!cosmetic_cache::cached_settings().enabled) {
+        } else if (!cosmetic_peer_eligible(s, *target_peer, cc.enabled, cc.friends_only)) {
             auto cancel = packet(s, PacketKind::cosmetic_transfer, now);
             cancel.transfer_target = s.cosmetic_ul.target;
             cancel.transfer_id = s.cosmetic_ul.id;
             cancel.transfer_op = 4;
+            cancel.transfer_offset = 1; // uploader -> downloader cancel
             cancel.transfer_item = s.cosmetic_ul.item_lower;
             send_packet(s, via, cancel, true, false);
             s.cosmetic_ul = {};
@@ -849,6 +859,7 @@ void send_local(Session &s, const NativeFrame &local, std::uint64_t now, std::ui
                 cancel.transfer_target = p.member.id;
                 cancel.transfer_id = dl.id;
                 cancel.transfer_op = 4;
+                cancel.transfer_offset = 0; // downloader -> uploader cancel
                 cancel.transfer_item = dl.item_lower;
                 send_packet(s, via, cancel, true, false);
             }

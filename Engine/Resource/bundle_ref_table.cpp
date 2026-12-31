@@ -384,7 +384,11 @@ RewrittenTable rewrite_bundles(const Table& table,
         }
         kept_rows.push_back(row);
     }
-    const auto& final_rows = !kept_rows.empty() ? kept_rows : (!bundle_rows.empty() ? bundle_rows : parsed.rows);
+    const bool explicit_filter = allowed_presets_lower && !allowed_presets_lower->empty();
+    const auto& final_rows = explicit_filter
+        ? kept_rows
+        : (!kept_rows.empty() ? kept_rows : (!bundle_rows.empty() ? bundle_rows : parsed.rows));
+    const std::size_t out_rewritten = (explicit_filter && final_rows.empty()) ? 0 : rewritten;
 
     const auto new_bundles = parsed.bundles + extra_pool.size();
     const auto new_lookups = parsed.lookups + extra_pool.size();
@@ -409,7 +413,7 @@ RewrittenTable rewrite_bundles(const Table& table,
     put32(out_meta, 0, static_cast<std::uint32_t>(new_payload));
 
     (void)Reader(out, out_meta);
-    return RewrittenTable{std::move(out), std::move(out_meta), rewritten};
+    return RewrittenTable{std::move(out), std::move(out_meta), out_rewritten};
 }
 
 std::unordered_set<std::string> bundles_for_presets(

@@ -585,15 +585,18 @@ Dressing update_remote_cosmetics(std::uintptr_t base, const NativeFrame &local, 
                 "Waiting for the remote cosmetic actors.");
         std::lock_guard lock(r.mutex);
         const bool has_board = r.board_entity && local.board_entity;
-        // What plugins hide on this player, as it is now.
+        // What plugins hide on this player, or streamed items disallowed by the local policy.
         const auto hidden = [player](const std::string &asset) {
             std::string name(asset);
             std::ranges::transform(name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (live_cosmetics::is_streamed_item(name) && !live_cosmetics::streamed_cosmetics_allowed_for(player))
+                return true;
             return plugin_feed::item_hidden(player, name);
         };
         static std::uint64_t next_restyle{}; // client thread only
         std::string reasons;                 // why the game rejected what it did in this pass
         const auto hidden_rev = plugin_feed::hidden_items_revision() ^
+                                (live_cosmetics::streamed_cosmetics_policy_revision() * 0x517cc1b727220a95ULL) ^
                                 (appearance_installed_signature(appearance) * 0x9e3779b97f4a7c15ULL);
         out = r.outfit.dress(
             appearance, {hidden_rev, stand_ins::generation()}, has_board, GetTickCount64(), their_turn,

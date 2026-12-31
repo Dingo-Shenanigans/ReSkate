@@ -31,4 +31,31 @@ inline constexpr std::uintptr_t is_bundle_mounted = 0x2b60080;
 inline constexpr std::uintptr_t get_bundle_compartment = 0x2b5b520;
 inline constexpr std::uintptr_t release_bundle_handle = 0x2b61220;
 inline constexpr std::uintptr_t kick_bundle_manager = 0x41ef0d0;
+
+// Native struct layout offsets (build 20260929).
+inline constexpr std::uintptr_t loader_cosmetics_manager_offset = 0x68;
+inline constexpr std::uintptr_t cosmetics_manager_buckets_offset = 0x30;
+inline constexpr std::uintptr_t cosmetics_manager_bucket_count_offset = 0x38;
+inline constexpr std::uintptr_t cosmetics_manager_total_offset = 0x3c;
+inline constexpr std::uintptr_t cosmetics_manager_ready_offset = 0xa8;
+
+inline constexpr std::uintptr_t catalog_node_hash_offset = 0x00;
+inline constexpr std::uintptr_t catalog_node_asset_offset = 0x08;
+inline constexpr std::uintptr_t catalog_node_next_offset = 0x10;
+inline constexpr std::uintptr_t catalog_asset_name_offset = 0x18;
+inline constexpr std::uintptr_t catalog_asset_key_offset = 0x38;
+inline constexpr std::uintptr_t catalog_asset_hash_offset = 0x48;
+
+inline constexpr std::size_t bundle_request_size = 0x80;
+inline constexpr std::uintptr_t bundle_request_comp_mode_offset = 0x2c;
+inline constexpr std::uintptr_t bundle_request_prio_offset = 0x35;
+inline constexpr std::uintptr_t bundle_request_str_offset = 0x48;
+
+inline constexpr std::uintptr_t bundle_handle_state_offset = 0x10;
+inline constexpr std::uintptr_t bundle_handle_flags_offset = 0x78;
+inline constexpr std::uintptr_t bundle_handle_ncomp_offset = 0x94;
+
+inline constexpr std::uintptr_t streamer_bundle_manager_offset = 0x22f0;
+inline constexpr std::uintptr_t streamer_pending_offset = 0x7c64;
+inline constexpr std::uintptr_t streamer_active_offset = 0x7c84;
 } // namespace dingosdk::game::build::v20260929::live_cosmetics

@@ -116,4 +116,5 @@ std::string today();
 enum class PackageSafety { safe_listed, nsfw, unlisted, loading };
 // Classifies a mod folder name (Owner-Name or Owner-Name-1.2.3) against Thunderstore's cached listing.
 PackageSafety package_safety(std::string_view folder);
+bool has_pending_updates();
 }

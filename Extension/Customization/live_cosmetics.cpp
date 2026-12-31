@@ -16,16 +16,20 @@
 #include "Engine/Resource/ebx_writer.h"
 #include "Engine/Resource/texture.h"
 #include "Engine/Resource/toc.h"
+#include "Engine/Vfs/content_cache.h"
+#include "Engine/Vfs/content_catalogs.h"
 #include "Engine/Vfs/cosmetic_cache.h"
 #include "Engine/Vfs/game_bundles.h"
 #include "Engine/Vfs/mod_catalog.h"
 #include "Engine/Vfs/mod_merge_internal.h"
+#include "Engine/Vfs/mod_store_copies.h"
 #include "Engine/Vfs/native_db.h"
 #include "Extension/Assets/live_mods.h"
 #include "Extension/Assets/mod_layers.h"
 #include "Extension/Assets/mod_store.h"
 #include "Extension/Customization/item_origins.h"
 #include "Extension/Customization/preset_lookup_guard.h"
+#include "Extension/Multiplayer/Remote/cosmetics.h"
 #include "Extension/Skater/outfit_overlay.h"
 
 #include <Windows.h>
@@ -96,8 +100,54 @@ std::atomic<std::uint64_t> revision{0};
 std::mutex item_index_mutex;
 bool item_index_started{};
 bool item_index_ready{};
+std::atomic<bool> item_index_rebuilding{false};
+std::atomic<std::uint64_t> item_index_generation{0};
 std::unordered_map<std::string, std::string> item_to_folder; // key/leaf/full -> actual Mods subfolder name
 std::unordered_map<std::string, std::string> item_to_ebx;    // key/leaf/full -> lowercase EBX asset path
+
+std::atomic<std::uint64_t> g_transient_bytes{0};
+std::mutex transient_cas_mutex;
+
+void record_transient_file(const fs::path& patch_root, const fs::path& file_path) {
+    if (patch_root.empty() || file_path.empty()) return;
+    std::error_code ec;
+    const auto rel = fs::relative(file_path, patch_root, ec);
+    if (ec || rel.empty()) return;
+    const auto rel_utf8 = path_utf8(rel);
+    const auto manifest = patch_root / ".live_cosmetics_transient";
+    std::ofstream out(manifest, std::ios::binary | std::ios::app);
+    if (out) out << rel_utf8 << '\n';
+}
+
+struct TransientSliceKey {
+    std::uint64_t hash{};
+    std::size_t size{};
+    bool operator==(const TransientSliceKey&) const = default;
+};
+struct TransientSliceKeyHash {
+    std::size_t operator()(const TransientSliceKey& k) const noexcept {
+        return static_cast<std::size_t>(k.hash ^ (static_cast<std::uint64_t>(k.size) * 0x9e3779b97f4a7c15ULL));
+    }
+};
+struct TransientCasEntry {
+    int idx{};
+    fs::path path;
+    std::uint64_t size{};
+};
+struct TransientDirState {
+    std::vector<TransientCasEntry> owned;
+    std::unordered_map<TransientSliceKey, std::pair<std::uint16_t, std::uint32_t>, TransientSliceKeyHash> dedup;
+};
+std::unordered_map<std::wstring, TransientDirState> g_transient_dirs;
+
+std::uint64_t fnv1a64_bytes(std::span<const std::byte> data) noexcept {
+    std::uint64_t h = 14695981039346656037ULL;
+    for (const auto b : data) {
+        h ^= static_cast<std::uint8_t>(b);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
 
 struct CachedBlobEntry {
     std::string key;
@@ -140,8 +190,6 @@ struct PendingMount {
     void* streamer_mgr{};
     std::array<std::uint64_t, 4> handle_out{};
     void* cosmetics_mgr{};
-    std::uint32_t before_total{};
-    std::unordered_set<std::string> before_names;
     std::vector<std::string> collection_names;
     std::vector<std::string> bundle_ref_names;
     std::uint64_t start_tick_ms{};
@@ -287,9 +335,9 @@ std::uintptr_t read_cosmetics_manager(std::uint32_t& total_out) noexcept {
     std::uintptr_t vt{};
     std::uint8_t ready{};
     if (!memory::peek(mgr, vt) || vt != installed_base + addr::engine::cosmetics_manager_vtable ||
-        !memory::peek(mgr + 0xa8, ready) || ready != 1)
+        !memory::peek(mgr + native::cosmetics_manager_ready_offset, ready) || ready != 1)
         return 0;
-    memory::peek(mgr + 0x3c, total_out);
+    memory::peek(mgr + native::cosmetics_manager_total_offset, total_out);
     return mgr;
 }
 
@@ -300,93 +348,108 @@ std::unordered_set<std::string> snapshot_catalog_names() {
     if (!mgr || !total) return names;
     std::uintptr_t buckets{};
     std::uint32_t size{};
-    if (!memory::peek(mgr + 0x30, buckets) || !buckets || !memory::peek(mgr + 0x38, size) || !size || size > 262144)
+    if (!memory::peek(mgr + native::cosmetics_manager_buckets_offset, buckets) || !buckets ||
+        !memory::peek(mgr + native::cosmetics_manager_bucket_count_offset, size) || !size || size > 262144)
         return names;
     for (std::uint32_t b = 0; b < size; ++b) {
         std::uintptr_t node{};
         if (!memory::peek(buckets + b * 8ULL, node)) continue;
         for (std::uint32_t steps = 0; node && steps < 64; ++steps) {
             std::uintptr_t asset{};
-            if (memory::peek(node + 8, asset)) {
+            std::uint32_t node_hash{};
+            if (memory::peek(node + native::catalog_node_hash_offset, node_hash) &&
+                memory::peek(node + native::catalog_node_asset_offset, asset)) {
                 asset &= ~std::uintptr_t{4};
-                std::uintptr_t name_ptr{};
-                if (asset && memory::peek(asset + 0x18, name_ptr) && name_ptr) {
-                    char buf[256]{};
-                    if (memory::peek_cstring(name_ptr, buf, sizeof(buf) - 1) > 0)
-                        names.emplace(buf);
+                if (asset) {
+                    std::uintptr_t key_ptr{};
+                    std::uint32_t asset_hash{};
+                    bool got_key = false;
+                    if (memory::peek(asset + native::catalog_asset_key_offset, key_ptr) && key_ptr &&
+                        memory::peek(asset + native::catalog_asset_hash_offset, asset_hash)) {
+                        char kbuf[256]{};
+                        if (memory::peek_cstring(key_ptr, kbuf, sizeof(kbuf) - 1) > 0) {
+                            const std::string_view key_sv(kbuf);
+                            if (asset_hash == node_hash &&
+                                multiplayer::cosmetic_asset_hash(key_sv) == asset_hash) {
+                                names.emplace(key_sv);
+                                got_key = true;
+                            }
+                        }
+                    }
+                    std::uintptr_t name_ptr{};
+                    if (!got_key && memory::peek(asset + native::catalog_asset_name_offset, name_ptr) && name_ptr) {
+                        char buf[256]{};
+                        if (memory::peek_cstring(name_ptr, buf, sizeof(buf) - 1) > 0)
+                            names.emplace(buf);
+                    }
                 }
             }
             std::uintptr_t next{};
-            if (!memory::peek(node + 0x10, next)) break;
+            if (!memory::peek(node + native::catalog_node_next_offset, next)) break;
             node = next;
         }
     }
     return names;
 }
 
-// Appends `bytes` at a 16-byte aligned offset to the patch's private `cas_01.cas`
-// (never a hard-linked mod archive) when it exists and has room under 4 GB,
-// falling back to other existing `cas_<N>.cas` only if needed.
+// Appends `bytes` at a 16-byte aligned offset to a session-owned transient
+// `cas_<N>.cas` archive (never touching `cas_01.cas` or any hard-linked mod
+// archive), deduplicating identical payloads within the session.
 bool append_cas_bytes(std::span<const std::byte> bytes, const fs::path& dst_dir,
                       std::uint16_t& out_archive_idx, std::uint32_t& out_base_offset, std::string& error) {
+    std::lock_guard lock(transient_cas_mutex);
     std::error_code ec;
-    struct Candidate {
-        int idx{};
-        std::uint64_t size{};
-        fs::path path;
-    };
-    std::optional<Candidate> chosen;
-    const auto cas1 = dst_dir / "cas_01.cas";
-    if (fs::is_regular_file(cas1, ec)) {
-        const auto cur_size = fs::file_size(cas1, ec);
-        if (!ec) {
-            const auto aligned = (cur_size + 15ULL) & ~15ULL;
-            if (aligned + bytes.size() <= 0xFFFFFFFFULL)
-                chosen = Candidate{1, cur_size, cas1};
+    fs::create_directories(dst_dir, ec);
+    const fs::path patch_root = dingosdk::merged_root();
+    auto& state = g_transient_dirs[dst_dir.wstring()];
+    const TransientSliceKey slice_key{fnv1a64_bytes(bytes), bytes.size()};
+    if (const auto it = state.dedup.find(slice_key); it != state.dedup.end()) {
+        out_archive_idx = it->second.first;
+        out_base_offset = it->second.second;
+        return true;
+    }
+
+    TransientCasEntry* target = nullptr;
+    for (auto& owned : state.owned) {
+        const auto cur_size = fs::file_size(owned.path, ec);
+        if (ec) continue;
+        owned.size = cur_size;
+        const auto aligned = (cur_size + 15ULL) & ~15ULL;
+        if (aligned + bytes.size() <= 0xFFFFFFFFULL) {
+            target = &owned;
+            break;
         }
     }
-    if (!chosen) {
-        std::optional<Candidate> best_2gb;
-        std::optional<Candidate> best_4gb;
-        for (const auto& entry : fs::directory_iterator(dst_dir, ec)) {
-            if (!entry.is_regular_file(ec)) continue;
-            const auto fname = ascii_lower(path_utf8(entry.path().filename()));
-            if (!fname.starts_with("cas_") || !fname.ends_with(".cas")) continue;
-            const auto mid = fname.substr(4, fname.size() - 8);
-            if (mid.empty() || !std::all_of(mid.begin(), mid.end(), [](unsigned char c) { return std::isdigit(c) != 0; }))
-                continue;
-            const int idx = std::stoi(mid);
-            if (idx <= 0) continue;
-            const auto cur_size = entry.file_size(ec);
-            if (ec) continue;
-            const auto aligned = (cur_size + 15ULL) & ~15ULL;
-            const auto end_size = aligned + bytes.size();
-            if (end_size <= 0x7FFF0000ULL) {
-                if (!best_2gb || cur_size < best_2gb->size)
-                    best_2gb = Candidate{idx, cur_size, entry.path()};
-            } else if (end_size <= 0xFFFFFFFFULL) {
-                if (!best_4gb || cur_size < best_4gb->size)
-                    best_4gb = Candidate{idx, cur_size, entry.path()};
-            }
+
+    if (!target) {
+        for (int idx = 99; idx >= 2; --idx) {
+            const auto candidate = dst_dir / std::format("cas_{:02d}.cas", idx);
+            if (fs::exists(candidate, ec) || ec) continue;
+            std::ofstream create_out(candidate, std::ios::binary | std::ios::trunc);
+            if (!create_out) continue;
+            create_out.close();
+            record_transient_file(patch_root, candidate);
+            state.owned.push_back({idx, candidate, 0});
+            target = &state.owned.back();
+            break;
         }
-        chosen = best_2gb ? best_2gb : best_4gb;
     }
-    if (!chosen) {
-        error = "no existing cas_<N>.cas in " + path_utf8(dst_dir) + " has room";
+
+    if (!target) {
+        error = "no private transient cas archive slot available in " + path_utf8(dst_dir);
         return false;
     }
-    const int best_idx = chosen->idx;
-    const fs::path& best_path = chosen->path;
-    std::ofstream out(best_path, std::ios::binary | std::ios::in | std::ios::out | std::ios::ate);
+
+    std::ofstream out(target->path, std::ios::binary | std::ios::in | std::ios::out | std::ios::ate);
     if (!out) {
-        error = "cannot open " + path_utf8(best_path) + " for append";
+        error = "cannot open transient archive " + path_utf8(target->path);
         return false;
     }
     const auto cur_size = static_cast<std::uint64_t>(out.tellp());
     const auto aligned = (cur_size + 15ULL) & ~15ULL;
     const auto pad = aligned - cur_size;
     if (aligned + bytes.size() > 0xFFFFFFFFULL) {
-        error = "target cas archive would exceed 4 GB";
+        error = "transient cas archive would exceed 4 GB";
         return false;
     }
     if (pad > 0) {
@@ -396,11 +459,15 @@ bool append_cas_bytes(std::span<const std::byte> bytes, const fs::path& dst_dir,
     out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     out.flush();
     if (!out) {
-        error = "write failed on " + path_utf8(best_path);
+        error = "write failed on " + path_utf8(target->path);
         return false;
     }
-    out_archive_idx = static_cast<std::uint16_t>(best_idx);
+    const auto written = pad + bytes.size();
+    target->size = aligned + bytes.size();
+    g_transient_bytes.fetch_add(written, std::memory_order_relaxed);
+    out_archive_idx = static_cast<std::uint16_t>(target->idx);
     out_base_offset = static_cast<std::uint32_t>(aligned);
+    state.dedup.emplace(slice_key, std::pair{out_archive_idx, out_base_offset});
     return true;
 }
 
@@ -545,6 +612,37 @@ std::string load_mod_from_dir(const std::string& mod_folder, const fs::path& exp
     const auto mod_dir = explicit_dir.empty() ? (patch_root.parent_path() / mod_folder) : explicit_dir;
     std::error_code ec;
     const bool is_rcos_file = is_cached && fs::is_regular_file(mod_dir, ec);
+
+    if (!is_cached) {
+        const auto scan = mods::scan_mods(mods::engine_data_root());
+        std::vector<mods::Mod> check_mods;
+        for (const auto& entry : scan.entries) {
+            if (_stricmp(entry.mod.name.c_str(), mod_folder.c_str()) == 0) {
+                check_mods.push_back(entry.mod);
+                break;
+            }
+        }
+        if (check_mods.empty()) {
+            mods::Mod m;
+            m.name = mod_folder;
+            m.directory = mod_dir;
+            m.provides_layout = fs::is_regular_file(mod_dir / "Win32" / "items.toc", ec);
+            check_mods.push_back(std::move(m));
+        }
+        mods::Catalog check_cat;
+        check_cat.data_root = mods::engine_data_root();
+        check_cat.mods = std::move(check_mods);
+        std::optional<content_cache::Catalogs> store;
+        const auto copies = mods::check_store_copies(check_cat, [&store](const std::string& key) {
+            if (!store) store = content_cache::read_catalogs(content_cache::directory());
+            return store->reserved(key);
+        });
+        const bool no_items = std::none_of(check_cat.mods.begin(), check_cat.mods.end(),
+                                           [](const mods::Mod& m) { return m.provides_layout; });
+        if (!copies.mods.empty() || (!copies.read && !no_items)) {
+            return "error: " + mod_folder + " could not be loaded (" + std::string(mods::store_copies_problem) + ").";
+        }
+    }
 
     std::vector<std::byte> mod_toc_bytes;
     std::vector<std::byte> rcos_cas_bytes;
@@ -872,15 +970,20 @@ std::string load_mod_from_dir(const std::string& mod_folder, const fs::path& exp
                 }
 
                 if (!col_indices.empty()) {
-                    for (const auto i : col_indices) {
-                        auto it = decoded_ebxs.find(i);
-                        if (it == decoded_ebxs.end()) continue;
-                        auto& ebytes = it->second;
-                        if (is_cached && target_item_guid) {
-                            try {
-                                auto doc = fb::ebx::read_document(ebytes);
-                                const auto* root = doc.root();
-                                if (root && root->object) {
+                    if (is_cached && !target_item_guid) {
+                        logging::log(logging::Level::warning, logging::Channel::customization,
+                                     "Live cosmetics: target GUID missing for streamed item '{}'; refusing unfiltered collection.",
+                                     target_leaf);
+                    } else {
+                        for (const auto i : col_indices) {
+                            auto it = decoded_ebxs.find(i);
+                            if (it == decoded_ebxs.end()) continue;
+                            auto& ebytes = it->second;
+                            if (is_cached) {
+                                try {
+                                    auto doc = fb::ebx::read_document(ebytes);
+                                    const auto* root = doc.root();
+                                    if (!root || !root->object) continue;
                                     bool kept_any = false;
                                     for (auto& field : root->object->fields) {
                                         auto* arr = std::get_if<fb::ebx::Value::Array>(&field.value.data);
@@ -909,17 +1012,18 @@ std::string load_mod_from_dir(const std::string& mod_folder, const fs::path& exp
                                     }
                                     if (!kept_any) continue;
                                     ebytes = fb::ebx::write_document(doc);
+                                } catch (const std::exception& e) {
+                                    logging::log(logging::Level::warning, logging::Channel::customization,
+                                                 "Live cosmetics: failed to filter collection for '{}': {}",
+                                                 target_leaf, e.what());
+                                    continue;
                                 }
-                            } catch (const std::exception& e) {
-                                logging::log(logging::Level::warning, logging::Channel::customization,
-                                             "Live cosmetics: failed to filter collection for '{}': {}",
-                                             target_leaf, e.what());
                             }
+                            if (!patch_ebx_file_guid(ebytes, sb_id, guid_salt++)) continue;
+                            const auto new_name = "live_cosmetic_" + std::to_string(sb_id) + "/col_" + std::to_string(col_unique_idx++);
+                            if (write_patched_ebx(i, new_name, ebytes))
+                                spec.collection_names.push_back(new_name);
                         }
-                        if (!patch_ebx_file_guid(ebytes, sb_id, guid_salt++)) continue;
-                        const auto new_name = "live_cosmetic_" + std::to_string(sb_id) + "/col_" + std::to_string(col_unique_idx++);
-                        if (write_patched_ebx(i, new_name, ebytes))
-                            spec.collection_names.push_back(new_name);
                     }
                     if (is_cached && spec.collection_names.empty()) {
                         logging::log(logging::Level::warning, logging::Channel::customization,
@@ -1000,6 +1104,12 @@ std::string load_mod_from_dir(const std::string& mod_folder, const fs::path& exp
                                     {res_bytes, manifest.resources[ri].resourceMeta},
                                     item_bundle_renames,
                                     present_item_ebxs.empty() ? nullptr : &present_item_ebxs);
+                                if (is_cached && !present_item_ebxs.empty() && rewritten.rewritten_bundles == 0) {
+                                    logging::log(logging::Level::warning, logging::Channel::customization,
+                                                 "Live cosmetics: BundleRefTable '{}' matched 0 presets for '{}'; skipping.",
+                                                 orig_res_name, target_leaf);
+                                    continue;
+                                }
                                 if (rewritten.rewritten_bundles > 0) {
                                     const auto encoded_res =
                                         fb::encode_cas(rewritten.resource, {game_root, fb::CasCompression::raw});
@@ -1153,6 +1263,8 @@ std::string load_mod_from_dir(const std::string& mod_folder, const fs::path& exp
     const auto toc_out_path = patch_root / "Win32" / ("items_live_" + std::to_string(sb_id) + ".toc");
     if (!write_file_bytes(toc_out_path, toc_bytes))
         return "error: failed to write " + path_utf8(toc_out_path);
+    record_transient_file(patch_root, toc_out_path);
+    g_transient_bytes.fetch_add(toc_bytes.size(), std::memory_order_relaxed);
 
     std::string reg_problem;
     if (!live_mods::refresh_toc("Win32/items", toc_out_path, reg_problem))
@@ -1172,7 +1284,6 @@ std::string load_mod_from_dir(const std::string& mod_folder, const fs::path& exp
         }
     }
 
-    const auto before_names = snapshot_catalog_names();
     std::uintptr_t table_ptr{};
     std::uint32_t slot_off{};
     void* streamer_mgr{};
@@ -1182,7 +1293,7 @@ std::string load_mod_from_dir(const std::string& mod_folder, const fs::path& exp
         return "error: dynamic bundle streamer is not ready.";
 
     void* cosmetics_mgr{};
-    memory::peek(reinterpret_cast<std::uintptr_t>(snap.loader) + 0x68, cosmetics_mgr);
+    memory::peek(reinterpret_cast<std::uintptr_t>(snap.loader) + native::loader_cosmetics_manager_offset, cosmetics_mgr);
     if (!cosmetics_mgr)
         return "error: cosmetics_manager pointer on loader is null.";
 
@@ -1203,12 +1314,12 @@ std::string load_mod_from_dir(const std::string& mod_folder, const fs::path& exp
             pinned_bname = &pinned_strings.back();
         }
 
-        alignas(16) std::array<std::byte, 0x80> req_buf{};
+        alignas(16) std::array<std::byte, native::bundle_request_size> req_buf{};
         init_req(req_buf.data(), pinned_bname->c_str(), 0xFFFFu, 0);
         const std::uint32_t alloc_fresh_comp = 2;
-        std::memcpy(req_buf.data() + 0x2c, &alloc_fresh_comp, sizeof(alloc_fresh_comp));
+        std::memcpy(req_buf.data() + native::bundle_request_comp_mode_offset, &alloc_fresh_comp, sizeof(alloc_fresh_comp));
         const std::uint8_t high_prio = 0xFEu;
-        std::memcpy(req_buf.data() + 0x35, &high_prio, sizeof(high_prio));
+        std::memcpy(req_buf.data() + native::bundle_request_prio_offset, &high_prio, sizeof(high_prio));
 
         PendingMount pm;
         pm.mod_folder = mod_folder;
@@ -1218,15 +1329,13 @@ std::string load_mod_from_dir(const std::string& mod_folder, const fs::path& exp
         pm.sb_name = sb_name;
         pm.streamer_mgr = streamer_mgr;
         pm.cosmetics_mgr = cosmetics_mgr;
-        pm.before_total = before_total;
-        pm.before_names = before_names;
         pm.collection_names = spec.collection_names;
         pm.bundle_ref_names = spec.bundle_ref_names;
         pm.start_tick_ms = GetTickCount64();
         pm.last_kick_ms = pm.start_tick_ms;
 
         req_mount(streamer_mgr, pm.handle_out.data(), req_buf.data());
-        destroy_str(req_buf.data() + 0x48);
+        destroy_str(req_buf.data() + native::bundle_request_str_offset);
 
         if (pm.handle_out[0] == 0) {
             logging::log(logging::Level::warning, logging::Channel::customization,
@@ -1283,8 +1392,8 @@ void poll_pending_mounts() {
         std::int32_t cur_state = -1;
         std::uint16_t cur_ncomp = 0xbbf;
         if (!ready && pm.handle_out[0] != 0) {
-            memory::peek(pm.handle_out[0] + 0x10, cur_state);
-            memory::peek(pm.handle_out[0] + 0x94, cur_ncomp);
+            memory::peek(pm.handle_out[0] + native::bundle_handle_state_offset, cur_state);
+            memory::peek(pm.handle_out[0] + native::bundle_handle_ncomp_offset, cur_ncomp);
         }
         const std::uint64_t timeout_ms = (cur_state == 1 && cur_ncomp != 0xbbf) ? 60000ULL : 10000ULL;
         const bool timed_out = (elapsed_ms >= timeout_ms);
@@ -1292,7 +1401,7 @@ void poll_pending_mounts() {
             if (cur_state == 1 && cur_ncomp != 0xbbf && pm.streamer_mgr != nullptr &&
                 now_ms >= pm.last_kick_ms + 500) {
                 void* bundle_mgr{};
-                if (memory::peek(reinterpret_cast<std::uintptr_t>(pm.streamer_mgr) + 0x22f0, bundle_mgr) &&
+                if (memory::peek(reinterpret_cast<std::uintptr_t>(pm.streamer_mgr) + native::streamer_bundle_manager_offset, bundle_mgr) &&
                     bundle_mgr != nullptr) {
                     kick_bundle_mgr_fn(bundle_mgr);
                 }
@@ -1310,6 +1419,10 @@ void poll_pending_mounts() {
         };
         FbArray arr{};
         std::size_t ref_ok = 0;
+
+        std::uint32_t before_total{};
+        read_cosmetics_manager(before_total);
+        const auto before_names = snapshot_catalog_names();
 
         if (comp != 0xbbf) {
             std::vector<void*> resolved_cols;
@@ -1349,7 +1462,7 @@ void poll_pending_mounts() {
         const auto after_names = snapshot_catalog_names();
         std::vector<std::string> added_items;
         for (const auto& n : after_names)
-            if (!pm.before_names.contains(n)) added_items.push_back(n);
+            if (!before_names.contains(n)) added_items.push_back(n);
         std::ranges::sort(added_items);
 
         std::string preview;
@@ -1363,12 +1476,12 @@ void poll_pending_mounts() {
             std::uint8_t streamer_active = 0;
             std::int32_t streamer_pending = -1;
             if (pm.handle_out[0] != 0) {
-                memory::peek(pm.handle_out[0] + 0x78, node_flags);
+                memory::peek(pm.handle_out[0] + native::bundle_handle_flags_offset, node_flags);
             }
             if (pm.streamer_mgr != nullptr) {
                 const auto sm = reinterpret_cast<std::uintptr_t>(pm.streamer_mgr);
-                memory::peek(sm + 0x7c84, streamer_active);
-                memory::peek(sm + 0x7c64, streamer_pending);
+                memory::peek(sm + native::streamer_active_offset, streamer_active);
+                memory::peek(sm + native::streamer_pending_offset, streamer_pending);
             }
             timeout_diag = std::format(", timeout (state={}, flags={:#x}, ncomp={}, sact={}, spend={})",
                                        cur_state, node_flags, cur_ncomp, streamer_active, streamer_pending);
@@ -1386,7 +1499,7 @@ void poll_pending_mounts() {
             "Live-loaded '{}' ({}, {} ms, comp={}, resolved {}/{} col(s), {}/{} ref(s){}): catalog {} -> {} (+{} item(s){}).",
             pm.mod_folder, pm.sb_name, elapsed_ms, comp, arr.count, pm.collection_names.size(),
             ref_ok, pm.bundle_ref_names.size(), timeout_diag,
-            pm.before_total, after_total, added_items.size(),
+            before_total, after_total, added_items.size(),
             preview.empty() ? "" : ": " + preview);
 
         {
@@ -1419,6 +1532,8 @@ void poll_pending_mounts() {
                 item_index_started = false;
             }
             warm_item_packages();
+        } else if (!pm.is_cached) {
+            mod_store::rescan();
         }
         logging::log(arr.count > 0 ? logging::Level::info : logging::Level::warning,
                      logging::Channel::customization, "Live cosmetics: {}", msg);
@@ -1600,15 +1715,29 @@ bool item_index_is_ready() noexcept {
 }
 
 void warm_item_packages() noexcept {
+    std::uint64_t gen{};
     {
         std::lock_guard lock(item_index_mutex);
         if (item_index_started) return;
         item_index_started = true;
+        item_index_rebuilding.store(true, std::memory_order_release);
+        gen = item_index_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
     }
-    std::thread([]() {
+    std::thread([gen]() {
+        struct Guard {
+            std::uint64_t gen;
+            ~Guard() {
+                if (item_index_generation.load(std::memory_order_acquire) == gen)
+                    item_index_rebuilding.store(false, std::memory_order_release);
+            }
+        } guard{gen};
         try {
             const auto patch_root = dingosdk::merged_root();
-            if (patch_root.empty() || !fs::is_directory(patch_root)) return;
+            if (patch_root.empty() || !fs::is_directory(patch_root)) {
+                std::lock_guard lock(item_index_mutex);
+                if (item_index_generation.load(std::memory_order_acquire) == gen) item_index_ready = true;
+                return;
+            }
             const auto mods_root = patch_root.parent_path();
             const auto game_root = mods::engine_data_root();
             const auto applied = live_mods::applied_mods();
@@ -1700,27 +1829,78 @@ void warm_item_packages() noexcept {
                     } catch (...) {}
                 }
             }
+            if (item_index_generation.load(std::memory_order_acquire) != gen) return;
             const auto indexed_count = folder_map.size();
             {
                 std::lock_guard lock(item_index_mutex);
+                if (item_index_generation.load(std::memory_order_acquire) != gen) return;
                 item_to_folder = std::move(folder_map);
                 item_to_ebx = std::move(ebx_map);
                 item_index_ready = true;
+            }
+            {
+                std::lock_guard lock(blob_cache_mutex);
+                blob_cache.clear();
+                blob_cache_bytes = 0;
             }
             logging::log(logging::Level::info, logging::Channel::customization,
                          "Live cosmetics: indexed {} item asset key(s) across {} enabled mod(s).",
                          indexed_count, applied.size());
         } catch (...) {
             std::lock_guard lock(item_index_mutex);
-            item_index_ready = true;
+            if (item_index_generation.load(std::memory_order_acquire) == gen)
+                item_index_ready = true;
         }
     }).detach();
 }
 
-void request_load_cached_item(std::string item_lower, std::string dir_utf8) {
-    if (item_lower.empty() || dir_utf8.empty()) return;
+void request_load_cached_item(std::string item_lower, fs::path file_path) {
+    if (item_lower.empty() || file_path.empty()) return;
     std::lock_guard lock(queue_mutex);
-    pending_loads.push_back({std::move(item_lower), fs::path(dir_utf8), true});
+    pending_loads.push_back({std::move(item_lower), std::move(file_path), true});
+}
+
+std::uint64_t transient_bytes() noexcept { return g_transient_bytes.load(std::memory_order_relaxed); }
+
+namespace {
+std::mutex policy_mutex;
+bool policy_enabled{};
+bool policy_friends_only{};
+std::vector<std::uint64_t> policy_friend_ids;
+std::vector<std::uint64_t> policy_ignored_ids;
+std::atomic<std::uint64_t> policy_rev{1};
+} // namespace
+
+void update_streamed_cosmetics_policy(bool enabled, bool friends_only,
+                                      std::vector<std::uint64_t> friend_ids,
+                                      std::vector<std::uint64_t> ignored_ids) {
+    std::ranges::sort(friend_ids);
+    std::ranges::sort(ignored_ids);
+    std::lock_guard lock(policy_mutex);
+    if (policy_enabled == enabled && policy_friends_only == friends_only &&
+        policy_friend_ids == friend_ids && policy_ignored_ids == ignored_ids)
+        return;
+    policy_enabled = enabled;
+    policy_friends_only = friends_only;
+    policy_friend_ids = std::move(friend_ids);
+    policy_ignored_ids = std::move(ignored_ids);
+    policy_rev.fetch_add(1, std::memory_order_release);
+}
+
+bool streamed_cosmetics_allowed_for(std::uint64_t player) noexcept {
+    try {
+        std::lock_guard lock(policy_mutex);
+        if (!policy_enabled) return false;
+        if (std::ranges::binary_search(policy_ignored_ids, player)) return false;
+        if (policy_friends_only && !std::ranges::binary_search(policy_friend_ids, player)) return false;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+std::uint64_t streamed_cosmetics_policy_revision() noexcept {
+    return policy_rev.load(std::memory_order_acquire);
 }
 
 bool is_catalog_item_installed(std::string_view item_name) {
@@ -1758,6 +1938,10 @@ bool extract_item_blob(const std::string& item_name,
                        std::vector<std::byte>& out_blob,
                        std::string& error,
                        std::string* out_mod_folder) {
+    if (item_index_rebuilding.load(std::memory_order_acquire) || !item_index_is_ready()) {
+        error = "busy: rebuilding cosmetic item index";
+        return false;
+    }
     const auto lower = ascii_lower(item_name);
     {
         std::lock_guard lock(blob_cache_mutex);
@@ -2498,6 +2682,8 @@ bool validate_decoded_item(std::span<const std::byte> toc_bytes,
                            std::span<const std::byte> cas_bytes,
                            std::string& error) {
     const std::size_t cas_sz = cas_bytes.size();
+    const auto game_root = mods::engine_data_root();
+    const auto catalogs = content_cache::read_catalogs(content_cache::directory());
     try {
         const auto toc = fb::read_toc(toc_bytes);
         if (toc.bundles.empty() || toc.bundles.size() > 32 || toc.chunks.size() > 4096) {
@@ -2517,6 +2703,40 @@ bool validate_decoded_item(std::span<const std::byte> toc_bytes,
                     static_cast<std::uint64_t>(f.offset) + f.size > cas_sz) {
                     error = "cosmetic bundle references out-of-bounds CAS slice";
                     return false;
+                }
+            }
+            fb::BinaryBundle manifest;
+            std::size_t ebx_off = 0;
+            bool has_manifest = false;
+            if (!region.inlineManifest.empty()) {
+                manifest = fb::read_binary_bundle(region.inlineManifest);
+                has_manifest = true;
+            } else if (!region.files.empty() && region.files[0].location.patch) {
+                const auto& f = region.files[0];
+                const std::span<const std::byte> slice(cas_bytes.data() + f.offset, f.size);
+                try {
+                    manifest = fb::read_binary_bundle(slice);
+                } catch (...) {
+                    manifest = fb::read_binary_bundle(fb::decode_cas(slice, {game_root}));
+                }
+                ebx_off = 1;
+                has_manifest = true;
+            }
+            if (has_manifest) {
+                for (std::size_t ei = 0; ei < manifest.ebx.size(); ++ei) {
+                    const auto fidx = ebx_off + ei;
+                    if (fidx >= region.files.size() || !region.files[fidx].location.patch) continue;
+                    const auto& ef = region.files[fidx];
+                    try {
+                        const std::span<const std::byte> slice(cas_bytes.data() + ef.offset, ef.size);
+                        const auto decoded = fb::decode_cas(slice, {game_root});
+                        const auto doc = fb::ebx::read_document(decoded);
+                        const auto key = read_item_key_from_ebx(doc);
+                        if (!key.empty() && catalogs.reserved(ascii_lower(key))) {
+                            error = "cosmetic blob contains reserved store item";
+                            return false;
+                        }
+                    } catch (...) {}
                 }
             }
         }

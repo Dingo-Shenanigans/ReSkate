@@ -436,19 +436,15 @@ std::string install_one(const ts::Package& wanted, std::size_t at, std::size_t o
     try {
         launcher_mods::install(root, archive, true, meter_install, stop, options);
         if (update) {
-            const auto mod_dir = root / utf8_to_wide(options.folder);
-            const auto applied = live_mods::applied_mods();
-            const bool already_hotloaded = live_cosmetics::ready() && live_mods::only_cosmetics(mod_dir) &&
-                std::ranges::any_of(applied, [&](const std::string& m) { return same(m, options.folder); });
-            if (already_hotloaded) return "hotloaded";
+            // Updating an active mod cannot replace already-mounted collections in place;
+            // require a normal apply/reload so the new version takes effect cleanly.
             std::lock_guard lock(updated_mutex);
             updated_since_apply.insert(options.folder);
         } else if (live_cosmetics::ready()) {
             const auto mod_dir = root / utf8_to_wide(options.folder);
             if (live_mods::only_cosmetics(mod_dir)) {
                 live_cosmetics::request_load_mod(options.folder);
-                live_mods::note_hotloaded(options.folder);
-                return "hotloaded";
+                return "hotloading";
             }
         }
         return {};
@@ -591,9 +587,9 @@ std::pair<std::string, bool> install_job(const std::vector<std::string>& wanted)
                 log(logging::Level::info, package.full_name + " v" + package.latest().number + " waits for the next start.");
             } else {
                 now_in += 1;
-                if (how == "hotloaded") {
+                if (how == "hotloading") {
                     hotloaded += 1;
-                    log(logging::Level::info, package.full_name + " v" + package.latest().number + " installed and hot-loaded live.");
+                    log(logging::Level::info, package.full_name + " v" + package.latest().number + " installed and queued to load live.");
                 } else {
                     log(logging::Level::info, package.full_name + " v" + package.latest().number + " installed.");
                 }
@@ -608,8 +604,8 @@ std::pair<std::string, bool> install_job(const std::vector<std::string>& wanted)
     if (stop.load()) result = "Cancelled. " + std::to_string(now_in) + " of " + std::to_string(plan.packages.size()) + " installed.";
     else if (failed.empty() && later == 0 && hotloaded == now_in && now_in > 0)
         result = plan.packages.size() == 1
-                     ? title + " is installed and loaded live (no reload needed)."
-                     : std::to_string(now_in) + " mods installed and loaded live (no reload needed).";
+                     ? title + " is installed and loading live (no reload needed)."
+                     : std::to_string(now_in) + " mods installed and loading live (no reload needed).";
     else if (failed.empty() && later == 0)
         result = plan.packages.size() == 1 ? title + " is installed." : std::to_string(now_in) + " mods installed (" + title + " and what it needs).";
     else if (failed.empty())
@@ -789,6 +785,11 @@ std::shared_ptr<const Readme> readme(const ts::Package& wanted) {
         }).detach();
     } catch (...) {}
     return nullptr;
+}
+
+bool has_pending_updates() {
+    std::lock_guard lock(updated_mutex);
+    return !updated_since_apply.empty();
 }
 
 std::string today() {

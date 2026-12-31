@@ -2,6 +2,10 @@
 #include "mod_layers.h"
 #include "pending_tables.h"
 #include "Engine/Core/Json/json.h"
+#include "Engine/Vfs/content_cache.h"
+#include "Engine/Vfs/content_catalogs.h"
+#include "Engine/Vfs/mod_store_copies.h"
+#include "Extension/Assets/mod_store.h"
 #include "Extension/Customization/live_cosmetics.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Game/Abi/native_data.h"
@@ -591,7 +595,7 @@ std::string start_apply(bool reload_level, mods::VariantChoice requested) {
     if (!game_dir.empty() && game_instance::any_guest_running(game_dir))
         return "Mods cannot be applied while splitscreen guests are running.";
     if (!layout_objects().manager) return "No merged mod patch was mounted at launch; restart the game to load mods.";
-    if (!merging.load() && live_cosmetics::ready()) {
+    if (!merging.load() && live_cosmetics::ready() && requested.owner.empty() && !mod_store::has_pending_updates()) {
         const auto list = mods::scan_mods(mods::engine_data_root());
         if (list.issue.empty()) {
             const auto before = applied_mods();
@@ -618,6 +622,7 @@ std::string start_apply(bool reload_level, mods::VariantChoice requested) {
             }
             if (removed_mods.empty()) {
                 std::vector<std::string> added_cosmetics;
+                std::vector<mods::Mod> added_mods;
                 bool all_hotloadable = true;
                 for (const auto &entry : list.entries) {
                     if (!entry.enabled || mods::plugin_only(entry.mod) || in_before(entry.mod.name)) continue;
@@ -627,14 +632,27 @@ std::string start_apply(bool reload_level, mods::VariantChoice requested) {
                         break;
                     }
                     added_cosmetics.push_back(entry.mod.name);
+                    added_mods.push_back(entry.mod);
                 }
                 if (all_hotloadable && !added_cosmetics.empty()) {
-                    for (const auto &mod_name : added_cosmetics)
-                        live_cosmetics::request_load_mod(mod_name);
-                    auto msg = "hot-loading " + std::to_string(added_cosmetics.size()) +
-                               " cosmetic mod(s) live (no merge or level reload needed)";
-                    set_status(msg);
-                    return msg;
+                    mods::Catalog check_cat;
+                    check_cat.data_root = mods::engine_data_root();
+                    check_cat.mods = std::move(added_mods);
+                    std::optional<content_cache::Catalogs> store;
+                    const auto copies = mods::check_store_copies(check_cat, [&store](const std::string& key) {
+                        if (!store) store = content_cache::read_catalogs(content_cache::directory());
+                        return store->reserved(key);
+                    });
+                    const bool no_items = std::none_of(check_cat.mods.begin(), check_cat.mods.end(),
+                                                       [](const mods::Mod& m) { return m.provides_layout; });
+                    if (copies.mods.empty() && (copies.read || no_items)) {
+                        for (const auto &mod_name : added_cosmetics)
+                            live_cosmetics::request_load_mod(mod_name);
+                        auto msg = "hot-loading " + std::to_string(added_cosmetics.size()) +
+                                   " cosmetic mod(s) live (no merge or level reload needed)";
+                        set_status(msg);
+                        return msg;
+                    }
                 }
             } else {
                 bool any_added = false;
@@ -769,7 +787,7 @@ ApplyEffect preview(const mods::ModList &list) {
             return _stricmp((owner.empty() ? other : owner).c_str(), name.c_str()) == 0;
         });
     };
-    bool all_hotload_cosmetics = !any_removed && live_cosmetics::ready();
+    bool all_hotload_cosmetics = !any_removed && live_cosmetics::ready() && !mod_store::has_pending_updates();
     for (const auto &name : now)
         if (!in_before(name))
             if (const auto *entry = entry_of(name)) {
