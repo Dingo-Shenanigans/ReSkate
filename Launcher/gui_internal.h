@@ -217,7 +217,7 @@ struct Settings {
     bool offline{};
     // The map the game starts in, by its level asset (start_maps.h); empty: San Vansterdam.
     std::string start_map;
-    // The mesh streaming pool for custom maps, in MB (map_mesh_pools); 0: the runtime sizes it
+    // The mesh streaming pool for all maps, in MB (map_mesh_pools); 0: the runtime sizes it
     // from the video memory free as the map loads.
     int map_mesh_pool_mb{};
     int menu_key{static_cast<int>(launcher::default_menu_key)};

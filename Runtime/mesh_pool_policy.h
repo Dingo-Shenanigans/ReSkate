@@ -170,10 +170,12 @@ constexpr FirstSize first_size(std::uint64_t mesh_bytes, const Memory& now) noex
 }
 // And the size at each look while the last map goes, from the one set now (`current_kb`). A look that does not see that map's
 // pool counts as well: what is free may have become less since the other players' room was given. Then nothing is counted on
-// from that pool, whether it is still there or already gone.
+// from that pool, whether it is still there or already gone. Once the game gives up the heap the GPU may still hold it.
+// Give back what no longer fits, but don't grow the pool on the strength of that reading.
 constexpr std::uint32_t next_size(std::uint32_t floor_kb, std::uint32_t current_kb, std::uint64_t mesh_bytes, const Memory& now) noexcept {
     const auto sure = now.sure();
-    return while_leaving_kb(floor_kb, current_kb, custom_kb(mesh_bytes, sure), sure.pool_kb, sure.unused(), sure.left);
+    const auto kb = while_leaving_kb(floor_kb, current_kb, custom_kb(mesh_bytes, sure), sure.pool_kb, sure.unused(), sure.left);
+    return now.pool_seen && !now.pool_kb ? std::min(current_kb, kb) : kb;
 }
 
 // The size where the driver reports no budget: by the card's (`card_kb`, 0 for the game's own), and no more than the map
@@ -208,6 +210,20 @@ constexpr Step step(Stage stage, unsigned state) noexcept {
     if (stage == Stage::making && in_level(state)) return Step::look;
     return Step::nothing;
 }
+// A missing budget takes a new DXGI factory to ask for again. Give it one last try at Waiting for server,
+// even inside the delay. By Waiting for level the game may already have made the new pool.
+struct BudgetRetry {
+    bool missing{};
+    std::uint64_t next_ms{};
+    constexpr bool due(Step action, unsigned state, std::uint64_t now_ms) const noexcept {
+        if (action == Step::settle) return missing && state == waiting_for_server;
+        return action == Step::measure && (!missing || now_ms >= next_ms);
+    }
+    constexpr void checked(bool reported, std::uint64_t now_ms) noexcept {
+        missing = !reported;
+        next_ms = now_ms + 200;
+    }
+};
 // The stage once the load has ended. One that did not come has no pool to be measured or looked at: the next one made is
 // another map's. One that came without an update in which its size was settled is looked at all the same.
 constexpr Stage ended(Stage stage, bool came) noexcept {
@@ -221,27 +237,27 @@ constexpr bool set_again(Stage stage, unsigned state) noexcept {
     return stage == Stage::making && ((state >= waiting_for_server && state < starting_level_load) || in_level(state));
 }
 
-// The looks at the new pool, at each update until it is there. That it cannot be read at one of them says nothing about it:
-// it is looked at again, and given up only when it could not be read for `look_for_ms` on end, nor `look_times` times: a game
-// that stands still for that long has not been looked at much.
+// A readable but empty pool is expected during loading. Once the level or sublevel is active, count it
+// like a failed read. Require both time and repeated looks so one long stall cannot end the search.
 class PoolLook {
 public:
     static constexpr std::uint64_t look_for_ms = 10'000;
     static constexpr int look_times = 60;
     enum class Found { not_yet, unreadable, made, given_up };
     // `size_kb`: what was read, 0 while there is no pool.
-    constexpr Found look(std::optional<std::uint32_t> size_kb, std::uint64_t now_ms) noexcept {
-        if (size_kb) {
-            unreadable_ = 0;
+    constexpr Found look(std::optional<std::uint32_t> size_kb, std::uint64_t now_ms, unsigned state) noexcept {
+        if (size_kb && (*size_kb || (state != level_active && state != sublevel_active))) {
+            misses_ = 0;
             return *size_kb ? Found::made : Found::not_yet;
         }
-        if (!unreadable_++) since_ms_ = now_ms;
-        return unreadable_ >= look_times && now_ms - since_ms_ >= look_for_ms ? Found::given_up : Found::unreadable;
+        if (!misses_++) since_ms_ = now_ms;
+        if (misses_ >= look_times && now_ms - since_ms_ >= look_for_ms) return Found::given_up;
+        return size_kb ? Found::not_yet : Found::unreadable;
     }
 
 private:
     std::uint64_t since_ms_{};
-    int unreadable_{};   // how often on end
+    int misses_{};
 };
 // The size a map's detail goes by then: that of the pool that was made, and of one that was not seen no more than the
 // game's own, whatever was set.

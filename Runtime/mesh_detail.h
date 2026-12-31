@@ -1,6 +1,7 @@
 #pragma once
 
-#include <cstdlib>
+#include <charconv>
+#include <cmath>
 #include <optional>
 #include <string>
 
@@ -13,10 +14,12 @@ namespace dingosdk::mesh_detail {
 // and the next map put back the value of the quality before it.
 inline constexpr float lowered = 1.001F;
 inline constexpr char lowered_text[] = "1.001";
-// 0 when there is no number in it.
+// Named settings use to_chars, with a decimal point whatever the game's numeric locale.
 inline float value_of(const std::string& text) {
-    const auto at = text.find_first_of("0123456789.");
-    return at == std::string::npos ? 0.0F : std::strtof(text.c_str() + at, nullptr);
+    float value{};
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, value);
+    return parsed.ec == std::errc{} && parsed.ptr == end && std::isfinite(value) ? value : 0.0F;
 }
 
 // Reading and setting it can fail and work the next time (named_settings.cpp). So what the map needs is kept apart from what

@@ -457,8 +457,7 @@ struct MeshPoolLoad {
     mesh_pool::policy::Stage stage{};
     bool automatic{};              // of no size that was chosen: measured again while the last map goes
     bool by_budget{};              // and the budget was reported for it, by which it is sized from what is free
-    bool no_budget{};              // it was not when it was last asked for
-    std::uint64_t next_budget{};   // and when to ask for it again then
+    mesh_pool::policy::BudgetRetry retry{};
     // The map's own meshes, every level of detail (reskate-map-meshes.json), 0 when not known, own_map for the game's own maps.
     std::uint64_t mesh_bytes{};
     std::uint32_t first_kb{};      // the size set as it was asked for
@@ -619,6 +618,7 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
                               pool ? "" : ", the last map's pool not readable");
         } else {
             mesh_pool_load.automatic = true;
+            mesh_pool_load.retry.missing = true;
             kb = mesh_pool_load.floor_kb = policy::by_card_kb(mesh_pool::size_kb(card.memory), bytes, card.limited);
             how = needs + "no budget reported: by the card's size";
         }
@@ -632,25 +632,14 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
 }
 // The pool again, at each update while the last map goes: never below the map's own part of the first size
 // (floor_kb), and never more than it needs with other players.
-// The last map's pool is still in use then, and the game knows its size, so what is left over once it is
-// gone is known too. That ends as the game gives it up, late in Starting server: from then on there is no telling whether
-// it still counts (Engine/Game/Build/20260929/mesh_pool.h), and the size stays as it is. By that time the rest of the last
-// map has gone: in the logs looked at, on an 8 GB card, 0.1 to 0.2 s before that state ended.
-// A pool that just cannot be read is another matter: what is free is looked at all the same, without counting on that pool
-// (next_size). A size the game does not take is kept, and set again at the next look or as it is settled (PoolSize).
-void mesh_pool_while_leaving() {
+// Late in Starting server the game gives up the heap, but the GPU can still hold it (Engine/Game/Build/20260929/mesh_pool.h).
+// Keep checking what fits then. With a zero heap next_size can only lower the size.
+void mesh_pool_while_leaving(std::uint64_t now_ms) {
     auto& load = mesh_pool_load;
-    if (!load.automatic) return;
     const auto pool = mesh_pool::in_use();
-    if (pool && !pool->whole_kb) return;   // given up
     const auto& card = mesh_pool_card();
-    // A budget that was not reported, as the load was asked for or at the last look, may be by now. Asking again takes a new
-    // DXGI factory (budget_of), so that is not done at every update.
-    const auto now_ms = GetTickCount64();
-    if (load.no_budget && now_ms < load.next_budget) return;
     const auto budget = mesh_pool::budget_of(card);
-    load.no_budget = !budget;
-    load.next_budget = now_ms + 200;
+    load.retry.checked(budget.has_value(), now_ms);
     if (!budget && !load.by_budget) return;
     // (With none any more there is nothing to say that more than the map's own part still fits.)
     const auto now = mesh_pool_memory(card, budget.value_or(mesh_pool::Budget{}), pool);
@@ -675,8 +664,8 @@ void mesh_pool_settled() {
     if (load.by_budget) {
         const auto seen = load.looked
             ? std::format("{} and {} in the last map's pool; {} MB of RAM and page file left",
-                          load.no_budget ? std::string("no budget reported any more")
-                                         : std::format("{} MB free of a {} MB budget", load.free >> 20, load.budget >> 20),
+                          load.retry.missing ? std::string("no budget reported any more")
+                                             : std::format("{} MB free of a {} MB budget", load.free >> 20, load.budget >> 20),
                           load.last_seen ? std::format("{} MB", load.last_kb / 1024) : std::string("an unknown size"), load.left >> 20)
             : std::string("not measured while it left");
         // (Less than at first too: the other players' room is taken back when it no longer fits.)
@@ -701,12 +690,12 @@ void mesh_pool_settled() {
 }
 // The pool the game made for this load: what the next one gives back, whether the map's meshes have room in it, and for the
 // log whether the size set was in time.
-void mesh_pool_look() {
+void mesh_pool_look(unsigned state) {
     using Found = mesh_pool::policy::PoolLook::Found;
     auto& load = mesh_pool_load;
     const auto pool = mesh_pool::in_use();
     const auto size_kb = pool ? pool->size_kb : 0;
-    const auto found = load.new_pool.look(pool ? std::optional(size_kb) : std::nullopt, GetTickCount64());
+    const auto found = load.new_pool.look(pool ? std::optional(size_kb) : std::nullopt, GetTickCount64(), state);
     if (found == Found::not_yet || found == Found::unreadable) return;   // again at the next update
     load.stage = mesh_pool::policy::Stage::none;
     if (found == Found::made) {
@@ -722,7 +711,7 @@ void mesh_pool_look() {
     } else {
         if (mesh_pool_size.set_kb) mesh_pool_made_kb = mesh_pool_size.set_kb;
         dingosdk::logging::log(dingosdk::logging::Level::warning, dingosdk::logging::Channel::runtime,
-            "Mesh streaming pool in use: not known, it could not be read for over {} seconds (the game last took {} MB).",
+            "Mesh streaming pool in use: no size found for {} seconds (the game last took {} MB).",
             mesh_pool::policy::PoolLook::look_for_ms / 1000, mesh_pool_size.set_kb / 1024);
     }
     // It stays as it is until the next load, whatever the setting becomes and whoever chose its size, so it says how detailed
@@ -730,7 +719,7 @@ void mesh_pool_look() {
     lod_scale::lower(mesh_pool::policy::short_of_room(mesh_pool::policy::detail_kb(found, size_kb), load.mesh_bytes,
                                                       mesh_pool_card().limited),
                      found == Found::made ? "its meshes need more than the pool the game made"
-                                          : "the pool the game made for its meshes could not be read");
+                                          : "the size of the pool for its meshes is unknown");
 }
 // Every tick: the graphics quality script sets the game's own value again whenever settings are
 // applied, so the wanted one is put back. `state` is the client state (client_state.h).
@@ -738,16 +727,14 @@ void apply_mesh_streaming_pool(DWORD state) {
     (void)mesh_pool_card();
     if (!mesh_pool_size.wanted_kb) return;
     using mesh_pool::policy::Step;
-    switch (mesh_pool::policy::step(mesh_pool_load.stage, state)) {
-    case Step::measure: mesh_pool_while_leaving(); break;
-    case Step::settle: mesh_pool_settled(); break;
-    case Step::look: mesh_pool_look(); break;
-    case Step::nothing: break;
-    }
+    const auto now = GetTickCount64();
+    const auto action = mesh_pool::policy::step(mesh_pool_load.stage, state);
+    if (mesh_pool_load.automatic && mesh_pool_load.retry.due(action, state, now)) mesh_pool_while_leaving(now);
+    if (action == Step::settle) mesh_pool_settled();
+    else if (action == Step::look) mesh_pool_look(state);
     const auto set = [](std::uint32_t size) { return set_mesh_pool(size, false); };
     if (mesh_pool::policy::set_again(mesh_pool_load.stage, state)) mesh_pool_size.put(set);
     static ULONGLONG next_check = 0;
-    const auto now = GetTickCount64();
     if (now < next_check) return;
     next_check = now + 2000;
     mesh_pool_size.put(set);

@@ -311,6 +311,7 @@ struct Load {
     std::uint64_t meshes{};
     Detail detail{};
     bool automatic{}, by_budget{};
+    BudgetRetry retry{};
     std::vector<Detail::Did> said{};   // what became of the detail each time, for the log
     std::uint32_t floor_kb{};
     PoolSize size{};
@@ -326,6 +327,7 @@ struct Load {
             floor_kb = first.floor_kb;
             size.wanted_kb = first.kb;
         } else {
+            retry.missing = automatic;
             floor_kb = automatic ? by_card_kb(card_kb, meshes, false) : 0;
             size.wanted_kb = automatic ? floor_kb : chosen_kb;
         }
@@ -349,27 +351,25 @@ struct Load {
     }
     void update(Game& game, unsigned state, const Memory& now = {}) {
         game.ms += 16;
-        switch (step(stage, state)) {
-        case Step::measure:
-            if (automatic && now.reported && !by_budget) {
+        const auto action = step(stage, state);
+        if (automatic && retry.due(action, state, game.ms)) {
+            retry.checked(now.reported != 0, game.ms);
+            if (now.reported && !by_budget) {
                 by_budget = true;
                 floor_kb = late_floor_kb(floor_kb, meshes, now);
             }
             if (by_budget) size.measured(next_size(floor_kb, size.wanted_kb, meshes, now), game);
-            break;
-        case Step::settle:
+        }
+        if (action == Step::settle) {
             stage = Stage::making;
             size.put(game);
             want(game, coarser_as_settled(size, meshes, false));
-            break;
-        case Step::look: {
-            const auto found = new_pool.look(game.read_pool(), game.ms);
-            if (found == PoolLook::Found::not_yet || found == PoolLook::Found::unreadable) break;
-            stage = Stage::none;
-            want(game, short_of_room(detail_kb(found, game.pool_kb), meshes, false));
-            break;
-        }
-        case Step::nothing: break;
+        } else if (action == Step::look) {
+            const auto found = new_pool.look(game.read_pool(), game.ms, state);
+            if (found == PoolLook::Found::made || found == PoolLook::Found::given_up) {
+                stage = Stage::none;
+                want(game, short_of_room(detail_kb(found, game.pool_kb), meshes, false));
+            }
         }
         if (set_again(stage, state)) size.put(game);
     }
@@ -382,7 +382,7 @@ Memory card_with(std::uint64_t free, std::uint32_t pool_mb) {
 }
 
 // Setting the size can fail and work the next time. What was measured last counts all the same: the size before it may be
-// more than there is room for, and once the last map's pool has gone there is no measuring again.
+// more than there is room for, and the game may make the new pool before another measurement.
 void when_the_game_does_not_take_it() {
     constexpr std::uint64_t small = 53 * mb;
     const auto with = [](std::uint64_t free) { return card_with(free, 1600); };
@@ -642,8 +642,9 @@ void detail_whoever_chose_the_size() {
     check(later.kb == stock_kb, "by the card's size");
     found.update(later, 14, unknown);
     found.update(later, 14, high);
-    check(later.kb == all, "what is free is known");
-    found.update(later, 6);
+    check(later.kb == stock_kb, "wait before trying the driver again");
+    found.update(later, 6, high);
+    check(later.kb == all, "one last try before the pool is made");
     later.make_pool();
     found.update(later, 8);
     check(!later.coarse() && later.pool_kb == all, "all of it, in full detail");
@@ -656,12 +657,30 @@ void detail_whoever_chose_the_size() {
     // A card whose size gives the map all it needs, and little of it free: no more than with the budget all along.
     constexpr std::uint32_t by_size = 3584u * 1024u;
     const auto low = card_with(1500, 544);
+    // Waiting for server is the last chance to catch a budget, even within the 200 ms between retries.
+    for (const unsigned delay : {16u, 100u, 199u, 200u}) {
+        Game quick{{}};
+        Load run(quick, meshes, unknown, {}, 0, by_size);
+        run.update(quick, leaving_level, unknown);
+        quick.ms += delay - 16;
+        run.update(quick, starting_server, low);
+        check(quick.kb == (delay < 200 ? map_kb(meshes, false) : 1022u * 1024), "wait 200 ms while leaving");
+        run.update(quick, waiting_for_server, low);
+        check(quick.kb == 1022u * 1024 && quick.coarse(), "the late budget counts before settling the detail");
+    }
+    Game skipped{{}};
+    Load past_server(skipped, meshes, unknown, {}, 0, by_size);
+    past_server.update(skipped, leaving_level, unknown);
+    skipped.ms += 200;
+    past_server.update(skipped, 7, low);
+    check(skipped.kb == map_kb(meshes, false), "the new pool could already be there");
     for (const auto& then : {low, unknown}) {
         Game big{{}};
         Load full(big, meshes, unknown, {}, 0, by_size);
         check(big.kb == map_kb(meshes, false), "all it needs, as far as that is known");
         full.update(big, 14, unknown);
         check(big.kb == map_kb(meshes, false), "still");
+        big.ms += 184;   // 200 ms with the next update
         full.update(big, 14, low);
         full.update(big, 5, then);
         check(big.kb == first_size(meshes, low).floor_kb && big.kb < map_kb(meshes, false), "half of what is free");
@@ -815,6 +834,25 @@ void the_last_pool_is_not_seen_any_more() {
                         }
 }
 
+// The game has given up the heap. It may still count against the card and the page file.
+void when_the_heap_is_gone() {
+    const auto before = card_with(1500, 1600), plenty = card_with(3900, 0);
+    auto low = plenty;
+    low.left = 1024 * mb;
+    for (const auto meshes : {own_map, 53 * mb}) {
+        const auto alone = map_kb(meshes, false);
+        for (const auto& tight : {card_with(900, 0), low}) {
+            Game game{{}};
+            Load run(game, meshes, before);
+            check(game.kb == alone + players_kb, "room for everyone at first");
+            run.update(game, starting_server, tight);
+            check(game.kb == alone, "take back the extra room after the heap clears");
+            run.update(game, starting_server, plenty);
+            check(game.kb == alone, "do not grow the pool after the heap clears");
+        }
+    }
+}
+
 // That the new pool cannot be read at one look does not end the looks at it.
 void the_new_pool_is_looked_for() {
     constexpr std::uint64_t meshes = 700 * mb;
@@ -874,6 +912,22 @@ void the_new_pool_is_looked_for() {
     for (int i = 0; i < 100; ++i) run.update(never, 13);
     check(never.unreadable == looks, "and that is all");
 
+    for (const unsigned active : {level_active, sublevel_active}) {
+        Game empty{{}};
+        run = settled(empty);
+        empty.pool_kb = 0;
+        for (int i = 0; i < 700; ++i) run.update(empty, starting_level_load);
+        check(run.stage == Stage::making && !empty.coarse(), "a long load can still make a pool");
+        const auto start = empty.ms;
+        while (empty.ms - start < PoolLook::look_for_ms) run.update(empty, active);
+        check(run.stage == Stage::making, "count from the first active look");
+        run.update(empty, active);
+        check(run.stage == Stage::none && empty.coarse(), "give up on an empty pool once active");
+        const auto writes = empty.tried.size();
+        run.update(empty, active);
+        check(empty.tried.size() == writes, "no more writes at every update");
+    }
+
     // A load that came to nothing.
     Game gone{{}};
     run = settled(gone);
@@ -896,20 +950,24 @@ void the_new_pool_is_looked_for() {
     PoolLook look;
     const auto unseen = [&](std::uint64_t from_ms, std::uint64_t to_ms) {   // 100 looks in that time
         bool all_unreadable = true;
-        for (std::uint64_t i = 0; i <= 100; ++i)
-            all_unreadable = look.look(std::nullopt, from_ms + (to_ms - from_ms) * i / 100) == Found::unreadable && all_unreadable;
+        for (std::uint64_t i = 0; i <= 100; ++i) {
+            const auto at = from_ms + (to_ms - from_ms) * i / 100;
+            if (look.look(std::nullopt, at, starting_level_load) != Found::unreadable) all_unreadable = false;
+        }
         return all_unreadable;
     };
     check(unseen(1000, 10'999), "not yet 10 seconds");
-    check(look.look(0u, 11'000) == Found::not_yet && unseen(12'000, 21'999), "read in between");
-    check(look.look(std::nullopt, 22'000) == Found::given_up, "10 seconds");
+    check(look.look(0u, 11'000, starting_level_load) == Found::not_yet && unseen(12'000, 21'999), "read in between");
+    check(look.look(std::nullopt, 22'000, starting_level_load) == Found::given_up, "10 seconds");
     // Nor are they over after a look or two, with a game that stood still.
     PoolLook still;
-    check(still.look(std::nullopt, 0) == Found::unreadable && still.look(std::nullopt, 60'000) == Found::unreadable, "looked at twice");
-    check(still.look(stock_kb, 60'016) == Found::made, "and there it is");
+    check(still.look(std::nullopt, 0, level_active) == Found::unreadable &&
+          still.look(std::nullopt, 60'000, level_active) == Found::unreadable, "looked at twice");
+    check(still.look(stock_kb, 60'016, level_active) == Found::made, "and there it is");
     PoolLook never_there;
     int looks_made = 1;
-    while (never_there.look(std::nullopt, static_cast<std::uint64_t>(looks_made) * 5000) != Found::given_up && looks_made < 1000) ++looks_made;
+    while (never_there.look(std::nullopt, static_cast<std::uint64_t>(looks_made) * 5000, level_active) != Found::given_up &&
+           looks_made < 1000) ++looks_made;
     check(looks_made == PoolLook::look_times, "but not for ever");
     check(detail_kb(Found::made, all) == all && detail_kb(Found::given_up, 0) == stock_kb, "what the detail goes by");
 }
@@ -977,6 +1035,8 @@ void a_change_of_detail_that_fails() {
     {
         using namespace dingosdk::mesh_detail;
         check(value_of(lowered_text) == lowered && lowered > value_of("1") && lowered < 1.01F, "as good as 1, and told from it");
+        check(value_of("1.25") == 1.25F && value_of("1,25") == 0.0F && value_of("1.25x") == 0.0F && value_of("nan") == 0.0F,
+              "only a complete finite number with the named setting's decimal point");
     }
     for (const bool seen : {false, true}) {
         Game weaker{{}};
@@ -1113,6 +1173,7 @@ int main() {
         a_load_that_does_not_come();
         the_last_pool_was_not_seen();
         the_last_pool_is_not_seen_any_more();
+        when_the_heap_is_gone();
         the_new_pool_is_looked_for();
         a_change_of_detail_that_fails();
         on_the_games_own_maps();
