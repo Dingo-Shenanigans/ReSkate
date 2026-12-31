@@ -168,7 +168,8 @@ constexpr std::uint32_t next_size(std::uint32_t floor_kb, std::uint32_t current_
 }
 
 // The size where the driver reports no budget: by the card's (`card_kb`, 0 for the game's own), and no more than the map
-// needs. No room for other players: nothing tells whether it is free, and the size is not looked at again.
+// needs. No room for other players: nothing tells whether it is free. That comes, and the rest of what the map needs, if the
+// budget is reported after all while the last map goes (next_size).
 constexpr std::uint32_t by_card_kb(std::uint32_t card_kb, std::uint64_t mesh_bytes, bool limited) noexcept {
     const auto kb = std::max(card_kb, stock_kb);
     return mesh_bytes ? std::min(kb, map_kb(mesh_bytes, limited)) : kb;
@@ -180,40 +181,46 @@ constexpr std::uint32_t by_card_kb(std::uint32_t card_kb, std::uint64_t mesh_byt
 // started. Nothing while the last map is still played, which is where most loads are asked for.
 enum class Stage { none, leaving, making };
 enum class Step { nothing, measure, settle, look };
-inline constexpr unsigned starting_server = 5, waiting_for_server = 6, starting_level_load = 8, level_active = 13, leaving_level = 14;
+inline constexpr unsigned starting_server = 5, waiting_for_server = 6, starting_level_load = 8, level_active = 13, leaving_level = 14,
+    starting_sublevel_server = 16, sublevel_active = 21;
+// A level or its sublevel being loaded or played.
+constexpr bool in_level(unsigned state) noexcept {
+    return (state >= starting_level_load && state <= level_active) || (state >= starting_sublevel_server && state <= sublevel_active);
+}
 constexpr Step step(Stage stage, unsigned state) noexcept {
     if (stage == Stage::leaving && (state == leaving_level || state == starting_server)) return Step::measure;
     if (stage == Stage::leaving && state >= waiting_for_server && state < level_active) return Step::settle;
-    if (stage == Stage::making && state >= starting_level_load && state <= level_active) return Step::look;
+    if (stage == Stage::making && in_level(state)) return Step::look;
     return Step::nothing;
 }
 // Whether the size is set again at this update, whatever became of the last try: from when it is settled until the new pool
 // is there, which takes the setting as it is by then, some 30 ms later. Setting it reads it first, so this also undoes what
 // the graphics quality script set in between.
 constexpr bool set_again(Stage stage, unsigned state) noexcept {
-    return stage == Stage::making && state >= waiting_for_server && state <= level_active;
+    return stage == Stage::making && ((state >= waiting_for_server && state < starting_level_load) || in_level(state));
 }
 
 // The looks at the new pool, at each update until it is there. That it cannot be read at one of them says nothing about it:
-// it is looked at again, and given up only when it could not be read for `look_for_ms` on end.
+// it is looked at again, and given up only when it could not be read for `look_for_ms` on end, nor `look_times` times: a game
+// that stands still for that long has not been looked at much.
 class PoolLook {
 public:
     static constexpr std::uint64_t look_for_ms = 10'000;
+    static constexpr int look_times = 60;
     enum class Found { not_yet, unreadable, made, given_up };
     // `size_kb`: what was read, 0 while there is no pool.
     constexpr Found look(std::optional<std::uint32_t> size_kb, std::uint64_t now_ms) noexcept {
         if (size_kb) {
-            unreadable_ = false;
+            unreadable_ = 0;
             return *size_kb ? Found::made : Found::not_yet;
         }
-        if (!unreadable_) since_ms_ = now_ms;
-        unreadable_ = true;
-        return now_ms - since_ms_ >= look_for_ms ? Found::given_up : Found::unreadable;
+        if (!unreadable_++) since_ms_ = now_ms;
+        return unreadable_ >= look_times && now_ms - since_ms_ >= look_for_ms ? Found::given_up : Found::unreadable;
     }
 
 private:
     std::uint64_t since_ms_{};
-    bool unreadable_{};
+    int unreadable_{};   // how often on end
 };
 // The size a map's detail goes by then: that of the pool that was made, and of one that was not seen no more than the
 // game's own, whatever was set.
@@ -242,10 +249,11 @@ struct PoolSize {
         if (!taken()) put(set);
     }
 };
-// Whether a map that had coarser levels of detail gets the game's own back as its size is settled: only with a size that the
-// game has taken, since the pool may be made before it takes one that is only wanted. By the pool that was made it is
-// decided once more (short_of_room), whatever the setting is by then.
-constexpr bool has_room(const PoolSize& size, std::uint64_t mesh_bytes, bool limited) noexcept {
-    return size.taken() && !short_of_room(size.wanted_kb, mesh_bytes, limited);
+// Whether a map gets coarser levels of detail as its size is settled. One that the game has not taken counts as no more than
+// its own: the pool may be made before it takes the one that is wanted. By the pool that was made it is decided once more
+// (detail_kb), whatever the setting is by then. Not before the size is settled: until the last map goes, that is the one
+// being played, with the pool it has, and the load may come to nothing.
+constexpr bool coarser_as_settled(const PoolSize& size, std::uint64_t mesh_bytes, bool limited) noexcept {
+    return short_of_room(size.taken() ? size.wanted_kb : stock_kb, mesh_bytes, limited);
 }
 } // namespace dingosdk::mesh_pool_policy

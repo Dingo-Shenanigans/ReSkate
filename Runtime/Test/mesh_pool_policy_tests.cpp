@@ -302,16 +302,23 @@ struct Game {
 struct Load {
     std::uint64_t meshes{};
     Detail detail{};
+    bool automatic{}, by_budget{};
     std::vector<Detail::Did> said{};   // what became of the detail each time, for the log
     std::uint32_t floor_kb{};
     PoolSize size{};
     PoolLook new_pool{};
     Stage stage = Stage::leaving;
-    Load(Game& game, std::uint64_t mesh_bytes, const Memory& now, const Detail& last = {}) : meshes(mesh_bytes), detail(last) {
-        const auto first = first_size(meshes, now);
-        floor_kb = first.floor_kb;
-        size.wanted_kb = first.kb;
-        if (short_of_room(first.kb, meshes, false)) want(game, true);
+    // `last`: the detail as the map before left it. `chosen_kb`: the size set in the launcher.
+    Load(Game& game, std::uint64_t mesh_bytes, const Memory& now, const Detail& last = {}, std::uint32_t chosen_kb = 0)
+        : meshes(mesh_bytes), detail(last), automatic(!chosen_kb), by_budget(automatic && now.reported) {
+        if (by_budget) {
+            const auto first = first_size(meshes, now);
+            floor_kb = first.floor_kb;
+            size.wanted_kb = first.kb;
+        } else {
+            floor_kb = automatic ? by_card_kb(0, meshes, false) : 0;   // (an 8 GB card)
+            size.wanted_kb = automatic ? floor_kb : chosen_kb;
+        }
         size.put(game);
     }
     void want(Game& game, bool coarser) {
@@ -332,11 +339,14 @@ struct Load {
     void update(Game& game, unsigned state, const Memory& now = {}) {
         game.ms += 16;
         switch (step(stage, state)) {
-        case Step::measure: size.measured(next_size(floor_kb, size.wanted_kb, meshes, now), game); break;
+        case Step::measure:
+            if (automatic && now.reported) by_budget = true;
+            if (by_budget) size.measured(next_size(floor_kb, size.wanted_kb, meshes, now), game);
+            break;
         case Step::settle:
             stage = Stage::making;
             size.put(game);
-            if (has_room(size, meshes, false)) want(game, false);
+            want(game, coarser_as_settled(size, meshes, false));
             break;
         case Step::look: {
             const auto found = new_pool.look(game.read_pool(), game.ms);
@@ -467,7 +477,7 @@ void when_something_else_sets_it() {
 
     for (unsigned state = 0; state <= 26; ++state) {
         check(!set_again(Stage::none, state) && !set_again(Stage::leaving, state), "not once the pool is there, nor on the map");
-        check(set_again(Stage::making, state) == (state >= 6 && state <= 13), "at every update from when it is settled");
+        check(set_again(Stage::making, state) == ((state >= 6 && state <= 13) || (state >= 16 && state <= 21)), "at every update from then on");
     }
 }
 
@@ -480,24 +490,36 @@ void detail_goes_by_the_pool_there_is() {
     check(first_size(meshes, low).kb == first && needs / 1024 == 1570, "too little for its meshes as it is asked for");
     check(next_size(first, first, meshes, high) == all, "and enough, with room for others, once the last map left");
 
+    const Detail lowered{true, "1.5", true};   // as a map that was short of room leaves it
+
     // Taken: the game's own detail is back as the size is settled, and stays.
     Game fine{{}};
-    Load good(fine, meshes, low);
-    check(fine.coarse(), "coarser as it is asked for");
+    fine.lod = "1";
+    Load good(fine, meshes, low, lowered);
     good.update(fine, 14, high);
-    check(fine.coarse(), "while the last map goes too");
+    check(fine.coarse(), "that of the last map while it goes");
     good.update(fine, 6);
     check(fine.lod == "1.5", "its own detail once the game has the size");
     fine.make_pool();
     good.update(fine, 8);
     check(fine.lod == "1.5" && fine.pool_kb == all && good.stage == Stage::none, "and with the pool it made");
+    // Too little to the end.
+    Game tight{{}};
+    Load less(tight, meshes, low);
+    less.update(tight, 14, low);
+    check(!tight.coarse(), "that of the last map while it goes");
+    less.update(tight, 6);
+    check(tight.coarse(), "coarser as the size is settled");
+    tight.make_pool();
+    less.update(tight, 8);
+    check(tight.coarse() && tight.pool_kb == first && less.stage == Stage::none, "and with the pool it made");
 
     // Not taken until the pool is there, which is of the first size then.
     Game never{{1, 2, 3, 4}};
     Load late(never, meshes, low);
     late.update(never, 14, high);
     late.update(never, 6);
-    check(never.coarse() && !late.size.taken(), "still coarser: the game has only the first size");
+    check(never.coarse() && !late.size.taken(), "coarser: the game has only the first size");
     late.update(never, 7);
     never.make_pool();
     late.update(never, 8);
@@ -543,13 +565,88 @@ void detail_goes_by_the_pool_there_is() {
     // From a map that was coarser to one with room: not before the game has its size, or has a pool that will do.
     Game next{{0, 1, 2}, first};
     next.lod = "1";
-    Load small(next, 53 * mb, high, Detail{true, "1.5", true});
+    Load small(next, 53 * mb, high, lowered);
     check(next.coarse(), "as it is asked for");
     small.update(next, 6);
     check(next.coarse(), "nor as it is settled without the size");
     next.make_pool();
     small.update(next, 8);
     check(next.lod == "1.5" && next.pool_kb == first, "the last size is more than its meshes need");
+}
+
+// A size that was set in the launcher, or by the card's as no budget is reported: the detail goes by the pool there is too.
+void detail_whoever_chose_the_size() {
+    constexpr std::uint64_t meshes = 700 * mb;
+    const auto high = card_with(3900, 544);
+    const auto all = with_players_kb(map_kb(meshes, false), false);
+    for (const std::uint32_t chosen_mb : {600u, 1000u, 1570u, 1571u, 2000u, 3584u}) {
+        const bool enough = chosen_mb > 1570;
+        Game game{{}};
+        Load picked(game, meshes, high, {}, chosen_mb * 1024);
+        picked.update(game, 14, high);
+        check(game.kb == chosen_mb * 1024 && game.tried.size() == 1, "what was chosen, whatever is free");
+        picked.update(game, 6);
+        check(game.coarse() == !enough, "by the size that was chosen");
+        game.make_pool();
+        picked.update(game, 8);
+        check(game.coarse() == !enough && picked.stage == Stage::none, "and by its pool");
+        Game other{{}};
+        Load made(other, meshes, high, {}, chosen_mb * 1024);
+        made.update(other, 6);
+        other.pool_kb = stock_kb;
+        made.update(other, 8);
+        check(other.coarse(), "and by another one that the game made");
+    }
+
+    // No budget at all: the card's size, and the detail that goes with it.
+    const Memory unknown{};
+    Game never{{}};
+    Load by_card(never, meshes, unknown);
+    for (const unsigned state : {14u, 14u, 5u}) by_card.update(never, state, unknown);
+    check(never.kb == stock_kb && never.tried.size() == 1, "nothing to measure by");
+    by_card.update(never, 6);
+    never.make_pool();
+    by_card.update(never, 8);
+    check(never.coarse() && never.pool_kb == stock_kb, "too little for its meshes");
+    // Only not as the load was asked for: measured while the last map goes, as any other.
+    Game later{{}};
+    Load found(later, meshes, unknown);
+    check(later.kb == stock_kb, "by the card's size");
+    found.update(later, 14, unknown);
+    found.update(later, 14, high);
+    check(later.kb == all, "what is free is known");
+    found.update(later, 6);
+    later.make_pool();
+    found.update(later, 8);
+    check(!later.coarse() && later.pool_kb == all, "all of it, in full detail");
+    // And not known again at the last look.
+    Game lost{{}};
+    Load gone(lost, meshes, unknown);
+    gone.update(lost, 14, high);
+    gone.update(lost, 5, unknown);
+    check(lost.kb == stock_kb, "no more than the card's size without it");
+}
+
+// A load that was asked for and does not come changes nothing of the map that is played on.
+void a_load_that_does_not_come() {
+    const auto low = card_with(1500, 544), high = card_with(3900, 544);
+    // From a map that is short of room to one that is not, and to one of the game's own, and the other way round.
+    for (const bool was_coarse : {false, true})
+        for (const std::uint64_t meshes : {0ull, 53ull, 700ull, 5000ull})
+            for (const auto& now : {low, high, Memory{}}) {
+                Game game{{}};
+                if (was_coarse) game.lod = "1";
+                Load load(game, meshes * mb, now, was_coarse ? Detail{true, "1.5", true} : Detail{});
+                for (int i = 0; i < 5; ++i) {
+                    for (const unsigned state : {13u, 13u, 21u, 13u}) load.update(game, state, now);
+                    load.every_2_seconds(game);
+                }
+                check(load.said.empty() && game.coarse() == was_coarse, "as detailed as it was");
+                check(load.detail.own.has_value() == was_coarse, "with the game's own value kept");
+                load.stage = Stage::none;   // the load is given up
+                for (const unsigned state : {13u, 21u, 14u, 5u, 6u, 8u, 13u}) load.update(game, state, now);
+                check(load.said.empty() && game.coarse() == was_coarse, "nor by whatever comes after");
+            }
 }
 
 // The last map's pool cannot always be read from the game. What it was set to is a guess then: the game may have made another
@@ -725,17 +822,38 @@ void the_new_pool_is_looked_for() {
     run = settled(gone);
     gone.unreadable = 10;
     run.update(gone, 8);
-    for (const unsigned state : {4u, 4u, 1u, 21u}) run.update(gone, state);
+    for (const unsigned state : {4u, 4u, 1u, 14u, 5u, 24u}) run.update(gone, state);
     check(gone.unreadable == 9, "not looked for on the title screen");
 
-    // The 10 seconds are without a break, and a game that stood still for longer is looked at once more.
+    // On into a sublevel, which is played as well.
+    Game sublevel{{}};
+    run = settled(sublevel);
+    sublevel.unreadable = 8;
+    for (const unsigned state : {8u, 10u, 13u, 16u, 17u, 18u, 20u, 21u}) run.update(sublevel, state);
+    check(sublevel.unreadable == 0 && run.stage == Stage::making, "looked for all along");
+    run.update(sublevel, 21);
+    check(sublevel.coarse() && run.stage == Stage::none, "and seen there");
+
+    // The 10 seconds are without a break.
     using Found = PoolLook::Found;
     PoolLook look;
-    check(look.look(std::nullopt, 1000) == Found::unreadable && look.look(std::nullopt, 10'999) == Found::unreadable, "not yet 10 seconds");
-    check(look.look(0u, 11'000) == Found::not_yet && look.look(std::nullopt, 12'000) == Found::unreadable, "read in between");
-    check(look.look(std::nullopt, 21'999) == Found::unreadable && look.look(std::nullopt, 22'000) == Found::given_up, "10 seconds");
+    const auto unseen = [&](std::uint64_t from_ms, std::uint64_t to_ms) {   // 100 looks in that time
+        bool all_unreadable = true;
+        for (std::uint64_t i = 0; i <= 100; ++i)
+            all_unreadable = look.look(std::nullopt, from_ms + (to_ms - from_ms) * i / 100) == Found::unreadable && all_unreadable;
+        return all_unreadable;
+    };
+    check(unseen(1000, 10'999), "not yet 10 seconds");
+    check(look.look(0u, 11'000) == Found::not_yet && unseen(12'000, 21'999), "read in between");
+    check(look.look(std::nullopt, 22'000) == Found::given_up, "10 seconds");
+    // Nor are they over after a look or two, with a game that stood still.
     PoolLook still;
-    check(still.look(std::nullopt, 0) == Found::unreadable && still.look(stock_kb, 60'000) == Found::made, "after standing still");
+    check(still.look(std::nullopt, 0) == Found::unreadable && still.look(std::nullopt, 60'000) == Found::unreadable, "looked at twice");
+    check(still.look(stock_kb, 60'016) == Found::made, "and there it is");
+    PoolLook never_there;
+    int looks_made = 1;
+    while (never_there.look(std::nullopt, static_cast<std::uint64_t>(looks_made) * 5000) != Found::given_up && looks_made < 1000) ++looks_made;
+    check(looks_made == PoolLook::look_times, "but not for ever");
     check(detail_kb(Found::made, all) == all && detail_kb(Found::given_up, 0) == stock_kb, "what the detail goes by");
 }
 
@@ -765,7 +883,8 @@ void a_change_of_detail_that_fails() {
 
         // Put back once there is room.
         Game roomy{{}};
-        Load restore(roomy, meshes, low);
+        roomy.lod = "1";
+        Load restore(roomy, meshes, low, Detail{true, "1.5", true});
         restore.update(roomy, 14, high);
         roomy.lod_fails = failing;
         restore.update(roomy, 6);
@@ -783,6 +902,7 @@ void a_change_of_detail_that_fails() {
     // The graphics quality sets another value meanwhile: that is the game's own then.
     Game quality{{}};
     Load run(quality, meshes, low);
+    run.update(quality, 6);
     check(quality.coarse(), "lowered");
     quality.lod = "1.25";
     run.every_2_seconds(quality);
@@ -800,6 +920,7 @@ void a_change_of_detail_that_fails() {
     Game plain{{}};
     plain.lod = "1";
     Load already(plain, meshes, low);
+    already.update(plain, 6);
     check(already.said.empty() && !already.detail.own, "as low already");
     plain.lod = "1.5";
     already.every_2_seconds(plain);
@@ -836,7 +957,8 @@ void when_it_is_measured() {
         check((leaving == Step::measure) == (state == 14 || state == 5), "while the last map goes");
         check((leaving == Step::settle) == (state >= 6 && state <= 12), "and settled from then on");
         check(leaving != Step::look && making != Step::measure && making != Step::settle, "one after the other");
-        check((making == Step::look) == (state >= 8 && state <= 13), "the new pool is there once the level's load has started");
+        check((making == Step::look) == ((state >= 8 && state <= 13) || (state >= 16 && state <= 21)),
+              "the new pool is there once the level's load has started, and in a sublevel");
     }
     // Whole loads: what is done at each update, in order (m: measured, s: settled, l: looked at).
     const auto load = [](std::initializer_list<unsigned> states) {
@@ -869,6 +991,8 @@ int main() {
         when_the_game_does_not_take_it();
         when_something_else_sets_it();
         detail_goes_by_the_pool_there_is();
+        detail_whoever_chose_the_size();
+        a_load_that_does_not_come();
         the_last_pool_was_not_seen();
         the_last_pool_is_not_seen_any_more();
         the_new_pool_is_looked_for();
