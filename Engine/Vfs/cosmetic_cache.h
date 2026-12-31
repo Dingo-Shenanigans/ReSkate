@@ -12,6 +12,8 @@ struct Settings {
     bool enabled{false};              // Opt-in toggle for live cosmetic streaming.
     bool friends_only{false};         // Only stream cosmetics from Steam friends.
     bool show_download_bar{true};     // Show download progress bar under player nametags.
+    bool allow_nsfw{false};           // Allow streaming cosmetics marked NSFW on Thunderstore.
+    bool allow_unlisted{false};       // Allow streaming local/unlisted cosmetics (not recommended).
     std::uint32_t max_cache_mb{6144}; // LRU cap in MB; 0 = unlimited.
     std::uint32_t max_item_mb{0};      // Max single cosmetic size in MB (0 = unlimited).
     std::uint32_t max_distance_m{35};   // Max distance in meters to stream cosmetics (default 35); 0 = unlimited.

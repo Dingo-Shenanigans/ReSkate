@@ -387,6 +387,7 @@ struct Packet {
     std::uint8_t transfer_op{};     // 0=request, 1=meta, 2=chunk, 3=ack, 4=cancel, 5=busy
     std::uint32_t transfer_offset{}; // total bytes (meta) or byte offset (chunk/ack)
     std::string transfer_item;
+    std::string transfer_mod;       // source mod folder name on meta (op == 1)
     std::vector<std::uint8_t> transfer_data;
     std::vector<std::uint8_t> throwdown;      // throwdown: one encoded message (1..max_throwdown_message bytes)
     std::array<float, 3> teleport{};          // teleport: where the receiver goes (world position)

@@ -3,6 +3,7 @@
 #include "Extension/Multiplayer/Remote/native_cosmetics.h"
 #include "Extension/Customization/item_origins.h"
 #include "Extension/Customization/live_cosmetics.h"
+#include "Extension/Assets/mod_store.h"
 #include "Engine/Vfs/cosmetic_cache.h"
 #include "Extension/Throwdowns/throwdown_kit.h"
 #include "Extension/Skater/skater_push.h"
@@ -791,6 +792,15 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
         s.last_cosmetic_stream_poll = now;
         const auto cc = cosmetic_cache::cached_settings();
         if (cc.enabled) {
+            (void)mod_store::listing();
+            if ((cc.allow_nsfw && !s.cosmetic_allow_nsfw) || (cc.allow_unlisted && !s.cosmetic_allow_unlisted)) {
+                for (auto &p : active_peers(s)) {
+                    p.cosmetic_requested.clear();
+                    p.cosmetic_attempts.clear();
+                }
+            }
+            s.cosmetic_allow_nsfw = cc.allow_nsfw;
+            s.cosmetic_allow_unlisted = cc.allow_unlisted;
             if (cc.friends_only) refresh_friends(s);
             struct PeerDist {
                 Peer *peer{};

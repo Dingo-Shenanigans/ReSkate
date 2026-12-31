@@ -539,6 +539,22 @@ void page_game(Launcher& launcher, Ui& ui, bool& open) {
             cc_settings.show_download_bar = show_bar;
             cosmetic_cache::save_settings(cc_settings);
         }
+        bool allow_nsfw = cc_settings.allow_nsfw;
+        row_switch("Allow NSFW cosmetics",
+                   "Allow streaming cosmetics marked NSFW on Thunderstore.",
+                   allow_nsfw);
+        if (allow_nsfw != cc_settings.allow_nsfw) {
+            cc_settings.allow_nsfw = allow_nsfw;
+            cosmetic_cache::save_settings(cc_settings);
+        }
+        bool allow_unlisted = cc_settings.allow_unlisted;
+        row_switch("Allow local / unlisted cosmetics",
+                   "Allow streaming local cosmetics not listed on Thunderstore (not recommended; cannot be checked for NSFW).",
+                   allow_unlisted);
+        if (allow_unlisted != cc_settings.allow_unlisted) {
+            cc_settings.allow_unlisted = allow_unlisted;
+            cosmetic_cache::save_settings(cc_settings);
+        }
         ImGui::EndDisabled();
         static constexpr std::array<std::pair<std::uint32_t, const char*>, 11> cap_options{{
             {256, "256 MB"}, {512, "512 MB"}, {1024, "1 GB"}, {2048, "2 GB"}, {4096, "4 GB"},

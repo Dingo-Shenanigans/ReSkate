@@ -750,12 +750,14 @@ void send_local(Session &s, const NativeFrame &local, std::uint64_t now, std::ui
     if (s.cosmetic_extract) {
         bool done = false;
         bool ok = false;
+        std::string mod_folder;
         std::vector<std::byte> blob;
         {
             std::lock_guard lock(s.cosmetic_extract->mutex);
             done = s.cosmetic_extract->done;
             if (done) {
                 ok = s.cosmetic_extract->ok;
+                mod_folder = std::move(s.cosmetic_extract->mod_folder);
                 blob = std::move(s.cosmetic_extract->blob);
             }
         }
@@ -788,6 +790,7 @@ void send_local(Session &s, const NativeFrame &local, std::uint64_t now, std::ui
                     meta.transfer_op = 1; // meta
                     meta.transfer_offset = static_cast<std::uint32_t>(s.cosmetic_ul.blob.size());
                     meta.transfer_item = job->item;
+                    meta.transfer_mod = mod_folder.size() <= 128 ? mod_folder : mod_folder.substr(0, 128);
                     send_packet(s, via, meta, true, false);
                 }
             }

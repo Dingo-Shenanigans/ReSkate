@@ -1,5 +1,6 @@
 #include "session_internal.h"
 #include "Engine/Vfs/cosmetic_cache.h"
+#include "Extension/Assets/mod_store.h"
 #include "Extension/Customization/live_cosmetics.h"
 #include "Extension/Profile/local_profile_runtime.h"
 #include "Extension/Multiplayer/Net/wire_codec.h"
@@ -1167,10 +1168,11 @@ void networking(Session &s, const NativeFrame &local, std::uint64_t now) {
                 s.cosmetic_extract = job;
                 std::thread([job]() {
                     std::vector<std::byte> blob;
+                    std::string mod_folder;
                     std::string err;
                     bool ok = false;
                     try {
-                        ok = live_cosmetics::extract_item_blob(job->item, blob, err);
+                        ok = live_cosmetics::extract_item_blob(job->item, blob, err, &mod_folder);
                     } catch (const std::exception& e) {
                         err = e.what();
                     } catch (...) {
@@ -1183,7 +1185,10 @@ void networking(Session &s, const NativeFrame &local, std::uint64_t now) {
                     }
                     std::lock_guard lock(job->mutex);
                     job->ok = ok;
-                    if (ok) job->blob = std::move(blob);
+                    if (ok) {
+                        job->mod_folder = std::move(mod_folder);
+                        job->blob = std::move(blob);
+                    }
                     job->done = true;
                 }).detach();
             } else if (p.transfer_op == 1) { // meta
@@ -1192,6 +1197,40 @@ void networking(Session &s, const NativeFrame &local, std::uint64_t now) {
                     continue;
                 const auto cc = cosmetic_cache::cached_settings();
                 if (!cc.enabled) {
+                    sender->cosmetic_dl = {};
+                    sender->cosmetic_download_progress = -1.0f;
+                    auto cancel = packet(s, PacketKind::cosmetic_transfer, now);
+                    cancel.transfer_target = sender->member.id;
+                    cancel.transfer_id = p.transfer_id;
+                    cancel.transfer_op = 4;
+                    send_packet(s, via, cancel, true, false);
+                    continue;
+                }
+                const auto safety = mod_store::package_safety(p.transfer_mod);
+                if (safety == mod_store::PackageSafety::loading && !(cc.allow_nsfw && cc.allow_unlisted)) {
+                    if (auto it = sender->cosmetic_attempts.find(sender->cosmetic_dl.item_lower);
+                        it != sender->cosmetic_attempts.end() && it->second > 0)
+                        --it->second;
+                    sender->cosmetic_requested[sender->cosmetic_dl.item_lower] = now + 1000000;
+                    sender->cosmetic_dl = {};
+                    sender->cosmetic_download_progress = -1.0f;
+                    auto cancel = packet(s, PacketKind::cosmetic_transfer, now);
+                    cancel.transfer_target = sender->member.id;
+                    cancel.transfer_id = p.transfer_id;
+                    cancel.transfer_op = 4;
+                    send_packet(s, via, cancel, true, false);
+                    continue;
+                }
+                if ((safety == mod_store::PackageSafety::nsfw && !cc.allow_nsfw) ||
+                    (safety == mod_store::PackageSafety::unlisted && !cc.allow_unlisted)) {
+                    logging::log(logging::Level::info, logging::Channel::customization,
+                                 "Live cosmetics: skipped '{}' from peer ({}).",
+                                 sender->cosmetic_dl.item_lower,
+                                 safety == mod_store::PackageSafety::nsfw
+                                     ? "marked NSFW on Thunderstore"
+                                     : "local/unlisted mod not on Thunderstore");
+                    sender->cosmetic_requested[sender->cosmetic_dl.item_lower] =
+                        std::numeric_limits<std::uint64_t>::max();
                     sender->cosmetic_dl = {};
                     sender->cosmetic_download_progress = -1.0f;
                     auto cancel = packet(s, PacketKind::cosmetic_transfer, now);

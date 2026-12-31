@@ -112,4 +112,8 @@ std::shared_ptr<const Readme> readme(const ts::Package& package);
 
 // "YYYY-MM-DD" today (UTC), for the front page.
 std::string today();
+
+enum class PackageSafety { safe_listed, nsfw, unlisted, loading };
+// Classifies a mod folder name (Owner-Name or Owner-Name-1.2.3) against Thunderstore's cached listing.
+PackageSafety package_safety(std::string_view folder);
 }

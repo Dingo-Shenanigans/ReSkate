@@ -798,4 +798,54 @@ std::string today() {
     std::snprintf(text, sizeof(text), "%04u-%02u-%02u", now.wYear, now.wMonth, now.wDay);
     return text;
 }
+
+PackageSafety package_safety(std::string_view folder) {
+    if (folder.empty()) return PackageSafety::unlisted;
+    const auto shown = listing();
+    if (!shown || (shown->packages.empty() && shown->fetching)) return PackageSafety::loading;
+    if (shown->packages.empty()) return PackageSafety::unlisted;
+
+    static std::mutex safety_mutex;
+    static unsigned cached_serial{};
+    static bool has_cache{};
+    static std::unordered_map<std::string, bool> nsfw_by_folder;
+    {
+        std::lock_guard lock(safety_mutex);
+        if (!has_cache || cached_serial != shown->serial) {
+            nsfw_by_folder.clear();
+            nsfw_by_folder.reserve(shown->packages.size());
+            for (const auto& pkg : shown->packages) {
+                auto key = ts::folder_for(pkg.full_name);
+                for (char& c : key)
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                nsfw_by_folder[std::move(key)] = nsfw(pkg);
+            }
+            cached_serial = shown->serial;
+            has_cache = true;
+        }
+        std::string key(folder);
+        for (char& c : key)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        auto lookup = [&](const std::string& k) -> std::optional<PackageSafety> {
+            if (const auto it = nsfw_by_folder.find(k); it != nsfw_by_folder.end())
+                return it->second ? PackageSafety::nsfw : PackageSafety::safe_listed;
+            return std::nullopt;
+        };
+        if (const auto exact = lookup(key)) return *exact;
+        // Strip optional trailing -<digits>.<digits>.<digits> version suffix.
+        if (const auto dash = key.rfind('-'); dash != std::string::npos && dash + 1 < key.size()) {
+            const std::string_view ver(key.data() + dash + 1, key.size() - dash - 1);
+            int dots = 0;
+            bool ok = true;
+            for (char c : ver) {
+                if (c == '.') ++dots;
+                else if (c < '0' || c > '9') { ok = false; break; }
+            }
+            if (ok && dots == 2) {
+                if (const auto base = lookup(key.substr(0, dash))) return *base;
+            }
+        }
+    }
+    return PackageSafety::unlisted;
+}
 }

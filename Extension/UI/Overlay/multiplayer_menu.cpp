@@ -213,6 +213,20 @@ void multiplayer_display_settings(SkateMenu &menu, const Model &model) {
             cc_settings.show_download_bar = show_bar;
             cosmetic_cache::save_settings(cc_settings);
         }
+        bool allow_nsfw = cc_settings.allow_nsfw;
+        if (toggle_row(menu, "Allow NSFW cosmetics",
+                       "Allow streaming cosmetics marked NSFW on Thunderstore.",
+                       allow_nsfw, cc_settings.enabled, "OFF")) {
+            cc_settings.allow_nsfw = allow_nsfw;
+            cosmetic_cache::save_settings(cc_settings);
+        }
+        bool allow_unlisted = cc_settings.allow_unlisted;
+        if (toggle_row(menu, "Allow local / unlisted cosmetics",
+                       "Allow streaming local cosmetics not listed on Thunderstore (not recommended; cannot be checked for NSFW).",
+                       allow_unlisted, cc_settings.enabled, "OFF")) {
+            cc_settings.allow_unlisted = allow_unlisted;
+            cosmetic_cache::save_settings(cc_settings);
+        }
         static constexpr std::array<std::pair<std::uint32_t, const char*>, 11> cap_options{{
             {256, "256 MB"}, {512, "512 MB"}, {1024, "1 GB"}, {2048, "2 GB"}, {4096, "4 GB"},
             {6144, "6 GB"}, {8192, "8 GB"}, {10240, "10 GB"}, {12288, "12 GB"}, {16384, "16 GB"},

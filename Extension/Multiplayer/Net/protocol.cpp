@@ -438,7 +438,7 @@ std::vector<std::uint8_t> encode(const Packet &p, bool compact_pose, std::uint32
         throw std::invalid_argument("Invalid presence notice");
     if (p.kind == PacketKind::cosmetic_transfer &&
         (!p.source || !p.transfer_target || p.transfer_op > 5 || p.transfer_item.size() > max_cosmetic_asset ||
-         p.transfer_data.size() > 16384))
+         p.transfer_mod.size() > 128 || p.transfer_data.size() > 16384))
         throw std::invalid_argument("Invalid cosmetic transfer");
     if (p.kind == PacketKind::admin && (!p.source || !valid_admin_text(p.text)))
         throw std::invalid_argument("Invalid admin message");
@@ -645,6 +645,10 @@ std::vector<std::uint8_t> encode(const Packet &p, bool compact_pose, std::uint32
         w.bytes.insert(w.bytes.end(), p.transfer_item.begin(), p.transfer_item.end());
         w.integer(p.transfer_data.size(), 2);
         w.bytes.insert(w.bytes.end(), p.transfer_data.begin(), p.transfer_data.end());
+        if (p.transfer_op == 1 && !p.transfer_mod.empty()) {
+            w.integer(p.transfer_mod.size(), 1);
+            w.bytes.insert(w.bytes.end(), p.transfer_mod.begin(), p.transfer_mod.end());
+        }
     }
     if (p.kind == PacketKind::throwdown) {
         w.integer(p.throwdown.size(), 2);
@@ -1036,11 +1040,19 @@ std::optional<Packet> decode(std::span<const std::uint8_t> bytes) noexcept {
             auto item = read_text(r, bytes, 1, max_cosmetic_asset);
             const auto data_len = r.integer(2);
             if (!p.source || !p.transfer_target || p.transfer_op > 5 || !item ||
-                data_len > 16384 || data_len != bytes.size() - r.at)
+                data_len > 16384 || data_len > bytes.size() - r.at)
                 return {};
             p.transfer_item = std::move(*item);
-            p.transfer_data.assign(bytes.begin() + static_cast<std::ptrdiff_t>(r.at), bytes.end());
-            r.at = bytes.size();
+            p.transfer_data.assign(bytes.begin() + static_cast<std::ptrdiff_t>(r.at),
+                                   bytes.begin() + static_cast<std::ptrdiff_t>(r.at + data_len));
+            r.at += data_len;
+            if (p.transfer_op == 1 && r.at < bytes.size()) {
+                auto mod = read_text(r, bytes, 1, 128);
+                if (!mod || r.at != bytes.size()) return {};
+                p.transfer_mod = std::move(*mod);
+            } else if (r.at != bytes.size()) {
+                return {};
+            }
         } else if (p.kind == PacketKind::throwdown) {
             const auto length = r.integer(2);
             if (!p.source || !length || length > max_throwdown_message || length != bytes.size() - r.at)

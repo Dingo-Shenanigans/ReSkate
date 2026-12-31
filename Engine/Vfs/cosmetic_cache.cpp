@@ -135,6 +135,10 @@ Settings load_settings() {
             s.friends_only = j.at("friends_only").get<bool>();
         if (j.contains("show_download_bar") && j.at("show_download_bar").is_boolean())
             s.show_download_bar = j.at("show_download_bar").get<bool>();
+        if (j.contains("allow_nsfw") && j.at("allow_nsfw").is_boolean())
+            s.allow_nsfw = j.at("allow_nsfw").get<bool>();
+        if (j.contains("allow_unlisted") && j.at("allow_unlisted").is_boolean())
+            s.allow_unlisted = j.at("allow_unlisted").get<bool>();
         if (j.contains("max_cache_mb") && j.at("max_cache_mb").is_number()) {
             const auto mb = j.at("max_cache_mb").get<std::uint64_t>();
             s.max_cache_mb = static_cast<std::uint32_t>(std::min<std::uint64_t>(mb, 65536));
@@ -170,6 +174,8 @@ bool save_settings(const Settings& settings) {
     j["enabled"] = settings.enabled;
     j["friends_only"] = settings.friends_only;
     j["show_download_bar"] = settings.show_download_bar;
+    j["allow_nsfw"] = settings.allow_nsfw;
+    j["allow_unlisted"] = settings.allow_unlisted;
     j["max_cache_mb"] = settings.max_cache_mb;
     j["max_item_mb"] = settings.max_item_mb;
     j["max_distance_m"] = settings.max_distance_m;

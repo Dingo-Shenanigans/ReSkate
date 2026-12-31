@@ -408,6 +408,7 @@ struct Session {
     std::optional<Transform> local_root;
     std::vector<std::uint8_t> cosmetic_packet;
     std::uint64_t last_cosmetic_stream_poll{};
+    bool cosmetic_allow_nsfw{}, cosmetic_allow_unlisted{};
     struct CosmeticExtractJob {
         std::mutex mutex;
         bool done{};
@@ -416,6 +417,7 @@ struct Session {
         std::uint32_t id{};
         std::string item;
         std::string item_lower;
+        std::string mod_folder;
         std::vector<std::byte> blob;
     };
     std::shared_ptr<CosmeticExtractJob> cosmetic_extract;

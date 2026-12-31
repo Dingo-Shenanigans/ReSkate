@@ -46,7 +46,8 @@ bool is_streamed_item(std::string_view item_name) noexcept;
 // Deterministically extracts a single item from an enabled mod into a packed .rcos blob.
 bool extract_item_blob(const std::string& item_name,
                        std::vector<std::byte>& out_blob,
-                       std::string& error);
+                       std::string& error,
+                       std::string* out_mod_folder = nullptr);
 
 // Strictly validates an incoming decoded TOC + CAS payload.
 bool validate_decoded_item(std::span<const std::byte> toc_bytes,

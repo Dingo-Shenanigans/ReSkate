@@ -101,6 +101,7 @@ std::unordered_map<std::string, std::string> item_to_ebx;    // key/leaf/full ->
 
 struct CachedBlobEntry {
     std::string key;
+    std::string mod_folder;
     std::vector<std::byte> blob;
 };
 std::mutex blob_cache_mutex;
@@ -1682,13 +1683,15 @@ bool is_catalog_item_installed(std::string_view item_name) {
 
 bool extract_item_blob(const std::string& item_name,
                        std::vector<std::byte>& out_blob,
-                       std::string& error) {
+                       std::string& error,
+                       std::string* out_mod_folder) {
     const auto lower = ascii_lower(item_name);
     {
         std::lock_guard lock(blob_cache_mutex);
         for (auto it = blob_cache.begin(); it != blob_cache.end(); ++it) {
             if (it->key == lower) {
                 out_blob = it->blob;
+                if (out_mod_folder) *out_mod_folder = it->mod_folder;
                 auto entry = std::move(*it);
                 blob_cache.erase(it);
                 blob_cache.push_back(std::move(entry));
@@ -2395,6 +2398,7 @@ bool extract_item_blob(const std::string& item_name,
 
     const auto out_toc = fb::write_patch_toc(changed_bundles, out_chunks);
     out_blob = cosmetic_cache::pack_item_blob(out_toc, out_cas);
+    if (out_mod_folder) *out_mod_folder = mod_folder;
     {
         constexpr std::size_t kMaxBlobCacheEntries = 8;
         constexpr std::size_t kMaxBlobCacheBytes = 128ULL * 1024ULL * 1024ULL;
@@ -2407,7 +2411,7 @@ bool extract_item_blob(const std::string& item_name,
                 blob_cache.pop_front();
             }
             blob_cache_bytes += out_blob.size();
-            blob_cache.push_back(CachedBlobEntry{lower, out_blob});
+            blob_cache.push_back(CachedBlobEntry{lower, mod_folder, out_blob});
         }
     }
     logging::log(logging::Level::info, logging::Channel::customization,
