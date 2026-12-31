@@ -480,7 +480,8 @@ void page_game(Launcher& launcher, Ui& ui, bool& open) {
         }
     }
     if (begin_row("Map mesh memory", "Raise it if a map loads slowly or you see other players' boards but no skaters.",
-            "This applies to every map. Automatic normally uses up to half the free video memory for the map and other skaters. "
+            "This applies to every map. Automatic can reserve up to 600 MB extra for other skaters even when you play alone. "
+            "The total normally stays within half the free video memory. "
             "A big custom map on a card of 6 GB or less can need more. If the pool is too small, distant models on custom maps "
             "switch to simpler versions sooner. Too much can leave too little memory for textures and crash the game.")) {
         const auto name = [](int mb) { return mb ? std::format("{} MB", mb) : std::string("Automatic"); };

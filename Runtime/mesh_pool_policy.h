@@ -39,8 +39,8 @@ constexpr bool little_ram(std::uint64_t ram) noexcept { return ram <= 16ull << 3
 
 // What a custom map needs, from what its meshes take at every level of detail: the game's own pool and half as much again
 // as they take. `limited`: the card's memory is the PC's RAM, so half of what they take, and most_shared_kb at most. A Mac
-// with 16 GB loads the big maps with that in 5 to 6 seconds (pull request 402). Not less, however little RAM is free: with
-// the game's own 520 MB such a map stayed on its loading screen (pull request 395).
+// with 16 GB loads the big maps with that in 5 to 6 seconds (pull request 402). Give it that much where it fits.
+// With the game's own 520 MB such a map stayed on its loading screen (pull request 395).
 constexpr std::uint32_t map_kb(std::uint64_t mesh_bytes, bool limited) noexcept {
     const auto extra = limited ? mesh_bytes / 2 / 1024 : mesh_bytes * 3 / 2 / 1024;
     return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(stock_kb + extra, stock_kb, limited ? most_shared_kb : most_kb));
@@ -99,13 +99,19 @@ constexpr std::uint32_t integrated_kb(std::uint64_t mesh_bytes, std::uint32_t po
 // - so does what RAM and page file have left (`left`), which Windows counts video memory against as well (a heap of 1 GB
 //   took 1 GB of it, measured 2026-12-28), and they keep kept_free over once the last pool is gone and the new one is
 //   there, which takes its headroom besides its size.
-// Never less than `floor_kb`, what the map got for its own meshes when the load was requested (first_size).
+// The map's own part (floor_kb) has priority over keeping 2 GB for the rest of the game. It still has to
+// fit while both heaps are there. The smallest setting is the game's own, even on a full card.
 inline constexpr std::uint64_t headroom = 24ull << 20;   // what the engine takes for a pool besides its size
 inline constexpr std::uint64_t spare = 128ull << 20;     // (the new pool's headroom is in it)
+constexpr std::uint32_t overlap_kb(std::uint64_t available) noexcept {
+    const auto room = available > spare ? (available - spare) / 1024 : 0;
+    return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(room, stock_kb, most_kb));
+}
 constexpr std::uint32_t raised_kb(std::uint32_t floor_kb, std::uint32_t fits_kb, std::uint32_t pool_kb, std::uint64_t free, std::uint64_t left) noexcept {
-    const auto over = [](std::uint64_t have, std::uint64_t keep) { return (have > keep ? have - keep : 0) / 1024; };
-    const auto room = std::min({over(free, spare), over(left, spare), over(left + std::uint64_t{pool_kb} * 1024, kept_free + headroom)});
-    return std::max(floor_kb, static_cast<std::uint32_t>(std::min<std::uint64_t>(fits_kb, room)));
+    const auto after = left + std::uint64_t{pool_kb} * 1024;
+    const auto room = after > kept_free + headroom ? (after - kept_free - headroom) / 1024 : 0;
+    const auto wanted = std::max(floor_kb, static_cast<std::uint32_t>(std::min<std::uint64_t>(fits_kb, room)));
+    return std::min(wanted, overlap_kb(std::min(free, left)));
 }
 
 // Ignore small increases to avoid changing the setting every frame. Take back even a small
@@ -120,7 +126,7 @@ constexpr std::uint32_t while_leaving_kb(std::uint32_t floor_kb, std::uint32_t c
 // The memory there is as a pool is sized, in bytes: what the card lets the game use (`budget`, and as Windows gives it
 // `reported`: client_tick.cpp, budget_of), what of it is in use, with the pool in use (`pool_kb`) in it, and what RAM and
 // page file have left. `integrated`: integrated graphics under Windows; `limited` as in map_kb. `pool_seen`: whether that
-// pool was read from the game. If not, `pool_kb` is a guess by the last setting, and the game may have made another one: a
+// pool is known from the game. If not, `pool_kb` is a guess by the last setting, and the game may have made another one: a
 // level can name its own size, and a setting can come too late.
 struct Memory {
     std::uint64_t budget{}, usage{}, reported{}, left{};
@@ -135,6 +141,20 @@ struct Memory {
         auto memory = *this;
         if (!pool_seen) memory.pool_kb = 0;
         return memory;
+    }
+};
+
+// Once the game gives up the old heap there is no more to count on from it for this load,
+// even if the next read fails. The GPU may still be using it.
+struct LastPool {
+    bool released{};
+    constexpr Memory observe(Memory now) noexcept {
+        if (now.pool_seen && !now.pool_kb) released = true;
+        if (released) {
+            now.pool_seen = true;
+            now.pool_kb = 0;
+        }
+        return now;
     }
 };
 
@@ -157,32 +177,31 @@ constexpr bool short_of_room(std::uint32_t kb, std::uint64_t mesh_bytes, bool li
     return mesh_bytes > own_map && kb < map_kb(mesh_bytes, limited);
 }
 
-// The size set as the load is asked for. `floor_kb` is the map's own part of it, which it keeps however little is free
-// beside the last pool, as it did before there was room for other players. That room is an increase like the ones that come
-// while the last map goes: it has to fit beside the pool still in use (raised_kb), and is taken back when it no longer does.
-// It is not given on a guess of what that pool gives back; the map's own part is, as it always was.
+// The map gets its own part first, up to what fits beside the old heap. Extra room for players
+// also needs 2 GB left over and cannot count on a guess of what that heap will give back.
 struct FirstSize { std::uint32_t floor_kb{}, kb{}; };
 constexpr FirstSize first_size(std::uint64_t mesh_bytes, const Memory& now) noexcept {
     const auto by_guess = custom_kb(mesh_bytes, now);
     const auto floor = mesh_bytes ? std::min(by_guess, map_kb(mesh_bytes, now.limited)) : by_guess;
     const auto sure = now.sure();
-    return {floor, raised_kb(floor, custom_kb(mesh_bytes, sure), sure.pool_kb, sure.unused(), sure.left)};
+    const auto kb = raised_kb(floor, custom_kb(mesh_bytes, sure), sure.pool_kb, sure.unused(), sure.left);
+    return {std::min(floor, kb), kb};
 }
 // And the size at each look while the last map goes, from the one set now (`current_kb`). A look that does not see that map's
 // pool counts as well: what is free may have become less since the other players' room was given. Then nothing is counted on
 // from that pool, whether it is still there or already gone. Once the game gives up the heap the GPU may still hold it.
 // Give back what no longer fits, but don't grow the pool on the strength of that reading.
 constexpr std::uint32_t next_size(std::uint32_t floor_kb, std::uint32_t current_kb, std::uint64_t mesh_bytes, const Memory& now) noexcept {
+    // If the driver stops answering, keep at most the map's part and respect the last reduction.
+    if (!now.reported) return std::min({floor_kb, current_kb, overlap_kb(now.left)});
     const auto sure = now.sure();
     const auto kb = while_leaving_kb(floor_kb, current_kb, custom_kb(mesh_bytes, sure), sure.pool_kb, sure.unused(), sure.left);
     return now.pool_seen && !now.pool_kb ? std::min(current_kb, kb) : kb;
 }
 
-// The size where the driver reports no budget: by the card's (`card_kb`, 0 for the game's own), and no more than the map
-// needs. No room for other players: nothing tells whether it is free. That comes, and the rest of what the map needs, if the
-// budget is reported after all while the last map goes (next_size).
-constexpr std::uint32_t by_card_kb(std::uint32_t card_kb, std::uint64_t mesh_bytes, bool limited) noexcept {
-    const auto kb = std::max(card_kb, stock_kb);
+// Without a driver budget, use the card's size for the map alone. RAM and page file still have to hold both heaps.
+constexpr std::uint32_t by_card_kb(std::uint32_t card_kb, std::uint64_t mesh_bytes, bool limited, std::uint64_t left) noexcept {
+    const auto kb = std::clamp(card_kb, stock_kb, overlap_kb(left));
     return mesh_bytes ? std::min(kb, map_kb(mesh_bytes, limited)) : kb;
 }
 // The map's own part from then on. By the card's size (`floor_kb`) it says nothing of what is free, so it is no more than it
@@ -210,13 +229,13 @@ constexpr Step step(Stage stage, unsigned state) noexcept {
     if (stage == Stage::making && in_level(state)) return Step::look;
     return Step::nothing;
 }
-// A missing budget takes a new DXGI factory to ask for again. Give it one last try at Waiting for server,
-// even inside the delay. By Waiting for level the game may already have made the new pool.
+// A missing budget takes a new DXGI factory to ask for again. Always measure once at Waiting for server,
+// even if the last query succeeded. By Waiting for level the game may already have made the new pool.
 struct BudgetRetry {
     bool missing{};
     std::uint64_t next_ms{};
     constexpr bool due(Step action, unsigned state, std::uint64_t now_ms) const noexcept {
-        if (action == Step::settle) return missing && state == waiting_for_server;
+        if (action == Step::settle) return state == waiting_for_server;
         return action == Step::measure && (!missing || now_ms >= next_ms);
     }
     constexpr void checked(bool reported, std::uint64_t now_ms) noexcept {
@@ -280,10 +299,10 @@ struct PoolSize {
         if (sure) set_kb = wanted_kb;
         return sure;
     }
-    // The size by a look while the last map goes: set when it is another one, and again at each look until the game takes it.
-    template <class Set> constexpr void measured(std::uint32_t kb, Set&& set) {
+    // Set a changed size or retry a failed write. At settlement the caller already writes it unconditionally.
+    template <class Set> constexpr void measured(std::uint32_t kb, Step action, Set&& set) {
         wanted_kb = kb;
-        if (!taken()) put(set);
+        if (action == Step::measure && !taken()) put(set);
     }
 };
 // Whether a map gets coarser levels of detail as its size is settled. One that the game has not taken counts as no more than

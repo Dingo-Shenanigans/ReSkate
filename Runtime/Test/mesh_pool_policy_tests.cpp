@@ -102,6 +102,17 @@ void on_integrated_graphics() {
 // What a pool takes: its size and the engine's headroom.
 constexpr std::uint32_t whole(std::uint32_t kb) { return kb + 24576; }
 
+// Count the whole heap, including the engine's 24 MB. Even the map's own part has to fit.
+void check_overlap(std::uint32_t kb, std::uint64_t free, std::uint64_t left) {
+    const auto available = std::min(free, left);
+    if (available < stock_kb * 1024ull + spare) {
+        check(kb == stock_kb, "only the game's minimum when there is no room to raise it");
+        return;
+    }
+    check(whole(kb) * 1024ull <= available, "the new heap fits while the GPU holds the last one");
+    check(kb * 1024ull + spare <= available, "with the rest of the reserve too");
+}
+
 // With other players: the map of the logs where most of them were only boards, and the bounds a map has on its own.
 void with_other_players() {
     const auto alone = map_kb(53 * mb, false), with_others = with_players_kb(alone, false);
@@ -117,8 +128,7 @@ void with_other_players() {
         }
 }
 
-// The size as the runtime decides it, as the load is asked for and while the last map goes: the map gets its own part
-// whatever is free beside the last pool, and other players only what still fits.
+// The size as the runtime decides it, as the load is asked for and while the last map goes.
 void their_room_has_to_fit() {
     constexpr std::uint64_t plenty = 18 * gb, budget = 7200 * mb, small = 53 * mb;
     const auto with = [](std::uint64_t free, std::uint32_t pool_mb, std::uint64_t left) {
@@ -140,7 +150,7 @@ void their_room_has_to_fit() {
     check(before.kb == all, "room for all of it as the load is asked for");
     const auto taken_back = next_size(before.floor_kb, before.kb, small, tight);
     check(taken_back == part.kb && fits_map(taken_back), "taken back when it no longer fits");
-    check(next_size(before.floor_kb, taken_back, small, with(200, 1600, plenty)) == alone, "but never the map's own part");
+    check(next_size(before.floor_kb, taken_back, small, with(200, 1600, plenty)) == stock_kb, "even the map has to give some back");
     check(next_size(part.floor_kb, part.kb, small, with(1500, 1600, plenty)) == all, "given once there is room");
     // Video memory enough, RAM and page file not.
     check(first_size(small, with(2750, 2000, 1024 * mb)).kb == (1024 - 128) * 1024, "a part, by what RAM and page file hold");
@@ -160,23 +170,23 @@ void their_room_has_to_fit() {
     };
     check(on_limited(4 * gb) == with_players_kb(map_kb(small, true), true), "all of their room on the one");
     check(on_limited(1800 * mb) == map_kb(small, true), "and on the other the map's own part, as before");
-    // No room at all beside the last pool: the map is all there, and keeps its levels of detail.
+    // No room at all beside the last pool.
     const auto none = first_size(small, with(300, 1600, plenty));
-    check(none.kb == alone && none.floor_kb == alone && fits_map(none.kb), "the map fits and they do not");
+    check(none.kb == stock_kb && none.floor_kb == stock_kb && !fits_map(none.kb), "the game's minimum and coarser detail");
     // A map that is short of room by itself has none for them, and is short.
     const auto big = first_size(1909 * mb, with(900, 1600, plenty));
-    check(big.kb == 1250 * 1024 && big.floor_kb == big.kb && short_of_room(big.kb, 1909 * mb, false), "a big map comes first");
-    // Meshes not known: half of what is free, as ever, and nothing to be short of.
+    check(big.kb == 772 * 1024 && big.floor_kb == big.kb && short_of_room(big.kb, 1909 * mb, false), "a big map still has to fit");
+    // The same limit when the meshes are not known.
     const auto unknown = first_size(0, with(900, 1600, plenty));
-    check(unknown.kb == 1250 * 1024 && unknown.floor_kb == unknown.kb && !short_of_room(unknown.kb, 0, false), "meshes not known");
+    check(unknown.kb == 772 * 1024 && unknown.floor_kb == unknown.kb && !short_of_room(unknown.kb, 0, false), "meshes not known");
 
     // No budget reported: nothing tells what is free, so what the map needs at most, by the card's size.
-    check(by_card_kb(0, small, false) == stock_kb, "an 8 GB card: the game's own");
-    check(by_card_kb(2048 * 1024, small, false) == alone, "a larger one: the map's own part and no more");
-    check(by_card_kb(2048 * 1024, 0, false) == 2048 * 1024, "by the card alone when the meshes are not known");
-    check(by_card_kb(2048 * 1024, 53 * mb, true) == map_kb(53 * mb, true), "a limited card's part is smaller");
+    check(by_card_kb(0, small, false, plenty) == stock_kb, "an 8 GB card: the game's own");
+    check(by_card_kb(2048 * 1024, small, false, plenty) == alone, "a larger one: the map's own part and no more");
+    check(by_card_kb(2048 * 1024, 0, false, plenty) == 2048 * 1024, "by the card alone when the meshes are not known");
+    check(by_card_kb(2048 * 1024, 53 * mb, true, plenty) == map_kb(53 * mb, true), "a limited card's part is smaller");
 
-    // On any PC: the map's own part is what it got before there was room for others, and more is only given where it fits.
+    // On any PC the map gets its own part first, up to the room beside the last pool.
     for (const bool limited : {false, true})
         for (const bool integrated : {false, true})
             for (const std::uint64_t meshes : {0ull, 53ull, 270ull, 700ull, 1909ull, 5000ull})
@@ -195,19 +205,19 @@ void their_room_has_to_fit() {
                             if (integrated)
                                 was = std::max(was, integrated_kb(bytes, now.pool_kb, half_free_kb(now.reported, now.usage, now.pool_kb), left));
                             const auto [floor, kb] = first_size(bytes, now);
-                            check(floor == was, "the map's own part is what it got before");
+                            check(floor == std::min(was, overlap_kb(std::min(free * mb, left))), "the map comes first where it fits");
                             check(kb >= floor && kb <= (limited ? most_shared_kb : most_kb), "within its bounds");
                             check(!bytes || kb <= map + players_kb, "never more than the map and they need");
-                            const auto fits = [&](std::uint32_t size) {
-                                const auto bytes_set = size * 1024ull;   // (spare has the headroom in it)
-                                return bytes_set + spare <= free * mb && bytes_set + spare <= left &&
-                                       whole(size) * 1024ull + kept_free <= left + now.pool_kb * 1024ull;
+                            const auto check_size = [&](std::uint32_t size) {
+                                check_overlap(size, free * mb, left);
+                                check(size <= floor || whole(size) * 1024ull + kept_free <= left + now.pool_kb * 1024ull,
+                                      "extra room leaves 2 GB over");
                             };
-                            check(kb == floor || fits(kb), "more than that only with room beside the last pool");
+                            check_size(kb);
                             check(short_of_room(kb, bytes, limited) == short_of_room(floor, bytes, limited), "their room says nothing of the map's");
                             for (const auto set : {floor, kb, most_kb}) {
                                 const auto next = next_size(floor, set, bytes, now);
-                                check(next == floor || fits(next), "nor kept without it");
+                                check_size(next);
                                 check(next >= floor, "and the map keeps its part");
                             }
                         }
@@ -234,7 +244,7 @@ void from_one_map_to_the_next() {
     };
     check(initial == old && measure(2800) == 2200 && measure(1950) == 1775, "give back an increase that no longer fits");
     check(measure(1960) == 1775 && measure(1948) == 1774, "only increases have a threshold");
-    check(measure(1500) == 1600, "the size first requested is the floor");
+    check(measure(1500) == 1372, "the first size no longer fits");
     // From San Van, whose pool is the game's own: 1 GB of it was still there as the load was asked for.
     const auto from_san_van = first(7256, 4359, whole(stock_kb));
     check(from_san_van / 1024 == 1720, "as the load is asked for");
@@ -249,7 +259,8 @@ void from_one_map_to_the_next() {
     // RAM and page file: enough of them for both, and 2 GB over once the last one has gone.
     const auto with = [&](std::uint64_t left) { return then(from_san_van, 7256, 3356, whole(stock_kb), left * mb) / 1024; };
     check(with(3751) == 2222 && with(3500) == 1972, "all of it, or a part");
-    for (const std::uint64_t left : {3200, 2048, 1000, 0}) check(with(left) == 1720, "never less than the first size");
+    check(with(3200) == 1720 && with(2048) == 1720, "the first size still fits");
+    check(with(1000) == 872 && with(0) == stock_kb / 1024, "the first size no longer fits in RAM and page file");
     check(raised_kb(1000 * 1024, most_kb, whole(most_kb), 8 * gb, 3000 * mb) / 1024 == 2872, "a large pool given back is not free yet");
     // A map that has all it needs gets no more.
     const auto small = map_kb(270 * mb, false);
@@ -264,11 +275,9 @@ void from_one_map_to_the_next() {
                 for (std::uint64_t free = 0; free < 9 * gb; free += 211 * mb)
                     for (std::uint64_t left = 0; left < 9 * gb; left += 307 * mb) {
                         const auto kb = raised_kb(first_kb, fits_kb, pool_kb, free, left);
-                        check(kb >= first_kb && kb <= std::max(first_kb, fits_kb), "between the first size and what fits");
-                        const auto bytes = kb * 1024ull;
-                        check(kb == first_kb || bytes + spare <= free, "raised only with room beside the last pool");
-                        check(kb == first_kb || bytes + spare <= left, "in RAM and page file too");
-                        check(kb == first_kb || whole(kb) * 1024ull + kept_free <= left + pool_kb * 1024ull, "and with 2 GB over");
+                        check(kb >= stock_kb && kb <= std::max(first_kb, fits_kb), "within bounds");
+                        check_overlap(kb, free, left);
+                        check(kb <= first_kb || whole(kb) * 1024ull + kept_free <= left + pool_kb * 1024ull, "and with 2 GB over");
                         check(kb <= raised_kb(first_kb, fits_kb, pool_kb, free + mb, left), "more free, more room");
                         check(kb <= raised_kb(first_kb, fits_kb, pool_kb, free, left + mb), "more left, more room");
                     }
@@ -312,6 +321,8 @@ struct Load {
     Detail detail{};
     bool automatic{}, by_budget{};
     BudgetRetry retry{};
+    LastPool last_pool{};
+    Memory previous{};
     std::vector<Detail::Did> said{};   // what became of the detail each time, for the log
     std::uint32_t floor_kb{};
     PoolSize size{};
@@ -321,14 +332,14 @@ struct Load {
     // card's, for when no budget is reported (0: a card of 8 GB or less).
     Load(Game& game, std::uint64_t mesh_bytes, const Memory& now, const Detail& last = {}, std::uint32_t chosen_kb = 0,
          std::uint32_t card_kb = 0)
-        : meshes(mesh_bytes), detail(last), automatic(!chosen_kb), by_budget(automatic && now.reported) {
+        : meshes(mesh_bytes), detail(last), automatic(!chosen_kb), by_budget(automatic && now.reported), previous(now) {
         if (by_budget) {
-            const auto first = first_size(meshes, now);
+            const auto first = first_size(meshes, last_pool.observe(now));
             floor_kb = first.floor_kb;
             size.wanted_kb = first.kb;
         } else {
             retry.missing = automatic;
-            floor_kb = automatic ? by_card_kb(card_kb, meshes, false) : 0;
+            floor_kb = automatic ? by_card_kb(card_kb, meshes, false, now.left) : 0;
             size.wanted_kb = automatic ? floor_kb : chosen_kb;
         }
         size.put(game);
@@ -349,16 +360,20 @@ struct Load {
         size.put(game);
         set_detail(game);
     }
-    void update(Game& game, unsigned state, const Memory& now = {}) {
+    // With no change in memory, the driver reports the same numbers again.
+    void update(Game& game, unsigned state) { update(game, state, previous); }
+    void update(Game& game, unsigned state, Memory reading) {
+        previous = reading;
         game.ms += 16;
         const auto action = step(stage, state);
         if (automatic && retry.due(action, state, game.ms)) {
+            const auto now = last_pool.observe(reading);
             retry.checked(now.reported != 0, game.ms);
             if (now.reported && !by_budget) {
                 by_budget = true;
                 floor_kb = late_floor_kb(floor_kb, meshes, now);
             }
-            if (by_budget) size.measured(next_size(floor_kb, size.wanted_kb, meshes, now), game);
+            size.measured(next_size(floor_kb, size.wanted_kb, meshes, now), action, game);
         }
         if (action == Step::settle) {
             stage = Stage::making;
@@ -439,9 +454,8 @@ void when_the_game_does_not_take_it() {
             for (const std::uint64_t end : {200, 760, 900, 1100, 1500}) {
                 Game game{{one, two}};
                 const auto run = load(game, {1500, 1000, 2000, end});
-                const auto allowed = std::max<std::uint32_t>(first.floor_kb, end > 128 ? static_cast<std::uint32_t>(end - 128) * 1024 : 0);
                 check(game.pool_kb == run.size.wanted_kb, "taken in time");
-                check(game.pool_kb <= allowed && game.pool_kb >= first.floor_kb, "no more than there was room for at the last look");
+                check_overlap(game.pool_kb, end * mb, 18 * gb);
             }
 }
 
@@ -627,7 +641,7 @@ void detail_whoever_chose_the_size() {
     }
 
     // No budget at all: the card's size, and the detail that goes with it.
-    const Memory unknown{};
+    const Memory unknown{0, 0, 0, 18 * gb, 544 * 1024};
     Game never{{}};
     Load by_card(never, meshes, unknown);
     for (const unsigned state : {14u, 14u, 5u}) by_card.update(never, state, unknown);
@@ -656,6 +670,14 @@ void detail_whoever_chose_the_size() {
     check(lost.kb == stock_kb, "no more than the card's size without it");
     // A card whose size gives the map all it needs, and little of it free: no more than with the budget all along.
     constexpr std::uint32_t by_size = 3584u * 1024u;
+    auto no_budget = unknown;
+    no_budget.left = 1200 * mb;
+    Game constrained{{}};
+    Load fallback(constrained, meshes, no_budget, {}, 0, by_size);
+    check(constrained.kb == 1072 * 1024, "without a budget the heap still has to fit in RAM and page file");
+    no_budget.left = 900 * mb;
+    fallback.update(constrained, waiting_for_server, no_budget);
+    check(constrained.kb == 772 * 1024 && constrained.coarse(), "check that again at settlement");
     const auto low = card_with(1500, 544);
     // Waiting for server is the last chance to catch a budget, even within the 200 ms between retries.
     for (const unsigned delay : {16u, 100u, 199u, 200u}) {
@@ -698,7 +720,7 @@ void detail_whoever_chose_the_size() {
         for (std::uint64_t free = 0; free <= 7200; free += 450)
             for (const std::uint32_t card : {0u, 2048u * 1024u, by_size}) {
                 const auto now = card_with(free, 544);
-                const auto by_card_size = by_card_kb(card, of * mb, false), late = late_floor_kb(by_card_size, of * mb, now);
+                const auto by_card_size = by_card_kb(card, of * mb, false, now.left), late = late_floor_kb(by_card_size, of * mb, now);
                 check(late >= stock_kb && late <= by_card_size && late <= first_size(of * mb, now).floor_kb, "never more than either");
             }
 }
@@ -772,7 +794,8 @@ void the_last_pool_was_not_seen() {
                             check(floor == as_seen.floor_kb, "the map's own part does not change");
                             check(kb >= floor && kb <= as_seen.kb, "never more than with a pool that was seen");
                             check(meshes || kb == floor, "meshes not known: as ever");
-                            check(kb == floor || (kb * 1024ull + spare <= free * mb && whole(kb) * 1024ull + kept_free <= left),
+                            check_overlap(kb, free * mb, left);
+                            check(kb <= floor || whole(kb) * 1024ull + kept_free <= left,
                                   "more than that only with room for it beside whatever is there");
                         }
 }
@@ -813,7 +836,8 @@ void the_last_pool_is_not_seen_any_more() {
     back.update(again, 14, left_with(2400, true));
     check(again.kb / 1024 == 872, "and as much as fits once it is seen");
     // Nothing known of the card either.
-    check(next_size(alone, all, small, Memory{}) == alone, "no budget: the map's own part");
+    check(next_size(alone, all, small, Memory{0, 0, 0, 18 * gb}) == alone, "no budget: the map's own part");
+    check(next_size(alone, all, small, Memory{}) == stock_kb, "no commit left either: the game's minimum");
     // Room enough without what that pool gives back.
     check(next_size(alone, all, small, left_with(3400, false)) == all, "kept where it fits anyhow");
 
@@ -828,10 +852,60 @@ void the_last_pool_is_not_seen_any_more() {
                             now.left = left;
                             now.pool_seen = false;
                             const auto kb = next_size(floor_mb * 1024, set_mb * 1024, meshes * mb, now);
-                            check(kb >= floor_mb * 1024, "never less than the map's own part");
-                            check(kb == floor_mb * 1024 || (kb * 1024ull + spare <= free * mb && whole(kb) * 1024ull + kept_free <= left),
+                            check_overlap(kb, free * mb, left);
+                            check(kb <= floor_mb * 1024 || whole(kb) * 1024ull + kept_free <= left,
                                   "nor more than fits if nothing comes back");
                         }
+}
+
+// San Van has the extra 600 MB. The GPU still holds the whole heap as the custom map makes its own.
+void two_maps_share_the_card() {
+    Game game{{}};
+    Load first(game, own_map, card_with(3500, 544));
+    first.update(game, starting_server, card_with(3500, 0));
+    first.update(game, waiting_for_server);
+    game.make_pool();
+    first.update(game, starting_level_load);
+    check(game.pool_kb == stock_kb + players_kb, "San Van got the other players' room");
+
+    auto next = card_with(7200 - 5156, 0);
+    next.pool_kb = whole(game.pool_kb);
+    next.usage += next.pool_kb * 1024ull;
+    Load second(game, 700 * mb, next);
+    check_overlap(game.kb, next.unused(), next.left);
+    second.update(game, leaving_level, next);
+    next.pool_kb = 0;   // the game has given it up but the driver still counts it
+    second.update(game, starting_server, next);
+    second.update(game, waiting_for_server);
+    game.make_pool();
+    second.update(game, starting_level_load);
+    check_overlap(game.pool_kb, next.unused(), next.left);
+    check(game.pool_kb * 1024ull + spare == next.unused() && game.coarse(), "all that fits and the detail to match");
+}
+
+void the_last_budget_before_the_new_pool() {
+    const auto before = card_with(1350, 1600);
+    auto low_commit = card_with(1350, 0);
+    low_commit.left = 1024 * mb;
+    for (const auto& last : {card_with(1200, 0), low_commit}) {
+        Game game{{}};
+        Load run(game, 53 * mb, before);
+        run.update(game, starting_server, before);
+        check(game.kb == map_kb(53 * mb, false) + players_kb, "all of it at Starting server");
+        run.update(game, waiting_for_server, last);
+        check_overlap(game.kb, last.unused(), last.left);
+        check(game.kb < 601 * 1024 && !game.coarse(), "a late drop leaves enough for the map");
+        const auto settled = game.kb;
+        run.update(game, waiting_for_server, card_with(400, 0));
+        run.update(game, 7, card_with(400, 0));
+        check(game.kb == settled, "settled once");
+
+        Game manual{{}};
+        Load chosen(manual, 53 * mb, before, {}, 1600 * 1024);
+        chosen.update(manual, starting_server, before);
+        chosen.update(manual, waiting_for_server, last);
+        check(manual.kb == 1600 * 1024, "the launcher size is left alone");
+    }
 }
 
 // The game has given up the heap. It may still count against the card and the page file.
@@ -849,6 +923,17 @@ void when_the_heap_is_gone() {
             check(game.kb == alone, "take back the extra room after the heap clears");
             run.update(game, starting_server, plenty);
             check(game.kb == alone, "do not grow the pool after the heap clears");
+            auto unreadable = before;
+            unreadable.pool_seen = false;
+            unreadable.usage = plenty.usage;
+            run.update(game, starting_server, unreadable);
+            check(game.kb == alone, "a failed read cannot undo the reduction");
+            run.update(game, waiting_for_server, before);
+            check(game.kb == alone, "the old heap stays released through settlement");
+            Load another(game, meshes, tight);
+            const auto initial = game.kb;
+            another.update(game, waiting_for_server, unreadable);
+            check(game.kb == initial, "a heap already empty at the request stays empty");
         }
     }
 }
@@ -1111,7 +1196,8 @@ void on_the_games_own_maps() {
     // Integrated graphics with little RAM free: nothing is taken from the page file for other players.
     check(first_size(own_map, {4 * gb, 4 * gb, 7 * gb, 6 * gb, whole(stock_kb), true, false}).kb == stock_kb, "integrated graphics");
     // No budget reported: the game's own, however big the card, until there is one.
-    check(by_card_kb(most_kb, own_map, false) == stock_kb && by_card_kb(0, own_map, false) == stock_kb, "by the card's size");
+    check(by_card_kb(most_kb, own_map, false, plenty) == stock_kb && by_card_kb(0, own_map, false, plenty) == stock_kb,
+          "by the card's size");
     const auto late = late_floor_kb(stock_kb, own_map, with(3000, 544, plenty));
     check(late == stock_kb && next_size(late, stock_kb, own_map, with(3000, 544, plenty)) == all, "a budget that comes late");
     // Their detail stays the game's, whatever pool there is: not taken, not seen, or smaller by the level's own data.
@@ -1173,6 +1259,8 @@ int main() {
         a_load_that_does_not_come();
         the_last_pool_was_not_seen();
         the_last_pool_is_not_seen_any_more();
+        two_maps_share_the_card();
+        the_last_budget_before_the_new_pool();
         when_the_heap_is_gone();
         the_new_pool_is_looked_for();
         a_change_of_detail_that_fails();
