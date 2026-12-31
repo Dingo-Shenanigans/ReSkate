@@ -4,12 +4,17 @@
 #include <cstdint>
 #include <optional>
 
-// What the pool for a custom map's meshes (client_tick.cpp, mesh_pool) goes by that can be told without the card at
+// What the pool for a map's meshes (client_tick.cpp, mesh_pool) goes by that can be told without the card at
 // hand: whether a card's memory is really the PC's RAM, how much of it a map gets, and when that is measured.
 namespace dingosdk::mesh_pool_policy {
 // In KiB: the game's own pool, the most the engine holds (client_tick.cpp says why), and the most for a map where the
 // card's memory is the PC's RAM and there is little of it.
 inline constexpr std::uint32_t stock_kb = 532960, most_kb = 3584u * 1024u, most_shared_kb = 1280u * 1024u;
+
+// What the game's own maps count as having for meshes, in bytes, wherever `mesh_bytes` stands below: they fit the game's own
+// pool, so they need nothing over it (map_kb gives stock_kb), and what they get more is all room for other players. Not 0,
+// which is a custom map whose meshes are not known.
+inline constexpr std::uint64_t own_map = 1;
 
 // A card as DXGI describes it: whose it is, and its own and its shared memory in bytes.
 struct CardFacts { std::uint32_t vendor{}, device{}; std::uint64_t own{}, shared{}; };
@@ -47,6 +52,8 @@ constexpr std::uint32_t map_kb(std::uint64_t mesh_bytes, bool limited) noexcept 
 // 20 of 64 skaters had a body, 14 at once at most; with 1200 MB 50 of 51 had, and 33 at once. What it takes between
 // those two was not measured, nor for more players than that. Outside a session too: the pool is only made as a map loads,
 // and hosting on the map being played, or joining a server that is on it, does not load it again.
+// The game's own maps get it too: with the game's 520 MB on one of them (Isle of Grom, by a log),
+// the pool was full after some 14 skaters, and 25 never got a body. How many have one there with this room was not measured.
 // A map loads without it, so unlike what the map needs it is only given as far as there is room for it (first_size). A
 // limited card has it within most_shared_kb: a map with 53 MB of meshes gets up to 1147 MB there, where it got 547, and one
 // that is at that limit already no more. On a Mac there is seldom room for it by what is counted here: of its RAM Wine may
@@ -83,7 +90,7 @@ constexpr std::uint32_t integrated_kb(std::uint64_t mesh_bytes, std::uint32_t po
     return static_cast<std::uint32_t>(std::max<std::uint64_t>(stock_kb, std::min<std::uint64_t>({map_kb(mesh_bytes, true), free_kb, room})));
 }
 
-// The pool of a custom map is sized twice: as its load is asked for, with the map being left still in memory, and again
+// The pool is sized twice: as its load is asked for, with the map being left still in memory, and again
 // while that one goes. This is the second size: `fits_kb`, what the map gets by what is free by then, as far as there is
 // room for it beside the last map's pool (`pool_kb`). That one has been given up when the new one is made, but the GPU
 // still holds it for some frames, and a card without room for a pool of 2 GB ended the game (E_OUTOFMEMORY from
@@ -131,10 +138,10 @@ struct Memory {
     }
 };
 
-// What a custom map would get by that: what it needs, with room for other players, at most half of what is free once the
+// What a map would get by that: what it needs, with room for other players, at most half of what is free once the
 // pool in use has been given back. On integrated graphics at least integrated_kb, by what RAM and page file have left.
-// `mesh_bytes` here and below: what the map's meshes take, 0 when not known; then half of what is free is all there is to
-// go by.
+// `mesh_bytes` here and below: what the map's meshes take, own_map for one of the game's own, 0 when not
+// known; then half of what is free is all there is to go by.
 constexpr std::uint32_t custom_kb(std::uint64_t mesh_bytes, const Memory& now) noexcept {
     // (A limited card's limit is also that of a map whose meshes are not known.)
     auto kb = std::min(half_free_kb(now.budget, now.usage, now.pool_kb), now.limited ? most_shared_kb : most_kb);
@@ -144,9 +151,10 @@ constexpr std::uint32_t custom_kb(std::uint64_t mesh_bytes, const Memory& now) n
 }
 
 // Whether a size leaves the map itself short of room, which brings the coarser levels of detail in sooner. The other
-// players' room does not count: a map without it is still all there.
+// players' room does not count: a map without it is still all there. Never one of the game's own maps, also when its level
+// names a smaller pool for itself: they are made for what the game gives them.
 constexpr bool short_of_room(std::uint32_t kb, std::uint64_t mesh_bytes, bool limited) noexcept {
-    return mesh_bytes && kb < map_kb(mesh_bytes, limited);
+    return mesh_bytes > own_map && kb < map_kb(mesh_bytes, limited);
 }
 
 // The size set as the load is asked for. `floor_kb` is the map's own part of it, which it keeps however little is free

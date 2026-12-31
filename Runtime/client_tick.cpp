@@ -282,9 +282,10 @@ void apply_streaming_settings() {
 // game's value. Cards of up to 12 GB stop at 2 GiB: a quarter was 3 GiB of a 12 GB card, and
 // with a big map and texture mods on top the game ran out of video memory (E_OUTOFMEMORY from
 // CreateCommittedResource on an RTX 4070 SUPER, 2026-10-04).
-// Since 2026-10-17 it is raised only for a custom map's load (mesh_pool_for_load): San Van fits
-// the game's own pool, unless the player chose a size (player_kb). And it is sized from the video memory free for it, not from
-// the card: raised on every map by the card's size, 8 GB cards ran out of video memory creating
+// From 2026-10-17 it was raised only for a custom map's load (mesh_pool_for_load): San Van fits
+// the game's own pool. Since 2026-12-31 the game's own maps get room for other players' skaters over
+// that, where it is free (mesh_pool_policy.h, players_kb), or the size the player chose (player_kb).
+// And it is sized from the video memory free for it, not from the card: raised on every map by the card's size, 8 GB cards ran out of video memory creating
 // the 2 GB pool itself (E_OUTOFMEMORY from CreateHeap, the game's DirectX error box, on an RTX 4060
 // and an RX 7600). The card's size (size_kb) is only the fallback for a driver that reports no
 // budget.
@@ -446,8 +447,7 @@ std::uint32_t size_kb(std::uint64_t memory) {
 }
 }
 // What the pool should be for the level loading or loaded now: 0 until a load asks (the game's
-// own value is left alone), then a custom map's size, the game's own for any other. And what the
-// game took of that last.
+// own value is left alone). And what the game took of that last.
 mesh_pool::policy::PoolSize mesh_pool_size;
 // What the pool in use takes, for when the game's own numbers cannot be read (mesh_pool::in_use). By the setting it is only a
 // guess: the game may have made another one, so the other players' room does not count on it (mesh_pool_policy.h, first_size).
@@ -455,11 +455,12 @@ std::uint32_t mesh_pool_made_kb = mesh_pool::stock_kb;
 // The load asked for last, as far as its pool goes.
 struct MeshPoolLoad {
     mesh_pool::policy::Stage stage{};
-    bool automatic{};              // a custom map's, of no size that was chosen: measured again while the last map goes
+    bool automatic{};              // of no size that was chosen: measured again while the last map goes
     bool by_budget{};              // and the budget was reported for it, by which it is sized from what is free
     bool no_budget{};              // it was not when it was last asked for
     std::uint64_t next_budget{};   // and when to ask for it again then
-    std::uint64_t mesh_bytes{};    // the map's own meshes, every level of detail (reskate-map-meshes.json), 0 when not known
+    // The map's own meshes, every level of detail (reskate-map-meshes.json), 0 when not known, own_map for the game's own maps.
+    std::uint64_t mesh_bytes{};
     std::uint32_t first_kb{};      // the size set as it was asked for
     std::uint32_t floor_kb{};      // and the map's own part of that, which it keeps (mesh_pool_policy.h, first_size)
     // The last look while the last map went, in bytes: what was free of how much, with that map's pool (`last_kb`, if it was
@@ -487,7 +488,7 @@ const mesh_pool::Card& mesh_pool_card() {
                 card.name.empty() ? std::string("an unknown card") : card.name, static_cast<double>(card.memory) / (1ull << 30));
         } else {
             dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
-                "Mesh streaming pool: the game's own 520 MB for San Van; for a custom map, what its meshes need, with room for "
+                "Mesh streaming pool: the game's own 520 MB, for a custom map what its meshes need, and with either room for "
                 "other players' skaters, at most half the video memory free as it loads{}, on {} ({:.1f} GB, {:.1f} GB shared, {:04x}:{:04x}).",
                 card.limited ? std::format(" and {} MB, its memory being the PC's RAM", mesh_pool::most_shared_kb / 1024) : std::string(),
                 card.name.empty() ? std::string("an unknown card") : card.name, static_cast<double>(card.memory) / (1ull << 30),
@@ -573,13 +574,13 @@ mesh_pool::policy::Memory mesh_pool_memory(const mesh_pool::Card& card, const me
             pool ? pool->whole_kb : mesh_pool_made_kb, mesh_pool::integrated(card), card.limited, pool.has_value()};
 }
 // Just before a level load is submitted (the pools are re-created at its start, from the setting):
-// for a custom map, what its meshes need and as much of the room for other players' skaters as there
-// is, at most half the video memory free now (first_size), or what its meshes need by the card's size
-// when the driver reports no budget (by_card_kb); the game's own for any other.
-// RESKATE_MESH_POOL_MB sets it for every load, and the launcher's setting for every custom map.
+// what the map's meshes need (the game's own size for its own maps) and as much of the room for other
+// players' skaters as there is, at most half the video memory free now (first_size), or what its meshes
+// need by the card's size when the driver reports no budget (by_card_kb).
+// RESKATE_MESH_POOL_MB and the launcher's setting each set it for every load.
 // Measured here, the map being left still holds its textures and meshes: from one custom map to the
 // next the pool came out smaller each time (1846 MB down to 1253 MB over five maps on an 8 GB
-// RTX 5050), until The Mashup loaded to a black screen (2026-10-17). So a custom map's pool is
+// RTX 5050), until The Mashup loaded to a black screen (2026-10-17). So the pool is
 // measured again while that map goes (mesh_pool_while_leaving). (Until 2026-12-28 that was done at
 // Starting level load. The game has made the pool by then, so every map kept the first size.)
 // Half of what was free went to every custom map, however few meshes it has: most of the maps
@@ -590,8 +591,8 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
     const auto& card = mesh_pool_card();
     std::uint32_t kb = mesh_pool::override_kb();
     std::string how = "RESKATE_MESH_POOL_MB";
-    if (!kb && custom) {
-        const auto bytes = mesh_pool_load.mesh_bytes = map_mesh_bytes(level);
+    if (!kb) {
+        const auto bytes = mesh_pool_load.mesh_bytes = custom ? map_mesh_bytes(level) : policy::own_map;
         // Under Wine on macOS (CrossOver / D3DMetal), the adapter's reported dedicated memory
         // (11.8 GB on a 16 GB Mac) is carved out of unified system RAM alongside macOS, Wine and
         // the game's own 11 to 12 GB commit; sizing a custom map's pool at 520 MB + 0.5x its
@@ -599,7 +600,8 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
         // than double the 520 MB base pool while saving 1.1 to 2.3 GB of unified RAM. A Steam Deck
         // is such a PC too, and gets the same. The 600 MB for other players come on top, within the
         // same 1,280 MB: a map with 53 MB of meshes gets up to 1,147 MB there instead of 547.
-        const auto needs = bytes ? std::format("its meshes {} MB, ", bytes >> 20) : std::string();
+        const auto needs = !custom ? std::string("one of the game's own maps, ")
+            : bytes ? std::format("its meshes {} MB, ", bytes >> 20) : std::string();
         if (const auto chosen = mesh_pool::player_kb()) {
             kb = chosen;
             how = needs + "the size set in the launcher";
@@ -622,24 +624,13 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
         }
     }
     // (How detailed it is follows as the size is settled: mesh_pool_settled.)
-    if (!kb) {
-        if (const auto chosen = mesh_pool::player_kb()) {
-            kb = chosen;
-            how = "the size set in the launcher";
-        } else {
-            // San Van and the game's other maps: its own, once a custom map has raised it.
-            if (!mesh_pool_size.wanted_kb) return;
-            kb = mesh_pool::stock_kb;
-            how = "not a custom map";
-        }
-    }
     mesh_pool_size.wanted_kb = mesh_pool_load.first_kb = kb;
     mesh_pool_load.stage = mesh_pool::policy::Stage::leaving;
     dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
         "Mesh streaming pool for this load: {} MB ({}).", kb / 1024, how);
     mesh_pool_size.put([](std::uint32_t size) { return set_mesh_pool(size, true); });
 }
-// The custom map's pool again, at each update while the last map goes: never below the map's own part of the first size
+// The pool again, at each update while the last map goes: never below the map's own part of the first size
 // (floor_kb), and never more than it needs with other players.
 // The last map's pool is still in use then, and the game knows its size, so what is left over once it is
 // gone is known too. That ends as the game gives it up, late in Starting server: from then on there is no telling whether
@@ -702,8 +693,8 @@ void mesh_pool_settled() {
             wanted_kb / 1024, mesh_pool_size.set_kb / 1024);
     // Again in any case: the graphics quality script may have set the game's own value since.
     mesh_pool_size.put([](std::uint32_t size) { return set_mesh_pool(size, true); });
-    // The last map has gone, so this is the new one's. (Of the game's own maps, and with RESKATE_MESH_POOL_MB, no meshes are
-    // known, and they have the game's own detail.)
+    // The last map has gone, so this is the new one's. (The game's own maps are never short of room, and with
+    // RESKATE_MESH_POOL_MB no meshes are known: they have the game's own detail.)
     lod_scale::lower(mesh_pool::policy::coarser_as_settled(mesh_pool_size, load.mesh_bytes, mesh_pool_card().limited),
                      "its meshes need more than its pool has room for");
     if (mesh_pool_size.set_kb) mesh_pool_made_kb = mesh_pool_size.set_kb;
@@ -1842,7 +1833,8 @@ void update_model(std::uintptr_t client, TickState& frame) {
            "\",\"selection\":" + dingosdk::world_description_json(selected) + "}");
     dingosdk::multiplayer::host_map_change(request->asset + "|" + request->lm_level);
     {
-        // A custom map gets the raised mesh streaming pool; San Van the game's own, or the player's size.
+        // A custom map gets a mesh streaming pool by its meshes; the game's own maps the game's size. Both with room for
+        // other players, or the player's size.
         bool custom = selected_level->custom;
         for (const auto& level : catalog.levels)
             if (!request->lm_level.empty() && equals(level.asset, request->lm_level)) custom = custom || level.custom;

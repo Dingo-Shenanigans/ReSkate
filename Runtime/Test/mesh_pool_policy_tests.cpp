@@ -1026,6 +1026,47 @@ void a_change_of_detail_that_fails() {
     check(apply() == Did::nothing, "and that is all");
 }
 
+// The game's own maps: its own pool for their meshes, and other players' room over it where that fits.
+void on_the_games_own_maps() {
+    constexpr std::uint64_t plenty = 18 * gb, budget = 7200 * mb;
+    const auto with = [](std::uint64_t free, std::uint32_t pool_mb, std::uint64_t left, bool limited = false) {
+        return Memory{budget, budget - free * mb, budget, left, pool_mb * 1024, false, limited};
+    };
+    constexpr auto all = stock_kb + players_kb;
+    for (const bool limited : {false, true}) {
+        check(map_kb(own_map, limited) == stock_kb, "their meshes need no more than the game gives them");
+        const auto roomy = first_size(own_map, with(3000, 544, plenty, limited));
+        check(roomy.kb == all && roomy.floor_kb == stock_kb, "all of the other players' room");
+    }
+    // However much is free: not half of it, as on a custom map whose meshes are not known.
+    const Memory big{24 * gb, 2 * gb, 24 * gb, 64 * gb, whole(stock_kb), false, false};
+    check(first_size(own_map, big).kb == all && first_size(0, big).kb > all, "no more than that on a big card");
+    // Beside a big custom map's pool: what fits, and all of it once there is room, or none again.
+    const auto part = first_size(own_map, with(900, 1600, plenty));
+    check(part.kb == (900 - 128) * 1024 && part.floor_kb == stock_kb, "a part");
+    check(next_size(part.floor_kb, part.kb, own_map, with(1500, 1600, plenty)) == all, "all of it as the last map goes");
+    check(next_size(part.floor_kb, part.kb, own_map, with(300, 1600, plenty)) == stock_kb, "or taken back");
+    check(first_size(own_map, with(300, 544, plenty)).kb == stock_kb, "a full card: the game's own");
+    check(first_size(own_map, with(3000, 544, 1 * gb)).kb == stock_kb, "RAM and page file full: the game's own");
+    // Integrated graphics with little RAM free: nothing is taken from the page file for other players.
+    check(first_size(own_map, {4 * gb, 4 * gb, 7 * gb, 6 * gb, whole(stock_kb), true, false}).kb == stock_kb, "integrated graphics");
+    // No budget reported: the game's own, however big the card, until there is one.
+    check(by_card_kb(most_kb, own_map, false) == stock_kb && by_card_kb(0, own_map, false) == stock_kb, "by the card's size");
+    const auto late = late_floor_kb(stock_kb, own_map, with(3000, 544, plenty));
+    check(late == stock_kb && next_size(late, stock_kb, own_map, with(3000, 544, plenty)) == all, "a budget that comes late");
+    // Their detail stays the game's, whatever pool there is: not taken, not seen, or smaller by the level's own data.
+    for (const std::uint32_t kb : {0u, 300u * 1024, stock_kb, all})
+        check(!short_of_room(kb, own_map, false) && !short_of_room(kb, own_map, true), "never coarser");
+    check(!coarser_as_settled(PoolSize{all, stock_kb, false}, own_map, false), "nor when the game did not take the size");
+    for (std::uint64_t free = 0; free < 7200; free += 53)
+        for (const std::uint32_t pool_mb : {0u, 544u, 1600u, 3608u}) {
+            const auto now = with(free, pool_mb, plenty);
+            const auto kb = first_size(own_map, now).kb;
+            check(kb >= stock_kb && kb <= all, "within its bounds");
+            check(kb == stock_kb || kb * 1024ull + spare <= free * mb, "more than the game's own only where it fits beside the last pool");
+        }
+}
+
 // When that is measured, by the states a client goes through (client_state.h).
 void when_it_is_measured() {
     for (unsigned state = 0; state <= 26; ++state) {
@@ -1074,6 +1115,7 @@ int main() {
         the_last_pool_is_not_seen_any_more();
         the_new_pool_is_looked_for();
         a_change_of_detail_that_fails();
+        on_the_games_own_maps();
         when_it_is_measured();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "mesh pool policy: %s\n", error.what());
