@@ -1076,6 +1076,42 @@ void memory_that_goes_while_waiting_for_the_server() {
     check(manual.kb == 1600 * 1024 && chosen.asked == 0, "the launcher's and the environment's size are left alone");
 }
 
+// The last pool was readable at settlement. The next read can fail before we ever see it reach zero.
+void the_last_pool_becomes_unreadable_while_waiting() {
+    for (const bool empty : {true, false}) {
+        const auto after = [empty](std::uint64_t free) {
+            auto now = card_with(free, empty ? 0 : 544);   // 544 is only a guess if the read failed
+            now.pool_seen = empty;
+            return now;
+        };
+        for (const auto meshes : {700 * mb, own_map}) {
+            Game game{{}};
+            Load run(game, meshes, card_with(4500, 544));
+            run.update(game, waiting_for_server);
+            check(game.kb == with_players_kb(map_kb(meshes, false), false), "all the room for players at settlement");
+            run.update(game, waiting_for_server, after(700));
+            const auto reduced = meshes == own_map ? stock_kb : 572u * 1024;
+            check(game.kb == reduced, "only what still fits while waiting");
+            for (const auto free : {1700, 4500}) {
+                run.update(game, waiting_for_server, after(free));
+                check(game.kb == reduced, "a failed read cannot undo a cut made while waiting");
+            }
+            run.update(game, waiting_for_server, card_with(4500, 544));
+            check(game.kb == reduced, "reading a pool again does not restore the lost room");
+            game.make_pool();
+            run.update(game, starting_level_load);
+            check(game.pool_kb == reduced && game.coarse() == (meshes != own_map), "the smaller pool and its detail");
+        }
+        // When the old heap alone was in the way, the map can still regain full detail.
+        Game tight{{}};
+        Load run(tight, 700 * mb, card_with(1500, 1896));
+        run.update(tight, waiting_for_server);
+        check(tight.kb == 1372 * 1024 && tight.coarse(), "only the old heap limits the map");
+        run.update(tight, waiting_for_server, after(3396));
+        check(tight.kb == map_kb(700 * mb, false) && !tight.coarse(), "only the map's own part comes back");
+    }
+}
+
 // Asking the driver again is what takes time, so RAM and page file count at every update without it.
 void ram_counts_between_two_tries_of_the_driver() {
     constexpr std::uint64_t meshes = 700 * mb;
@@ -1726,6 +1762,7 @@ int main() {
         the_last_budget_before_the_new_pool();
         when_the_heap_is_gone();
         memory_that_goes_while_waiting_for_the_server();
+        the_last_pool_becomes_unreadable_while_waiting();
         ram_counts_between_two_tries_of_the_driver();
         a_size_that_was_short_for_a_reason_that_ended();
         the_map_keeps_its_part_as_the_heap_goes();

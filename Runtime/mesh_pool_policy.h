@@ -144,14 +144,15 @@ struct Memory {
     }
 };
 
-// Once the game gives up the old heap there is no more to count on from it for this load,
-// even if the next read fails. The GPU may still be using it.
+// Once the game gives up the old heap there is no more to count on from it for this load.
+// After settlement a failed read can hide that handoff. Treat it as an empty pool from then on
+// so a later reading cannot undo a reduction made while waiting for the server.
 struct LastPool {
     bool released{};
     std::uint32_t held_kb{};   // what it took when it was last seen, 0 when it never was
-    constexpr Memory observe(Memory now) noexcept {
+    constexpr Memory observe(Memory now, bool settled = false) noexcept {
         if (!released && now.pool_seen && now.pool_kb) held_kb = now.pool_kb;
-        if (now.pool_seen && !now.pool_kb) released = true;
+        if (now.pool_seen ? !now.pool_kb : settled) released = true;
         if (released) {
             now.pool_seen = true;
             now.pool_kb = 0;
@@ -273,7 +274,7 @@ struct Sizing {
     }
     // At each look from then on. `settled`: the size has been settled, and this only checks that it still fits.
     constexpr std::uint32_t next(std::uint32_t current_kb, Memory now, bool settled) noexcept {
-        now = last_pool.observe(now);
+        now = last_pool.observe(now, settled);
         const auto needs = map_kb(mesh_bytes, now.limited);
         const auto own_kb = map_part_kb(current_kb, mesh_bytes, now.limited);
         if (!now.reported) {
