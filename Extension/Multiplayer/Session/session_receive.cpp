@@ -1199,7 +1199,8 @@ void networking(Session &s, const NativeFrame &local, std::uint64_t now) {
         const bool fetching_from_host = s.mode == Mode::join && p.member.id == s.host_id &&
             s.map_fetch_deadline && !map_fetch_policy::expired(s.map_fetch_deadline, now);
         if (p.handshaken && (s.travelling || p.travel_since)) {
-            if (p.travel_since && now - p.travel_since > map_fetch_policy::map_load_us) {
+            const auto local_since = fetching_from_host && s.travelling ? s.travel_started : 0;
+            if (map_fetch_policy::travel_expired(p.travel_since, local_since, now)) {
                 disconnect(s, p.member.id, "A player could not finish loading the new map.");
                 if (s.mode == Mode::off) return;
             }

@@ -47,6 +47,16 @@ int main() {
             require(policy::host_expired(origin, overall) == policy::expired(overall, overall),
                 "host and downloader share duration");
         }
+        // The party was dropped 360.021 s after the world change. The map was still being applied.
+        constexpr auto start = 10000000ull, fetching = start + 359520000, accepted = start + 383171000;
+        require(policy::travel_expired(start, 0, start + 360021000), "ordinary travel keeps its limit");
+        require(!policy::travel_expired(start, fetching, start + 360021000), "the download is still active");
+        require(!policy::travel_expired(start, accepted, accepted + policy::map_load_us), "full load time after download");
+        require(policy::travel_expired(start, accepted, accepted + policy::map_load_us + 1), "native load is bounded");
+        require(!policy::travel_expired(0, start, accepted), "no timer on a peer who arrived");
+        require(!policy::travel_expired(accepted, start, accepted + 1), "a newer peer timer wins");
+        require(!policy::travel_expired(start, accepted, fetching), "no clock underflow");
+
         constexpr auto host_clock = 90000000000000ull;
         constexpr auto client_clock = 700000000000ull;
         for (const auto elapsed : std::array{

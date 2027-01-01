@@ -2720,6 +2720,7 @@ struct TravelSimulation {
     std::vector<std::string> current, queued;
     std::vector<bool> ready;
     std::vector<unsigned> loads;
+    bool fetching{};
     static inline TravelSimulation *active{};
     static inline std::size_t node{};
     const std::string beach = "Levels/Root/Root|Levels/Beach/Beach";
@@ -2743,6 +2744,7 @@ struct TravelSimulation {
     }
     static MapLoadResult loader(std::string_view destination, bool submitted, std::string &) {
         if (submitted) return MapLoadResult::waiting;
+        if (active->fetching) return MapLoadResult::missing;
         active->queued[node] = destination;
         active->ready[node] = false;
         ++active->loads[node];
@@ -2813,6 +2815,36 @@ void travel_checks() {
         check(!decode(std::span(encoded.data(), i)), "Truncated transition accepted");
     encoded[packet_header_size + 32] = 2;
     check(!decode(encoded), "Invalid transition flag accepted");
+    {
+        // A member who is already in the room fetches the next map. This path has
+        // a handshaken host peer, unlike the initial download in map_checks.
+        TravelSimulation test(2);
+        auto &host = *test.sim.nodes[0], &guest = *test.sim.nodes[1];
+        map_package_lookup.store(+[](std::string_view) { return std::string("Team-Map-1.0.0"); });
+        test.fetching = true;
+        begin_host_world(host, test.city, test.sim.now);
+        test.current[0] = test.city;
+        test.run(60);
+        const auto deadline = guest.map_fetch_deadline;
+        const auto *peer = find_peer(guest, guest.host_id);
+        check(deadline && guest.travelling && guest.fetching_since && peer && peer->handshaken,
+              "The joined guest did not start fetching the new map");
+        // Keep exchanging readiness messages for longer than the six-minute load limit.
+        for (unsigned seconds = 0; seconds < 380; seconds += 4) {
+            test.sim.now += 4 * map_fetch_policy::second_us;
+            test.run(1);
+        }
+        test.connected();
+        check(guest.map_fetch_deadline == deadline && !test.loads[1], "Fetching extended the deadline or loaded early");
+        test.fetching = false;
+        test.run(25);
+        check(guest.map_fetch_deadline == deadline && test.loads[1] == 1, "Downloaded map was not queued exactly once");
+        test.finish(1);
+        test.run(60);
+        test.connected();
+        check(!guest.travelling && !guest.map_fetch_deadline, "Completed travel kept the download deadline");
+        map_package_lookup.store(nullptr);
+    }
     for (const unsigned count : {2U, 8U}) {
         TravelSimulation test(count);
         auto &host = *test.sim.nodes[0];
