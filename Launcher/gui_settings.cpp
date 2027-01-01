@@ -240,6 +240,8 @@ void store_game_settings(Ui& ui) {
     try {
         // (...\ReSkate\Game\Skate\data -> ...\ReSkate\game-settings-backup)
         game::save(pages.saved, changes, game::save_root().parent_path().parent_path().parent_path() / L"game-settings-backup");
+        if (changes.find(game::options_key) != changes.end())
+            game::clear_stale_tier_cache(game::save_root(), &pages.values);
         pages.saved.values = pages.values;
         pages.error.clear();
     } catch (const std::exception& failure) {
@@ -352,7 +354,8 @@ void game_settings_page(Ui& ui, std::string_view page, bool running) {
 
 // Settings > GRAPHICS, under the display settings: the game's graphics options, which it
 // saves together as one text.
-void graphics_options(Ui& ui, bool running) {
+void graphics_options(Launcher& launcher, Ui& ui, bool running) {
+    auto& settings = launcher.settings();
     auto& pages = ui.game;
     const auto text = pages.values.find(game::options_key);
     if (text == pages.values.end() || !std::holds_alternative<std::string>(text->second)) return;
@@ -429,6 +432,53 @@ void graphics_options(Ui& ui, bool running) {
             end_row();
         }
         ImGui::EndDisabled();
+        if (std::string_view(setting.name) == "Target Framerate") {
+            static int monitor_hz = 60;
+            static ULONGLONG last_hz_probe_ms = 0;
+            const ULONGLONG now_ms = GetTickCount64();
+            if (last_hz_probe_ms == 0 || now_ms - last_hz_probe_ms >= 1000) {
+                last_hz_probe_ms = now_ms;
+                const HWND hwnd = GetActiveWindow();
+                const HMONITOR mon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+                MONITORINFOEXW info{};
+                info.cbSize = sizeof(info);
+                DEVMODEW dm{};
+                dm.dmSize = sizeof(dm);
+                if (mon && GetMonitorInfoW(mon, &info) &&
+                    EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+                    dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 1000) {
+                    monitor_hz = static_cast<int>(dm.dmDisplayFrequency);
+                } else if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) &&
+                           dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 1000) {
+                    monitor_hz = static_cast<int>(dm.dmDisplayFrequency);
+                }
+            }
+            const auto cap_label = [&](int cap) -> std::string {
+                if (cap == 0) return "Off (use game setting)";
+                if (cap == -1) return std::format("Match monitor ({} Hz)", monitor_hz);
+                return std::format("{} FPS", cap);
+            };
+            if (begin_row("ReSkate frame rate cap",
+                    "Caps FPS above 60 or matches your monitor. Automatically sets the game limit above to Unlimited.",
+                    nullptr)) {
+                if (ImGui::BeginCombo("##reskate_fps_cap", cap_label(settings.fps_cap).c_str())) {
+                    for (const int cap : launcher_fps_caps) {
+                        if (ImGui::Selectable(cap_label(cap).c_str(), settings.fps_cap == cap) && settings.fps_cap != cap) {
+                            settings.fps_cap = cap;
+                            launcher.save();
+                            if (cap != 0) {
+                                if (auto* target = value_of("Target Framerate")) {
+                                    *target = "target_uncapped_present_tltr";
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                end_row();
+            }
+        }
     }
     if (category) end_group();
     ImGui::EndDisabled();
@@ -917,7 +967,7 @@ void settings_window(Launcher& launcher, const Fonts& fonts, ImVec2 size, Ui& ui
         if (!game_ready) return;
         const std::string_view page = page_names[static_cast<std::size_t>(index)];
         game_settings_page(ui, page, running);
-        if (page == "GRAPHICS") graphics_options(ui, running);
+        if (page == "GRAPHICS") graphics_options(launcher, ui, running);
     };
     const auto draw_page = [&](int index) {
         switch (index) {

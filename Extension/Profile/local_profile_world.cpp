@@ -1,6 +1,7 @@
 #include "Engine/Core/Log/logging.h"
 #include "runtime_internal.h"
 #include "Extension/Rendering/local_graphics_controls.h"
+#include "Extension/Rendering/performance_presets.h"
 #include "Extension/World/local_park_rotation.h"
 #include "Extension/World/local_population_controls.h"
 #include "Extension/World/local_world_controls.h"
@@ -18,6 +19,8 @@ void update_local_graphics_controls() noexcept {
     PreserveError preserve;
     try { update_graphics_controls(); }
     catch (...) { dingosdk::logging::event(dingosdk::logging::Channel::profile, "{\"event\":\"graphics_controls_update_failed\"}"); }
+    try { perf_presets::tick(); }
+    catch (...) { dingosdk::logging::event(dingosdk::logging::Channel::profile, "{\"event\":\"perf_presets_update_failed\"}"); }
 }
 bool set_local_graphics_control(std::string_view key, int value) {
     auto& s = local_runtime(); auto& r = graphics_runtime();

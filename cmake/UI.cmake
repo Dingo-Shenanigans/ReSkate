@@ -73,6 +73,7 @@ add_library(dingosdk_overlay STATIC
     Extension/Rendering/world_detail.cpp
     Extension/Rendering/sun_shadow.cpp
     Extension/Rendering/world_views.cpp
+    Extension/Rendering/frame_limiter.cpp
     Extension/UI/Overlay/shader_choices.cpp
     Extension/UI/Overlay/viewmodel.cpp
     Extension/UI/Overlay/viewmodel_model.cpp
