@@ -5,6 +5,7 @@
 #include "Extension/UI/Overlay/loading_cover.h"
 #include "Extension/Rendering/plugin_effects.h"
 #include "runtime_internal.h"
+#include "mesh_detail.h"
 #include "mesh_pool_policy.h"
 #include "Engine/Game/Build/20260929/mesh_pool.h"
 #include "Extension/Customization/developer_hoodie.h"
@@ -281,9 +282,10 @@ void apply_streaming_settings() {
 // game's value. Cards of up to 12 GB stop at 2 GiB: a quarter was 3 GiB of a 12 GB card, and
 // with a big map and texture mods on top the game ran out of video memory (E_OUTOFMEMORY from
 // CreateCommittedResource on an RTX 4070 SUPER, 2026-10-04).
-// Since 2026-10-17 it is raised only for a custom map's load (mesh_pool_for_load): San Van fits
-// the game's own pool, unless the player chose a size (player_kb). And it is sized from the video memory free for it, not from
-// the card: raised on every map by the card's size, 8 GB cards ran out of video memory creating
+// From 2026-10-17 it was raised only for a custom map's load (mesh_pool_for_load): San Van fits
+// the game's own pool. Since 2026-12-31 the game's own maps get room for other players' skaters over
+// that, where it is free (mesh_pool_policy.h, players_kb), or the size the player chose (player_kb).
+// And it is sized from the video memory free for it, not from the card: raised on every map by the card's size, 8 GB cards ran out of video memory creating
 // the 2 GB pool itself (E_OUTOFMEMORY from CreateHeap, the game's DirectX error box, on an RTX 4060
 // and an RX 7600). The card's size (size_kb) is only the fallback for a driver that reports no
 // budget.
@@ -384,7 +386,7 @@ IDXGIAdapter3* adapter_of(const Card& card) {
     return found;
 }
 std::optional<Budget> budget_of(const Card& card) {
-    // Kept for as long as it answers: the budget is looked at in every update while a map goes (mesh_pool_while_leaving), and
+    // Kept for as long as it answers: the budget is looked at in every update while a map goes (mesh_pool_measure), and
     // finding the adapter takes a new DXGI factory, made through the overlay's hook. (Client thread.)
     static IDXGIAdapter3* adapter{};
     static LUID luid{};
@@ -407,7 +409,8 @@ std::optional<Budget> budget_of(const Card& card) {
     // the adapter's memory instead.
     if (result && card.memory >= integrated_below)
         result->budget = (std::min)(result->budget, card.memory);
-    if (MEMORYSTATUSEX status{sizeof(status)}; result && card.memory < integrated_below && GlobalMemoryStatusEx(&status)) {
+    if (MEMORYSTATUSEX status{sizeof(status)}; result && card.memory < integrated_below && !under_macos_wine() &&
+        GlobalMemoryStatusEx(&status)) {
         const auto spare = (std::min)(status.ullAvailPhys, status.ullAvailPageFile);
         const auto room = spare > policy::kept_free ? spare - policy::kept_free : 0;
         result->budget = (std::min)(result->budget, result->usage + room);
@@ -415,7 +418,7 @@ std::optional<Budget> budget_of(const Card& card) {
     return result;
 }
 // What the PC's RAM and page file have left together, in bytes: what the process can still commit. 0 when Windows
-// does not say.
+// does not say. On a Mac Wine may give only the free pages (budget_of), which is less than there is.
 std::uint64_t ram_and_page_file_left() {
     MEMORYSTATUSEX status{sizeof(status)};
     return GlobalMemoryStatusEx(&status) ? status.ullAvailPageFile : 0;
@@ -445,26 +448,29 @@ std::uint32_t size_kb(std::uint64_t memory) {
 }
 }
 // What the pool should be for the level loading or loaded now: 0 until a load asks (the game's
-// own value is left alone), then a custom map's size, the game's own for any other.
-std::uint32_t mesh_pool_wanted_kb = 0;
-// What the pool in use takes, for when the game's own numbers cannot be read (mesh_pool::in_use).
+// own value is left alone). And what the game took of that last.
+mesh_pool::policy::PoolSize mesh_pool_size;
+// What the pool in use takes, for when the game's own numbers cannot be read (mesh_pool::in_use). By the setting it is only a
+// guess: the game may have made another one, so the other players' room does not count on it (mesh_pool_policy.h, first_size).
 std::uint32_t mesh_pool_made_kb = mesh_pool::stock_kb;
 // The load asked for last, as far as its pool goes.
 struct MeshPoolLoad {
     mesh_pool::policy::Stage stage{};
-    bool by_budget{};              // sized from what is free, so measured again while the last map goes
-    std::uint64_t mesh_bytes{};    // the map's own meshes, 0 when not known
+    bool automatic{};              // of no size that was chosen: measured again while the last map goes
+    mesh_pool::policy::BudgetRetry retry{};
+    // With the map's own meshes, every level of detail (reskate-map-meshes.json), 0 when not known, own_map for the game's own
+    // maps.
+    mesh_pool::policy::Sizing sizing{};
     std::uint32_t first_kb{};      // the size set as it was asked for
-    // The last look while the last map went, in bytes: what was free of how much, with that map's pool (`last_kb`) still
-    // in use, and what RAM and page file had left.
+    std::uint32_t settled_kb{};    // and as it was settled, 0 before that and once it is final
+    // The last look while the last map went, in bytes: what was free of how much, with that map's pool (`last_kb`, if it was
+    // `last_seen`) still in use, and what RAM and page file had left.
     std::uint64_t free{}, budget{}, left{};
     std::uint32_t last_kb{};
+    bool looked{}, last_seen{};
+    mesh_pool::policy::PoolLook new_pool{};
 };
 MeshPoolLoad mesh_pool_load;
-// The most the custom map loading needs: the game's own pool and half as much again as its own
-// meshes take, every level of detail (the merge measures them: reskate-map-meshes.json). 0 when
-// that is not known, and half of what is free is all there is to go by.
-std::uint32_t mesh_pool_map_kb = 0;
 const mesh_pool::Card& mesh_pool_card() {
     static mesh_pool::Card card;
     static LUID last_render{};
@@ -482,8 +488,8 @@ const mesh_pool::Card& mesh_pool_card() {
                 card.name.empty() ? std::string("an unknown card") : card.name, static_cast<double>(card.memory) / (1ull << 30));
         } else {
             dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
-                "Mesh streaming pool: the game's own 520 MB for San Van; for a custom map, what its meshes need, "
-                "at most half the video memory free as it loads{}, on {} ({:.1f} GB, {:.1f} GB shared, {:04x}:{:04x}).",
+                "Mesh streaming pool: the game's own 520 MB, for a custom map what its meshes need, and with either room for "
+                "other players' skaters, at most half the video memory free as it loads{}, on {} ({:.1f} GB, {:.1f} GB shared, {:04x}:{:04x}).",
                 card.limited ? std::format(" and {} MB, its memory being the PC's RAM", mesh_pool::most_shared_kb / 1024) : std::string(),
                 card.name.empty() ? std::string("an unknown card") : card.name, static_cast<double>(card.memory) / (1ull << 30),
                 static_cast<double>(card.facts.shared) / (1ull << 30), card.facts.vendor, card.facts.device);
@@ -492,7 +498,7 @@ const mesh_pool::Card& mesh_pool_card() {
     return card;
 }
 // Whether it is set now. `now_or_never`: a load needs it, so the log says when it is not. `quietly`: one of several sizes in
-// a row, of which the log gets the last (mesh_pool_settled).
+// a row, of which the log gets the last (mesh_pool_settled, mesh_pool_final).
 bool set_mesh_pool(std::uint32_t kb, bool now_or_never, bool quietly = false) {
     static std::string last_result;
     try {
@@ -527,201 +533,232 @@ std::uint64_t map_mesh_bytes(std::string_view level) {
         return 0;
     }
 }
-// Mesh.GlobalLodScale, which the graphics quality sets (1 to 1.5) and multiplies the distances a
-// mesh changes to a coarser level of detail at: lowered to 1 while a custom map's meshes do not
-// fit the room the card has, so coarser levels take over sooner and less of the map has to be in
-// the pool at once. The game's value is put back for the next map that fits.
+// How detailed a custom map's meshes are, by whether they fit the pool there is for them (mesh_detail.h).
 namespace lod_scale {
 constexpr char setting[] = "Mesh.GlobalLodScale";
-constexpr float lowered_value = 1.0F;
-std::optional<std::string> saved;   // the game's value while ours is set
-float value_of(const std::string& text) {
-    const auto at = text.find_first_of("0123456789.");
-    return at == std::string::npos ? 0.0F : std::strtof(text.c_str() + at, nullptr);
-}
-void lower(bool wanted, std::string_view why) {
+dingosdk::mesh_detail::Detail wanted;
+std::string reason;   // why it is lowered
+// Also every 2 seconds: a change that failed is made then, and ours goes on again when the quality script has set the
+// game's value, as it does whenever settings are applied.
+void apply() {
+    using Did = dingosdk::mesh_detail::Detail::Did;
+    static bool failing = false;   // the log says so once
     try {
-        if (wanted && !saved) {
-            const auto current = dingosdk::named_setting_value(setting);
-            if (!current || value_of(*current) <= lowered_value) return;
-            if (dingosdk::change_named_setting(setting, "1", false).starts_with("error: ")) return;
-            saved = *current;
+        const auto [did, value] = wanted.apply(
+            [] { return dingosdk::named_setting_value(setting); },
+            [](const std::string& to) { return !dingosdk::change_named_setting(setting, to, false).starts_with("error: "); });
+        if (did == Did::lowered)
             dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
-                "Mesh detail: coarser levels from nearer for this map ({} {} -> 1): {}.", setting, *current, why);
-        } else if (!wanted && saved) {
-            (void)dingosdk::change_named_setting(setting, *saved, false);
+                "Mesh detail: coarser levels from nearer for this map ({} {} -> {}): {}.", setting, value,
+                dingosdk::mesh_detail::lowered_text, reason);
+        else if (did == Did::restored)
             dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
-                "Mesh detail: {} back to {}.", setting, *saved);
-            saved.reset();
-        }
+                "Mesh detail: {} back to {}.", setting, value);
+        else if (did == Did::failed && !failing)
+            dingosdk::logging::log(dingosdk::logging::Level::warning, dingosdk::logging::Channel::runtime,
+                "Mesh detail: {} could not be {} yet, so that is tried again.", setting,
+                wanted.coarser ? "lowered for this map" : "put back to the game's own value");
+        failing = did == Did::failed;
     } catch (...) {}
 }
-// While lowered: the quality script sets the game's value again whenever settings are applied;
-// that is the value to put back, and ours goes on again.
-void keep() {
-    if (!saved) return;
-    try {
-        if (const auto current = dingosdk::named_setting_value(setting); current && value_of(*current) != lowered_value) {
-            saved = *current;
-            (void)dingosdk::change_named_setting(setting, "1", false);
-        }
-    } catch (...) {}
+void lower(bool coarser, std::string_view why) {
+    wanted.coarser = coarser;
+    if (coarser) reason = why;
+    apply();
 }
 }
-// For a custom map with a budget: what it needs, at most half of what is free once the pool in use, which takes
-// `current_kb`, has been given back. On integrated graphics at least integrated_kb, by what RAM and page file have left.
-std::uint32_t custom_pool_kb(const mesh_pool::Card& card, const mesh_pool::Budget& budget, std::uint32_t current_kb, std::uint64_t left) {
-    namespace policy = mesh_pool::policy;
-    // (A limited card's limit is also that of a map whose meshes are not known.)
-    const auto free = (std::min)(policy::half_free_kb(budget.budget, budget.usage, current_kb),
-                                 card.limited ? mesh_pool::most_shared_kb : mesh_pool::most_kb);
-    const auto kb = mesh_pool_map_kb ? (std::min)(free, mesh_pool_map_kb) : free;
-    if (!mesh_pool::integrated(card)) return kb;
-    return (std::max)(kb, policy::integrated_kb(mesh_pool_load.mesh_bytes, current_kb,
-                                                policy::half_free_kb(budget.reported, budget.usage, current_kb), left));
+// The memory there is now, with the pool in use as the game says, or what it was thought to take when that cannot be read.
+mesh_pool::policy::Memory mesh_pool_memory(const mesh_pool::Card& card, const mesh_pool::Budget& budget,
+                                           const std::optional<mesh_pool::Pool>& pool) {
+    return {budget.budget, budget.usage, budget.reported, mesh_pool::ram_and_page_file_left(),
+            pool ? pool->whole_kb : mesh_pool_made_kb, mesh_pool::integrated(card), card.limited, pool.has_value(),
+            under_macos_wine()};
 }
-// Whether a size leaves the custom map short of room, which brings the coarser levels of detail in sooner.
-bool short_of_room(std::uint32_t kb) { return mesh_pool_map_kb && kb < mesh_pool_map_kb; }
 // Just before a level load is submitted (the pools are re-created at its start, from the setting):
-// for a custom map, what its meshes need (mesh_pool_map_kb), at most half the video memory free
-// now (or by the card's size when the driver reports no budget); the game's own for any other.
-// RESKATE_MESH_POOL_MB sets it for every load, and the launcher's setting for every custom map.
+// what the map's meshes need (the game's own size for its own maps) and as much of the room for other
+// players' skaters as there is, at most half the video memory free now (first_size), or what its meshes
+// need by the card's size when the driver reports no budget (by_card_kb, both in Sizing::first).
+// RESKATE_MESH_POOL_MB and the launcher's setting each set it for every load.
 // Measured here, the map being left still holds its textures and meshes: from one custom map to the
 // next the pool came out smaller each time (1846 MB down to 1253 MB over five maps on an 8 GB
-// RTX 5050), until The Mashup loaded to a black screen (2026-10-17). So a custom map's pool is
-// measured again while that map goes (mesh_pool_while_leaving). (Until 2026-12-28 that was done at
+// RTX 5050), until The Mashup loaded to a black screen (2026-10-17). So the pool is
+// measured again while that map goes (mesh_pool_measure). (Until 2026-12-28 that was done at
 // Starting level load. The game has made the pool by then, so every map kept the first size.)
 // Half of what was free went to every custom map, however few meshes it has: most of the maps
 // measured had 25 to 70 MB of meshes, and reserved 1 to 2 GB of the card for them.
 void mesh_pool_for_load(bool custom, std::string_view level) {
+    namespace policy = mesh_pool::policy;
     mesh_pool_load = {};
-    mesh_pool_map_kb = 0;
     const auto& card = mesh_pool_card();
     std::uint32_t kb = mesh_pool::override_kb();
     std::string how = "RESKATE_MESH_POOL_MB";
-    if (!kb && custom) {
-        const auto bytes = mesh_pool_load.mesh_bytes = map_mesh_bytes(level);
+    if (!kb) {
+        const auto bytes = mesh_pool_load.sizing.mesh_bytes = custom ? map_mesh_bytes(level) : policy::own_map;
         // Under Wine on macOS (CrossOver / D3DMetal), the adapter's reported dedicated memory
         // (11.8 GB on a 16 GB Mac) is carved out of unified system RAM alongside macOS, Wine and
         // the game's own 11 to 12 GB commit; sizing a custom map's pool at 520 MB + 0.5x its
         // all-LOD mesh bytes (up to 1,280 MB instead of 3,584 MB) gives heavy custom maps more
         // than double the 520 MB base pool while saving 1.1 to 2.3 GB of unified RAM. A Steam Deck
-        // is such a PC too, and gets the same.
-        if (bytes) mesh_pool_map_kb = mesh_pool::policy::map_kb(bytes, card.limited);
-        const auto needs = bytes ? std::format("its meshes {} MB, ", bytes >> 20) : std::string();
+        // is such a PC too, and gets the same. The 600 MB for other players come on top, within the
+        // same 1,280 MB: a map with 53 MB of meshes gets up to 1,147 MB there instead of 547.
+        const auto needs = !custom ? std::string("one of the game's own maps, ")
+            : bytes ? std::format("its meshes {} MB, ", bytes >> 20) : std::string();
         if (const auto chosen = mesh_pool::player_kb()) {
             kb = chosen;
             how = needs + "the size set in the launcher";
-        } else if (const auto budget = mesh_pool::budget_of(card)) {
-            mesh_pool_load.by_budget = true;
+        } else {
+            const auto budget = mesh_pool::budget_of(card);
             const auto pool = mesh_pool::in_use();
-            const auto left = mesh_pool::ram_and_page_file_left();
-            kb = custom_pool_kb(card, *budget, pool ? pool->whole_kb : mesh_pool_made_kb, left);
-            const auto whose_memory = mesh_pool::integrated(card)
-                ? std::format("integrated graphics with {} MB of RAM and page file left, ", left >> 20) : std::string();
-            how = std::format("{}{}{} MB free of a {} MB budget", needs, whose_memory,
-                              (budget->budget - (std::min)(budget->budget, budget->usage)) >> 20, budget->budget >> 20);
-        } else {
-            kb = (std::max)(mesh_pool::size_kb(card.memory), mesh_pool::stock_kb);
-            if (mesh_pool_map_kb) kb = (std::min)(kb, mesh_pool_map_kb);
-            how = needs + "no budget reported: by the card's size";
+            const auto now = mesh_pool_memory(card, budget.value_or(mesh_pool::Budget{}), pool);
+            mesh_pool_load.automatic = true;
+            mesh_pool_load.retry.missing = !budget;
+            kb = mesh_pool_load.sizing.first(now, mesh_pool::size_kb(card.memory));
+            if (budget) {
+                const auto whose_memory = now.integrated
+                    ? std::format("integrated graphics with {} MB of RAM and page file left, ", now.left >> 20) : std::string();
+                how = std::format("{}{}{} MB free of a {} MB budget{}", needs, whose_memory,
+                                  (budget->budget - (std::min)(budget->budget, budget->usage)) >> 20, budget->budget >> 20,
+                                  pool ? "" : ", the last map's pool not readable");
+            } else {
+                how = needs + "no budget reported: by the card's size and available RAM and page file";
+            }
         }
     }
-    lod_scale::lower(mesh_pool_load.by_budget && short_of_room(kb), "its meshes need more than the card has room for");
-    if (!kb) {
-        if (const auto chosen = mesh_pool::player_kb()) {
-            kb = chosen;
-            how = "the size set in the launcher";
-        } else {
-            // San Van and the game's other maps: its own, once a custom map has raised it.
-            if (!mesh_pool_wanted_kb) return;
-            kb = mesh_pool::stock_kb;
-            how = "not a custom map";
-        }
-    }
-    mesh_pool_wanted_kb = mesh_pool_load.first_kb = kb;
+    // (How detailed it is follows as the size is settled: mesh_pool_settled.)
+    mesh_pool_size.wanted_kb = mesh_pool_load.first_kb = kb;
     mesh_pool_load.stage = mesh_pool::policy::Stage::leaving;
     dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
         "Mesh streaming pool for this load: {} MB ({}).", kb / 1024, how);
-    set_mesh_pool(kb, true);
+    mesh_pool_size.put([](std::uint32_t size) { return set_mesh_pool(size, true); });
 }
-// The custom map's pool again, at each update while the last map goes: never below the first size, and never more than
-// the map needs. The last map's pool is still in use then, and the game knows its size, so what is left over once it is
-// gone is known too. That ends as the game gives it up, late in Starting server: from then on there is no telling whether
-// it still counts (Engine/Game/Build/20260929/mesh_pool.h). By that time the rest of the last map has gone: in the logs
-// looked at, on an 8 GB card, 0.1 to 0.2 s before that state ended.
-void mesh_pool_while_leaving() {
+// Check that even the map's own part still fits, for as long as the game has not made the new pool: at every update up to the
+// last one in Waiting for server. Late in Starting server the game gives up the heap, but the GPU can still hold it
+// (Engine/Game/Build/20260929/mesh_pool.h). Keep checking what fits then (mesh_pool_policy.h, Sizing).
+void mesh_pool_measure(mesh_pool::policy::Step action, std::uint64_t now_ms) {
     auto& load = mesh_pool_load;
-    if (!load.by_budget) return;
     const auto pool = mesh_pool::in_use();
-    if (!pool || !pool->whole_kb) return;
     const auto& card = mesh_pool_card();
-    const auto budget = mesh_pool::budget_of(card);
-    if (!budget) return;
-    // (An integrated GPU's budget is limited to the RAM that is free, budget_of. RAM that is full makes room into the page
-    // file: for whether both pools fit, `left` stands for that.)
-    load.budget = mesh_pool::integrated(card) ? budget->reported : budget->budget;
-    load.free = load.budget - (std::min)(load.budget, budget->usage);
-    load.left = mesh_pool::ram_and_page_file_left();
-    load.last_kb = pool->whole_kb;
-    const auto fits = custom_pool_kb(card, *budget, load.last_kb, load.left);
-    const auto kb = mesh_pool::policy::while_leaving_kb(load.first_kb, mesh_pool_wanted_kb, fits, load.last_kb, load.free, load.left);
-    if (kb != mesh_pool_wanted_kb && set_mesh_pool(kb, false, true)) mesh_pool_wanted_kb = kb;
+    std::optional<mesh_pool::Budget> budget;
+    if (load.retry.due(action, now_ms)) {
+        budget = mesh_pool::budget_of(card);
+        load.retry.checked(budget.has_value(), now_ms);
+    }
+    const auto now = mesh_pool_memory(card, budget.value_or(mesh_pool::Budget{}), pool);
+    const auto kb = load.sizing.next(mesh_pool_size.wanted_kb, now, action);
+    load.looked = true;
+    load.last_seen = pool.has_value();
+    load.budget = now.allowed();
+    load.free = now.unused();
+    load.left = now.left;
+    load.last_kb = now.pool_kb;
+    mesh_pool_size.measured(kb, action, [](std::uint32_t size) { return set_mesh_pool(size, false, true); });
 }
-// The last map has gone, and the new pool is made in the next frames.
+// What the last look saw, for the log.
+std::string mesh_pool_seen() {
+    const auto& load = mesh_pool_load;
+    if (!load.looked) return "not measured while it left";
+    return std::format("{} and {} in the last map's pool; {} MB of RAM and page file left",
+                       load.retry.missing ? std::string("no budget reported")
+                                          : std::format("{} MB free of a {} MB budget", load.free >> 20, load.budget >> 20),
+                       load.last_seen ? std::format("{} MB", load.last_kb / 1024) : std::string("an unknown size"), load.left >> 20);
+}
+// How detailed the map is by the size as it is settled. (The game's own maps are never short of room, and with
+// RESKATE_MESH_POOL_MB no meshes are known: they have the game's own detail.) `again`: only if that has changed.
+void mesh_pool_detail(bool again) {
+    const bool coarser = mesh_pool::policy::coarser_as_settled(mesh_pool_size, mesh_pool_load.sizing.mesh_bytes, mesh_pool_card().limited);
+    if (!again || coarser != lod_scale::wanted.coarser)
+        lod_scale::lower(coarser, "its meshes need more than its pool has room for");
+}
+// The last map has gone, and the new pool is made soon: what is free is still checked until then (mesh_pool_measure).
 void mesh_pool_settled() {
     auto& load = mesh_pool_load;
     load.stage = mesh_pool::policy::Stage::making;
-    mesh_pool_made_kb = mesh_pool_wanted_kb;
-    if (load.by_budget) {
-        if (!short_of_room(mesh_pool_wanted_kb)) lod_scale::lower(false, {});
-        const auto seen = load.budget
-            ? std::format("{} MB free of a {} MB budget and {} MB in the last map's pool; {} MB of RAM and page file left",
-                          load.free >> 20, load.budget >> 20, load.last_kb / 1024, load.left >> 20)
-            : std::string("not measured while it left");
-        if (mesh_pool_wanted_kb > load.first_kb)
+    const auto wanted_kb = load.settled_kb = mesh_pool_size.wanted_kb;
+    if (load.automatic) {
+        const auto seen = mesh_pool_seen();
+        // (Less than at first too: the other players' room is taken back when it no longer fits.)
+        if (wanted_kb != load.first_kb)
             dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
-                "Mesh streaming pool for this load: {} MB once the last map left ({}).", mesh_pool_wanted_kb / 1024, seen);
+                "Mesh streaming pool for this load: {} MB once the last map left ({}).", wanted_kb / 1024, seen);
         else
             dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
-                "Mesh streaming pool stays {} MB after the last map left ({}).", mesh_pool_wanted_kb / 1024, seen);
+                "Mesh streaming pool stays {} MB after the last map left ({}).", wanted_kb / 1024, seen);
     }
-    // Again, in case the graphics quality script has set the game's own value since.
-    set_mesh_pool(mesh_pool_wanted_kb, true);
+    if (!mesh_pool_size.sure)
+        dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
+            "Mesh streaming pool: the last write failed, setting {} MB now (the game last took {} MB).",
+            wanted_kb / 1024, mesh_pool_size.set_kb / 1024);
+    // Again in any case: the graphics quality script may have set the game's own value since.
+    mesh_pool_size.put([](std::uint32_t size) { return set_mesh_pool(size, true); });
+    // The last map has gone, so this is the new one's.
+    mesh_pool_detail(false);
 }
-// The pool the game made for this load: what the next one gives back, and for the log whether the size set was in time.
-void mesh_pool_look() {
+// Once the client is past Waiting for server: the size is final, and the game makes the pool of it in the next frames. (Not
+// before, since until then mesh_pool_made_kb stands for the last map's.)
+void mesh_pool_final() {
+    auto& load = mesh_pool_load;
+    if (!load.settled_kb) return;
+    if (load.settled_kb != mesh_pool_size.wanted_kb)
+        dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
+            "Mesh streaming pool for this load: {} MB by the end of Waiting for server ({}).", mesh_pool_size.wanted_kb / 1024,
+            mesh_pool_seen());
+    load.settled_kb = 0;
+    if (mesh_pool_size.set_kb) mesh_pool_made_kb = mesh_pool_size.set_kb;
+}
+// The pool the game made for this load: what the next one gives back, whether the map's meshes have room in it, and for the
+// log whether the size set was in time.
+void mesh_pool_look(unsigned state) {
+    using Found = mesh_pool::policy::PoolLook::Found;
+    auto& load = mesh_pool_load;
     const auto pool = mesh_pool::in_use();
-    if (pool && !pool->size_kb) return;   // not there yet
-    mesh_pool_load.stage = mesh_pool::policy::Stage::none;
-    if (!pool) return;
-    mesh_pool_made_kb = pool->whole_kb;
-    const bool as_set = pool->size_kb == mesh_pool_wanted_kb;
-    const auto budget = mesh_pool::budget_of(mesh_pool_card());
-    dingosdk::logging::log(as_set ? dingosdk::logging::Level::info : dingosdk::logging::Level::warning,
-        dingosdk::logging::Channel::runtime, "Mesh streaming pool in use: {} MB{}{}.", pool->size_kb / 1024,
-        as_set ? std::string() : std::format(", not the {} MB set for this load", mesh_pool_wanted_kb / 1024),
-        budget ? std::format(", with {} MB of video memory in use of a {} MB budget", budget->usage >> 20, budget->reported >> 20)
-               : std::string());
+    const auto size_kb = pool ? pool->size_kb : 0;
+    const auto found = load.new_pool.look(pool ? std::optional(size_kb) : std::nullopt, GetTickCount64(), state);
+    if (found == Found::not_yet || found == Found::unreadable) return;   // again at the next update
+    load.stage = mesh_pool::policy::Stage::none;
+    if (found == Found::made) {
+        mesh_pool_made_kb = pool->whole_kb;
+        const bool as_wanted = size_kb == mesh_pool_size.wanted_kb;
+        const auto budget = mesh_pool::budget_of(mesh_pool_card());
+        dingosdk::logging::log(as_wanted ? dingosdk::logging::Level::info : dingosdk::logging::Level::warning,
+            dingosdk::logging::Channel::runtime, "Mesh streaming pool in use: {} MB{}{}.", size_kb / 1024,
+            as_wanted ? std::string() : std::format(", not the {} MB {}", mesh_pool_size.wanted_kb / 1024,
+                mesh_pool_size.taken() ? "set for this load" : "wanted for this load, which the game did not take"),
+            budget ? std::format(", with {} MB of video memory in use of a {} MB budget", budget->usage >> 20, budget->reported >> 20)
+                   : std::string());
+    } else {
+        if (mesh_pool_size.set_kb) mesh_pool_made_kb = mesh_pool_size.set_kb;
+        dingosdk::logging::log(dingosdk::logging::Level::warning, dingosdk::logging::Channel::runtime,
+            "Mesh streaming pool in use: no size found for {} seconds (the game last took {} MB).",
+            mesh_pool::policy::PoolLook::look_for_ms / 1000, mesh_pool_size.set_kb / 1024);
+    }
+    // It stays as it is until the next load, whatever the setting becomes and whoever chose its size, so it says how detailed
+    // the map can be.
+    lod_scale::lower(mesh_pool::policy::short_of_room(mesh_pool::policy::detail_kb(found, size_kb), load.sizing.mesh_bytes,
+                                                      mesh_pool_card().limited),
+                     found == Found::made ? "its meshes need more than the pool the game made"
+                                          : "the size of the pool for its meshes is unknown");
 }
 // Every tick: the graphics quality script sets the game's own value again whenever settings are
 // applied, so the wanted one is put back. `state` is the client state (client_state.h).
 void apply_mesh_streaming_pool(DWORD state) {
     (void)mesh_pool_card();
-    if (!mesh_pool_wanted_kb) return;
+    if (!mesh_pool_size.wanted_kb) return;
     using mesh_pool::policy::Step;
-    switch (mesh_pool::policy::step(mesh_pool_load.stage, state)) {
-    case Step::measure: mesh_pool_while_leaving(); break;
-    case Step::settle: mesh_pool_settled(); break;
-    case Step::look: mesh_pool_look(); break;
-    case Step::nothing: break;
-    }
-    static ULONGLONG next_check = 0;
     const auto now = GetTickCount64();
+    const auto action = mesh_pool::policy::step(mesh_pool_load.stage, state);
+    if (mesh_pool_load.automatic && mesh_pool::policy::measures(action, state)) mesh_pool_measure(action, now);
+    if (action == Step::settle) mesh_pool_settled();
+    if (mesh_pool_load.stage == mesh_pool::policy::Stage::making && state > mesh_pool::policy::waiting_for_server) mesh_pool_final();
+    if (action == Step::look) mesh_pool_look(state);
+    // (At a recheck quietly: mesh_pool_final logs the size that it came to.)
+    const auto set = [action](std::uint32_t size) { return set_mesh_pool(size, false, action == Step::recheck); };
+    if (mesh_pool::policy::set_again(mesh_pool_load.stage, state)) mesh_pool_size.put(set);
+    if (action == Step::recheck) mesh_pool_detail(true);
+    static ULONGLONG next_check = 0;
     if (now < next_check) return;
     next_check = now + 2000;
-    set_mesh_pool(mesh_pool_wanted_kb, false);
-    lod_scale::keep();
+    mesh_pool_size.put(set);
+    lod_scale::apply();
 }
 void apply_throwdown_modes() {
     // The throwdowner flow picks between the mode-select page and straight Jam
@@ -1720,8 +1757,7 @@ void update_model(std::uintptr_t client, TickState& frame) {
                         : (timed_out ? "Level load timed out: " : "Level load did not complete: ") + r.last_request,
                     matched ? dingosdk::ConsoleSeverity::success : dingosdk::ConsoleSeverity::warning);
                 r.requests.finish_load();
-                // (A load that does not come has no pool to be measured or looked at: the next one made is another map's.)
-                if (!settled) mesh_pool_load.stage = mesh_pool::policy::Stage::none;
+                mesh_pool_load.stage = mesh_pool::policy::ended(mesh_pool_load.stage, settled);
                 dingosdk::loading_screen::cancel();
             }
         }
@@ -1804,7 +1840,8 @@ void update_model(std::uintptr_t client, TickState& frame) {
            "\",\"selection\":" + dingosdk::world_description_json(selected) + "}");
     dingosdk::multiplayer::host_map_change(request->asset + "|" + request->lm_level);
     {
-        // A custom map gets the raised mesh streaming pool; San Van the game's own, or the player's size.
+        // A custom map gets a mesh streaming pool by its meshes; the game's own maps the game's size. Both with room for
+        // other players, or the player's size.
         bool custom = selected_level->custom;
         for (const auto& level : catalog.levels)
             if (!request->lm_level.empty() && equals(level.asset, request->lm_level)) custom = custom || level.custom;
