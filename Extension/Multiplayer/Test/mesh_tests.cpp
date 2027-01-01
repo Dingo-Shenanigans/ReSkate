@@ -2826,6 +2826,8 @@ void travel_checks() {
         test.ready[0] = false;
         test.run(240);
         test.connected();
+        for (const auto &node : test.sim.nodes)
+            check(node->players_before_travel == count, "Map change lost the previous player count while loading");
         for (unsigned i = 1; i < count; ++i)
             check(test.loads[i] == 1 && test.queued[i] == test.city, "Guest did not queue the host map exactly once");
         test.current[0] = test.city;
@@ -2839,6 +2841,8 @@ void travel_checks() {
         test.run(100);
         test.connected();
         test.sim.fresh(count);
+        for (const auto &node : test.sim.nodes)
+            check(!node->players_before_travel, "Previous player count survived arrival on the new map");
         check(host.invite == invite, "Host map switch changed the share code");
         // Same-map reload must preserve admission without an unnecessary guest load.
         const auto previous_loads = test.loads;

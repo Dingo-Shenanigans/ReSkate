@@ -33,6 +33,8 @@ using MapLoader = MapLoadResult (*)(std::string_view map, bool submitted, std::s
 void tick(std::uintptr_t base, std::uintptr_t client, bool gameplay_ready, std::string_view map,
           MapLoader loader = nullptr);
 MultiplayerModel model();
+// People on the map being left during a multiplayer map change. Zero on first join. Client thread.
+unsigned map_change_players() noexcept;
 // The player worked the game's controls just now (overlay.h controls_touched_at). While they do, a
 // dedicated server is told they are at their game (PacketKind::present). Any thread.
 void note_player_input() noexcept;
