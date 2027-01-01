@@ -479,10 +479,11 @@ void page_game(Launcher& launcher, Ui& ui, bool& open) {
             end_row();
         }
     }
-    if (begin_row("Custom map mesh memory", "Raise it if a big map loads slowly or never finishes.",
-            "Video memory kept for a custom map's meshes. Automatic takes what the map needs, at most half of what is free as it "
-            "loads, and leaves San Vansterdam as it is; a big map on a card of 6 GB or less can need more than that. A size chosen "
-            "here is used for San Vansterdam too. Too much leaves no room for textures, and the game can run out of video memory.")) {
+    if (begin_row("Map mesh memory", "Raise it if a map loads slowly or you see other players' boards but no skaters.",
+            "This applies to every map. Automatic can reserve up to 600 MB extra for other skaters even when you play alone. "
+            "The total normally stays within half the free video memory. "
+            "A big custom map on a card of 6 GB or less can need more. If the pool is too small, distant models on custom maps "
+            "switch to simpler versions sooner. Too much can leave too little memory for textures and crash the game.")) {
         const auto name = [](int mb) { return mb ? std::format("{} MB", mb) : std::string("Automatic"); };
         if (ImGui::BeginCombo("##map_mesh_pool", name(settings.map_mesh_pool_mb).c_str())) {
             for (const int mb : map_mesh_pools)
