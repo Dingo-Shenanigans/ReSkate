@@ -7,6 +7,8 @@
 #include "text_encoding.h"
 #include "mod_manager.h"
 #include "mod_profiles.h"
+#include "home_mods_summary.h"
+#include "mods_watch.h"
 #include "start_maps.h"
 #include "thunderstore.h"
 
@@ -511,7 +513,9 @@ struct Ui {
     std::array<char, 65> username{};
     std::array<char, 256> password{};
     std::array<char, 16> code{};
-    // The MOD MANAGER tile's "2 of 3 enabled", re-read every few seconds.
+    // The MOD MANAGER tile's "2 of 3 enabled", cached from the home-screen summary scan and
+    // refreshed when ModsWatch sees relevant changes, Mod Manager closes, installs settle, or
+    // a Thunderstore listing replacement is accepted.
     std::string mods_detail;
     // Its badge: updates waiting, or mods that did not load, which wins.
     std::string mods_mark;
@@ -525,7 +529,9 @@ struct Ui {
     // "Update them and play" said play: launch once the install finishes.
     // Cleared by leaving the page or by an install that failed.
     bool play_after_install{};
-    double mods_checked{-100};
+    // Home-screen mod summary controller: caches the last clean summary, watches Mods/ and its
+    // parent directory, holds rescans during installs, and recomputes updates when a listing arrives.
+    HomeModsSummary mods_summary;
     // Steam display name for the name plate, re-read every few seconds.
     std::string steam_name;
     double steam_checked{-100};
@@ -555,6 +561,7 @@ struct Store {
     bool loaded{};                                   // a listing arrived (it may be empty)
     std::string error;                               // why the last fetch failed
     std::vector<thunderstore::Package> packages;
+    std::uint64_t listing_generation{};              // incremented on the UI thread when a successful listing is accepted
     double fetched{-1e9};                            // ImGui time the last fetch started
 
     // The GET MODS page.
@@ -849,9 +856,8 @@ struct ModsPanel {
 void scan(ModsPanel& panel, const launcher_app::Session& session);
 // Re-reads the Mods folder and the Thunderstore listing.
 void refresh_mods(Launcher& launcher, ModsPanel& panel);
-// Every frame, from the launcher's start: checks the enabled mods for conflicts in the background
-// before the Mod Manager is first opened, so its list has the answer ready, and takes in checks as
-// they finish. (Opening it reads the folder again; the check then reads only what changed.)
+// Every frame, from the launcher's start: initializes the Mods root, pumps any conflict check
+// already running from a previous visit to Mod Manager, and takes in installs as they finish.
 void prepare_mods(ModsPanel& panel, const launcher_app::Session& session);
 // Waits (at most ten seconds) for a conflict check under way to finish: it may be reading the mod
 // files an install or uninstall is about to replace. Off the UI thread where it can be.

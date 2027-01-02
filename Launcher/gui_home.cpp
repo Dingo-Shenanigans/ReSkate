@@ -26,33 +26,53 @@ void draw_background(ImDrawList* draw, ImVec2 size, float time) {
     // evaluated on a grid of bilinear quads. The quads are opaque: stacked
     // circles band, and translucent layers under the modal dim left holes on
     // an RX 9070 XT.
-    struct Glow { ImVec2 centre; float radius; ImVec4 colour; };
-    const Glow glows[]{
-        {ImVec2(size.x * 0.95f, size.y * 1.05f), S(700), ImVec4(1.0f, 0.5f, 0.08f, 0.42f)},
-        {ImVec2(size.x * 0.02f, size.y * -0.08f), S(560), ImVec4(0.23f, 0.38f, 0.9f, 0.22f)},
-    };
-    const auto top = ImGui::ColorConvertU32ToFloat4(color::background_top);
-    const auto bottom = ImGui::ColorConvertU32ToFloat4(color::background_bottom);
-    const auto field = [&](float x, float y) {
-        const float v = std::clamp(y / size.y, 0.0f, 1.0f);
-        ImVec4 out(top.x + (bottom.x - top.x) * v, top.y + (bottom.y - top.y) * v, top.z + (bottom.z - top.z) * v, 1);
-        for (const auto& glow : glows) {
-            const float t = std::min(std::hypot(x - glow.centre.x, y - glow.centre.y) / glow.radius, 1.0f);
-            const float a = glow.colour.w * (1 - t) * (1 - t);
-            out.x += (glow.colour.x - out.x) * a;
-            out.y += (glow.colour.y - out.y) * a;
-            out.z += (glow.colour.z - out.z) * a;
-        }
-        return ImGui::ColorConvertFloat4ToU32(out);
-    };
     constexpr int columns = 32, rows = 18;
+    // The backdrop gradient and glows depend only on window size and scale; cache the corner
+    // colours instead of evaluating std::hypot across 576 quads every frame.
+    struct BackdropGrid {
+        float width{}, height{}, scale{};
+        std::array<ImU32, (columns + 1) * (rows + 1)> corners{};
+    };
+    static BackdropGrid grid;
+    if (grid.width != size.x || grid.height != size.y || grid.scale != g_scale) {
+        struct Glow { ImVec2 centre; float radius; ImVec4 colour; };
+        const Glow glows[]{
+            {ImVec2(size.x * 0.95f, size.y * 1.05f), S(700), ImVec4(1.0f, 0.5f, 0.08f, 0.42f)},
+            {ImVec2(size.x * 0.02f, size.y * -0.08f), S(560), ImVec4(0.23f, 0.38f, 0.9f, 0.22f)},
+        };
+        const auto top = ImGui::ColorConvertU32ToFloat4(color::background_top);
+        const auto bottom = ImGui::ColorConvertU32ToFloat4(color::background_bottom);
+        const auto field = [&](float x, float y) {
+            const float v = std::clamp(y / size.y, 0.0f, 1.0f);
+            ImVec4 out(top.x + (bottom.x - top.x) * v, top.y + (bottom.y - top.y) * v, top.z + (bottom.z - top.z) * v, 1);
+            for (const auto& glow : glows) {
+                const float t = std::min(std::hypot(x - glow.centre.x, y - glow.centre.y) / glow.radius, 1.0f);
+                const float a = glow.colour.w * (1 - t) * (1 - t);
+                out.x += (glow.colour.x - out.x) * a;
+                out.y += (glow.colour.y - out.y) * a;
+                out.z += (glow.colour.z - out.z) * a;
+            }
+            return ImGui::ColorConvertFloat4ToU32(out);
+        };
+        grid.width = size.x;
+        grid.height = size.y;
+        grid.scale = g_scale;
+        const float cell_x = size.x / columns, cell_y = size.y / rows;
+        for (int row = 0; row <= rows; ++row)
+            for (int column = 0; column <= columns; ++column)
+                grid.corners[static_cast<std::size_t>(row * (columns + 1) + column)] =
+                    field(cell_x * static_cast<float>(column), cell_y * static_cast<float>(row));
+    }
     const float cell_x = size.x / columns, cell_y = size.y / rows;
     for (int row = 0; row < rows; ++row)
         for (int column = 0; column < columns; ++column) {
             const float x0 = cell_x * static_cast<float>(column), y0 = cell_y * static_cast<float>(row);
             const float x1 = x0 + cell_x, y1 = y0 + cell_y;
+            const auto top_left = static_cast<std::size_t>(row * (columns + 1) + column);
+            const auto bottom_left = static_cast<std::size_t>((row + 1) * (columns + 1) + column);
             draw->AddRectFilledMultiColor(ImVec2(x0, y0), ImVec2(x1, y1),
-                field(x0, y0), field(x1, y0), field(x1, y1), field(x0, y1));
+                grid.corners[top_left], grid.corners[top_left + 1],
+                grid.corners[bottom_left + 1], grid.corners[bottom_left]);
         }
 
     // Skatepark floor: a perspective grid converging on the wordmark.
@@ -630,7 +650,8 @@ void window_buttons(ImDrawList* draw, HWND window, ImVec2 size) {
 void frame(Launcher& launcher, const Fonts& fonts, HWND window, Ui& ui, ModsPanel& mods_panel) {
     const auto& io = ImGui::GetIO();
     const ImVec2 size = io.DisplaySize;
-    const float time = static_cast<float>(ImGui::GetTime());
+    const double now_time = ImGui::GetTime();
+    const float time = static_cast<float>(now_time);
     const auto state = launcher.snapshot();
     const bool qr_open = !state.qr.empty();
     // The Thunderstore listing loads in the background from the start, so the
@@ -667,6 +688,29 @@ void frame(Launcher& launcher, const Fonts& fonts, HWND window, Ui& ui, ModsPane
             ui.steam_offline = !launcher.settings().offline && !launcher_app::steam_signed_in();
         }
     }
+    // Update the home-screen mod summary BEFORE PLAY builds its subtitle, update badge, and click
+    // handler, so an accepted Thunderstore refresh updates ui.mods_pending before PLAY consumes it.
+    ui.mods_summary.step(
+        HomeModsSummaryInput{
+            now_time,
+            launcher.session().paths.directory,
+            ui.mods,
+            mods_panel.installing || mods_panel.removal.busy,
+            mods_panel.store.listing_generation
+        },
+        HomeModsSummary::Clock::now(),
+        [](const std::filesystem::path& game_dir) { return launcher_mods::mods_root(game_dir); },
+        [](const std::filesystem::path& data_root) { return mods::scan_mods(data_root); },
+        [&](const thunderstore::Installed& installed) { return updates(mods_panel.store, installed).size(); });
+    {
+        const auto& summary = ui.mods_summary.view();
+        ui.mods_pending = summary.pending;
+        ui.mods_enabled = summary.enabled;
+        ui.mods_mark_bad = summary.mark_bad;
+        ui.mods_mark = summary.mark;
+        ui.mods_detail = summary.detail;
+    }
+
     const bool modal = ui.settings || ui.changelog || ui.news || ui.legal.open >= 0 || ui.legal.agreement || ui.mods || ui.sign_in || qr_open || state.prompt.has_value() ||
         ui.steam_offline || state.phase == Phase::mods_broken || ui.mods_update_prompt;
 
@@ -767,38 +811,6 @@ void frame(Launcher& launcher, const Fonts& fonts, HWND window, Ui& ui, ModsPane
     if (!modal) default_focus();
     if (account_plate(draw, fonts, plate, plate_size, greet ? "Welcome, " + ui.steam_name : std::string("ReSkate"), version,
             launcher.settings().offline ? ImTextureID{} : ui.steam_avatar, !modal)) ui.settings = true;
-    if (time - ui.mods_checked > 5 && !ui.mods) {
-        std::size_t enabled_mods = 0, installed = 0;
-        const auto list = mods::scan_mods(launcher_mods::mods_root(launcher.session().paths.directory).parent_path());
-        for (const auto& entry : list.entries) {
-            ++installed;
-            if (entry.enabled) ++enabled_mods;
-        }
-        // A mod the game threw out of the merge is named here, so nobody has
-        // to wonder which one stopped working. (One left out for a conflict is
-        // no fault of its own: the mod manager shows it with the mod it lost to.)
-        std::vector<std::string> dropped;
-        for (const auto& entry : list.entries) {
-            const auto excluded = list.excluded.find(entry.mod.name);
-            const bool conflict = excluded != list.excluded.end() && !excluded->second.empty() &&
-                                  excluded->second.front().starts_with("conflicts with ");
-            if (entry.enabled && ((excluded != list.excluded.end() && !conflict) || !entry.mod.outdated.empty()))
-                dropped.push_back(entry.mod.title);
-        }
-        const auto pending = updates(mods_panel.store, installed_versions(list, true)).size();
-        ui.mods_pending = pending;
-        ui.mods_enabled = enabled_mods;
-        ui.mods_mark_bad = !dropped.empty();
-        ui.mods_mark = !dropped.empty() ? std::string("NOT LOADED")
-                     : pending == 1 ? std::string("1 UPDATE")
-                     : pending ? std::format("{} UPDATES", pending)
-                     : std::string();
-        ui.mods_detail = dropped.size() == 1 ? dropped.front() + " did not load"
-                       : !dropped.empty() ? std::format("{} mods did not load", dropped.size())
-                       : installed ? std::format("{} of {} enabled", enabled_mods, installed)
-                       : std::string("Browse and install from Thunderstore");
-        ui.mods_checked = time;
-    }
     if (mods_tile(draw, fonts, mods_position, mods_size, !modal, ui.mods_detail, ui.mods_mark, ui.mods_mark_bad)) {
         ui.mods = true;
         mods_panel.scanned = false;
