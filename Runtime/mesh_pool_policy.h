@@ -364,6 +364,36 @@ struct BudgetRetry {
         next_ms = now_ms + 200;
     }
 };
+// Until the renderer names its adapter, use the best hardware card DXGI knows about.
+// Once named, only that adapter can supply a budget. A lookup can still return the
+// previous card during a switch. Forget it and retry on the same schedule as a missing
+// budget, immediately for another adapter or the final measurement.
+template <class Card> struct AdapterCache {
+    Card card{};
+    std::uint64_t target{}; // renderer LUID, zero before the renderer reports one
+    BudgetRetry retry{};
+    bool tried{};
+
+    template <class Find>
+    bool refresh(std::uint64_t render, Step action, std::uint64_t now_ms, Find&& find) {
+        if (!render && target) {
+            card = {};
+            retry.missing = true;
+            return false;
+        }
+        if (tried && render == target && (!retry.missing || !retry.due(action, now_ms))) return false;
+        tried = true;
+        target = render;
+        card = find();
+        if (render && card.id() != render) {
+            card = {};
+            retry.checked(false, now_ms);
+            return false;
+        }
+        retry = {};
+        return true;
+    }
+};
 // The stage once the load has ended. One that did not come has no pool to be measured or looked at: the next one made is
 // another map's. One that came without an update in which its size was settled is looked at all the same.
 constexpr Stage ended(Stage stage, bool came) noexcept {
