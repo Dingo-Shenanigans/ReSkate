@@ -5,6 +5,8 @@
 #include "Engine/Game/Build/20260929/skater_state.h"
 #include "Extension/Multiplayer/Remote/native_pose_layout.h"
 #include "Extension/Multiplayer/Remote/native_skater.h"
+#include "Extension/Skater/board_turn.h"
+#include "Extension/Skater/drawn_over.h"
 #include "Extension/Skater/pose_offset.h"
 #include <Windows.h>
 #include <algorithm>
@@ -457,6 +459,15 @@ Pending& pending() {
     static auto* p = new Pending;
     return *p;
 }
+// The body drawn turned (turn_drawn_body): the turn the client thread asked for and until when, and what a render
+// wrote over for it, put back once the renderer has copied the pose (on_drawn), as Pending's pose is and for the same
+// reason: left in the buffer, the game's next pose was posed from it.
+std::atomic<float> body_turn{};
+std::atomic<double> body_turn_until{};
+DrawnOver<NativeBone> body_written; // the Hips; under pending().mutex
+// The board in the hands turned with it: the board's place (its rig's bone 1), under pending().mutex too.
+DrawnOver<NativeBone> board_written;
+
 // Where the board's mount goes in the world, and how much of that.
 struct PendingBoard {
     std::mutex mutex;
@@ -1365,8 +1376,74 @@ static void read_shown(std::uintptr_t animation_interface) noexcept {
     }
     SetLastError(error);
 }
+// A turn of the body whose render was never drawn (no on_drawn came for it) is over as the next render of that skater starts,
+// before a pose here reads the buffer: the Hips under it go back only if the turned ones are still there. Put back later, by a
+// render that turned nothing, they went over a newer pose.
+static void settle_body_turn(std::uintptr_t animation_interface) noexcept {
+    const auto error = GetLastError();
+    try {
+        auto& p = pending();
+        std::lock_guard lock(p.mutex);
+        if (const auto left = body_written.take(animation_interface)) {
+            auto& l = live();
+            const auto component = l.component.load(std::memory_order_acquire);
+            const auto layout = component ? skater_pose_buffer(component, l.base.load(std::memory_order_acquire), animation_interface)
+                                          : multiplayer::NativePoseLayout{};
+            const auto at = layout.buffer + hips_joint * sizeof(NativeBone);
+            NativeBone now{};
+            if (layout.buffer && peek(at, &now, sizeof(now)) && left->still_there(at, now)) (void)poke(at, &left->game, sizeof(NativeBone));
+        }
+    } catch (...) {
+    }
+    SetLastError(error);
+}
+// The body turned (turn_drawn_body) on the pose handed to the renderer, after everything above went on it: the Hips joint
+// turned about the world's up where it stands, so all of the body under it goes round. Not in the character room, which
+// places the skater itself.
+static void render_body_turn(std::uintptr_t animation_interface) noexcept {
+    const float yaw = body_turn.load(std::memory_order_acquire);
+    if (yaw == 0 || now_seconds() > body_turn_until.load(std::memory_order_acquire) || room_shown.load(std::memory_order_acquire)) return;
+    auto& l = live();
+    const auto component = l.component.load(std::memory_order_acquire);
+    if (!component) return;
+    const auto error = GetLastError();
+    try {
+        const auto layout = skater_pose_buffer(component, l.base.load(std::memory_order_acquire), animation_interface);
+        std::array<NativeBone, hips_joint + 1u> bones{};
+        if (layout.buffer && peek(layout.buffer, bones.data(), sizeof(bones))) {
+            auto& p = pending();
+            std::lock_guard lock(p.mutex);
+            // (Never on top of an earlier turn: settle_body_turn took that off as this render started.)
+            const auto& hips = bones[hips_joint];
+            std::array<Joint, hips_joint + 1u> pose;
+            for (std::size_t i = 0; i < pose.size(); ++i) pose[i] = joint_of(bones[i]);
+            const auto above = world(std::span<const Joint>(pose.data(), pose.size()), static_cast<std::uint16_t>(parent(hips_joint)));
+            const Quat turn{0, std::sin(yaw * 0.5f), 0, std::cos(yaw * 0.5f)};
+            auto turned = hips;
+            // (The Hips' turn in the world, turned about the world's up and taken back into their parent's frame.)
+            turned.rotation = normalised(multiply(conjugate(above.rotation), multiply(turn, multiply(above.rotation, hips.rotation))));
+            const auto at = layout.buffer + hips_joint * sizeof(NativeBone);
+            if (finite(above) && finite(joint_of(turned)) && poke(at, &turned, sizeof(NativeBone)))
+                body_written.wrote(animation_interface, at, hips, turned);
+        }
+    } catch (...) {
+    }
+    SetLastError(error);
+}
+std::atomic<DrawnPoseListener> drawn_pose_listener{};
+// Whether render_pose just put a pose on this skater (`game` is only ever what this render wrote over).
+static bool pose_went_on(std::uintptr_t animation_interface) noexcept {
+    auto& p = pending();
+    std::lock_guard lock(p.mutex);
+    return !p.game.empty() && p.game_interface == animation_interface;
+}
 void on_render(std::uintptr_t animation_interface) noexcept {
+    settle_body_turn(animation_interface);
+    const auto listener = drawn_pose_listener.load(std::memory_order_acquire);
+    if (listener) listener(animation_interface, false);
     render_pose(animation_interface);
+    if (listener && pose_went_on(animation_interface)) listener(animation_interface, true);
+    render_body_turn(animation_interface);
     read_shown(animation_interface);
 }
 
@@ -1376,10 +1453,13 @@ void on_drawn(std::uintptr_t animation_interface) noexcept {
     try {
         auto& p = pending();
         std::lock_guard lock(p.mutex);
+        // The body's turn first: it went on after the pose below, and the Hips it was put on may be that pose's.
+        if (const auto turned = body_written.take(animation_interface)) (void)poke(turned->at, &turned->game, sizeof(NativeBone));
         if (!p.game.empty() && animation_interface == p.game_interface &&
             poke(p.game_buffer + p.game_first * sizeof(NativeBone), p.game.data(), p.game.size() * sizeof(NativeBone)))
             p.written.clear(); // A completed restore makes a later matching native value genuine, not an old overlay.
         p.game.clear();
+        if (const auto turned = board_written.take(animation_interface)) (void)poke(turned->at, &turned->game, sizeof(NativeBone));
     } catch (...) {
     }
     SetLastError(error);
@@ -1392,6 +1472,68 @@ struct BoardBefore {
     std::array<NativeBone, board_bones> bones{};
 };
 thread_local BoardBefore board_before;
+
+constexpr std::size_t board_place = 1; // the rig's bone that places the board in the world
+// The local board's pose buffer, none when it is not the 16-bone rig. May throw, as read_native_pose_layout.
+static std::uintptr_t board_pose_buffer(std::uintptr_t holder) {
+    const auto layout = multiplayer::read_native_pose_layout(peek, live().base.load(std::memory_order_acquire), holder, 64);
+    return layout.count == board_bones ? layout.buffer : 0;
+}
+// As settle_body_turn, for the board's turn: before anything here reads the board.
+static void settle_board_turn(std::uintptr_t animation_interface, std::uintptr_t holder) {
+    std::lock_guard lock(pending().mutex);
+    const auto left = board_written.take(animation_interface);
+    if (!left) return;
+    const auto buffer = board_pose_buffer(holder);
+    const auto at = buffer + board_place * sizeof(NativeBone);
+    NativeBone now{};
+    if (buffer && peek(at, &now, sizeof(now)) && left->still_there(at, now)) (void)poke(at, &left->game, sizeof(NativeBone));
+}
+// The board in the skater's hands goes round with the body drawn turned (render_body_turn): the whole rig, about the world's
+// up through the hips, on the pose handed to the renderer and taken off once it is copied (on_drawn). One that is not in the
+// hands stays where it is. The hips and the hands are read here from the skater's pose as the game has it, rather than kept
+// from his render: that may come after the board's in a frame, and the board then trailed him by one.
+static void render_board_turn(std::uintptr_t animation_interface, std::uintptr_t holder) {
+    const float yaw = body_turn.load(std::memory_order_acquire);
+    const double now = now_seconds();
+    if (yaw == 0 || now > body_turn_until.load(std::memory_order_acquire) || room_shown.load(std::memory_order_acquire)) return;
+    auto& l = live();
+    const auto component = l.component.load(std::memory_order_acquire);
+    if (!component) return;
+    const auto skater = skater_pose_buffer(component, l.base.load(std::memory_order_acquire));
+    const auto buffer = board_pose_buffer(holder);
+    constexpr auto left_hand = arm_reach::left_chain.back(), right_hand = arm_reach::right_chain.back();
+    static_assert(left_hand > right_hand);
+    thread_local std::array<NativeBone, left_hand + 1u> bones;
+    std::array<NativeBone, board_bones> board{};
+    if (!skater.buffer || !buffer || !peek(skater.buffer, bones.data(), sizeof(bones)) || !peek(buffer, board.data(), sizeof(board))) return;
+    std::lock_guard lock(pending().mutex);
+    if (const auto* turned = body_written.held(); turned && turned->still_there(skater.buffer + hips_joint * sizeof(NativeBone), bones[hips_joint]))
+        bones[hips_joint] = turned->game;
+    thread_local std::array<Joint, left_hand + 1u> pose;
+    for (std::size_t i = 0; i < pose.size(); ++i) pose[i] = joint_of(bones[i]);
+    const std::span<const Joint> view(pose.data(), pose.size());
+    const auto hips = world(view, hips_joint);
+    const std::array<Vec3, 2> hands{world(view, right_hand).position, world(view, left_hand).position};
+    // (The mount, then the deck and both trucks, which hang on it; board_pose.h numbers the rig.)
+    const auto placed = board_parent(board);
+    const auto mount = compose(placed, joint_of(board[board_mount]));
+    const std::array<Vec3, 4> parts{mount.position, compose(mount, joint_of(board[3])).position, compose(mount, joint_of(board[4])).position,
+                                    compose(mount, joint_of(board[8])).position};
+    static CarriedBoard carried; // under the lock
+    const float weight = carried.step(hand_from_board(hands, parts), now);
+    if (weight <= 0 || !finite(hips) || !finite(placed)) return;
+    const auto local = relative(joint_of(board[0]), turned_about(placed, hips.position, yaw * weight));
+    if (!finite(local)) return;
+    auto turned = board[board_place];
+    turned.rotation = local.rotation;
+    std::memcpy(turned.position.data(), local.position.data(), 12);
+    const auto at = buffer + board_place * sizeof(NativeBone);
+    if (!poke(at, &turned, sizeof(NativeBone))) return;
+    board_written.wrote(animation_interface, at, board[board_place], turned);
+    // (A plugin that reads the board reads the game's, as with a mount.)
+    if (board_before.animation_interface != animation_interface) board_before = {animation_interface, board};
+}
 
 // The board's pose, just before it goes to the renderer: the whole rig moved so its mount lands where
 // the clip has it.
@@ -1406,6 +1548,7 @@ void on_board_render(std::uintptr_t animation_interface, std::uintptr_t /*render
             SetLastError(error);
             return;
         }
+        settle_board_turn(animation_interface, bh);
         Joint target;
         float weight{};
         thread_local std::vector<BoardMount::Bone> placed; // the render thread's, kept between frames
@@ -1477,6 +1620,7 @@ void on_board_render(std::uintptr_t animation_interface, std::uintptr_t /*render
                 wrote = true;
             }
         }
+        render_board_turn(animation_interface, bh);
     } catch (...) {
     }
     SetLastError(error);
@@ -1485,6 +1629,30 @@ void on_board_render(std::uintptr_t animation_interface, std::uintptr_t /*render
 bool hooked{};
 std::string failure;
 std::uint64_t serial{};
+// The skater's board (its own entity, with a 16-bone rig): its animation holder. Client thread.
+void watch_board(std::uintptr_t base, std::uintptr_t component) {
+    std::uintptr_t holder{};
+    try {
+        const auto collection = read<std::uintptr_t>(component + 0x18).value_or(0);
+        const auto entity = collection ? read<std::uintptr_t>(collection).value_or(0) : 0;
+        if (entity) holder = multiplayer::read_native_board(peek, base, entity).holder;
+    } catch (...) {}
+    live().board_holder.store(holder, std::memory_order_release);
+}
+// The skater's animation listened to, once something here is wanted (tick, turn_drawn_body). Client thread.
+void listen(std::uintptr_t base) {
+    if (hooked || !base) return;
+    std::string detail;
+    if (multiplayer::install_entity_hooks(base, detail)) {
+        multiplayer::set_pose_override_listener(&on_animation);
+        multiplayer::set_pose_override_render_listener(&on_render);
+        multiplayer::set_pose_override_drawn_listener(&on_drawn);
+        multiplayer::set_pose_override_board_listener(&on_board_render);
+        multiplayer::set_local_pose_filter(&on_send);
+        hooked = true;
+        logging::write(Level::info, Channel::skater, "Plugin animation: listening to the skater's animation.");
+    } else failure = "the animation hook is unavailable: " + detail;
+}
 }
 
 void watch_room(bool on) noexcept { room_watch.store(on, std::memory_order_release); }
@@ -1781,16 +1949,7 @@ std::string current_trick() noexcept {
 
 void tick(std::uintptr_t base, std::uintptr_t component, bool allowed) {
     auto& l = live();
-    if (component && base) {
-        // The skater's board (its own entity, with a 16-bone rig): its animation holder.
-        std::uintptr_t holder{};
-        try {
-            const auto collection = read<std::uintptr_t>(component + 0x18).value_or(0);
-            const auto entity = collection ? read<std::uintptr_t>(collection).value_or(0) : 0;
-            if (entity) holder = multiplayer::read_native_board(peek, base, entity).holder;
-        } catch (...) {}
-        l.board_holder.store(holder, std::memory_order_release);
-    }
+    if (component && base) watch_board(base, component);
     if (component != l.component.load(std::memory_order_acquire)) {
         l.base.store(base, std::memory_order_release);
         l.component.store(component, std::memory_order_release);
@@ -1831,19 +1990,28 @@ void tick(std::uintptr_t base, std::uintptr_t component, bool allowed) {
                         (!plan_draft.offsets.empty() && now < plan_draft.offsets_until) ||
                         (!plan_draft.others_offsets.empty() && now < plan_draft.others_until) || room_watch.load(std::memory_order_acquire) ||
                         room_shown.load(std::memory_order_acquire) || now < room_restore_until.load(std::memory_order_acquire);
-    if (wanted && !hooked && base) {
-        std::string detail;
-        if (multiplayer::install_entity_hooks(base, detail)) {
-            multiplayer::set_pose_override_listener(&on_animation);
-            multiplayer::set_pose_override_render_listener(&on_render);
-            multiplayer::set_pose_override_drawn_listener(&on_drawn);
-            multiplayer::set_pose_override_board_listener(&on_board_render);
-            multiplayer::set_local_pose_filter(&on_send);
-            hooked = true;
-            logging::write(Level::info, Channel::skater, "Plugin animation: listening to the skater's animation.");
-        } else failure = "the animation hook is unavailable: " + detail;
-    }
+    if (wanted) listen(base);
 }
+
+void turn_drawn_body(float yaw, std::uintptr_t base, std::uintptr_t component) {
+    if (!std::isfinite(yaw) || yaw == 0) {
+        body_turn.store(0, std::memory_order_release);
+        body_turn_until.store(0, std::memory_order_release);
+        return;
+    }
+    body_turn.store(yaw, std::memory_order_release);
+    body_turn_until.store(now_seconds() + 0.3, std::memory_order_release);
+    // (The same skater and board tick() is given, for when no plugin runs it; see turn_drawn_body.)
+    auto& l = live();
+    if (component && base) watch_board(base, component);
+    if (component && base && component != l.component.load(std::memory_order_acquire)) {
+        l.base.store(base, std::memory_order_release);
+        l.component.store(component, std::memory_order_release);
+    }
+    listen(l.base.load(std::memory_order_acquire));
+}
+
+void set_drawn_pose_listener(DrawnPoseListener listener) noexcept { drawn_pose_listener.store(listener, std::memory_order_release); }
 
 std::string status() {
     if (!hooked) return failure.empty() ? "not hooked (no clip asked for yet)" : failure;

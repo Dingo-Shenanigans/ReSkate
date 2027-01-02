@@ -696,6 +696,9 @@ void camera_rows(Opts &o, OptionsContext &c) {
         view.why_not = "Turn first person on first.";
         opt_toggle(o, "Third person on foot", arm.board_only, can_edit, "The game's camera while walking; first person comes back on the board.",
                    [&c](bool on) { c.debug({DebugAction::set_first_person_board_only, on}); });
+        opt_toggle(o, "Look round on foot", arm.look_on_foot, can_edit,
+                   "Off the board, the right stick turns your head, and past a point your body turns after it; on the board both ease back.",
+                   [&c](bool on) { c.debug({DebugAction::set_first_person_look_on_foot, on}); });
         opt_toggle(o, "In the camera cycle", arm.camera_cycle, can_edit,
                    "R3 on the board goes high camera, low camera, first person, then high again. Needs Camera height control on in the game's settings.",
                    [&c](bool on) { c.debug({DebugAction::set_first_person_camera_cycle, on}); });

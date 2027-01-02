@@ -485,7 +485,9 @@ void debug_flight_tick(SourceTrial& trial, std::uintptr_t client, bool ready, bo
         // Respawns, loads and bails can briefly leave no readable head. Hold the
         // last pose instead of dropping the view, and say why once.
         std::uintptr_t component{};
-        first_person::Vec3 origin{};
+        first_person::Vec3 origin{}, hips{}, place{};
+        double captured = now;
+        bool posed = false;
         auto& arm = first_person_arm();
         try {
             component = first_person_component(trial.base, client);
@@ -505,9 +507,15 @@ void debug_flight_tick(SourceTrial& trial, std::uintptr_t client, bool ready, bo
                 // The tick runs before this frame's animation, so the newest
                 // capture is last frame's head. The render handoff replaces it
                 // with this frame's; this only covers frames without one.
-                for (const std::size_t i : {0u, 1u, 2u, 4u, 5u, 6u, 8u, 9u, 10u, 12u, 13u, 14u}) next[i] = latest->head[i];
-                origin = latest->origin;
-            } else origin = first_person_head_matrix(trial.base, component, next);
+                // (With a pose of ours on it, as it was drawn.)
+                posed = arm.posed.time == latest->time;
+                const first_person::Eyes& eyes = posed ? arm.posed : *latest;
+                for (const std::size_t i : {0u, 1u, 2u, 4u, 5u, 6u, 8u, 9u, 10u, 12u, 13u, 14u}) next[i] = eyes.head[i];
+                origin = eyes.origin;
+                hips = eyes.hips;
+                place = latest->origin;
+                captured = latest->time;
+            } else place = origin = first_person_head_matrix(trial.base, component, next, &hips);
         } catch (const SourceGuard& guard) {
             first_person_disarm();
             debug.status = guard.message;
@@ -521,7 +529,30 @@ void debug_flight_tick(SourceTrial& trial, std::uintptr_t client, bool ready, bo
         arm.fov = debug.first_person_fov;
         arm.settings = debug.first_person_settings;
         arm.spring.begin(now);
-        next = arm.spring.sample(next, arm.settings, origin);
+        next = arm.spring.sample(next, posed ? first_person::posed_settings(arm.settings, arm.posed_share) : arm.settings, origin);
+        // Walking: the skater's place moving over the ground faster than SnowSkate's walk (0.4 m/s), measured between
+        // captures (a tick can see the same one twice) under half a second apart.
+        if (captured != arm.last_origin_time) {
+            const double apart = captured - arm.last_origin_time;
+            if (arm.last_origin_time >= 0 && apart > 0 && apart < 0.5) {
+                const float dx = place[0] - arm.last_origin[0], dz = place[2] - arm.last_origin[2];
+                arm.walking = std::sqrt(dx * dx + dz * dz) / static_cast<float>(apart) > 0.4f;
+            } else arm.walking = false;
+            arm.last_origin = place;
+            arm.last_origin_time = captured;
+        }
+        // Off the board the right stick turns the head, and past a point the body drawn turns after it
+        // (first_person_look.h); on it, both eased back to the game's own.
+        const bool looking = debug.first_person_settings.look_on_foot && first_person_on_foot(trial.base, client).value_or(false);
+        // (No input while a menu, the chat or another window has it: the stick is at rest then, and the view stays where it is.)
+        const auto& stick = input && input->active ? *input : idle;
+        // The view stays where it was turned to while the skater, sent off, comes round to it.
+        arm.moving = looking && (arm.walking || std::hypot(stick.right, stick.forward) > 0.1f);
+        if (looking) arm.look = first_person::hold_view(arm.look, arm.hold, next, arm.moving);
+        else arm.hold = {};
+        arm.look = first_person::step_look(arm.look, stick.look_x, stick.look_y, looking, looking && arm.walking, seconds);
+        skater_animation::turn_drawn_body(arm.look.body, trial.base, component);
+        next = first_person::looked(next, arm.look, hips);
         source_require(valid_flight_transform(next), "First-person spring pose is invalid.");
         arm.matrix = next;
         arm.thread.store(GetCurrentThreadId(), std::memory_order_release);
@@ -573,6 +604,7 @@ constexpr const char* stabilize = "FirstPerson.Stabilize";
 constexpr const char* follow_flips = "FirstPerson.FollowFlips";
 constexpr const char* board_only = "FirstPerson.ThirdPersonOnFoot";
 constexpr const char* camera_cycle = "FirstPerson.CameraCycle";
+constexpr const char* look_on_foot = "FirstPerson.LookOnFoot";
 constexpr std::array<const char*, 4> steady{"FirstPerson.Smoothing", "FirstPerson.HeadPitch", "FirstPerson.HeadRoll", "FirstPerson.Bob"};
 constexpr ULONGLONG delay_ms = 750;
 
@@ -615,6 +647,7 @@ void save_debug(InteractiveDebug& debug) noexcept {
         values.emplace_back(saved::follow_flips, arm.follow_flips);
         values.emplace_back(saved::board_only, arm.board_only);
         values.emplace_back(saved::camera_cycle, arm.camera_cycle);
+        values.emplace_back(saved::look_on_foot, arm.look_on_foot);
         const std::array<float, 4> steady{arm.smoothing, arm.head_pitch, arm.head_roll, arm.bob};
         for (std::size_t i = 0; i < 4; ++i) values.emplace_back(saved::steady[i], static_cast<double>(steady[i]));
         profile_runtime::set_local_values(values);
@@ -664,6 +697,7 @@ void load_saved_debug(InteractiveDebug& debug) noexcept {
         if (const auto enabled = profile_runtime::local_preference(saved::follow_flips)) arm.follow_flips = *enabled;
         if (const auto enabled = profile_runtime::local_preference(saved::board_only)) arm.board_only = *enabled;
         if (const auto enabled = profile_runtime::local_preference(saved::camera_cycle)) arm.camera_cycle = *enabled;
+        if (const auto enabled = profile_runtime::local_preference(saved::look_on_foot)) arm.look_on_foot = *enabled;
         const std::array<float*, 4> steady{&arm.smoothing, &arm.head_pitch, &arm.head_roll, &arm.bob};
         for (std::size_t i = 0; i < 4; ++i)
             if (const auto value = saved::number(saved::steady[i])) *steady[i] = *value;
@@ -763,6 +797,7 @@ void debug_action(SourceTrial& trial, std::uintptr_t client, bool can_control, b
         case Action::set_first_person_bob: settings.bob = request.value; break;
         case Action::set_first_person_board_only: settings.board_only = request.enabled; break;
         case Action::set_first_person_camera_cycle: settings.camera_cycle = request.enabled; break;
+        case Action::set_first_person_look_on_foot: settings.look_on_foot = request.enabled; break;
         // Resets the view; which steps the camera height button goes through is kept.
         case Action::reset_first_person_arm: settings = {.camera_cycle = settings.camera_cycle}; break;
         default: break;
@@ -781,6 +816,8 @@ void debug_action(SourceTrial& trial, std::uintptr_t client, bool can_control, b
             ? (settings.board_only ? "Third person while walking; first person on the board." : "First person while walking too.")
             : request.action == Action::set_first_person_camera_cycle
             ? (settings.camera_cycle ? "Camera height button: high, low, first person." : "Camera height button: high and low only.")
+            : request.action == Action::set_first_person_look_on_foot
+            ? (settings.look_on_foot ? "Off the board, the right stick turns your head, and your body follows it round." : "The view follows the head only.")
             : "First-person settings updated.";
         return;
     }
@@ -1175,6 +1212,7 @@ void debug_action(SourceTrial& trial, std::uintptr_t client, bool can_control, b
             if (multiplayer::install_entity_hooks(trial.base, hook_detail)) {
                 multiplayer::set_animation_evaluated_listener(&first_person_on_animation);
                 multiplayer::set_render_pose_listener(&first_person_on_render);
+                skater_animation::set_drawn_pose_listener(&first_person_on_drawn_pose);
             } else
                 dingosdk::logging::log(dingosdk::logging::Level::warning, dingosdk::logging::Channel::skater,
                     "First person will trail the head by one animation step: {}", hook_detail);
