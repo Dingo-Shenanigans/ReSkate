@@ -3020,7 +3020,8 @@ bool record_shader(Shared& s) {
 // before the game's own barrier that finishes the picture, and the list is left as the game had it: what the game set on
 // its graphics lists (pipeline, root signature and arguments, descriptor heaps, viewports, scissors, render targets,
 // topology) is followed while a world shader is on, from each list's Reset, and put back after the draw. A list whose
-// state is not all known (reset before the following began, or one that ran a bundle) is never drawn into.
+// state is not all known (reset before the following began, one that ran a bundle, or one whose calls do not all come
+// through the hooks) is never drawn into.
 // Slots of ID3D12GraphicsCommandList's table (d3d12.h's declaration order).
 constexpr std::size_t list_reset = 10, list_clear_state = 11, list_topology = 20, list_viewports = 21, list_scissors = 22, list_pipeline = 25,
                       list_bundle = 27, list_heaps = 28, list_root_signature = 30, list_table_slot = 32, list_constant = 34, list_constants = 36,
@@ -3119,6 +3120,22 @@ ListState& state_of(ID3D12GraphicsCommandList* list) {
     return st;
 }
 bool following() { return tracking.load(std::memory_order_relaxed) && !drawing_inside; }
+// Every slot followed (ensure_hooks).
+constexpr std::array followed_slots{
+    list_reset, list_clear_state, list_topology, list_viewports, list_scissors, list_pipeline, list_bundle, list_heaps, list_root_signature,
+    list_table_slot, list_constant, list_constants, list_cbv, list_srv, list_uav, list_targets, list_compute_root_signature, list_compute_table,
+    list_compute_constant, list_compute_constants, list_compute_cbv, list_compute_srv, list_compute_uav};
+// Whether all the game sets on this list comes through the hooks. They are on the functions in the table of the list given
+// to install, and a list being recorded can have a table of its own: with the game's D3D12Core (1.618) and NVIDIA's driver
+// (621.47) its pipeline, root signatures, root arguments, topology and viewports go straight to the driver, and only Reset,
+// the heaps and the targets were followed (about 80 calls a frame, against 7,000 with the GPU breadcrumbs on, which keep the
+// runtime's own table). Its state looked all known and was put back without the root signature: ours stayed bound, and the
+// game's next SetGraphicsRootDescriptorTable crashed in the driver (nvwgf2umx.dll, 2026-12-30).
+bool all_followed(ID3D12GraphicsCommandList* list) {
+    void** const hooked = list_table.load();
+    void** const own = *reinterpret_cast<void***>(list);
+    return hooked && std::all_of(followed_slots.begin(), followed_slots.end(), [&](std::size_t slot) { return own[slot] == hooked[slot]; });
+}
 RootArg& arg_of(ListState& st, bool compute, UINT index) {
     auto& args = st.args[compute ? 1 : 0];
     if (args.size() <= index) args.resize(index + 1);
@@ -3417,7 +3434,7 @@ bool draw_inside(Shared& s, ID3D12GraphicsCommandList* list, ID3D12Resource* pic
         !s.targets)
         return false;
     const auto known = list_states.find(list);
-    if (known == list_states.end() || !known->second.complete || !latest_reset(list, known->second.reset)) return false;
+    if (known == list_states.end() || !known->second.complete || !latest_reset(list, known->second.reset) || !all_followed(list)) return false;
     if (s.depth_copied_frame > s.frame || s.frame - s.depth_copied_frame > 6) return false;
     const auto desc = picture->GetDesc();
     if (desc.Width != s.picture_desc.Width || desc.Height != s.picture_desc.Height || desc.Format != s.picture_desc.Format ||
