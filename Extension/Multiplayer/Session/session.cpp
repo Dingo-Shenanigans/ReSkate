@@ -165,14 +165,14 @@ void stop(Session &s, std::string reason) {
     reset_audio();
     reset_effects();
     s.public_host = s.started_map = s.roster_dirty = false;
-    s.awaiting_map = s.join_map_authorized = s.map_load_submitted = s.final_fetch_due = false;
+    s.awaiting_map = s.join_map_authorized = s.map_load_submitted = false;
     s.join_started = s.last_map_request = s.last_map_load_check = 0;
     s.join_destination.clear();
     s.map_label.clear();
     s.map_package.clear();
     s.required_plugins.clear();
     session_detail::set_required_plugins(s.required_plugins);
-    s.plugins_ready = s.fetching_with_map = false;
+    s.plugins_ready = s.fetching_with_map = s.final_fetch_due = false;
     s.fetching_since = 0;
     s.map_fetch_deadline = 0;
     map_fetch_deadline_flag.store(0);
