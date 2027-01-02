@@ -1,6 +1,10 @@
 #include "session_internal.h"
 #include "skater_copy.h"
 #include "Extension/Multiplayer/Remote/native_cosmetics.h"
+#include "Extension/Customization/item_origins.h"
+#include "Extension/Customization/live_cosmetics.h"
+#include "Extension/Assets/mod_store.h"
+#include "Engine/Vfs/cosmetic_cache.h"
 #include "Extension/Throwdowns/throwdown_kit.h"
 #include "Extension/Skater/skater_push.h"
 #include "Extension/Throwdowns/throwdown_lab.h"
@@ -35,6 +39,7 @@
 #include "Extension/Multiplayer/Remote/remote_collision.h"
 #include "Extension/Multiplayer/Remote/remote_timing.h"
 #include "Engine/Core/Log/logging.h"
+#include "Engine/Core/Platform/path_text.h"
 #include "Engine/Core/Text/word_filter.h"
 #include "Engine/Game/Multiplayer/session_tools.h"
 #include "Engine/Game/UI/game_view.h"
@@ -78,6 +83,10 @@ unsigned player_count(const Session &s) {
     return count;
 }
 void reset_peer(Session &s, std::size_t slot) {
+    if (s.cosmetic_ul.active && s.cosmetic_ul.target == s.peers[slot].member.id)
+        s.cosmetic_ul = {};
+    if (s.cosmetic_extract && s.cosmetic_extract->target == s.peers[slot].member.id)
+        s.cosmetic_extract.reset();
     remove_remote_network_objects(s.peers[slot].member.id, s.peers[slot].member.epoch);
     const PeerScope scope(slot, s.peers[slot].member.id);
     update_player_ui(s.base, nullptr, {});
@@ -197,6 +206,8 @@ void stop(Session &s, std::string reason) {
     s.local_root.reset();
     s.last_skater_bones = s.last_board_bones = 0;
     s.cosmetic_packet.clear();
+    s.cosmetic_extract.reset();
+    s.cosmetic_ul = {};
     s.map = s.context = s.parent = s.host_id = 0;
     s.next_send = s.last_hello = s.last_roster = s.last_cosmetic_capture = s.last_routes =
         s.last_network_log = 0;
@@ -261,6 +272,8 @@ void clear_world(Session &s, std::uint64_t now) {
     s.local_root.reset();
     s.last_skater_bones = s.last_board_bones = 0;
     s.cosmetic_packet.clear();
+    s.cosmetic_extract.reset();
+    s.cosmetic_ul = {};
     s.cosmetic_capture_status.clear();
     s.native_status.clear();
     s.next_send = s.last_cosmetic_capture = s.last_routes = s.last_world_ready = 0;
@@ -771,10 +784,182 @@ void render(Session &s, std::uintptr_t client, const NativeFrame &local, std::ui
             tag.extra_color = extra->colour;
         }
         tag.bubbles = recent_bubbles(p.member.id);
+        tag.cosmetic_progress =
+            cosmetic_cache::cached_settings().show_download_bar ? p.cosmetic_download_progress : -1.0f;
         if (bubbles)
             if (auto hint = typing_bubble(p.typing_until); !hint.text.empty()) tag.bubbles.push_back(std::move(hint));
         nametags.push_back(std::move(tag));
     };
+    if (now - s.last_cosmetic_stream_poll >= 50000) {
+        s.last_cosmetic_stream_poll = now;
+        const auto cc = cosmetic_cache::cached_settings();
+        if (cc.friends_only) refresh_friends(s);
+        {
+            std::vector<std::uint64_t> ignored_ids;
+            ignored_ids.reserve(s.ignored_players.size());
+            for (const auto &[id, _] : s.ignored_players) ignored_ids.push_back(id);
+            live_cosmetics::update_streamed_cosmetics_policy(cc.enabled, cc.friends_only, s.friend_ids,
+                                                             std::move(ignored_ids));
+        }
+        {
+            std::vector<Session::ReadyCosmeticMount> ready_items;
+            {
+                std::lock_guard lock(s.cosmetic_ready_queue->mutex);
+                ready_items.swap(s.cosmetic_ready_queue->items);
+            }
+            for (auto &entry : ready_items) {
+                if (s.mode == Mode::off || entry.epoch != s.epoch || entry.map != s.map) continue;
+                auto *peer = find_peer(s, entry.source_id);
+                if (!peer || !cosmetic_peer_eligible(s, *peer, cc.enabled, cc.friends_only)) continue;
+                peer->cosmetic_requested[entry.item_lower] = std::numeric_limits<std::uint64_t>::max();
+                live_cosmetics::request_load_cached_item(entry.item_lower, std::move(entry.saved_path));
+            }
+        }
+        for (auto &p : active_peers(s)) {
+            if (p.cosmetic_dl.active && !cosmetic_peer_eligible(s, p, cc.enabled, cc.friends_only)) {
+                if (const std::uint64_t via = cosmetic_peer_route(s, p); via != 0) {
+                    auto cancel = packet(s, PacketKind::cosmetic_transfer, now);
+                    cancel.transfer_target = p.member.id;
+                    cancel.transfer_id = p.cosmetic_dl.id;
+                    cancel.transfer_op = 4;
+                    cancel.transfer_offset = 0; // downloader -> uploader cancel
+                    cancel.transfer_item = p.cosmetic_dl.item_lower;
+                    send_packet(s, via, cancel, true, false);
+                }
+                p.cosmetic_dl = {};
+                p.cosmetic_download_progress = -1.0f;
+            }
+        }
+        if (cc.enabled) {
+            (void)mod_store::listing();
+            if ((cc.allow_nsfw && !s.cosmetic_allow_nsfw) || (cc.allow_unlisted && !s.cosmetic_allow_unlisted)) {
+                for (auto &p : active_peers(s)) {
+                    p.cosmetic_requested.clear();
+                    p.cosmetic_attempts.clear();
+                }
+            }
+            s.cosmetic_allow_nsfw = cc.allow_nsfw;
+            s.cosmetic_allow_unlisted = cc.allow_unlisted;
+            struct PeerDist {
+                Peer *peer{};
+                float dist_sq{};
+            };
+            std::vector<PeerDist> candidates;
+            std::size_t active_downloads = 0;
+            constexpr std::size_t kMaxConcurrentDownloads = 3;
+            const float max_dist_sq =
+                cc.max_distance_m > 0 ? static_cast<float>(cc.max_distance_m) * static_cast<float>(cc.max_distance_m)
+                                      : 0.0f;
+            for (auto &p : active_peers(s)) {
+                if (p.last_max_item_mb != cc.max_item_mb || p.last_max_cache_mb != cc.max_cache_mb) {
+                    const bool item_increased =
+                        (cc.max_item_mb == 0 && p.last_max_item_mb != 0) ||
+                        (cc.max_item_mb > p.last_max_item_mb && p.last_max_item_mb != 0);
+                    const bool cache_increased =
+                        (cc.max_cache_mb == 0 && p.last_max_cache_mb != 0) ||
+                        (cc.max_cache_mb > p.last_max_cache_mb && p.last_max_cache_mb != 0);
+                    if (item_increased || cache_increased) {
+                        for (const auto &refused_item : p.cosmetic_size_refused) {
+                            p.cosmetic_requested.erase(refused_item);
+                            p.cosmetic_attempts.erase(refused_item);
+                        }
+                        p.cosmetic_size_refused.clear();
+                    }
+                    p.last_max_item_mb = cc.max_item_mb;
+                    p.last_max_cache_mb = cc.max_cache_mb;
+                }
+                if (p.cosmetic_dl.active) {
+                    ++active_downloads;
+                    continue;
+                }
+                if (!p.appearance.value() || !cosmetic_peer_eligible(s, p, cc.enabled, cc.friends_only)) continue;
+                const float dx = p.render_pose.root.position[0] - local.pose.root.position[0];
+                const float dy = p.render_pose.root.position[1] - local.pose.root.position[1];
+                const float dz = p.render_pose.root.position[2] - local.pose.root.position[2];
+                const float dist_sq = dx * dx + dy * dy + dz * dz;
+                if (cc.max_distance_m > 0 && dist_sq > max_dist_sq) continue;
+                candidates.push_back({&p, dist_sq});
+            }
+            std::sort(candidates.begin(), candidates.end(),
+                      [](const PeerDist &a, const PeerDist &b) { return a.dist_sq < b.dist_sq; });
+            for (const auto &entry : candidates) {
+                auto &p = *entry.peer;
+                auto check_recipe = [&](const CosmeticRecipe &recipe) {
+                    for (const auto &item : recipe.items) {
+                        if (item.asset.empty() || p.cosmetic_dl.active) continue;
+                        std::string lower = item.asset;
+                        for (char &c : lower)
+                            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                        if (lower.starts_with("own_roadrash_") || lower.find("/own_roadrash_") != std::string::npos)
+                            continue;
+                        if (const auto rit = p.cosmetic_requested.find(lower);
+                            rit != p.cosmetic_requested.end() && now < rit->second)
+                            continue;
+                        if (live_cosmetics::is_catalog_item_installed(lower)) continue;
+                        if (item_origins::game_item(lower)) {
+                            p.cosmetic_requested[lower] = std::numeric_limits<std::uint64_t>::max();
+                            continue;
+                        }
+                        bool downloading_elsewhere = false;
+                        for (const auto &other : active_peers(s)) {
+                            if (other.cosmetic_dl.active && other.cosmetic_dl.item_lower == lower) {
+                                downloading_elsewhere = true;
+                                break;
+                            }
+                        }
+                        if (downloading_elsewhere) continue;
+                        if (auto cached = cosmetic_cache::find_cached_item(lower)) {
+                            const auto cached_mod = cosmetic_cache::find_cached_item_mod(lower);
+                            const auto safety = mod_store::package_safety(cached_mod);
+                            if (safety == mod_store::PackageSafety::loading &&
+                                !(cc.allow_nsfw && cc.allow_unlisted)) {
+                                p.cosmetic_requested[lower] = now + 1000000;
+                                continue;
+                            }
+                            if ((safety == mod_store::PackageSafety::nsfw && !cc.allow_nsfw) ||
+                                (safety == mod_store::PackageSafety::unlisted && !cc.allow_unlisted)) {
+                                p.cosmetic_requested[lower] = std::numeric_limits<std::uint64_t>::max();
+                                continue;
+                            }
+                            p.cosmetic_requested[lower] = std::numeric_limits<std::uint64_t>::max();
+                            live_cosmetics::request_load_cached_item(lower, *cached);
+                            continue;
+                        }
+                        if (!p.cosmetic_transfer_capable) continue;
+                        if (active_downloads >= kMaxConcurrentDownloads) break;
+                        const std::uint64_t via = cosmetic_peer_route(s, p);
+                        if (via == 0) {
+                            if (s.mode == Mode::join && p.member.id != s.host_id && now >= p.next_dial) {
+                                p.next_dial = now + 3000000;
+                                s.transport.connect_peer(p.member.id);
+                            }
+                            break;
+                        }
+                        int &tries = p.cosmetic_attempts[lower];
+                        ++tries;
+                        p.cosmetic_requested[lower] =
+                            tries >= 2 ? std::numeric_limits<std::uint64_t>::max() : now + 5000000;
+                        p.cosmetic_dl = {};
+                        p.cosmetic_dl.id = s.next_transfer_id++;
+                        p.cosmetic_dl.item_lower = lower;
+                        p.cosmetic_dl.last_activity_us = now;
+                        p.cosmetic_dl.active = true;
+
+                        auto req = packet(s, PacketKind::cosmetic_transfer, now);
+                        req.transfer_target = p.member.id;
+                        req.transfer_id = p.cosmetic_dl.id;
+                        req.transfer_op = 0; // request
+                        req.transfer_item = item.asset;
+                        send_packet(s, via, req, true, false);
+                        ++active_downloads;
+                        break;
+                    }
+                };
+                check_recipe(p.appearance.value()->skater);
+                if (!p.cosmetic_dl.active) check_recipe(p.appearance.value()->board);
+            }
+        }
+    }
     // Creating a player's actor (skater, skateboard and both recipes), making a board that is missing,
     // putting a recipe on again, whatever the reason, or taking down a skater that is no longer wanted is
     // one heavy native pass. When several players need one together (joining a busy server, or leaving a

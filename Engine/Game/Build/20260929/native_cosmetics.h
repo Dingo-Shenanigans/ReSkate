@@ -73,11 +73,25 @@ inline constexpr std::array<unsigned char, 24> named_lookup_prefix{
 inline constexpr std::uintptr_t add_shader_preset = 0x52cb70;
 inline constexpr std::array<unsigned char, 16> add_shader_preset_prefix{
     0x40,0x53,0x55,0x56,0x57,0x41,0x56,0x41,0x57,0x48,0x83,0xec,0x28,0x48,0x8b,0xd9};
+// Sibling Lua method on AppearanceItem that registers a mesh/asset preset (arg 2).
+inline constexpr std::uintptr_t add_item_preset = 0x52ca90;
+inline constexpr std::array<unsigned char, 16> add_item_preset_prefix{
+    0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74,0x24,0x18,0x57,0x48,0x83,0xec,0x30,0x48};
+// Sibling Lua methods that read a parameter from a shader preset (arg 1) by ParamDbKey / name.
+inline constexpr std::uintptr_t get_shader_preset_param_by_key = 0x52f360;
+inline constexpr std::array<unsigned char, 16> get_shader_preset_param_by_key_prefix{
+    0x40,0x55,0x53,0x56,0x57,0x48,0x8b,0xec,0x48,0x83,0xec,0x68,0x48,0x8b,0x05,0x4d};
+inline constexpr std::uintptr_t get_shader_preset_param_by_name = 0x52f510;
+inline constexpr std::array<unsigned char, 16> get_shader_preset_param_by_name_prefix{
+    0x48,0x89,0x5c,0x24,0x08,0x55,0x56,0x57,0x48,0x83,0xec,0x30,0x48,0x8b,0xe9,0xe8};
+inline constexpr std::uintptr_t script_push_nil = 0x3366520;
 // The two calls it makes to read that argument: (state, argument number) -> the reference, and
 // (reference, 0) -> the preset it holds, or null.
 inline constexpr std::uintptr_t script_preset_reference = 0x336f060;
 inline constexpr std::array<unsigned char, 8> script_preset_reference_prefix{0x4c,0x8d,0x05,0x81,0xa2,0x0d,0x03,0xe9};
 inline constexpr std::uintptr_t referenced_preset = 0x16fe9c0;
+// Vtable of the bundle-backed preset reference object built by FUN_1416fb890.
+inline constexpr std::uintptr_t bundle_preset_ref_vtable = 0x6253e08;
 // An AppearanceShaderExpressionPreset as loaded (its EBX layout): ParamInfo, the array of its
 // AppearanceExpressionParamInfo at +0x20, 40 bytes each: the value's boxed {TypeInfo*, data*} at
 // +0, its Parameter at +0x10, its ParamKey at +0x18. Applying a preset to a material (0x141314340,

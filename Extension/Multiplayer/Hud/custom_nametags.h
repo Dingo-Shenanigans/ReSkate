@@ -31,6 +31,7 @@ struct NametagPlayer {
     // The player's recent chat lines to show as bubbles above the head, oldest first. Empty
     // draws no bubbles.
     std::vector<NametagBubble> bubbles;
+    float cosmetic_progress{-1.0f};   // 0..1 while streaming a cosmetic for this player, <0 when idle
     // The local player's own tag: only ever draws bubbles, never a name or dot.
     bool self{};
     // Another player whose name is not shown (friends-only nametags): bubbles only, like `self`.

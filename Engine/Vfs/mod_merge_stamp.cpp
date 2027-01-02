@@ -114,6 +114,22 @@ std::string merge_fingerprint(const Catalog& catalog, const std::vector<const Mo
 // every file it was published with.
 std::optional<MergeReport> previous_merge(const fs::path& output, const std::string& fingerprint) {
     try {
+        {
+            const auto manifest = long_path(output / ".live_cosmetics_transient");
+            std::error_code ec;
+            if (fs::is_regular_file(manifest, ec)) {
+                std::ifstream tr(manifest, std::ios::binary);
+                std::string rel;
+                while (std::getline(tr, rel)) {
+                    while (!rel.empty() && (rel.back() == '\r' || rel.back() == '\n')) rel.pop_back();
+                    if (rel.empty()) continue;
+                    const auto target = long_path(output / from_utf8(rel));
+                    fs::remove(target, ec);
+                }
+                tr.close();
+                fs::remove(manifest, ec);
+            }
+        }
         std::ifstream input(long_path(output / stamp_name), std::ios::binary);
         std::string line;
         if (!input || !std::getline(input, line) || line != stamp_header) return std::nullopt;

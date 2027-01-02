@@ -1,4 +1,5 @@
 #include "item_origins.h"
+#include "Engine/Core/Json/json.h"
 #include "Engine/Core/Platform/path_text.h"
 #include "Engine/Vfs/content_catalogs.h"
 #include "Engine/Vfs/mod_catalog.h"
@@ -6,6 +7,7 @@
 #include <Windows.h>
 #include <algorithm>
 #include <cctype>
+#include <fstream>
 #include <map>
 #include <mutex>
 
@@ -21,6 +23,7 @@ std::string folded(std::string_view text) {
 struct Table {
     std::mutex mutex;
     std::map<std::string, std::shared_ptr<const Origin>, std::less<>> by_key;
+    std::map<std::string, std::shared_ptr<const Origin>, std::less<>> live_by_key;
     fs::file_time_type written{};
     std::uintmax_t size{};
     bool read{};
@@ -92,8 +95,10 @@ std::shared_ptr<const Origin> find(std::string_view key) {
         auto& t = table();
         std::lock_guard lock(t.mutex);
         refresh(t);
-        const auto found = t.by_key.find(folded(key));
-        return found == t.by_key.end() ? nullptr : found->second;
+        const auto k = folded(key);
+        if (const auto found = t.by_key.find(k); found != t.by_key.end()) return found->second;
+        const auto live = t.live_by_key.find(k);
+        return live == t.live_by_key.end() ? nullptr : live->second;
     } catch (...) {
         return nullptr;
     }
@@ -125,10 +130,60 @@ Lookup lookup(std::span<const std::string> keys) {
                 fact.title = origin.title;
                 fact.author = origin.author;
                 fact.version = origin.version;
+            } else if (const auto live = t.live_by_key.find(key); live != t.live_by_key.end() && live->second) {
+                const auto& origin = *live->second;
+                fact.from_mod = true;
+                fact.folder = origin.folder;
+                fact.title = origin.title;
+                fact.author = origin.author;
+                fact.version = origin.version;
             }
             fact.game = catalogues.items.contains(key);
         }
     } catch (...) {}
     return out;
+}
+
+void register_live_items(const std::string& mod_folder, const std::vector<std::string>& item_assets) {
+    if (mod_folder.empty() || item_assets.empty()) return;
+    try {
+        const auto mods_root = mods::catalog().root;
+        const auto mod_dir = mods_root / utf8_path(mod_folder);
+        auto origin = std::make_shared<Origin>();
+        origin->title = mod_folder;
+        origin->folder = mod_folder;
+        origin->icon = mod_dir / L"icon.png";
+        origin->items = item_assets.size();
+
+        try {
+            std::ifstream in(mod_dir / L"manifest.json", std::ios::binary);
+            if (in) {
+                std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                const auto j = Json::parse(raw);
+                if (j.is_object()) {
+                    if (j.contains("name") && j.at("name").is_string()) {
+                        const auto n = j.at("name").get<std::string>();
+                        if (!n.empty()) origin->title = n;
+                    }
+                    if (j.contains("author") && j.at("author").is_string())
+                        origin->author = j.at("author").get<std::string>();
+                    if (j.contains("version_number") && j.at("version_number").is_string())
+                        origin->version = j.at("version_number").get<std::string>();
+                }
+            }
+        } catch (...) {}
+
+        std::replace(origin->title.begin(), origin->title.end(), '_', ' ');
+        origin->name = origin->author.empty() ? origin->title : (origin->title + " by " + origin->author);
+
+        auto& t = table();
+        std::lock_guard lock(t.mutex);
+        const std::shared_ptr<const Origin> shared = std::move(origin);
+        for (const auto& asset : item_assets) {
+            const auto slash = asset.rfind('/');
+            const auto leaf = slash != std::string::npos && slash + 1 < asset.size() ? asset.substr(slash + 1) : asset;
+            t.live_by_key[folded(leaf)] = shared;
+        }
+    } catch (...) {}
 }
 } // namespace dingosdk::item_origins

@@ -1,4 +1,5 @@
 #include "mod_store.h"
+#include "Extension/Customization/live_cosmetics.h"
 #include "Engine/Core/Platform/user_data_paths.h"
 #include "map_download.h"
 #include "Engine/Core/Log/logging.h"
@@ -310,7 +311,9 @@ void start_scan() {
     } catch (...) { scanning.store(false); }
 }
 // After a change made here: read again at once (or as soon as the read under way ends).
+} // namespace
 void rescan() { next_scan.store(0); }
+namespace {
 
 // ---------------------------------------------------------------- the queue
 
@@ -433,8 +436,16 @@ std::string install_one(const ts::Package& wanted, std::size_t at, std::size_t o
     try {
         launcher_mods::install(root, archive, true, meter_install, stop, options);
         if (update) {
+            // Updating an active mod cannot replace already-mounted collections in place;
+            // require a normal apply/reload so the new version takes effect cleanly.
             std::lock_guard lock(updated_mutex);
             updated_since_apply.insert(options.folder);
+        } else if (live_cosmetics::ready()) {
+            const auto mod_dir = root / utf8_to_wide(options.folder);
+            if (live_mods::only_cosmetics(mod_dir)) {
+                live_cosmetics::request_load_mod(options.folder);
+                return "hotloading";
+            }
         }
         return {};
     } catch (const launcher_mods::OtherPackageInstalled&) {
@@ -562,7 +573,7 @@ std::pair<std::string, bool> install_job(const std::vector<std::string>& wanted)
     for (const auto& package : packages) have.erase(ts::folder_for(package.full_name));
     const auto plan = mod_store::plan(packages, shown->packages, have);
     if (plan.packages.empty()) return {"Nothing to install.", false};
-    std::size_t now_in{}, later{};
+    std::size_t now_in{}, later{}, hotloaded{};
     std::vector<std::string> failed;
     for (std::size_t i = 0; i < plan.packages.size(); ++i) {
         if (stop.load()) break;
@@ -571,8 +582,18 @@ std::pair<std::string, bool> install_job(const std::vector<std::string>& wanted)
             std::vector<std::string> rest;
             for (std::size_t j = i + 1; j < plan.packages.size(); ++j) rest.push_back(plan.packages[j].full_name);
             const auto how = install_one(package, i, plan.packages.size(), std::move(rest));
-            (how.empty() ? now_in : later) += 1;
-            log(logging::Level::info, package.full_name + " v" + package.latest().number + (how.empty() ? " installed." : " waits for the next start."));
+            if (how == "later") {
+                later += 1;
+                log(logging::Level::info, package.full_name + " v" + package.latest().number + " waits for the next start.");
+            } else {
+                now_in += 1;
+                if (how == "hotloading") {
+                    hotloaded += 1;
+                    log(logging::Level::info, package.full_name + " v" + package.latest().number + " installed and queued to load live.");
+                } else {
+                    log(logging::Level::info, package.full_name + " v" + package.latest().number + " installed.");
+                }
+            }
         } catch (const std::exception& failure) {
             if (stop.load()) break;
             failed.push_back(package.title() + ": " + failure.what());
@@ -581,6 +602,10 @@ std::pair<std::string, bool> install_job(const std::vector<std::string>& wanted)
     std::string result;
     const auto title = plan.packages.back().title();
     if (stop.load()) result = "Cancelled. " + std::to_string(now_in) + " of " + std::to_string(plan.packages.size()) + " installed.";
+    else if (failed.empty() && later == 0 && hotloaded == now_in && now_in > 0)
+        result = plan.packages.size() == 1
+                     ? title + " is installed and loading live (no reload needed)."
+                     : std::to_string(now_in) + " mods installed and loading live (no reload needed).";
     else if (failed.empty() && later == 0)
         result = plan.packages.size() == 1 ? title + " is installed." : std::to_string(now_in) + " mods installed (" + title + " and what it needs).";
     else if (failed.empty())
@@ -762,11 +787,66 @@ std::shared_ptr<const Readme> readme(const ts::Package& wanted) {
     return nullptr;
 }
 
+bool has_pending_updates() {
+    std::lock_guard lock(updated_mutex);
+    return !updated_since_apply.empty();
+}
+
 std::string today() {
     SYSTEMTIME now{};
     GetSystemTime(&now);
     char text[16];
     std::snprintf(text, sizeof(text), "%04u-%02u-%02u", now.wYear, now.wMonth, now.wDay);
     return text;
+}
+
+PackageSafety package_safety(std::string_view folder) {
+    if (folder.empty()) return PackageSafety::unlisted;
+    const auto shown = listing();
+    if (!shown || (shown->packages.empty() && shown->fetching)) return PackageSafety::loading;
+    if (shown->packages.empty()) return PackageSafety::unlisted;
+
+    static std::mutex safety_mutex;
+    static unsigned cached_serial{};
+    static bool has_cache{};
+    static std::unordered_map<std::string, bool> nsfw_by_folder;
+    {
+        std::lock_guard lock(safety_mutex);
+        if (!has_cache || cached_serial != shown->serial) {
+            nsfw_by_folder.clear();
+            nsfw_by_folder.reserve(shown->packages.size());
+            for (const auto& pkg : shown->packages) {
+                auto key = ts::folder_for(pkg.full_name);
+                for (char& c : key)
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                nsfw_by_folder[std::move(key)] = nsfw(pkg);
+            }
+            cached_serial = shown->serial;
+            has_cache = true;
+        }
+        std::string key(folder);
+        for (char& c : key)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        auto lookup = [&](const std::string& k) -> std::optional<PackageSafety> {
+            if (const auto it = nsfw_by_folder.find(k); it != nsfw_by_folder.end())
+                return it->second ? PackageSafety::nsfw : PackageSafety::safe_listed;
+            return std::nullopt;
+        };
+        if (const auto exact = lookup(key)) return *exact;
+        // Strip optional trailing -<digits>.<digits>.<digits> version suffix.
+        if (const auto dash = key.rfind('-'); dash != std::string::npos && dash + 1 < key.size()) {
+            const std::string_view ver(key.data() + dash + 1, key.size() - dash - 1);
+            int dots = 0;
+            bool ok = true;
+            for (char c : ver) {
+                if (c == '.') ++dots;
+                else if (c < '0' || c > '9') { ok = false; break; }
+            }
+            if (ok && dots == 2) {
+                if (const auto base = lookup(key.substr(0, dash))) return *base;
+            }
+        }
+    }
+    return PackageSafety::unlisted;
 }
 }

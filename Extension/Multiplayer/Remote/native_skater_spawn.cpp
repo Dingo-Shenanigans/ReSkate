@@ -11,6 +11,7 @@
 #include "Engine/Vfs/board_shapes.h"
 #include "Engine/Game/Build/supported_build.h"
 #include "Engine/Game/Build/20260929/engine.h"
+#include "Extension/Customization/live_cosmetics.h"
 #include "Extension/Plugins/plugin_session_feed.h"
 #include <mutex>
 #include <map>
@@ -23,6 +24,19 @@
 namespace dingosdk::multiplayer {
 using namespace native_skater_detail;
 namespace {
+std::uint64_t appearance_installed_signature(const Appearance &appearance) {
+    std::uint64_t h = 14695981039346656037ULL;
+    const auto mix = [&](const CosmeticRecipe &recipe) {
+        for (const auto &item : recipe.items) {
+            const std::uint8_t installed =
+                (!item.asset.empty() && live_cosmetics::is_catalog_item_installed(item.asset)) ? 1u : 0u;
+            h = (h ^ installed) * 1099511628211ULL;
+        }
+    };
+    mix(appearance.skater);
+    mix(appearance.board);
+    return h;
+}
 bool code(std::uintptr_t base, std::uintptr_t address) {
     return address >= base && address < base + supported_build::game_image_size;
 }
@@ -571,16 +585,21 @@ Dressing update_remote_cosmetics(std::uintptr_t base, const NativeFrame &local, 
                 "Waiting for the remote cosmetic actors.");
         std::lock_guard lock(r.mutex);
         const bool has_board = r.board_entity && local.board_entity;
-        // What plugins hide on this player, as it is now.
+        // What plugins hide on this player, or streamed items disallowed by the local policy.
         const auto hidden = [player](const std::string &asset) {
             std::string name(asset);
             std::ranges::transform(name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (live_cosmetics::is_streamed_item(name) && !live_cosmetics::streamed_cosmetics_allowed_for(player))
+                return true;
             return plugin_feed::item_hidden(player, name);
         };
         static std::uint64_t next_restyle{}; // client thread only
         std::string reasons;                 // why the game rejected what it did in this pass
+        const auto hidden_rev = plugin_feed::hidden_items_revision() ^
+                                (live_cosmetics::streamed_cosmetics_policy_revision() * 0x517cc1b727220a95ULL) ^
+                                (appearance_installed_signature(appearance) * 0x9e3779b97f4a7c15ULL);
         out = r.outfit.dress(
-            appearance, {plugin_feed::hidden_items_revision(), stand_ins::generation()}, has_board, GetTickCount64(), their_turn,
+            appearance, {hidden_rev, stand_ins::generation()}, has_board, GetTickCount64(), their_turn,
             next_restyle, [&](const CosmeticRecipe &recipe, bool board) {
                 try {
                     apply_cosmetic_recipe(base, board ? r.board_entity : r.entity, board ? local.board_entity : local.entity,

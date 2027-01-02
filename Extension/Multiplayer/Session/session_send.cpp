@@ -1,4 +1,6 @@
 #include "session_internal.h"
+#include "Engine/Vfs/cosmetic_cache.h"
+#include "Extension/Customization/live_cosmetics.h"
 #include "Extension/Multiplayer/Remote/native_cosmetics.h"
 #include "Extension/Multiplayer/Remote/native_audio.h"
 #include "Extension/Multiplayer/Remote/native_vfx.h"
@@ -741,8 +743,144 @@ void send_local(Session &s, const NativeFrame &local, std::uint64_t now, std::ui
         if (appearance && (!s.sent_appearance || *appearance != *s.sent_appearance)) {
             auto p = packet(s, PacketKind::cosmetics, now);
             p.appearance = *appearance;
+            p.cosmetic_transfer_capable = true;
             s.cosmetic_packet = deliver(p, true, false);
             s.sent_appearance = appearance;
+        }
+    }
+    if (s.cosmetic_extract) {
+        bool done = false;
+        bool ok = false;
+        bool cancelled = false;
+        std::string mod_folder;
+        std::vector<std::byte> blob;
+        {
+            std::lock_guard lock(s.cosmetic_extract->mutex);
+            done = s.cosmetic_extract->done;
+            cancelled = s.cosmetic_extract->cancelled;
+            if (done) {
+                ok = s.cosmetic_extract->ok;
+                mod_folder = std::move(s.cosmetic_extract->mod_folder);
+                blob = std::move(s.cosmetic_extract->blob);
+            }
+        }
+        if (done) {
+            auto job = std::move(s.cosmetic_extract);
+            const auto *target_peer = find_peer(s, job->target);
+            const std::uint64_t via = target_peer ? cosmetic_peer_route(s, *target_peer) : 0;
+            if (via != 0) {
+                const auto cc = cosmetic_cache::cached_settings();
+                if (cc.friends_only) refresh_friends(s);
+                const bool eligible = !cancelled && target_peer &&
+                                      cosmetic_peer_eligible(s, *target_peer, cc.enabled, cc.friends_only);
+                if (!eligible || !ok || blob.empty() || blob.size() > 0xFFFFFFFFULL) {
+                    auto cancel = packet(s, PacketKind::cosmetic_transfer, now);
+                    cancel.transfer_target = job->target;
+                    cancel.transfer_id = job->id;
+                    cancel.transfer_op = 4;
+                    cancel.transfer_offset = 1; // uploader -> downloader cancel
+                    cancel.transfer_item = job->item;
+                    send_packet(s, via, cancel, true, false);
+                } else {
+                    s.cosmetic_ul = {};
+                    s.cosmetic_ul.target = job->target;
+                    s.cosmetic_ul.id = job->id;
+                    s.cosmetic_ul.item_lower = std::move(job->item_lower);
+                    s.cosmetic_ul.blob = std::move(blob);
+                    s.cosmetic_ul.last_activity_us = now;
+                    s.cosmetic_ul.meta_acked = false;
+                    s.cosmetic_ul.active = true;
+
+                    auto meta = packet(s, PacketKind::cosmetic_transfer, now);
+                    meta.transfer_target = job->target;
+                    meta.transfer_id = job->id;
+                    meta.transfer_op = 1; // meta
+                    meta.transfer_offset = static_cast<std::uint32_t>(s.cosmetic_ul.blob.size());
+                    meta.transfer_item = job->item;
+                    meta.transfer_mod = mod_folder.size() <= 128 ? mod_folder : mod_folder.substr(0, 128);
+                    send_packet(s, via, meta, true, false);
+                }
+            }
+        }
+    }
+    if (s.cosmetic_ul.active && now > s.cosmetic_ul.last_activity_us &&
+        now - s.cosmetic_ul.last_activity_us > 15000000) {
+        s.cosmetic_ul = {};
+    }
+    if (s.cosmetic_ul.active && s.cosmetic_ul.meta_acked && s.cosmetic_ul.offset < s.cosmetic_ul.blob.size()) {
+        const auto *target_peer = find_peer(s, s.cosmetic_ul.target);
+        const std::uint64_t via = target_peer ? cosmetic_peer_route(s, *target_peer) : 0;
+        const auto cc = cosmetic_cache::cached_settings();
+        if (cc.friends_only) refresh_friends(s);
+        if (via == 0 || !target_peer) {
+            s.cosmetic_ul = {};
+        } else if (!cosmetic_peer_eligible(s, *target_peer, cc.enabled, cc.friends_only)) {
+            auto cancel = packet(s, PacketKind::cosmetic_transfer, now);
+            cancel.transfer_target = s.cosmetic_ul.target;
+            cancel.transfer_id = s.cosmetic_ul.id;
+            cancel.transfer_op = 4;
+            cancel.transfer_offset = 1; // uploader -> downloader cancel
+            cancel.transfer_item = s.cosmetic_ul.item_lower;
+            send_packet(s, via, cancel, true, false);
+            s.cosmetic_ul = {};
+        } else {
+            constexpr std::uint32_t kWindowBytes = 4U * 1024U * 1024U;
+            constexpr std::int64_t kMaxPendingBytes = 512 * 1024;
+            const std::int64_t initial_pending = std::max<std::int64_t>(0, s.transport.pending(via));
+            std::size_t queued_this_tick = 0;
+            while (s.cosmetic_ul.active && s.cosmetic_ul.offset < s.cosmetic_ul.blob.size() &&
+                   s.cosmetic_ul.offset < s.cosmetic_ul.acked + kWindowBytes) {
+                if (initial_pending + static_cast<std::int64_t>(queued_this_tick) >= kMaxPendingBytes) break;
+                const std::uint32_t chunk_sz = static_cast<std::uint32_t>(
+                    std::min<std::size_t>(16384, s.cosmetic_ul.blob.size() - s.cosmetic_ul.offset));
+                auto ch = packet(s, PacketKind::cosmetic_transfer, now);
+                ch.transfer_target = s.cosmetic_ul.target;
+                ch.transfer_id = s.cosmetic_ul.id;
+                ch.transfer_op = 2; // chunk
+                ch.transfer_offset = s.cosmetic_ul.offset;
+                ch.transfer_data.resize(chunk_sz);
+                std::memcpy(ch.transfer_data.data(), s.cosmetic_ul.blob.data() + s.cosmetic_ul.offset, chunk_sz);
+                if (!send_packet(s, via, ch, true, false)) break;
+                queued_this_tick += chunk_sz;
+                s.cosmetic_ul.offset += chunk_sz;
+                s.cosmetic_ul.last_activity_us = now;
+            }
+        }
+    }
+    for (auto &p : active_peers(s)) {
+        auto &dl = p.cosmetic_dl;
+        const std::uint64_t timeout_us = (dl.total == 0) ? 4000000ULL : 15000000ULL;
+        if (dl.active && now > dl.last_activity_us && now - dl.last_activity_us > timeout_us) {
+            logging::log(logging::Level::warning, logging::Channel::customization,
+                         "Live cosmetics: download timed out for '{}' ({}/{} bytes).",
+                         dl.item_lower, dl.received, dl.total);
+            if (const std::uint64_t via = cosmetic_peer_route(s, p); via != 0) {
+                auto cancel = packet(s, PacketKind::cosmetic_transfer, now);
+                cancel.transfer_target = p.member.id;
+                cancel.transfer_id = dl.id;
+                cancel.transfer_op = 4;
+                cancel.transfer_offset = 0; // downloader -> uploader cancel
+                cancel.transfer_item = dl.item_lower;
+                send_packet(s, via, cancel, true, false);
+            }
+            dl = {};
+            p.cosmetic_download_progress = -1.0f;
+            continue;
+        }
+        if (dl.active && dl.received > dl.acked_sent && now >= dl.next_ack_us) {
+            const std::uint64_t via = cosmetic_peer_route(s, p);
+            if (via == 0) {
+                dl = {};
+                p.cosmetic_download_progress = -1.0f;
+                continue;
+            }
+            auto ack = packet(s, PacketKind::cosmetic_transfer, now);
+            ack.transfer_target = p.member.id;
+            ack.transfer_id = dl.id;
+            ack.transfer_op = 3; // ack
+            ack.transfer_offset = dl.received;
+            send_packet(s, via, ack, true, false);
+            dl.acked_sent = dl.received;
         }
     }
     if (now < s.next_send)

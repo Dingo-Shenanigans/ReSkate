@@ -1,6 +1,7 @@
 #pragma once
 #include "native_skater.h"
 #include "skater_models.h"
+#include <cstdint>
 #include <functional>
 namespace dingosdk::multiplayer {
 std::optional<Appearance> capture_cosmetics(std::uintptr_t base, const NativeFrame &, std::string &detail);

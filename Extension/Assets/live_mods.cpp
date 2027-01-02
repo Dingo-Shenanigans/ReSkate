@@ -1,6 +1,12 @@
 #include "live_mods.h"
 #include "mod_layers.h"
 #include "pending_tables.h"
+#include "Engine/Core/Json/json.h"
+#include "Engine/Vfs/content_cache.h"
+#include "Engine/Vfs/content_catalogs.h"
+#include "Engine/Vfs/mod_store_copies.h"
+#include "Extension/Assets/mod_store.h"
+#include "Extension/Customization/live_cosmetics.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Game/Abi/native_data.h"
 #include "Engine/Game/Build/20260929/engine.h"
@@ -46,6 +52,7 @@ std::string last_status;
 Progress merge_progress; // under state_mutex, while merging
 PendingLevels pending_levels; // under state_mutex
 std::optional<std::vector<std::string>> applied; // set by a live apply; the launch's list before one
+std::vector<std::string> hotloaded_mods; // hot-loaded mid-session without being in .reskate/Win32/items.toc
 // Each level the mods in effect register, and the folder of the mod that does: set by a live apply.
 std::optional<std::vector<std::pair<std::string, std::filesystem::path>>> applied_levels;
 std::string current_level;
@@ -130,7 +137,6 @@ std::vector<std::string> register_superbundles(const std::vector<std::pair<std::
     return added;
 }
 
-// Case-insensitive djb2, as the engine hashes bundle names.
 std::uint32_t bundle_hash(std::string_view name) {
     std::uint32_t hash = 5381;
     for (auto c : name) {
@@ -233,6 +239,8 @@ std::vector<char> read_toc(const std::filesystem::path &file, std::string &probl
     return bytes;
 }
 
+} // namespace
+
 // Hands the game the TOC a live merge rewrote (read_toc) for a superbundle it mounted at
 // launch: globals (loading-screen widgets of maps added since) and items (the
 // cosmetics bundle the ownables system reloads at every level load, with its
@@ -300,9 +308,16 @@ std::string hand_over(const PendingTable &table) {
     std::string problem;
     if (!refresh_toc(table.superbundle, table.bytes, problem)) return name + " was not refreshed: " + problem;
     logging::log(logging::Level::info, logging::Channel::assets, "Live mods: the game now reads the merged {} TOC", name);
+    if (name == "items") live_cosmetics::note_items_toc_reset();
     return {};
 }
+bool refresh_toc(const std::string &superbundle, const std::filesystem::path &file, std::string &problem) {
+    const auto bytes = read_toc(file, problem);
+    if (bytes.empty()) return false;
+    return refresh_toc(superbundle, bytes, problem);
+}
 
+namespace {
 // True when everything a mod changes only matters once one of its maps is
 // loaded: its TOCs are level superbundles (the root included, which every load
 // re-reads) and globals, where maps register themselves. Such a mod needs no
@@ -326,6 +341,33 @@ bool maps_only(const std::filesystem::path &directory) {
     const auto key = directory.wstring();
     if (const auto found = cache.find(key); found != cache.end()) return found->second;
     return cache[key] = scan_maps_only(directory);
+}
+bool scan_cosmetics_only(const std::filesystem::path &directory) {
+    std::error_code error;
+    for (const auto *marker : {L"reskate-levels.json", L"reskate-plugin.json", L"reskate-objects.json", L"reskate-music.json"})
+        if (std::filesystem::exists(directory / marker, error)) return false;
+    if (std::filesystem::is_directory(directory / L"parks", error)) return false;
+    bool has_items_toc = false;
+    for (std::filesystem::recursive_directory_iterator at(directory, error), end; !error && at != end; at.increment(error)) {
+        if (!at->is_regular_file(error) || _wcsicmp(at->path().extension().c_str(), L".toc") != 0) continue;
+        auto relative = mods::ascii_path(std::filesystem::relative(at->path(), directory, error));
+        std::ranges::transform(relative, relative.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (relative == "win32/items.toc") {
+            has_items_toc = true;
+            continue;
+        }
+        if (relative == "layout.toc") continue;
+        return false;
+    }
+    return !error && has_items_toc;
+}
+bool cosmetics_only(const std::filesystem::path &directory) {
+    static std::mutex cache_mutex;
+    static std::map<std::wstring, bool> cache;
+    std::lock_guard lock(cache_mutex);
+    const auto key = directory.wstring();
+    if (const auto found = cache.find(key); found != cache.end()) return found->second;
+    return cache[key] = scan_cosmetics_only(directory);
 }
 // Whether the mods switched on or off since the last apply change anything the
 // level being played shows (cosmetics, settings), rather than only maps.
@@ -511,6 +553,7 @@ void apply_now(mods::VariantChoice requested) {
         needed = pending_levels.keep(mods::level_manifest_paths(catalog), needed);
         applied.emplace();
         for (const auto &mod : catalog.mods) applied->push_back(mod.name);
+        hotloaded_mods.clear();
         applied_levels.emplace();
         for (const auto &mod : catalog.mods)
             for (const auto &level : mod.levels) applied_levels->emplace_back(level, mod.directory);
@@ -552,6 +595,113 @@ std::string start_apply(bool reload_level, mods::VariantChoice requested) {
     if (!game_dir.empty() && game_instance::any_guest_running(game_dir))
         return "Mods cannot be applied while splitscreen guests are running.";
     if (!layout_objects().manager) return "No merged mod patch was mounted at launch; restart the game to load mods.";
+    if (!merging.load() && live_cosmetics::ready() && requested.owner.empty() && !mod_store::has_pending_updates()) {
+        const auto list = mods::scan_mods(mods::engine_data_root());
+        if (list.issue.empty()) {
+            const auto before = applied_mods();
+            const auto named = [](const std::vector<std::string> &names, const std::string &name) {
+                return std::ranges::any_of(names, [&](const std::string &other) {
+                    return _stricmp(other.c_str(), name.c_str()) == 0;
+                });
+            };
+            const auto in_before = [&](const std::string &name) {
+                return std::ranges::any_of(before, [&](const std::string &other) {
+                    const auto owner = mods::variant_owner(other);
+                    return _stricmp((owner.empty() ? other : owner).c_str(), name.c_str()) == 0;
+                });
+            };
+            std::vector<std::string> now_names;
+            for (const auto &entry : list.entries)
+                if (entry.enabled) now_names.push_back(entry.mod.name);
+            std::vector<std::string> removed_mods;
+            for (const auto &name : before) {
+                const auto owner = mods::variant_owner(name);
+                if (named(now_names, owner.empty() ? name : owner)) continue;
+                if (name.starts_with("reskate-builtin-") || mods::kept_by_reskate(list.root, name)) continue;
+                removed_mods.push_back(name);
+            }
+            if (removed_mods.empty()) {
+                std::vector<std::string> added_cosmetics;
+                std::vector<mods::Mod> added_mods;
+                bool all_hotloadable = true;
+                for (const auto &entry : list.entries) {
+                    if (!entry.enabled || mods::plugin_only(entry.mod) || in_before(entry.mod.name)) continue;
+                    if (entry.mod.variants.has_value() || !entry.mod.outdated.empty() ||
+                        !cosmetics_only(entry.mod.directory) || !entry.mod.resident.empty()) {
+                        all_hotloadable = false;
+                        break;
+                    }
+                    added_cosmetics.push_back(entry.mod.name);
+                    added_mods.push_back(entry.mod);
+                }
+                if (all_hotloadable && !added_cosmetics.empty()) {
+                    mods::Catalog check_cat;
+                    check_cat.data_root = mods::engine_data_root();
+                    check_cat.mods = std::move(added_mods);
+                    std::optional<content_cache::Catalogs> store;
+                    const auto copies = mods::check_store_copies(check_cat, [&store](const std::string& key) {
+                        if (!store) store = content_cache::read_catalogs(content_cache::directory());
+                        return store->reserved(key);
+                    });
+                    const bool no_items = std::none_of(check_cat.mods.begin(), check_cat.mods.end(),
+                                                       [](const mods::Mod& m) { return m.provides_layout; });
+                    if (copies.mods.empty() && (copies.read || no_items)) {
+                        for (const auto &mod_name : added_cosmetics)
+                            live_cosmetics::request_load_mod(mod_name);
+                        auto msg = "hot-loading " + std::to_string(added_cosmetics.size()) +
+                                   " cosmetic mod(s) live (no merge or level reload needed)";
+                        set_status(msg);
+                        return msg;
+                    }
+                }
+            } else {
+                bool any_added = false;
+                for (const auto &entry : list.entries) {
+                    if (entry.enabled && !mods::plugin_only(entry.mod) && !in_before(entry.mod.name)) {
+                        any_added = true;
+                        break;
+                    }
+                }
+                std::vector<std::string> hotloaded_snap;
+                {
+                    std::lock_guard lock(state_mutex);
+                    hotloaded_snap = hotloaded_mods;
+                }
+                const bool all_removed_hotloaded = !any_added && std::ranges::all_of(removed_mods, [&](const std::string &r) {
+                    return named(hotloaded_snap, r);
+                });
+                const bool other_hotloaded_active = std::ranges::any_of(hotloaded_snap, [&](const std::string &h) {
+                    return !named(removed_mods, h) && named(now_names, h);
+                });
+                if (all_removed_hotloaded && !other_hotloaded_active) {
+                    std::string toc_problem;
+                    const auto base_items = dingosdk::merged_root() / L"Win32" / L"items.toc";
+                    if (std::filesystem::is_regular_file(base_items) && refresh_toc("Win32/items", base_items, toc_problem)) {
+                        live_cosmetics::note_items_toc_reset();
+                        {
+                            std::lock_guard lock(state_mutex);
+                            if (!applied) {
+                                applied.emplace();
+                                for (const auto &mod : mods::catalog().mods) applied->push_back(mod.name);
+                            }
+                            std::erase_if(*applied, [&](const std::string &m) { return named(removed_mods, m); });
+                            std::erase_if(hotloaded_mods, [&](const std::string &m) { return named(removed_mods, m); });
+                            if (reload_level) {
+                                auto paths = pending_levels.current() ? pending_levels.current()->paths
+                                                                      : mods::level_manifest_paths(mods::catalog());
+                                pending_levels.keep(std::move(paths), true);
+                            }
+                        }
+                        auto msg = reload_level
+                            ? "reloading level to unload hot-loaded cosmetic mod(s) (no merge needed)"
+                            : "the next level load drops the hot-loaded cosmetic mod(s) (no merge needed)";
+                        set_status(msg);
+                        return msg;
+                    }
+                }
+            }
+        }
+    }
     if (merging.exchange(true)) return "Mods are already being applied.";
     {
         std::lock_guard lock(state_mutex);
@@ -612,12 +762,14 @@ ApplyEffect preview(const mods::ModList &list) {
         return nullptr;
     };
     bool reload{};
+    bool any_removed{};
     for (const auto &name : before) {
         // A variant stands for the mod that holds it (mod_catalog.h).
         if (const auto owner = mods::variant_owner(name); named(now, owner.empty() ? name : owner)) continue;
         const auto *entry = entry_of(name);
         // Content ReSkate keeps itself (builtin_packs.h) is in no mod list, and stays.
         if (!entry && (name.starts_with("reskate-builtin-") || mods::kept_by_reskate(list.root, name))) continue;
+        any_removed = true;
         // A folder deleted since: what it held is unknown, so assume the worst.
         if (!entry) {
             reload = true;
@@ -629,9 +781,24 @@ ApplyEffect preview(const mods::ModList &list) {
             return ApplyEffect::leave_level;
         reload |= !maps_only(entry->mod.directory);
     }
+    const auto in_before = [&](const std::string &name) {
+        return std::ranges::any_of(before, [&](const std::string &other) {
+            const auto owner = mods::variant_owner(other);
+            return _stricmp((owner.empty() ? other : owner).c_str(), name.c_str()) == 0;
+        });
+    };
+    bool all_hotload_cosmetics = !any_removed && live_cosmetics::ready() && !mod_store::has_pending_updates();
     for (const auto &name : now)
-        if (!named(before, name))
-            if (const auto *entry = entry_of(name)) reload |= !maps_only(entry->mod.directory);
+        if (!in_before(name))
+            if (const auto *entry = entry_of(name)) {
+                const bool hotload_ok = cosmetics_only(entry->mod.directory) && entry->mod.resident.empty() &&
+                                        !entry->mod.variants.has_value() && entry->mod.outdated.empty();
+                all_hotload_cosmetics &= hotload_ok;
+                reload |= !maps_only(entry->mod.directory);
+            } else {
+                all_hotload_cosmetics = false;
+            }
+    if (all_hotload_cosmetics) return ApplyEffect::hotload_cosmetics;
     return reload ? ApplyEffect::reload_level : ApplyEffect::maps_only;
 }
 bool busy() noexcept { return merging.load(); }
@@ -640,6 +807,32 @@ Progress progress() {
     return merge_progress;
 }
 bool only_maps(const std::filesystem::path& directory) { return scan_maps_only(directory); }
+bool only_cosmetics(const std::filesystem::path& directory) { return scan_cosmetics_only(directory); }
+void note_hotloaded(const std::string& folder) {
+    {
+        std::lock_guard lock(state_mutex);
+        if (!applied) {
+            applied.emplace();
+            for (const auto &mod : mods::catalog().mods) applied->push_back(mod.name);
+        }
+        if (std::ranges::none_of(*applied, [&](const std::string &other) {
+                return _stricmp(other.c_str(), folder.c_str()) == 0;
+            }))
+            applied->push_back(folder);
+        if (std::ranges::none_of(hotloaded_mods, [&](const std::string &other) {
+                return _stricmp(other.c_str(), folder.c_str()) == 0;
+            }))
+            hotloaded_mods.push_back(folder);
+    }
+    logging::log(logging::Level::info, logging::Channel::assets,
+                 "Live mods: hot-loaded {} (no merge or level reload needed).", folder);
+}
+bool is_hotloaded(const std::string& folder) {
+    std::lock_guard lock(state_mutex);
+    return std::ranges::any_of(hotloaded_mods, [&](const std::string &other) {
+        return _stricmp(other.c_str(), folder.c_str()) == 0;
+    });
+}
 std::string status() {
     std::lock_guard lock(state_mutex);
     return last_status;

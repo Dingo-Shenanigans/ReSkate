@@ -10,6 +10,7 @@
 #include "Engine/Game/Build/20260929/mesh_pool.h"
 #include "Extension/Customization/developer_hoodie.h"
 #include "Extension/Customization/developer_board.h"
+#include "Extension/Customization/live_cosmetics.h"
 #include "Extension/Assets/live_mods.h"
 #include "Extension/Assets/map_download.h"
 #include "Extension/Assets/map_icons.h"
@@ -1462,6 +1463,7 @@ void update_model(std::uintptr_t client, TickState& frame) {
         // Every tick, not at the 500 ms customization pace: the item grids follow the highlight.
         DINGO_PROFILE_ZONE("tick/item browser");
         dingosdk::update_local_item_browser();
+        dingosdk::live_cosmetics::tick();
     }
     {
         DINGO_PROFILE_ZONE("tick/plugins");

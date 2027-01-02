@@ -436,6 +436,10 @@ std::vector<std::uint8_t> encode(const Packet &p, bool compact_pose, std::uint32
         throw std::invalid_argument("Invalid typing notice");
     if (p.kind == PacketKind::present && !p.source)
         throw std::invalid_argument("Invalid presence notice");
+    if (p.kind == PacketKind::cosmetic_transfer &&
+        (!p.source || !p.transfer_target || p.transfer_op > 5 || p.transfer_item.size() > max_cosmetic_asset ||
+         p.transfer_mod.size() > 128 || p.transfer_data.size() > 16384))
+        throw std::invalid_argument("Invalid cosmetic transfer");
     if (p.kind == PacketKind::admin && (!p.source || !valid_admin_text(p.text)))
         throw std::invalid_argument("Invalid admin message");
     if (p.kind == PacketKind::throwdown && (!p.source || p.throwdown.empty() || p.throwdown.size() > max_throwdown_message))
@@ -509,7 +513,8 @@ std::vector<std::uint8_t> encode(const Packet &p, bool compact_pose, std::uint32
         p.kind != PacketKind::throwdown && p.kind != PacketKind::teleport && p.kind != PacketKind::physics_tuning &&
         p.kind != PacketKind::party && p.kind != PacketKind::scoring && p.kind != PacketKind::physics_extras &&
         p.kind != PacketKind::effects && p.kind != PacketKind::permissions && p.kind != PacketKind::words &&
-        p.kind != PacketKind::next_maps && p.kind != PacketKind::typing && p.kind != PacketKind::present)
+        p.kind != PacketKind::next_maps && p.kind != PacketKind::typing && p.kind != PacketKind::present &&
+        p.kind != PacketKind::cosmetic_transfer)
         throw std::invalid_argument("Unknown packet kind");
     const auto payload = greeting ? 72
                          : p.kind == PacketKind::away
@@ -588,8 +593,8 @@ std::vector<std::uint8_t> encode(const Packet &p, bool compact_pose, std::uint32
         w.integer(p.appearance.card.emblem, 4);
         w.integer(p.appearance.card.title, 4);
         w.integer((p.appearance.hide_tag ? 1 : 0) | (p.appearance.hide_items ? 2 : 0), 1);
-        // The tag a player chose rides in the styles, where older builds still read them.
-        for (const auto &style : carry_tag(p.appearance.marks, p.appearance.tag)) {
+        // The tag a player chose and cosmetic-transfer capability ride in the styles, where older builds still read them.
+        for (const auto &style : carry_cosmetic_transfer(carry_tag(p.appearance.marks, p.appearance.tag), p.cosmetic_transfer_capable)) {
             w.integer(static_cast<std::uint8_t>(style.mode), 1);
             for (const auto part : style.from) w.integer(part, 1);
             for (const auto part : style.to) w.integer(part, 1);
@@ -631,6 +636,20 @@ std::vector<std::uint8_t> encode(const Packet &p, bool compact_pose, std::uint32
     }
     if (p.kind == PacketKind::typing)
         w.integer(p.typing ? 1 : 0, 1);
+    if (p.kind == PacketKind::cosmetic_transfer) {
+        w.integer(p.transfer_target, 8);
+        w.integer(p.transfer_id, 4);
+        w.integer(p.transfer_op, 1);
+        w.integer(p.transfer_offset, 4);
+        w.integer(p.transfer_item.size(), 1);
+        w.bytes.insert(w.bytes.end(), p.transfer_item.begin(), p.transfer_item.end());
+        w.integer(p.transfer_data.size(), 2);
+        w.bytes.insert(w.bytes.end(), p.transfer_data.begin(), p.transfer_data.end());
+        if (p.transfer_op == 1 && !p.transfer_mod.empty()) {
+            w.integer(p.transfer_mod.size(), 1);
+            w.bytes.insert(w.bytes.end(), p.transfer_mod.begin(), p.transfer_mod.end());
+        }
+    }
     if (p.kind == PacketKind::throwdown) {
         w.integer(p.throwdown.size(), 2);
         w.bytes.insert(w.bytes.end(), p.throwdown.begin(), p.throwdown.end());
@@ -965,6 +984,7 @@ std::optional<Packet> decode(std::span<const std::uint8_t> bytes) noexcept {
                 style.speed = static_cast<std::uint8_t>(r.integer(1));
                 styled = styled && valid_mark_style(style);
             }
+            p.cosmetic_transfer_capable = carried_cosmetic_transfer(p.appearance.marks);
             p.appearance.tag = carried_tag(p.appearance.marks);
             if (flags > 3 || !styled || !p.map || !valid_appearance(p.appearance))
                 return {};
@@ -1013,6 +1033,27 @@ std::optional<Packet> decode(std::span<const std::uint8_t> bytes) noexcept {
             const auto on = r.integer(1);
             if (!p.source || on > 1) return {};
             p.typing = on != 0;
+        } else if (p.kind == PacketKind::cosmetic_transfer) {
+            p.transfer_target = r.integer(8);
+            p.transfer_id = static_cast<std::uint32_t>(r.integer(4));
+            p.transfer_op = static_cast<std::uint8_t>(r.integer(1));
+            p.transfer_offset = static_cast<std::uint32_t>(r.integer(4));
+            auto item = read_text(r, bytes, 1, max_cosmetic_asset);
+            const auto data_len = r.integer(2);
+            if (!p.source || !p.transfer_target || p.transfer_op > 5 || !item ||
+                data_len > 16384 || data_len > bytes.size() - r.at)
+                return {};
+            p.transfer_item = std::move(*item);
+            p.transfer_data.assign(bytes.begin() + static_cast<std::ptrdiff_t>(r.at),
+                                   bytes.begin() + static_cast<std::ptrdiff_t>(r.at + data_len));
+            r.at += data_len;
+            if (p.transfer_op == 1 && r.at < bytes.size()) {
+                auto mod = read_text(r, bytes, 1, 128);
+                if (!mod || r.at != bytes.size()) return {};
+                p.transfer_mod = std::move(*mod);
+            } else if (r.at != bytes.size()) {
+                return {};
+            }
         } else if (p.kind == PacketKind::throwdown) {
             const auto length = r.integer(2);
             if (!p.source || !length || length > max_throwdown_message || length != bytes.size() - r.at)

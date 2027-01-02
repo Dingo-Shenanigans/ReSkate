@@ -100,12 +100,17 @@ public:
     // The name of a bundle in the table's list; the first entry is a sentinel without one.
     std::string bundle_name(std::uint32_t bundle) { return text(u32(data_, out.bundles + std::size_t{bundle} * 8), 0); }
 
-private:
-    std::size_t pointer(std::size_t at) const {
-        const auto value = u64(data_, at);
-        if (value >= out.payload) throw std::runtime_error("bundle-reference pointer out of range");
-        return static_cast<std::size_t>(value);
+    std::string suffix() const {
+        std::size_t at = pointer(0);
+        std::string result;
+        while (at < out.bundles) {
+            const auto c = std::to_integer<unsigned char>(data_[at++]);
+            if (c == 0) break;
+            result.push_back(static_cast<char>(c));
+        }
+        return result;
     }
+
     std::string text(std::uint32_t token, unsigned depth) {
         if (token == none) return {};
         if (depth > 128) throw std::runtime_error("bundle-reference path is cyclic");
@@ -124,6 +129,13 @@ private:
         }
         cache_.emplace(token, result);
         return result;
+    }
+
+private:
+    std::size_t pointer(std::size_t at) const {
+        const auto value = u64(data_, at);
+        if (value >= out.payload) throw std::runtime_error("bundle-reference pointer out of range");
+        return static_cast<std::size_t>(value);
     }
     std::span<const std::byte> data_;
     std::unordered_map<std::uint32_t, std::string> cache_;
@@ -293,4 +305,142 @@ MergedTable add(const Table& table, std::span<const Addition> additions) {
     return result;
 }
 
+RewrittenTable rewrite_bundles(const Table& table,
+                               const std::unordered_map<std::string, std::string>& bundle_renames,
+                               const std::unordered_set<std::string>* allowed_presets_lower) {
+    Reader reader(table.resource, table.resourceMeta);
+    const auto& parsed = reader.out;
+    const auto suffix = reader.suffix();
+    auto lower_copy = [](std::string_view sv) {
+        std::string out_str;
+        out_str.reserve(sv.size());
+        for (char c : sv) {
+            out_str.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c);
+        }
+        return out_str;
+    };
+    const auto suffix_lower = lower_copy(suffix);
+
+    std::vector<std::byte> bundles_bytes(table.resource.begin() + static_cast<std::ptrdiff_t>(parsed.bundles),
+                                         table.resource.begin() + static_cast<std::ptrdiff_t>(parsed.lookups));
+    std::vector<std::byte> extra_pool;
+    std::unordered_set<std::uint32_t> rewritten_indices;
+    std::size_t rewritten = 0;
+
+    for (std::uint32_t bi = 1; bi < parsed.bundle_count; ++bi) {
+        const auto tok = u32(table.resource, parsed.bundles + std::size_t{bi} * 8);
+        if (tok == none) continue;
+        const auto path = reader.text(tok, 0);
+        const auto full_lower = "win32/" + lower_copy(path) + suffix_lower;
+        const auto it = bundle_renames.find(full_lower);
+        if (it == bundle_renames.end()) continue;
+
+        std::string_view new_rel = it->second;
+        if (lower_copy(new_rel.substr(0, 6)) == "win32/")
+            new_rel.remove_prefix(6);
+        if (!suffix_lower.empty()) {
+            if (new_rel.size() < suffix_lower.size() ||
+                lower_copy(new_rel.substr(new_rel.size() - suffix_lower.size())) != suffix_lower)
+                throw std::runtime_error("rewritten bundle name does not end with expected suffix");
+            new_rel.remove_suffix(suffix_lower.size());
+        }
+        if (new_rel.size() > 255)
+            throw std::runtime_error("rewritten bundle path is too long");
+
+        const auto growth = (4 + new_rel.size() + 15) & ~std::size_t{15};
+        const auto offset = parsed.bundles + extra_pool.size() - parsed.pool;
+        if (offset > 0x7FFFFF)
+            throw std::runtime_error("bundle-reference path pool is full");
+        const auto new_token = static_cast<std::uint32_t>(offset) | 0x800000U |
+                               (static_cast<std::uint32_t>(new_rel.size()) << 24);
+        const auto at = extra_pool.size();
+        extra_pool.resize(at + growth);
+        put32(extra_pool, at, none);
+        std::memcpy(extra_pool.data() + at + 4, new_rel.data(), new_rel.size());
+        put32(bundles_bytes, std::size_t{bi} * 8, new_token);
+        rewritten_indices.insert(bi);
+        ++rewritten;
+    }
+
+    if (rewritten == 0) {
+        return RewrittenTable{
+            {table.resource.begin(), table.resource.end()},
+            {table.resourceMeta.begin(), table.resourceMeta.end()},
+            0};
+    }
+
+    std::vector<Row> bundle_rows;
+    std::vector<Row> kept_rows;
+    bundle_rows.reserve(parsed.rows.size());
+    kept_rows.reserve(parsed.rows.size());
+    for (const auto& row : parsed.rows) {
+        if (!rewritten_indices.contains(row.bundle)) continue;
+        bundle_rows.push_back(row);
+        if (allowed_presets_lower && !allowed_presets_lower->empty()) {
+            const auto path_lower = lower_copy(reader.text(row.token, 0));
+            const auto leaf_lower = lower_copy(leaf(path_lower));
+            if (!allowed_presets_lower->contains(path_lower) && !allowed_presets_lower->contains(leaf_lower))
+                continue;
+        }
+        kept_rows.push_back(row);
+    }
+    const bool explicit_filter = allowed_presets_lower && !allowed_presets_lower->empty();
+    const auto& final_rows = explicit_filter
+        ? kept_rows
+        : (!kept_rows.empty() ? kept_rows : (!bundle_rows.empty() ? bundle_rows : parsed.rows));
+    const std::size_t out_rewritten = (explicit_filter && final_rows.empty()) ? 0 : rewritten;
+
+    const auto new_bundles = parsed.bundles + extra_pool.size();
+    const auto new_lookups = parsed.lookups + extra_pool.size();
+    const auto new_payload = new_lookups + final_rows.size() * 16;
+    std::vector<std::byte> out(new_payload + 20);
+    std::copy_n(table.resource.begin(), parsed.bundles, out.begin());
+    std::copy(extra_pool.begin(), extra_pool.end(), out.begin() + static_cast<std::ptrdiff_t>(parsed.bundles));
+    std::copy(bundles_bytes.begin(), bundles_bytes.end(), out.begin() + static_cast<std::ptrdiff_t>(new_bundles));
+    for (std::size_t i = 0; i < final_rows.size(); ++i) {
+        put64(out, new_lookups + i * 16, final_rows[i].hash);
+        put32(out, new_lookups + i * 16 + 8, final_rows[i].bundle);
+        put32(out, new_lookups + i * 16 + 12, final_rows[i].token);
+    }
+    std::copy(table.resource.begin() + static_cast<std::ptrdiff_t>(parsed.payload),
+              table.resource.end(),
+              out.begin() + static_cast<std::ptrdiff_t>(new_payload));
+    put64(out, 8, new_lookups);
+    put64(out, 24, new_bundles);
+    put32(out, 72, static_cast<std::uint32_t>(final_rows.size()));
+
+    std::vector<std::byte> out_meta(table.resourceMeta.begin(), table.resourceMeta.end());
+    put32(out_meta, 0, static_cast<std::uint32_t>(new_payload));
+
+    (void)Reader(out, out_meta);
+    return RewrittenTable{std::move(out), std::move(out_meta), out_rewritten};
+}
+
+std::unordered_set<std::string> bundles_for_presets(
+    const Table& table, const std::unordered_set<std::string>& preset_names_lower) {
+    std::unordered_set<std::string> result;
+    if (preset_names_lower.empty()) return result;
+    Reader reader(table.resource, table.resourceMeta);
+    const auto& parsed = reader.out;
+    auto lower_copy = [](std::string_view sv) {
+        std::string out_str;
+        out_str.reserve(sv.size());
+        for (char c : sv)
+            out_str.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c);
+        return out_str;
+    };
+    const auto suffix_lower = lower_copy(reader.suffix());
+    for (const auto& row : parsed.rows) {
+        const auto path_lower = lower_copy(reader.text(row.token, 0));
+        const auto leaf_lower = lower_copy(leaf(path_lower));
+        if (!preset_names_lower.contains(path_lower) && !preset_names_lower.contains(leaf_lower))
+            continue;
+        if (row.bundle == 0 || row.bundle >= parsed.bundle_count) continue;
+        const auto tok = u32(table.resource, parsed.bundles + std::size_t{row.bundle} * 8);
+        if (tok == none) continue;
+        const auto bpath = lower_copy(reader.text(tok, 0));
+        result.insert("win32/" + bpath + suffix_lower);
+    }
+    return result;
+}
 } // namespace dingosdk::frostbite::bundle_ref

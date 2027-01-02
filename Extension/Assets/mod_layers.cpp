@@ -330,4 +330,5 @@ bool start_mod_layers(std::uintptr_t base, std::string& error) {
     return true;
 }
 LayoutObjects layout_objects() noexcept { return {seen_manager.load(), seen_layers.load()}; }
+fs::path merged_root() { return state().merged_root; }
 }

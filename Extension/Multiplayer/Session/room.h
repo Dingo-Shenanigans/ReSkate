@@ -230,4 +230,17 @@ struct ReceiveBudget {
                packets <= (2ULL * multiplayer_tick_rates.back() + 80 + 32) * sources;
     }
 };
+// Bounded receive budget for direct P2P cosmetic transfers (separate from gameplay/control).
+struct CosmeticReceiveBudget {
+    std::uint64_t since{}, bytes{}, packets{};
+    bool accept(std::uint64_t when, std::size_t size) {
+        if (when > since && when - since >= 1000000) {
+            since = when;
+            bytes = packets = 0;
+        }
+        bytes += size;
+        ++packets;
+        return bytes <= 12ULL * 1024 * 1024 && packets <= 800;
+    }
+};
 } // namespace dingosdk::multiplayer

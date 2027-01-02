@@ -141,9 +141,9 @@ endif()
 add_library(dingosdk_content_cache STATIC Engine/Vfs/content_cache.cpp Engine/Vfs/content_catalogs.cpp)
 target_link_libraries(dingosdk_content_cache PUBLIC dingosdk_json)
 if(WIN32)
-    add_library(dingosdk_content_cache_install STATIC Engine/Vfs/content_cache_install.cpp)
+    add_library(dingosdk_content_cache_install STATIC Engine/Vfs/content_cache_install.cpp Engine/Vfs/cosmetic_cache.cpp)
     target_link_libraries(dingosdk_content_cache_install PUBLIC dingosdk_content_cache
-        PRIVATE dingosdk_launcher_support dingosdk_https dingosdk_miniz)
+        PRIVATE dingosdk_launcher_support dingosdk_https dingosdk_miniz dingosdk_zstd shell32 ole32)
 endif()
 # World layers read from the installed level data, cached per game build.
 add_library(dingosdk_world_layer_scan STATIC Engine/Vfs/world_layer_scan.cpp)

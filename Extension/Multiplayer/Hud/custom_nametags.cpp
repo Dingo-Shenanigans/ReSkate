@@ -60,6 +60,7 @@ void publish_custom_nametags(std::uintptr_t base, std::vector<NametagPlayer> pla
                 tag.bubbles.push_back({std::move(line.text), std::move(line.raw), line.appear, line.fade, line.hint});
             tag.self = player.self;
             tag.nameless = player.nameless;
+            tag.cosmetic_progress = player.cosmetic_progress;
             if (local) {
                 const float dx = player.head[0] - (*local)[0], dy = player.head[1] - (*local)[1], dz = player.head[2] - (*local)[2];
                 tag.distance = std::sqrt(dx * dx + dy * dy + dz * dz);

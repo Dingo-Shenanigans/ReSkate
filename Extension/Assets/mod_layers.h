@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
 
 namespace dingosdk {
@@ -17,4 +18,5 @@ struct LayoutObjects {
     void* layers{};
 };
 LayoutObjects layout_objects() noexcept;
+std::filesystem::path merged_root();
 }

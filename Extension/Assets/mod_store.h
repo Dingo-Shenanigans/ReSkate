@@ -62,6 +62,7 @@ struct Mods {
 // Any thread. Read on a thread of its own: again every 1.5 s while asked for, and at once after a
 // change made here. Null until the first read is done.
 std::shared_ptr<const Mods> installed();
+void rescan();
 
 // Switches a mod on or off in mods.json (on a thread of its own). Takes effect when applied.
 void set_enabled(const std::string& folder, bool on);
@@ -111,4 +112,9 @@ std::shared_ptr<const Readme> readme(const ts::Package& package);
 
 // "YYYY-MM-DD" today (UTC), for the front page.
 std::string today();
+
+enum class PackageSafety { safe_listed, nsfw, unlisted, loading };
+// Classifies a mod folder name (Owner-Name or Owner-Name-1.2.3) against Thunderstore's cached listing.
+PackageSafety package_safety(std::string_view folder);
+bool has_pending_updates();
 }
