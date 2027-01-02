@@ -318,6 +318,7 @@ struct Session {
     std::uint64_t world = 1, travel_started{}, last_world_state{}, last_world_ready{};
     std::uint32_t world_state_sequence{};
     bool travelling{}, host_world_ready = true;
+    unsigned players_before_travel{}; // kept through the download, even after the last map's actors are gone
     // Reloading the map being played for the local player's own reasons (begin_local_reload): kept as
     // travelling, in the same world. Whether its load has begun, and a guest's ready report to send
     // once it is back.

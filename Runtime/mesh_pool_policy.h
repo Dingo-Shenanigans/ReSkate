@@ -54,7 +54,7 @@ constexpr std::uint32_t map_kb(std::uint64_t mesh_bytes, bool limited) noexcept 
 // and hosting on the map being played, or joining a server that is on it, does not load it again.
 // The game's own maps get it too: with the game's 520 MB on one of them (Isle of Grom, by a log),
 // the pool was full after some 14 skaters, and 25 never got a body. How many have one there with this room was not measured.
-// A map loads without it, so unlike what the map needs it is only given as far as there is room for it (first_size). A
+// A map loads without it. The initial size only includes what fits locally (first_size, then TravelRoom). A
 // limited card has it within most_shared_kb: a map with 53 MB of meshes gets up to 1147 MB there, where it got 547, and one
 // that is at that limit already no more. On a Mac there is seldom room for it by what is counted here: of its RAM Wine may
 // give only the free pages as left, 1 to 1.8 GB on one with 16 GB (client_tick.cpp, budget_of). What the map itself needs
@@ -125,6 +125,8 @@ struct Memory {
     std::uint32_t pool_kb{};
     bool integrated{}, limited{}, pool_seen{true};
     bool free_pages_only{};   // `left` is less than there is: a Mac's, by Wine
+    std::uint64_t ram_free{}, shared_free{}; // physical RAM and the GPU's non-local budget remaining, in bytes
+    std::uint64_t render_id{}; // confirmed rendering adapter on Windows, zero when unknown
     // What RAM and page file have left as far as the map's own part goes by it. A Mac makes room as it is needed, its file
     // cache for one, which Wine does not count (client_tick.cpp, budget_of). By the free pages alone a big map got less than
     // the 1.25 GB it loads with there (map_kb), and with few of them the game's own 520 MB, which it does not load with. So
@@ -241,7 +243,46 @@ constexpr std::uint32_t late_floor_kb(std::uint32_t floor_kb, std::uint64_t mesh
 
 enum class Step { nothing, measure, settle, recheck, look };
 
-// The size of one load from look to look, and why it is what it is.
+// On a busy Windows server the renderer can keep heaps across a map change. In one trace the
+// game was still 2 GB over budget at its last size check. All 26 remote bodies were missing
+// with the 520 MB that left them. Windows can page dedicated GPU allocations into system memory.
+// Only allow for that after observing the old pool live and then empty. Never count its bytes as
+// free. A stock pool cannot grow this way, even on a later map, until local memory
+// recovers. Require space for the local deficit and the entire replacement in RAM, commit and the
+// non-local budget, leaving 2 GB plus half the remainder for other work.
+struct TravelRoom {
+    std::uint64_t render_id{};
+    std::uint32_t limit_kb{}, local_kb{};
+    constexpr void begin(unsigned players, std::uint64_t meshes, const Memory& now) noexcept {
+        *this = {};
+        // A stock pool has managed about 14 remote skaters. The count includes the local player.
+        if (players < 16 || !meshes || !now.render_id || !now.pool_seen || now.pool_kb <= stock_kb + headroom / 1024 ||
+            now.integrated || now.limited || now.free_pages_only || !now.reported) return;
+        render_id = now.render_id;
+        const auto previous = now.pool_kb - static_cast<std::uint32_t>(headroom / 1024);
+        // Stay within a size the game actually made. Cap the exception even on large maps.
+        limit_kb = std::min({previous, with_players_kb(map_kb(meshes, false), false), 1600u * 1024u});
+    }
+    constexpr std::uint32_t choose(std::uint32_t local, const Memory& now) noexcept {
+        // Only the adapter that made the previous pool can use it as a limit. Once
+        // its identity is lost, later readings cannot restore that evidence.
+        if (now.render_id != render_id) {
+            *this = {};
+            return local;
+        }
+        local_kb = local;
+        if (limit_kb <= local || !now.pool_seen || now.pool_kb || !now.reported || !now.budget ||
+            now.integrated || now.limited || now.free_pages_only) return local;
+        const auto available = std::min({now.ram_free, now.shared_free, now.left});
+        const auto excess = now.usage - std::min(now.usage, now.budget);
+        if (available <= excess || available - excess <= kept_free) return local;
+        const auto backed = overlap_kb((available - excess - kept_free) / 2);
+        const auto quarter = static_cast<std::uint32_t>(std::min<std::uint64_t>(most_kb, now.budget / 4 / 1024));
+        return std::max(local, std::min({limit_kb, backed, quarter}));
+    }
+};
+
+// The local size of one load from look to look, before the separate TravelRoom allowance.
 // Once the game has given up the last heap, or it cannot be read, nothing is counted on from it for the other players' room.
 // Keep the map's measured part of the current size while it fits. The GPU can still hold the old heap for a few frames.
 // With 1202 MB free and 544 MB in the last pool, sizing the map again from half the free memory would cut 873 MB to 601.
@@ -260,9 +301,11 @@ struct Sizing {
     bool pressed{};
     bool limited{};
     LastPool last_pool{};
+    TravelRoom travel{};
 
     // As the load is asked for. `card_kb`: the size by the card's, for when no budget is reported.
-    constexpr std::uint32_t first(Memory now, std::uint32_t card_kb) noexcept {
+    constexpr std::uint32_t first(Memory now, std::uint32_t card_kb, unsigned players = 0) noexcept {
+        travel.begin(players, mesh_bytes, now);
         now = last_pool.observe(now);
         limited = now.limited;
         by_budget = now.reported != 0;
@@ -285,6 +328,14 @@ struct Sizing {
     }
     // At each look from then on, including the last measurement as the size settles.
     constexpr std::uint32_t next(std::uint32_t current_kb, Memory now, Step action) noexcept {
+        if (!travel.limit_kb) return local_size(current_kb, now, action);
+        // A temporary allowance must never become the local floor on the next reading.
+        const auto base = travel.local_kb ? travel.local_kb : current_kb;
+        return travel.choose(local_size(base, now, action), now);
+    }
+
+private:
+    constexpr std::uint32_t local_size(std::uint32_t current_kb, Memory now, Step action) noexcept {
         now = last_pool.observe(now, action == Step::settle || action == Step::recheck);
         if (limited != now.limited) return new_card(now, 0);
         const auto needs = map_kb(mesh_bytes, now.limited);
@@ -314,7 +365,6 @@ struct Sizing {
         return next_size(keep ? std::max(floor_kb, own_kb) : floor_kb, current_kb, mesh_bytes, now, regrow_kb);
     }
 
-private:
     constexpr std::uint64_t held() const noexcept { return std::uint64_t{last_pool.held_kb} * 1024; }
     // Whether the map would have the room it needs without the last heap. This only tells why a size is short. The GPU may
     // have let go of that heap already, so no size is given by it.

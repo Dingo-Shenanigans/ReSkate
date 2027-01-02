@@ -357,7 +357,7 @@ std::uint32_t player_kb() { return size_from(L"RESKATE_MAP_MESH_POOL_MB"); }
 // What Windows lets this process use of the card's own memory now, and what it uses: the budget
 // (DXGI 1.4) and the current usage, in bytes. Nothing when the driver does not say. `reported`: the
 // budget as Windows gives it, before budget_of limits it.
-struct Budget { std::uint64_t budget{}, usage{}, reported{}; };
+struct Budget { std::uint64_t budget{}, usage{}, reported{}, shared_free{}; };
 // A card with less memory of its own than this is an integrated GPU.
 constexpr std::uint64_t integrated_below = 1ull << 30;
 // Whether the card is an integrated GPU under Windows: by that, or by the game's own device, since the
@@ -392,7 +392,7 @@ IDXGIAdapter3* adapter_of(const Card& card) {
     factory->Release();
     return found;
 }
-std::optional<Budget> budget_of(const Card& card) {
+std::optional<Budget> budget_of(const Card& card, bool check_shared = false) {
     // Kept for as long as it answers: the budget is looked at in every update while a map goes (mesh_pool_measure), and
     // finding the adapter takes a new DXGI factory, made through the overlay's hook. (Client thread.)
     if (!card.id()) return std::nullopt; // discovery retries separately, without opening a second factory
@@ -423,13 +423,13 @@ std::optional<Budget> budget_of(const Card& card) {
         const auto room = spare > policy::kept_free ? spare - policy::kept_free : 0;
         result->budget = (std::min)(result->budget, result->usage + room);
     }
+    if (result && check_shared) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO shared{};
+        if (SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared)) &&
+            shared.Budget > shared.CurrentUsage)
+            result->shared_free = shared.Budget - shared.CurrentUsage;
+    }
     return result;
-}
-// What the PC's RAM and page file have left together, in bytes: what the process can still commit. 0 when Windows
-// does not say. On a Mac Wine may give only the free pages (budget_of), which is less than there is.
-std::uint64_t ram_and_page_file_left() {
-    MEMORYSTATUSEX status{sizeof(status)};
-    return GlobalMemoryStatusEx(&status) ? status.ullAvailPageFile : 0;
 }
 // The pool the game has now, in KiB: the size it was made with, and what it takes, which is that and its headroom. Both 0
 // while there is none; nothing when the game is not the one that keeps them there.
@@ -470,6 +470,8 @@ struct MeshPoolLoad {
     // With the map's own meshes, every level of detail (reskate-map-meshes.json), 0 when not known, own_map for the game's own
     // maps.
     mesh_pool::policy::Sizing sizing{};
+    unsigned players_before_travel{};
+    std::uint64_t ram_free{}, shared_free{};
     std::uint32_t first_kb{};      // the size set as it was asked for
     std::uint32_t settled_kb{};    // and as it was settled, 0 before that and once it is final
     // The last look while the last map went, in bytes: what was free of how much, with that map's pool (`last_kb`, if it was
@@ -495,7 +497,8 @@ const mesh_pool::Card& mesh_pool_card(mesh_pool::policy::Step action = mesh_pool
         } else {
             dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
                 "Mesh streaming pool: the game's own 520 MB, for a custom map what its meshes need, and with either room for "
-                "other players' skaters, at most half the video memory free as it loads{}, on {} ({:.1f} GB, {:.1f} GB shared, {:04x}:{:04x}).",
+                "other players' skaters, by free video memory{} and shared memory on busy Windows map changes, "
+                "on {} ({:.1f} GB, {:.1f} GB shared, {:04x}:{:04x}).",
                 card.limited ? std::format(" and {} MB, its memory being the PC's RAM", mesh_pool::most_shared_kb / 1024) : std::string(),
                 card.name.empty() ? std::string("an unknown card") : card.name, static_cast<double>(card.memory) / (1ull << 30),
                 static_cast<double>(card.facts.shared) / (1ull << 30), card.facts.vendor, card.facts.device);
@@ -576,9 +579,16 @@ void lower(bool coarser, std::string_view why) {
 // The memory there is now, with the pool in use as the game says, or what it was thought to take when that cannot be read.
 mesh_pool::policy::Memory mesh_pool_memory(const mesh_pool::Card& card, const mesh_pool::Budget& budget,
                                            const std::optional<mesh_pool::Pool>& pool) {
-    return {budget.budget, budget.usage, budget.reported, mesh_pool::ram_and_page_file_left(),
+    MEMORYSTATUSEX status{sizeof(status)};
+    const bool known = GlobalMemoryStatusEx(&status) != FALSE;
+    // A fallback card can still be selected while the renderer's adapter is being identified.
+    LUID render{};
+    const bool confirmed = wine_host().empty() && dingosdk::overlay::render_adapter_luid(render) &&
+                           mesh_pool::same_adapter(render, card.luid);
+    return {budget.budget, budget.usage, budget.reported, known ? status.ullAvailPageFile : 0,
             pool ? pool->whole_kb : mesh_pool_made_kb, mesh_pool::integrated(card), card.limited, pool.has_value(),
-            under_macos_wine()};
+            under_macos_wine(), known ? status.ullAvailPhys : 0, budget.shared_free,
+            confirmed ? std::bit_cast<std::uint64_t>(render) : 0};
 }
 // Just before a level load is submitted (the pools are re-created at its start, from the setting):
 // what the map's meshes need (the game's own size for its own maps) and as much of the room for other
@@ -619,7 +629,8 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
             mesh_pool_load.automatic = true;
             mesh_pool_load.adapter = card.luid;
             mesh_pool_load.retry.missing = !budget;
-            kb = mesh_pool_load.sizing.first(now, mesh_pool::size_kb(card.memory));
+            if (now.render_id) mesh_pool_load.players_before_travel = dingosdk::multiplayer::map_change_players();
+            kb = mesh_pool_load.sizing.first(now, mesh_pool::size_kb(card.memory), mesh_pool_load.players_before_travel);
             if (budget) {
                 const auto whose_memory = now.integrated
                     ? std::format("integrated graphics with {} MB of RAM and page file left, ", now.left >> 20) : std::string();
@@ -654,7 +665,7 @@ void mesh_pool_measure(mesh_pool::policy::Step action, std::uint64_t now_ms) {
     }
     std::optional<mesh_pool::Budget> budget;
     if (load.retry.due(action, now_ms)) {
-        budget = mesh_pool::budget_of(card);
+        budget = mesh_pool::budget_of(card, load.sizing.travel.limit_kb && pool && !pool->whole_kb);
         load.retry.checked(budget.has_value(), now_ms);
     }
     const auto now = mesh_pool_memory(card, budget.value_or(mesh_pool::Budget{}), pool);
@@ -665,6 +676,8 @@ void mesh_pool_measure(mesh_pool::policy::Step action, std::uint64_t now_ms) {
     load.budget = now.allowed();
     load.free = now.unused();
     load.left = now.left;
+    load.ram_free = now.ram_free;
+    load.shared_free = now.shared_free;
     load.last_kb = now.pool_kb;
     mesh_pool_size.measured(kb, action, [](std::uint32_t size) { return set_mesh_pool(size, false, true); });
 }
@@ -713,6 +726,14 @@ void mesh_pool_settled() {
 void mesh_pool_final() {
     auto& load = mesh_pool_load;
     if (!load.settled_kb) return;
+    if (load.sizing.travel.limit_kb) {
+        const auto& room = load.sizing.travel;
+        dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
+            "Mesh pool travel: {} players, local {} MB, limit {} MB, requested {} MB, free RAM {} MB, "
+            "shared GPU budget remaining {} MB, commit left {} MB.",
+            load.players_before_travel, room.local_kb / 1024, room.limit_kb / 1024, mesh_pool_size.wanted_kb / 1024,
+            load.ram_free >> 20, load.shared_free >> 20, load.left >> 20);
+    }
     if (load.settled_kb != mesh_pool_size.wanted_kb)
         dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
             "Mesh streaming pool for this load: {} MB by the end of Waiting for server ({}).", mesh_pool_size.wanted_kb / 1024,

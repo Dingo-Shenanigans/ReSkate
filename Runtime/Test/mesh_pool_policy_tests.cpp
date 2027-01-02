@@ -332,10 +332,10 @@ struct Load {
     // `last`: the detail as the map before left it. `chosen_kb`: the size set in the launcher. `card_kb`: the size by the
     // card's, for when no budget is reported (0: a card of 8 GB or less).
     Load(Game& game, std::uint64_t mesh_bytes, const Memory& now, const Detail& last = {}, std::uint32_t chosen_kb = 0,
-         std::uint32_t card_kb = 0)
+         std::uint32_t card_kb = 0, unsigned players = 0)
         : meshes(mesh_bytes), detail(last), automatic(!chosen_kb), limited(now.limited), sizing{mesh_bytes}, previous(now) {
         retry.missing = automatic && !now.reported;
-        size.wanted_kb = automatic ? sizing.first(now, card_kb) : chosen_kb;
+        size.wanted_kb = automatic ? sizing.first(now, card_kb, players) : chosen_kb;
         size.put(game);
     }
     void want(Game& game, bool coarser) {
@@ -925,6 +925,143 @@ void two_maps_share_the_card() {
     second.update(game, starting_level_load);
     check_overlap(game.pool_kb, next.unused(), next.left);
     check(game.pool_kb * 1024ull + spare == next.unused() && game.coarse(), "all that fits and the detail to match");
+}
+
+void a_crowd_changes_maps() {
+    // Prague to Rhodes, 2027-01-01. The old trace had no non-local budget. Supply one with
+    // room to page, then exercise exhausted and unavailable budgets separately.
+    constexpr std::uint64_t meshes = 334402592;
+    const Memory before{7570780160, 10562310144, 7570780160, 17734352896, 1882779, false, false, true, false, 0, 0, 1};
+    const Memory live{7608467456, 9675886592, 7608467456, 19032776704, 1882779, false, false, true, false, 0, 0, 1};
+    const Memory gone{7608467456, 9675866112, 7608467456, 19442221056, 0, false, false, true, false, 9 * gb, 10 * gb, 1};
+    const auto target = with_players_kb(map_kb(meshes, false), false);
+    Game game{{}};
+    Load second(game, meshes, before, {}, 0, 0, 37);
+    second.update(game, starting_server, live);
+    check(game.kb == stock_kb, "the previous pool still belongs to the game");
+    second.update(game, starting_server, gone);
+    check(game.kb == target && game.kb > 1598 * 1024, "room for the map and the returning players");
+    // The game skipped Waiting for server in this trace.
+    second.update(game, 7);
+    game.make_pool();
+    second.update(game, starting_level_load);
+    check(game.pool_kb == target && !game.coarse(), "the level took the size while it could still change");
+
+    for (const auto players : {0u, 15u, 16u, 37u}) {
+        Game another{{}};
+        Load run(another, own_map, before, {}, 0, 0, players);
+        run.update(another, waiting_for_server, gone);
+        check(another.kb == stock_kb + (players >= 16 ? players_kb : 0u), "only busy travel on a built-in map");
+    }
+    Game manual{{}};
+    Load chosen(manual, meshes, before, {}, 800 * 1024, 0, 37);
+    chosen.update(manual, starting_server, gone);
+    check(manual.kb == 800 * 1024, "a player setting wins over the travel allowance");
+
+    for (int i = 0; i < 9; ++i) {
+        auto low = gone;
+        switch (i) {
+            case 0: low.shared_free = 0; break;
+            case 1: low.left = 3 * gb; break;
+            case 2: low.ram_free = 4 * gb; break;
+            case 3: low.pool_seen = false; break;
+            case 4: low.reported = low.budget = 0; break;
+            case 5: low.integrated = true; break;
+            case 6: low.limited = true; break;
+            case 7: low.free_pages_only = true; break;
+            case 8: low.usage = UINT64_MAX; break;
+        }
+        Game changing{{}};
+        Load run(changing, meshes, before, {}, 0, 0, 30);
+        run.update(changing, waiting_for_server, gone);
+        check(changing.kb == target, "the first reading permits the allowance");
+        run.update(changing, waiting_for_server, low);
+        check(changing.kb == stock_kb && changing.coarse(), "the allowance is withdrawn on a bad last reading");
+    }
+    for (int i = 0; i < 4; ++i) {
+        auto prior = before;
+        if (i == 0) prior.pool_seen = false;
+        if (i == 1) prior.pool_kb = 0;
+        if (i == 2) prior.integrated = true;
+        if (i == 3) prior.reported = 0;
+        Sizing sizing{meshes};
+        const auto first = sizing.first(prior, 0, 37);
+        check(sizing.next(first, gone, Step::measure) == stock_kb, "cannot rely on an unconfirmed last pool");
+    }
+    auto small = gone;
+    small.budget = small.reported = small.usage = 4 * gb;
+    Sizing smaller{meshes};
+    const auto start = smaller.first(before, 0, 37);
+    check(smaller.next(start, small, Step::measure) == 1024 * 1024, "respect a smaller video budget");
+    for (unsigned old_mb : {800u, 1600u, 2200u}) {
+        auto prior = before;
+        prior.pool_kb = whole(old_mb * 1024);
+        for (unsigned available = 0; available < 11000; available += 31) {
+            auto now = gone;
+            now.shared_free = available * mb;
+            Sizing sizing{904699584};
+            const auto first = sizing.first(prior, 0, 37);
+            const auto kb = sizing.next(first, now, Step::measure);
+            check(kb >= stock_kb && kb <= std::min(old_mb, 1600u) * 1024, "previous and absolute caps");
+            if (kb > stock_kb)
+                check(now.shared_free >= now.usage - now.budget + kept_free + 2 * (kb * 1024ull + spare),
+                      "the entire pool fits twice after the overage and reserve");
+        }
+    }
+}
+
+// Two consecutive server changes. Both times the card was over budget when the game chose
+// the pool. The second map was much bigger, so the size of the first pool was the limit.
+void two_busy_map_changes() {
+    constexpr std::uint64_t budget = 7608467456;
+    const Memory before{budget, 10426351616, budget, 16542441472, 1617959, false, false, true, false, 0, 0, 1};
+    const Memory first{budget, 7828320256, budget, 20165570560, 0, false, false, true, false, 10125 * mb, 15106 * mb, 1};
+    Sizing vannes{285022864};
+    const auto initial = vannes.first(before, 0, 47);
+    const auto loaded = vannes.next(initial, first, Step::settle);
+    check(initial == stock_kb && loaded == 1564873, "Vannes got the map's share and the room for skaters");
+
+    auto exhausted = before;
+    exhausted.pool_kb = whole(stock_kb);
+    Sizing minimum{285022864};
+    const auto previous = minimum.first(exhausted, 0, 47);
+    check(minimum.next(previous, first, Step::settle) == stock_kb, "a stock pool cannot back an increase");
+
+    const Memory leaving{budget, 10538934272, budget, 15692406784, whole(loaded), false, false, true, false, 0, 0, 1};
+    const Memory second{budget, 9681260544, budget, 18214264832, 0, false, false, true, false, 9385 * mb, 15090 * mb, 1};
+    Sizing larger{1932799804};
+    const auto start = larger.first(leaving, 0, 34);
+    check(start == stock_kb && larger.next(start, second, Step::settle) == loaded,
+          "The larger map kept the previous size without growing again");
+}
+
+
+// The new GPU may be visible immediately, or DXGI may still be returning the old
+// card. The latter gives no confirmed render ID, even if the old budget is readable.
+void travel_stays_on_one_adapter() {
+    const Memory live{7200 * mb, 9200 * mb, 7200 * mb, 18 * gb, whole(1528 * 1024), false, false, true, false, 0, 0, 1};
+    auto empty = live;
+    empty.pool_kb = 0;
+    empty.ram_free = empty.shared_free = 10 * gb;
+    for (const auto adapter : {0ull, 1ull, 0x100000001ull}) {
+        Sizing sizing{1909 * mb};
+        const auto first = sizing.first(live, 0, 37);
+        check(first == stock_kb && sizing.travel.limit_kb == 1528 * 1024, "the old GPU qualified");
+        auto next = live;
+        next.render_id = adapter;
+        const auto held = sizing.next(first, next, Step::measure);
+        auto gone = empty;
+        gone.render_id = adapter ? adapter : 2;
+        const auto result = sizing.next(held, gone, Step::settle);
+        check(result == (adapter == 1 ? 1528 * 1024 : stock_kb), "a different GPU inherited the old allowance");
+        check(sizing.next(result, empty, Step::recheck) == result, "losing identity is final for this load");
+    }
+    Sizing late{1909 * mb};
+    const auto start = late.first(live, 0, 37);
+    const auto raised = late.next(start, empty, Step::settle);
+    empty.render_id = 0;
+    check(raised > stock_kb && late.next(raised, empty, Step::recheck) == stock_kb && !late.travel.limit_kb,
+          "an allowance already applied must also be revoked");
 }
 
 void the_last_budget_before_the_new_pool() {
@@ -1857,6 +1994,9 @@ int main() {
         the_last_pool_was_not_seen();
         the_last_pool_is_not_seen_any_more();
         two_maps_share_the_card();
+        a_crowd_changes_maps();
+        two_busy_map_changes();
+        travel_stays_on_one_adapter();
         the_last_budget_before_the_new_pool();
         when_the_heap_is_gone();
         memory_that_goes_while_waiting_for_the_server();
