@@ -8,6 +8,7 @@
 #include "mod_manager.h"
 #include "mod_profiles.h"
 #include "start_maps.h"
+#include "store_index.h"
 #include "thunderstore.h"
 
 #include "Engine/Vfs/mod_conflicts.h"
@@ -549,12 +550,15 @@ struct Store {
     std::atomic<bool> stop{};
     std::mutex mutex;
     bool arrived{};                                  // worker -> UI, under mutex
-    std::vector<thunderstore::Package> incoming;
+    StoreSnapshot incoming;
     std::string incoming_error;
 
     bool loaded{};                                   // a listing arrived (it may be empty)
     std::string error;                               // why the last fetch failed
     std::vector<thunderstore::Package> packages;
+    StoreIndex index;
+    StoreBrowseCache browse_cache;
+    std::uint64_t listing_generation{};
     double fetched{-1e9};                            // ImGui time the last fetch started
 
     // The GET MODS page.
@@ -916,7 +920,7 @@ void pump_icons(ModsPanel& panel);
 // player changed what is chosen.
 int& category_count(std::vector<std::pair<std::string, int>>& categories, const std::string& category);
 bool category_menu(const char* id, std::vector<std::string>& only, std::vector<std::string>& hidden,
-                   std::vector<std::pair<std::string, int>> categories, float width);
+                   const std::vector<std::pair<std::string, int>>& categories, float width);
 // What is chosen there, a chip each on a line of its own under the page's toolbar, pressed to let
 // it go; nothing drawn when nothing is chosen. True when the player changed what is chosen.
 bool category_chips(std::vector<std::string>& only, std::vector<std::string>& hidden);

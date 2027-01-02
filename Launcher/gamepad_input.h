@@ -28,11 +28,20 @@ struct PadState {
 //   click is R3, so this is what makes the trackpad a mouse in the launcher.
 class PadFeed {
 public:
+    // Active sampling interval (60 Hz) used to bound the first stick/trackpad/scroll step after
+    // an idle period so slow idle frames do not amplify the first movement.
+    static constexpr float active_sample_dt = 1.0f / 60.0f;
+
     // `trackpad`: the right stick is a Steam Deck's trackpad, not a thumbstick.
     explicit PadFeed(bool trackpad = false) : trackpad_(trackpad) {}
+    // Polls the controller while waiting between idle frames (without drawing a frame): keeps
+    // stick rest detection up to date, latches short button presses until ImGui consumes them, and
+    // returns true if meaningful input arrived so the renderer can wake promptly.
+    bool sample_idle(const PadState& pad, float sample_dt);
     // Call once a frame after the backends' NewFrame and before
-    // ImGui::NewFrame(), which takes the events in.
-    void update(ImGuiIO& io, const PadState& pad, float scale);
+    // ImGui::NewFrame(), which takes the events in. Returns true if the pad
+    // produced active input this frame (buttons, stick scroll, or pointer steering).
+    bool update(ImGuiIO& io, const PadState& pad, float scale);
     // Call right after ImGui::NewFrame(): looks again for a D-pad left or right
     // that ImGui found nothing for.
     void after_new_frame();
@@ -47,6 +56,11 @@ public:
 private:
     bool trackpad_{};
     std::uint16_t buttons_{};
+    std::uint16_t sampled_buttons_{};
+    std::uint16_t latched_presses_{};
+    bool idle_sampled_{};
+    bool was_scrolling_{};
+    bool was_steering_{};
     ImGuiDir side_dir_{ImGuiDir_None};   // a D-pad left or right ImGui looked for last frame
     ImGuiID side_from_{};
     int side_tries_{};   // how many times it looked again

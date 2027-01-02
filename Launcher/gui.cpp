@@ -1,5 +1,6 @@
 #include "gui.h"
 
+#include "frame_pacing.h"
 #include "gui_internal.h"
 #include "gui_renderer.h"
 #include "Engine/Core/Platform/path_text.h"
@@ -15,6 +16,8 @@
 #include <backends/imgui_impl_dx12.h>
 #include <backends/imgui_impl_win32.h>
 
+#include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <future>
 #include <memory>
@@ -310,10 +313,17 @@ void open_url(std::string_view url) {
 
 namespace {
 
+FramePacer::Duration monotonic_now() noexcept {
+    return std::chrono::duration_cast<FramePacer::Duration>(std::chrono::steady_clock::now().time_since_epoch());
+}
+
 // The window resizes from its edges, no smaller than it opens. While an edge is dragged Windows
-// runs its own message loop, so the launcher draws from WM_SIZE through g_paint; g_painting keeps
-// that from starting a frame inside one.
+// runs its own message loop, so the launcher draws from WM_SIZE/WM_TIMER/WM_EXITSIZEMOVE through
+// g_paint under g_resize_pacer's active-rate ceiling; g_painting prevents re-entrant frames.
+constexpr UINT_PTR resize_timer_id = 1;
 std::function<void()> g_paint;
+FramePacer* g_pacer{};
+ResizePacer* g_resize_pacer{};
 bool g_painting{};
 POINT g_min_size{};
 
@@ -335,6 +345,14 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM wparam, LPAR
     }
     if (g_capturing_key && (message == WM_CHAR || message == WM_SYSCHAR || message == WM_KEYUP || message == WM_SYSKEYUP))
         return 0;
+    if (g_pacer) {
+        if (message == WM_ACTIVATE) {
+            if (LOWORD(wparam) != WA_INACTIVE) g_pacer->note_input(monotonic_now());
+            else g_pacer->clear_input();
+        } else if (message == WM_SETFOCUS || (message == WM_SIZE && wparam != SIZE_MINIMIZED) || message == WM_DROPFILES) {
+            g_pacer->note_input(monotonic_now());
+        }
+    }
     if (message == WM_MOUSEMOVE && g_pad_feed)
         g_pad_feed->mouse_moved(ImVec2(static_cast<float>(GET_X_LPARAM(lparam)), static_cast<float>(GET_Y_LPARAM(lparam))));
     if (ImGui_ImplWin32_WndProcHandler(window, message, wparam, lparam)) return 1;
@@ -382,7 +400,39 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM wparam, LPAR
         if (g_min_size.x) reinterpret_cast<MINMAXINFO*>(lparam)->ptMinTrackSize = g_min_size;
         return 0;
     case WM_SIZE:
-        if (wparam != SIZE_MINIMIZED && g_paint && !g_painting) g_paint();
+        if (wparam != SIZE_MINIMIZED && g_paint && !g_painting) {
+            if (g_pacer && g_resize_pacer) {
+                FramePacer::Duration delay{};
+                if (g_resize_pacer->on_size(*g_pacer, monotonic_now(), delay)) {
+                    KillTimer(window, resize_timer_id);
+                    g_paint();
+                } else {
+                    const UINT ms = static_cast<UINT>(std::max<std::int64_t>(1, (delay.count() + 999) / 1000));
+                    SetTimer(window, resize_timer_id, ms, nullptr);
+                }
+            } else {
+                g_paint();
+            }
+        }
+        return 0;
+    case WM_TIMER:
+        if (wparam == resize_timer_id) {
+            KillTimer(window, resize_timer_id);
+            if (g_paint && !g_painting && g_pacer && g_resize_pacer) {
+                FramePacer::Duration delay{};
+                if (g_resize_pacer->on_timer(*g_pacer, monotonic_now(), delay)) {
+                    g_paint();
+                } else if (delay.count() > 0) {
+                    const UINT ms = static_cast<UINT>(std::max<std::int64_t>(1, (delay.count() + 999) / 1000));
+                    SetTimer(window, resize_timer_id, ms, nullptr);
+                }
+            }
+            return 0;
+        }
+        break;
+    case WM_EXITSIZEMOVE:
+        KillTimer(window, resize_timer_id);
+        if (g_paint && !g_painting && g_resize_pacer && g_resize_pacer->end_size_move()) g_paint();
         return 0;
     case WM_SYSCOMMAND:
         if ((wparam & 0xfff0) == SC_KEYMENU) return 0;
@@ -515,6 +565,74 @@ bool game_window_shown(DWORD process) {
     return search.found;
 }
 
+// High-resolution waitable timer so frame pacing neither inherits Sleep()'s 15.6 ms jitter nor
+// raises the system timer resolution globally. Wakes immediately on Win32 input messages.
+class FrameTimer {
+public:
+    FrameTimer() {
+#ifdef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+        handle_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+#endif
+        if (!handle_) handle_ = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+    }
+    ~FrameTimer() { if (handle_) CloseHandle(handle_); }
+    FrameTimer(const FrameTimer&) = delete;
+    FrameTimer& operator=(const FrameTimer&) = delete;
+
+    // Returns true when woken by Win32 messages rather than timer expiration.
+    // When `wake_on_existing_input` is false (after a sent message woke us without a posted MSG),
+    // omit MWMO_INPUTAVAILABLE so we do not spin on stale queue bits, while still waking immediately
+    // on any newly arriving click, key, drop, or close message.
+    bool wait(FramePacer::Duration duration, bool wake_on_existing_input = true) const {
+        if (duration.count() <= 0) return false;
+        const DWORD flags = wake_on_existing_input ? MWMO_INPUTAVAILABLE : 0;
+        if (handle_) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -static_cast<LONGLONG>(duration.count()) * 10;
+            if (SetWaitableTimer(handle_, &due, 0, nullptr, nullptr, FALSE)) {
+                HANDLE handles[]{handle_};
+                const auto result = MsgWaitForMultipleObjectsEx(1, handles, INFINITE, QS_ALLINPUT, flags);
+                return result == WAIT_OBJECT_0 + 1;
+            }
+        }
+        const DWORD ms = static_cast<DWORD>(std::max<std::int64_t>(1, (duration.count() + 999) / 1000));
+        return MsgWaitForMultipleObjectsEx(0, nullptr, ms, QS_ALLINPUT, flags) == WAIT_OBJECT_0;
+    }
+
+private:
+    HANDLE handle_{};
+};
+
+bool is_activity_message(const MSG& message, LPARAM& last_mouse_pos) noexcept {
+    switch (message.message) {
+    case WM_MOUSEMOVE:
+    case WM_NCMOUSEMOVE:
+        if (message.lParam == last_mouse_pos) return false;
+        last_mouse_pos = message.lParam;
+        return true;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP:
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONUP:
+    case WM_XBUTTONDOWN:
+    case WM_XBUTTONUP:
+    case WM_NCLBUTTONDOWN:
+    case WM_NCLBUTTONUP:
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL:
+    case WM_KEYDOWN:
+    case WM_KEYUP:
+    case WM_SYSKEYDOWN:
+    case WM_SYSKEYUP:
+    case WM_CHAR:
+    case WM_DROPFILES:
+        return true;
+    default:
+        return false;
+    }
+}
 
 } // namespace
 } // namespace detail
@@ -695,15 +813,30 @@ int run(const launcher_app::Session& session, const std::vector<std::wstring>& a
         HANDLE game{};
         DWORD game_id{};
         bool hidden{};
+        FramePacer pacer;
+        ResizePacer resize_pacer;
+        g_pacer = &pacer;
+        g_resize_pacer = &resize_pacer;
+        FrameTimer frame_timer;
+        LPARAM last_mouse_pos = -1;
+        bool pad_active{};
+        bool pad_connected{};
+        FramePacer::Duration pad_last_sample{};
+        bool was_foreground = GetForegroundWindow() == window;
+        bool empty_wake{};
         bool drew{};
         UINT drawn_width = static_cast<UINT>(width), drawn_height = static_cast<UINT>(height);
         const auto paint = [&] {
             if (!running) return;
+            KillTimer(window, resize_timer_id);
+            resize_pacer.clear_pending();
             RECT client{};
             GetClientRect(window, &client);
             const auto client_width = static_cast<UINT>(client.right - client.left);
             const auto client_height = static_cast<UINT>(client.bottom - client.top);
             if (!client_width || !client_height) return;
+            const auto frame_start = monotonic_now();
+            pacer.note_frame(frame_start);
             g_painting = true;
             if (client_width != drawn_width || client_height != drawn_height) {
                 if (!renderer.resize(client_width, client_height)) {
@@ -720,7 +853,11 @@ int run(const launcher_app::Session& session, const std::vector<std::wstring>& a
             // A pad pressed while another window has the focus is not meant for us;
             // it reads as let go, so nothing stays held while we are in the background.
             const bool foreground = GetForegroundWindow() == window;
-            pad_feed.update(ImGui::GetIO(), foreground ? read_pad() : PadState{}, g_scale);
+            const PadState pad = foreground ? read_pad() : PadState{};
+            pad_connected = pad.connected;
+            pad_last_sample = frame_start;
+            pad_active = pad_feed.update(ImGui::GetIO(), pad, g_scale);
+            if (pad_active) pacer.note_input(frame_start);
             ImGui::NewFrame();
             pad_feed.after_new_frame();
             frame(launcher, fonts, window, ui, mods_panel);
@@ -744,12 +881,16 @@ int run(const launcher_app::Session& session, const std::vector<std::wstring>& a
         g_paint = paint;
         while (running) {
             MSG message;
+            bool drained_any{};
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                drained_any = true;
+                if (is_activity_message(message, last_mouse_pos)) pacer.note_input(monotonic_now());
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
                 if (message.message == WM_QUIT) running = false;
             }
             if (!running) break;
+            if (drained_any) empty_wake = false;
             if (launcher.restart_requested()) {
                 launcher.restart();
                 break;
@@ -783,11 +924,46 @@ int run(const launcher_app::Session& session, const std::vector<std::wstring>& a
                 }
             }
             if (hidden || IsIconic(window)) { Sleep(hidden ? 100 : 50); continue; }
+            const bool foreground = GetForegroundWindow() == window;
+            const auto now = monotonic_now();
+            if (foreground != was_foreground) {
+                was_foreground = foreground;
+                if (foreground) pacer.note_input(now);
+                else pacer.clear_input();
+            }
+            // Do not keep active_interval just for WantTextInput: keyboard messages wake the loop
+            // and renew input_hold while typing, and mouse selection drags hold IsAnyMouseDown().
+            const bool animating = launcher.busy() || ui.background_loading || mods_panel.installing ||
+                mods_panel.removal.busy || !mods_panel.drag_name.empty() || pad_active ||
+                ImGui::IsAnyMouseDown();
+            auto wait = pacer.wait_duration(now, foreground, animating);
+            if (pacer.should_sample_idle_pad(now, foreground, animating, pad_connected, pad_last_sample)) {
+                const float sample_dt = pad_last_sample.count() > 0 && now > pad_last_sample
+                    ? std::chrono::duration<float>(now - pad_last_sample).count()
+                    : PadFeed::active_sample_dt;
+                pad_last_sample = now;
+                const PadState pad = read_pad();
+                pad_connected = pad.connected;
+                if (pad_feed.sample_idle(pad, sample_dt)) {
+                    pacer.note_input(now);
+                    wait = pacer.wait_duration(now, foreground, animating);
+                }
+            }
+            if (wait.count() > 0) {
+                const auto sleep_for = pacer.loop_wait(now, foreground, animating, pad_connected, pad_last_sample);
+                const bool woken_by_input = frame_timer.wait(sleep_for, !empty_wake);
+                empty_wake = woken_by_input;
+                continue;
+            }
+            empty_wake = false;
             // Finish pending photo changes between ImGui frames, including the file picker.
             update_background();
             paint();
         }
+        KillTimer(window, resize_timer_id);
         g_paint = nullptr;
+        g_pacer = nullptr;
+        g_resize_pacer = nullptr;
         g_pad_feed = nullptr;
         ShowWindow(window, SW_HIDE);
         if (game) CloseHandle(game);
