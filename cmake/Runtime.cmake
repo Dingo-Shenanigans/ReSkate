@@ -308,7 +308,15 @@ add_library(dingosdk_runtime SHARED
     Extension/Boot/descriptor_heap_size.cpp
     Extension/Rendering/frame_generation_retain.cpp
     Extension/Boot/game_fatal_dump.cpp
-    Extension/Splitscreen/splitscreen_service.cpp)
+    Extension/Splitscreen/splitscreen_state.cpp
+    Extension/Splitscreen/splitscreen_cpu.cpp
+    Extension/Splitscreen/splitscreen_focus.cpp
+    Extension/Splitscreen/splitscreen_input.cpp
+    Extension/Splitscreen/splitscreen_windows.cpp
+    Extension/Splitscreen/splitscreen_audio.cpp
+    Extension/Splitscreen/splitscreen_spawn.cpp
+    Extension/Splitscreen/splitscreen_service.cpp
+    Launcher/game_settings.cpp)
 
 # The research tools that are whole files (cmake/ProjectOptions.cmake, DINGOSDK_DEV_TOOLS): `ui dump`
 # and `capture depth`. The rest are guarded where they are.

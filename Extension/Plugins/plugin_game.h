@@ -1748,6 +1748,49 @@ public:
     virtual void graphics_request_tier_rebuild() {}
     virtual std::vector<std::string> graphics_presets() { return {"Low", "Medium", "High", "Ultra"}; }
     virtual bool graphics_monitor_windows_hdr(std::size_t /*monitor*/) { return false; }
+    // Local co-op lifecycle, window layout, pad routing, and audio routing (plugin_api_splitscreen.cpp).
+    struct SplitscreenMonitorInfo {
+        std::size_t index{};
+        std::string name;
+        std::uint32_t width{};
+        std::uint32_t height{};
+        bool is_primary{};
+    };
+    virtual void splitscreen_enable(bool /*on*/) {}
+    virtual bool splitscreen_is_enabled() { return false; }
+    virtual void splitscreen_spawn_guest(std::uint32_t /*slot*/, std::uint32_t /*pad_slot*/) {}
+    virtual void splitscreen_despawn_guest(std::uint32_t /*slot*/) {}
+    virtual void splitscreen_despawn_all_guests() {}
+    virtual bool splitscreen_is_guest_spawned(std::uint32_t /*slot*/) { return false; }
+    virtual std::uint32_t splitscreen_active_guest_count() { return 0; }
+    virtual std::uint32_t splitscreen_active_player_count() { return 1; }
+    virtual bool splitscreen_is_guest() { return false; }
+    virtual std::uint32_t splitscreen_guest_slot() { return 0; }
+    virtual bool splitscreen_is_active() { return false; }
+    virtual void splitscreen_dropout() {}
+    virtual void splitscreen_teleport_guest_to_p1(std::uint32_t /*slot*/) {}
+    virtual void splitscreen_set_verbose_logging(std::string_view /*plugin*/, bool /*on*/) {}
+    virtual bool splitscreen_is_verbose_logging() { return false; }
+    virtual void splitscreen_set_layout(std::string_view /*layout*/) {}
+    virtual std::string splitscreen_get_layout() { return "horizontal"; }
+    virtual std::size_t splitscreen_monitor_count() { return 1; }
+    virtual std::vector<SplitscreenMonitorInfo> splitscreen_get_monitors_info() { return {}; }
+    virtual void splitscreen_identify_monitors() {}
+    virtual std::uint32_t splitscreen_get_primary_monitor() { return 0; }
+    virtual std::uint32_t splitscreen_get_player_monitor(std::uint32_t /*slot*/) { return 0; }
+    virtual void splitscreen_set_player_monitor(std::uint32_t /*slot*/, std::uint32_t /*monitor*/) {}
+    virtual std::string splitscreen_get_monitor_layout(std::size_t /*monitor*/) { return "horizontal"; }
+    virtual void splitscreen_set_monitor_layout(std::size_t /*monitor*/, std::string_view /*layout*/) {}
+    virtual bool splitscreen_is_in_cas() { return false; }
+    virtual std::uint32_t splitscreen_get_player_pad(std::uint32_t /*slot*/) { return 0; }
+    virtual void splitscreen_set_player_pad(std::uint32_t /*slot*/, std::uint32_t /*pad*/) {}
+    virtual bool splitscreen_is_pad_connected(std::uint32_t /*pad*/) { return false; }
+    virtual bool splitscreen_is_guest_rumble() { return true; }
+    virtual void splitscreen_set_guest_rumble(bool /*on*/) {}
+    virtual void splitscreen_set_audio_mode(std::string_view /*mode*/) {}
+    virtual std::string splitscreen_get_audio_mode() { return "full_both"; }
+    virtual void splitscreen_set_audio_inverted(bool /*inverted*/) {}
+    virtual bool splitscreen_is_audio_inverted() { return false; }
     // Everything a plugin holds of the game (its HUD hide, nametags, binds), when it stops.
     virtual void release(std::string_view /*plugin*/) {}
 };

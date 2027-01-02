@@ -39,6 +39,7 @@ constexpr unsigned environment = 2, world_visible = 6;
 constexpr std::array<const char*, 5> environments{"none", "cas", "skatepass", "store", "skatepedia"};
 
 std::atomic<int> wanted{3}; // -1: off, else a MenuEnvironment value (3: the Store room)
+std::atomic<bool> g_cas_environment_active{false};
 struct Backdrop {
     Handle root{};
     Address type{};
@@ -98,6 +99,10 @@ Value find_root(const Context& c, Backdrop& b) {
     return roots.front().model;
 }
 } // namespace
+
+bool is_cas_environment_active() noexcept {
+    return g_cas_environment_active.load(std::memory_order_relaxed);
+}
 
 std::string set_mod_backdrop(std::string_view choice) {
     std::string lower(choice);
@@ -160,10 +165,13 @@ void hide_preview(const Context& c, bool show) {
 void update_mod_backdrop(const Context& c, bool mod_manager_shown, bool in_menu) {
     auto& b = backdrop();
     const int want = wanted.load(std::memory_order_relaxed);
-    if (want < 0 && !b.applied) { b.seen_any = false; return; }
     try {
         const auto root = find_root(c, b);
-        if (!root.handle) return;
+        if (!root.handle) {
+            if (!in_menu) g_cas_environment_active.store(false, std::memory_order_relaxed);
+            if (want < 0 && !b.applied) b.seen_any = false;
+            return;
+        }
         std::array<Value, watched.size()> fields{};
         std::array<std::int64_t, watched.size()> now{};
         std::array<bool, watched.size()> known{};
@@ -178,6 +186,9 @@ void update_mod_backdrop(const Context& c, bool mod_manager_shown, bool in_menu)
             if (!std::exchange(told, true)) say("MSGlobalDataModel has no Environment or MyWorldVisible it can read; nothing done.");
             return;
         }
+        const bool is_cas_room = (now[environment] == 1) && (now[world_visible] != 0);
+        g_cas_environment_active.store(is_cas_room, std::memory_order_relaxed);
+        if (want < 0 && !b.applied) { b.seen_any = false; return; }
 #if defined(DINGOSDK_DEV_TOOLS)
         // What the game writes as tabs change, in dev builds, so a run shows which tab sets what.
         if (in_menu && (!b.seen_any || now != b.seen)) {

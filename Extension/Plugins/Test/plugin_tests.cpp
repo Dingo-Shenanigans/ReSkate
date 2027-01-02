@@ -1926,6 +1926,73 @@ struct FakeGame final : Game {
     bool graphics_monitor_windows_hdr(std::size_t monitor) override {
         return monitor < monitor_hdr.size() ? monitor_hdr[monitor] : false;
     }
+    bool ss_enabled{};
+    bool ss_verbose{};
+    bool ss_rumble{true};
+    bool ss_audio_inverted{};
+    std::uint32_t ss_last_spawned_slot{};
+    std::uint32_t ss_last_spawned_pad{};
+    std::uint32_t ss_last_tp_slot{};
+    int ss_despawn_all{};
+    int ss_dropout{};
+    int ss_identify{};
+    std::string ss_layout{"horizontal"};
+    std::string ss_audio_mode{"full_both"};
+    std::array<std::string, 4> ss_mon_layout{"horizontal", "horizontal", "horizontal", "horizontal"};
+    std::array<std::uint32_t, 4> ss_player_mon{0, 0, 0, 0};
+    std::array<std::uint32_t, 4> ss_player_pad{0, 1, 2, 3};
+    void splitscreen_enable(bool on) override { ss_enabled = on; }
+    bool splitscreen_is_enabled() override { return ss_enabled; }
+    void splitscreen_spawn_guest(std::uint32_t slot, std::uint32_t pad_slot) override {
+        ss_last_spawned_slot = slot;
+        ss_last_spawned_pad = pad_slot;
+    }
+    void splitscreen_despawn_guest(std::uint32_t) override {}
+    void splitscreen_despawn_all_guests() override { ++ss_despawn_all; }
+    bool splitscreen_is_guest_spawned(std::uint32_t slot) override { return ss_last_spawned_slot == slot; }
+    std::uint32_t splitscreen_active_guest_count() override { return ss_last_spawned_slot ? 1u : 0u; }
+    std::uint32_t splitscreen_active_player_count() override { return ss_last_spawned_slot ? 2u : 1u; }
+    bool splitscreen_is_guest() override { return false; }
+    std::uint32_t splitscreen_guest_slot() override { return 0; }
+    bool splitscreen_is_active() override { return ss_last_spawned_slot != 0; }
+    void splitscreen_dropout() override { ++ss_dropout; }
+    void splitscreen_teleport_guest_to_p1(std::uint32_t slot) override { ss_last_tp_slot = slot; }
+    void splitscreen_set_verbose_logging(std::string_view, bool on) override { ss_verbose = on; }
+    bool splitscreen_is_verbose_logging() override { return ss_verbose; }
+    void splitscreen_set_layout(std::string_view layout) override { ss_layout = std::string(layout); }
+    std::string splitscreen_get_layout() override { return ss_layout; }
+    std::size_t splitscreen_monitor_count() override { return 2; }
+    std::vector<SplitscreenMonitorInfo> splitscreen_get_monitors_info() override {
+        return {{0, "Main", 1920, 1080, true}, {1, "Side", 1920, 1080, false}};
+    }
+    void splitscreen_identify_monitors() override { ++ss_identify; }
+    std::uint32_t splitscreen_get_primary_monitor() override { return 0; }
+    std::uint32_t splitscreen_get_player_monitor(std::uint32_t slot) override {
+        return slot < 4 ? ss_player_mon[slot] : 0;
+    }
+    void splitscreen_set_player_monitor(std::uint32_t slot, std::uint32_t mon) override {
+        if (slot < 4) ss_player_mon[slot] = mon;
+    }
+    std::string splitscreen_get_monitor_layout(std::size_t mon) override {
+        return mon < 4 ? ss_mon_layout[mon] : "horizontal";
+    }
+    void splitscreen_set_monitor_layout(std::size_t mon, std::string_view layout) override {
+        if (mon < 4) ss_mon_layout[mon] = std::string(layout);
+    }
+    bool splitscreen_is_in_cas() override { return false; }
+    std::uint32_t splitscreen_get_player_pad(std::uint32_t slot) override {
+        return slot < 4 ? ss_player_pad[slot] : 0;
+    }
+    void splitscreen_set_player_pad(std::uint32_t slot, std::uint32_t pad_slot) override {
+        if (slot < 4) ss_player_pad[slot] = pad_slot;
+    }
+    bool splitscreen_is_pad_connected(std::uint32_t pad_slot) override { return pad_slot < 2; }
+    bool splitscreen_is_guest_rumble() override { return ss_rumble; }
+    void splitscreen_set_guest_rumble(bool on) override { ss_rumble = on; }
+    void splitscreen_set_audio_mode(std::string_view mode) override { ss_audio_mode = std::string(mode); }
+    std::string splitscreen_get_audio_mode() override { return ss_audio_mode; }
+    void splitscreen_set_audio_inverted(bool inv) override { ss_audio_inverted = inv; }
+    bool splitscreen_is_audio_inverted() override { return ss_audio_inverted; }
     std::vector<std::pair<std::string, std::string>> take_presses() override { return std::exchange(presses, {}); }
     // ui.open_url and audio.game_mute, as asked.
     std::vector<std::string> opened_urls;
@@ -9979,6 +10046,141 @@ void held_tier_settings_restore_across_deferred_rebuilds() {
           "unloading Global Graphics Quality must erase custom preset fallback and restore cascaded settings");
 }
 
+void plugins_use_splitscreen_apis_only_with_permission() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({
+        script("ss-ok", R"(
+            reskate.process.enable(true)
+            assert(reskate.process.is_enabled() == true)
+            reskate.process.spawn_guest(2, 1)
+            assert(reskate.process.is_guest_spawned(2) == true)
+            assert(reskate.process.active_guest_count() == 1)
+            assert(reskate.process.active_player_count() == 2)
+            assert(reskate.process.is_active() == true)
+            assert(reskate.process.is_guest() == false)
+            assert(reskate.process.guest_slot() == 0)
+            reskate.process.teleport_guest_to_p1(2)
+            reskate.process.set_verbose_logging(true)
+            assert(reskate.process.is_verbose_logging() == true)
+            reskate.process.despawn_all_guests()
+            reskate.process.dropout()
+            assert(not pcall(reskate.process.spawn_guest, 0, 1))
+            assert(not pcall(reskate.process.spawn_guest, 4, 1))
+            assert(not pcall(reskate.process.spawn_guest, 1, 9))
+            assert(not pcall(reskate.process.despawn_guest, 0))
+            assert(not pcall(reskate.process.despawn_guest, 1.5))
+            assert(not pcall(reskate.process.despawn_guest, 0 / 0))
+            assert(not pcall(reskate.process.despawn_guest, 1 / 0))
+            assert(not pcall(reskate.process.despawn_guest, "1"))
+            assert(not pcall(reskate.process.teleport_guest_to_p1, 99))
+
+            reskate.window.set_layout("multi_monitor")
+            assert(reskate.window.get_layout() == "multi_monitor")
+            assert(reskate.window.monitor_count() == 2)
+            local mons = reskate.window.get_monitors_info()
+            assert(#mons == 2 and mons[1].name == "Main" and mons[1].is_primary == true)
+            reskate.window.identify_monitors()
+            assert(reskate.window.get_primary_monitor() == 0)
+            reskate.window.set_player_monitor(1, 1)
+            assert(reskate.window.get_player_monitor(1) == 1)
+            reskate.window.set_monitor_layout(1, "vertical")
+            assert(reskate.window.get_monitor_layout(1) == "vertical")
+            assert(reskate.window.is_in_cas() == false)
+            assert(not pcall(reskate.window.set_layout, "bogus"))
+            assert(not pcall(reskate.window.set_player_monitor, 4, 0))
+            assert(not pcall(reskate.window.set_player_monitor, 0, -1))
+            assert(not pcall(reskate.window.set_player_monitor, 0, 1.5))
+            assert(not pcall(reskate.window.set_player_monitor, 0, 65))
+            assert(not pcall(reskate.window.set_monitor_layout, -1, "horizontal"))
+            assert(not pcall(reskate.window.set_monitor_layout, 4, "horizontal"))
+            assert(not pcall(reskate.window.get_monitor_layout, 0.5))
+
+            reskate.input.set_player_pad(1, 2)
+            assert(reskate.input.get_player_pad(1) == 2)
+            assert(reskate.input.is_pad_connected(0) == true)
+            assert(reskate.input.is_pad_connected(3) == false)
+            reskate.input.set_guest_rumble(false)
+            assert(reskate.input.is_guest_rumble() == false)
+            assert(not pcall(reskate.input.set_player_pad, 1, 4))
+            assert(not pcall(reskate.input.get_player_pad, -1))
+
+            reskate.audio.set_mode("spatial_pan")
+            assert(reskate.audio.get_mode() == "spatial_pan")
+            reskate.audio.set_inverted(true)
+            assert(reskate.audio.is_inverted() == true)
+            assert(not pcall(reskate.audio.set_mode, "pan"))
+            reskate.log("ss ok")
+        )", R"("process", "window", "input", "audio")"),
+        script("ss-denied", R"(
+            assert(not pcall(reskate.process.enable, true))
+            assert(not pcall(reskate.process.spawn_guest, 1, 1))
+            assert(not pcall(reskate.process.despawn_all_guests))
+            assert(not pcall(reskate.process.is_guest))
+            assert(not pcall(reskate.window.set_layout, "vertical"))
+            assert(not pcall(reskate.window.get_monitors_info))
+            assert(not pcall(reskate.window.identify_monitors))
+            assert(not pcall(reskate.input.get_player_pad, 0))
+            assert(not pcall(reskate.input.set_player_pad, 0, 1))
+            assert(not pcall(reskate.input.is_pad_connected, 0))
+            assert(not pcall(reskate.audio.set_mode, "mute_guest"))
+            assert(not pcall(reskate.audio.get_mode))
+            assert(not pcall(reskate.audio.set_inverted, true))
+            reskate.log("ss denied")
+        )", R"("chat.local")")
+    });
+    running(host, "ss-ok", environment);
+    running(host, "ss-denied", environment);
+    check(environment.logged("ss ok") && environment.logged("ss denied") &&
+              environment.fake.ss_last_spawned_slot == 2 &&
+              environment.fake.ss_last_spawned_pad == 1 &&
+              environment.fake.ss_last_tp_slot == 2 &&
+              environment.fake.ss_despawn_all == 1 &&
+              environment.fake.ss_dropout == 1 &&
+              environment.fake.ss_identify == 1,
+          "splitscreen plugin APIs enforce permissions and validate arguments\n" + environment.all());
+
+    TestEnvironment server_env;
+    Host server_host(server_env, Side::server);
+    server_host.apply({package("ss-server", {{manifest_file, manifest(R"("process", "window", "input", "audio")", "server")}, {"plugin/main.lua", R"(
+        assert(not pcall(reskate.process.enable, true))
+        assert(not pcall(reskate.process.is_enabled))
+        assert(not pcall(reskate.window.get_layout))
+        assert(not pcall(reskate.input.is_pad_connected, 0))
+        assert(not pcall(reskate.audio.get_mode))
+        reskate.log("ss server denied")
+    )"}})});
+    running(server_host, "ss-server", server_env);
+    check(server_env.logged("ss server denied"), "splitscreen plugin APIs denied on Side::server\n" + server_env.all());
+}
+
+void read_only_approvals_mirrors_host_and_blocks_writes() {
+    const auto dir = std::filesystem::temp_directory_path() / "reskate_ro_approvals_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto file = dir / "plugin_approvals.json";
+    {
+        Approvals host(file);
+        host.set("demo", "fp-1", true);
+    }
+    {
+        Approvals guest(file, true);
+        check(guest.read_only(), "guest approvals marked read-only");
+        check(guest.state("demo", "fp-1") == Approval::on, "guest mirrors host approved fingerprint");
+        guest.set_developer(true);
+        check(!guest.developer(), "read-only approvals refuses set_developer(true)");
+        check(guest.state("demo", "fp-changed") == Approval::asking, "read-only approvals asks on mismatch");
+        guest.set("other", "fp-2", true);
+        check(guest.state("other", "fp-2") == Approval::asking, "read-only approvals refuses set()");
+    }
+    {
+        Approvals reload(file);
+        check(reload.state("other", "fp-2") == Approval::asking, "read-only approvals never writes disk");
+        check(reload.state("demo", "fp-1") == Approval::on, "host record preserved untouched");
+    }
+    std::filesystem::remove_all(dir);
+}
+
 void plugins_have_menu_tabs() {
     TestEnvironment environment;
     environment.panels_open = true;
@@ -13105,6 +13307,8 @@ int main() {
         run(plugins_have_pages);
         run(plugins_use_graphics_api_only_with_permission);
         run(held_tier_settings_restore_across_deferred_rebuilds);
+        run(plugins_use_splitscreen_apis_only_with_permission);
+        run(read_only_approvals_mirrors_host_and_blocks_writes);
         run(plugins_have_menu_tabs);
         run(plugins_spatialize_the_station);
         run(plugins_read_where_the_song_is);

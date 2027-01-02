@@ -59,6 +59,8 @@ void install_system_api(Plugin& plugin, lua_State* L);
 // Live TierManager graphics settings, rebuild requests, and per-monitor Windows HDR queries
 // (reskate.graphics, plugin_api_graphics.cpp).
 void install_graphics_api(Plugin& plugin, lua_State* L);
+// Local co-op lifecycle, window layout, pad routing, and audio routing (plugin_api_splitscreen.cpp).
+void install_splitscreen_api(Plugin& plugin, lua_State* L);
 // The clips and sounds read since the last tick (reskate.animation.preload, reskate.audio.preload,
 // plugin_api_world.cpp), handed into the plugin's own and called back. Plugin::tick.
 void deliver_preloads(Plugin& plugin);
