@@ -2743,7 +2743,8 @@ struct TravelSimulation {
         sim.fresh(count);
     }
     static MapLoadResult loader(std::string_view destination, bool submitted, std::string &) {
-        if (submitted) return MapLoadResult::waiting;
+        // Even if later polls keep returning the queued status, acceptance is a single event.
+        if (submitted) return MapLoadResult::queued;
         if (active->fetching) return MapLoadResult::missing;
         active->queued[node] = destination;
         active->ready[node] = false;
@@ -2815,8 +2816,8 @@ void travel_checks() {
         check(!decode(std::span(encoded.data(), i)), "Truncated transition accepted");
     encoded[packet_header_size + 32] = 2;
     check(!decode(encoded), "Invalid transition flag accepted");
-    enum class Fetch { map_only, plugins_only, both, stalled_map };
-    for (const auto fetch : {Fetch::map_only, Fetch::plugins_only, Fetch::both, Fetch::stalled_map}) {
+    enum class Fetch { map_only, plugins_only, both, stalled_map, late_map };
+    for (const auto fetch : {Fetch::map_only, Fetch::plugins_only, Fetch::both, Fetch::stalled_map, Fetch::late_map}) {
         // A member who is already in the room fetches the next map or its plugins. This path has
         // a handshaken host peer, unlike the initial download in map_checks.
         TravelSimulation test(2);
@@ -2843,36 +2844,56 @@ void travel_checks() {
             check(!guest.plugins_ready && guest.fetching_with_map == (fetch == Fetch::both),
                   "The plugin download included the wrong map request");
         // Keep exchanging readiness messages for longer than the six-minute load limit.
-        for (unsigned seconds = 0; seconds < 380; seconds += 4) {
+        const auto end_fetch = fetch == Fetch::late_map ? deadline - 15 * map_fetch_policy::second_us
+                                                       : test.sim.now + 380 * map_fetch_policy::second_us;
+        while (test.sim.now < end_fetch) {
             test.sim.now += 4 * map_fetch_policy::second_us;
             test.run(1);
         }
         test.connected();
         check(guest.map_fetch_deadline == deadline && !test.loads[1], "Fetching extended the deadline or loaded early");
+        const auto guest_id = guest.transport.status().local_id;
+        const auto *remote = find_peer(host, guest_id);
+        check(remote && remote->fetching_since, "The host never heard of the download");
+        const auto first_notice = remote->fetching_since;
         test.fetching = false;
-        test.run(25);
-        check(guest.map_fetch_deadline == deadline && test.loads[1] == 1, "Downloaded map was not queued exactly once");
+        // The loader polls twice per second, between the one-second download reports.
+        test.run(60);
+        const auto accepted = guest.travel_started;
+        const auto notice = accepted + network_tick_us; // host runs before guest on each tick
+        test.connected();
+        check(guest.map_fetch_deadline == deadline && test.loads[1] == 1 && accepted == map_load_submitted_at(),
+              "Downloaded map was not queued exactly once");
+        check(remote->travel_since == notice && remote->fetching_since == first_notice,
+              "The host missed the start of native loading or a later poll reset its timers");
         if (plugins) check(guest.plugins_ready, "The map was queued before its plugins were ready");
         plugin_check.store(nullptr);
         level_check.store(nullptr);
         map_package_lookup.store(nullptr);
-        if (fetch == Fetch::stalled_map) {
-            // Once queued, a native load gets six minutes. Further polls must not restart it.
-            const auto accepted = guest.travel_started;
-            const auto limit = accepted + map_fetch_policy::map_load_us;
-            while (test.sim.now + 4 * map_fetch_policy::second_us + network_tick_us < limit) {
-                test.sim.now += 4 * map_fetch_policy::second_us;
-                test.run(1);
-            }
-            test.sim.now = limit - network_tick_us;
+        // No further gameplay updates during loading. A late download still has the
+        // original thirty-minute deadline even when it leaves less than six minutes.
+        if (fetch == Fetch::late_map || fetch == Fetch::stalled_map) {
+            const bool late = fetch == Fetch::late_map;
+            const auto limit = late ? deadline : accepted + map_fetch_policy::map_load_us;
+            const auto host_limit = late ? first_notice + map_fetch_policy::session_us : notice + map_fetch_policy::map_load_us;
+            test.sim.now = limit - network_tick_us - (late ? 1 : 0);
             test.run(1);
             test.connected();
             check(guest.travel_started == accepted && guest.map_fetch_deadline == deadline && test.loads[1] == 1,
                   "Waiting for native loading restarted a timer or queued the map again");
-            test.run(1);
-            check(guest.mode == Mode::off, "A stalled native load outlasted its six minutes");
+            // Run the host on its own at the boundary and just past it.
+            const auto host_end = host_limit + (late ? 0 : 1);
+            networking(host, test.sim.local, host_end - 1);
+            check(find_peer(host, guest_id) != nullptr, "Host dropped a guest before its deadline");
+            networking(host, test.sim.local, host_end);
+            check(!find_peer(host, guest_id), "Host extended the guest's deadline");
+            const auto guest_end = limit + (late ? 0 : 1);
+            prepare_join_map(guest, false, test.current[1], TravelSimulation::loader, guest_end);
+            if (guest.mode != Mode::off) observe_local_world(guest, NativeFrame{}, test.current[1], guest_end);
+            check(guest.mode == Mode::off, "A stalled native load outlasted its deadline");
             continue;
         }
+        test.sim.now = accepted + map_fetch_policy::map_load_us - 500000 - network_tick_us;
         test.finish(1);
         test.run(60);
         test.connected();

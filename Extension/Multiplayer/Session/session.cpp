@@ -165,7 +165,7 @@ void stop(Session &s, std::string reason) {
     reset_audio();
     reset_effects();
     s.public_host = s.started_map = s.roster_dirty = false;
-    s.awaiting_map = s.join_map_authorized = s.map_load_submitted = false;
+    s.awaiting_map = s.join_map_authorized = s.map_load_submitted = s.final_fetch_due = false;
     s.join_started = s.last_map_request = s.last_map_load_check = 0;
     s.join_destination.clear();
     s.map_label.clear();
@@ -1429,7 +1429,7 @@ bool prepare_join_map(Session &s, bool ready, std::string_view current, MapLoade
         // (Nor while its files are being put in place and applied: hold_map_load.)
         const bool held = !s.map_package.empty() && map_load_held.load() == map_hash(s.map_package);
         const auto result = have.empty() && !held ? loader(s.join_destination, s.map_load_submitted, detail) : MapLoadResult::missing;
-        if (result == MapLoadResult::missing) {
+        if (result == MapLoadResult::missing && !s.map_load_submitted) {
             const auto name = s.map_label.empty() ? world_level_name(world_destination_asset(s.join_destination)) : s.map_label;
             const char *who = dedicated_host(s) ? "server" : "host";
             const auto where = (s.travelling ? std::string("The ") + who + " moved to " : std::string("The ") + who + " is on ") + name;
@@ -1467,6 +1467,9 @@ bool prepare_join_map(Session &s, bool ready, std::string_view current, MapLoade
             // Waiting for the native loader after a download is separate from loading the map.
             // The deadline for the whole join still runs from the original offer.
             if (s.map_fetch_deadline) {
+                // The host counts from the last fetch notice. Send one now even if the
+                // plugins are already installed and the next heartbeat is not due yet.
+                s.final_fetch_due = true;
                 s.join_started = now;
                 if (s.travelling) s.travel_started = now;
             }

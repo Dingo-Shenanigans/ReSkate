@@ -294,6 +294,8 @@ struct Session {
     // The host is told with what is sent while waiting (Packet::map_fetching).
     std::uint64_t fetching_since{};
     std::uint64_t map_fetch_deadline{};
+    bool final_fetch_due{}; // notify the host once when native loading accepts a downloaded map or plugins
+    bool report_fetching() const { return final_fetch_due || (fetching_since && !map_load_submitted); }
     std::optional<MapNeed> map_need;          // take_map_need()
     // The session a missing map ended, for "rejoin": who hosted it and the password key it was joined with.
     struct Rejoin {
