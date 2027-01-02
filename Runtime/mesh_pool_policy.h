@@ -258,11 +258,13 @@ struct Sizing {
     std::uint32_t floor_kb{};   // the map's own part, while it fits beside the old heap
     bool by_budget{};           // whether a budget has been reported for this load
     bool pressed{};
+    bool limited{};
     LastPool last_pool{};
 
     // As the load is asked for. `card_kb`: the size by the card's, for when no budget is reported.
     constexpr std::uint32_t first(Memory now, std::uint32_t card_kb) noexcept {
         now = last_pool.observe(now);
+        limited = now.limited;
         by_budget = now.reported != 0;
         if (by_budget) {
             pressed = !fits_without_last(now);
@@ -274,9 +276,17 @@ struct Sizing {
         pressed = by_card(now.left_for_map() + held()) < by_card(~std::uint64_t{});
         return floor_kb = by_card(now.left_for_map());
     }
+    // The renderer can identify a different card after the load was requested. Neither the old
+    // budget nor any bytes the outgoing heap might give back belong to the new measurement.
+    constexpr std::uint32_t new_card(Memory now, std::uint32_t card_kb) noexcept {
+        *this = Sizing{mesh_bytes};
+        last_pool.released = true;
+        return first(now, card_kb);
+    }
     // At each look from then on, including the last measurement as the size settles.
     constexpr std::uint32_t next(std::uint32_t current_kb, Memory now, Step action) noexcept {
         now = last_pool.observe(now, action == Step::settle || action == Step::recheck);
+        if (limited != now.limited) return new_card(now, 0);
         const auto needs = map_kb(mesh_bytes, now.limited);
         const auto own_kb = map_part_kb(current_kb, mesh_bytes, now.limited);
         if (!now.reported) {

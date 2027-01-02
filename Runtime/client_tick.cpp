@@ -457,6 +457,7 @@ std::uint32_t mesh_pool_made_kb = mesh_pool::stock_kb;
 struct MeshPoolLoad {
     mesh_pool::policy::Stage stage{};
     bool automatic{};              // of no size that was chosen: measured again while the last map goes
+    LUID adapter{};                // the card the last measurement was for
     mesh_pool::policy::BudgetRetry retry{};
     // With the map's own meshes, every level of detail (reskate-map-meshes.json), 0 when not known, own_map for the game's own
     // maps.
@@ -611,6 +612,7 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
             const auto pool = mesh_pool::in_use();
             const auto now = mesh_pool_memory(card, budget.value_or(mesh_pool::Budget{}), pool);
             mesh_pool_load.automatic = true;
+            mesh_pool_load.adapter = card.luid;
             mesh_pool_load.retry.missing = !budget;
             kb = mesh_pool_load.sizing.first(now, mesh_pool::size_kb(card.memory));
             if (budget) {
@@ -638,13 +640,19 @@ void mesh_pool_measure(mesh_pool::policy::Step action, std::uint64_t now_ms) {
     auto& load = mesh_pool_load;
     const auto pool = mesh_pool::in_use();
     const auto& card = mesh_pool_card();
+    const bool changed = !mesh_pool::same_adapter(load.adapter, card.luid);
+    if (changed) {
+        load.adapter = card.luid;
+        load.retry = {};
+    }
     std::optional<mesh_pool::Budget> budget;
     if (load.retry.due(action, now_ms)) {
         budget = mesh_pool::budget_of(card);
         load.retry.checked(budget.has_value(), now_ms);
     }
     const auto now = mesh_pool_memory(card, budget.value_or(mesh_pool::Budget{}), pool);
-    const auto kb = load.sizing.next(mesh_pool_size.wanted_kb, now, action);
+    const auto kb = changed ? load.sizing.new_card(now, mesh_pool::size_kb(card.memory))
+                            : load.sizing.next(mesh_pool_size.wanted_kb, now, action);
     load.looked = true;
     load.last_seen = pool.has_value();
     load.budget = now.allowed();

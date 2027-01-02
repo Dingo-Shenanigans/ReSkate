@@ -1447,6 +1447,44 @@ void the_shared_memory_limit_without_a_budget() {
     check(manual.kb == 2000 * 1024, "a size that was chosen can be over it");
 }
 
+void when_the_rendering_card_changes() {
+    const auto before = card_with(6144, 544);
+    for (const auto meshes : {0 * mb, 700 * mb, 1909 * mb}) {
+        for (const auto pool : {0u, 544u}) {
+            Sizing sizing{meshes};
+            const auto initial = sizing.first(before, 0);
+            check(initial > most_shared_kb, "the first adapter allowed more than the shared limit");
+            auto actual = card_with(4096, pool);
+            actual.limited = true;
+            const auto measured = sizing.next(initial, actual, Step::measure);
+            actual.pool_kb = 0;
+            check(measured == most_shared_kb && sizing.next(measured, actual, Step::settle) == most_shared_kb,
+                  "the rendering card's limit applies even after measuring on another card");
+        }
+    }
+    // Even two cards of the same kind have separate budgets. No reading of the old heap
+    // can add to the 1600 MB free on the new adapter, including one that succeeds later.
+    for (const bool seen : {true, false}) {
+        Sizing sizing{700 * mb};
+        sizing.first(before, 0);
+        auto actual = card_with(1600, 544);
+        actual.pool_seen = seen;
+        const auto measured = sizing.new_card(actual, 0);
+        check(measured == 800 * 1024 && !sizing.last_pool.held_kb, "the new card gets no credit for the old heap");
+        actual.pool_seen = true;
+        check(sizing.next(measured, actual, Step::recheck) == measured, "a later read cannot give that credit back");
+    }
+    Sizing missing{1909 * mb};
+    missing.first(before, 0);
+    const Memory unknown{0, 0, 0, 18 * gb, 544 * 1024, false, true};
+    check(missing.new_card(unknown, 2048 * 1024) == most_shared_kb, "the new card's fallback is capped");
+    const auto stock = missing.new_card(unknown, 0);
+    check(stock == stock_kb && !missing.by_budget, "no budget or fallback on the new card");
+    auto late = card_with(1600, 544);
+    late.limited = true;
+    check(missing.next(stock, late, Step::settle) == 800 * 1024, "the first budget is the new card's alone");
+}
+
 // That the new pool cannot be read at one look does not end the looks at it.
 void the_new_pool_is_looked_for() {
     constexpr std::uint64_t meshes = 700 * mb;
@@ -1784,6 +1822,7 @@ int main() {
         the_map_keeps_its_part_as_the_heap_goes();
         a_mac_has_more_ram_than_wine_says();
         the_shared_memory_limit_without_a_budget();
+        when_the_rendering_card_changes();
         the_new_pool_is_looked_for();
         a_change_of_detail_that_fails();
         on_the_games_own_maps();
