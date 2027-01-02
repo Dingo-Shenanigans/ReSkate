@@ -1447,6 +1447,88 @@ void the_shared_memory_limit_without_a_budget() {
     check(manual.kb == 2000 * 1024, "a size that was chosen can be over it");
 }
 
+void adapter_discovery() {
+    // Same low half, different high halves. A partial LUID match must not count.
+    constexpr std::uint64_t a = 0x100000007ull, b = 0x200000007ull;
+    struct Device {
+        std::uint64_t luid{};
+        std::uint64_t id() const { return luid; }
+    };
+    AdapterCache<Device> cache;
+    int attempts{};
+    const auto lookup = [&](std::uint64_t target, std::uint64_t found, std::uint64_t ms, Step action = Step::measure) {
+        return cache.refresh(target, action, ms, [&] { ++attempts; return Device{found}; });
+    };
+    check(lookup(0, a, 0) && cache.card.id() == a, "before the renderer reports a card, use the fallback");
+    check(!lookup(0, b, 1) && attempts == 1, "do not repeatedly enumerate the fallback");
+    check(lookup(a, a, 2) && !lookup(a, a, 3) && attempts == 2, "the renderer confirmed the first card");
+    check(lookup(b, b, 4) && cache.card.id() == b, "another adapter can be selected immediately");
+    check(!lookup(0, a, 5) && !cache.card.id(), "losing the renderer does not restore the fallback");
+
+    Sizing sizing{1909 * mb};
+    const auto initial = sizing.first(card_with(6144, 544), 0);
+    check(initial == 3344 * 1024 && sizing.last_pool.held_kb, "the first card allowed a larger pool");
+    check(lookup(a, a, 10) && !lookup(b, a, 11) && !cache.card.id(), "a mismatched result invalidates the old card");
+    const auto stock = sizing.new_card({}, 0);
+    check(stock == stock_kb && !sizing.last_pool.held_kb && !sizing.by_budget && !sizing.pressed,
+          "no size, heap or pressure carries over while waiting for the correct card");
+    check(!lookup(b, b, 210) && !cache.card.id(), "a failed lookup stays pending");
+    check(lookup(b, b, 211) && cache.card.id() == b, "a later lookup retries the same renderer");
+    const auto waiting = sizing.new_card({0, 0, 0, 18 * gb, 544 * 1024, false, true}, 0);
+    auto memory = card_with(4096, 544);
+    memory.limited = true;
+    check(waiting == stock_kb && sizing.next(waiting, memory, Step::settle) == most_shared_kb,
+          "the driver can report a budget after identification");
+
+    attempts = 0;
+    for (unsigned i = 0; i < 24; ++i) {
+        lookup(a, 0, 300 + 20 * i);
+        check(!cache.card.id(), "unavailable adapter cannot fall back to the larger GPU");
+    }
+    check(attempts == 3, "adapter enumeration retried too often");
+    check(!lookup(a, b, 780, Step::settle) && attempts == 4 && !cache.card.id(), "retry immediately at settlement");
+    check(lookup(b, b, 781), "a new adapter does not wait for the old retry timer");
+    check(!lookup(a, 0, 782) && lookup(a, a, 783, Step::settle), "settlement can resolve the pending adapter");
+}
+
+void when_the_rendering_card_changes() {
+    const auto before = card_with(6144, 544);
+    for (const auto meshes : {0 * mb, 700 * mb, 1909 * mb}) {
+        for (const auto pool : {0u, 544u}) {
+            Sizing sizing{meshes};
+            const auto initial = sizing.first(before, 0);
+            check(initial > most_shared_kb, "the first adapter allowed more than the shared limit");
+            auto actual = card_with(4096, pool);
+            actual.limited = true;
+            const auto measured = sizing.next(initial, actual, Step::measure);
+            actual.pool_kb = 0;
+            check(measured == most_shared_kb && sizing.next(measured, actual, Step::settle) == most_shared_kb,
+                  "the rendering card's limit applies even after measuring on another card");
+        }
+    }
+    // Even two cards of the same kind have separate budgets. No reading of the old heap
+    // can add to the 1600 MB free on the new adapter, including one that succeeds later.
+    for (const bool seen : {true, false}) {
+        Sizing sizing{700 * mb};
+        sizing.first(before, 0);
+        auto actual = card_with(1600, 544);
+        actual.pool_seen = seen;
+        const auto measured = sizing.new_card(actual, 0);
+        check(measured == 800 * 1024 && !sizing.last_pool.held_kb, "the new card gets no credit for the old heap");
+        actual.pool_seen = true;
+        check(sizing.next(measured, actual, Step::recheck) == measured, "a later read cannot give that credit back");
+    }
+    Sizing missing{1909 * mb};
+    missing.first(before, 0);
+    const Memory unknown{0, 0, 0, 18 * gb, 544 * 1024, false, true};
+    check(missing.new_card(unknown, 2048 * 1024) == most_shared_kb, "the new card's fallback is capped");
+    const auto stock = missing.new_card(unknown, 0);
+    check(stock == stock_kb && !missing.by_budget, "no budget or fallback on the new card");
+    auto late = card_with(1600, 544);
+    late.limited = true;
+    check(missing.next(stock, late, Step::settle) == 800 * 1024, "the first budget is the new card's alone");
+}
+
 // That the new pool cannot be read at one look does not end the looks at it.
 void the_new_pool_is_looked_for() {
     constexpr std::uint64_t meshes = 700 * mb;
@@ -1784,6 +1866,8 @@ int main() {
         the_map_keeps_its_part_as_the_heap_goes();
         a_mac_has_more_ram_than_wine_says();
         the_shared_memory_limit_without_a_budget();
+        adapter_discovery();
+        when_the_rendering_card_changes();
         the_new_pool_is_looked_for();
         a_change_of_detail_that_fails();
         on_the_games_own_maps();

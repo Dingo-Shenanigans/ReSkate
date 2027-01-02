@@ -80,6 +80,7 @@
 #include <cstdlib>
 #include <optional>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <iomanip>
@@ -296,10 +297,16 @@ constexpr std::uint32_t most_to_12gb_kb = 2048u * 1024u;
 static_assert((std::uint64_t{most_kb} + 24576u) * 1024u <= 0xffffffffull);
 // `limited`: the card reports gigabytes of its own, but they are the PC's RAM, and there is little of that: a Mac's under
 // Wine, a Steam Deck's (mesh_pool_policy.h). A custom map gets less there.
-struct Card { std::uint64_t memory{}; std::string name; LUID luid{}; policy::CardFacts facts; bool limited{}; };
+struct Card {
+    std::uint64_t memory{};
+    std::string name;
+    LUID luid{};
+    policy::CardFacts facts{};
+    bool limited{};
+    std::uint64_t id() const noexcept { return std::bit_cast<std::uint64_t>(luid); }
+};
 bool same_adapter(LUID a, LUID b) { return a.LowPart == b.LowPart && a.HighPart == b.HighPart; }
-// Prefer the device the game actually renders on. Before its LUID is known, or if it is not
-// enumerated, use the hardware adapter with the most dedicated memory (which can be zero).
+// Only before the game reports its LUID can the largest hardware adapter stand in for it.
 Card rendering_card(const LUID* render) {
     Card card;
     card.limited = under_macos_wine();
@@ -314,7 +321,7 @@ Card rendering_card(const LUID* render) {
         DXGI_ADAPTER_DESC1 desc{};
         const bool hardware = SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE);
         const bool rendering = hardware && render && same_adapter(desc.AdapterLuid, *render);
-        if (hardware && (!found || rendering || desc.DedicatedVideoMemory > card.memory)) {
+        if (rendering || (!render && hardware && (!found || desc.DedicatedVideoMemory > card.memory))) {
             found = true;
             card.memory = desc.DedicatedVideoMemory;
             card.luid = desc.AdapterLuid;
@@ -388,6 +395,7 @@ IDXGIAdapter3* adapter_of(const Card& card) {
 std::optional<Budget> budget_of(const Card& card) {
     // Kept for as long as it answers: the budget is looked at in every update while a map goes (mesh_pool_measure), and
     // finding the adapter takes a new DXGI factory, made through the overlay's hook. (Client thread.)
+    if (!card.id()) return std::nullopt; // discovery retries separately, without opening a second factory
     static IDXGIAdapter3* adapter{};
     static LUID luid{};
     auto result = same_adapter(luid, card.luid) ? budget_from(adapter) : std::nullopt;
@@ -457,6 +465,7 @@ std::uint32_t mesh_pool_made_kb = mesh_pool::stock_kb;
 struct MeshPoolLoad {
     mesh_pool::policy::Stage stage{};
     bool automatic{};              // of no size that was chosen: measured again while the last map goes
+    LUID adapter{};                // the card the last measurement was for
     mesh_pool::policy::BudgetRetry retry{};
     // With the map's own meshes, every level of detail (reskate-map-meshes.json), 0 when not known, own_map for the game's own
     // maps.
@@ -471,16 +480,13 @@ struct MeshPoolLoad {
     mesh_pool::policy::PoolLook new_pool{};
 };
 MeshPoolLoad mesh_pool_load;
-const mesh_pool::Card& mesh_pool_card() {
-    static mesh_pool::Card card;
-    static LUID last_render{};
-    static bool reported = false;
+const mesh_pool::Card& mesh_pool_card(mesh_pool::policy::Step action = mesh_pool::policy::Step::nothing) {
+    static mesh_pool::policy::AdapterCache<mesh_pool::Card> cache;
     LUID render{};
     const bool known = dingosdk::overlay::render_adapter_luid(render);
-    if (!reported || (known && !mesh_pool::same_adapter(last_render, render))) {
-        card = mesh_pool::rendering_card(known ? &render : nullptr);
-        last_render = render;
-        reported = true;
+    const auto& card = cache.card;
+    if (cache.refresh(known ? std::bit_cast<std::uint64_t>(render) : 0, action, GetTickCount64(),
+                      [&] { return mesh_pool::rendering_card(known ? &render : nullptr); })) {
         if (const auto chosen = mesh_pool::player_kb()) {
             dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
                 "Mesh streaming pool: {} MB (set in the launcher) for all maps, on {} ({:.1f} GB).",
@@ -611,6 +617,7 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
             const auto pool = mesh_pool::in_use();
             const auto now = mesh_pool_memory(card, budget.value_or(mesh_pool::Budget{}), pool);
             mesh_pool_load.automatic = true;
+            mesh_pool_load.adapter = card.luid;
             mesh_pool_load.retry.missing = !budget;
             kb = mesh_pool_load.sizing.first(now, mesh_pool::size_kb(card.memory));
             if (budget) {
@@ -637,14 +644,22 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
 void mesh_pool_measure(mesh_pool::policy::Step action, std::uint64_t now_ms) {
     auto& load = mesh_pool_load;
     const auto pool = mesh_pool::in_use();
-    const auto& card = mesh_pool_card();
+    const auto& card = mesh_pool_card(action);
+    // An unmatched LUID leaves the cache empty. Drop every estimate now, even
+    // if the correct card does not become available until a later tick.
+    const bool changed = !card.id() || !mesh_pool::same_adapter(load.adapter, card.luid);
+    if (changed) {
+        load.adapter = card.luid;
+        load.retry = {};
+    }
     std::optional<mesh_pool::Budget> budget;
     if (load.retry.due(action, now_ms)) {
         budget = mesh_pool::budget_of(card);
         load.retry.checked(budget.has_value(), now_ms);
     }
     const auto now = mesh_pool_memory(card, budget.value_or(mesh_pool::Budget{}), pool);
-    const auto kb = load.sizing.next(mesh_pool_size.wanted_kb, now, action);
+    const auto kb = changed ? load.sizing.new_card(now, mesh_pool::size_kb(card.memory))
+                            : load.sizing.next(mesh_pool_size.wanted_kb, now, action);
     load.looked = true;
     load.last_seen = pool.has_value();
     load.budget = now.allowed();
@@ -741,12 +756,12 @@ void mesh_pool_look(unsigned state) {
 // Every tick: the graphics quality script sets the game's own value again whenever settings are
 // applied, so the wanted one is put back. `state` is the client state (client_state.h).
 void apply_mesh_streaming_pool(DWORD state) {
-    (void)mesh_pool_card();
-    if (!mesh_pool_size.wanted_kb) return;
     using mesh_pool::policy::Step;
     const auto now = GetTickCount64();
     const auto action = mesh_pool::policy::step(mesh_pool_load.stage, state);
     if (mesh_pool_load.automatic && mesh_pool::policy::measures(action, state)) mesh_pool_measure(action, now);
+    else (void)mesh_pool_card(action);
+    if (!mesh_pool_size.wanted_kb) return;
     if (action == Step::settle) mesh_pool_settled();
     if (mesh_pool_load.stage == mesh_pool::policy::Stage::making && state > mesh_pool::policy::waiting_for_server) mesh_pool_final();
     if (action == Step::look) mesh_pool_look(state);

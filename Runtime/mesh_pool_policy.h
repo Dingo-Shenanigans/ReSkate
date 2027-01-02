@@ -258,11 +258,13 @@ struct Sizing {
     std::uint32_t floor_kb{};   // the map's own part, while it fits beside the old heap
     bool by_budget{};           // whether a budget has been reported for this load
     bool pressed{};
+    bool limited{};
     LastPool last_pool{};
 
     // As the load is asked for. `card_kb`: the size by the card's, for when no budget is reported.
     constexpr std::uint32_t first(Memory now, std::uint32_t card_kb) noexcept {
         now = last_pool.observe(now);
+        limited = now.limited;
         by_budget = now.reported != 0;
         if (by_budget) {
             pressed = !fits_without_last(now);
@@ -274,9 +276,17 @@ struct Sizing {
         pressed = by_card(now.left_for_map() + held()) < by_card(~std::uint64_t{});
         return floor_kb = by_card(now.left_for_map());
     }
+    // The renderer can identify a different card after the load was requested. Neither the old
+    // budget nor any bytes the outgoing heap might give back belong to the new measurement.
+    constexpr std::uint32_t new_card(Memory now, std::uint32_t card_kb) noexcept {
+        *this = Sizing{mesh_bytes};
+        last_pool.released = true;
+        return first(now, card_kb);
+    }
     // At each look from then on, including the last measurement as the size settles.
     constexpr std::uint32_t next(std::uint32_t current_kb, Memory now, Step action) noexcept {
         now = last_pool.observe(now, action == Step::settle || action == Step::recheck);
+        if (limited != now.limited) return new_card(now, 0);
         const auto needs = map_kb(mesh_bytes, now.limited);
         const auto own_kb = map_part_kb(current_kb, mesh_bytes, now.limited);
         if (!now.reported) {
@@ -352,6 +362,36 @@ struct BudgetRetry {
     constexpr void checked(bool reported, std::uint64_t now_ms) noexcept {
         missing = !reported;
         next_ms = now_ms + 200;
+    }
+};
+// Until the renderer names its adapter, use the best hardware card DXGI knows about.
+// Once named, only that adapter can supply a budget. A lookup can still return the
+// previous card during a switch. Forget it and retry on the same schedule as a missing
+// budget, immediately for another adapter or the final measurement.
+template <class Card> struct AdapterCache {
+    Card card{};
+    std::uint64_t target{}; // renderer LUID, zero before the renderer reports one
+    BudgetRetry retry{};
+    bool tried{};
+
+    template <class Find>
+    bool refresh(std::uint64_t render, Step action, std::uint64_t now_ms, Find&& find) {
+        if (!render && target) {
+            card = {};
+            retry.missing = true;
+            return false;
+        }
+        if (tried && render == target && (!retry.missing || !retry.due(action, now_ms))) return false;
+        tried = true;
+        target = render;
+        card = find();
+        if (render && card.id() != render) {
+            card = {};
+            retry.checked(false, now_ms);
+            return false;
+        }
+        retry = {};
+        return true;
     }
 };
 // The stage once the load has ended. One that did not come has no pool to be measured or looked at: the next one made is
