@@ -7,6 +7,7 @@
 #include "Engine/Vfs/content_cache_install.h"
 #include "Engine/Vfs/world_layer_scan.h"
 #include "launch.h"
+#include "game_settings.h"
 #include "memory_advice.h"
 #include "mod_manager.h"
 #include "text_encoding.h"
@@ -859,6 +860,10 @@ DWORD start_game(const Session& session, const launcher::LaunchOptions& options,
     {
         std::error_code ignored;
         fs::remove(user_data::root() / L"profiles" / L"offline" / L"ReSkate-Object-Previews.bin", ignored);
+    }
+    if (launcher_game_settings::clear_stale_tier_cache(launcher_game_settings::save_root())) {
+        logging::write(logging::Level::info, logging::Channel::launcher,
+                       L"Removed stale tier-manager-cache.json that did not match saved graphics settings");
     }
     // Catalogues (item names, challenges, entitlements) are read from the live
     // game's content cache for this build, installed once into Local AppData.

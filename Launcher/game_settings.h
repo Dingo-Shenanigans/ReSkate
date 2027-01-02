@@ -99,5 +99,11 @@ Saved load(const std::filesystem::path& root);
 // Stores `changes` in each of those containers. The first time, the untouched files are copied
 // to `backup` (a folder per container). Throws when a file cannot be read or written.
 void save(const Saved& saved, const Values& changes, const std::filesystem::path& backup);
+// Returns true if Frostbite's tier-manager-cache.json ("name" field) matches the saved
+// Global Graphics Quality preset in `options_text`. Custom or unknown presets always return false.
+bool tier_cache_matches(std::string_view options_text, std::string_view tier_cache_head) noexcept;
+// Deletes `<root>/tier-manager-cache.json` if it exists and does not match the saved
+// Global Graphics Quality preset. Returns true if the cache file was removed.
+bool clear_stale_tier_cache(const std::filesystem::path& root, const Values* values = nullptr) noexcept;
 
 } // namespace dingosdk::launcher_game_settings

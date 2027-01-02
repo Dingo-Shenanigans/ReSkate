@@ -114,6 +114,7 @@ std::string choice_label(const Definition& def, std::string_view key) {
         {"dlaa", "DLAA"}, {"none", "Off"}, {"native", "Native"},
         {"30_present", "30 FPS"}, {"30_present_tltr", "30 FPS"},
         {"60_present", "60 FPS"}, {"60_present_tltr", "60 FPS"},
+        {"120_present", "120 FPS"}, {"120_present_tltr", "120 FPS"},
         {"uncapped_present_tltr", "Uncapped"}, {"30_sim", "30 Hz"}, {"60_sim", "60 Hz"},
         {"1_2", "Half refresh rate"}, {"1_3", "One-third refresh rate"}, {"1_4", "Quarter refresh rate"},
         {"0_5_to_0_66_30_fps", "50-66% (30 FPS)"}, {"0_5_to_0_8", "50-80%"},

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -568,6 +569,93 @@ void save(const Saved& saved, const Values& changes, const fs::path& backup) {
         // The pair is replaced back to back: INDEX gives the length of DATA's last section.
         write_file(saved.folders[i] / L"DATA", rebuilt[i].data);
         write_file(saved.folders[i] / L"INDEX", rebuilt[i].index);
+    }
+}
+
+namespace {
+bool iequals(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) return false;
+    return true;
+}
+
+std::string_view expected_tier_cache_name(std::string_view preset_value) noexcept {
+    if (iequals(preset_value, "global_graphics_quality_minimum") || iequals(preset_value, "minimum")) return "qualityminimum";
+    if (iequals(preset_value, "global_graphics_quality_low") || iequals(preset_value, "low")) return "qualitylow";
+    if (iequals(preset_value, "global_graphics_quality_medium") || iequals(preset_value, "medium")) return "qualitymedium";
+    if (iequals(preset_value, "global_graphics_quality_high") || iequals(preset_value, "high")) return "qualityhigh";
+    if (iequals(preset_value, "global_graphics_quality_ultra") || iequals(preset_value, "ultra")) return "qualityultra";
+    return {};
+}
+
+std::string_view extract_tier_cache_name(std::string_view head) noexcept {
+    if (const auto subs = head.find("\"subsystems\""); subs != std::string_view::npos) {
+        head = head.substr(0, subs);
+    }
+    const auto key = head.find("\"name\"");
+    if (key == std::string_view::npos) return {};
+    std::size_t pos = key + 6;
+    while (pos < head.size() && std::isspace(static_cast<unsigned char>(head[pos]))) ++pos;
+    if (pos >= head.size() || head[pos] != ':') return {};
+    ++pos;
+    while (pos < head.size() && std::isspace(static_cast<unsigned char>(head[pos]))) ++pos;
+    if (pos >= head.size() || head[pos] != '"') return {};
+    const std::size_t start = ++pos;
+    while (pos < head.size() && head[pos] != '"') ++pos;
+    if (pos >= head.size()) return {};
+    return head.substr(start, pos - start);
+}
+} // namespace
+
+bool tier_cache_matches(std::string_view options_text, std::string_view tier_cache_head) noexcept {
+    try {
+        std::string preset_value;
+        for (const auto& opt : parse_options(options_text)) {
+            if (opt.name == preset_name) {
+                preset_value = opt.value;
+                break;
+            }
+        }
+        if (preset_value.empty() || iequals(preset_value, preset_custom)) return false;
+        const auto expected = expected_tier_cache_name(preset_value);
+        if (expected.empty()) return false;
+        const auto actual = extract_tier_cache_name(tier_cache_head);
+        if (actual.empty()) return false;
+        return iequals(actual, expected);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool clear_stale_tier_cache(const std::filesystem::path& root, const Values* values) noexcept {
+    if (root.empty()) return false;
+    try {
+        const auto cache_path = root / L"tier-manager-cache.json";
+        std::error_code ec;
+        if (!fs::is_regular_file(cache_path, ec) || ec) return false;
+        std::ifstream file(cache_path, std::ios::binary);
+        if (!file) return false;
+        std::string head(512, '\0');
+        file.read(head.data(), static_cast<std::streamsize>(head.size()));
+        head.resize(static_cast<std::size_t>(file.gcount()));
+        file.close();
+
+        Values loaded;
+        const Values* source = values;
+        if (!source) {
+            loaded = load(root).values;
+            source = &loaded;
+        }
+        const auto it = source->find(options_key);
+        if (it == source->end() || !std::holds_alternative<std::string>(it->second)) return false;
+        if (!tier_cache_matches(std::get<std::string>(it->second), head)) {
+            ec.clear();
+            return fs::remove(cache_path, ec) && !ec;
+        }
+        return false;
+    } catch (...) {
+        return false;
     }
 }
 

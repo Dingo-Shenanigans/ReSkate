@@ -60,6 +60,9 @@ Settings load_settings(const fs::path& path) {
         if (const int pool = json.value("map_mesh_pool_mb", 0);
             std::ranges::find(map_mesh_pools, pool) != map_mesh_pools.end())
             settings.map_mesh_pool_mb = pool;
+        if (const int cap = json.value("fps_cap", 0);
+            cap == 0 || cap == -1 || (cap >= 30 && cap <= 500))
+            settings.fps_cap = cap;
         settings.menu_key = json.value("menu_key", settings.menu_key);
         settings.console_key = json.value("console_key", settings.console_key);
         if (!launcher::bindable_key(static_cast<unsigned>(settings.menu_key)) ||
@@ -133,6 +136,7 @@ void save_settings(const fs::path& path, const Settings& settings) {
     json["offline"] = settings.offline;
     json["start_map"] = settings.start_map;
     json["map_mesh_pool_mb"] = settings.map_mesh_pool_mb;
+    json["fps_cap"] = settings.fps_cap;
     json["menu_key"] = settings.menu_key;
     json["console_key"] = settings.console_key;
     json["log_level"] = log_levels[static_cast<std::size_t>(settings.log_level)];
@@ -242,6 +246,8 @@ void Launcher::save() {
     SetEnvironmentVariableW(L"RESKATE_TRACING", settings_.performance_timings ? L"1" : L"0");
     SetEnvironmentVariableW(L"RESKATE_MAP_MESH_POOL_MB",
         settings_.map_mesh_pool_mb ? std::to_wstring(settings_.map_mesh_pool_mb).c_str() : nullptr);
+    SetEnvironmentVariableW(L"RESKATE_FPS_CAP",
+        settings_.fps_cap ? std::to_wstring(settings_.fps_cap).c_str() : nullptr);
 }
 
 void Launcher::check_again_if_update_choices_changed() {
@@ -693,6 +699,8 @@ void apply_crash_report_setting() noexcept {
         // A RESKATE_MAP_MESH_POOL_MB already set (to test with) is left alone too.
         if (settings.map_mesh_pool_mb && !GetEnvironmentVariableW(L"RESKATE_MAP_MESH_POOL_MB", nullptr, 0))
             SetEnvironmentVariableW(L"RESKATE_MAP_MESH_POOL_MB", std::to_wstring(settings.map_mesh_pool_mb).c_str());
+        if (settings.fps_cap && !GetEnvironmentVariableW(L"RESKATE_FPS_CAP", nullptr, 0))
+            SetEnvironmentVariableW(L"RESKATE_FPS_CAP", std::to_wstring(settings.fps_cap).c_str());
     } catch (...) {}
 }
 } // namespace dingosdk::launcher_gui

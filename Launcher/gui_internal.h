@@ -220,6 +220,8 @@ struct Settings {
     // The mesh streaming pool for all maps, in MB (map_mesh_pools); 0: the runtime sizes it
     // from the video memory free as the map loads.
     int map_mesh_pool_mb{};
+    // ReSkate frame rate limit: 0 = off (use game setting), -1 = match monitor, or 30..500 FPS.
+    int fps_cap{};
     int menu_key{static_cast<int>(launcher::default_menu_key)};
     int console_key{static_cast<int>(launcher::default_console_key)};
     int log_level{2};
@@ -262,6 +264,7 @@ inline constexpr std::array<int, 7> interface_sizes{75, 90, 100, 115, 125, 150, 
 // Settings::map_mesh_pool_mb's choices: automatic, then sizes between the game's own 520 MB and
 // the engine's limit of 3584 MB.
 inline constexpr std::array<int, 9> map_mesh_pools{0, 800, 1000, 1200, 1400, 1600, 2000, 2500, 3000};
+inline constexpr std::array<int, 10> launcher_fps_caps{0, -1, 60, 90, 120, 144, 165, 180, 240, 360};
 inline constexpr std::array<const char*, 7> interface_size_names{"75%", "90%", "100%", "115%", "125%", "150%", "175%"};
 // The interface size saved for this launcher, read before its window is made.
 int saved_interface_size(const launcher_app::Session& session);

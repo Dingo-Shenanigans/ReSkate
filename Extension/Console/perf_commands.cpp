@@ -3,6 +3,8 @@
 #include "Extension/Console/memory_ledger.h"
 #include "Extension/Plugins/plugin_usage.h"
 #include "Extension/Settings/engine_tweaks.h"
+#include "Extension/Rendering/frame_limiter.h"
+#include "Extension/Rendering/performance_presets.h"
 #include "Extension/Settings/job_spin.h"
 #include "Extension/UI/Overlay/overlay.h"
 #include "Extension/Music/spotify_station.h"
@@ -20,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <format>
 #include <map>
 #include <mutex>
@@ -426,6 +429,49 @@ void register_perf_commands(Commands& registry) {
             out(engine_tweaks::status(tweak));
     };
     registry.add(std::move(tweaks));
+
+    auto fpscap_arg = argument("off|monitor|30..500");
+    fpscap_arg.choices = {"off", "monitor", "60", "120", "144", "165", "240", "360"};
+    auto fpscap = variable("perf fpscap", "Frame rate cap: off, monitor, or 30-500 FPS",
+        Group::engine, std::move(fpscap_arg));
+    fpscap.execution = Execution::local;
+    fpscap.inspect = [](const Model&) {
+        const int cap = frame_limiter::cap();
+        const int hz = frame_limiter::detected_refresh_hz();
+        std::string cur = cap == frame_limiter::cap_off ? "off"
+            : cap == frame_limiter::cap_match_monitor ? std::format("monitor ({} Hz)", hz)
+            : std::to_string(cap);
+        return State{true, cur, {}, std::format("Detected monitor: {} Hz.", hz), cap != frame_limiter::cap_off};
+    };
+    fpscap.run = [](const Model&, const Values& args, const Output& out) {
+        const auto& arg = std::get<std::string>(args[0]);
+        int next = 0;
+        if (equal(arg, "off") || arg == "0") {
+            next = frame_limiter::cap_off;
+        } else if (equal(arg, "monitor") || equal(arg, "auto")) {
+            next = frame_limiter::cap_match_monitor;
+        } else {
+            int parsed = 0;
+            const auto [ptr, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), parsed);
+            if (ec != std::errc{} || ptr != arg.data() + arg.size() ||
+                parsed < frame_limiter::min_custom_fps || parsed > frame_limiter::max_custom_fps) {
+                out(std::format("error: Choose off, monitor, or {}-{} FPS.",
+                    frame_limiter::min_custom_fps, frame_limiter::max_custom_fps));
+                return;
+            }
+            next = parsed;
+        }
+        perf_presets::set_fps_cap(next);
+        const int eff = frame_limiter::effective_fps();
+        out(eff > 0
+            ? std::format("FPS cap set to {} FPS (monitor {} Hz).", eff, frame_limiter::detected_refresh_hz())
+            : std::format("FPS cap turned off (monitor {} Hz).", frame_limiter::detected_refresh_hz()));
+    };
+    fpscap.reset = [](const Model&, const Output& out) {
+        perf_presets::set_fps_cap(frame_limiter::cap_off);
+        out("FPS cap turned off.");
+    };
+    registry.add(std::move(fpscap));
 
     auto what = argument("mark", Type::text, true);
     what.complete = [](const Model&, auto) {

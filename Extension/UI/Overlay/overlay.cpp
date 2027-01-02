@@ -4,6 +4,7 @@
 #include "cursor.h"
 #include "park_previews.h"
 #include "chat_emotes.h"
+#include "Extension/Rendering/frame_limiter.h"
 #include "Extension/Splitscreen/splitscreen_service.h"
 #include <dxgi1_6.h>
 
@@ -184,6 +185,10 @@ HRESULT STDMETHODCALLTYPE present(IDXGISwapChain* chain, UINT interval, UINT fla
     const HRESULT result = call_present_with_tearing_fallback(
         [&](UINT f) { return original<PresentFn>(state().present)(chain, interval, f); },
         call_flags, added_tearing);
+    if (guard.outermost && SUCCEEDED(result) && (flags & DXGI_PRESENT_TEST) == 0 &&
+        (!state().swapchain || state().swapchain.Get() == chain)) {
+        dingosdk::frame_limiter::pace(chain);
+    }
     if (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET) {
         ComPtr<ID3D12Device> device;
         chain->GetDevice(IID_PPV_ARGS(&device));
@@ -202,6 +207,10 @@ HRESULT STDMETHODCALLTYPE present1(IDXGISwapChain1* chain, UINT interval, UINT f
     const HRESULT result = call_present_with_tearing_fallback(
         [&](UINT f) { return original<Present1Fn>(state().present1)(chain, interval, f, parameters); },
         call_flags, added_tearing);
+    if (guard.outermost && SUCCEEDED(result) && (flags & DXGI_PRESENT_TEST) == 0 &&
+        (!state().swapchain || state().swapchain.Get() == chain)) {
+        dingosdk::frame_limiter::pace(chain);
+    }
     if (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET) {
         ComPtr<ID3D12Device> device;
         chain->GetDevice(IID_PPV_ARGS(&device));
@@ -237,9 +246,14 @@ HRESULT STDMETHODCALLTYPE present_more(IDXGISwapChain* chain, UINT interval, UIN
     const UINT call_flags = prepare_present_tearing(interval, flags, added_tearing);
     PresentGuard guard;
     if (guard.outermost) guarded_render(chain, call_flags);
-    return call_present_with_tearing_fallback(
+    const HRESULT result = call_present_with_tearing_fallback(
         [&](UINT f) { return original<PresentFn>(state().present_more[I])(chain, interval, f); },
         call_flags, added_tearing);
+    if (guard.outermost && SUCCEEDED(result) && (flags & DXGI_PRESENT_TEST) == 0 &&
+        (!state().swapchain || state().swapchain.Get() == chain)) {
+        dingosdk::frame_limiter::pace(chain);
+    }
+    return result;
 }
 template<std::size_t I>
 HRESULT STDMETHODCALLTYPE present1_more(IDXGISwapChain1* chain, UINT interval, UINT flags,
@@ -249,9 +263,14 @@ HRESULT STDMETHODCALLTYPE present1_more(IDXGISwapChain1* chain, UINT interval, U
     const UINT call_flags = prepare_present_tearing(interval, flags, added_tearing);
     PresentGuard guard;
     if (guard.outermost) guarded_render(chain, call_flags);
-    return call_present_with_tearing_fallback(
+    const HRESULT result = call_present_with_tearing_fallback(
         [&](UINT f) { return original<Present1Fn>(state().present1_more[I])(chain, interval, f, parameters); },
         call_flags, added_tearing);
+    if (guard.outermost && SUCCEEDED(result) && (flags & DXGI_PRESENT_TEST) == 0 &&
+        (!state().swapchain || state().swapchain.Get() == chain)) {
+        dingosdk::frame_limiter::pace(chain);
+    }
+    return result;
 }
 
 bool before_resize(IDXGISwapChain* chain) {

@@ -249,6 +249,42 @@ int main(int argc, char** argv) {
         check(graphics::load(root / "missing").folders.empty(), "no saves is not an error");
         fs::remove_all(root);
     }
+    {
+        check(!graphics::tier_cache_matches("Global Graphics Quality;Custom", R"({"name":"qualityminimum"})"),
+              "Custom preset never matches stale tier-manager-cache");
+        check(!graphics::tier_cache_matches("Global Graphics Quality;global_graphics_quality_high", R"({"name":"qualityminimum"})"),
+              "High preset does not match qualityminimum cache");
+        check(graphics::tier_cache_matches("Global Graphics Quality;global_graphics_quality_ultra", R"({"name":"qualityultra"})"),
+              "Ultra preset matches qualityultra cache");
+        check(graphics::tier_cache_matches("Global Graphics Quality;global_graphics_quality_low", "{\n  \"name\" : \"qualitylow\"\n}"),
+              "Low preset matches qualitylow cache with whitespace");
+        check(!graphics::tier_cache_matches("Global Graphics Quality;global_graphics_quality_high", R"({"version":"1"})"),
+              "missing name field does not match");
+        check(!graphics::tier_cache_matches("Global Graphics Quality;global_graphics_quality_ultra",
+                                            R"({"version":"1","subsystems":[{"name":"qualityultra"}]})"),
+              "subsystem name field does not match top-level tier name");
+
+        namespace fs = std::filesystem;
+        const auto root = fs::temp_directory_path() / "reskate-tier-cache-test";
+        fs::remove_all(root);
+        fs::create_directories(root);
+        const auto write_text = [](const fs::path& file, std::string_view content) {
+            std::ofstream(file, std::ios::binary).write(content.data(), static_cast<std::streamsize>(content.size()));
+        };
+        const auto cache_file = root / "tier-manager-cache.json";
+        write_text(cache_file, R"({"version":"test","name":"qualityminimum"})");
+        graphics::Values custom_vals{{graphics::options_key, std::string("Global Graphics Quality;Custom")}};
+        check(graphics::clear_stale_tier_cache(root, &custom_vals), "stale tier cache removed for Custom preset");
+        check(!fs::exists(cache_file), "tier-manager-cache.json deleted when stale");
+
+        write_text(cache_file, R"({"version":"test","name":"qualityultra"})");
+        graphics::Values ultra_vals{{graphics::options_key, std::string("Global Graphics Quality;global_graphics_quality_ultra")}};
+        check(!graphics::clear_stale_tier_cache(root, &ultra_vals), "matching tier cache is kept");
+        check(fs::exists(cache_file), "tier-manager-cache.json preserved when matching");
+        fs::remove_all(cache_file);
+        check(!graphics::clear_stale_tier_cache(root, &custom_vals), "missing tier cache returns false");
+        fs::remove_all(root);
+    }
     // Real containers: read, rewrite with the same options, expect the same bytes.
     for (int i = 1; i < argc; ++i) {
         const std::filesystem::path folder(argv[i]);

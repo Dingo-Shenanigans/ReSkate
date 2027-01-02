@@ -8,7 +8,10 @@
 #include "Extension/Profile/local_profile_runtime.h"
 #include "Extension/Plugins/plugin_runtime.h"
 #include "Extension/Plugins/plugin_ui.h"
+#include "Extension/Rendering/frame_limiter.h"
+#include "Extension/Rendering/performance_presets.h"
 #include "Extension/Rendering/replay_export.h"
+#include "Extension/Settings/engine_tweaks.h"
 
 #include <algorithm>
 #include <array>
@@ -96,6 +99,127 @@ void performance_page(SkateMenu& menu, const Model&, const CallbacksV3& callback
         dingosdk::profiler::set_window(window);
     note("Console: perf, perf sample [seconds] [client|present|thread id], perf report, perf status.");
     end_card();
+
+    {
+        auto s = dingosdk::perf_presets::current();
+        const int hz = dingosdk::frame_limiter::detected_refresh_hz();
+        const std::string monitor_label = "MONITOR (" + std::to_string(hz) + " HZ)";
+
+        begin_card(menu, "fps-cap", "FRAME RATE LIMIT");
+        const int r1 = button_row(menu, "fps-cap-r1", {
+            {"OFF", true, s.fps_cap == dingosdk::frame_limiter::cap_off, "No ReSkate frame rate limit."},
+            {monitor_label.c_str(), true, s.fps_cap == dingosdk::frame_limiter::cap_match_monitor,
+             "Match your monitor's detected refresh rate."},
+        });
+        if (r1 == 0) dingosdk::perf_presets::set_fps_cap(dingosdk::frame_limiter::cap_off);
+        else if (r1 == 1) dingosdk::perf_presets::set_fps_cap(dingosdk::frame_limiter::cap_match_monitor);
+
+        static int fps_draft = 144;
+        static bool fps_editing = false;
+        if (!fps_editing) fps_draft = s.fps_cap > 0 ? s.fps_cap : hz;
+        field(menu, "FPS cap", "Drag or step by 5, or click the box to type any value (30-500).");
+        set_console_step(5);
+        if (slider_int("##custom-fps-cap", &fps_draft, dingosdk::frame_limiter::min_custom_fps,
+                dingosdk::frame_limiter::max_custom_fps, "%d FPS", ImGuiSliderFlags_AlwaysClamp)) {
+            dingosdk::frame_limiter::set_cap(fps_draft);
+        }
+        fps_editing = ImGui::IsItemActive();
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            dingosdk::perf_presets::set_fps_cap(fps_draft);
+        } else if (ImGui::IsItemDeactivated()) {
+            dingosdk::frame_limiter::set_cap(s.fps_cap);
+        }
+
+        const int eff = dingosdk::frame_limiter::effective_fps();
+        const std::string status_line = eff > 0
+            ? ("Active cap: " + std::to_string(eff) + " FPS (monitor " + std::to_string(hz) +
+               " Hz). Set the game's Target Frame Rate to Uncapped when capping above 60. Saved automatically.")
+            : ("Active cap: Off (monitor " + std::to_string(hz) +
+               " Hz). Set the game's Target Frame Rate to Uncapped when capping above 60. Saved automatically.");
+        note(status_line.c_str());
+        end_card();
+    }
+
+    {
+        auto s = dingosdk::perf_presets::current();
+        bool changed = false;
+
+        begin_card(menu, "engine-opts", "ENGINE OPTIMIZATIONS");
+        const bool gi_avail = dingosdk::engine_tweaks::available(dingosdk::engine_tweaks::Tweak::gi);
+        int gi_idx = s.gi_rate == 60 ? 1 : s.gi_rate == 30 ? 2 : s.gi_rate == 15 ? 3 : 0;
+        field(menu, "Enlighten GI update rate",
+              "Throttle per-frame global illumination solves instead of re-solving every frame.");
+        if (choice(menu, "gi-rate", gi_idx, {"STOCK", "60 HZ", "30 HZ", "15 HZ"}, gi_avail)) {
+            constexpr int rates[]{0, 60, 30, 15};
+            s.gi_rate = rates[gi_idx];
+            changed = true;
+        }
+        note("Off by default. Helps both low-end and high-end CPUs with minimal visual difference. Saved automatically.");
+        end_card();
+
+        if (changed) dingosdk::perf_presets::update(s);
+    }
+
+    {
+        auto s = dingosdk::perf_presets::current();
+        const auto preset = dingosdk::perf_presets::active_preset(s);
+        bool changed = false;
+
+        begin_card(menu, "low-spec-opts", "LOW-SPEC / POTATO OPTIMIZATIONS");
+        const int p_btn = button_row(menu, "low-spec-preset", {
+            {"STOCK", true, preset == dingosdk::perf_presets::Preset::stock},
+            {"BALANCED", true, preset == dingosdk::perf_presets::Preset::balanced,
+             "CPU tweaks + free GPU cuts with minimal visual difference."},
+            {"LOW-SPEC", true, preset == dingosdk::perf_presets::Preset::low_spec,
+             "For 8 GB RAM / entry GPUs: cuts clouds, contact shadows, SSS, lowers LOD, and caps texture pool at 768 MB."},
+            {"POTATO", true, preset == dingosdk::perf_presets::Preset::potato,
+             "Maximum FPS / minimum VRAM (512 MB pool, shadows off)."},
+        });
+        if (p_btn == 0) dingosdk::perf_presets::apply_preset(dingosdk::perf_presets::Preset::stock);
+        else if (p_btn == 1) dingosdk::perf_presets::apply_preset(dingosdk::perf_presets::Preset::balanced);
+        else if (p_btn == 2) dingosdk::perf_presets::apply_preset(dingosdk::perf_presets::Preset::low_spec);
+        else if (p_btn == 3) dingosdk::perf_presets::apply_preset(dingosdk::perf_presets::Preset::potato);
+
+        if (p_btn < 0) {
+            field(menu, "Mesh LOD & culling", "Aggressive geometry LOD reduction and small-mesh culling.");
+            if (choice(menu, "lod-mode", s.lod_mode, {"STOCK", "LOW", "ULTRA-LOW"})) changed = true;
+
+            int pool_idx = s.texture_pool_mb == 1024 ? 1 : s.texture_pool_mb == 768 ? 2 : s.texture_pool_mb == 512 ? 3 : 0;
+            field(menu, "Texture pool (VRAM/RAM)", "Cap Frostbite's texture streaming pool to prevent 8 GB RAM paging stutters.");
+            if (choice(menu, "tex-pool", pool_idx, {"STOCK", "1024 MB", "768 MB", "512 MB"})) {
+                constexpr int pools[]{0, 1024, 768, 512};
+                s.texture_pool_mb = pools[pool_idx];
+                changed = true;
+            }
+
+            if (toggle_row(menu, "Disable volumetric clouds", "Turn off volumetric clouds and cloud shadows.",
+                    s.disable_volumetric_clouds)) changed = true;
+            if (toggle_row(menu, "Disable contact shadows", "Turn off screen-space contact shadows.",
+                    s.disable_contact_shadows)) changed = true;
+            if (toggle_row(menu, "Disable subsurface scattering", "Turn off skin/foliage subsurface scattering.",
+                    s.disable_sss)) changed = true;
+            if (toggle_row(menu, "Disable decal volumes", "Turn off world decal volumes.",
+                    s.disable_decals)) changed = true;
+            if (toggle_row(menu, "Disable sun shadows", "Turn off world shadowmaps (big GPU gain, flat lighting).",
+                    s.disable_sun_shadows)) changed = true;
+
+            if (button_row(menu, "low-spec-reset", {
+                {"RESTORE DEFAULTS", preset != dingosdk::perf_presets::Preset::stock, false,
+                 "Restore all graphics and engine overrides back to stock."}
+            }) == 0) {
+                dingosdk::perf_presets::apply_preset(dingosdk::perf_presets::Preset::stock);
+                changed = false;
+            }
+        }
+
+        note(preset == dingosdk::perf_presets::Preset::custom
+            ? "Preset: Custom. Pushes Frostbite settings below the in-game Low preset. Saved automatically."
+            : "Pushes Frostbite settings below the in-game Low preset. Saved automatically.");
+        end_card();
+
+        if (changed) dingosdk::perf_presets::update(s);
+    }
+
     shaders_card(menu);
 }
 
