@@ -17,13 +17,17 @@ inline constexpr std::uint64_t installed_load_us = 30ull * second_us;
 // minutes, most of them of San Van (level_loading.cpp, watch_for_stuck_loads): a minute more than those.
 inline constexpr std::uint64_t map_load_us = 6ull * 60 * second_us;
 
+// Readiness at exactly six minutes is still on time, even on the last update before timeout.
+constexpr bool load_expired(std::uint64_t started, std::uint64_t now) noexcept {
+    return started && now > started && now - started > map_load_us;
+}
+
 // A guest downloading the host's next map has two clocks. The host link dates
 // from the world change. Only the local clock sees the download and the start
 // of native loading. Use that later start within the original fetch deadline.
 // A host waiting on a remote guest still uses that peer's own clock.
 constexpr bool travel_expired(std::uint64_t peer_since, std::uint64_t local_since, std::uint64_t now) noexcept {
-    const auto since = (std::max)(peer_since, local_since);
-    return peer_since && now > since && now - since > map_load_us;
+    return peer_since && load_expired((std::max)(peer_since, local_since), now);
 }
 
 // All timestamps belong to one process's monotonic clock; none go on the wire.

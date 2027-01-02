@@ -1283,6 +1283,9 @@ void Host::receive(std::uint64_t peer, std::span<const std::uint8_t> bytes, std:
     if (link->fetching_since && (!link->handshaken || link->travel_since) &&
         map_fetch_policy::host_expired(link->fetching_since, now_))
         return drop(peer, "The server stopped waiting for the map download.");
+    if ((p.kind == PacketKind::hello || (p.kind == PacketKind::world_ready && p.world_ready)) &&
+        map_fetch_policy::load_expired(link->handshaken ? link->travel_since : link->connected_at, now_))
+        return drop(peer, "Could not finish loading the map.");
     link->traffic.total.in[traffic_kind(p.kind)] += bytes.size();
     traffic_.total.in[traffic_kind(p.kind)] += bytes.size();
     switch (p.kind) {
@@ -2025,7 +2028,7 @@ void Host::tick(std::uint64_t now) {
         }
         const std::uint64_t handshake_timeout = g.map_authorized ? map_fetch_policy::map_load_us : 8000000;
         if (g.handshaken && g.travel_since) {
-            if (now_ - g.travel_since > map_fetch_policy::map_load_us) drop(g.member.id, "Could not finish loading the new map.");
+            if (map_fetch_policy::load_expired(g.travel_since, now_)) drop(g.member.id, "Could not finish loading the new map.");
             continue;
         }
         // The connection is still open but nothing came over it: what Steam measures of it says

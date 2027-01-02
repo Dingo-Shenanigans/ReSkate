@@ -1298,6 +1298,10 @@ bool observe_local_world(Session &s, const NativeFrame &local, std::string_view 
         }
         end_local_reload(s, local, now);
     }
+    if (s.travelling && map_fetch_policy::load_expired(s.travel_started, now)) {
+        stop(s, "Map change timed out while waiting for loading to finish.");
+        return false;
+    }
     const bool changed = s.started_map &&
         (!local.ready || s.map != map || s.context != local.context || s.parent != local.parent);
     if (s.mode == Mode::host) {
@@ -1332,10 +1336,6 @@ bool observe_local_world(Session &s, const NativeFrame &local, std::string_view 
         stop(s, "Session ended because your local map changed. Join again to return to the host.");
         return false;
     }
-    if (s.travelling && now - s.travel_started > map_fetch_policy::map_load_us) {
-        stop(s, "Map change timed out while waiting for loading to finish.");
-        return false;
-    }
     if (local.ready && !s.awaiting_map) {
         s.started_map = true;
         s.map = map;
@@ -1354,8 +1354,9 @@ bool prepare_join_map(Session &s, bool ready, std::string_view current, MapLoade
     }
     if (!s.awaiting_map)
         return true;
-    // (While the map is being fetched the clock is held: see below.)
-    if (!s.fetching_since && now - s.join_started > map_fetch_policy::map_load_us) {
+    // A map fetch can stay marked active until readiness. Acceptance starts the load clock
+    // for maps and plugins alike, so check it before clearing the pending join.
+    if ((!s.fetching_since || s.map_load_submitted) && map_fetch_policy::load_expired(s.join_started, now)) {
         stop(s, "Joining timed out while waiting for the host's map to load.");
         return false;
     }

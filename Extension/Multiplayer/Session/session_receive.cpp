@@ -630,6 +630,12 @@ void networking(Session &s, const NativeFrame &local, std::uint64_t now) {
             if (s.mode == Mode::off) return;
             continue;
         }
+        // Admission and travel both retire the guest's timer before the timeout sweep.
+        if (s.mode == Mode::host && (p.kind == PacketKind::hello || (p.kind == PacketKind::world_ready && p.world_ready)) &&
+            map_fetch_policy::load_expired(link->handshaken ? link->travel_since : link->connected_at, now)) {
+            disconnect(s, message.peer, "A player could not finish loading the map.");
+            continue;
+        }
         // A dedicated server sends no poses; its roster and control traffic keep it alive.
         if (dedicated_host(s) && message.peer == s.host_id) link->last_packet = now;
         if (p.kind == PacketKind::world_state) {

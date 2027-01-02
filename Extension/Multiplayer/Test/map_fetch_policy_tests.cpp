@@ -25,6 +25,7 @@ int main() {
         require(!policy::expired(0, 0) && !policy::expired(0, std::numeric_limits<std::uint64_t>::max()),
             "zero means no deadline");
         require(!policy::host_expired(0, policy::session_us), "host zero means no fetch");
+        require(!policy::load_expired(0, policy::session_us), "zero means no pending load");
         require(policy::remaining(0, 100) == 0, "zero remaining saturates");
 
         // Arbitrary process clock epochs must not affect durations or host/client agreement.
@@ -39,6 +40,11 @@ int main() {
                 require(policy::remaining(deadline, deadline) == 0, "exact remaining");
                 require(policy::remaining(deadline, deadline + 1) == 0, "remaining never underflows");
             }
+            const auto loaded = origin + policy::map_load_us;
+            require(!policy::load_expired(origin, origin - 1), "load clock cannot underflow");
+            require(!policy::load_expired(origin, loaded - 1), "load before boundary");
+            require(!policy::load_expired(origin, loaded), "load exactly on time");
+            require(policy::load_expired(origin, loaded + 1), "load after boundary");
             const auto overall = origin + policy::session_us;
             require(!policy::host_expired(origin, origin - 1), "host rejects earlier clock");
             require(!policy::host_expired(origin, overall - 1), "host before boundary");
