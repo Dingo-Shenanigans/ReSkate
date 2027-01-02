@@ -517,16 +517,17 @@ void networking(Session &s, const NativeFrame &local, std::uint64_t now) {
     }
     auto *host = find_peer(s, s.host_id);
     if (s.mode == Mode::join && host && host->connected_at && !host->handshaken &&
-        (s.awaiting_map || !local.ready) && now - s.last_map_request >= 1000000) {
+        (s.awaiting_map || !local.ready) && (s.final_fetch_due || now - s.last_map_request >= 1000000)) {
         auto request = packet(s, PacketKind::map_request, now);
         request.map = s.join_destination.empty() ? 0 : map_hash(s.join_destination);
-        request.map_fetching = s.fetching_since != 0;
+        request.map_fetching = s.report_fetching();
         if (s.password && host->password_challenge && request.map) {
             request.challenge = host->password_challenge;
             request.proof = password_proof(*s.password, s.secret, request.map, s.host_id, request.source,
                                           host->member.epoch, s.epoch, request.challenge);
         }
         send_required(s, s.host_id, encode_wire(request));
+        s.final_fetch_due = false;
         s.last_map_request = now;
     }
     if (s.mode == Mode::join && host && host->connected_at && !host->handshaken && local.ready &&
@@ -629,6 +630,12 @@ void networking(Session &s, const NativeFrame &local, std::uint64_t now) {
             if (s.mode == Mode::off) return;
             continue;
         }
+        // Admission and travel both retire the guest's timer before the timeout sweep.
+        if (s.mode == Mode::host && (p.kind == PacketKind::hello || (p.kind == PacketKind::world_ready && p.world_ready)) &&
+            map_fetch_policy::load_expired(link->handshaken ? link->travel_since : link->connected_at, now)) {
+            disconnect(s, message.peer, "A player could not finish loading the map.");
+            continue;
+        }
         // A dedicated server sends no poses; its roster and control traffic keep it alive.
         if (dedicated_host(s) && message.peer == s.host_id) link->last_packet = now;
         if (p.kind == PacketKind::world_state) {
@@ -659,7 +666,7 @@ void networking(Session &s, const NativeFrame &local, std::uint64_t now) {
                 map_fetch_deadline_flag.store(fetch_deadline);
                 fetching_map_flag.store(false, std::memory_order_relaxed);
                 s.map = 0;
-                s.map_load_submitted = false;
+                s.map_load_submitted = s.final_fetch_due = false;
                 map_load_submitted_us.store(0, std::memory_order_relaxed);
                 s.last_map_load_check = 0;
             }
@@ -1199,7 +1206,8 @@ void networking(Session &s, const NativeFrame &local, std::uint64_t now) {
         const bool fetching_from_host = s.mode == Mode::join && p.member.id == s.host_id &&
             s.map_fetch_deadline && !map_fetch_policy::expired(s.map_fetch_deadline, now);
         if (p.handshaken && (s.travelling || p.travel_since)) {
-            if (p.travel_since && now - p.travel_since > map_fetch_policy::map_load_us) {
+            const auto local_since = fetching_from_host && s.travelling ? s.travel_started : 0;
+            if (map_fetch_policy::travel_expired(p.travel_since, local_since, now)) {
                 disconnect(s, p.member.id, "A player could not finish loading the new map.");
                 if (s.mode == Mode::off) return;
             }
@@ -1238,12 +1246,13 @@ void networking(Session &s, const NativeFrame &local, std::uint64_t now) {
     // (And through a reload of its own, begin_local_reload, whatever the world: the host or server hears
     // it is loading, not silent, and when it is back.)
     if (s.mode == Mode::join && (s.world > 1 || s.local_reload || s.reload_ready_due) && (s.travelling || !s.last_world_ready || s.reload_ready_due) &&
-        (!s.last_world_ready || now - s.last_world_ready >= 1000000 || s.reload_ready_due)) {
+        (!s.last_world_ready || now - s.last_world_ready >= 1000000 || s.reload_ready_due || s.final_fetch_due)) {
         if (const auto *host_peer = find_peer(s, s.host_id); host_peer && host_peer->handshaken) {
             auto ready = packet(s, PacketKind::world_ready, now);
             ready.world_ready = local.ready && !s.awaiting_map;
-            ready.map_fetching = !ready.world_ready && s.fetching_since != 0;
+            ready.map_fetching = !ready.world_ready && s.report_fetching();
             send_required(s, s.host_id, encode_wire(ready));
+            s.final_fetch_due = false;
             s.last_world_ready = now;
             s.reload_ready_due = false;
         }

@@ -25,6 +25,7 @@ int main() {
         require(!policy::expired(0, 0) && !policy::expired(0, std::numeric_limits<std::uint64_t>::max()),
             "zero means no deadline");
         require(!policy::host_expired(0, policy::session_us), "host zero means no fetch");
+        require(!policy::load_expired(0, policy::session_us), "zero means no pending load");
         require(policy::remaining(0, 100) == 0, "zero remaining saturates");
 
         // Arbitrary process clock epochs must not affect durations or host/client agreement.
@@ -39,6 +40,11 @@ int main() {
                 require(policy::remaining(deadline, deadline) == 0, "exact remaining");
                 require(policy::remaining(deadline, deadline + 1) == 0, "remaining never underflows");
             }
+            const auto loaded = origin + policy::map_load_us;
+            require(!policy::load_expired(origin, origin - 1), "load clock cannot underflow");
+            require(!policy::load_expired(origin, loaded - 1), "load before boundary");
+            require(!policy::load_expired(origin, loaded), "load exactly on time");
+            require(policy::load_expired(origin, loaded + 1), "load after boundary");
             const auto overall = origin + policy::session_us;
             require(!policy::host_expired(origin, origin - 1), "host rejects earlier clock");
             require(!policy::host_expired(origin, overall - 1), "host before boundary");
@@ -47,6 +53,16 @@ int main() {
             require(policy::host_expired(origin, overall) == policy::expired(overall, overall),
                 "host and downloader share duration");
         }
+        // The party was dropped 360.021 s after the world change. The map was still being applied.
+        constexpr auto start = 10000000ull, fetching = start + 359520000, accepted = start + 383171000;
+        require(policy::travel_expired(start, 0, start + 360021000), "ordinary travel keeps its limit");
+        require(!policy::travel_expired(start, fetching, start + 360021000), "the download is still active");
+        require(!policy::travel_expired(start, accepted, accepted + policy::map_load_us), "full load time after download");
+        require(policy::travel_expired(start, accepted, accepted + policy::map_load_us + 1), "native load is bounded");
+        require(!policy::travel_expired(0, start, accepted), "no timer on a peer who arrived");
+        require(!policy::travel_expired(accepted, start, accepted + 1), "a newer peer timer wins");
+        require(!policy::travel_expired(start, accepted, fetching), "no clock underflow");
+
         constexpr auto host_clock = 90000000000000ull;
         constexpr auto client_clock = 700000000000ull;
         for (const auto elapsed : std::array{
