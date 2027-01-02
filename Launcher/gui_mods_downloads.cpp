@@ -95,19 +95,24 @@ std::string install_package(Downloads& queue, Download& job, const fs::path& roo
 
 void run_job(ModsPanel& panel, Download& job, const fs::path& root) {
     auto& queue = panel.downloads;
-    std::string folder, error;
+    std::string folder, installed_version, error;
     auto state = Stage::done;
     try {
         if (job.store) {
             const bool update = fs::exists(root / wide(ts::folder_for(job.package.full_name)));
             job.update = update;
             folder = install_package(queue, job, root);
+            installed_version = job.version;
             log(logging::Level::info, std::format("Mod {} from Thunderstore: {} v{} into Mods\\{}",
                 update ? "updated" : "installed", job.package.full_name, job.package.latest().number, folder));
         } else {
             std::lock_guard installing(queue.installing);
             if (job.cancel) throw Cancelled();
             folder = launcher_mods::install(root, job.source, job.replace, [&job](float fraction) { job.progress = fraction; }, job.cancel);
+            try {
+                std::vector<std::string> notes;
+                installed_version = mods::describe_mod(root / wide(folder), folder, notes).version;
+            } catch (...) {}
             log(logging::Level::info, "Mod installed: " + folder);
         }
     } catch (const launcher_mods::AlreadyInstalled& existing) {
@@ -120,6 +125,7 @@ void run_job(ModsPanel& panel, Download& job, const fs::path& root) {
     }
     std::lock_guard lock(queue.mutex);
     job.folder = std::move(folder);
+    job.installed_version = std::move(installed_version);
     job.error = std::move(error);
     if (state == Stage::done) job.progress = 1;
     job.state = state;
@@ -130,6 +136,19 @@ void work(ModsPanel& panel, fs::path root, std::shared_ptr<std::atomic<bool>> en
     auto& queue = panel.downloads;
     wait_for_conflict_check(panel);   // (it may be reading the mods these replace)
     wait_for_vram_scan(panel);
+    auto scan_exclusion = acquire_mod_scan_exclusion(panel);
+    if (!scan_exclusion) {
+        std::lock_guard lock(queue.mutex);
+        for (const auto& waiting : queue.jobs) {
+            if (waiting->state == Stage::queued) {
+                waiting->error = "Could not install while the Mods folder scan is still busy. Try again.";
+                waiting->state = Stage::failed;
+            }
+        }
+        --queue.working;
+        *ended = true;
+        return;
+    }
     for (;;) {
         std::shared_ptr<Download> job;
         {
@@ -237,61 +256,37 @@ void start_install(ModsPanel& panel, const fs::path& source, bool replace) {
 void start_store_install(ModsPanel& panel, std::vector<thunderstore::Package> packages) {
     if (packages.empty()) return;
     auto& queue = panel.downloads;
-    // A package brings what it needs with it (a mod pack is nothing else), needed mods first.
-    const auto have = installed_versions(panel.list);
-    // The installed folders as Windows tells them apart, ignoring case: one installed by hand or by another
-    // manager may be spelt differently from Thunderstore's name, and is still a mod the player had.
-    const auto folded = [](std::string text) {
-        std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        return text;
-    };
-    std::set<std::string> had;
-    std::map<std::string, std::string> version_of;   // folded folder -> its installed version
-    for (const auto& [folder, version] : have) {
-        had.insert(folded(folder));
-        version_of.emplace(folded(folder), version);
-    }
-    // So a dependency installed under another spelling counts as installed (at its version) and is not
-    // downloaded again: each package whose folder is one of those, under Thunderstore's own spelling.
-    auto installed = have;
-    for (const auto& known : panel.store.packages) {
-        const auto folder = ts::folder_for(known.full_name);
-        if (installed.contains(folder)) continue;
-        if (const auto found = version_of.find(folded(folder)); found != version_of.end()) installed.emplace(folder, found->second);
-    }
     // What is already waiting or on its way is not asked for twice.
-    std::set<std::string> queued;
+    std::set<std::string, std::less<>> queued;
     {
         std::lock_guard lock(queue.mutex);
         for (const auto& job : queue.jobs)
             if (job->store && !over(job->state)) queued.insert(job->package.full_name);
     }
+    auto plan = plan_store_install(packages, panel.store.packages, panel.list,
+                                   panel.scan_state.completed_installs, queued);
     std::vector<std::shared_ptr<Download>> jobs;
-    for (const auto& package : packages) {
-        std::vector<std::string> brings;
-        for (auto& needed : thunderstore::with_dependencies(package, panel.store.packages, installed)) {
-            // What it brings in: a dependency that is not installed at all now (one only updated was there before).
-            const auto folder = ts::folder_for(needed.full_name);
-            if (needed.full_name != package.full_name && !had.contains(folded(folder))) brings.push_back(folder);
-            if (!queued.insert(needed.full_name).second) continue;
-            auto job = std::make_shared<Download>();
-            job->store = true;
-            job->title = needed.title();
-            job->version = needed.latest().number;
-            job->expected = needed.latest().file_size;
-            job->package = std::move(needed);
-            jobs.push_back(std::move(job));
-        }
-        // A pack that installs remembers what it brought in, so its uninstall can offer exactly those.
-        if (!brings.empty()) queue.brought.emplace_back(ts::folder_for(package.full_name), std::move(brings));
+    jobs.reserve(plan.to_queue.size());
+    for (auto& needed : plan.to_queue) {
+        auto job = std::make_shared<Download>();
+        job->store = true;
+        job->title = needed.title();
+        job->version = needed.latest().number;
+        job->expected = needed.latest().file_size;
+        job->package = std::move(needed);
+        jobs.push_back(std::move(job));
     }
+    for (auto& entry : plan.brought) queue.brought.push_back(std::move(entry));
     enqueue(panel, std::move(jobs));
 }
 
 void collect_install(ModsPanel& panel, const launcher_app::Session& session) {
+    (void)session;
+    pump_scan(panel);
     auto& queue = panel.downloads;
     if (!panel.installing) return;
-    bool arrived = false, idle = true;
+    bool idle = true;
+    std::vector<std::pair<std::string, std::string>> newly_done;
     {
         std::lock_guard lock(queue.mutex);
         for (const auto& job : queue.jobs) {
@@ -313,7 +308,7 @@ void collect_install(ModsPanel& panel, const launcher_app::Session& session) {
             job->collected = true;
             auto& batch = queue.batch;
             if (state == Stage::done) {
-                arrived = true;
+                newly_done.emplace_back(job->folder, job->installed_version.empty() ? job->version : job->installed_version);
                 ++batch.done;
                 batch.last = job->store ? std::format("{} {} v{}", job->update ? "Updated" : "Installed", job->title, job->version)
                                         : "Installed " + job->folder;
@@ -324,8 +319,11 @@ void collect_install(ModsPanel& panel, const launcher_app::Session& session) {
             }
         }
     }
-    // The folder is read again as mods arrive, so MY MODS has them while the rest come in.
-    if (arrived) scan(panel, session);
+    // Keep completed installations visible to GET MODS and dependency resolution right away, and
+    // record the disk-change obligation so the post-batch scan runs once idle (even if a later
+    // batch interrupts the scan and fails).
+    for (auto& [folder, version] : newly_done)
+        panel.scan_state.record_completed_install(std::move(folder), std::move(version));
     if (!idle) return;
 
     for (const auto& [pack, brings] : queue.brought) {
@@ -366,6 +364,8 @@ void collect_install(ModsPanel& panel, const launcher_app::Session& session) {
         : batch.done == 1 ? batch.last + ". It loads the next time Skate starts."
         : std::format("Installed or updated {} mods. Changes apply the next time Skate starts.", batch.done);
     panel.installing = false;
+    // Launches a post-install scan if this batch (or an earlier interrupted batch) left disk changes unapplied.
+    pump_scan(panel);
 }
 
 std::string download_label(ModsPanel& panel, std::string_view full_name) {

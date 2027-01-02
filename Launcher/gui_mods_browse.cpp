@@ -42,6 +42,16 @@ std::string fetch(const std::wstring& url, std::uint64_t limit, const std::atomi
     return body;
 }
 
+std::string fetch_cancellable(const std::wstring& url, std::uint64_t limit, launcher_update::HttpCancel& cancel) {
+    if (cancel.cancelled()) throw std::runtime_error("stopped");
+    std::string body;
+    launcher_update::http_stream(url, limit, listing_timeout_ms, [&](const char* data, DWORD size) {
+        if (cancel.cancelled()) throw std::runtime_error("stopped");
+        body.append(data, size);
+    }, cancel);
+    return body;
+}
+
 // The listing index and its chunks (what r2modman reads), else the plain listing.
 std::vector<ts::Package> fetch_listing(const std::string& community, const std::atomic<bool>& stop) {
     try {
@@ -90,7 +100,6 @@ std::vector<unsigned char> read_bytes(const fs::path& path) {
 void icon_worker(Icons& icons) {
     const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
     const auto cache = icon_cache();
-    std::atomic<bool> never{};
     for (;;) {
         std::string url;
         {
@@ -100,6 +109,7 @@ void icon_worker(Icons& icons) {
             url = std::move(icons.queue.front());
             icons.queue.pop_front();
         }
+        if (icons.http_cancel.cancelled()) break;
         Icons::Decoded decoded{url};
         try {
             const bool local = url.starts_with(local_icon_prefix);
@@ -109,7 +119,9 @@ void icon_worker(Icons& icons) {
             auto bytes = cached.empty() || (local && fs::file_size(cached, size_error) > max_icon_bytes)
                 ? std::vector<unsigned char>() : read_bytes(cached);
             if (bytes.empty() && !local) {
-                const auto body = fetch(wide(url), max_icon_bytes, never);
+                if (icons.http_cancel.cancelled()) break;
+                const auto body = fetch_cancellable(wide(url), max_icon_bytes, icons.http_cancel);
+                if (icons.http_cancel.cancelled()) break;
                 bytes.assign(body.begin(), body.end());
                 if (!cached.empty()) {
                     std::error_code error;
@@ -121,11 +133,13 @@ void icon_worker(Icons& icons) {
                     }
                 }
             }
+            if (icons.http_cancel.cancelled()) break;
             UINT width{}, height{};
             if (!decode_image(bytes, ImVec2(S(96), S(96)), decoded.pixels, width, height)) decoded.pixels.clear();
             decoded.width = width;
             decoded.height = height;
         } catch (const std::exception&) {
+            if (icons.http_cancel.cancelled()) break;
             decoded.pixels.clear();
         }
         std::lock_guard lock(icons.mutex);
@@ -452,6 +466,11 @@ thunderstore::Installed installed_versions(const mods::ModList& list, bool enabl
     return installed;
 }
 
+thunderstore::Installed effective_installed_versions(const ModsPanel& panel, bool enabled_only) {
+    return launcher_gui::effective_installed_for_store(
+        panel.list, panel.scan_state.completed_installs, panel.store.packages, enabled_only);
+}
+
 const thunderstore::Package* package_for(const Store& store, std::string_view folder) {
     for (const auto& package : store.packages)
         if (ts::folder_for(package.full_name) == folder) return &package;
@@ -506,7 +525,10 @@ void pump_icons(ModsPanel& panel) {
     if (!g_renderer || icons.pending.empty()) return;
 
     auto loaded = static_cast<std::size_t>(std::ranges::count_if(icons.entries, [](const auto& entry) { return entry.second.id != 0; }));
-    while (!icons.pending.empty()) {
+    // Spread D3D12 texture creation across frames so cached icon bursts do not hitch the UI thread.
+    constexpr int max_uploads_per_frame = 4;
+    int uploaded = 0;
+    while (!icons.pending.empty() && uploaded < max_uploads_per_frame) {
         auto& decoded = icons.pending.front();
         auto& entry = icons.entries[decoded.url];
         if (decoded.pixels.empty()) {
@@ -531,6 +553,7 @@ void pump_icons(ModsPanel& panel) {
         entry.queued = false;
         entry.failed = !entry.id;
         if (entry.id) ++loaded;
+        ++uploaded;
         icons.pending.pop_front();
     }
 }
@@ -547,7 +570,7 @@ void pick(Store& store, const std::string& full_name, bool on) {
 
 void browse_page(Launcher& launcher, const Fonts& fonts, ModsPanel& panel, float height, bool installing) {
     auto& store = panel.store;
-    const auto installed = installed_versions(panel.list);
+    const auto installed = effective_installed_versions(panel);
 
     const float top = ImGui::GetCursorPosY();
     // ------------------------------------------------ search, category, sort, refresh
@@ -907,7 +930,7 @@ void package_overview(const Fonts& fonts, ModsPanel& panel, ImVec2 size, bool in
     }
     const auto& package = *selected;
     const auto& version = package.latest();
-    const auto installed = installed_versions(panel.list);
+    const auto installed = effective_installed_versions(panel);
     const auto found = installed.find(ts::folder_for(package.full_name));
 
     if (!store.overview) {

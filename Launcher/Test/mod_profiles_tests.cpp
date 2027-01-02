@@ -105,10 +105,14 @@ void applying() {
           "A profile's order and switches were not applied, or a mod outside it stayed on");
     check(applied.missing.size() == 1 && applied.missing[0].name == "Team-C" && applied.missing[0].version == "1.2.3",
           "The mods to download are not the missing ones that are switched on");
+    const auto matched = profiles::match(profile, list);
+    check(matched.missing == 1 && !matched.in_use, "match() agrees with apply() when a mod is missing");
     check(!profiles::in_use(profile, list), "A profile with a mod to download counts as in use");
     auto after = list;
     after.entries = applied.entries;
     const profiles::Profile have{"Have", {{"Team-B", "2.1.0", true}, {"Team-A", "1.0.0", false}}};
+    const auto matched_after = profiles::match(have, after);
+    check(matched_after.missing == 0 && matched_after.in_use, "match() agrees with in_use() after apply");
     check(profiles::in_use(have, after) && !profiles::in_use(have, list), "In use does not follow which mods are on");
 }
 

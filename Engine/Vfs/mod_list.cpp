@@ -282,23 +282,26 @@ void read_studio_marker(Mod& mod) {
     }
 }
 
-std::vector<std::string> folders_on_disk(const fs::path& root) {
+std::vector<std::string> folders_on_disk(const fs::path& root, const std::function<bool()>& cancelled = {}) {
     std::vector<std::string> names;
     std::error_code error;
     for (const auto& entry : fs::directory_iterator(root, error)) {
-        if (error) break;
+        if (error || (cancelled && cancelled())) break;
         if (!entry.is_directory(error) || error) { error.clear(); continue; }
         const auto name = ascii_path(entry.path().filename());
         // A folder with no file of its own and no parks (only other folders, such as saved data a
         // tool keeps beside the mods) holds no mod: every other mod has its manifest or layout at its
         // top, and a park editor mod its parks folder.
         bool content{};
-        for (fs::directory_iterator inner(entry.path(), error), end; !error && inner != end && !content; inner.increment(error))
+        for (fs::directory_iterator inner(entry.path(), error), end; !error && inner != end && !content; inner.increment(error)) {
+            if (cancelled && cancelled()) return {};
             content = inner->is_regular_file(error) || (inner->is_directory(error) && ascii_lower(ascii_path(inner->path().filename())) == "parks");
+        }
         error.clear();
         if (!content) continue;
         if (valid_mod_name(name)) names.push_back(name);
     }
+    if (cancelled && cancelled()) return {};
     std::sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) {
         return ascii_lower(a) < ascii_lower(b);
     });
@@ -362,10 +365,11 @@ std::vector<std::string> keep_plugin_data(const std::filesystem::path& mods_root
     return moved;
 }
 
-std::string mod_fingerprint(const std::filesystem::path& directory) {
+std::string mod_fingerprint_impl(const std::filesystem::path& directory, const std::function<bool()>& cancelled) {
     std::vector<std::string> files;
     std::error_code error;
     for (fs::recursive_directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
+        if (cancelled && cancelled()) return {};
         if (!it->is_regular_file(error)) { error.clear(); continue; }
         const auto size = it->file_size(error);
         const auto written = it->last_write_time(error).time_since_epoch().count();
@@ -380,6 +384,7 @@ std::string mod_fingerprint(const std::filesystem::path& directory) {
                         std::to_string(size) + '|' + std::to_string(written));
         error.clear();
     }
+    if (cancelled && cancelled()) return {};
     std::sort(files.begin(), files.end());
     std::uint64_t hash = 1469598103934665603ull; // FNV-1a
     for (const auto& file : files)
@@ -387,6 +392,10 @@ std::string mod_fingerprint(const std::filesystem::path& directory) {
     char text[17]{};
     std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
     return std::to_string(files.size()) + '-' + text;
+}
+
+std::string mod_fingerprint(const std::filesystem::path& directory) {
+    return mod_fingerprint_impl(directory, {});
 }
 
 std::map<std::string, Exclusion, std::less<>> read_exclusions(const std::filesystem::path& mods_root) noexcept {
@@ -550,8 +559,13 @@ const ResidentAssets::Shader* resident_shader(const Mod& mod, std::string_view b
 }
 
 ModList scan_mods(const std::filesystem::path& data_root) noexcept {
+    return scan_mods(data_root, {});
+}
+
+ModList scan_mods(const std::filesystem::path& data_root, const std::function<bool()>& cancelled) noexcept {
     ModList result;
     try {
+        if (cancelled && cancelled()) return result;
         if (data_root.empty()) {
             result.issue = "The engine data root could not be resolved";
             return result;
@@ -561,7 +575,8 @@ ModList scan_mods(const std::filesystem::path& data_root) noexcept {
         if (!fs::is_directory(result.root, error) || error) return result;
         result.present = true;
 
-        const auto names = folders_on_disk(result.root);
+        const auto names = folders_on_disk(result.root, cancelled);
+        if (cancelled && cancelled()) return result;
         std::map<std::string, std::string, std::less<>> present;
         for (const auto& name : names) present.emplace(ascii_lower(name), name);
 
@@ -583,6 +598,7 @@ ModList scan_mods(const std::filesystem::path& data_root) noexcept {
             if (!listed.contains(ascii_lower(name))) order.emplace_back(name, true);
 
         for (const auto& [name, enabled] : order) {
+            if (cancelled && cancelled()) return result;
             const auto found = present.find(ascii_lower(name));
             if (found == present.end()) {
                 result.missing.push_back(name);
@@ -593,11 +609,19 @@ ModList scan_mods(const std::filesystem::path& data_root) noexcept {
             entry.mod = describe_mod(result.root / found->second, found->second, result.notes);
             result.entries.push_back(std::move(entry));
         }
+        if (cancelled && cancelled()) return result;
         // Only mods named in the exclusions file are fingerprinted.
-        for (const auto& [name, exclusion] : read_exclusions(result.root))
-            for (const auto& entry : result.entries)
-                if (entry.mod.name == name && mod_fingerprint(entry.mod.directory) == exclusion.fingerprint)
-                    result.excluded.emplace(name, exclusion.problems);
+        for (const auto& [name, exclusion] : read_exclusions(result.root)) {
+            if (cancelled && cancelled()) return result;
+            for (const auto& entry : result.entries) {
+                if (cancelled && cancelled()) return result;
+                if (entry.mod.name == name) {
+                    const auto fp = mod_fingerprint_impl(entry.mod.directory, cancelled);
+                    if (cancelled && cancelled()) return result;
+                    if (fp == exclusion.fingerprint) result.excluded.emplace(name, exclusion.problems);
+                }
+            }
+        }
     } catch (const std::exception& failure) {
         if (result.issue.empty()) result.issue = failure.what();
     } catch (...) {

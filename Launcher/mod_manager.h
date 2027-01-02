@@ -125,6 +125,9 @@ struct SkippedFolder {
 // top: where install() would find a mod in them. ReSkate's own folders (a leading '.'), links, and
 // folders with nothing the game loads (a tool's saved data) are left out. By folder name. Never throws.
 std::vector<SkippedFolder> skipped_folders(const mods::ModList& list) noexcept;
+// Same as skipped_folders(list), checking `cancelled` between directory entries so background scans
+// can abort promptly without holding handles open.
+std::vector<SkippedFolder> skipped_folders(const mods::ModList& list, const std::function<bool()>& cancelled) noexcept;
 // Moves a skipped folder's mod to Mods/<name>, where the game loads it: the folder renamed, or the
 // mod's own folder moved out of it, with Thunderstore's package files from the top as install()
 // takes them. Nothing is copied or deleted: a folder left holding only empty folders is removed,

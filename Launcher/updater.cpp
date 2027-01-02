@@ -272,11 +272,249 @@ fs::path safe_entry_path(std::string_view name) {
     }
 }
 
+struct AsyncHttpState {
+    HANDLE done{};
+    HANDLE closing{};
+    std::atomic<DWORD> last_status{0};
+    std::atomic<DWORD> bytes_read{0};
+    std::atomic<DWORD> error_code{0};
+    std::atomic<bool> secure_failure{false};
+
+    AsyncHttpState()
+        : done(CreateEventW(nullptr, FALSE, FALSE, nullptr)),
+          closing(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+    AsyncHttpState(const AsyncHttpState&) = delete;
+    AsyncHttpState& operator=(const AsyncHttpState&) = delete;
+    ~AsyncHttpState() {
+        if (done) CloseHandle(done);
+        if (closing) CloseHandle(closing);
+    }
+};
+
+void CALLBACK async_http_callback(HINTERNET, DWORD_PTR context, DWORD status, LPVOID info, DWORD info_len) {
+    auto* state = reinterpret_cast<AsyncHttpState*>(context);
+    if (!state) return;
+    switch (status) {
+    case WINHTTP_CALLBACK_STATUS_SECURE_FAILURE:
+        state->secure_failure.store(true, std::memory_order_release);
+        break;
+    case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+    case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+        state->last_status.store(status, std::memory_order_release);
+        SetEvent(state->done);
+        break;
+    case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
+        state->bytes_read.store(info_len, std::memory_order_release);
+        state->last_status.store(status, std::memory_order_release);
+        SetEvent(state->done);
+        break;
+    case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+        if (info)
+            state->error_code.store(static_cast<const WINHTTP_ASYNC_RESULT*>(info)->dwError,
+                                    std::memory_order_release);
+        state->last_status.store(status, std::memory_order_release);
+        SetEvent(state->done);
+        break;
+    case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
+        SetEvent(state->closing);
+        break;
+    default:
+        break;
+    }
+}
+
+struct AsyncRequest {
+    AsyncHttpState state;
+    HINTERNET value{};
+    bool has_callback{};
+
+    AsyncRequest() = default;
+    AsyncRequest(const AsyncRequest&) = delete;
+    AsyncRequest& operator=(const AsyncRequest&) = delete;
+    ~AsyncRequest() { close(); }
+
+    void close() noexcept {
+        if (!value) return;
+        WinHttpCloseHandle(std::exchange(value, nullptr));
+        if (has_callback) {
+            if (state.closing) WaitForSingleObject(state.closing, INFINITE);
+            has_callback = false;
+            if (state.closing) ResetEvent(state.closing);
+        }
+    }
+
+    void reset_step() noexcept {
+        if (state.done) ResetEvent(state.done);
+        state.last_status.store(0, std::memory_order_release);
+        state.bytes_read.store(0, std::memory_order_release);
+        state.error_code.store(0, std::memory_order_release);
+    }
+
+    bool wait_for(DWORD expected_status, HttpCancel& cancel) {
+        HANDLE handles[2] = {state.done, cancel.event()};
+        const DWORD count = cancel.event() ? 2u : 1u;
+        const DWORD waited = WaitForMultipleObjects(count, handles, FALSE, INFINITE);
+        if (waited == WAIT_OBJECT_0 + 1 || cancel.cancelled()) {
+            close();
+            fail("stopped");
+        }
+        if (waited != WAIT_OBJECT_0) {
+            close();
+            fail("HTTPS wait failed");
+        }
+        const auto status = state.last_status.load(std::memory_order_acquire);
+        if (status == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR) {
+            SetLastError(state.error_code.load(std::memory_order_acquire));
+            return false;
+        }
+        return status == expected_status;
+    }
+};
+
+void http_get_cancellable(const std::wstring& url, std::uint64_t limit, int timeout_ms,
+                          const std::function<void(const char*, DWORD)>& sink, HttpCancel& cancel) {
+    if (cancel.cancelled()) fail("stopped");
+    const auto win32 = [](std::string_view action) {
+        fail(std::format("{} failed (Windows error {})", action, GetLastError()));
+    };
+    Internet session{WinHttpOpen(L"ReSkate-Launcher/1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, WINHTTP_FLAG_ASYNC)};
+    if (!session.value) win32("WinHttpOpen");
+    if (!WinHttpSetTimeouts(session.value, timeout_ms, timeout_ms, timeout_ms, timeout_ms)) win32("WinHttpSetTimeouts");
+    std::wstring current = url;
+    for (int hop = 0; hop < 6; ++hop) {
+        if (cancel.cancelled()) fail("stopped");
+        if (current.empty() || current.size() >= 4096 || current.find_first_of(L"\r\n\t #") != std::wstring::npos)
+            fail("Download URL is invalid");
+        URL_COMPONENTS parts{};
+        parts.dwStructSize = sizeof(parts);
+        parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength =
+            parts.dwUserNameLength = parts.dwPasswordLength = static_cast<DWORD>(-1);
+        if (!WinHttpCrackUrl(current.c_str(), static_cast<DWORD>(current.size()), 0, &parts) ||
+            parts.nScheme != INTERNET_SCHEME_HTTPS || !parts.dwHostNameLength ||
+            parts.dwUserNameLength || parts.dwPasswordLength) fail("Download URL must be HTTPS: " + utf8(current));
+        const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+        std::wstring resource = parts.dwUrlPathLength ? std::wstring(parts.lpszUrlPath, parts.dwUrlPathLength) : L"/";
+        if (parts.dwExtraInfoLength) resource.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+        Internet connection{WinHttpConnect(session.value, host.c_str(), parts.nPort, 0)};
+        if (!connection.value) win32("WinHttpConnect");
+
+        AsyncRequest request;
+        if (!request.state.done || !request.state.closing) win32("CreateEventW");
+        const auto open_request = [&](bool builtin_roots) {
+            request.close();
+            request.state.secure_failure.store(false, std::memory_order_release);
+            if (cancel.cancelled()) fail("stopped");
+            HINTERNET opened = WinHttpOpenRequest(connection.value, L"GET", resource.c_str(), nullptr, nullptr,
+                                                  WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+            if (!opened) win32("WinHttpOpenRequest");
+            request.value = opened;
+            DWORD redirects = WINHTTP_DISABLE_REDIRECTS;
+            DWORD logon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
+            DWORD ignore = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
+                           SECURITY_FLAG_IGNORE_CERT_CN_INVALID | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+            DWORD_PTR ctx = reinterpret_cast<DWORD_PTR>(&request.state);
+            if (!WinHttpSetOption(opened, WINHTTP_OPTION_DISABLE_FEATURE, &redirects, sizeof(redirects)) ||
+                !WinHttpSetOption(opened, WINHTTP_OPTION_AUTOLOGON_POLICY, &logon, sizeof(logon)) ||
+                (builtin_roots && !WinHttpSetOption(opened, WINHTTP_OPTION_SECURITY_FLAGS, &ignore, sizeof(ignore))) ||
+                !WinHttpSetOption(opened, WINHTTP_OPTION_CONTEXT_VALUE, &ctx, sizeof(ctx))) {
+                const auto error = GetLastError();
+                request.close();
+                SetLastError(error);
+                win32("WinHttpSetOption");
+            }
+            if (WinHttpSetStatusCallback(opened, async_http_callback,
+                    WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_SECURE_FAILURE | WINHTTP_CALLBACK_FLAG_HANDLES, 0) ==
+                WINHTTP_INVALID_STATUS_CALLBACK) {
+                const auto error = GetLastError();
+                request.close();
+                SetLastError(error);
+                win32("WinHttpSetStatusCallback");
+            }
+            request.has_callback = true;
+        };
+        std::wstring headers = L"Cache-Control: no-cache\r\n";
+        if (host == L"api.github.com")
+            headers += L"X-GitHub-Api-Version: 2022-11-28\r\nAccept: application/vnd.github+json\r\n";
+        const auto send = [&]() {
+            if (cancel.cancelled()) fail("stopped");
+            request.reset_step();
+            if (!WinHttpSendRequest(request.value, headers.c_str(), static_cast<DWORD>(-1L), nullptr, 0, 0,
+                                    reinterpret_cast<DWORD_PTR>(&request.state)))
+                return false;
+            if (!request.wait_for(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, cancel)) return false;
+            if (cancel.cancelled()) fail("stopped");
+            request.reset_step();
+            if (!WinHttpReceiveResponse(request.value, nullptr)) return false;
+            return request.wait_for(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, cancel);
+        };
+        open_request(false);
+        if (!send()) {
+            if (cancel.cancelled()) fail("stopped");
+            const auto err = GetLastError();
+            if (err != ERROR_WINHTTP_SECURE_FAILURE && !request.state.secure_failure.load(std::memory_order_acquire))
+                win32("HTTPS request");
+            open_request(true);
+            if (!send()) {
+                if (cancel.cancelled()) fail("stopped");
+                win32("HTTPS request");
+            }
+            PCCERT_CONTEXT certificate{};
+            DWORD bytes = sizeof(certificate);
+            const bool trusted = WinHttpQueryOption(request.value, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &certificate, &bytes) &&
+                                 dingosdk::https::chains_to_builtin_root(certificate, host);
+            if (certificate) CertFreeCertificateContext(certificate);
+            if (!trusted) {
+                SetLastError(ERROR_WINHTTP_SECURE_FAILURE);
+                win32("HTTPS request");
+            }
+        }
+        DWORD status{}, size = sizeof(status);
+        if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                nullptr, &status, &size, nullptr)) win32("WinHttpQueryHeaders");
+        if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+            DWORD bytes{};
+            WinHttpQueryHeaders(request.value, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, nullptr, &bytes, nullptr);
+            std::wstring location(bytes / sizeof(wchar_t), L'\0');
+            if (!bytes || !WinHttpQueryHeaders(request.value, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+                    location.data(), &bytes, nullptr)) fail(std::format("{} redirected without a location", utf8(current)));
+            location.resize(bytes / sizeof(wchar_t));
+            current = std::move(location);
+            continue;
+        }
+        if (host == L"api.github.com" && (status == 403 || status == 429))
+            fail(std::format("GitHub is limiting release checks from this network (HTTP {}); try again later", status));
+        if (status != 200) fail(std::format("{} returned HTTP {}", utf8(current), status));
+        std::array<char, 65536> buffer{};
+        std::uint64_t total{};
+        for (;;) {
+            if (cancel.cancelled()) fail("stopped");
+            request.reset_step();
+            if (!WinHttpReadData(request.value, buffer.data(), static_cast<DWORD>(buffer.size()), nullptr))
+                win32("WinHttpReadData");
+            if (!request.wait_for(WINHTTP_CALLBACK_STATUS_READ_COMPLETE, cancel))
+                win32("WinHttpReadData");
+            const DWORD read = request.state.bytes_read.load(std::memory_order_acquire);
+            if (!read) break;
+            if (total + read > limit) fail("Download is larger than expected: " + utf8(current));
+            if (cancel.cancelled()) fail("stopped");
+            sink(buffer.data(), read);
+            total += read;
+        }
+        return;
+    }
+    fail("Too many redirects: " + utf8(url));
+}
+
 } // namespace
 
 void http_stream(const std::wstring& url, std::uint64_t limit, int timeout_ms,
                  const std::function<void(const char*, DWORD)>& sink) {
     http_get(url, limit, timeout_ms, sink);
+}
+
+void http_stream(const std::wstring& url, std::uint64_t limit, int timeout_ms,
+                 const std::function<void(const char*, DWORD)>& sink, HttpCancel& cancel) {
+    http_get_cancellable(url, limit, timeout_ms, sink, cancel);
 }
 
 std::string http_post(const std::wstring& url, const wchar_t* content_type, std::string_view body,

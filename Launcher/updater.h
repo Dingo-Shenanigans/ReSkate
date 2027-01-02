@@ -72,10 +72,44 @@ std::vector<ReleaseNote> fetch_release_notes(bool prereleases = false, std::size
 // That repo's releases page on GitHub.
 std::string releases_page();
 
+// Thread-safe cancellation token for an in-flight http_stream() call. Calling cancel() signals a
+// Win32 event so async WinHTTP waits unblock immediately before headers, before the first body
+// chunk, or between chunks without waiting for the network timeout.
+class HttpCancel {
+public:
+    HttpCancel() : event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+    HttpCancel(const HttpCancel&) = delete;
+    HttpCancel& operator=(const HttpCancel&) = delete;
+    ~HttpCancel() {
+        if (event_) CloseHandle(event_);
+    }
+
+    void cancel() noexcept {
+        cancelled_.store(true, std::memory_order_release);
+        if (event_) SetEvent(event_);
+    }
+
+    void reset() noexcept {
+        cancelled_.store(false, std::memory_order_release);
+        if (event_) ResetEvent(event_);
+    }
+
+    [[nodiscard]] bool cancelled() const noexcept { return cancelled_.load(std::memory_order_acquire); }
+    [[nodiscard]] HANDLE event() const noexcept { return event_; }
+
+private:
+    std::atomic<bool> cancelled_{false};
+    HANDLE event_{};
+};
+
 // Streams an HTTPS GET into `sink`, following HTTPS redirects; throws past
 // `limit` bytes, on a non-200 answer, or whatever `sink` throws (to cancel).
 void http_stream(const std::wstring& url, std::uint64_t limit, int timeout_ms,
                  const std::function<void(const char*, DWORD)>& sink);
+// Cancellation-aware variant of http_stream using async WinHTTP so cancel.cancel() interrupts
+// connection/header/body waits promptly with safe handle ownership.
+void http_stream(const std::wstring& url, std::uint64_t limit, int timeout_ms,
+                 const std::function<void(const char*, DWORD)>& sink, HttpCancel& cancel);
 // An HTTPS POST of `body`; the answer's body, which must come with a 200 or 201 and
 // fit in `limit` bytes. No redirect is followed. Throws a readable message otherwise.
 std::string http_post(const std::wstring& url, const wchar_t* content_type, std::string_view body,

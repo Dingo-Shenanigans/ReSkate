@@ -310,21 +310,35 @@ Applied apply(const Profile& profile, const mods::ModList& list, bool keep_other
     return result;
 }
 
+Match match(const Profile& profile, const mods::ModList& list, bool keep_others) {
+    Match result;
+    std::set<std::string> installed;
+    for (const auto& entry : list.entries) installed.insert(folded(entry.mod.name));
+    std::set<std::string> used;
+    std::vector<std::string> expected;
+    for (const auto& mod : profile.mods) {
+        const auto key = folded(mod.name);
+        if (!installed.contains(key)) {
+            if (mod.enabled) ++result.missing;
+            continue;
+        }
+        if (!used.insert(key).second) continue;
+        if (mod.enabled) expected.push_back(key);
+    }
+    if (result.missing > 0) return result;
+    std::vector<std::string> actual;
+    actual.reserve(expected.size());
+    for (const auto& entry : list.entries) {
+        if (!entry.enabled) continue;
+        auto key = folded(entry.mod.name);
+        if (!keep_others || used.contains(key)) actual.push_back(std::move(key));
+    }
+    result.in_use = (expected == actual);
+    return result;
+}
+
 bool in_use(const Profile& profile, const mods::ModList& list, bool keep_others) {
-    const auto applied = apply(profile, list, keep_others);
-    if (!applied.missing.empty()) return false;
-    // With keep_others the player's own mods are left out: where they sit, and whether they are on,
-    // does not change what loading the profile would do to its mods.
-    std::set<std::string> own;
-    if (keep_others)
-        for (const auto& mod : profile.mods) own.insert(folded(mod.name));
-    const auto enabled = [&](const std::vector<mods::ModEntry>& entries) {
-        std::vector<std::string> names;
-        for (const auto& entry : entries)
-            if (entry.enabled && (!keep_others || own.contains(folded(entry.mod.name)))) names.push_back(folded(entry.mod.name));
-        return names;
-    };
-    return enabled(applied.entries) == enabled(list.entries);
+    return match(profile, list, keep_others).in_use;
 }
 
 std::string export_text(const Profile& profile) {

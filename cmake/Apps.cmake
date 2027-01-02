@@ -45,6 +45,14 @@ if(DINGOSDK_BUILD_LAUNCHER_TESTS AND WIN32)
     target_link_libraries(dingosdk_mod_profiles_tests PRIVATE dingosdk_mod_list dingosdk_json dingosdk_miniz)
     target_include_directories(dingosdk_mod_profiles_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME launcher_mod_profiles COMMAND dingosdk_mod_profiles_tests "${CMAKE_CURRENT_BINARY_DIR}/mod-profiles-fixture")
+    add_executable(dingosdk_mods_scan_tests Launcher/Test/mods_scan_tests.cpp
+        Launcher/mod_manager.cpp Launcher/mod_profiles.cpp Launcher/updater.cpp
+        Launcher/thunderstore.cpp Engine/Vfs/builtin_packs.cpp)
+    target_link_libraries(dingosdk_mods_scan_tests PRIVATE dingosdk_mod_list dingosdk_launcher_support
+        dingosdk_logging dingosdk_json dingosdk_miniz dingosdk_zstd dingosdk_https_trust winhttp ws2_32 shell32)
+    target_include_directories(dingosdk_mods_scan_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME launcher_mods_scan COMMAND dingosdk_mods_scan_tests "${CMAKE_CURRENT_BINARY_DIR}/mods-scan-fixture")
+    set_tests_properties(launcher_mods_scan PROPERTIES TIMEOUT 30)
     add_executable(dingosdk_thunderstore_package_tests Engine/Vfs/Test/thunderstore_package_tests.cpp Engine/Vfs/thunderstore_package.cpp)
     target_link_libraries(dingosdk_thunderstore_package_tests PRIVATE dingosdk_json)
     target_include_directories(dingosdk_thunderstore_package_tests PRIVATE "${PROJECT_SOURCE_DIR}")

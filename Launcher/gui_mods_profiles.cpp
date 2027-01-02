@@ -68,6 +68,10 @@ std::vector<std::string> unobtainable(const ModsPanel& panel, const std::vector<
 
 // Writes mods.json as the profile has it. False, with the reason shown, when that failed.
 bool write_order(ModsPanel& panel, const profiles::Profile& profile, std::vector<profiles::ProfileMod>& missing) {
+    if (mods_list_refreshing(panel)) {
+        say(panel, "Wait for the Mods folder refresh to finish before changing load order.", true);
+        return false;
+    }
     auto applied = profiles::apply(profile, panel.list, panel.profiles.keep_others);
     try {
         mods::save_mod_order(panel.root, applied.entries);
@@ -79,6 +83,7 @@ bool write_order(ModsPanel& panel, const profiles::Profile& profile, std::vector
     panel.list.issue.clear();
     panel.marked.clear();
     panel.selected = -1;
+    // Phase 2 folder-size measurements stay valid across order/enable edits and must not be cancelled.
     missing = std::move(applied.missing);
     return true;
 }
@@ -109,8 +114,9 @@ void load_profile(ModsPanel& panel, const profiles::Profile& profile) {
         return;
     }
     // The downloaded mods arrive switched on at the end of the list; settle_profile puts
-    // them where the profile has them once the install is done.
+    // them where the profile has them once the install and its post-install scan are done.
     panel.profile_settle = profile.name;
+    panel.profile_settle_epoch = panel.scan_state.disk_epoch;
     start_store_install(panel, std::move(packages));
 }
 
@@ -122,7 +128,7 @@ void add_profile(ModsPanel& panel, profiles::Profile profile, std::string_view v
     profile.name = panel.profiles.free_name(profiles::clean_profile_name(profile.name));
     const auto name = profile.name;
     const auto count = profile.mods.size();
-    const auto missing = profiles::apply(profile, panel.list, panel.profiles.keep_others).missing.size();
+    const auto missing = profiles::match(profile, panel.list, panel.profiles.keep_others).missing;
     panel.profiles.list.push_back(std::move(profile));
     if (!store(panel)) {
         panel.profiles.list.pop_back();
@@ -248,8 +254,10 @@ void settle_profile(ModsPanel& panel) {
         panel.profiles = profiles::load(panel.root);
         panel.profiles_loaded = true;
     }
-    // (`installing` goes off once collect_install has read the folder again.)
-    if (panel.profile_settle.empty() || panel.installing) return;
+    // Wait until installs finish AND the post-install ModsScan Phase 1 list has actually landed.
+    if (panel.profile_settle.empty() || mods_mutating(panel) ||
+        !panel.scan_state.settled_at(panel.profile_settle_epoch))
+        return;
     const auto name = std::exchange(panel.profile_settle, {});
     const auto* profile = panel.profiles.find(name);
     if (!profile) return;
@@ -304,12 +312,9 @@ void profile_picture(const Fonts& fonts, ModsPanel& panel, const profiles::Profi
 
 void profiles_page(const Fonts& fonts, ModsPanel& panel, HWND window, float height, bool installing) {
     collect_profile(panel);
-    const bool busy = installing || panel.profile_busy;
+    const bool busy = installing || panel.profile_busy || mods_mutating(panel) || mods_list_refreshing(panel);
     const float top = ImGui::GetCursorPosY();
 
-    const profiles::Profile* using_now = nullptr;
-    for (const auto& profile : panel.profiles.list)
-        if (!using_now && profiles::in_use(profile, panel.list, panel.profiles.keep_others)) using_now = &profile;
     // ------------------------------------------------ how many there are; a new one and the ways in, behind a button each
     {
         const float gap = S(10), create = S(170), import = S(110);
@@ -420,8 +425,9 @@ void profiles_page(const Fonts& fonts, ModsPanel& panel, HWND window, float heig
         const auto& profile = panel.profiles.list[index];
         ImGui::PushID(static_cast<int>(index));
         const auto on = std::count_if(profile.mods.begin(), profile.mods.end(), [](const auto& mod) { return mod.enabled; });
-        const auto missing = profiles::apply(profile, panel.list, panel.profiles.keep_others).missing.size();
-        const bool current = profiles::in_use(profile, panel.list, panel.profiles.keep_others);
+        const auto matched = profiles::match(profile, panel.list, panel.profiles.keep_others);
+        const auto missing = matched.missing;
+        const bool current = matched.in_use;
         const bool last = !current && profile.name == panel.profiles.active;
         std::vector<std::string> names;
         for (const auto& mod : profile.mods)
@@ -558,7 +564,7 @@ void profile_popups(ModsPanel& panel) {
         if (!profile) done();
         else {
             const auto on = std::count_if(profile->mods.begin(), profile->mods.end(), [](const auto& mod) { return mod.enabled; });
-            const auto missing = profiles::apply(*profile, panel.list, panel.profiles.keep_others).missing.size();
+            const auto missing = profiles::match(*profile, panel.list, panel.profiles.keep_others).missing;
             std::size_t others{};
             for (const auto& entry : panel.list.entries)
                 if (entry.enabled && std::none_of(profile->mods.begin(), profile->mods.end(),
@@ -581,6 +587,8 @@ void profile_popups(ModsPanel& panel) {
             // Escape (and a controller's B) answers Cancel.
             if (ImGui::Button("Cancel", ImVec2(S(110), 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) done();
             ImGui::SameLine();
+            const bool load_blocked = mods_mutating(panel) || mods_list_refreshing(panel);
+            ImGui::BeginDisabled(load_blocked);
             push_primary_button();
             if (ImGui::Button("LOAD PROFILE", ImVec2(S(150), 0))) {
                 const auto chosen = *profile;   // a copy: loading may change the list it is in
@@ -588,6 +596,7 @@ void profile_popups(ModsPanel& panel) {
                 load_profile(panel, chosen);
             }
             pop_primary_button();
+            ImGui::EndDisabled();
         }
         ImGui::EndPopup();
     }
