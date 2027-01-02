@@ -2815,12 +2815,22 @@ void travel_checks() {
         check(!decode(std::span(encoded.data(), i)), "Truncated transition accepted");
     encoded[packet_header_size + 32] = 2;
     check(!decode(encoded), "Invalid transition flag accepted");
-    {
-        // A member who is already in the room fetches the next map. This path has
+    enum class Fetch { map_only, plugins_only, both, stalled_map };
+    for (const auto fetch : {Fetch::map_only, Fetch::plugins_only, Fetch::both, Fetch::stalled_map}) {
+        // A member who is already in the room fetches the next map or its plugins. This path has
         // a handshaken host peer, unlike the initial download in map_checks.
         TravelSimulation test(2);
         auto &host = *test.sim.nodes[0], &guest = *test.sim.nodes[1];
         map_package_lookup.store(+[](std::string_view) { return std::string("Team-Map-1.0.0"); });
+        const bool plugins = fetch == Fetch::plugins_only || fetch == Fetch::both;
+        if (plugins) {
+            // Joining on the map already loaded can leave the server's requirements unchecked until travel.
+            guest.required_plugins = {"Team-Plugin-1.0.0"};
+            plugin_check.store(+[](const std::vector<std::string> &required) {
+                return TravelSimulation::active->fetching ? required : std::vector<std::string>{};
+            });
+            if (fetch == Fetch::plugins_only) level_check.store(+[](std::string_view) { return true; });
+        }
         test.fetching = true;
         begin_host_world(host, test.city, test.sim.now);
         test.current[0] = test.city;
@@ -2828,7 +2838,10 @@ void travel_checks() {
         const auto deadline = guest.map_fetch_deadline;
         const auto *peer = find_peer(guest, guest.host_id);
         check(deadline && guest.travelling && guest.fetching_since && peer && peer->handshaken,
-              "The joined guest did not start fetching the new map");
+              "The joined guest did not start fetching the new map or plugins");
+        if (plugins)
+            check(!guest.plugins_ready && guest.fetching_with_map == (fetch == Fetch::both),
+                  "The plugin download included the wrong map request");
         // Keep exchanging readiness messages for longer than the six-minute load limit.
         for (unsigned seconds = 0; seconds < 380; seconds += 4) {
             test.sim.now += 4 * map_fetch_policy::second_us;
@@ -2839,11 +2852,31 @@ void travel_checks() {
         test.fetching = false;
         test.run(25);
         check(guest.map_fetch_deadline == deadline && test.loads[1] == 1, "Downloaded map was not queued exactly once");
+        if (plugins) check(guest.plugins_ready, "The map was queued before its plugins were ready");
+        plugin_check.store(nullptr);
+        level_check.store(nullptr);
+        map_package_lookup.store(nullptr);
+        if (fetch == Fetch::stalled_map) {
+            // Once queued, a native load gets six minutes. Further polls must not restart it.
+            const auto accepted = guest.travel_started;
+            const auto limit = accepted + map_fetch_policy::map_load_us;
+            while (test.sim.now + 4 * map_fetch_policy::second_us + network_tick_us < limit) {
+                test.sim.now += 4 * map_fetch_policy::second_us;
+                test.run(1);
+            }
+            test.sim.now = limit - network_tick_us;
+            test.run(1);
+            test.connected();
+            check(guest.travel_started == accepted && guest.map_fetch_deadline == deadline && test.loads[1] == 1,
+                  "Waiting for native loading restarted a timer or queued the map again");
+            test.run(1);
+            check(guest.mode == Mode::off, "A stalled native load outlasted its six minutes");
+            continue;
+        }
         test.finish(1);
         test.run(60);
         test.connected();
         check(!guest.travelling && !guest.map_fetch_deadline, "Completed travel kept the download deadline");
-        map_package_lookup.store(nullptr);
     }
     for (const unsigned count : {2U, 8U}) {
         TravelSimulation test(count);

@@ -1421,6 +1421,7 @@ bool prepare_join_map(Session &s, bool ready, std::string_view current, MapLoade
                     s.last_map_request = s.last_world_ready = 0; // say so at once
                 }
                 s.join_started = now;
+                if (s.travelling) s.travel_started = now;
                 s.status = "Waiting for the server's plugins to download...";
                 return false;
             }
