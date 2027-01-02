@@ -126,6 +126,7 @@ struct Memory {
     bool integrated{}, limited{}, pool_seen{true};
     bool free_pages_only{};   // `left` is less than there is: a Mac's, by Wine
     std::uint64_t ram_free{}, shared_free{}; // physical RAM and the GPU's non-local budget remaining, in bytes
+    std::uint64_t render_id{}; // confirmed rendering adapter on Windows, zero when unknown
     // What RAM and page file have left as far as the map's own part goes by it. A Mac makes room as it is needed, its file
     // cache for one, which Wine does not count (client_tick.cpp, budget_of). By the free pages alone a big map got less than
     // the 1.25 GB it loads with there (map_kb), and with few of them the game's own 520 MB, which it does not load with. So
@@ -246,20 +247,29 @@ enum class Step { nothing, measure, settle, recheck, look };
 // game was still 2 GB over budget at its last size check. All 26 remote bodies were missing
 // with the 520 MB that left them. Windows can page dedicated GPU allocations into system memory.
 // Only allow for that after observing the old pool live and then empty. Never count its bytes as
-// free. Require space for the local deficit AND the entire replacement in RAM, commit and the
+// free. A stock pool cannot grow this way, even on a later map, until local memory
+// recovers. Require space for the local deficit and the entire replacement in RAM, commit and the
 // non-local budget, leaving 2 GB plus half the remainder for other work.
 struct TravelRoom {
+    std::uint64_t render_id{};
     std::uint32_t limit_kb{}, local_kb{};
     constexpr void begin(unsigned players, std::uint64_t meshes, const Memory& now) noexcept {
         *this = {};
         // A stock pool has managed about 14 remote skaters. The count includes the local player.
-        if (players < 16 || !meshes || !now.pool_seen || now.pool_kb <= stock_kb + headroom / 1024 ||
+        if (players < 16 || !meshes || !now.render_id || !now.pool_seen || now.pool_kb <= stock_kb + headroom / 1024 ||
             now.integrated || now.limited || now.free_pages_only || !now.reported) return;
+        render_id = now.render_id;
         const auto previous = now.pool_kb - static_cast<std::uint32_t>(headroom / 1024);
         // Stay within a size the game actually made. Cap the exception even on large maps.
         limit_kb = std::min({previous, with_players_kb(map_kb(meshes, false), false), 1600u * 1024u});
     }
     constexpr std::uint32_t choose(std::uint32_t local, const Memory& now) noexcept {
+        // Only the adapter that made the previous pool can use it as a limit. Once
+        // its identity is lost, later readings cannot restore that evidence.
+        if (now.render_id != render_id) {
+            *this = {};
+            return local;
+        }
         local_kb = local;
         if (limit_kb <= local || !now.pool_seen || now.pool_kb || !now.reported || !now.budget ||
             now.integrated || now.limited || now.free_pages_only) return local;

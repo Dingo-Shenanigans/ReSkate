@@ -80,6 +80,7 @@
 #include <cstdlib>
 #include <optional>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <iomanip>
@@ -575,9 +576,14 @@ mesh_pool::policy::Memory mesh_pool_memory(const mesh_pool::Card& card, const me
                                            const std::optional<mesh_pool::Pool>& pool) {
     MEMORYSTATUSEX status{sizeof(status)};
     const bool known = GlobalMemoryStatusEx(&status) != FALSE;
+    // A fallback card can still be selected while the renderer's adapter is being identified.
+    LUID render{};
+    const bool confirmed = wine_host().empty() && dingosdk::overlay::render_adapter_luid(render) &&
+                           mesh_pool::same_adapter(render, card.luid);
     return {budget.budget, budget.usage, budget.reported, known ? status.ullAvailPageFile : 0,
             pool ? pool->whole_kb : mesh_pool_made_kb, mesh_pool::integrated(card), card.limited, pool.has_value(),
-            under_macos_wine(), known ? status.ullAvailPhys : 0, budget.shared_free};
+            under_macos_wine(), known ? status.ullAvailPhys : 0, budget.shared_free,
+            confirmed ? std::bit_cast<std::uint64_t>(render) : 0};
 }
 // Just before a level load is submitted (the pools are re-created at its start, from the setting):
 // what the map's meshes need (the game's own size for its own maps) and as much of the room for other
@@ -617,11 +623,7 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
             const auto now = mesh_pool_memory(card, budget.value_or(mesh_pool::Budget{}), pool);
             mesh_pool_load.automatic = true;
             mesh_pool_load.retry.missing = !budget;
-            // Only rely on Windows paging on the known rendering adapter. Keep the ordinary
-            // policy for a first join, Wine and a card chosen before the device was seen.
-            LUID render{};
-            if (wine_host().empty() && dingosdk::overlay::render_adapter_luid(render) && mesh_pool::same_adapter(render, card.luid))
-                mesh_pool_load.players_before_travel = dingosdk::multiplayer::map_change_players();
+            if (now.render_id) mesh_pool_load.players_before_travel = dingosdk::multiplayer::map_change_players();
             kb = mesh_pool_load.sizing.first(now, mesh_pool::size_kb(card.memory), mesh_pool_load.players_before_travel);
             if (budget) {
                 const auto whose_memory = now.integrated

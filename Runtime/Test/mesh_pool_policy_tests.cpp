@@ -931,9 +931,9 @@ void a_crowd_changes_maps() {
     // Prague to Rhodes, 2027-01-01. The old trace had no non-local budget. Supply one with
     // room to page, then exercise exhausted and unavailable budgets separately.
     constexpr std::uint64_t meshes = 334402592;
-    const Memory before{7570780160, 10562310144, 7570780160, 17734352896, 1882779};
-    const Memory live{7608467456, 9675886592, 7608467456, 19032776704, 1882779};
-    const Memory gone{7608467456, 9675866112, 7608467456, 19442221056, 0, false, false, true, false, 9 * gb, 10 * gb};
+    const Memory before{7570780160, 10562310144, 7570780160, 17734352896, 1882779, false, false, true, false, 0, 0, 1};
+    const Memory live{7608467456, 9675886592, 7608467456, 19032776704, 1882779, false, false, true, false, 0, 0, 1};
+    const Memory gone{7608467456, 9675866112, 7608467456, 19442221056, 0, false, false, true, false, 9 * gb, 10 * gb, 1};
     const auto target = with_players_kb(map_kb(meshes, false), false);
     Game game{{}};
     Load second(game, meshes, before, {}, 0, 0, 37);
@@ -1014,19 +1014,54 @@ void a_crowd_changes_maps() {
 // the pool. The second map was much bigger, so the size of the first pool was the limit.
 void two_busy_map_changes() {
     constexpr std::uint64_t budget = 7608467456;
-    const Memory before{budget, 10426351616, budget, 16542441472, 1617959};
-    const Memory first{budget, 7828320256, budget, 20165570560, 0, false, false, true, false, 10125 * mb, 15106 * mb};
+    const Memory before{budget, 10426351616, budget, 16542441472, 1617959, false, false, true, false, 0, 0, 1};
+    const Memory first{budget, 7828320256, budget, 20165570560, 0, false, false, true, false, 10125 * mb, 15106 * mb, 1};
     Sizing vannes{285022864};
     const auto initial = vannes.first(before, 0, 47);
     const auto loaded = vannes.next(initial, first, Step::settle);
     check(initial == stock_kb && loaded == 1564873, "Vannes got the map's share and the room for skaters");
 
-    const Memory leaving{budget, 10538934272, budget, 15692406784, whole(loaded)};
-    const Memory second{budget, 9681260544, budget, 18214264832, 0, false, false, true, false, 9385 * mb, 15090 * mb};
+    auto exhausted = before;
+    exhausted.pool_kb = whole(stock_kb);
+    Sizing minimum{285022864};
+    const auto previous = minimum.first(exhausted, 0, 47);
+    check(minimum.next(previous, first, Step::settle) == stock_kb, "a stock pool cannot back an increase");
+
+    const Memory leaving{budget, 10538934272, budget, 15692406784, whole(loaded), false, false, true, false, 0, 0, 1};
+    const Memory second{budget, 9681260544, budget, 18214264832, 0, false, false, true, false, 9385 * mb, 15090 * mb, 1};
     Sizing larger{1932799804};
     const auto start = larger.first(leaving, 0, 34);
     check(start == stock_kb && larger.next(start, second, Step::settle) == loaded,
           "The larger map kept the previous size without growing again");
+}
+
+
+// The new GPU may be visible immediately, or DXGI may still be returning the old
+// card. The latter gives no confirmed render ID, even if the old budget is readable.
+void travel_stays_on_one_adapter() {
+    const Memory live{7200 * mb, 9200 * mb, 7200 * mb, 18 * gb, whole(1528 * 1024), false, false, true, false, 0, 0, 1};
+    auto empty = live;
+    empty.pool_kb = 0;
+    empty.ram_free = empty.shared_free = 10 * gb;
+    for (const auto adapter : {0ull, 1ull, 0x100000001ull}) {
+        Sizing sizing{1909 * mb};
+        const auto first = sizing.first(live, 0, 37);
+        check(first == stock_kb && sizing.travel.limit_kb == 1528 * 1024, "the old GPU qualified");
+        auto next = live;
+        next.render_id = adapter;
+        const auto held = sizing.next(first, next, Step::measure);
+        auto gone = empty;
+        gone.render_id = adapter ? adapter : 2;
+        const auto result = sizing.next(held, gone, Step::settle);
+        check(result == (adapter == 1 ? 1528 * 1024 : stock_kb), "a different GPU inherited the old allowance");
+        check(sizing.next(result, empty, Step::recheck) == result, "losing identity is final for this load");
+    }
+    Sizing late{1909 * mb};
+    const auto start = late.first(live, 0, 37);
+    const auto raised = late.next(start, empty, Step::settle);
+    empty.render_id = 0;
+    check(raised > stock_kb && late.next(raised, empty, Step::recheck) == stock_kb && !late.travel.limit_kb,
+          "an allowance already applied must also be revoked");
 }
 
 void the_last_budget_before_the_new_pool() {
@@ -1879,6 +1914,7 @@ int main() {
         two_maps_share_the_card();
         a_crowd_changes_maps();
         two_busy_map_changes();
+        travel_stays_on_one_adapter();
         the_last_budget_before_the_new_pool();
         when_the_heap_is_gone();
         memory_that_goes_while_waiting_for_the_server();
